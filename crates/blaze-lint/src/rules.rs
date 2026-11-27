@@ -14,15 +14,16 @@
 //!
 //! 1. `src/rules/<name>.rs` holding `pub(crate) const RULE: Module = Module { .. };` and its
 //!    tests (`#[cfg(test)] mod tests`, using [`tests::found`]).
-//! 2. lib.rs: the next id in `enum Rule` (`MyRule = 53,`) and in `enum Template` the same id
-//!    plus [`TEMPLATE_BASE`] (`MyRule = 1053,`).
+//! 2. lib.rs: the next free id after the last row of `enum Rule` (`MyRule = 54,` after
+//!    `CoreAssertEq = 53`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
+//!    (`MyRule = 1054,`). Lanes that add rules at once take ids in the order they commit.
 //! 3. Here: `mod <name>;` and `&<name>::RULE,` at the end of [`MODULES`] (rows in id order).
 //! 4. blaze-lint-defs `lints.rs`: the tool lint `blaze::<lint>` (so `#![deny(blaze::<lint>)]`
 //!    names a known lint), with its count in that crate's tests.
 //!
 //! A per-file mark a rule reads (`#![blaze::host_glue]`) is one row of [`FILE_MARKS`]: the
-//! crate root's and the file's own top are read by `RootMarks`, carried in [`Scope::marks`] and
-//! so in every unit's key.
+//! file's own top is read by `RootMarks` (a crate root's marks only the root file), carried in
+//! [`Scope::marks`] and so in every unit's key.
 
 use crate::engine::{Cand, K, Plan, Tok};
 use crate::{Arg, Rule, Scope, Span, Template, TestBits};
