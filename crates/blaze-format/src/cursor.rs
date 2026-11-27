@@ -94,15 +94,6 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-// to remove: a `String` error is rule 7's `Result<_, String>`; its callers take the typed
-// `Error` (bstd move). The `std` feature's, deprecated.
-#[cfg(feature = "std")]
-impl From<Error> for std::string::String {
-    fn from(error: Error) -> std::string::String {
-        std::string::ToString::to_string(&error) // alloc: error path
-    }
-}
-
 impl<'a> Reader<'a> {
     #[inline]
     pub const fn new(bytes: &'a [u8]) -> Reader<'a> {
@@ -460,9 +451,9 @@ pub trait Put {
     fn put_i16(&mut self, value: i16);
     fn put_i32(&mut self, value: i32);
     fn put_i64(&mut self, value: i64);
-    /// An unsigned LEB128 ([`leb::write_u64`]).
+    /// An unsigned LEB128 ([`leb::write_u64_in`]).
     fn put_uleb(&mut self, value: u64);
-    /// A signed LEB128 ([`leb::write_i64`]).
+    /// A signed LEB128 ([`leb::write_i64_in`]).
     fn put_sleb(&mut self, value: i64);
     /// `bytes` as they are, no length.
     fn put_bytes(&mut self, bytes: &[u8]);
@@ -534,12 +525,16 @@ impl Put for std::vec::Vec<u8> {
 
     #[inline]
     fn put_uleb(&mut self, value: u64) {
-        leb::write_u64(self, value);
+        let mut place = [0; leb::MAX_LEN];
+        let len = leb::put_u64(&mut place, value);
+        self.extend_from_slice(&place[..len]);
     }
 
     #[inline]
     fn put_sleb(&mut self, value: i64) {
-        leb::write_i64(self, value);
+        let mut place = [0; leb::MAX_LEN];
+        let len = leb::put_i64(&mut place, value);
+        self.extend_from_slice(&place[..len]);
     }
 
     #[inline]
@@ -562,7 +557,7 @@ impl Put for std::vec::Vec<u8> {
 
     #[inline]
     fn put_bytes_uleb(&mut self, bytes: &[u8]) {
-        leb::write_u64(self, bytes.len() as u64);
+        self.put_uleb(bytes.len() as u64);
         self.extend_from_slice(bytes);
     }
 

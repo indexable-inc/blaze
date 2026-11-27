@@ -16,8 +16,7 @@
 //! one 8-byte store. docs/v2/plan/design/bottom.md section 13 gives the bound.
 //!
 //! The writers append to `blaze_own::Vec<u8, A>` in the caller's allocator ([`write_u64_in`],
-//! [`write_i64_in`]); the `std` feature keeps the deprecated forms over `std`'s `Vec<u8>` for
-//! the callers not yet ported.
+//! [`write_i64_in`]), or write into a place the caller holds ([`put_u64`], [`put_i64`]).
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -113,8 +112,8 @@ const fn encode(value: u64, len: usize, signed: bool) -> [u8; MAX_LEN] {
     [word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7], ninth, tenth]
 }
 
-/// What the writers append to: blaze's own `blaze_own::Vec<u8, A>`, and `alloc`'s `Vec<u8>`
-/// until its callers pass an allocator. Private: one body per writer, two buffers under it.
+/// What the writers append to: blaze's own `blaze_own::Vec<u8, A>` (and, in the tests, the
+/// global-heap form it replaced, `old`). Private: one body per writer.
 trait Bytes {
     fn filled(&self) -> usize;
     fn room(&self) -> usize;
@@ -123,28 +122,43 @@ trait Bytes {
     fn cut(&mut self, len: usize);
 }
 
-// to remove: callers pass an allocator (bstd move); the `std` feature's, deprecated.
-#[cfg(feature = "std")]
-impl Bytes for std::vec::Vec<u8> {
-    #[inline]
-    fn filled(&self) -> usize {
-        self.len()
+/// The global-heap writers the `_in` forms replaced, over `std`'s `Vec<u8>`: kept for the
+/// tests alone, as the bytes the `_in` forms are held to (own_tests.rs, leb/tests.rs).
+#[cfg(test)]
+pub(crate) mod old {
+    use super::{Bytes, push_i64, push_u64};
+
+    impl Bytes for std::vec::Vec<u8> {
+        #[inline]
+        fn filled(&self) -> usize {
+            self.len()
+        }
+        #[inline]
+        fn room(&self) -> usize {
+            self.capacity()
+        }
+        #[inline]
+        fn push_byte(&mut self, byte: u8) {
+            self.push(byte);
+        }
+        #[inline]
+        fn append_slice(&mut self, bytes: &[u8]) {
+            self.extend_from_slice(bytes);
+        }
+        #[inline]
+        fn cut(&mut self, len: usize) {
+            self.truncate(len);
+        }
     }
-    #[inline]
-    fn room(&self) -> usize {
-        self.capacity()
+
+    /// Appends `value` unsigned to a vector on the global heap.
+    pub(crate) fn write_u64(out: &mut std::vec::Vec<u8>, value: u64) {
+        push_u64(out, value);
     }
-    #[inline]
-    fn push_byte(&mut self, byte: u8) {
-        self.push(byte);
-    }
-    #[inline]
-    fn append_slice(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-    #[inline]
-    fn cut(&mut self, len: usize) {
-        self.truncate(len);
+
+    /// Appends `value` signed to a vector on the global heap.
+    pub(crate) fn write_i64(out: &mut std::vec::Vec<u8>, value: i64) {
+        push_i64(out, value);
     }
 }
 
@@ -204,35 +218,13 @@ fn push_i64<B: Bytes>(out: &mut B, value: i64) {
     append(out, &encode(value as u64, len, true), len);
 }
 
-/// DEPRECATED (the `std` feature): appends `value` unsigned to a vector on the global heap.
-/// [`write_u64_in`] replaces it.
-// to remove: callers pass an allocator (bstd move): they hold a `blaze_own::Vec` and call
-// [`write_u64_in`].
-#[cfg(feature = "std")]
-#[inline]
-pub fn write_u64(out: &mut std::vec::Vec<u8>, value: u64) {
-    push_u64(out, value);
-}
-
-/// DEPRECATED (the `std` feature): appends `value` signed to a vector on the global heap.
-/// [`write_i64_in`] replaces it.
-// to remove: callers pass an allocator (bstd move): they hold a `blaze_own::Vec` and call
-// [`write_i64_in`].
-#[cfg(feature = "std")]
-#[inline]
-pub fn write_i64(out: &mut std::vec::Vec<u8>, value: i64) {
-    push_i64(out, value);
-}
-
-/// Appends `value` unsigned to `out`, a vector in the caller's allocator: the same bytes as
-/// [`write_u64`].
+/// Appends `value` unsigned to `out`, a vector in the caller's allocator.
 #[inline]
 pub fn write_u64_in<A: Allocator>(out: &mut blaze_own::Vec<u8, A>, value: u64) {
     push_u64(out, value);
 }
 
-/// Appends `value` signed to `out`, a vector in the caller's allocator: the same bytes as
-/// [`write_i64`].
+/// Appends `value` signed to `out`, a vector in the caller's allocator.
 #[inline]
 pub fn write_i64_in<A: Allocator>(out: &mut blaze_own::Vec<u8, A>, value: i64) {
     push_i64(out, value);

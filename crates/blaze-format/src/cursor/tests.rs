@@ -273,8 +273,7 @@ fn a_short_read_names_where_and_what_and_moves_nothing() {
     assert_eq!(read.array::<3>(), Ok(&[4, 5, 6]));
     assert_eq!(read.u8(), Err(Error { at: 6, wanted: Wanted::Bytes { len: 1, left: 0 } }));
     assert_eq!(read.u64().unwrap_err().to_string(), "at byte 6: 8 bytes wanted, 0 left");
-    let message: String = read.u16().unwrap_err().into();
-    assert_eq!(message, "at byte 6: 2 bytes wanted, 0 left");
+    assert_eq!(read.u16().unwrap_err().to_string(), "at byte 6: 2 bytes wanted, 0 left");
     assert_eq!(read.u16().unwrap_err().as_str(), "bytes that end early");
 }
 

@@ -27,7 +27,7 @@ fn in_forms_write_the_bytes_the_old_forms_write() {
                 let mut new = blaze_own::Vec::with_capacity_in(lead + leb::len_u64(value) + spare, alloc);
                 old.resize(lead, 0xaa);
                 new.resize(lead, 0xaa);
-                leb::write_u64(&mut old, value);
+                leb::old::write_u64(&mut old, value);
                 leb::write_u64_in(&mut new, value);
                 assert_eq!(new.as_slice(), old.as_slice(), "write_u64_in of {value:#x} after {lead} bytes");
                 old.put_uleb(value);
@@ -43,7 +43,7 @@ fn in_forms_write_the_bytes_the_old_forms_write() {
                 let mut new = blaze_own::Vec::with_capacity_in(lead + leb::len_i64(value) + spare, alloc);
                 old.resize(lead, 0xaa);
                 new.resize(lead, 0xaa);
-                leb::write_i64(&mut old, value);
+                leb::old::write_i64(&mut old, value);
                 leb::write_i64_in(&mut new, value);
                 assert_eq!(new.as_slice(), old.as_slice(), "write_i64_in of {value} after {lead} bytes");
                 old.put_sleb(value);

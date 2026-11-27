@@ -49,17 +49,8 @@ const fn nibbles(upper: bool) -> [u8; 256] {
 #[cfg(feature = "std")]
 pub fn encode(bytes: &[u8]) -> std::string::String {
     let mut out = std::string::String::with_capacity(2 * bytes.len());
-    encode_into(bytes, &mut out);
-    out
-}
-
-/// DEPRECATED (the `std` feature): appends `bytes` to `out` in lowercase hex.
-/// [`encode_into_in`] replaces it.
-// to remove: callers pass an allocator (bstd move): they call [`encode_into_in`].
-#[cfg(feature = "std")]
-pub fn encode_into(bytes: &[u8], out: &mut std::string::String) {
-    out.reserve(2 * bytes.len());
     each_digit(bytes, |digit| out.push(digit));
+    out
 }
 
 /// `bytes` in lowercase hex, in the caller's allocator: the same text as [`encode`].
@@ -69,8 +60,7 @@ pub fn encode_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> blaze_own::String<Alloc<
     out
 }
 
-/// Appends `bytes` to `out`, a string in the caller's allocator, in lowercase hex: the same text
-/// as [`encode_into`].
+/// Appends `bytes` to `out`, a string in the caller's allocator, in lowercase hex.
 pub fn encode_into_in<A: Allocator>(bytes: &[u8], out: &mut blaze_own::String<A>) {
     out.reserve(2 * bytes.len());
     each_digit(bytes, |digit| out.push(digit));
@@ -164,9 +154,9 @@ mod tests {
 
     #[test]
     fn a_digest_is_written_as_its_hexadecimal() {
-        let mut out = String::new();
-        encode_into(&[0x00, 0x0f, 0xa5, 0xff], &mut out);
-        assert_eq!(out, "000fa5ff");
+        let mut out = blaze_own::String::new_in(blaze_own::testing::heap().alloc());
+        encode_into_in(&[0x00, 0x0f, 0xa5, 0xff], &mut out);
+        assert_eq!(out.as_str(), "000fa5ff");
         assert_eq!(encode(&[0x00, 0xab, 0x7f]), "00ab7f");
         assert!(is_encoding("000fa5ff", &[0x00, 0x0f, 0xa5, 0xff]));
         assert!(!is_encoding("000FA5FF", &[0x00, 0x0f, 0xa5, 0xff]));
@@ -198,11 +188,11 @@ mod tests {
     #[test]
     fn writing_and_reading_allocate_only_the_text() {
         let bytes = [0xa5; 32];
-        let mut out = String::with_capacity(64);
+        let mut out = blaze_own::String::with_capacity_in(64, blaze_own::testing::heap().alloc());
         blaze_alloc_count::assert_at_most(0, "hex into a buffer with room, and a decode", || {
-            encode_into(&bytes, &mut out);
-            assert_eq!(decode::<32>(&out), Some(bytes));
-            assert!(is_encoding(&out, &bytes));
+            encode_into_in(&bytes, &mut out);
+            assert_eq!(decode::<32>(out.as_str()), Some(bytes));
+            assert!(is_encoding(out.as_str(), &bytes));
         });
     }
 

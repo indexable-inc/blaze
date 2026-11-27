@@ -1,5 +1,6 @@
 use blaze_sim::{Config, Tape};
 
+use super::old::{write_i64, write_u64};
 use super::*;
 
 #[global_allocator]
