@@ -31,6 +31,15 @@ lines of Rust): blaze-cas is now `Key`, `Corrupt` and `plain`, and blaze-bench's
 reads the plain store. The method, the table and what was kept and why are in the notes'
 rounds/wave-1122-arch/DEAD-CRATES.md.
 
+On 2026-11-27 (end-state.md, "CODE NOTHING REACHED CALLS"; D172) the lock-file capability was
+deleted, as no command reached it: blaze-resolve (cargo's resolver: the package model,
+Cargo.lock written, versions, features), blaze-source (source ids, interning,
+rustc-stable-hash's SipHasher128) and blaze-manifest's cargo layer (the `cargo` feature:
+`cargo metadata`, `.cargo/config.toml`, profiles, `cargo config get`, their fixtures). The tree
+before 2544cddab3 holds them. Consequence: nothing in the tree can make or update a Cargo.lock,
+only read one (blaze-manifest's `lock`). To wire it again: a resolver on the new item layer over blaze-fetch's index rows
+(`crates/blaze-fetch/src/index`), writing the lock with blaze-toml.
+
 Since 2026-11-27 (decisions.json D223) nothing of blaze's own code is outside the one workspace:
 `crates/harness`'s crates, `crates/blaze-shell` and the site's wasm crates are members, and
 `crates/blaze-hvbox`, never in git, is not in this tree.

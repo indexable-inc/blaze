@@ -101,7 +101,8 @@ on the aarch64 host without blaze's proc-macro server). The train runs the corpu
 the two functions left to rustc there, `undecided_alias_drop`'s `release_state` (a layout with
 a type error) is left on the aarch64 host as well, and `fma_nans::vectors` calls `simd_fma`,
 which blaze refuses on wasm. Builds with nothing of rustc's (wasm-host guests, Cloudflare
-Workers, blaze-manifest and blaze-resolve) are in [platforms.md](platforms.md), wasm32.
+Workers, blaze-manifest and blaze-resolve; the last no longer exists, deleted with
+blaze-manifest's cargo layer in 2544cddab3) are in [platforms.md](platforms.md), wasm32.
 
 ## 3. The gate on Linux x86-64
 

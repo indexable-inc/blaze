@@ -47,7 +47,6 @@ The crates to know first:
     crates/blaze-cas/        the content-addressed store of everything blaze keeps, which knows nothing about Rust
     crates/blaze-fuzz/       made-up and damaged inputs for the tests of what reads the store
     crates/blaze-build-script/ build scripts run as cargo runs them, with no cargo (no-rustc.md, step I)
-    crates/blaze-resolve/     cargo's resolver owned by blaze: the package model, Cargo.lock, versions, features
     .github/SECURITY.md       what to know before sharing a store, and how to report a problem
     crates/syntax/, parser/, stdx/
                               rust-analyzer's parser and syntax tree (below)
