@@ -112,6 +112,12 @@ const STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(not(blaze_check))]
 pub const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a pool's making waits for every worker thread to say it started (and, where asked,
+/// that it is bound to its core): past it the making fails, naming how many did (rule 18). A
+/// thread's start and one `sched_setaffinity` take microseconds; a minute is a machine that
+/// is not running them.
+const STARTING: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What the queues hold: a pointer to a job's [`Header`], which says how to run it. One pointer
 /// (8 bytes on 64-bit targets), so a line of a deque's buffer holds eight jobs there.
 pub(crate) struct Job(NonNull<Header>);
@@ -1153,15 +1159,50 @@ impl Pool {
             }
         }
         drop(ready_tx);
-        for _ in 0..threads.len() {
-            match crate::wait::wait(
+        let spawned = threads.len();
+        // One deadline for all of them: the making waits [`STARTING`] at most, however many.
+        #[cfg(not(blaze_check))]
+        let by = std::time::Instant::now() + STARTING;
+        for said in 0..spawned {
+            let got = crate::wait::wait(
                 crate::wait::WaitOn::Channel("the pool's workers started"),
                 None,
-                || ready_rx.recv(),
-            ) {
+                || {
+                    #[cfg(not(blaze_check))]
+                    return ready_rx.recv_timeout_named(
+                        "the pool's workers started",
+                        by.saturating_duration_since(std::time::Instant::now()),
+                    );
+                    #[cfg(blaze_check)]
+                    ready_rx.recv().map_err(|_| blaze_core::chan::RecvTimeoutError::Disconnected)
+                },
+            );
+            match got {
                 Ok(Ok(())) => {}
                 Ok(Err(why)) => _ = failed.get_or_insert(why),
-                Err(_) => break,
+                // Every sender is gone with workers unheard of: one ended before it said it
+                // started (its start panicked), so the pool is short a worker.
+                Err(blaze_core::chan::RecvTimeoutError::Disconnected) => {
+                    _ = failed.get_or_insert_with(|| {
+                        io::Error::other(format!(
+                            "a worker of the pool ended before it said it started (its start \
+                             panicked): {said} of {spawned} said they started"
+                        ))
+                    });
+                    break;
+                }
+                Err(blaze_core::chan::RecvTimeoutError::Timeout) => {
+                    _ = failed.get_or_insert_with(|| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "the pool's workers did not all say they started within \
+                                 {STARTING:?} (STARTING): {said} of {spawned} did"
+                            ),
+                        )
+                    });
+                    break;
+                }
             }
         }
         // clone: the pool keeps the topology it was made of, once
