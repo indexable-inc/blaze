@@ -152,6 +152,8 @@ mod big;
 // `debug_variants!` in textual scope for the modules below (the tests use it).
 #[macro_use]
 mod debug;
+// How far apart two names are, for "did you mean": rustc's and cargo's distance.
+pub mod edit;
 pub mod escape;
 pub mod float;
 pub mod human;
