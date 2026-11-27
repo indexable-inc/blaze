@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex};
 
 use blaze_data::Value;
 use blaze_hash::{FixedState, Fnv1a64, MapOpts, SetOpts};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, SharedAlloc};
 use harness_native_api::APP;
 use harness_native_flecs::prelude::*;
 
@@ -548,9 +548,9 @@ pub const LOCAL: &str = "devices::local";
 /// Make the local device and install the inbox: each frame it drains `mail` into the world. Returns the terminal parsers:
 /// the sessions' (by session id) and the runs' and stages' (by entity id), and the chat sessions' transcripts.
 ///
-/// `alloc` is the app's long-lived heap: the inbox system (a flecs callback, with no place to pass one) captures it for
-/// the daemon ids' index and the records it reads.
-pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox, alloc: Alloc<'static>) -> (Terms, Terms, Chats) {
+/// `heap` is the app's long-lived heap (`Heap::shared()`): the inbox system (a flecs callback, with no place to pass one)
+/// captures it for the daemon ids' index, the records it reads and the terminal parsers, which start in `look`.
+pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox, heap: SharedAlloc<'static>, look: TermLook) -> (Terms, Terms, Chats) {
     let dev = world.entity_named(LOCAL);
     dev.set(Device { host: host.into(), sock: sock.into() });
     dev.add((Link::id(), Connecting::id()));
@@ -563,7 +563,7 @@ pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox, alloc
     view.add((Kind::id(), *world.component_id::<ArchiveView>()));
     view.set(Name { s: "Archive".into() });
     install_rule(world);
-    let mut idx = Index::new(alloc);
+    let mut idx = Index::new(heap, look);
     // The last list and runs answers applied, as fingerprints of what reconciling reads: an answer that changes none of
     // it is dropped, so a daemon telling the same tree again costs no frame.
     let (mut last_list, mut last_runs) = (None::<u64>, None::<u64>);
@@ -716,12 +716,38 @@ struct Index {
     stages: IdMap<(u64, u32)>,
     /// The heap the index, each answer's records and reconcile's scratch live in.
     alloc: Alloc<'static>,
+    /// The same heap, as the kind a terminal parser takes (it may cross threads).
+    heap: SharedAlloc<'static>,
+    look: TermLook,
 }
 
 impl Index {
-    fn new(alloc: Alloc<'static>) -> Self {
-        Index { sessions: id_map(alloc), runs: id_map(alloc), stages: id_map(alloc), alloc }
+    fn new(heap: SharedAlloc<'static>, look: TermLook) -> Self {
+        let alloc = heap.local();
+        Index { sessions: id_map(alloc), runs: id_map(alloc), stages: id_map(alloc), alloc, heap, look }
     }
+
+    /// A parser for an object of `t`'s size, in the look the app handed in.
+    fn term(&self, t: &Term) -> Result<harness_vt::Term, harness_vt::TermError> {
+        harness_vt::Term::new(
+            harness_vt::TermOpts { cols: t.cols, rows: t.rows, scrollback: SCROLLBACK, theme: &self.look.theme, dark: self.look.dark },
+            self.heap,
+        )
+    }
+}
+
+/// The colours and appearance a new terminal parser starts in (OSC 4/10/11/12 and `CSI ? 996 n` answer from them).
+/// A parser made earlier keeps its look until the app calls `harness_vt::Term::set_theme`/`set_dark` on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TermLook {
+    pub theme: harness_vt::ghostty_config::Theme,
+    pub dark: bool,
+}
+
+/// An object whose parser could not be made: the heap refused, so its output is not read (named on the object, not
+/// dropped quietly).
+fn refuse_term(e: EntityView<'_>) {
+    e.set(LinkError { text: "the heap refused this object's terminal parser; its output is not shown".into() });
 }
 
 fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): &(Terms, Terms, Chats), mail: Mail) {
@@ -774,7 +800,15 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             }
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
             let mut map = terms.borrow_mut();
-            let p = map.entry(id).or_insert_with(|| harness_vt::Term::new(t.cols, t.rows, SCROLLBACK));
+            if !map.contains_key(&id) {
+                match idx.term(&t) {
+                    Ok(p) => {
+                        map.insert(id, p);
+                    }
+                    Err(harness_vt::TermError::Alloc(_)) => return refuse_term(e),
+                }
+            }
+            let Some(p) = map.get_mut(&id) else { unreachable!("inserted above") };
             p.feed(&bytes);
             t.seq = t.seq.wrapping_add(1);
             e.set(t);
@@ -796,12 +830,18 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             let Some(e) = ent.map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) else { return };
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
             let mut map = run_terms.borrow_mut();
-            let p = map.entry(*e.id()).or_insert_with(|| {
-                // Read-only output: no cursor.
-                let mut p = harness_vt::Term::new(t.cols, t.rows, SCROLLBACK);
-                p.feed(b"\x1b[?25l");
-                p
-            });
+            let key = *e.id();
+            if !map.contains_key(&key) {
+                match idx.term(&t) {
+                    Ok(mut p) => {
+                        // Read-only output: no cursor.
+                        p.feed(b"\x1b[?25l");
+                        map.insert(key, p);
+                    }
+                    Err(harness_vt::TermError::Alloc(_)) => return refuse_term(e),
+                }
+            }
+            let Some(p) = map.get_mut(&key) else { unreachable!("inserted above") };
             p.feed(&plain_output(&bytes, err, alloc));
             t.seq = t.seq.wrapping_add(1);
             e.set(t);
