@@ -13,9 +13,8 @@
 //! Test-the-cause: the limit test shrinks the byte limit by one below what the image needs and
 //! watches decode refuse it, where the exact limit decodes.
 
-use std::alloc::Global;
-
 use blaze_mem::{Frame, Tag};
+use blaze_own::{Alloc, Vec as OwnVec, testing::heap};
 use blaze_sim::{Config, Tape};
 
 use blaze_deflate::{Crc32 as Crc, Level, MAX_RATIO, ZlibInto};
@@ -46,14 +45,19 @@ fn content(tape: &Tape, len: usize, mode: u64) -> Vec<u8> {
     }
 }
 
-fn draw_image(tape: &Tape) -> Image<Global> {
+/// The test heap's allocator: what every image and PNG here is made in.
+fn alloc() -> Alloc<'static> {
+    heap().alloc()
+}
+
+fn draw_image(tape: &Tape) -> Image<Alloc<'static>> {
     let color = *tape.one_of(&Color::ALL, "color");
     let depth = *tape.one_of(&Depth::ALL, "depth");
     let width = tape.int_in(1..=24u64, "width") as u32;
     let height = tape.int_in(1..=24u64, "height") as u32;
     let len = (width * height * color.channels() * depth.bytes()) as usize;
     let mode = tape.int_in(0..=2u64, "content mode");
-    let pixels = content(tape, len, mode);
+    let pixels = OwnVec::from_slice_in(&content(tape, len, mode), alloc());
     Image::new(width, height, color, depth, pixels).expect("a drawn image's pixels are its size")
 }
 
@@ -61,10 +65,10 @@ fn draw_image(tape: &Tape) -> Image<Global> {
 fn decode_of_encode_is_the_image() {
     blaze_sim::check(Config::cases(300), |tape| {
         let image = draw_image(tape);
-        let png = encode(&image, Global).unwrap_or_else(|e| panic!("encode {image:?}: {e}"));
-        let back = decode(&png, Global, Limits::DEFAULT).unwrap_or_else(|e| panic!("decode of encode {image:?}: {e}"));
+        let png = encode(&image, alloc()).unwrap_or_else(|e| panic!("encode {image:?}: {e}"));
+        let back = decode(&png, alloc(), Limits::DEFAULT).unwrap_or_else(|e| panic!("decode of encode {image:?}: {e}"));
         assert!(back == image, "decode(encode({image:?})) is {back:?}, with other pixels");
-        let again = encode(&image, Global).unwrap_or_else(|e| panic!("encode {image:?} again: {e}"));
+        let again = encode(&image, alloc()).unwrap_or_else(|e| panic!("encode {image:?} again: {e}"));
         assert_eq!(png, again, "encode {image:?} twice gave different bytes");
     });
 }
@@ -75,8 +79,8 @@ fn deflate_round_trips_through_inflate() {
         let len = tape.int_in(0..=100_000u64, "len") as usize;
         let mode = tape.int_in(0..=2u64, "content mode");
         let data = content(tape, len, mode);
-        let mut z = blaze_own::Vec::new_in(Global);
-        blaze_deflate::zlib(&data, Level::Fast, Global, &mut z).unwrap_or_else(|e| panic!("compress {len} bytes: {e}"));
+        let mut z = OwnVec::new_in(alloc());
+        blaze_deflate::zlib(&data, Level::Fast, alloc(), &mut z).unwrap_or_else(|e| panic!("compress {len} bytes: {e}"));
         let mut out = vec![0u8; len];
         let limits = blaze_deflate::Limits { most_out: len as u64, most_ratio: MAX_RATIO, most_header: 0 };
         let mut inflate = ZlibInto::new(limits);
@@ -118,7 +122,7 @@ fn hostile(tape: &Tape) -> Vec<u8> {
         }
         _ => {
             let image = draw_image(tape);
-            let mut bytes = encode(&image, Global).expect("a drawn image encodes");
+            let mut bytes = encode(&image, alloc()).expect("a drawn image encodes");
             for _ in 0..tape.int_in(1..=8u64, "mutations") {
                 if bytes.is_empty() {
                     break;
@@ -134,7 +138,7 @@ fn hostile(tape: &Tape) -> Vec<u8> {
             if tape.coin("fix crcs") {
                 fix_crcs(&mut bytes);
             }
-            bytes
+            bytes.as_slice().to_vec()
         }
     }
 }
@@ -233,13 +237,13 @@ const PALETTE: [u8; 82] = [
     0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
-fn image(width: u32, height: u32, color: Color, depth: Depth, pixels: &[u8]) -> Image<Global> {
-    Image::new(width, height, color, depth, pixels.to_vec()).expect("a fixed vector's pixels are its size")
+fn image(width: u32, height: u32, color: Color, depth: Depth, pixels: &[u8]) -> Image<Alloc<'static>> {
+    Image::new(width, height, color, depth, OwnVec::from_slice_in(pixels, alloc())).expect("a fixed vector's pixels are its size")
 }
 
 #[test]
 fn fixed_vectors_decode_to_their_pixels() {
-    let cases: [(&str, &[u8], Image<Global>); 4] = [
+    let cases: [(&str, &[u8], Image<Alloc<'static>>); 4] = [
         ("GREY_1X1", &GREY_1X1, image(1, 1, Color::Grey, Depth::Eight, &[0x80])),
         ("RGB_2X4", &RGB_2X4, image(2, 4, Color::Rgb, Depth::Eight, &RGB_2X4_PIXELS)),
         ("RGB_2X4_SPLIT", &RGB_2X4_SPLIT, image(2, 4, Color::Rgb, Depth::Eight, &RGB_2X4_PIXELS)),
@@ -250,14 +254,14 @@ fn fixed_vectors_decode_to_their_pixels() {
         ),
     ];
     for (name, png, want) in &cases {
-        let got = decode(png, Global, Limits::DEFAULT).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let got = decode(png, alloc(),Limits::DEFAULT).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(got == *want, "{name} decoded to {got:?}, not {want:?}");
     }
 }
 
 #[test]
 fn the_encoder_writes_known_bytes() {
-    let png = encode(&image(1, 1, Color::Grey, Depth::Eight, &[0x80]), Global).expect("a 1x1 image encodes");
+    let png = encode(&image(1, 1, Color::Grey, Depth::Eight, &[0x80]), alloc()).expect("a 1x1 image encodes");
     assert_eq!(png[..], ENCODED_GREY_1X1[..], "a 1x1 grey 0x80 encodes to other bytes");
 }
 
@@ -266,20 +270,20 @@ fn refusals_name_what_they_refuse() {
     let mut bad_crc = GREY_1X1;
     bad_crc[54] ^= 1;
     assert_eq!(
-        decode(&bad_crc, Global, Limits::DEFAULT).map(|_| ()),
+        decode(&bad_crc, alloc(),Limits::DEFAULT).map(|_| ()),
         Err(ImageError::Crc { chunk: crate::image::ChunkName(*b"IDAT"), at: 33 })
     );
     assert_eq!(
-        decode(&INTERLACED, Global, Limits::DEFAULT).map(|_| ()),
+        decode(&INTERLACED, alloc(),Limits::DEFAULT).map(|_| ()),
         Err(ImageError::Unsupported { what: "Adam7 interlacing", value: 1 })
     );
     assert_eq!(
-        decode(&PALETTE, Global, Limits::DEFAULT).map(|_| ()),
+        decode(&PALETTE, alloc(),Limits::DEFAULT).map(|_| ()),
         Err(ImageError::Unsupported { what: "colour type 3 (a palette)", value: 3 })
     );
-    assert_eq!(decode(&GREY_1X1[1..], Global, Limits::DEFAULT).map(|_| ()), Err(ImageError::NotPng));
+    assert_eq!(decode(&GREY_1X1[1..], alloc(),Limits::DEFAULT).map(|_| ()), Err(ImageError::NotPng));
     assert_eq!(
-        decode(&GREY_1X1[..45], Global, Limits::DEFAULT).map(|_| ()),
+        decode(&GREY_1X1[..45], alloc(),Limits::DEFAULT).map(|_| ()),
         Err(ImageError::Truncated { what: "a chunk's data and CRC", at: 33 })
     );
 }
@@ -288,15 +292,15 @@ fn refusals_name_what_they_refuse() {
 fn the_byte_limit_is_exact() {
     let need = decode_bytes(2, 4, Color::Rgb, Depth::Eight) as usize;
     let exact = Limits { bytes: need, ..Limits::DEFAULT };
-    assert!(decode(&RGB_2X4, Global, exact).is_ok(), "RGB_2X4 does not decode within exactly the {need} bytes it needs");
+    assert!(decode(&RGB_2X4, alloc(),exact).is_ok(), "RGB_2X4 does not decode within exactly the {need} bytes it needs");
     let short = Limits { bytes: need - 1, ..Limits::DEFAULT };
     assert_eq!(
-        decode(&RGB_2X4, Global, short).map(|_| ()),
+        decode(&RGB_2X4, alloc(),short).map(|_| ()),
         Err(ImageError::Limit { limit: "bytes", asked: need as u64, most: need as u64 - 1 })
     );
     let narrow = Limits { width: 1, ..Limits::DEFAULT };
     assert_eq!(
-        decode(&RGB_2X4, Global, narrow).map(|_| ()),
+        decode(&RGB_2X4, alloc(),narrow).map(|_| ()),
         Err(ImageError::Limit { limit: "width", asked: 2, most: 1 })
     );
 }
