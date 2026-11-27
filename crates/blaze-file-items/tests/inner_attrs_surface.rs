@@ -15,11 +15,11 @@
 //! one `CrateScope` task, under its read list, so no module record has a key of its own. What
 //! the design allows is per FILE: the root's surface moves, a module file's does not.
 
-use blaze_file_items::{Outline, outline};
+use blaze_file_items::{Outline, OutlineScratch};
 use blaze_surface::Edition;
 
 fn parse(text: &str) -> Outline<'static> {
-    outline(text, Edition::E2024, blaze_own::testing::heap().alloc())
+    OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline(text, Edition::E2024, blaze_own::testing::heap().alloc())
 }
 
 /// Rule: an edit to an inner attribute the name solver reads moves the file's surface; an edit to
