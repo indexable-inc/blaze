@@ -152,10 +152,7 @@ struct Folder {
 
 impl Records<'static> for Folder {
     fn record(&mut self, source: &SourceId<'_>) -> Option<&'static [u8]> {
-        let mut name = String::with_capacity(64);
-        for b in source.key().0 {
-            name.push_str(&format!("{b:02x}"));
-        }
+        let name = format!("{}", blaze_hex::Hex(&source.key().0));
         let path = self.records.join(name);
         match map(&path) {
             Ok(bytes) => Some(bytes),

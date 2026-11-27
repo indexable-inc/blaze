@@ -1168,7 +1168,7 @@ pub fn canonicalize<'b, 's>(
     mut file: impl FnMut(&str) -> Option<[u8; 32]>,
     alloc: Alloc<'b>,
 ) -> Result<CanonicalProbe<'b, 's>, ProbeRefused<'b>> {
-    let clang_hex = hex(clang, alloc);
+    let clang_hex = blaze_hex::encode_in(clang, alloc);
     let asked = asked(clang_hex.as_str(), spawn, &mut file, alloc);
     if !spawn.stdin.is_empty() {
         return Err(ProbeRefused { why: ProbeWhy::Stdin, row: row_json(&asked.row, alloc) });
@@ -1533,7 +1533,7 @@ impl<'a> Table<'a> {
         mut file: impl FnMut(&str) -> Option<[u8; 32]>,
         alloc: Alloc<'b>,
     ) -> Result<Answered<'b>, ProbeRefused<'b>> {
-        let clang = hex(clang, alloc);
+        let clang = blaze_hex::encode_in(clang, alloc);
         let asked = asked(clang.as_str(), spawn, &mut file, alloc);
         if !spawn.stdin.is_empty() {
             return Err(ProbeRefused { why: ProbeWhy::Stdin, row: row_json(&asked.row, alloc) });
@@ -1636,7 +1636,7 @@ fn asked<'b, 's>(clang: &str, spawn: &Spawn<'s>, file: &mut impl FnMut(&str) -> 
         *count += 1;
         spelled.push_str(extension(rel));
         if let Some(digest) = digest {
-            files.push((own(spelled.as_str()), hex(&digest, alloc)));
+            files.push((own(spelled.as_str()), blaze_hex::encode_in(&digest, alloc)));
             input_rels.push((own(spelled.as_str()), own(rel)));
         }
         let mut segs: AVec<'b, Segment<'b>> = Vec::new_in(alloc);
@@ -1812,16 +1812,6 @@ fn replaced<'b>(text: &str, pairs: &[(&str, &str)], alloc: Alloc<'b>) -> AString
     out
 }
 
-fn hex<'b>(bytes: &[u8], alloc: Alloc<'b>) -> AString<'b> {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::new_in(alloc);
-    for byte in bytes {
-        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(DIGITS[usize::from(byte & 15)]));
-    }
-    out
-}
-
 /// `text` as a JSON string, quoted.
 fn push_json(out: &mut AString<'_>, text: &str) {
     out.push('"');
@@ -1833,11 +1823,10 @@ fn push_json(out: &mut AString<'_>, text: &str) {
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
             c if u32::from(c) < 0x20 => {
-                const DIGITS: &[u8; 16] = b"0123456789abcdef";
-                let n = u32::from(c) as usize;
+                let [high, low] = blaze_hex::byte(u32::from(c) as u8);
                 out.push_str("\\u00");
-                out.push(char::from(DIGITS[n >> 4]));
-                out.push(char::from(DIGITS[n & 15]));
+                out.push(char::from(high));
+                out.push(char::from(low));
             }
             c => out.push(c),
         }

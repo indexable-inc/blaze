@@ -54,16 +54,7 @@ pub enum ShelfPinError<'t> {
     Differs { target: &'t str, member: &'t str, want: [u8; 32], got: [u8; 32] },
 }
 
-struct Hex<'b>(&'b [u8; 32]);
-
-impl core::fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
+use blaze_hex::Hex;
 
 impl core::fmt::Display for ShelfPinError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
