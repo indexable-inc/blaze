@@ -3,7 +3,6 @@ name = "harness-native-render"
 description = "The native stack's renderer, shared by the harness app and harness-video: Metal (shaders in Slang and in Rust, harness-native-shaders), den's text shaper and glyph atlas, Slug vector marks, and the paint pass that turns a flecs UI world's painted nodes into one frame's Draw"
 license = "Apache-2.0"
 publish = false
-build = "build.rs"
 
 version.workspace = true
 authors.workspace = true

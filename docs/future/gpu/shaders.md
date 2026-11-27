@@ -9,8 +9,11 @@ date: 2026-11-06
 `#[gpu::vertex]` and `#[gpu::fragment]` functions in Rust, compiled by blaze. The first user is the
 harness app, whose renderer (`crates/harness/harness-native-render`) draws everything with two
 Slang files (`shaders/harness.slang`, 14 entry points, and `shaders/mascot.slang`, 4) through our
-slangc fork, then MSL and `xcrun metal`. The goal is to move every one of them to Rust, one shader
-at a time, and delete the Slang path.
+slangc fork to MSL. The crate has no build script: `scripts shaders` (`scripts/src/bin/shaders.rs`,
+`{"command": "write", "slangc": "<path>"}`) writes the MSL and its binding tables into
+`shaders/gen/`, which is checked in, each file headed by its `.slang`'s SHA-256 (the gate's
+`shaders stale` row needs no slangc), and the host compiles the MSL when it starts. The goal is to
+move every one of them to Rust, one shader at a time, and delete the Slang path.
 
 It decides one thing plan.md left open, and reverses one plan.md assumption: the device backend for
 Metal, Vulkan and WebGPU goes from MIR to naga's IR, not through LLVM's SPIR-V backend (see
@@ -112,7 +115,7 @@ name or its spelling.
   Slots are assigned by one `const fn`, `gpu::layout`: per entry, per Metal argument table (buffer,
   texture, sampler), in parameter order. That function is the one home of the rule: the device
   backend reads the same `ENTRY` constants by const evaluation and hands their slots to naga's MSL
-  writer, so the shader and the host can't number differently. It replaces build.rs's parsing of
+  writer, so the shader and the host can't number differently. It replaces `scripts shaders`'s parsing of
   `entryPointParams_*` out of Slang's MSL.
 - **`gpu::entries![...]`** names the crate's entry points in one static at the crate root,
   `GPU_ENTRIES` (each entry's `EntryDesc` and its function), found by its path, not a symbol, so
@@ -253,9 +256,10 @@ device-only build of a shader crate**, the way proc macros are built for wasm.
   crate's entries in one source; `_SPV` and `_WGSL` later). The host embeds it with
   `include_str!(env!(..))`. Its key covers everything the MSL depends on: the crate's code, the
   device target, naga's version and options (`keys-cover-every-input`).
-- The host compiles the MSL when it starts, with `newLibraryWithSource:options:error:` and
-  `MTLMathMode::Fast` (what `xcrun metal -ffast-math` does today). The build then needs no Xcode
-  and runs no `xcrun`; Metal's own shader cache makes the second start free. A precompiled
+- The host compiles the MSL when it starts, with `newLibraryWithSource:options:error:`, Metal 3.1
+  and fast math (`fastMathEnabled`, since `mathMode` is macOS 15's and iOS 18's; what `xcrun metal
+  -std=metal3.1 -ffast-math` did), as it already does for the Slang shaders' checked-in MSL. The
+  build needs no Xcode and runs no `xcrun`; Metal's own shader cache makes the second start free. A precompiled
   `.metallib` can come later if the measured start cost asks for it (`slow-is-p0-traced`: a span on
   the compile first).
 - A build script never runs blaze or a shader compiler for this: build scripts run sandboxed, and
@@ -371,7 +375,7 @@ One shader at a time, each on its own switch, with no fallback between them:
    ImageIO-measured values the host's hdr.rs already pins), the vertex math against the host's
    expectations. Derivatives and sampling have no CPU meaning until plan.md's CPU backend runs a
    fragment stage in quads; their host bodies panic naming themselves.
-3. **Switch.** build.rs keeps `SLANG`, the list of Slang shaders it compiles. A shader moves from
+3. **Switch.** `scripts/src/bin/shaders.rs` keeps `SLANG`, the list of Slang shaders it compiles. A shader moves from
    that list to the Rust side when its device build exists; the host's pass for it then loads the
    Rust MSL and binds through the generated slots. If the Rust path can't build, the build fails
    naming the entry and the construct; it never quietly takes the Slang one.
@@ -384,8 +388,8 @@ One shader at a time, each on its own switch, with no fallback between them:
    (`HARNESS_NATIVE_SHOT_REDUCE_MOTION`) so his pose is the same in both: the shot's clock is the
    wall clock, so a fixed `HARNESS_NATIVE_SHOT_SECS` alone leaves his breath where the frames fell.
    Both shots and the trees are kept with the comparison (`measure-the-exact-tree`).
-5. **Delete.** When the last shader leaves `SLANG`, build.rs, the slangc lookup and the MSL parser
-   go, and so does the Slang dependency.
+5. **Delete.** When the last shader leaves `SLANG`, `scripts shaders`, shaders/gen/, its gate rows
+   and the MSL parser go, and so does the Slang dependency.
 
 ## Phases
 
@@ -436,7 +440,7 @@ One shader at a time, each on its own switch, with no fallback between them:
   (`#[spirv(vertex_index)] vid: u32`), a separate crate built by `spirv-builder` from a build
   script. This plan makes built-ins types instead and keeps build scripts out of it.
 - naga (wgpu's shader translator): the IR, validator and back ends this plan uses.
-- Slang: reflection of entry-point parameters into a binding table, which build.rs approximates
+- Slang: reflection of entry-point parameters into a binding table, which `scripts shaders` approximates
   today by parsing MSL; here the table is Rust constants.
 - WGSL: `@builtin(position)` on a struct field, `@interpolate(flat)` on a field: the varyings
   struct follows it, with the attributes as types.

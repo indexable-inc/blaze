@@ -67,5 +67,9 @@ homes | 120 | - | "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
 dups selftest | 120 | - | "$BLAZE_SCRIPTS/dups" selftest
 layouts selftest | 120 | - | "$BLAZE_SCRIPTS/layouts" selftest
 layouts | 300 | base | "$BLAZE_SCRIPTS/layouts" '{"command": "check"}'
+# harness-native-render's checked-in MSL and binding tables (shaders/gen/) name the SHA-256 of the .slang they came from;
+# CI has no slangc, so this holds the digests (`{"command": "check", "slangc": ..}` regenerates where one is).
+shaders selftest | 120 | - | "$BLAZE_SCRIPTS/shaders" selftest
+shaders stale | 120 | - | "$BLAZE_SCRIPTS/shaders" '{"command": "stale"}'
 # The runner's own selftest.
 gate selftest | 120 | - | "$BLAZE_SCRIPTS/gate" selftest

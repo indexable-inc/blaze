@@ -1,4 +1,4 @@
-// harness-native: the panel, line and glyph passes. One slangc run, one metallib.
+// harness-native: the panel, line and glyph passes. One slangc run, one MSL file (shaders/gen/harness.metal, `scripts shaders`).
 // Copied from den-native's shaders/den.slang (github.com/andrewgazelka/den) and stripped to what harness draws: plates (base,
 // meter ring, caret, disclosure chevron), hairlines, atlas glyphs and outline glyphs (the brand marks). The structs are den's,
 // unchanged, so pack.rs matches byte for byte.
