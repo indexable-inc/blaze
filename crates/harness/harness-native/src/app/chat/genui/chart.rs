@@ -573,12 +573,12 @@ fn pie(v: View<'_>, node: &Value, kind: &str, slices: Vec<(String, f64)>, unit: 
     let sep = prop(node, "sep").as_f64().unwrap_or(1.0).clamp(0.0, 8.0);
     let mut shapes = Vec::new(); // alloc: this frame's slices as shapes
     let mut keys_in = Vec::new(); // alloc: this frame's legend entries
-    let mut a0 = -std::f64::consts::FRAC_PI_2;
+    let mut a0 = -core::f64::consts::FRAC_PI_2;
     let r_pt = f64::from(side) * 0.5;
     for (i, (label, value)) in slices.iter().enumerate() {
         let k = if other(label) { ink(world, "muted", 0.6)? } else { ink(world, &format!("series{}", i + 1), 1.0)? };
         let k = k.ok_or("a slice has no ink")?;
-        let turn = value / total * std::f64::consts::TAU;
+        let turn = value / total * core::f64::consts::TAU;
         let a1 = a0 + turn;
         // Each straight edge moved in by half of `sep` (`h`, in radii), so a gap is a strip of one width: the rim's ends
         // turn in by the angle that is `h` across, and a pie's point leaves the centre along the middle of its turn.
@@ -591,7 +591,7 @@ fn pie(v: View<'_>, node: &Value, kind: &str, slices: Vec<(String, f64)>, unit: 
             let o = "M-1 0A1 1 0 1 1 1 0A1 1 0 1 1 -1 0Z".to_owned();
             if donut { format!("{o}M-{hole} 0A{hole} {hole} 0 1 0 {hole} 0A{hole} {hole} 0 1 0 -{hole} 0Z") } else { o }
         } else {
-            let large = u8::from(s1 - s0 > std::f64::consts::PI);
+            let large = u8::from(s1 - s0 > core::f64::consts::PI);
             let (ox0, oy0) = pt(1.0, s0);
             let (ox1, oy1) = pt(1.0, s1);
             if donut {
@@ -599,7 +599,7 @@ fn pie(v: View<'_>, node: &Value, kind: &str, slices: Vec<(String, f64)>, unit: 
                 let (i0, i1) = (a0 + gi, a1 - gi);
                 let (ix0, iy0) = pt(hole, i0);
                 let (ix1, iy1) = pt(hole, i1);
-                let il = u8::from(i1 - i0 > std::f64::consts::PI);
+                let il = u8::from(i1 - i0 > core::f64::consts::PI);
                 format!("M{ox0} {oy0}A1 1 0 {large} 1 {ox1} {oy1}L{ix1} {iy1}A{hole} {hole} 0 {il} 0 {ix0} {iy0}Z")
             } else {
                 let (px, py) = apex;

@@ -64,7 +64,7 @@ impl Clock {
     fn local(secs: u64) -> Self {
         let t = secs as libc::time_t;
         // SAFETY: localtime_r writes the broken-down time into `tm`, which lives for the call (as archive.rs's).
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let mut tm: libc::tm = unsafe { core::mem::zeroed() };
         unsafe { libc::localtime_r(&t, &mut tm) };
         Self {
             day: (secs as i64 + i64::from(tm.tm_gmtoff)).div_euclid(86_400),

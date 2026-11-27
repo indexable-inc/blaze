@@ -2136,7 +2136,7 @@ impl App {
 
     /// Attach the chats [`App::watch_chat`] asked for, before a pane's fill borrows the transcripts.
     fn watch_chats(&self) {
-        let due = std::mem::take(&mut self.watched.borrow_mut().1);
+        let due = core::mem::take(&mut self.watched.borrow_mut().1);
         for sid in due {
             if self.external_session(sid).is_some() || self.link.attached(sid) || self.chats.borrow().contains_key(&sid) {
                 continue;
@@ -2581,7 +2581,7 @@ impl App {
             let text = d.take_wire().trim_end().to_owned();
             crate::audio::cue("send");
             st.stick = true;
-            (text, std::mem::take(&mut st.images))
+            (text, core::mem::take(&mut st.images))
         };
         self.link.chat_send(sid, &text, images);
         self.poke();
@@ -2804,7 +2804,7 @@ impl App {
     /// Escape or a device collapse closes every pinned inline context card, including another row's.
     pub(in crate::app) fn chat_ctx_close(&mut self) -> bool {
         let mut closed = false;
-        for st in self.chat.borrow_mut().values_mut() { closed |= std::mem::take(&mut st.ctx_open); }
+        for st in self.chat.borrow_mut().values_mut() { closed |= core::mem::take(&mut st.ctx_open); }
         if closed { self.poke(); }
         closed
     }
@@ -2953,7 +2953,7 @@ impl App {
                 if let Some(list) = list {
                     let root = list.id();
                     w.new_query::<&TextEdit>().each_entity(|e, te| {
-                        if te.anchor != te.caret && std::iter::successors(e.parent(), |n| n.parent()).take(32).any(|n| *n.id() == root) {
+                        if te.anchor != te.caret && core::iter::successors(e.parent(), |n| n.parent()).take(32).any(|n| *n.id() == root) {
                             hit.push(*e.id());
                         }
                     });
@@ -2980,7 +2980,7 @@ impl App {
         let w = self.world.world_ref();
         let t = w.entity_named(APP).target(Hovered::id(), 0)?;
         let (table, r) = view::table::row_under(t)?;
-        let row = std::iter::successors(Some(table), |n| n.parent())
+        let row = core::iter::successors(Some(table), |n| n.parent())
             .take(8)
             .find(|n| n.parent().is_some_and(|p| p.name() == "rows" && p.parent().is_some_and(|l| l.name() == "list")))?;
         Some((row.name().to_string(), r))
@@ -3182,7 +3182,7 @@ impl App {
         let in_list = over(pv.part("list"));
         // A press on a cell's control is the control's (genui/control.rs): it starts no selection in the transcript.
         let on_control = w.entity_named(APP).target(Hovered::id(), 0).is_some_and(|h| {
-            std::iter::successors(Some(h), |n| n.parent())
+            core::iter::successors(Some(h), |n| n.parent())
                 .take(6)
                 .any(|n| n.try_cloned::<&Action>().is_some_and(|a| a.name.as_str().starts_with("ui:")))
         });
@@ -3364,7 +3364,7 @@ struct RowCtx<'k> {
     key: &'k str,
     open: Option<usize>,
     /// The app's cell controls in use, for a cell's UI (None: drawn from the tree alone).
-    ui: Option<&'k std::cell::RefCell<GenLive>>,
+    ui: Option<&'k core::cell::RefCell<GenLive>>,
     /// Its agent is at work: a cell's UI new to the transcript plays (genui's `playing`).
     playing: bool,
     /// The transcript's cells by tool call, for a cell's UI that shows another (a CellRef).
@@ -3727,7 +3727,7 @@ fn fill_activity_pop<'v>(pop: View<'v>, strip: View<'v>, chips: &[Chip], item: O
     let w = pop.entity().world();
     let hovered = w.entity_named(APP).target(Hovered::id(), 0);
     let plate = pop.part("plate");
-    let under = |id: u64| hovered.is_some_and(|h| std::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == id));
+    let under = |id: u64| hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == id));
     // The chip its card is open on, while the pointer is on the card.
     let held = plate.filter(|p| under(p.id())).and_then(|p| p.entity().target(harness_native_ui_layout_api::AnchoredTo::id(), 0)).map(|t| *t.id());
     let on = |chip: View<'_>| {
@@ -3797,7 +3797,7 @@ pub(super) fn fill_markdown(v: View<'_>, source: &str, measure: &mut Measure<'_>
     blocks(source, false, &mut rows);
     // Reference cards need live transcript context; a standalone preview keeps their inline links visible.
     for row in &mut rows {
-        if let Row::RefCard(text) = row { *row = Row::Prose(std::mem::take(text)); }
+        if let Row::RefCard(text) = row { *row = Row::Prose(core::mem::take(text)); }
     }
     view::for_each_of(v, rows.iter().enumerate().map(|(i, r)| (format!("m{i}"), r.prefab(), r)), |row, r, _| {
         fill_row(row, r, &RowCtx::NOWHERE, measure);

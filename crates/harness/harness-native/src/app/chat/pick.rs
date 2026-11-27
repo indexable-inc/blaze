@@ -290,7 +290,7 @@ fn arc(f: f64) -> String {
     if f >= 0.999 {
         return "M6 1 A5 5 0 1 1 6 11 A5 5 0 1 1 6 1".to_owned();
     }
-    let a = std::f64::consts::TAU * f;
+    let a = core::f64::consts::TAU * f;
     let (x, y) = (6.0 + 5.0 * a.sin(), 6.0 - 5.0 * a.cos());
     format!("M6 1 A5 5 0 {} 1 {x:.3} {y:.3}", u8::from(f > 0.5))
 }
@@ -521,7 +521,7 @@ impl App {
         self.genui_blur();
         let w = self.world.world_ref();
         if let Some(e) = self.entity_of(sid) {
-            for parent in std::iter::successors(w.entity_from_id(e).parent(), |p| p.parent()).take(64) {
+            for parent in core::iter::successors(w.entity_from_id(e).parent(), |p| p.parent()).take(64) {
                 if parent.has(model::Device::id()) { model::set_folded(w, *parent.id(), false); break; }
             }
         }
@@ -688,7 +688,7 @@ impl App {
                 || menus.iter().flatten().any(|m| n.owns((flecs::IsA::ID, *m.id())))
         };
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
-        let inside = hovered.is_some_and(|h| std::iter::successors(Some(h), |n| n.parent()).take(64).any(ours));
+        let inside = hovered.is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(ours));
         if !inside {
             self.chat_pick_close();
         }
@@ -862,7 +862,7 @@ impl App {
         });
         slider.or_else(|| {
             let hovered = w.lookup(APP).target(Hovered::id(), 0)?;
-            std::iter::successors(Some(hovered), |e| e.parent()).take(64).find_map(|e| {
+            core::iter::successors(Some(hovered), |e| e.parent()).take(64).find_map(|e| {
                 let action = e.try_cloned::<&Action>()?;
                 let mut parts = action.name.as_str().strip_prefix("chat:pick:")?.split(':');
                 let sid = parts.next()?.parse().ok()?;
@@ -1142,7 +1142,7 @@ fn newer(a: &str, b: &str) -> bool {
 fn model_order(models: &[ModelChoice], words: &[(String, String, String)], running: Option<&str>) -> Vec<usize> {
     let older = |i: usize| words.iter().any(|(f, v, _)| *f == words[i].0 && newer(v, &words[i].1));
     let mut order: Vec<usize> = (0..models.len()).collect(); // alloc: indices of one open menu's models
-    order.sort_by_cached_key(|&i| (older(i) && running != Some(models[i].id.as_str()), std::cmp::Reverse(Capability::of(&models[i]))));
+    order.sort_by_cached_key(|&i| (older(i) && running != Some(models[i].id.as_str()), core::cmp::Reverse(Capability::of(&models[i]))));
     order
 }
 
@@ -1154,7 +1154,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     let mut marks: BTreeMap<String, &'static str> = BTreeMap::new(); // alloc: a mark per head, once a frame
     let others = c.kept.iter().filter(|(k, _)| k.as_str() != c.kind).map(|(k, m)| (k.as_str(), m.as_slice()));
     let mut own_detail = String::new();
-    for (kind, models) in std::iter::once((c.kind, c.own)).chain(others) {
+    for (kind, models) in core::iter::once((c.kind, c.own)).chain(others) {
         if !rows.is_empty() {
             rows.push(Entry::Sep);
         }
@@ -1224,7 +1224,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     let rows = search::filter(&nav.search.query, rows);
     // An error leads (cmd+N's remembered model no longer offered), until something is typed.
     let rows: Vec<Entry<Choice>> = match nav.error.as_ref().filter(|_| nav.search.query.is_empty()) {
-        Some(e) => std::iter::once(Entry::Note(e.clone())).chain(rows).collect(),
+        Some(e) => core::iter::once(Entry::Note(e.clone())).chain(rows).collect(),
         None => rows,
     };
     // The highlight and the pointer's row are kept by what they pick, not by index: the rows are rebuilt as things are
@@ -1253,7 +1253,7 @@ fn model_rows(w: WorldRef<'_>, list: View<'_>, c: &MenuCtx<'_>, hovered: Option<
     // The row the pointer is on (one of the items' children, or inside one), if it can be chosen.
     let items_id = items.id();
     let under = hovered
-        .and_then(|h| std::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
+        .and_then(|h| core::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
         .and_then(|row| row.name().strip_prefix('r').and_then(|i| i.parse::<usize>().ok()))
         .filter(|&i| nav.picks.get(i).is_some_and(Option::is_some));
     nav.search.nav.pointer(under);

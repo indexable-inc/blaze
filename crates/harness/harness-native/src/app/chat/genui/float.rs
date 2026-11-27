@@ -15,7 +15,7 @@ use harness_native_ui_node_api::Clip;
 /// list, the gallery's page), as laid out last frame; the window for a row in none.
 pub(super) fn pane_of(row: View<'_>) -> Laid {
     let world = row.entity().world();
-    let around = std::iter::successors(row.entity().parent(), |p| p.parent()).take(64).find(|p| p.has(Clip::id()));
+    let around = core::iter::successors(row.entity().parent(), |p| p.parent()).take(64).find(|p| p.has(Clip::id()));
     match around {
         Some(p) => p.try_cloned::<&Laid>().unwrap_or_default(),
         None => world.try_get::<&Viewport>(|v| Laid { x: 0.0, y: 0.0, w: v.w, h: v.h }).unwrap_or_default(),
@@ -66,7 +66,7 @@ fn over_pane(v: View<'_>, pane: Laid, shown: bool) {
 fn pointer_on(part: View<'_>) -> bool {
     let w = part.entity().world();
     let Some(h) = w.try_lookup(harness_native_api::APP).and_then(|app| app.target(Hovered::id(), 0)) else { return false };
-    std::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == part.id())
+    core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == part.id())
 }
 
 /// A Popover or a Menu: its trigger inline (its first child; a press on it sends onToggle), and while it is open its plate

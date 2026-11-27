@@ -618,7 +618,7 @@ fn under_pointer(w: WorldRef<'_>, v: View<'_>) -> bool {
     let id = v.id();
     w.entity_named(APP)
         .target(Hovered::id(), 0)
-        .is_some_and(|h| std::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == id))
+        .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == id))
 }
 
 /// Seconds since the Unix epoch, the clock GitHub's check times are on.

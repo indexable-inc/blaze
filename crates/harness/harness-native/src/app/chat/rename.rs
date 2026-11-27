@@ -112,7 +112,7 @@ impl App {
         let row = tree.part(&format!("o{obj}")).map(|r| r.id());
         let hit = self.world.lookup(APP).target(Hovered::id(), 0);
         let inside = hit.is_some_and(|h| {
-            std::iter::successors(Some(h), |n| n.parent()).take(32).any(|n| Some(*n.id()) == row)
+            core::iter::successors(Some(h), |n| n.parent()).take(32).any(|n| Some(*n.id()) == row)
         });
         if !inside {
             self.rename_end(true);

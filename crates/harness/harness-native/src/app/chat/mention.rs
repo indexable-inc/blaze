@@ -417,7 +417,7 @@ impl App {
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
         let items_id = items.id();
         let under = hovered
-            .and_then(|h| std::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
+            .and_then(|h| core::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
             .and_then(|row| row.name().strip_prefix('r').and_then(|i| i.parse::<usize>().ok()))
             .filter(|&i| i < m.rows.len());
         m.nav.pointer(under);

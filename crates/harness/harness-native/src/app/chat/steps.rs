@@ -170,7 +170,7 @@ thread_local! {
 
 /// The step the turn in front is on, as its live line last showed it.
 pub(in crate::app) fn live_face() -> &'static str {
-    LIVE_FACE.with(std::cell::Cell::get)
+    LIVE_FACE.with(core::cell::Cell::get)
 }
 
 /// The kind of step `calls` are on now: the newest step of the newest call still running; `think` when none runs (the

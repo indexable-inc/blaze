@@ -112,7 +112,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             if let Some(arc) = v.part("spinner").and_then(|s| s.part("arc"))
                 && let Some(mut vec) = arc.entity().try_cloned::<&Vector>()
             {
-                let turn = std::f32::consts::TAU * b.now.rem_euclid(1.0);
+                let turn = core::f32::consts::TAU * b.now.rem_euclid(1.0);
                 let (s, c) = turn.sin_cos();
                 let (cx, cy) = (vec.view_w * 0.5, vec.view_h * 0.5);
                 let m = [c, s, -s, c, cx - cx * c + cy * s, cy - cx * s - cy * c];
@@ -129,7 +129,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, kids: &[&Value], de
             let n = prop(node, "lines").as_u64().unwrap_or(3).clamp(1, 20) as usize;
             let bones = (0..n).map(|i| (format!("b{i}"), if n > 1 && i + 1 == n { "hn.GenBoneShort" } else { "hn.GenBone" }, ()));
             // Its breath, under its wait to show: each bone fades by both.
-            let breath = BREATH_FADE * 0.5 * (1.0 - (std::f32::consts::TAU * b.now / BREATH).cos());
+            let breath = BREATH_FADE * 0.5 * (1.0 - (core::f32::consts::TAU * b.now / BREATH).cos());
             let shown = pending(v, b);
             view::for_each_of(v, bones, |bone, (), _| faded(bone, 1.0 - (1.0 - breath) * shown));
             if let Some(live) = b.live.as_deref_mut() {

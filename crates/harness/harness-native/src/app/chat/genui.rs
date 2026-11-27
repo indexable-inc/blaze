@@ -152,7 +152,7 @@ pub(super) fn fill(
     row: View<'_>,
     ui: &Value,
     cell: &str,
-    live: Option<&std::cell::RefCell<Live>>,
+    live: Option<&core::cell::RefCell<Live>>,
     playing: bool,
     measure: &mut Measure<'_>,
 ) {
@@ -170,11 +170,11 @@ pub(super) fn fill_in(
     ui: &Value,
     cell: &str,
     cells: Option<&std::collections::HashMap<String, Detail>>,
-    live: Option<&std::cell::RefCell<Live>>,
+    live: Option<&core::cell::RefCell<Live>>,
     playing: bool,
     measure: &mut Measure<'_>,
 ) {
-    let mut guard = live.map(std::cell::RefCell::borrow_mut);
+    let mut guard = live.map(core::cell::RefCell::borrow_mut);
     let world = row.entity().world();
     let now = world.try_get::<&harness_native_api::Clock>(|c| c.time).unwrap_or(0.0);
     let pane = float::pane_of(row);
@@ -310,7 +310,7 @@ fn points(node: &Value, name: &str) -> Option<f32> {
 /// Keep `parent`'s children in step with `nodes`: child `i` keyed `g<i>` and made from its type's prefab. They sit in
 /// what `b.next` says (taken: it holds for these children only).
 fn children(parent: View<'_>, nodes: &[&Value], depth: usize, b: &mut Budget<'_, '_>) {
-    let within = std::mem::take(&mut b.next);
+    let within = core::mem::take(&mut b.next);
     let mut kept = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
         if b.left == 0 || depth >= MAX_DEPTH {
@@ -328,7 +328,7 @@ fn children(parent: View<'_>, nodes: &[&Value], depth: usize, b: &mut Budget<'_,
 
 /// Set one element's props on its entity, and build its children.
 fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_, '_>) {
-    let within = std::mem::take(&mut b.within);
+    let within = core::mem::take(&mut b.within);
     if let Some(why) = refusal(v.entity().world(), node, &within, b.live.as_deref()) {
         v.text(&why);
         return;
@@ -361,7 +361,7 @@ fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_, '_>) {
             // A title is its first child: words, bold.
             let title = words(node, "title");
             let head = serde_json::json!({"type": "Text", "props": {"text": title, "bold": true}, "children": []});
-            let all: Vec<&Value> = if title.is_empty() { kids } else { std::iter::once(&head).chain(kids).collect() };
+            let all: Vec<&Value> = if title.is_empty() { kids } else { core::iter::once(&head).chain(kids).collect() };
             children(v, &all, depth + 1, b);
         }
         "Text" => {
@@ -582,7 +582,7 @@ fn table_data(node: &Value, to: &str) -> (view::table::Table, Vec<usize>, usize)
     let mut built = built;
     let data = view::table::Table {
         cols: cols.iter().map(|(title, _)| view::table::Column { name: title.clone(), align: view::table::Align::Auto }).collect(),
-        rows: kept.iter().map(|&r| std::mem::take(&mut built[r])).collect(),
+        rows: kept.iter().map(|&r| core::mem::take(&mut built[r])).collect(),
         head: true,
     };
     (data, kept, total)
@@ -628,7 +628,7 @@ mod tests {
             ..Default::default()
         });
         cells.insert("c2".to_owned(), Detail { cell: "other.2".to_owned(), status: "error".to_owned(), logs: printed.join("\n"), ..Default::default() });
-        let live = std::cell::RefCell::new(Live::default());
+        let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
         let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         let mut frame = || {
@@ -1092,7 +1092,7 @@ mod tests {
                 {"type": "FileRef", "props": {"path": "/x/a.rs", "line": 3, "name": "entry", "onClick": "h23"}, "children": []}
             ])
         };
-        let live = std::cell::RefCell::new(Live::default());
+        let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
         let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         let mut frame = |ui: &Value, pointer: Option<PointerState>| {
@@ -1311,7 +1311,7 @@ mod tests {
             {"type": "Shader", "props": {"msl": "// msl", "key": "zz", "uniforms": [], "textures": [], "animate": false, "pointer": false}, "children": []},
             {"type": "Video", "props": {"autoplay": false, "loop": false, "muted": true, "controls": true, "fit": "contain"}, "children": []}
         ]);
-        let live = std::cell::RefCell::new(Live::default());
+        let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
         let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         for _ in 0..6 {
@@ -1384,7 +1384,7 @@ mod tests {
                     {"type": "Text", "props": {"text": "fix model picker"}, "children": []}]}]},
             {"type": "Text", "props": {"text": "after the stack"}, "children": []}
         ]);
-        let live = std::cell::RefCell::new(Live::default());
+        let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
         let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         for _ in 0..6 {
