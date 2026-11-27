@@ -18,7 +18,7 @@ use crate::{
 
 fn hex<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
     let digits = Vec::from_iter_in(text.bytes().filter(|b| !b.is_ascii_whitespace()), alloc);
-    Vec::from_iter_in(digits.chunks(2).map(|pair| u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap()), alloc)
+    blaze_hex::decode_in(&digits, alloc).unwrap()
 }
 
 fn read<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Value<Alloc<'a>> {

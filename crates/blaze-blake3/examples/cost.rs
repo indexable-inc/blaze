@@ -745,10 +745,6 @@ mod sha {
         }
     }
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
     /// FIPS 180-4's examples (and the NIST CAVP million-`a` message).
     pub(crate) fn check(hw: Hardware) {
         let million = vec![b'a'; 1_000_000];
@@ -763,7 +759,7 @@ mod sha {
         ];
         if let Some(token) = hw.sha256 {
             for (input, want) in cases256 {
-                assert_eq!(hex(&sha256(token, input)), want, "SHA-256 of {} B", input.len());
+                assert_eq!(blaze_hex::Hex(&sha256(token, input)).to_string(), want, "SHA-256 of {} B", input.len());
             }
             for len in [0, 3, 55, 56, 63, 64, 119, 120, 1000, 1024] {
                 let datas: [Vec<u8>; 4] = core::array::from_fn(|k| super::input(len, k as u32));
@@ -785,7 +781,7 @@ mod sha {
         ];
         if let Some(token) = hw.sha512 {
             for (input, want) in cases512 {
-                assert_eq!(hex(&sha512(token, input)), want, "SHA-512 of {} B", input.len());
+                assert_eq!(blaze_hex::Hex(&sha512(token, input)).to_string(), want, "SHA-512 of {} B", input.len());
             }
             println!("SHA-512 by the CPU's instructions: FIPS 180 examples pass");
         }

@@ -1,7 +1,7 @@
 //! FIPS 180's and RFC 3174's known answers, RFC 2202's HMAC-SHA-1 vectors, the lengths around
 //! the padding against a reference, and parts hashing as the whole.
 
-use std::{format, string::String, vec, vec::Vec};
+use std::{string::{String, ToString}, vec, vec::Vec};
 
 use super::*;
 
@@ -63,10 +63,6 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|it| format!("{it:02x}")).collect()
-}
-
 /// FIPS 180-2 appendix A (one block, two blocks, a million `a`), the empty message, and the
 /// 896-bit message of the NIST example set.
 #[test]
@@ -84,11 +80,11 @@ fn known_digests() {
         ),
     ];
     for (input, want) in cases {
-        assert_eq!(hex(&digest(input)), want, "{}", String::from_utf8_lossy(input));
-        assert_eq!(hex(&reference(input)), want, "reference: {}", String::from_utf8_lossy(input));
+        assert_eq!(blaze_hex::Hex(&digest(input)).to_string(), want, "{}", String::from_utf8_lossy(input));
+        assert_eq!(blaze_hex::Hex(&reference(input)).to_string(), want, "reference: {}", String::from_utf8_lossy(input));
     }
     let million = vec![b'a'; 1_000_000];
-    assert_eq!(hex(&digest(&million)), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+    assert_eq!(blaze_hex::Hex(&digest(&million)).to_string(), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
 }
 
 /// The lengths around one and two padding blocks.
@@ -113,7 +109,7 @@ fn parts_hash_as_the_whole() {
     }
     let mut hasher = Sha1::default();
     hasher.update(b"ab").update(b"c");
-    assert_eq!(hex(&hasher.finish()), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq!(blaze_hex::Hex(&hasher.finish()).to_string(), "a9993e364706816aba3e25717850c26c9cd0d89d");
     // `finish` borrows: the value takes more after it.
     hasher.update(b"d");
     assert_eq!(hasher.finish(), digest(b"abcd"));
@@ -138,11 +134,11 @@ fn hmac_rfc2202_vectors() {
         ),
     ];
     for (key, message, want) in cases {
-        assert_eq!(hex(&hmac(key, message)), want, "{}", String::from_utf8_lossy(message));
+        assert_eq!(blaze_hex::Hex(&hmac(key, message)).to_string(), want, "{}", String::from_utf8_lossy(message));
         let mut mac = HmacSha1::new(key);
         for part in message.chunks(5) {
             mac.update(part);
         }
-        assert_eq!(hex(&mac.finish()), want, "in parts");
+        assert_eq!(blaze_hex::Hex(&mac.finish()).to_string(), want, "in parts");
     }
 }

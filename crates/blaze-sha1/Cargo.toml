@@ -15,5 +15,9 @@ doctest = false
 
 [dependencies]
 
+[dev-dependencies]
+# The tests' digests compared as hex.
+blaze-hex.workspace = true
+
 [lints]
 workspace = true
