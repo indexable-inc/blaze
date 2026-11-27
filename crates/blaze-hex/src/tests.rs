@@ -206,3 +206,23 @@ fn property_round_trip() {
         }
     });
 }
+
+/// CONTROL (rule 23), bstd's hex.rs control kept: a decoder that reads each pair low digit first
+/// (`lo << 4 | hi`, planted by swapping the digits of every pair before `decode_into`) is caught
+/// by the round-trip oracle, and the decoder as it is passes it.
+#[test]
+fn the_oracle_catches_swapped_nibbles() {
+    blaze_sim::control(Config::cases(128), false, true, "round trip", |tape, plant| {
+        let bytes: StdVec<u8> = tape.bytes(1..=16, "bytes");
+        let mut text = enc(&bytes).into_bytes();
+        if plant {
+            text.chunks_exact_mut(2).for_each(|pair| pair.swap(0, 1));
+        }
+        let mut got = vec![0u8; bytes.len()];
+        let n = decode_into(&text, &mut got).map_err(|e| blaze_sim::Broke::Harness(format!("{e}")))?;
+        if got[..n] != bytes[..] {
+            return Err(blaze_sim::Broke::Oracle(format!("round trip: {bytes:02x?} came back {:02x?}", &got[..n])));
+        }
+        Ok(())
+    });
+}
