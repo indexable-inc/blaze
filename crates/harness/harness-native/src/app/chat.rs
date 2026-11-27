@@ -1794,7 +1794,7 @@ impl App {
         let mut paint = self.paint.borrow_mut();
         let mut measure = |s: &str, style: &TextStyle, md: bool| paint.width(s, style, md);
         // HARNESS_NATIVE_GENUI_CELLS: the cells a CellRef in the tree shows (checked as the shot starts).
-        let cells = crate::gallery::genui_cells(self.config()).ok().flatten();
+        let cells = crate::gallery::genui_cells(self.config(), self.shared).ok().flatten();
         genui::fill_in(ui, tree, "gallery.0", cells, Some(&self.genui), true, &mut measure, self.inline_cx());
     }
 
