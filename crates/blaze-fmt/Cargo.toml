@@ -37,8 +37,6 @@ blaze-trace.workspace = true
 
 # The workspace's members, targets and editions (`workspace.rs` drives `layout` over the disk).
 blaze-manifest.workspace = true
-# The layout reader's allocator handle.
-blaze-own.workspace = true
 # A package's edition, as `layout` reads it.
 edition.workspace = true
 intern.workspace = true
