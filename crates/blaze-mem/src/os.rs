@@ -786,8 +786,6 @@ pub(crate) unsafe fn commit_reserved(
     bytes: usize,
     node: Option<u32>,
 ) -> io::Result<()> {
-    /// `mman-common.h`'s `MADV_POPULATE_WRITE`.
-    const MADV_POPULATE_WRITE: core::ffi::c_int = 23;
     debug_assert!(ptr.as_ptr().addr() % crate::HUGE_PAGE == 0 && bytes % crate::HUGE_PAGE == 0);
     // SAFETY: the caller says the range is uncommitted space of a live reservation of ours
     // that nothing reaches; the fixed mapping replaces only it. `MAP_NORESERVE` defers the
@@ -829,8 +827,8 @@ pub(crate) unsafe fn commit_reserved(
         }
         // SAFETY: the range just mapped, readable and writable; populating writes zero pages
         // that nothing has read.
-        if timed(Kind::Populate, || unsafe { libc::madvise(ptr.as_ptr().cast(), bytes, MADV_POPULATE_WRITE) }) != 0 {
-            return Err(on_reserved(bytes, "making the pages of", &io::Error::last_os_error()));
+        if let Err(errno) = timed(Kind::Populate, || unsafe { madvise(ptr, bytes, Advice::PopulateWrite) }) {
+            return Err(on_reserved(bytes, "making the pages of", &io::Error::from_raw_os_error(errno.raw() as i32)));
         }
         Ok(())
     })();
@@ -881,11 +879,9 @@ pub(crate) unsafe fn commit_reserved(
 /// The range is 2 MiB-aligned, committed, and inside one live reservation of [`reserve`].
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn collapse(ptr: NonNull<u8>, bytes: usize) {
-    /// `mman-common.h`'s `MADV_COLLAPSE`.
-    const MADV_COLLAPSE: core::ffi::c_int = 25;
     // SAFETY: the caller says the range is committed memory of ours; collapsing copies its
     // pages into one, keeping every byte, while other threads may read and write it.
-    let _ = timed(Kind::Advise, || unsafe { libc::madvise(ptr.as_ptr().cast(), bytes, MADV_COLLAPSE) });
+    let _ = timed(Kind::Advise, || unsafe { madvise(ptr, bytes, Advice::Collapse) });
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1125,27 +1121,26 @@ pub(crate) const EVICT_BATCH: usize = 256;
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
     let mut given = 0;
     for batch in ranges.chunks(EVICT_BATCH) {
-        let mut iov = [libc::iovec { iov_base: core::ptr::null_mut(), iov_len: 0 }; EVICT_BATCH];
+        let mut iov = [[0usize; 2]; EVICT_BATCH];
         let mut want = 0;
         for (slot, range) in iov.iter_mut().zip(batch) {
-            slot.iov_base = base.as_ptr().wrapping_add(range.start).cast();
-            slot.iov_len = range.len();
+            *slot = [base.as_ptr().addr() + range.start, range.len()];
             want += range.len();
         }
-        // SAFETY: `iov` holds `batch.len()` live entries the kernel only reads; each names a
-        // range the caller says is page-aligned inside a live reservation of ours that nothing
-        // references, so dropping its pages loses only bytes no one reads through a reference.
+        // `PIDFD_SELF_THREAD_GROUP` (Linux 6.14): the calling process, as a pidfd, with none
+        // opened. A forked child that called this would name itself, never its parent, which a
+        // pidfd opened by the parent and inherited would.
+        // SAFETY: each of the `batch.len()` ranges given is one the caller says is page-aligned
+        // inside a live reservation of ours that nothing references, so dropping its pages
+        // loses only bytes no one reads through a reference.
         let got = timed(Kind::Purge, || unsafe {
-            libc::syscall(
-                libc::SYS_process_madvise,
-                PIDFD_SELF_THREAD_GROUP,
-                iov.as_ptr(),
-                batch.len(),
-                libc::MADV_DONTNEED,
-                0 as core::ffi::c_uint,
+            blaze_sys::linux::process_madvise(
+                blaze_sys::linux::PIDFD_SELF_THREAD_GROUP,
+                &iov[..batch.len()],
+                Advice::DontNeed,
             )
         });
-        let Ok(got) = usize::try_from(got) else { break };
+        let Ok(got) = got else { break };
         given += got;
         if got != want {
             break;
@@ -1154,11 +1149,6 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
     given
 }
 
-/// `fcntl.h`'s `PIDFD_SELF_THREAD_GROUP` (Linux 6.14): the calling process, as a pidfd, with
-/// none opened. A forked child that called [`evict`] would name itself, never its parent, which
-/// a pidfd opened by the parent and inherited would.
-#[cfg(target_os = "linux")]
-const PIDFD_SELF_THREAD_GROUP: core::ffi::c_int = -10001;
 
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
