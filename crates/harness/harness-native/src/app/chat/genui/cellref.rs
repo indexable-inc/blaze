@@ -61,6 +61,7 @@ pub(super) fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_
                     left: b.left,
                     cut: false,
                     measure: &mut *b.measure,
+                    fx: b.fx,
                     cell: *cell,
                     cells: b.cells,
                     nested: true,

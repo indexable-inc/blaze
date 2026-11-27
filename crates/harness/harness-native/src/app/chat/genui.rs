@@ -108,6 +108,8 @@ struct Budget<'a, 'm> {
     cut: bool,
     /// How tables measure their words (see [`view::table::table`]).
     measure: &'a mut Measure<'m>,
+    /// The formulas typeset so far ([`App::formulas`]), for a Markdown element's inline markdown and formulas.
+    fx: super::InlineCx<'a>,
     cell: &'a str,
     live: Option<&'a mut Live>,
     /// What the element being built sits in, and what its children will ([`children`] hands `next` down as `within`).
@@ -156,7 +158,7 @@ pub(super) fn fill(
     playing: bool,
     measure: &mut Measure<'_>,
 ) {
-    fill_in(row, ui, cell, None, live, playing, measure);
+    fill_in(row, ui, cell, None, live, playing, measure, super::memo().cx());
 }
 
 /// The drawing of the kind of file at `path`, as a FileRef draws it (for a step's file chip, steps.rs).
@@ -173,6 +175,7 @@ pub(super) fn fill_in(
     live: Option<&core::cell::RefCell<Live>>,
     playing: bool,
     measure: &mut Measure<'_>,
+    fx: super::InlineCx<'_>,
 ) {
     let mut guard = live.map(core::cell::RefCell::borrow_mut);
     let world = row.entity().world();
@@ -193,6 +196,7 @@ pub(super) fn fill_in(
         shaders: Vec::new(),
         cells,
         nested: false,
+        fx,
     };
     if let Some(body) = row.part("body") {
         let nodes: Vec<&Value> = match ui {
@@ -236,9 +240,9 @@ fn prefab_of(kind: &str) -> &'static str {
 }
 
 /// The prefab `node` is drawn from: its type's, a pie's own, or [`UNKNOWN`] when it is refused ([`refusal`]).
-fn prefab_for(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>) -> &'static str {
+fn prefab_for(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>, fx: super::InlineCx<'_>) -> &'static str {
     let kind = node["type"].as_str().unwrap_or("");
-    if refusal(world, node, within, live).is_some() {
+    if refusal(world, node, within, live, fx).is_some() {
         return UNKNOWN;
     }
     if let Some(p) = control::prefab(kind, node).or_else(|| props::prefab(kind, node)) {
@@ -254,18 +258,18 @@ fn prefab_for(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&
 /// Why `node` is not drawn as its type, named for the agent and drawn in the failed tone in its place: an element the app
 /// does not know, or props it cannot draw (a Table's rows that are not a list, a Chart's data, a Canvas's shapes), or a
 /// Shader the GPU could not draw (`live`'s media said so: [`surface::failed`]).
-fn refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>) -> Option<String> {
-    own_refusal(world, node, within, live).or_else(|| common::check(world, node))
+fn refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>, fx: super::InlineCx<'_>) -> Option<String> {
+    own_refusal(world, node, within, live, fx).or_else(|| common::check(world, node))
 }
 
 /// The half of [`refusal`] that is the element's own: its type and its own props.
-fn own_refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>) -> Option<String> {
+fn own_refusal(world: WorldRef<'_>, node: &Value, within: &Within, live: Option<&Live>, fx: super::InlineCx<'_>) -> Option<String> {
     let kind = node["type"].as_str().unwrap_or("");
     match kind {
         k if props::TIER3.contains(&k) => props::check(node, within).or_else(|| surface::failed(node, live)),
         "Question" => question::check(node),
         "Chart" => chart::check(world, node),
-        "Canvas" => canvas::check(world, node),
+        "Canvas" => canvas::check(world, node, fx.alloc()),
         "Browser" => browser::check(node),
         "Map" => map::check(node),
         k if CONTROLS.contains(&k) => control::check(node),
@@ -318,7 +322,7 @@ fn children(parent: View<'_>, nodes: &[&Value], depth: usize, b: &mut Budget<'_,
             break;
         }
         b.left -= 1;
-        kept.push((format!("g{i}"), prefab_for(parent.entity().world(), node, &within, b.live.as_deref()), *node));
+        kept.push((format!("g{i}"), prefab_for(parent.entity().world(), node, &within, b.live.as_deref(), b.fx), *node));
     }
     view::for_each_of(parent, kept, |v, node, _| {
         b.within = within.clone();
@@ -329,7 +333,7 @@ fn children(parent: View<'_>, nodes: &[&Value], depth: usize, b: &mut Budget<'_,
 /// Set one element's props on its entity, and build its children.
 fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_, '_>) {
     let within = core::mem::take(&mut b.within);
-    if let Some(why) = refusal(v.entity().world(), node, &within, b.live.as_deref()) {
+    if let Some(why) = refusal(v.entity().world(), node, &within, b.live.as_deref(), b.fx) {
         v.text(&why);
         return;
     }
@@ -371,11 +375,11 @@ fn element(v: View<'_>, node: &Value, depth: usize, b: &mut Budget<'_, '_>) {
             toned(v, &words(node, "text"), &tone);
         }
         "Markdown" => {
-            super::fill_markdown(v, &words(node, "text"), &mut *b.measure);
+            super::fill_markdown(v, &words(node, "text"), &mut *b.measure, b.fx);
         }
         "Code" => {
             let code = Row::Code { lang: words(node, "lang"), text: words(node, "text") };
-            super::fill_row(v, &code, &RowCtx::NOWHERE, &mut *b.measure);
+            super::fill_row(v, &code, &RowCtx::nowhere(b.fx), &mut *b.measure);
         }
         "Table" => table(v, node, b),
         "Badge" => {
@@ -630,9 +634,11 @@ mod tests {
         cells.insert("c2".to_owned(), Detail { cell: "other.2".to_owned(), status: "error".to_owned(), logs: printed.join("\n"), ..Default::default() });
         let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
+        let held = super::memo();
+                let fx = held.cx();
         let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         let mut frame = || {
-            fill_in(row, &ui, "test.0", Some(&cells), Some(&live), true, &mut measure);
+            fill_in(row, &ui, "test.0", Some(&cells), Some(&live), true, &mut measure, fx);
             harness_native_ui_layout::typeset::typeset(w, &mut harness_native_ui_layout::typeset::Estimate);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
@@ -801,7 +807,7 @@ mod tests {
             v.entity().each_child(|c| {
                 if let Some(vec) = c.try_cloned::<&Vector>() {
                     assert!(
-                        vec.d.as_str().is_empty() || harness_native_render::vector::segments(vec.d.as_str()).is_ok(),
+                        vec.d.as_str().is_empty() || harness_native_render::vector::segments(vec.d.as_str(), blaze_own::testing::heap().alloc()).is_ok(),
                         "{:?}",
                         vec.d.as_str()
                     );
@@ -1421,8 +1427,8 @@ mod tests {
 
 /// A drawn tree's words as plain text, for a copy that takes the card whole: [`texts`], each after its separator (one
 /// element a line, a table's rows a line each and its cells a tab apart), a table's cell whole where it shows less.
-pub(super) fn plain(ui: &Value) -> String {
-    let words = texts(ui);
+pub(super) fn plain(ui: &Value, fx: super::InlineCx<'_>) -> String {
+    let words = texts(ui, fx);
     let kept = words.iter().filter(|t| t.cell || !t.src.trim().is_empty());
     super::joined(kept.map(|t| (t.sep, t.full.as_deref().unwrap_or(&t.src))))
 }
@@ -1432,9 +1438,9 @@ pub(super) fn plain(ui: &Value) -> String {
 /// Stat and a Table's header and cells are placed (a cell on its grid node, else its stacked one), through the
 /// containers that only hold their children (Column, Row, Card, Stack, Wrap, Scroll). Any other element's words (a
 /// control's label, a chart's title) have no node named here: they are only copied.
-pub(super) fn texts(ui: &Value) -> Vec<Words> {
+pub(super) fn texts(ui: &Value, fx: super::InlineCx<'_>) -> Vec<Words> {
     /// `node`'s words into `out`; `at` is its node's path (None: under an element whose nodes are not named here).
-    fn walk(node: &Value, at: Option<&str>, depth: usize, out: &mut Vec<Words>) {
+    fn walk(node: &Value, at: Option<&str>, depth: usize, out: &mut Vec<Words>, fx: super::InlineCx<'_>) {
         if !node.is_object() || depth >= MAX_DEPTH {
             return;
         }
@@ -1446,7 +1452,7 @@ pub(super) fn texts(ui: &Value) -> Vec<Words> {
         let kids = |from: usize, out: &mut Vec<Words>| {
             for (i, kid) in node["children"].as_array().into_iter().flatten().enumerate() {
                 let path = at.map(|a| format!("{a}/g{}", from + i));
-                walk(kid, path.as_deref(), depth + 1, out);
+                walk(kid, path.as_deref(), depth + 1, out, fx);
             }
         };
         match node["type"].as_str().unwrap_or("") {
@@ -1494,12 +1500,12 @@ pub(super) fn texts(ui: &Value) -> Vec<Words> {
             "Code" => out.push(line("card/text", words(node, "text"), false)),
             "Markdown" => {
                 let mut rows = Vec::new();
-                super::blocks(&words(node, "text"), false, &mut rows);
+                super::blocks(&words(node, "text"), false, &mut rows, fx);
                 for (i, r) in rows.iter().enumerate() {
-                    let own = super::texts(r);
+                    let own = super::texts(r, fx);
                     if own.is_empty() {
                         // A row taken only whole (a table in the markdown): copied as written.
-                        out.extend(r.markdown().map(|md| line("", md, false)).map(|t| Words { path: "".into(), ..t }));
+                        out.extend(r.markdown(fx).map(|md| line("", md, false)).map(|t| Words { path: "".into(), ..t }));
                     }
                     for (k, t) in own.into_iter().enumerate() {
                         let placed = line(&format!("m{i}/{}", t.path), String::new(), false).path;
@@ -1539,7 +1545,7 @@ pub(super) fn texts(ui: &Value) -> Vec<Words> {
                     }
                 }
                 for kid in node["children"].as_array().into_iter().flatten() {
-                    walk(kid, None, depth + 1, out);
+                    walk(kid, None, depth + 1, out, fx);
                 }
             }
         }
@@ -1550,7 +1556,7 @@ pub(super) fn texts(ui: &Value) -> Vec<Words> {
         v => vec![v],
     };
     for (i, node) in nodes.into_iter().enumerate() {
-        walk(node, Some(&format!("body/g{i}")), 0, &mut out);
+        walk(node, Some(&format!("body/g{i}")), 0, &mut out, fx);
     }
     out
 }
@@ -1567,11 +1573,13 @@ mod question_text_tests {
             "options":[{"label":"Staging", "detail":"No customer traffic"},{"label":"Production", "detail":"Serves customers"}],
             "recommended":"Staging", "allowText":true, "value":"My target"
         }, "children":[]});
-        assert_eq!(plain(&ui), "Where should this run?\nChoose a target.\nStaging\nNo customer traffic\nRecommended\nProduction\nServes customers\nMy target");
-        let words = texts(&ui);
+        let held = super::memo();
+                let fx = held.cx();
+        assert_eq!(plain(&ui, fx), "Where should this run?\nChoose a target.\nStaging\nNo customer traffic\nRecommended\nProduction\nServes customers\nMy target");
+        let words = texts(&ui, fx);
         assert!(words.iter().any(|t| t.path == "body/g0/options/o0/detail" && t.src == "No customer traffic"));
         ui["props"]["answer"] = serde_json::json!("Production");
-        assert_eq!(plain(&ui), "Where should this run?\nProduction");
-        assert_eq!(texts(&ui).into_iter().map(|t| t.path).collect::<Vec<_>>(), ["body/g0/receipt/question", "body/g0/receipt/answer"]);
+        assert_eq!(plain(&ui, fx), "Where should this run?\nProduction");
+        assert_eq!(texts(&ui, fx).into_iter().map(|t| t.path).collect::<Vec<_>>(), ["body/g0/receipt/question", "body/g0/receipt/answer"]);
     }
 }

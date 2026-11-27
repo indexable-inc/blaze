@@ -279,11 +279,11 @@ impl App {
                     Row::RefCard(src) => Some(Words::at("", src.clone(), true)),
                     _ => None,
                 };
-                for Words { src, md, .. } in texts(r).into_iter().chain(card) {
+                for Words { src, md, .. } in texts(r, self.inline_cx()).into_iter().chain(card) {
                     if !md {
                         continue;
                     }
-                    for tag in harness_native_render::markdown::inline(&src).tags {
+                    for tag in self.inline_cx().inline(&src).tags {
                         if let Some((gh, key)) = gh_ref(w, &tag.tag) {
                             if !refs.contains(&gh) {
                                 refs.push(gh.clone());
@@ -439,7 +439,7 @@ impl App {
             if !row.entity().try_cloned::<&Laid>().is_some_and(|l| l.contains(x, y)) {
                 continue;
             }
-            for t in texts(r) {
+            for t in texts(r, self.inline_cx()) {
                 if !t.md || !t.src.contains('<') {
                     continue;
                 }
@@ -450,7 +450,7 @@ impl App {
                     continue;
                 }
                 let text = node.entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).unwrap_or(src);
-                let m: Inline = harness_native_render::markdown::inline(&text);
+                let m: Inline = self.inline_cx().inline(&text);
                 let size = node.entity().try_cloned::<&TextStyle>().unwrap_or_default().size;
                 let inset = size * CHIP_INSET_EM;
                 for (index, t) in m.tags.iter().enumerate() {
@@ -638,13 +638,13 @@ impl App {
         if let Some((v, md)) = markdown {
             // std: `blocks` (chat.rs) fills a std `Vec<Row>` until chat.rs's rows move to the app's allocator.
             let mut rows = Vec::new();
-            super::blocks(md, false, &mut rows);
+            super::blocks(md, false, &mut rows, self.inline_cx());
             let mut paint = self.paint.borrow_mut();
             let mut measure = |s: &str, style: &TextStyle, md: bool| paint.width(s, style, md);
             // In the card's type: its body size and line (hn.PeekBody's), a step under its title, for every block's words.
             let body = view::prefab(w, "hn.PeekBody").and_then(|p| p.try_cloned::<&TextStyle>());
             view::for_each_of(v, rows.iter().enumerate().map(|(k, r)| (text_in(alloc, |o| o.str("b").int(k)), r.prefab(), r)), |row, r, _| {
-                super::fill_row(row, r, &super::RowCtx::NOWHERE, &mut measure);
+                super::fill_row(row, r, &super::RowCtx::nowhere(self.inline_cx()), &mut measure);
                 if let Some(b) = body {
                     card_type(row.entity(), b);
                 }
