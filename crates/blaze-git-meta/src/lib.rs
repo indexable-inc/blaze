@@ -185,13 +185,7 @@ pub fn avatar_cache_key_hex(email: &str) -> [u8; 16] {
         .bytes()
         .fold(blaze_hash::Fnv1a64::new(), |h, b| h.byte(b.to_ascii_lowercase()))
         .get();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 16];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let shift = (15 - i) * 4;
-        *slot = HEX[((h >> shift) & 0xf) as usize];
-    }
-    out
+    blaze_hex::encode_u64(h)
 }
 
 /// Format [`avatar_cache_key_hex`] as an explicit-allocator [`AString`].
