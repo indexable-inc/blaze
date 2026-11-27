@@ -645,7 +645,7 @@ mod tests {
             host.ttys[1] = Tty::Terminal(Some(Size { cols: 100, rows: 24 }));
         }).expect("sim host");
         let err = tty.need_err().expect("err");
-        let vars =bstd::env::Vars::from_pairs_in(&[("TERM", "dumb")], blaze_own::testing::heap().alloc());
+        let vars = bstd::env::Vars::from_pairs_in(&[("TERM", "dumb")], blaze_own::testing::heap().shared());
         let whole = Env::from_vars(vars);
         let home = bstd::env::VarName::new("HOME").expect("a name");
         let narrowed = whole.only(core::slice::from_ref(&home));

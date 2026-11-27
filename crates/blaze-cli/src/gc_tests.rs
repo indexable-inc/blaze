@@ -708,7 +708,7 @@ fn unlimited_budget_preserves_unexpired_build_script_files() {
 /// cause removed (the variable allowed again), the same read answers its value.
 #[test]
 fn a_variable_the_env_may_not_read_is_an_error_never_unset() {
-    let vars = bstd::env::Vars::from_pairs_in(&[(super::ENV_MAX_GB, "3")], blaze_own::testing::heap().alloc());
+    let vars = bstd::env::Vars::from_pairs_in(&[(super::ENV_MAX_GB, "3")], blaze_own::testing::heap().shared());
     let whole = bstd::env::Env::from_vars(vars);
     assert_eq!(super::budget_from_env(Some(&whole)).expect("an allowed read"), Some(3 << 30));
     assert_eq!(super::budget_from_env(None).expect("no grant"), None);

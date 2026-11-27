@@ -656,7 +656,7 @@ mod tests {
     /// taken as unset: `HOME` is not "no home", `BLAZE_NO_TELEMETRY` is not "telemetry on".
     #[test]
     fn a_run_variable_the_env_may_not_read_is_an_error_not_unset() {
-        let vars = bstd::env::Vars::from_pairs_in(&[("HOME", "/h"), ("BLAZE_NO_TELEMETRY", "1")], blaze_own::testing::heap().alloc());
+        let vars = bstd::env::Vars::from_pairs_in(&[("HOME", "/h"), ("BLAZE_NO_TELEMETRY", "1")], blaze_own::testing::heap().shared());
         let whole = bstd::env::Env::from_vars(vars);
         let path = VarName::new("PATH").expect("a name");
         let narrowed = whole.only(core::slice::from_ref(&path));

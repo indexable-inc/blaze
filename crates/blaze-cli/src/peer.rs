@@ -2441,7 +2441,7 @@ mod tests {
                 .must_overlap("blaze-peer-ka-server", TASK_FRAME, move |_| -> Result<Served, PeerError> {
                     let peer_io: Io = bstd::test::native("/tmp".as_ref()).expect("peer native world");
                     let peer_workers = NonZeroU32::new(4).expect("four peer workers");
-                    peer_io.with_test_workers(peer_workers, |peer_cx| -> Result<(), PeerError> {
+                    peer_io.with_test_workers(peer_workers, |peer_cx| -> Result<Served, PeerError> {
                         let peer_fs = peer_io.need_fs().expect("peer fs");
                         let peer_net = peer_io.need_net().expect("peer net");
                         let peer_clock = peer_io.need_clock().expect("peer clock");
@@ -2521,8 +2521,11 @@ mod tests {
             client.finish(cx, &clock);
 
             stop.store(true, Ordering::Relaxed);
-            let _ = peer_task.join(cx);
+            let served = peer_task.join(cx).expect("the keep-alive peer server ends without a failure");
             let _ = scope.join(cx);
+            // All three GETs were answered 200 on one connection: no 503 of either kind.
+            assert_eq!(served.unserved, 0, "{served}");
+            assert_eq!(served.turned_away, 0, "{served}");
             let encodes = encodes_rx.recv_timeout(Duration::from_secs(5)).expect("encode count");
             assert_eq!(encodes, 2, "Bzs1Cache must compress each RawBlps segment once (3 GETs -> 2 encodes, got {encodes})");
 

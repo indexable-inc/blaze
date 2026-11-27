@@ -1080,7 +1080,11 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             };
             let from = from.as_bytes();
             let found = last.windows(from.len()).position(|w| w == from).ok_or(LoopError::SummaryShape)?;
-            last.splice(found..found + from.len(), to.bytes()).for_each(drop);
+            // `from` replaced by `to` in place: the tail after it kept, the two joined around `to`.
+            let tail = last.split_off(found + from.len());
+            last.truncate(found);
+            last.extend_from_slice(to.as_bytes());
+            last.extend_from_slice(tail.as_slice());
             // Drop the line's end ("}\n" in JSON, "\n" in text) and close it with the reason.
             let keep = last.len() - if json { 2 } else { 1 };
             last.truncate(keep);

@@ -830,7 +830,21 @@ fn edge_at<'l, R>(
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
     };
     let terminal = out.is_terminal();
-    let caps = blaze_report::frame::detect(&var, terminal, out.size().map(|size| size.cols), flags.color);
+    // `detect` reads its variables through an infallible lookup; a refused read is kept (the
+    // first one) and returned once it is done, never read as unset.
+    let refused: core::cell::Cell<Option<CliError>> = core::cell::Cell::new(None);
+    let terminal_var = |name: &str| match var(name) {
+        Ok(value) => value,
+        Err(why) => {
+            let first = refused.take();
+            refused.set(Some(first.unwrap_or(why)));
+            None
+        }
+    };
+    let caps = blaze_report::frame::detect(&terminal_var, terminal, out.size().map(|size| size.cols), flags.color);
+    if let Some(why) = refused.into_inner() {
+        return Err(why);
+    }
     let view = blaze_report::frame::plain::view(flags.view, terminal);
     // The checkout's root as its edge resolved it (`Served::at_edge`), never `PWD` (rule 75):
     // a finding's link is this root joined with its checkout-relative path. A simulated world
