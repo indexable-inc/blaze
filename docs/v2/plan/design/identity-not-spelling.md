@@ -60,64 +60,19 @@ Rules 21 (keys-cover-every-input), 55 (own-the-language) and 75 (nothing-ambient
 
 ## Counts (rg approximation, before the lint has run on the tree)
 
-path_by_spelling, 922 sites:
-
-| crate | sites |
+| lint | sites by crate |
 |---|---|
-| ladder | 244 |
-| scope | 125 |
-| body | 109 (its text format) |
-| solve | 102 (its test DSL) |
-| proc-macro | 98 |
-| lint | 78 |
-| expand | 67 |
-| lower | 39 |
-| export | 20 |
-| lir | 18 |
-| build | 13 |
-| typeck | 5 |
-| emit | 2 |
-| body-build | 2 |
-| borrow, flow-lower, body-drops/eval/flow/lower | 0 |
+| path_by_spelling (922; 721 tables, most language-defined) | ladder 244, scope 125, body 109 (text format), solve 102 (test DSL), proc-macro 98, lint 78, expand 67, lower 39, export 20, lir 18, build 13, typeck 5, emit 2, body-build 2; the rest 0 |
+| host_target_fact (406, `cfg!` + `#[cfg]`) | emit 206, proc-macro 94, ladder 59, scope 31, build 9, cli engine 4, solve 2, lir 1 |
+| capability_shadowed | raw upper bounds only, 964 (ladder) to 1 (body-drops): the lint's `write` gives the count |
 
-Of those, 721 are tables, and most of the tables are language-defined.
-
-A sample of 40 sites, classified:
-
-| class | sites |
-|---|---|
-| a real identity bug | 5 |
-| a spelling the language defines | 17 |
-| diagnostic wording | 3 |
-| other | 15 |
-
-The five bugs:
-- `blaze-lower/src/machine.rs:3540` (`format_args_nl`);
-- `blaze-scope/src/resolve.rs:3381` and `:4289`, and ladder `body_host.rs:305` (`"std"`);
-- `blaze-scope/src/task/lower.rs:1082` and `blaze-expand/src/attr_value.rs:225`
-  (`"core" | "std" | "alloc"`);
-- `blaze-expand/src/derive.rs:112`.
-
-host_target_fact, 406 sites (`cfg!` + `#[cfg]`):
-
-| crate | sites |
-|---|---|
-| emit | 206 |
-| proc-macro | 94 |
-| ladder | 59 |
-| scope | 31 |
-| build | 9 |
-| cli engine | 4 |
-| solve | 2 |
-| lir | 1 |
-
-Most of these are tests or host glue. The program facts among them:
-- emit `sota/mod.rs:193`, which picks the tail-call rule;
-- lir `simplify/memssa.rs:2465` (endian);
-- cli `engine_export.rs:3378` (Mach-O re-signing).
-
-capability_shadowed's raw upper bounds run from 964 in ladder to 1 in body-drops. The rule
-has to run before there is a real count.
+Forty path_by_spelling sites sampled: 5 real identity bugs, 17 language-defined spellings, 3
+diagnostic wording, 15 other. The bugs: `blaze-lower/src/machine.rs:3540` (`format_args_nl`);
+`blaze-scope/src/resolve.rs:3381` and `:4289`, ladder `body_host.rs:305` (`"std"`);
+`blaze-scope/src/task/lower.rs:1082`, `blaze-expand/src/attr_value.rs:225` (`"core" | "std"`);
+`blaze-expand/src/derive.rs:112`. Most host_target_fact sites are tests or host glue; the
+program facts are emit `sota/mod.rs:193` (the tail-call rule), lir `simplify/memssa.rs:2465`
+(endian) and cli `engine_export.rs:3378` (Mach-O re-signing).
 
 ## Host facts: threading the `Machine`
 
