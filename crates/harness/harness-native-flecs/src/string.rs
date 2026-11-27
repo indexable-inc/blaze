@@ -3,7 +3,8 @@
 //! flecs reflects a `char*` on its own allocator as its `string` type, and every script write frees the old words and copies the
 //! new. [`ScriptString`] is that `char*`: its clone copies, its drop frees, both on flecs's allocator, which is the one the
 //! lifecycle hooks flecs derives for a struct holding one use too, so a value is as safe in a component as out of it. Read it with
-//! [`ScriptString::as_str`], and keep a copy as a `String` to hold the words past a change to the world.
+//! [`ScriptString::as_str`], and keep a copy (a `blaze_own::String` in the caller's allocator) to hold the words past a change to
+//! the world.
 use core::ffi::{CStr, c_char};
 use core::fmt;
 use hyperion_ecs::sys;
@@ -62,10 +63,35 @@ impl Drop for ScriptString {
     }
 }
 
+/// The words copied straight onto flecs's allocator with a NUL after them; a NUL inside the words is left out (a C string
+/// cannot hold one). Null, as for [`dup`], before a world has set the allocator up or when it refuses.
 impl From<&str> for ScriptString {
     fn from(words: &str) -> Self {
-        let c = std::ffi::CString::new(words.replace('\0', "")).unwrap_or_default();
-        Self(dup(c.as_ptr()))
+        let kept = words.bytes().filter(|b| *b != 0).count();
+        let Ok(size) = i32::try_from(kept + 1) else { return Self::default() };
+        // SAFETY: `malloc_` is flecs's allocator, set when the first world starts, and is read by value.
+        let Some(malloc) = (unsafe { sys::ecs_os_api.malloc_ }) else { return Self::default() };
+        // SAFETY: a request of `kept + 1` bytes, which fits flecs's size type (checked above).
+        let p = unsafe { malloc(size) }.cast::<u8>();
+        if p.is_null() {
+            return Self::default();
+        }
+        let mut at = 0;
+        for b in words.bytes().filter(|b| *b != 0) {
+            // SAFETY: `at < kept`, inside the `kept + 1` bytes just allocated.
+            unsafe { p.add(at).write(b) };
+            at += 1;
+        }
+        // SAFETY: `at == kept`, the last of the allocated bytes.
+        unsafe { p.add(at).write(0) };
+        Self(p.cast())
+    }
+}
+
+/// The words, as [`ScriptString::as_str`] reads them.
+impl blaze_text::Show for ScriptString {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        out.put_str(self.as_str());
     }
 }
 
@@ -75,6 +101,7 @@ impl PartialEq for ScriptString {
     }
 }
 
+/// Kept: every component holding words derives `Debug` outside this crate (harness-native, the ui crates), which needs it.
 impl fmt::Debug for ScriptString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_str(), f)
