@@ -23,6 +23,7 @@ use std::alloc::Allocator;
 use blaze_core::Driver;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
+use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
 use blaze_keyed::store::{Holder, Put, StoreError, TwoValues};
 use blaze_mem::Kept;
@@ -40,6 +41,8 @@ const CHUNK_BLOCKS: usize = 1 << 16;
 
 /// Why a [`Lent`] refused, by name (rule 19).
 #[derive(Clone, Debug)]
+// An error of this type is propagated, matched by variant, or given to bstd::error::ignored (errors-must-be-handled.md).
+#[blaze::must_handle]
 pub enum LentError {
     /// The plain store stopped while `doing`: its own typed error.
     Store { doing: &'static str, why: StoreError },
@@ -1392,7 +1395,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         while let Some(chunk) = inner.chunks.pop() {
             if chunk.capacity() > 0 {
-                let bytes = u64::try_from(chunk.len()).unwrap_or(u64::MAX).saturating_mul(16);
+                let bytes = chunk.len().widen_to::<u64>().saturating_mul(16);
                 inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(bytes);
                 inner.counts.freed_chunks = inner.counts.freed_chunks.saturating_add(1);
                 reclaimed += 1;
