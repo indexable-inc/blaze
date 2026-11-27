@@ -172,18 +172,27 @@ fn argument_fns(buckets: Option<&super::buckets::Buckets>, shape: blaze_typeck::
     (Some(first), 1 + fns.filter(|&k| k != first).count())
 }
 
-/// Every `format_args!` of `body` whose template could be made, by expression, sorted.
-pub(crate) fn templates(body: &Body<'_>) -> Vec<(ExprId, Template), Global> {
+/// A `format_args!` whose lowering's rows the view does not hold: a malformed lowering, never
+/// a template "not made" (the module doc's refusals are of what the text writes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TemplateUnread {
+    pub expr: ExprId,
+    pub what: &'static str,
+}
+
+/// Every `format_args!` of `body` whose template could be made, by expression, sorted; `Err`
+/// for the first whose lowering's rows could not be read.
+pub(crate) fn templates(body: &Body<'_>) -> Result<Vec<(ExprId, Template), Global>, TemplateUnread> {
     let view = body.lowered.view();
     let mut out = Vec::new_in(Global);
     for (e, x) in body.typeck.exprs.iter().enumerate() {
         let blaze_typeck::Expr::FormatArgs { .. } = x else { continue };
         let id = ExprId(e as u32);
-        if let Some(t) = template(&view, id) {
+        if let Some(t) = template(&view, id)? {
             out.push((id, t));
         }
     }
-    out
+    Ok(out)
 }
 
 /// A piece before its text is placed: a range of the joined text, or a placeholder.
@@ -192,18 +201,26 @@ enum Part {
     Arg(usize, usize),
 }
 
-fn template(view: &View<'_>, id: ExprId) -> Option<Template> {
-    let LExpr::FormatArgs { row } = view.expr(id).ok()? else { return None };
-    let f = view.format_args(view.row(row).ok()?).ok()?;
-    let source = view.text_at(f.template).ok()?;
-    let raw = is_raw(view.text_at(view.expr_range(id).ok()?).ok()?, source)?;
+/// `Ok(None)`: the text is one the module doc refuses (the builder names it); `Err`: a row of
+/// the lowering the view does not hold.
+fn template(view: &View<'_>, id: ExprId) -> Result<Option<Template>, TemplateUnread> {
+    let unread = |what: &'static str| move |_| TemplateUnread { expr: id, what };
+    let LExpr::FormatArgs { row } = view.expr(id).map_err(unread("its expression row"))? else {
+        return Err(TemplateUnread { expr: id, what: "its expression row, which is no `FormatArgs`" });
+    };
+    let f = view.format_args(view.row(row).map_err(unread("its `FormatArgs` row"))?).map_err(unread("its `FormatArgs` row"))?;
+    let source = view.text_at(f.template).map_err(unread("its template's text"))?;
+    let whole = view.text_at(view.expr_range(id).map_err(unread("its range"))?).map_err(unread("its text"))?;
+    let Some(raw) = is_raw(whole, source) else { return Ok(None) };
     let mut text = String::new();
     let mut parts: Vec<Part, Global> = Vec::new_in(Global);
-    for &n in view.rows(f.pieces).ok()? {
-        match view.fmt_piece(n).ok()? {
+    for &n in view.rows(f.pieces).map_err(unread("its pieces"))? {
+        match view.fmt_piece(n).map_err(unread("a piece"))? {
             LPiece::Text(r) => {
                 let start = text.len();
-                push_text(view.text_at(r).ok()?, raw, &mut text)?;
+                if push_text(view.text_at(r).map_err(unread("a piece's text"))?, raw, &mut text).is_none() {
+                    return Ok(None);
+                }
                 if text.len() > start {
                     parts.push(Part::Text(start, text.len()));
                 }
@@ -211,7 +228,9 @@ fn template(view: &View<'_>, id: ExprId) -> Option<Template> {
             LPiece::Arg { spec, .. } => {
                 // The spec's escapes are the template string's, processed the same way.
                 let start = text.len();
-                push_text(view.text_at(spec).ok()?, raw, &mut text)?;
+                if push_text(view.text_at(spec).map_err(unread("a placeholder's spec"))?, raw, &mut text).is_none() {
+                    return Ok(None);
+                }
                 parts.push(Part::Arg(start, text.len()));
             }
         }
@@ -223,23 +242,26 @@ fn template(view: &View<'_>, id: ExprId) -> Option<Template> {
     }
     let text: Box<str, Global> = text.into_boxed_str();
     let mut pieces = Vec::with_capacity_in(parts.len(), Global);
+    // The parts' ranges were cut from `text` above at char boundaries (`push_text` pushes whole
+    // `str`s), so each is in it: an invariant, named if it ever breaks.
+    let cut = TemplateUnread { expr: id, what: "a piece's range in the joined text (an invariant of `template`)" };
     for p in parts.iter() {
         pieces.push(match *p {
             Part::Text(s, e) => {
-                let piece: *const str = text.get(s..e)?;
+                let piece: *const str = text.get(s..e).ok_or(cut)?;
                 // SAFETY: `piece` points into `text`'s heap buffer, which the `Template` made
                 // below owns unchanged for as long as it holds `pieces` (its field doc).
                 FmtPiece::Text(unsafe { &*piece })
             }
             Part::Arg(s, e) => {
-                let spec: *const str = text.get(s..e)?;
+                let spec: *const str = text.get(s..e).ok_or(cut)?;
                 // SAFETY: as for `Text` above: `spec` points into `text`'s heap buffer, which
                 // the `Template` made below owns unchanged for as long as it holds `pieces`.
                 FmtPiece::Arg { spec: unsafe { &*spec } }
             }
         });
     }
-    Some(Template { pieces: pieces.into_boxed_slice(), text })
+    Ok(Some(Template { pieces: pieces.into_boxed_slice(), text }))
 }
 
 /// Whether the template whose contents are `source` is a raw string in `whole`, the

@@ -1871,7 +1871,13 @@ pub struct Unplaced {
 fn literals(body: &Body<'_>, path: &str) -> Result<Literals, Front2Refusal> {
     let view = body.lowered.view();
     let t = &body.typeck;
-    let mut out = Literals { templates: super::fmt_template::templates(body), ..Literals::default() };
+    let templates = super::fmt_template::templates(body).map_err(|u| Front2Refusal::Literal {
+        function: path.into(),
+        what: "a `format_args!` whose lowering's rows (expression, `FormatArgs`, pieces or their text) the view does not hold",
+        // `u.expr` is an index of `t.exprs`, which `expr_ranges` parallels (as below).
+        range: t.expr_ranges[u.expr.0 as usize],
+    })?;
+    let mut out = Literals { templates, ..Literals::default() };
     for (e, x) in t.exprs.iter().enumerate() {
         let tc::Expr::Lit(lit) = x else { continue };
         let id = ExprId(e as u32);
