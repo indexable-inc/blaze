@@ -383,6 +383,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
             input: &stream,
             attr_args: None,
             file: Ok("/workspace/src/lib.rs"),
+            call_path: blaze_expand::CallPath::Written,
         };
         let Ok(Route::Patch(prod)) = route("thiserror_impl", ProcKind::Derive, "Error", &call, Edition::E2021, alloc) else {
             panic!("expected comptime patch expansion for:\n{src}");
