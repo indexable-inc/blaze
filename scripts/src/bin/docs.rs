@@ -48,7 +48,8 @@
 //! Where this differs from the Python, on purpose: a heading's anchor keeps a character when
 //! Rust's `char::is_alphanumeric` holds or it is in the combining-mark blocks of `mark`, where
 //! Python asked `str.isalnum` and the Unicode category M; no heading of docs/ tells them apart.
-//! The words after "the input is not JSON:" are serde_json's, not Python's.
+//! The words after "the input is not JSON:" are blaze-json's (what, line and column), not
+//! Python's; a key given twice is refused, where Python kept the last.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -743,21 +744,21 @@ fn allowed_after(files: &[String], listed: &[String]) -> String {
 /// `python`'s input, `{"left": N}`: a field it does not have is refused.
 // when bstd::data is released: derive by reflection.
 fn left(text: &str) -> i64 {
-    let value: Value = match blaze_script::json::from_str(text) {
+    let value: Value = match blaze_script::json::parse(text) {
         Ok(value) => value,
         Err(e) => fail(SAYS, &format!("the input is not JSON: {e}")),
     };
-    let Value::Object(fields) = &value else {
+    let Value::Map(fields) = &value else {
         fail(SAYS, &format!("the input is a JSON object, not {}", dumps(&value)))
     };
-    let unknown: BTreeSet<&str> = fields.keys().map(String::as_str).filter(|key| *key != "left").collect();
+    let unknown: BTreeSet<&str> = fields.iter().map(|(key, _)| key).filter(|key| *key != "left").collect();
     if !unknown.is_empty() {
         let unknown: Vec<&str> = unknown.into_iter().collect();
         fail(SAYS, &format!("no field {} (the fields are left)", unknown.join(", ")));
     }
     match fields.get("left") {
         None => fail(SAYS, "field left is required"),
-        Some(Value::Number(n)) if n.is_i64() => n.as_i64().unwrap_or(0),
+        Some(Value::Int(n)) if n.as_i64().is_some() => n.as_i64().unwrap_or(0),
         Some(other) => fail(SAYS, &format!("left is a int, not {}", dumps(other))),
     }
 }
