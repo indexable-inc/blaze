@@ -2,8 +2,20 @@
 //! runs all active scope drops BEFORE transferring control, reuses incoming caller-owned
 //! `Pass::Ref` parameter buffers for outgoing `Pass::Ref` arguments (e.g. `evm2::interpreter::dispatch`'s
 //! `RawStack<'_>`), and emits real `Op::TailCall` / `Op::TailCallIndirect` for O(1) stack execution.
-//! Falls back cleanly to a normal call + return when tail-call-ineligible (e.g. coroutines,
-//! `byval`, stacked arguments, unmatched `Pass::Ref` arguments, or return-value adjustments).
+//!
+//! A `become` that cannot be a real tail call is refused by name ([`BuildError::Become`] with a
+//! [`BecomeRefusal`]), never built as a call and a return: that would drop the caller's locals
+//! after the callee runs and grow the stack on every recursive `become`.
+//!
+//! Taken as tail calls: a direct fn item (not a tuple constructor, not `"rust-call"`, not an
+//! intrinsic, not dispatched through a vtable), a fn pointer not of `"rust-call"`, and a method
+//! resolved to an instance (not `"rust-call"`, not through a vtable), outside a coroutine, with
+//! no adjustment on the operand or the call, within 16 parentheses; then the ABI must let the
+//! callee reuse the caller's frame (no C-variadic callee, no argument in stack memory, no
+//! `byval` parameter, every argument in registers, the same return lowering and hidden result
+//! pointer, a caller buffer for every by-reference argument). blaze-body-lower and
+//! blaze-body-build refuse the same shapes and ABI reasons, except that the body path builds an
+//! intrinsic in place, a vtable method and a `"rust-call"` fn item as tail calls.
 
 use core::alloc::Allocator;
 
@@ -13,33 +25,41 @@ use blaze_lir::{Flags, Ty, Value};
 use blaze_own::Vec;
 use blaze_typeck::{CtorKind, Def, Expr, ExprId, PNode};
 
-use super::{Callee, Pass, Repr, Task, TrapKind, V, Walk, malformed, pointer_abi, unsupported};
-use crate::{Abi, BuildError, Instance};
+use super::{Callee, Pass, Repr, Task, V, Walk, malformed, pointer_abi, unsupported};
+use crate::{Abi, BecomeRefusal, BuildError, Instance};
+
+/// Most parentheses `become` looks through for its call.
+const MOST_BECOME_PARENS: u32 = 16;
 
 impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// Evaluates `become value` (RFC 3407 explicit tail call): schedules `Task::BecomeCall` for
-    /// direct fn, fn pointer, and concrete method calls when outside a coroutine and with no
-    /// return-value adjustments; otherwise falls back cleanly to a normal call + return.
+    /// the shapes the module doc lists, and refuses every other by name at `value`.
     pub(super) fn eval_become(&mut self, value: ExprId) -> Result<(), BuildError> {
-        let mut call_e = value;
-        for _ in 0..16 {
-            if let Expr::Paren(inner) = self.expr(call_e)? {
-                call_e = inner;
-            } else {
-                break;
-            }
+        let refuse = |why| Err(BuildError::Become { expr: value, why });
+        if self.co.is_some() {
+            return refuse(BecomeRefusal::Coroutine);
         }
-        if self.co.is_some() || !self.adjust_rows(value).is_empty() || !self.adjust_rows(call_e).is_empty() {
-            self.work.push(Task::Return(true));
-            self.work.push(Task::Eval(value));
-            return Ok(());
+        let mut call_e = value;
+        let mut parens = 0u32;
+        while let Expr::Paren(inner) = self.expr(call_e)? {
+            if parens == MOST_BECOME_PARENS {
+                return refuse(BecomeRefusal::Parens);
+            }
+            parens += 1;
+            call_e = inner;
+        }
+        if !self.adjust_rows(value).is_empty() || !self.adjust_rows(call_e).is_empty() {
+            return refuse(BecomeRefusal::Adjusted);
         }
         match self.expr(call_e)? {
             Expr::Call { callee, args } => {
                 let list = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
                 let t = self.adjusted_ty(callee)?;
                 match self.node_at(callee, t)? {
-                    PNode::FnPtr(_, header) if pointer_abi(header.abi) != Some(Abi::RustCall) => {
+                    PNode::FnPtr(_, header) => {
+                        if pointer_abi(header.abi) == Some(Abi::RustCall) {
+                            return refuse(BecomeRefusal::RustCall);
+                        }
                         self.work.push(Task::BecomeCall(call_e));
                         for &a in list.iter().rev() {
                             if let Repr::Agg(_) = self.adjusted_repr(a)? {
@@ -48,14 +68,21 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                             self.work.push(Task::Eval(a));
                         }
                         self.work.push(Task::Eval(callee));
-                        return Ok(());
+                        Ok(())
                     }
-                    PNode::FnDef(item, fn_args)
-                        if !matches!(self.expr_def(callee), Some(Def::Ctor { kind: CtorKind::Tuple, .. }))
-                            && self.adts.abi(item) != Some(Abi::RustCall)
-                            && self.adts.intrinsic(item).is_none()
-                            && self.dyn_slot(call_e, Instance { item, args: fn_args })?.is_none() =>
-                    {
+                    PNode::FnDef(item, fn_args) => {
+                        if matches!(self.expr_def(callee), Some(Def::Ctor { kind: CtorKind::Tuple, .. })) {
+                            return refuse(BecomeRefusal::Ctor);
+                        }
+                        if self.adts.abi(item) == Some(Abi::RustCall) {
+                            return refuse(BecomeRefusal::RustCall);
+                        }
+                        if self.adts.intrinsic(item).is_some() {
+                            return refuse(BecomeRefusal::Intrinsic);
+                        }
+                        if self.dyn_slot(call_e, Instance { item, args: fn_args })?.is_some() {
+                            return refuse(BecomeRefusal::DynMethod);
+                        }
                         let listed = self.legacy_listed(callee, item, list.len())?;
                         self.work.push(Task::BecomeCall(call_e));
                         for (k, &a) in list.iter().enumerate().rev() {
@@ -69,38 +96,39 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         }
                         self.work.push(Task::Discard);
                         self.work.push(Task::Eval(callee));
-                        return Ok(());
+                        Ok(())
                     }
-                    _ => {}
+                    _ => refuse(BecomeRefusal::CalleeNotFn),
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
                 let instance = self.method_callee(call_e)?;
-                if self.adts.abi(instance.item) != Some(Abi::RustCall) && self.dyn_slot(call_e, instance)?.is_none() {
-                    let list = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
-                    self.work.push(Task::BecomeCall(call_e));
-                    for &a in list.iter().rev() {
-                        if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                            self.work.push(Task::ArgCopy(a));
-                        }
-                        self.work.push(Task::Eval(a));
-                    }
-                    if let Repr::Agg(_) = self.adjusted_repr(receiver)? {
-                        self.work.push(Task::ArgCopy(receiver));
-                    }
-                    self.work.push(Task::Eval(receiver));
-                    return Ok(());
+                if self.adts.abi(instance.item) == Some(Abi::RustCall) {
+                    return refuse(BecomeRefusal::RustCall);
                 }
+                if self.dyn_slot(call_e, instance)?.is_some() {
+                    return refuse(BecomeRefusal::DynMethod);
+                }
+                let list = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
+                self.work.push(Task::BecomeCall(call_e));
+                for &a in list.iter().rev() {
+                    if let Repr::Agg(_) = self.adjusted_repr(a)? {
+                        self.work.push(Task::ArgCopy(a));
+                    }
+                    self.work.push(Task::Eval(a));
+                }
+                if let Repr::Agg(_) = self.adjusted_repr(receiver)? {
+                    self.work.push(Task::ArgCopy(receiver));
+                }
+                self.work.push(Task::Eval(receiver));
+                Ok(())
             }
-            _ => {}
+            _ => refuse(BecomeRefusal::NotACall),
         }
-        self.work.push(Task::Return(true));
-        self.work.push(Task::Eval(value));
-        Ok(())
     }
 
     /// Completes `Task::BecomeCall(e)` by resolving the callee and arguments and emitting a real
-    /// `Op::TailCall` / `Op::TailCallIndirect` (or falling back to a normal call + return).
+    /// `Op::TailCall` / `Op::TailCallIndirect`, or refusing by name ([`Self::emit_tail_call`]).
     pub(super) fn become_call(&mut self, e: ExprId) -> Result<(), BuildError> {
         let mut list = Vec::new_in(self.alloc);
         let (is_ptr, abi, instance_opt, declared) = match self.expr(e)? {
@@ -177,15 +205,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let rrepr = self.repr_at(e, ty)?;
         let rpass = self.pass(g, rrepr, abi, item_opt)?;
 
-        let (lir_callee, callee_nounwind) = if is_ptr {
+        let lir_callee = if is_ptr {
             let at = self.vals.len().checked_sub(reprs.len() + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
             let p = self.remove_val(at);
             let p = self.scalar(p, Ty::PTR)?;
-            (Callee::Pointer(p), false)
+            Callee::Pointer(p)
         } else {
             let instance = instance_opt.ok_or(malformed("a direct `become` call without an instance"))?;
             let loc = self.caller_arg(Some(e), instance)?;
-            let nounwind = self.adts.nounwind(instance.item) == Some(true);
             let place = self.ref_place(instance);
             let reference = self.b.reference(RefKind::Func, place);
             if let Some(loc) = loc {
@@ -196,15 +223,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 passes.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
                 self.push_val(V::Scalar(loc), None);
             }
-            (Callee::Direct(reference), nounwind)
+            Callee::Direct(reference)
         };
 
-        self.emit_tail_call(e, lir_callee, &reprs, &passes, declared, callee_nounwind, rrepr, rpass)
+        self.emit_tail_call(e, lir_callee, &reprs, &passes, declared, rpass)
     }
 
-    /// Emits `Op::TailCall` / `Op::TailCallIndirect` when tail-call-eligible, or falls back
-    /// cleanly to a normal call + return.
-    #[expect(clippy::too_many_arguments, reason = "call site, callee, argument reprs/passes, variadic/nounwind flags, and return repr/pass")]
+    /// Emits `Op::TailCall` / `Op::TailCallIndirect`, or refuses `become` call `e` by the first
+    /// ABI reason the callee cannot reuse the caller's frame ([`BecomeRefusal`]).
     fn emit_tail_call(
         &mut self,
         e: ExprId,
@@ -212,96 +238,79 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         reprs: &[Repr],
         passes: &[Pass],
         declared: Option<usize>,
-        callee_nounwind: bool,
-        rrepr: Repr,
         rpass: Pass,
     ) -> Result<(), BuildError> {
-        let mut can_tail = declared.is_none()
-            && self.co.is_none()
-            && !passes.iter().any(|p| matches!(p, Pass::Memory { .. }));
-
-        let sig_pair = can_tail.then(|| self.sig_of(passes, rpass));
-        if let Some((params, rets)) = sig_pair.as_ref() {
-            let (_, own_rets) = self.sig_of(&[], self.ret_pass);
-            let need_sret = matches!(rpass, Pass::Ref | Pass::Memory { .. });
-            let have_sret = matches!(self.ret_pass, Pass::Ref | Pass::Memory { .. }) && self.sret.is_some();
-            if rets.as_slice() != own_rets.as_slice() || need_sret != have_sret {
-                can_tail = false;
+        let refuse = |why| Err(BuildError::Become { expr: e, why });
+        if declared.is_some() {
+            return refuse(BecomeRefusal::CVariadic);
+        }
+        if self.co.is_some() {
+            return refuse(BecomeRefusal::Coroutine);
+        }
+        if passes.iter().any(|p| matches!(p, Pass::Memory { .. })) {
+            return refuse(BecomeRefusal::MemoryArg);
+        }
+        let (params, rets) = self.sig_of(passes, rpass);
+        let (_, own_rets) = self.sig_of(&[], self.ret_pass);
+        if rets.as_slice() != own_rets.as_slice() {
+            return refuse(BecomeRefusal::ReturnDiffers);
+        }
+        let need_sret = matches!(rpass, Pass::Ref | Pass::Memory { .. });
+        let have_sret = matches!(self.ret_pass, Pass::Ref | Pass::Memory { .. }) && self.sret.is_some();
+        if need_sret != have_sret {
+            return refuse(BecomeRefusal::SretDiffers);
+        }
+        let max_gpr = if cfg!(target_arch = "x86_64") { 6u32 } else { 8u32 };
+        let mut gpr = 0u32;
+        let mut fpr = 0u32;
+        for p in params.iter() {
+            if p.kind == ParamKind::Byval {
+                return refuse(BecomeRefusal::Byval);
             }
-            if can_tail {
-                let max_gpr = if cfg!(target_arch = "x86_64") { 6u32 } else { 8u32 };
-                let mut gpr = 0u32;
-                let mut fpr = 0u32;
-                for p in params.iter() {
-                    if p.kind == ParamKind::Byval {
-                        can_tail = false;
-                        break;
-                    }
-                    if p.kind == ParamKind::Sret {
-                        if cfg!(target_arch = "x86_64") {
-                            gpr += 1;
-                        }
-                        continue;
-                    }
-                    if p.ty.is_float() {
-                        fpr += 1;
-                    } else if p.ty == Ty::I128 {
-                        if !cfg!(target_arch = "x86_64") {
-                            gpr = (gpr + 1) & !1;
-                        }
-                        gpr += 2;
-                    } else {
-                        gpr += 1;
-                    }
+            if p.kind == ParamKind::Sret {
+                if cfg!(target_arch = "x86_64") {
+                    gpr += 1;
                 }
-                if gpr > max_gpr || fpr > 8 {
-                    can_tail = false;
-                }
+                continue;
             }
+            if p.ty.is_float() {
+                fpr += 1;
+            } else if p.ty == Ty::I128 {
+                if !cfg!(target_arch = "x86_64") {
+                    gpr = (gpr + 1) & !1;
+                }
+                gpr += 2;
+            } else {
+                gpr += 1;
+            }
+        }
+        if gpr > max_gpr || fpr > 8 {
+            return refuse(BecomeRefusal::Registers { gpr, fpr });
         }
         let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(passes.len(), self.alloc);
-        if can_tail {
-            let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);
-            for _ in 0..self.ref_params.len() {
-                used.push(false);
-            }
-            for (&p, &repr) in passes.iter().zip(reprs.iter()) {
-                if p == Pass::Ref {
-                    let (need_size, need_align) = self.size_align(repr);
-                    let mut chosen = None;
-                    for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(self.ref_params.iter()) {
-                        if !*used_slot && in_size >= need_size && in_align >= need_align {
-                            *used_slot = true;
-                            chosen = Some(ptr);
-                            break;
-                        }
-                    }
-                    if chosen.is_none() {
-                        can_tail = false;
+        let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);
+        for _ in 0..self.ref_params.len() {
+            used.push(false);
+        }
+        for (&p, &repr) in passes.iter().zip(reprs.iter()) {
+            if p == Pass::Ref {
+                let (need_size, need_align) = self.size_align(repr);
+                let mut chosen = None;
+                for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(self.ref_params.iter()) {
+                    if !*used_slot && in_size >= need_size && in_align >= need_align {
+                        *used_slot = true;
+                        chosen = Some(ptr);
                         break;
                     }
-                    ref_match.push(chosen);
-                } else {
-                    ref_match.push(None);
                 }
+                if chosen.is_none() {
+                    return refuse(BecomeRefusal::RefArgUnmatched);
+                }
+                ref_match.push(chosen);
+            } else {
+                ref_match.push(None);
             }
         }
-
-        let Some((params, rets)) = sig_pair.filter(|_| can_tail) else {
-            self.emit_call_from(callee, reprs, passes, declared, callee_nounwind, rrepr, rpass)?;
-            if let PNode::Never = self.node_at(e, self.expr_ty(e)?)? {
-                self.pop_val();
-                self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));
-                self.dead_block();
-                self.push_val(V::None, None);
-                return Ok(());
-            }
-            let v = self.pop()?;
-            self.ret_value(v)?;
-            self.dead_block();
-            self.push_val(V::None, None);
-            return Ok(());
-        };
 
         let n = reprs.len();
         let base = self.vals.len().checked_sub(n).ok_or(malformed("a `become` call's arguments missing from the value stack (a build bug)"))?;

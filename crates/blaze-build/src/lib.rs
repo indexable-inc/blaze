@@ -1074,6 +1074,79 @@ pub enum BuildError {
     /// named `found`, not the declared field's name (walk.rs `decl_field`): the rows are not in
     /// declaration order, so no offset is read by index. This crate's bug, named.
     FieldOrder { ty: blaze_typeck::PNode, field: u32, found: blaze_typeck::Name },
+    /// `become` at `expr` (RFC 3407 explicit tail call) cannot be a real tail call here, named
+    /// by `why` (walk/tail_call.rs). Never built as a call and a return instead: that keeps
+    /// the caller's frame across the call (its locals dropped after the callee runs, recursion
+    /// growing the stack).
+    Become { expr: ExprId, why: BecomeRefusal },
+}
+
+/// Why a `become` (RFC 3407 explicit tail call) is not built as a real tail call: the walk's
+/// [`BuildError::Become`] and blaze-body-build's, one list so both builders name a refusal
+/// the same way. The shapes are the walk's (`eval_become`; blaze-body-lower refuses its own
+/// before a body is made); the ABI reasons are both builders' eligibility checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BecomeRefusal {
+    /// The operand is no call, after its parentheses.
+    NotACall,
+    /// More than 16 parentheses around the call.
+    Parens,
+    /// The operand or the call has an adjustment (a deref, an autoref, a coercion) on its value.
+    Adjusted,
+    /// The callee is a tuple struct or variant constructor.
+    Ctor,
+    /// The callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`).
+    CalleeNotFn,
+    /// The callee is of the `"rust-call"` ABI (its tuple is spread, not passed).
+    RustCall,
+    /// The callee is an intrinsic, built in place rather than called.
+    Intrinsic,
+    /// The callee is a method called through a trait object's vtable.
+    DynMethod,
+    /// The `become` is in a coroutine (`async`) body, whose frame is its state.
+    Coroutine,
+    /// The callee is C-variadic.
+    CVariadic,
+    /// An argument is passed in memory on the stack (`Pass::Memory`).
+    MemoryArg,
+    /// A parameter of the callee's signature is `byval`.
+    Byval,
+    /// The arguments need more registers than the target passes in (`gpr` general, `fpr`
+    /// floating point), so some would go on the caller's stack.
+    Registers { gpr: u32, fpr: u32 },
+    /// The callee returns its value another way than the caller does.
+    ReturnDiffers,
+    /// One of the caller and the callee returns through a hidden result pointer and the other
+    /// does not, or the caller has no such pointer to hand on.
+    SretDiffers,
+    /// An argument passed by reference (`Pass::Ref`) has no parameter buffer of the caller's
+    /// large and aligned enough to carry it.
+    RefArgUnmatched,
+}
+
+impl fmt::Display for BecomeRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BecomeRefusal::NotACall => f.write_str("its operand is not a call"),
+            BecomeRefusal::Parens => f.write_str("its call is inside more than 16 parentheses"),
+            BecomeRefusal::Adjusted => f.write_str("its operand or call has an adjustment on its value"),
+            BecomeRefusal::Ctor => f.write_str("its callee is a tuple struct or variant constructor"),
+            BecomeRefusal::CalleeNotFn => f.write_str("its callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`)"),
+            BecomeRefusal::RustCall => f.write_str("its callee is of the \"rust-call\" ABI"),
+            BecomeRefusal::Intrinsic => f.write_str("its callee is an intrinsic"),
+            BecomeRefusal::DynMethod => f.write_str("its callee is a method called through a vtable"),
+            BecomeRefusal::Coroutine => f.write_str("it is in a coroutine (`async`) body"),
+            BecomeRefusal::CVariadic => f.write_str("its callee is C-variadic"),
+            BecomeRefusal::MemoryArg => f.write_str("an argument is passed in memory on the stack"),
+            BecomeRefusal::Byval => f.write_str("a parameter of its callee is `byval`"),
+            BecomeRefusal::Registers { gpr, fpr } => {
+                write!(f, "its arguments need {gpr} general and {fpr} floating-point registers, more than the target passes in")
+            }
+            BecomeRefusal::ReturnDiffers => f.write_str("its callee returns its value another way than the caller"),
+            BecomeRefusal::SretDiffers => f.write_str("only one of the caller and its callee returns through a hidden result pointer"),
+            BecomeRefusal::RefArgUnmatched => f.write_str("an argument passed by reference has no caller parameter buffer to carry it"),
+        }
+    }
 }
 
 /// What an `.await` and a coroutine's entries need of the library: the answer of
@@ -1256,6 +1329,9 @@ impl fmt::Display for BuildError {
                 "the layout of {ty:?}: the row of declared field {field} is named {:#x}, not that field's name (rows out of declaration order: blaze-build walk.rs `decl_field`)",
                 found.0
             ),
+            BuildError::Become { expr, why } => {
+                write!(f, "expression {}: `become` is not built as a tail call: {why} (a call and a return would keep the caller's frame)", expr.0)
+            }
         }
     }
 }
