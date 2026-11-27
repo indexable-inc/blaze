@@ -61,6 +61,8 @@ mod expect_inputs;
 mod expect_fudge;
 /// A failure refused by name or passed up as a `Need`, never another route (rule 3).
 mod fallbacks;
+/// A field autoderef finds only where the body may not name it is E0616 (rules/field.rs).
+mod field_privacy;
 mod fn_ptr;
 mod fn_item_lub;
 mod fn_lub_earlier;

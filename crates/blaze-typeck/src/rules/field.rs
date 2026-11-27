@@ -90,8 +90,8 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                                 // Skip inaccessible fields of wrapper structs (e.g.
                                 // `ManuallyDrop<ScopeGuard<T, F>>::value` is private in `core`, so
                                 // autoderef must continue to `ScopeGuard::value: T`). Remember the
-                                // first private match as a fallback if no later deref step has a
-                                // visible field of that name.
+                                // first private match: if no later deref step has a visible
+                                // field of that name, it is E0616 there.
                                 if !self.reads.member_visible(k, want)? {
                                     if first_private.is_none() {
                                         first_private = Some((i, k, args, at));
@@ -131,6 +131,11 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             && let Some(v) = adt.variants.first()
             && let Some(field) = adt.fields.get(v.fields.range()).and_then(|fs| fs.get(at)).copied()
         {
+            // E0616 (rustc's `ban_private_field_access`: "field `{}` of {} `{}` is private"):
+            // autoderef found the field only where the body may not name it (the Reference,
+            // "Visibility and privacy"). The field's type is still given, so one private
+            // access reports once and nothing after it cascades.
+            self.diag(DiagCode::PrivateField, At::Expr(e), About::found_named(steps[i].ty, field.name));
             let ty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e)).map_err(|err| match err {
                 Stop::Error(CheckError::Malformed(Malformed::Param { index, args, site: ParamSite::Lower { at: Some(at) } })) => {
                     let site = ParamSite::Field { owner: self.body.owner, expr: e, adt: k, field: field.name, at };
