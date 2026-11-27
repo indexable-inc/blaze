@@ -94,7 +94,8 @@
 //!   [`Point`] as a constant, which code identity refuses (`hir_ty_identity::SELF_READ`).
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{alloc::AllocError, any::Any, cell::Cell, fmt};
+use core::alloc::AllocError;
+use core::{any::Any, cell::Cell, fmt};
 
 use blaze_mem::Frame;
 

@@ -35,7 +35,8 @@
 use blaze_check::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
-use core::{alloc::Allocator, cell::Cell, fmt, ptr::NonNull};
+use core::alloc::Allocator;
+use core::{cell::Cell, fmt, ptr::NonNull};
 
 use blaze_own::Vec;
 

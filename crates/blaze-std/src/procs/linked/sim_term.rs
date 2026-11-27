@@ -11,7 +11,8 @@
 //! simplification; the tests that use it send nothing after the forward.
 
 use alloc::vec::Vec;
-use core::{alloc::Allocator, time::Duration};
+use core::alloc::Allocator;
+use core::time::Duration;
 
 use blaze_core::wait::Deadline;
 
