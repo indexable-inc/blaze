@@ -426,7 +426,7 @@ impl Finish {
             #[cfg(target_os = "linux")]
             Limit::Cgroup(cgroup) => cgroup.peak(),
             #[cfg(target_os = "macos")]
-            Limit::Footprint(watch) => watch.stop(),
+            Limit::Footprint(watch) => watch.stop().map_err(io::Error::from),
         };
         // Before the reap, which unlists it: the spawn effect that waits for it, whose label
         // says what it was.
