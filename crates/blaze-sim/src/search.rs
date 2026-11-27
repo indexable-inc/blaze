@@ -283,6 +283,17 @@ impl core::fmt::Display for Broke {
     }
 }
 
+impl Broke {
+    /// The oracle's finding from text already written, a blaze-own `String<A>` (blaze-text's
+    /// `text_in(alloc, |out| ..)`) or a `&str`, in place of `Broke::Oracle(format!(..))`, which
+    /// goes through `core::fmt`. Cost: one copy of the text into the failure's own `String`,
+    /// which the search keeps for the report; it allocates in the global heap, as every `Broke`
+    /// does.
+    pub fn oracle(why: impl AsRef<str>) -> Broke {
+        Broke::Oracle(String::from(why.as_ref()))
+    }
+}
+
 impl core::error::Error for Broke {}
 
 /// What broke a case, typed (D165): the oracle's finding as a value of its own error type `E`
