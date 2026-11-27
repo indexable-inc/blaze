@@ -22,7 +22,7 @@ mod world;
 
 pub use harness_native_flecs_derive::{Component, Layout};
 pub use checked::{FlecsError, checked, clear_error, set_message_source, take_error};
-pub use entity::{Entity, EntityView};
+pub use entity::{Entity, EntityPath, EntityView};
 pub use query::{Query, QueryBuilder, QueryTuple, Term};
 pub use reflect::HOST_OWNED;
 pub use script::{Prop, ScriptBuilder, ScriptEntityView};

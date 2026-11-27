@@ -259,12 +259,6 @@ impl<'a> WorldRef<'a> {
             Some(out)
         }
     }
-
-    /// Old form of [`var_json_in`](Self::var_json_in), for callers not yet handed an allocator (none in the harness today).
-    #[must_use]
-    pub fn var_json(self, path: &str) -> Option<std::string::String> {
-        self.var_json_in(path, blaze_own::Heap::process().alloc()).map(|s| s.as_str().into())
-    }
 }
 
 /// A script entity.

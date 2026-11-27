@@ -55,6 +55,22 @@ impl core::fmt::Debug for EntityView<'_> {
     }
 }
 
+/// An entity's path ([`EntityView::path`]), written when shown.
+#[derive(Clone, Copy)]
+pub struct EntityPath<'a>(pub EntityView<'a>);
+
+impl blaze_text::Show for EntityPath<'_> {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        self.0.path_into(out);
+    }
+}
+
+impl core::fmt::Display for EntityPath<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
 impl IntoId for EntityView<'_> {
     fn into_id(self, _: hyperion_ecs::World) -> Id {
         self.id
@@ -250,13 +266,12 @@ impl<'a> EntityView<'a> {
 
     /// The entity's full path from the root, its ancestors' names joined by `.` as a script names it (`launch.intro.logo`;
     /// `#123` for an unnamed one), for errors that name the thing.
+    ///
+    /// A value that writes the path when shown ([`Show`](blaze_text::Show), or `Display` for `{}`): no allocation. A
+    /// caller that wants the text in a buffer writes it with [`path_into`](Self::path_into).
     #[must_use]
-    pub fn path(self) -> String {
-        // The old form: std `String` for its callers, over the process heap (counted by the ratchet) until they write into
-        // their own `Put` with `path_into`.
-        let mut out = blaze_own::String::new_in(blaze_own::Heap::process().alloc());
-        self.path_into(&mut out);
-        out.as_str().into()
+    pub fn path(self) -> EntityPath<'a> {
+        EntityPath(self)
     }
 
     /// [`path`](Self::path), written into `out` (no allocation of its own but flecs's, freed before it returns).

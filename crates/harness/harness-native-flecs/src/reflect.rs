@@ -5,13 +5,9 @@
 //! is now, so a component a plugin or a script registered later is in it, and nothing is written by hand on either side.
 //!
 //! Driver over flecs's reflection and json addon. Each reader has an `_in` form that writes its text in the allocator it is
-//! handed and refuses with a typed [`ReflectError`]; the plain form (std `String`, `String` errors) is the old signature,
-//! kept for callers not yet handed an allocator, and takes the process heap (`Heap::process`, counted by the ratchet)
-//! until they are ported (tools/switches.txt).
+//! handed and refuses with a typed [`ReflectError`] (its words by `Show`); there is no form that picks a heap itself.
 use crate::WorldRef;
-use blaze_own::{Alloc, Heap, OsStr, String, Vec};
-#[cfg(feature = "json")]
-use blaze_text::Shown;
+use blaze_own::{Alloc, OsStr, String, Vec};
 use blaze_text::{Put, Show, Writes, text_in};
 use core::ffi::{CStr, c_char};
 use hyperion_ecs::component::{UNREFLECTED_NAME, mark};
@@ -349,11 +345,6 @@ impl Show for ReflectError<'_> {
     }
 }
 
-/// The old forms' text: the error's words as a std `String`.
-#[cfg(feature = "json")]
-fn words(e: ReflectError<'_>) -> std::string::String {
-    std::string::ToString::to_string(&Shown(e))
-}
 
 impl WorldRef<'_> {
     /// Every component of the world but flecs's and hyperion's own, by path (`.` between parents), sorted, in `alloc`.
@@ -420,11 +411,6 @@ impl WorldRef<'_> {
         out
     }
 
-    /// Old form of [`schema_json_in`](Self::schema_json_in), for callers not yet handed an allocator.
-    #[must_use]
-    pub fn schema_json(self) -> std::string::String {
-        self.schema_json_in(Heap::process().alloc()).as_str().into()
-    }
 
     /// Whether component `name` is den-native's own ([`HOST_OWNED`]): what a cell's write to it is refused by.
     #[must_use]
@@ -437,11 +423,6 @@ impl WorldRef<'_> {
         }
     }
 
-    /// Old form of [`host_owned_in`](Self::host_owned_in).
-    #[must_use]
-    pub fn host_owned(self, name: &str) -> bool {
-        self.host_owned_in(name, Heap::process().alloc())
-    }
 
     /// Every component whose type the schema cannot give in full, with what is missing, in `alloc`: data reflection cannot
     /// describe, an opaque type without a serializer, or members registration left out (`mc.Unreflected`). Empty when every
@@ -472,11 +453,6 @@ impl WorldRef<'_> {
         gaps
     }
 
-    /// Old form of [`reflection_gaps_in`](Self::reflection_gaps_in).
-    #[must_use]
-    pub fn reflection_gaps(self) -> std::vec::Vec<std::string::String> {
-        self.reflection_gaps_in(Heap::process().alloc()).iter().map(|g| g.as_str().into()).collect()
-    }
 
     /// The entities `expr` (flecs's query language: `Pos, ?Vel, !Frozen`) matches, as flecs's `ecs_iter_to_json` writes them
     /// with values: `{"results":[{"name":"ship","fields":{"values":[{"x":1,"y":2},0]}}]}`, in `alloc`. A query flecs cannot read
@@ -504,11 +480,6 @@ impl WorldRef<'_> {
         }
     }
 
-    /// Old form of [`query_json_in`](Self::query_json_in).
-    #[cfg(feature = "json")]
-    pub fn query_json(self, expr: &str) -> Result<std::string::String, std::string::String> {
-        self.query_json_in(expr, Heap::process().alloc()).map(|s| s.as_str().into()).map_err(words)
-    }
 
     /// Entity `path` (`hn.Theme.card`) as flecs's `ecs_entity_to_json` writes it, in `alloc`: its parent and name, its tags and
     /// pairs, and every component with its value, those it inherits from a prefab too. An error names a path nothing has.
@@ -529,11 +500,6 @@ impl WorldRef<'_> {
         }
     }
 
-    /// Old form of [`entity_json_in`](Self::entity_json_in).
-    #[cfg(feature = "json")]
-    pub fn entity_json(self, path: &str) -> Result<std::string::String, std::string::String> {
-        self.entity_json_in(path, Heap::process().alloc()).map(|s| s.as_str().into()).map_err(words)
-    }
 
     /// Write `json` into component `component` of entity `path` and tell what observes it: the members `json` names
     /// change, the rest stay (a component the entity only inherited becomes its own first, with the inherited value). The
@@ -573,11 +539,6 @@ impl WorldRef<'_> {
         }
     }
 
-    /// Old form of [`set_json_in`](Self::set_json_in).
-    #[cfg(feature = "json")]
-    pub fn set_json(self, path: &str, component: &str, json: &str) -> Result<std::string::String, std::string::String> {
-        self.set_json_in(path, component, json, Heap::process().alloc()).map(|s| s.as_str().into()).map_err(words)
-    }
 
     /// flecs's own `ecs_type_info_to_json` of component `name` (the json addon), in `alloc`, which
     /// [`schema_json_in`](Self::schema_json_in)'s text for a type without den's marks equals but for spacing.
@@ -595,10 +556,4 @@ impl WorldRef<'_> {
         }
     }
 
-    /// Old form of [`type_info_json_in`](Self::type_info_json_in).
-    #[cfg(feature = "json")]
-    #[must_use]
-    pub fn type_info_json(self, name: &str) -> Option<std::string::String> {
-        self.type_info_json_in(name, Heap::process().alloc()).map(|s| s.as_str().into())
-    }
 }
