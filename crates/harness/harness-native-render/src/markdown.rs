@@ -11,11 +11,10 @@
 //! LaTeX math (`$…$`, `\(…\)`, and `$$…$$`, `\[…\]` in display style) is typeset (math.rs) and leaves a hole as wide and
 //! tall as the formula, which the painter draws it in; one that does not typeset is its source as written, as inline code.
 //! Ranges are UTF-16 units of the plain text, as layouts count.
-use std::sync::Arc;
-
+use blaze_own::{Alloc, Rc};
 use harness_native_ui_look_api::MathLook;
 
-use crate::math::Typeset;
+use crate::math::{Formulas, Typeset};
 use crate::text::{Face, Hole, Run};
 
 /// Inline markdown set: the words shown, the faces over them, the code spans (each drawn on a chip), the links (their
@@ -41,7 +40,8 @@ pub struct InlineMath {
     pub at: usize,
     pub source: String,
     pub display: bool,
-    pub set: Arc<Typeset>,
+    /// Shared with the [`Formulas`] that typeset it (the words' owner's, in its long-lived allocator).
+    pub set: Rc<Typeset<'static>, Alloc<'static>>,
 }
 
 impl InlineMath {
@@ -246,11 +246,21 @@ fn dollar_close(chars: &[char], i: usize) -> Option<usize> {
 
 /// The formula `chars[i..next]` (its LaTeX `tex`) set into `out` at `at`: a hole it is drawn in when it typesets, else
 /// its source as written, as inline code.
-fn emit_math(out: &mut Inline, at: &mut usize, chars: &[char], i: usize, tex: std::ops::Range<usize>, next: usize, display: bool) {
+#[expect(clippy::too_many_arguments, reason = "the parser's cursor (out, at, chars, i) and one formula's span, as before")]
+fn emit_math(
+    out: &mut Inline,
+    at: &mut usize,
+    chars: &[char],
+    i: usize,
+    tex: core::ops::Range<usize>,
+    next: usize,
+    display: bool,
+    formulas: &mut Formulas<'static>,
+) {
     let source: String = chars[i..next].iter().collect();
     let latex: String = chars[tex].iter().collect();
     let start = *at;
-    match crate::math::typeset(&latex, display) {
+    match formulas.typeset(&latex, display) {
         Ok(set) => {
             out.text.push(crate::text::HOLE);
             *at += crate::text::HOLE.len_utf16();
@@ -299,9 +309,9 @@ pub fn chip_room(units: &[u16], lo: usize, hi: usize, size: f32) -> (f32, f32) {
     (before, side(spaced(units.get(hi))))
 }
 
-/// `src` read as inline markdown.
+/// `src` read as inline markdown, its formulas typeset by (and remembered in) `formulas`.
 #[must_use]
-pub fn inline(src: &str) -> Inline {
+pub fn inline(src: &str, formulas: &mut Formulas<'static>) -> Inline {
     if let Some(plain) = src.strip_prefix(PLAIN) {
         return plain_atoms(plain);
     }
@@ -322,7 +332,7 @@ pub fn inline(src: &str) -> Inline {
         let c = chars[i];
         // A formula, before an escape takes its `\(` for a bracket or emphasis its `_` and `*`.
         if let Some((tex, next, display)) = math_at(&chars, i) {
-            emit_math(&mut out, &mut at, &chars, i, tex, next, display);
+            emit_math(&mut out, &mut at, &chars, i, tex, next, display, formulas);
             i = next;
             continue;
         }
@@ -451,7 +461,7 @@ pub fn inline(src: &str) -> Inline {
                 // [words](url): the words, the url dropped. A link holds no link (GitHub's rule): an address in its
                 // words is words.
                 Some((words, url, next)) => {
-                    let inner = inline(&chars[words].iter().collect::<String>());
+                    let inner = inline(&chars[words].iter().collect::<String>(), formulas);
                     // A link to what a component is (a pull request) is that component's chip, its words kept.
                     let href: String = chars[url.clone()].iter().collect();
                     if let Some(tag) = harness_native_ui_inline::from_url(href.trim(), Some(&inner.text)) {
@@ -852,6 +862,11 @@ pub fn table(lines: &[&str]) -> Option<(Table, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `src` read with formulas of its own (each test's calls typeset afresh).
+    fn inline(src: &str) -> Inline {
+        super::inline(src, &mut Formulas::new(blaze_own::testing::heap().alloc()))
+    }
 
     /// Each formula's source as written and whether it is displayed.
     fn maths(m: &Inline) -> Vec<(&str, bool)> {

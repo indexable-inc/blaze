@@ -60,6 +60,8 @@ pub struct Painter {
     icons: crate::icons::Marks<'static>,
     /// The file-icon drawings a `ui.Art` or a file chip draws (drawing.rs), read once.
     drawings: crate::drawing::Drawings<'static>,
+    /// The formulas inline markdown has typeset (math.rs), remembered by source.
+    formulas: crate::math::Formulas<'static>,
     pub fonts: Fonts,
     pub cache: GlyphCache,
     /// Each text shaped once, for any width, by its text and how it is set ([`ShapeKey`]): a width it has not been broken
@@ -334,6 +336,7 @@ impl Painter {
             alloc,
             icons: crate::icons::Marks::new(alloc, alloc).unwrap_or_else(|e| panic!("{e}")),
             drawings: crate::drawing::Drawings::new(alloc),
+            formulas: crate::math::Formulas::new(alloc),
             fonts: Fonts::new(look),
             cache: GlyphCache::new(ATLAS_SIZE),
             shaped: HashMap::new(),
@@ -409,7 +412,7 @@ impl Painter {
             return s.clone();
         }
         let shaped = Rc::new(if md {
-            let m = crate::markdown::inline(text);
+            let m = crate::markdown::inline(text, &mut self.formulas);
             Shaped::new(&mut self.fonts, &m.text, &m.runs, &[], &m.holes(st.size, &self.math), st, 0.0)
         } else {
             let runs: Vec<Run> = face.map(|face| Run { start: 0, end: text.encode_utf16().count(), face }).into_iter().collect();
@@ -443,7 +446,7 @@ impl Painter {
     /// Inline markdown `src` on one line, cut with an ellipsis at its end to `room` points: the words shown with their
     /// faces, the cut ones gone (a table cell). The links and code spans of what is left, for colour and chips.
     fn layout_md_cut(&mut self, src: &str, style: &TextStyle, room: f32) -> (Rc<Layout>, crate::markdown::Inline) {
-        let mut m = crate::markdown::inline(src);
+        let mut m = crate::markdown::inline(src, &mut self.formulas);
         let st = set_of(style);
         let holes = m.holes(st.size, &self.math);
         let rich = |fonts: &mut Fonts, text: &str, runs: &[crate::text::Run]| {
@@ -690,7 +693,7 @@ impl Painter {
                 // Inline markdown's links, in the link ink (the text's own when MarkdownText says none).
                 let shown_md = match (md, shown_md) {
                     (Some(_), Some(m)) => Some(m),
-                    (Some(_), None) => Some(crate::markdown::inline(text.s.as_str())),
+                    (Some(_), None) => Some(crate::markdown::inline(text.s.as_str(), &mut self.formulas)),
                     _ => None,
                 };
                 let link_ink = md.map(|m| if dark { m.link_dark } else { m.link_light }).filter(|c| c.a > 0.0).map(rgba);
