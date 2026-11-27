@@ -42,7 +42,9 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api, variant_count)]
+#![feature(allocator_api, variant_count, register_tool, custom_inner_attributes)]
+// `#![blaze::spelling_table = ".."]` on rules/path_by_spelling.rs: the module rules' file marks.
+#![register_tool(blaze)]
 
 #[cfg(test)]
 extern crate std;
