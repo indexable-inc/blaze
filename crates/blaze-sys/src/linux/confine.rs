@@ -867,7 +867,9 @@ fn pivot_root_with_bins(bins_tree: LocalFd) -> Result<(), TestConfineError> {
     chdir(Path::new(c"/")).map_err(|errno| TestConfineError::Mount { which: "chdir /", errno })?;
     umount2(Path::new(c"/.old"), UnmountFlags::DETACH)
         .map_err(|errno| TestConfineError::Mount { which: "umount2 /.old", errno })?;
-    let _ = unlinkat(CWD, Path::new(c"/.old"), Unlink::Dir);
+    // The old root is detached above; its mount point must not stay behind in the sandbox's `/`.
+    unlinkat(CWD, Path::new(c"/.old"), Unlink::Dir)
+        .map_err(|errno| TestConfineError::Mount { which: "rmdir /.old", errno })?;
     Ok(())
 }
 
