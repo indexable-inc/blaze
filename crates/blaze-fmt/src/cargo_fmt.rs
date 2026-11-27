@@ -1,5 +1,6 @@
 //! `blaze fmt`: rustfmt's `src/cargo-fmt/main.rs` at rust-lang/rust 12433c307 (MIT or
-//! Apache-2.0). The workspace comes from `blaze-manifest` instead of `cargo metadata`, the
+//! Apache-2.0). The workspace comes from `blaze-manifest`'s layout reader ([`crate::workspace`])
+//! instead of `cargo metadata`, the
 //! arguments are read by hand instead of by clap, and rustfmt runs in this process through
 //! [`crate::cli::main`] instead of as a child.
 
@@ -13,10 +14,9 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use blaze_manifest::features::Edition;
-use blaze_manifest::metadata::root_manifest;
-use blaze_manifest::targets::TargetKind;
-use blaze_manifest::{Config, Context, Workspace};
+use edition::Edition;
+
+use crate::workspace::{self, Package};
 
 const fn is_nightly() -> bool {
     match option_env!("CFG_RELEASE_CHANNEL") {
@@ -331,36 +331,19 @@ fn format_crate(
 pub struct Target {
     /// A path to the main source file of the target.
     path: PathBuf,
-    /// A kind of target (e.g., lib, bin, example, ...).
-    kind: String,
-    /// Rust edition for this target.
+    /// A kind of target (`lib`, `proc-macro`, `bin`, `test`, ...: [`crate::workspace`]).
+    kind: &'static str,
+    /// Rust edition for this target: its package's.
     edition: Edition,
 }
 
-impl Target {
-    /// `None` for a metabuild script, which has no source file.
-    pub fn from_target(target: &blaze_manifest::targets::Target) -> Option<Self> {
-        let path = target.src_path.as_deref()?;
-        let canonicalized = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-
-        Some(Target {
-            path: canonicalized,
-            kind: kind_name(&target.kind).to_owned(),
-            edition: target.edition,
-        })
-    }
-}
-
-/// The first of the target's kinds as `cargo metadata` lists them.
-fn kind_name(kind: &TargetKind) -> &str {
-    match kind {
-        TargetKind::Lib(kinds) => kinds.first().map_or("lib", |k| k.as_str()),
-        TargetKind::Bin => "bin",
-        TargetKind::ExampleBin | TargetKind::ExampleLib(_) => "example",
-        TargetKind::Test => "test",
-        TargetKind::CustomBuild => "custom-build",
-        TargetKind::Bench => "bench",
-    }
+/// The targets of `package`, their paths canonical.
+fn targets_of(package: &Package) -> impl Iterator<Item = Target> + '_ {
+    package.targets.iter().map(|(path, kind)| Target {
+        path: fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
+        kind: *kind,
+        edition: package.edition,
+    })
 }
 
 impl PartialEq for Target {
@@ -433,37 +416,25 @@ fn get_targets(
     }
 }
 
-/// A package of the workspace as `cargo metadata --no-deps` lists it.
-struct Package {
-    name: String,
-    manifest_path: PathBuf,
-    targets: Vec<Target>,
-    /// The directories of its path dependencies, with their names.
-    path_dependencies: Vec<(String, PathBuf)>,
-}
-
-/// The workspace root and member packages of the workspace `manifest_path` (or the working
-/// directory) is in: what rustfmt reads from `cargo metadata --no-deps`.
+/// The workspace root and member packages of the workspace `manifest_path` (or else the
+/// nearest manifest at or above the working directory) is in: what rustfmt reads from `cargo
+/// metadata --no-deps`.
 fn get_cargo_metadata(manifest_path: Option<&Path>) -> Result<(PathBuf, Vec<Package>), io::Error> {
-    let load = || -> Result<(PathBuf, Vec<Package>), crate::FmtError> {
-        let ctx = Context::new(Config::from_process()?);
-        let ws = Workspace::new(&root_manifest(manifest_path, &ctx)?, &ctx)?;
-        let packages = ws
-            .members()
-            .map(|(path, m)| Package {
-                name: m.package_id.name.clone(),
-                manifest_path: path.to_owned(),
-                targets: m.targets.iter().filter_map(Target::from_target).collect(),
-                path_dependencies: m
-                    .dependencies
-                    .iter()
-                    .filter_map(|d| Some((d.name.clone(), d.source_id.local_path()?)))
-                    .collect(),
-            })
-            .collect();
-        Ok((ws.root().to_owned(), packages))
+    let manifest = match manifest_path {
+        Some(path) => path.to_owned(),
+        None => {
+            let dir = env::current_dir()?;
+            workspace::nearest_manifest(&dir).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no Cargo.toml in {} or any directory above it", dir.display()),
+                )
+            })?
+        }
     };
-    load().map_err(io::Error::other)
+    // `blaze fmt`'s entry (`main`, which nothing in the tree calls but the CLI) reaches the
+    // process's heap here; the layout reader's text lives until the packages are copied out.
+    workspace::read(&manifest, blaze_own::Heap::process().alloc()).map_err(io::Error::other)
 }
 
 fn get_targets_root_only(
@@ -491,14 +462,14 @@ fn get_targets_root_only(
     };
 
     let package_targets: Vec<Target> = match packages.len() {
-        1 => packages.into_iter().flat_map(|p| p.targets).collect(),
+        1 => packages.iter().flat_map(targets_of).collect(),
         _ => packages
-            .into_iter()
+            .iter()
             .filter(|p| {
                 in_workspace_root
                     || p.manifest_path.canonicalize().unwrap_or_default() == current_dir_manifest
             })
-            .flat_map(|p| p.targets)
+            .flat_map(targets_of)
             .collect(),
     };
 
@@ -514,9 +485,9 @@ fn get_targets_recursive(
     targets: &mut BTreeSet<Target>,
     visited: &mut BTreeSet<String>,
 ) -> Result<(), io::Error> {
-    let (_, mut packages) = get_cargo_metadata(manifest_path)?;
-    for package in &mut packages {
-        targets.extend(core::mem::take(&mut package.targets));
+    let (_, packages) = get_cargo_metadata(manifest_path)?;
+    for package in &packages {
+        targets.extend(targets_of(package));
     }
     for package in &packages {
         // Look for local dependencies using information available since cargo v1.51
@@ -550,9 +521,9 @@ fn get_targets_with_hitlist(
     let (_, packages) = get_cargo_metadata(manifest_path)?;
     let mut workspace_hitlist: BTreeSet<&str> = hitlist.iter().map(|s| s.as_str()).collect();
 
-    for package in packages {
+    for package in &packages {
         if workspace_hitlist.remove(package.name.as_str()) {
-            targets.extend(package.targets);
+            targets.extend(targets_of(package));
         }
     }
 
@@ -588,14 +559,14 @@ fn run_rustfmt(
     for (edition, files) in by_edition {
         if verbosity == Verbosity::Verbose {
             print!("rustfmt");
-            print!(" --edition {}", edition.rust_syntax());
+            print!(" --edition {}", edition.number());
             fmt_args.iter().for_each(|f| print!(" {}", f));
             files.iter().for_each(|f| print!(" {}", f.display()));
             println!();
         }
 
         let mut args: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-        args.extend(["--edition".to_owned(), edition.rust_syntax()]);
+        args.extend(["--edition".to_owned(), edition.number().to_string()]);
         args.extend(fmt_args.iter().cloned());
         let _quiet = (verbosity == Verbosity::Quiet)
             .then(StdoutToNull::new)

@@ -101,6 +101,7 @@ mod term;
 mod types;
 mod vertical;
 pub(crate) mod visitor;
+pub mod workspace;
 
 /// The rustfmt this crate follows; a rustfmt.toml's `required_version` is checked against it.
 pub(crate) const RUSTFMT_VERSION: &str = "1.11.0";
@@ -166,29 +167,21 @@ impl core::error::Error for ErrorKind {
     }
 }
 
-/// What `blaze fmt` stops on before any file is formatted: the workspace it reads for each
-/// file's edition, or for the targets to format, could not be read.
+/// What `blaze fmt` over named files stops on before any is formatted: the workspace it reads
+/// for each file's edition could not be read. (Over a workspace's targets, `cargo_fmt` reports
+/// the [`workspace::WorkspaceError`] itself.)
 #[derive(Debug)]
 pub enum FmtError {
-    /// The process's cargo configuration could not be read (`Config::from_process`).
-    Config(blaze_manifest::config::ConfigError),
-    /// No manifest could be chosen (`metadata::root_manifest`).
-    Metadata(blaze_manifest::metadata::MetadataError),
-    /// The workspace could not be read (`Workspace::new`).
-    Manifest(blaze_manifest::ManifestError),
     /// The workspace of `manifest` could not be read for the edition of the files in it.
     Workspace {
         manifest: PathBuf,
-        error: Box<FmtError>,
+        error: workspace::WorkspaceError,
     },
 }
 
 impl fmt::Display for FmtError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FmtError::Config(error) => write!(f, "{error}"),
-            FmtError::Metadata(error) => write!(f, "{error}"),
-            FmtError::Manifest(error) => write!(f, "{error}"),
             FmtError::Workspace { manifest, error } => write!(
                 f,
                 "reading the workspace of {} for the edition of the files in it: {error}",
@@ -201,37 +194,16 @@ impl fmt::Display for FmtError {
 impl core::error::Error for FmtError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            FmtError::Config(error) => Some(error),
-            FmtError::Metadata(error) => Some(error),
-            FmtError::Manifest(error) => Some(error),
-            FmtError::Workspace { error, .. } => Some(&**error),
+            FmtError::Workspace { error, .. } => Some(error),
         }
     }
 }
 
-impl From<blaze_manifest::config::ConfigError> for FmtError {
-    fn from(error: blaze_manifest::config::ConfigError) -> FmtError {
-        FmtError::Config(error)
-    }
-}
-
-impl From<blaze_manifest::metadata::MetadataError> for FmtError {
-    fn from(error: blaze_manifest::metadata::MetadataError) -> FmtError {
-        FmtError::Metadata(error)
-    }
-}
-
-impl From<blaze_manifest::ManifestError> for FmtError {
-    fn from(error: blaze_manifest::ManifestError) -> FmtError {
-        FmtError::Manifest(error)
-    }
-}
-
-// `cargo_fmt` hands a `FmtError` to `io::Error::other`, which takes only `Send + Sync` errors:
-// this fails to compile, naming the type, if one of blaze-manifest's errors stops being so.
+// `cargo_fmt` hands a `WorkspaceError` to `io::Error::other`, which takes only `Send + Sync`
+// errors: this fails to compile, naming the type, if it stops being so.
 const _: fn() = || {
     fn send_sync<T: Send + Sync>() {}
-    send_sync::<FmtError>();
+    send_sync::<workspace::WorkspaceError>();
 };
 
 impl From<ModuleResolutionErrors> for ErrorKind {
