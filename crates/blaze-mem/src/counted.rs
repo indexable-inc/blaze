@@ -24,8 +24,11 @@
 //! count is exact to [`BATCH`] per thread; what a thread had not folded when it exited is not in
 //! the shared counters (at most [`BATCH`] each), though it is in the thread's meter.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::Cell;
+// The definition of the process allocator (blaze-cli's `#[global_allocator]`): std's `System`
+// counted, with the counts in a per-thread cell (`thread_local!`).
+use std::alloc::System;
 
 /// How far a thread's count moves before it is folded into the shared counters.
 pub const BATCH: i64 = 256 << 10;
