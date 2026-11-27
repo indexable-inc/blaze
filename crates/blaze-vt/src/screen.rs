@@ -64,22 +64,8 @@ impl ScreenStats {
 
 /// FNV-1a over what `Hash` writes: the styles table's hash (no seed is needed: a style's bytes
 /// come from SGR parameters, at most 65535 live).
-struct Fnv(u64);
-
-impl Hasher for Fnv {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-}
-
 fn style_hash(s: &Style) -> u64 {
-    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+    let mut h = blaze_hash::Fnv1a64::new();
     s.hash(&mut h);
     h.finish()
 }

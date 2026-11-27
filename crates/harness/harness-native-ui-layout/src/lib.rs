@@ -7,6 +7,7 @@
 //! ([`harness_native_ui_layout_api::scroller_axis`]).
 use std::collections::HashMap;
 
+use blaze_hash::Fnv1a64;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{
     AlignSelf, AlignmentGuide, AnchoredTo, Aspect, Background, Centre, Collapse, FixedSize, Flex, FlexAxis, Grid, GridColumn, GridColumns, GridRow, GrowLimit, Intrinsic, Lazy,
@@ -201,20 +202,18 @@ fn collapsed(len: f32, k: f32) -> f32 {
     len * k.clamp(0.0, 1.0)
 }
 
-/// Fold `words` into the running hash `h`: FNV's prime over whole 64-bit words (xor a word, multiply), NOT FNV-1a over bytes
-/// (`blaze_hash::Fnv1a64`). Kept here because it is hot: every layout pass (more than one a frame) folds some 40 words of
-/// every gathered node of every root, and `Fnv1a64::u64_le` takes eight byte steps a word where this takes one. Its value
-/// is an in-process cache key (same inputs, same places), so it may change freely. It moves to blaze-hash as a word form of
-/// the same family when that exists (the report's gap: `Fnv1a64::word`).
+/// Fold `words` into the running hash `h`, one FNV-1a step a whole 64-bit word ([`Fnv1a64::word`], not eight byte steps:
+/// every layout pass, more than one a frame, folds some 40 words of every gathered node of every root). Its value is an
+/// in-process cache key (same inputs, same places).
 fn mix(h: u64, words: impl IntoIterator<Item = u64>) -> u64 {
-    words.into_iter().fold(h, |h, v| (h ^ v).wrapping_mul(0x0100_0000_01b3))
+    words.into_iter().fold(Fnv1a64::from_state(h), Fnv1a64::word).get()
 }
 
 /// What a root's places are made from: every gathered node's inputs and the tree's shape, the room, where the root was given
 /// and the anchor it opens against. The same inputs give the same places.
 fn inputs(items: &[Item], room: [f32; 2], given: Option<Laid>, anchor: Option<(Laid, Side)>) -> u64 {
     let rect = |l: Laid| [l.x, l.y, l.w, l.h].map(|v| u64::from(v.to_bits()));
-    let mut h = mix(0xcbf2_9ce4_8422_2325, room.map(|v| u64::from(v.to_bits())));
+    let mut h = mix(blaze_hash::fnv::FNV64_OFFSET, room.map(|v| u64::from(v.to_bits())));
     h = mix(h, given.map(rect).into_iter().flatten());
     if let Some((a, side)) = anchor {
         h = mix(h, rect(a).into_iter().chain([side.edge as u64, u64::from(side.dx.to_bits()), u64::from(side.dy.to_bits()), side.align as u64]));

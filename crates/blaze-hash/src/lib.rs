@@ -150,7 +150,7 @@ mod tests;
 
 pub use blake3::{Blake3, Blake3Hasher};
 pub use digest::{DigestKey, DigestState, digest_word, fold_part};
-pub use fnv::{Fnv1a64, fnv1a_32, fnv1a_64};
+pub use fnv::{Fnv1a32, Fnv1a64, fnv1a_32, fnv1a_64};
 pub use key::{BuildKeyHasher, ByHash, ByHashSet, KeyHasher};
 pub use sip::{LazyKey, SipHasher, SipKey};
 pub use order::{OrderMap, OrderMapOpts, OrderSet, OrderSetOpts};

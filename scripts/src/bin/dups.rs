@@ -575,14 +575,10 @@ fn group_id_for(member_ids: &[&str], extra: Option<&str>) -> String {
     hex_short(&h.finish(), 6)
 }
 
-/// Deterministic 64-bit hash of a slice of interned token IDs (for in-run windowing).
+/// Deterministic 64-bit hash of a slice of interned token IDs (for in-run windowing): FNV-1a
+/// with each id one word.
 fn hash_u32_slice(slice: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &id in slice {
-        h ^= u64::from(id);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+    slice.iter().fold(blaze_hash::Fnv1a64::new(), |h, &id| h.word(u64::from(id))).get()
 }
 
 fn compute_line_starts(text: &str) -> Vec<usize> {

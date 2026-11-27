@@ -31,12 +31,7 @@ impl Mem {
         }
         // Stable per-path inode (a real filesystem does not renumber unrelated files when another
         // file is created or deleted).
-        let mut h: u32 = 2166136261;
-        for &b in rel.as_bytes() {
-            h ^= u32::from(b);
-            h = h.wrapping_mul(16777619);
-        }
-        u64::from(h.max(1))
+        u64::from(blaze_hash::fnv1a_32(rel.as_bytes()).max(1))
     }
 }
 

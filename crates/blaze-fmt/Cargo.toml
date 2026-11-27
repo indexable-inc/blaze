@@ -51,6 +51,8 @@ blaze-sys.workspace = true
 
 [dev-dependencies]
 test-utils.workspace = true
+# parse/lower/tests.rs: `lowered.txt`'s per-file hash, 64-bit FNV-1a of the `Debug` text.
+blaze-hash.workspace = true
 
 [lints]
 workspace = true

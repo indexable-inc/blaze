@@ -179,11 +179,12 @@ pub fn resolve_avatar_source<'a>(author_email: &str, alloc: Alloc<'a>) -> Avatar
 /// Deterministic 64-bit FNV-1a hex key (16 lowercase ASCII hex chars) over the normalized
 /// author email. Independent of machine hash seeds so the disk cache is stable across restarts.
 pub fn avatar_cache_key_hex(email: &str) -> [u8; 16] {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in email.trim().trim_matches(|c| c == '<' || c == '>').bytes() {
-        h ^= u64::from(b.to_ascii_lowercase());
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let h = email
+        .trim()
+        .trim_matches(|c| c == '<' || c == '>')
+        .bytes()
+        .fold(blaze_hash::Fnv1a64::new(), |h, b| h.byte(b.to_ascii_lowercase()))
+        .get();
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = [0u8; 16];
     for (i, slot) in out.iter_mut().enumerate() {
@@ -237,11 +238,7 @@ pub fn author_badge_rgb(email_or_name: &str) -> [u8; 3] {
         [0xec, 0x77, 0xab], // rose
         [0x98, 0xc3, 0x79], // sage
     ];
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in email_or_name.trim().bytes() {
-        h ^= u64::from(b.to_ascii_lowercase());
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let h = email_or_name.trim().bytes().fold(blaze_hash::Fnv1a64::new(), |h, b| h.byte(b.to_ascii_lowercase())).get();
     PALETTE[(h as usize) % PALETTE.len()]
 }
 

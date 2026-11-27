@@ -1015,9 +1015,7 @@ fn is_mark(c: char) -> bool {
 }
 
 fn key_of(units: &[u16]) -> u64 {
-    units
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325, |h, &u| (h ^ u64::from(u)).wrapping_mul(0x0100_0000_01b3))
+    units.iter().fold(blaze_hash::Fnv1a64::new(), |h, &u| h.word(u64::from(u))).get()
 }
 
 impl Shaped {
@@ -1315,14 +1313,14 @@ impl Shaped {
     /// the bands it is broken in ([`Band`]).
     fn breaks_key(&self, at: usize, pc: &Piece, width: f64, bands: &[Band]) -> u64 {
         let z = at + pc.len;
-        let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x0100_0000_01b3);
+        let mix = |h: u64, v: u64| blaze_hash::Fnv1a64::from_state(h).word(v).get();
         let mut h = [
             width.to_bits(),
             u64::from(self.style.line.to_bits()),
             u64::from(self.code_line.to_bits()),
         ]
         .into_iter()
-        .fold(0xcbf2_9ce4_8422_2325, mix);
+        .fold(blaze_hash::fnv::FNV64_OFFSET, mix);
         for &(a, b) in self.code.iter().filter(|&&(a, b)| a < z && b > at) {
             h = mix(mix(h, (a.max(at) - at) as u64), (b.min(z) - at) as u64);
         }

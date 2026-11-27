@@ -20,6 +20,8 @@ blaze-script.workspace = true
 blaze-lint.workspace = true
 # The workspace's one SHA-256, with no dependencies: `smoke` names the binary it ran by its hash.
 blaze-sha256.workspace = true
+# FNV-1a's one home: `lint_table`'s digest of its written file, `dups`'s window hashes.
+blaze-hash.workspace = true
 # `proc_macro_modules`: a git source's files, read from the fetch store's verified pack.
 blaze-fetch.workspace = true
 blaze-git-fetch.workspace = true

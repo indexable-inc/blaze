@@ -48,6 +48,8 @@ blaze-manifest = { workspace = true, default-features = false }
 blaze-fetch.workspace = true
 # git_tests.rs and its neighbours: the object ids and index trailers of the packs they build.
 blaze-sha1.workspace = true
+# git_tests.rs: a path's stable inode, 32-bit FNV-1a (its one home).
+blaze-hash.workspace = true
 
 [lints]
 workspace = true
