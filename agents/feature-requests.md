@@ -173,3 +173,10 @@ Format for new entries:
 - **Kind**: `bstd`
 - **Friction / Bug**: The no-std lane was asked for an fd pair type in blaze-sys. `OwnedFd` and the borrowed `blaze_sys::Fd` already exist, and `#[blaze::linear]` (must-consume) does not fit a descriptor that closes on drop, so nothing new was built. blaze-core still has 64 matches naming std's `OwnedFd`/`BorrowedFd`/`AsFd`.
 - **Request**: Port blaze-core's std fd uses onto `blaze_sys::{OwnedFd, Fd}` in one batch, then ban `std::os::fd` there with a clippy ban.
+
+### 2026-11-27 — `std-not-bstd` asks crates below bstd to take the blaze edition, which they cannot
+
+- **Area**: `crates/blaze-cli/src/units.rs` (`StdPolicy`, ~:651-720), root `Cargo.toml` `[workspace.metadata.blaze] std-allow-rust`
+- **Kind**: `stricter-is-better` (a check that refuses the right shape)
+- **Friction / Bug**: The first `blaze check` of dedup-1127 refused the new leaf crates `blaze-hex`, `blaze-leb128` and `blaze-sha1` with `error[std-not-bstd]`. They are `#![no_std]`, core-only, and bstd depends on them (it re-exports them), so the blaze edition, which makes `std` name bstd, would be a cycle: they have no way to comply. Every crate in that position (`blaze-sha256`, `blaze-base64`, `blaze-hash`, ...) sits in `std-allow-rust`, a list whose header says it only shrinks, so each new leaf battery has to grow it.
+- **Request**: The check exempts a member that is `#![no_std]`, names no `std`/`alloc`, and is in bstd's own dependency closure (a typed "below bstd" verdict from the unit graph, not a list), and refuses such a crate if it is in `std-allow-rust`, so the list holds only crates that still owe a migration.
