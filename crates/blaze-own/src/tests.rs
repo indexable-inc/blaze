@@ -1200,6 +1200,37 @@ fn arc_slice_frees_everything_when_clone_panics() -> Result<(), Broke> {
     alloc.check()
 }
 
+/// `Arc<str>`, the form `SmolStr` and `FileName` build on: a refused block is an error with
+/// nothing held; zero-length text still makes a block (its counts) and frees it; the block
+/// outlives the last strong owner while a `Weak` holds it, and the `Weak` upgrades to nothing.
+#[test]
+fn arc_str_refused_empty_and_held_by_a_weak() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    alloc.refuse_after(0);
+    if Arc::try_from_str_in("refused", &alloc).is_ok() {
+        return Err(Broke::Oracle(String::from("a refused block made an Arc<str>")));
+    }
+    alloc.check()?;
+    let empty = Arc::try_from_str_in("", &alloc).map_err(|e| Broke::Oracle(format!("{e}")))?;
+    if !empty.is_empty() || alloc.live() != 1 {
+        return Err(Broke::Oracle(String::from("zero-length text did not make one block of counts")));
+    }
+    let shared = empty.clone();
+    drop((empty, shared));
+    alloc.check()?;
+    let text = Arc::from_str_in("held", &alloc);
+    let weak = Arc::downgrade(&text);
+    drop(text);
+    if alloc.live() != 1 {
+        return Err(Broke::Oracle(String::from("the last strong owner freed the block a Weak holds")));
+    }
+    if weak.upgrade().is_some() {
+        return Err(Broke::Oracle(String::from("a Weak upgraded after the last strong owner")));
+    }
+    drop(weak);
+    alloc.check()
+}
+
 fn arc_clone_case(tape: &Tape) -> Result<(), Broke> {
     let alloc = Counting::new();
     let drops = AtomicUsize::new(0);
