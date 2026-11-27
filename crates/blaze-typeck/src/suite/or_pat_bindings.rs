@@ -5,8 +5,9 @@
 //! error type is inferred from the first alternative's `e`) and reports `E0308` when two
 //! alternatives bind the same name at conflicting types. A name one alternative binds and
 //! another does not is E0408 at the one lacking it; a name bound with another annotation is
-//! E0409 (the Reference, "Or-patterns": "every binding in each pattern of an or-pattern must be
-//! bound in every other pattern, with the same binding mode and type"; `same` below).
+//! E0409 (the Reference, "Or-patterns": `p | q` is ill-formed if "the same set of bindings are
+//! not introduced in `p` and `q`, or the type of any two bindings with the same name in `p` and
+//! `q` do not unify with respect to types or binding modes"; `same` below).
 //!
 //! ```text
 //! enum Res<T, E> { Ok(T), Err(E) }

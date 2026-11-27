@@ -515,9 +515,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// The bindings of the alternatives of `Pat::Or` `p` agree (the Reference, "Patterns",
-    /// "Or-patterns": "every binding in each pattern of an or-pattern must be bound in every
-    /// other pattern, with the same binding mode and type" — rustc's resolve
-    /// `check_consistent_bindings`, here where the patterns are):
+    /// "Or-patterns", static semantics: `p | q` is ill-formed if "the same set of bindings are
+    /// not introduced in `p` and `q`, or the type of any two bindings with the same name in `p`
+    /// and `q` do not unify with respect to types or binding modes"; rustc checks the names in
+    /// resolve, `check_consistent_bindings`, and here they are checked where the patterns are):
     /// - a name one alternative binds and another does not is E0408 at the alternative that
     ///   lacks it (once per name and alternative). Without it the arm's body reads a local
     ///   the matched alternative never wrote;
