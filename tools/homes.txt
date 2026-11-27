@@ -6,6 +6,7 @@
 aarch64 words	crates/blaze-code	blaze_code::a64
 base64	crates/blaze-base64	blaze_base64::Engine
 blake3	crates/blaze-blake3	blaze_blake3::hash
+bzip2 (decode)	crates/blaze-bzip2	blaze_bzip2::Decoder
 cbor	crates/blaze-cbor	blaze_cbor
 cli parsing (binaries)	crates/blaze-std	bstd::cli
 cli parsing (blaze itself)	crates/blaze-cli-spec	blaze_cli_spec::app
