@@ -121,6 +121,9 @@ pub enum EngineCheckError {
     /// A start read the answer its check had just stored, and the store holds no pointer at its
     /// root name (`Some`: one it could not read). The check's bug, never a second check.
     StartNoAnswer { why: Option<crate::engine_answer::Unreadable> },
+    /// A file's path in the checkout (its slot) is not UTF-8: `valid` of its `len` bytes are,
+    /// `name` is the file's outline when the site knows it, `at` the site ([`slot_str`]).
+    PathNotUtf8 { name: Option<Name>, valid: usize, len: usize, at: &'static str },
     /// The stored answer has no unit graph row with a record (no `Cargo.lock`, or the layout
     /// refused): no program's crates can be found, so nothing starts.
     StartNoGraph,
@@ -284,6 +287,13 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::PhaseMem(error) => write!(f, "{error}"),
             EngineCheckError::StartNoAnswer { why: None } => write!(f, "the check stored no answer at the checkout's root name for the start to read (engine_check.rs `check_for_start`)"),
             EngineCheckError::StartNoAnswer { why: Some(why) } => write!(f, "the answer the check stored could not be read for the start: {why} (engine_check.rs `check_for_start`)"),
+            EngineCheckError::PathNotUtf8 { name, valid, len, at } => {
+                f.write_str("a file's path in the checkout is not UTF-8")?;
+                if let Some(name) = name {
+                    write!(f, " (the outline {name:?})")?;
+                }
+                write!(f, ": its first {valid} of {len} bytes are (engine_check.rs `{at}`)")
+            }
             EngineCheckError::StartNoGraph => write!(f, "the checkout's answer has no dependency graph (no `Cargo.lock`, or its layout was refused): no program can start (engine_check.rs `check_for_start`)"),
             EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: {why}, so the start cannot read its row (engine_run_answer.rs `Records`)"),
             EngineCheckError::ReadyRefused(refused) => write!(f, "{refused}"),
@@ -302,6 +312,12 @@ impl From<EngineError> for CliError {
     fn from(error: EngineError) -> CliError {
         CliError::EngineCheck(EngineCheckError::Engine(error))
     }
+}
+
+/// A file's slot (its path in the checkout) as text, or the typed error naming the file and
+/// the site `at` ([`EngineCheckError::PathNotUtf8`]).
+fn slot_str<'b>(slot: &'b [u8], name: Option<Name>, at: &'static str) -> Result<&'b str, EngineCheckError> {
+    core::str::from_utf8(slot).map_err(|why| EngineCheckError::PathNotUtf8 { name, valid: why.valid_up_to(), len: slot.len(), at })
 }
 
 impl From<EngineCheckError> for CliError {
@@ -4514,7 +4530,7 @@ fn checking<'f, 's: 'f>(
             discovered.plan.files_read = kept.read.load(core::sync::atomic::Ordering::Relaxed);
             discovered.plan.files_total = file_counts.read_back.saturating_add(file_counts.outlined);
             for (slot, probed) in probes.iter() {
-                let slot = core::str::from_utf8(slot).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
+                let slot = slot_str(slot, None, "checking")?;
                 sweep::opened(slot, *probed, &mut rows);
             }
             phases.mark_cx(cx, "plan (files found and outlined)", frame);
@@ -5079,7 +5095,7 @@ fn checking<'f, 's: 'f>(
         // Each file outlined after the walk ([`serve_found`]): its leaf row, as the walk's (`plan`).
         if let Some(served) = serving.served.get() {
             for (slot, probed) in served.probes.iter() {
-                let slot = core::str::from_utf8(slot).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
+                let slot = slot_str(slot, None, "checking")?;
                 sweep::opened(slot, *probed, rows);
             }
         }
@@ -5600,7 +5616,7 @@ fn lines_of<'a, 'f>(
                 }
             }
             Err(why) => {
-                let path = core::str::from_utf8(&one.path).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
+                let path = slot_str(&one.path, Some(*name), "lines_of")?;
                 let failure = blaze_drive::TaskFailure { name: *name, why: *why };
                 lines.note(*name, crate::engine_lines::Class::Failure, bstd::mem::format_in!(frame, "`{path}`: its outline failed: {failure}").as_bytes());
             }
@@ -7369,9 +7385,8 @@ fn ready_setup<'f, 'h, 'a>(
         let leaked: &'static [u8] = held.leak_static();
         match crate::names::Names::of_list(leaked, None, env.heap.alloc()) {
             Ok(names) => names,
-            Err(crate::names::NamesError::List(why)) => return Ok(Err(ReadyRefused::Graph(crate::engine_units::BackRefused::List { key, why }))),
-            Err(crate::names::NamesError::ListFact { row: at, what }) => return Ok(Err(ReadyRefused::ListFact { row: at, what })),
-            Err(_) => return Err(CliError::Text { what: "names.rs `of_list` refused the crate list by neither `List` nor `ListFact` (engine_check.rs `ready_setup`)" }),
+            Err(crate::names::ListRefused::Open(why)) => return Ok(Err(ReadyRefused::Graph(crate::engine_units::BackRefused::List { key, why }))),
+            Err(crate::names::ListRefused::Fact { row: at, what }) => return Ok(Err(ReadyRefused::ListFact { row: at, what })),
         }
     };
     // The store is told the list's public crates by the caller once the ready driver is decided
@@ -7500,7 +7515,7 @@ fn ready_setup<'f, 'h, 'a>(
             files.probed += u32::from(known.is_none());
             let (one, probed) = outline_one(&cx, root, stamps, want, known, lints, alloc).map_err(|why| why.of(want))?;
             if known.is_none() {
-                let slot = core::str::from_utf8(&want.slot).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
+                let slot = slot_str(&want.slot, Some(want.name), "ready_setup")?;
                 sweep::opened(slot, probed, &mut rows);
             }
             outlined.push(one);
@@ -7522,12 +7537,12 @@ fn ready_setup<'f, 'h, 'a>(
                     // A slot probed again (read as another kind of slot): its row is today's probe,
                     // as [`plan`] pushes it (the newest row of a path is the one kept).
                     if known.is_none() {
-                        match core::str::from_utf8(&want.slot) {
+                        match slot_str(&want.slot, Some(want.name), "ready_setup") {
                             Ok(slot) => {
                                 sweep::opened(slot, probed, &mut rows);
                             }
-                            Err(_) => {
-                                stopped.get_or_insert(CliError::Text { what: "a path is not UTF-8" });
+                            Err(error) => {
+                                stopped.get_or_insert(error.into());
                             }
                         }
                     }
@@ -7722,7 +7737,7 @@ fn read_needed<'h>(
         MissingRecord(Name),
         OutlineBack(crate::engine_store::OutlineBack),
         Snapshot(blaze_cas::plain::SnapshotError),
-        NotUtf8,
+        NotUtf8 { name: Name, valid: usize, len: usize },
     }
     impl ReadErr {
         fn into_cli(self) -> CliError {
@@ -7731,7 +7746,7 @@ fn read_needed<'h>(
                 ReadErr::MissingRecord(name) => EngineCheckError::MissingRecord { name }.into(),
                 ReadErr::OutlineBack(why) => EngineCheckError::OutlineBack(why).into(),
                 ReadErr::Snapshot(error) => crate::store::PlaceError::Snapshot(error).into(),
-                ReadErr::NotUtf8 => CliError::Text { what: "a path is not UTF-8" },
+                ReadErr::NotUtf8 { name, valid, len } => EngineCheckError::PathNotUtf8 { name: Some(name), valid, len, at: "read_needed" }.into(),
             }
         }
     }
@@ -7856,7 +7871,7 @@ fn read_needed<'h>(
                                             one: Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) },
                                         });
                                     }
-                                    Err(_) => out.push(ReadOut::Err(ReadErr::NotUtf8)),
+                                    Err(why) => out.push(ReadOut::Err(ReadErr::NotUtf8 { name: want.name, valid: why.valid_up_to(), len: want.slot.len() })),
                                 },
                                 Err(why) => out.push(ReadOut::Err(ReadErr::OutlineBack(why))),
                             },
@@ -7912,8 +7927,8 @@ fn read_needed<'h>(
                                         }
                                         got.push(one);
                                     }
-                                    Err(_) => {
-                                        stopped.get_or_insert(CliError::Text { what: "a path is not UTF-8" });
+                                    Err(why) => {
+                                        stopped.get_or_insert(EngineCheckError::PathNotUtf8 { name: Some(want.name), valid: why.valid_up_to(), len: want.slot.len(), at: "read_needed" }.into());
                                     }
                                 },
                                 Err(error) => {
@@ -7952,7 +7967,7 @@ fn read_needed<'h>(
         } else {
             for &(at, close) in wave.iter() {
                 let Some((want, probed, _)) = deferred.get(at) else { continue };
-                let slot = core::str::from_utf8(&want.slot).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
+                let slot = slot_str(&want.slot, Some(want.name), "read_needed")?;
                 let standing = match *probed {
                     Some(probed) => kept.stood(want, probed)?.map(|stood| (stood, probed.0)),
                     None => None,
@@ -8000,7 +8015,7 @@ fn read_needed<'h>(
                 if *was_taken {
                     continue;
                 }
-                let slot = core::str::from_utf8(&want.slot).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
+                let slot = slot_str(&want.slot, Some(want.name), "read_needed")?;
                 let note = crate::engine_body_plan::note_name(&sweep::real_path(slot, *flags, cx.frame()));
                 if last.block(note).is_some() {
                     out.push(note);
@@ -9160,7 +9175,7 @@ fn plan<'h, 'm>(
                 MissingRecord(Name),
                 OutlineBack(crate::engine_store::OutlineBack),
                 Snapshot(blaze_cas::plain::SnapshotError),
-                NotUtf8,
+                NotUtf8 { name: Name, valid: usize, len: usize },
             }
             impl StandingErr {
                 fn into_cli(self) -> CliError {
@@ -9169,7 +9184,7 @@ fn plan<'h, 'm>(
                         StandingErr::MissingRecord(name) => EngineCheckError::MissingRecord { name }.into(),
                         StandingErr::OutlineBack(why) => EngineCheckError::OutlineBack(why).into(),
                         StandingErr::Snapshot(error) => crate::store::PlaceError::Snapshot(error).into(),
-                        StandingErr::NotUtf8 => CliError::Text { what: "a path is not UTF-8" },
+                        StandingErr::NotUtf8 { name, valid, len } => EngineCheckError::PathNotUtf8 { name: Some(name), valid, len, at: "plan" }.into(),
                     }
                 }
             }
@@ -9216,7 +9231,7 @@ fn plan<'h, 'm>(
                                         let path = sweep::real_path_in(slot, probed.0, alloc);
                                         out.push(StandingOut::Done(Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed));
                                     }
-                                    Err(_) => out.push(StandingOut::Err(StandingErr::NotUtf8)),
+                                    Err(why) => out.push(StandingOut::Err(StandingErr::NotUtf8 { name: want.name, valid: why.valid_up_to(), len: want.slot.len() })),
                                 },
                                 Err(why) => out.push(StandingOut::Err(StandingErr::OutlineBack(why))),
                             },
@@ -9254,7 +9269,7 @@ fn plan<'h, 'm>(
                             match back {
                                 Ok(record) => {
                                     files.read_back += 1;
-                                    let slot = core::str::from_utf8(&want.slot).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
+                                    let slot = slot_str(&want.slot, Some(want.name), "plan")?;
                                     let path = sweep::real_path_in(slot, probed.0, alloc);
                                     handles.push(Err(Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed))));
                                 }
@@ -9301,7 +9316,7 @@ fn plan<'h, 'm>(
                         match back {
                             Ok(record) => {
                                 files.read_back += 1;
-                                let slot = core::str::from_utf8(&want.slot).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
+                                let slot = slot_str(&want.slot, Some(want.name), "plan")?;
                                 let path = sweep::real_path_in(slot, probed.0, alloc);
                                 handles.push(Err(Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed))));
                             }
@@ -9756,12 +9771,15 @@ fn found_wants<'h>(
 /// to its absent answer ([`outline_one`], [`absent_module_out`]).
 enum Stopped {
     Unread(Unread),
+    /// The file's slot is not UTF-8: `valid` of its `len` bytes are.
+    PathNotUtf8 { valid: usize, len: usize },
 }
 
 impl Stopped {
-    fn of(self, _want: &Want<'_>) -> CliError {
+    fn of(self, want: &Want<'_>) -> CliError {
         match self {
             Stopped::Unread(error) => error.into(),
+            Stopped::PathNotUtf8 { valid, len } => EngineCheckError::PathNotUtf8 { name: Some(want.name), valid, len, at: "outline_one" }.into(),
         }
     }
 }
@@ -9782,7 +9800,7 @@ pub(crate) fn absent_module_out() -> blaze_ids::ContentId {
 /// set the request runs (lints.rs `of_root`), for which the outline lists its lint units.
 fn outline_one<'h>(cx: &Cx, root: &Dir<ReadWrite>, stamps: &FromMeta, want: &Want<'_>, known: Option<sweep::Probed>, lints: Option<blaze_lint::RuleSet>, alloc: SharedAlloc<'h>) -> Result<(Outlined<'h>, sweep::Probed), Stopped> {
     let scratch = cx.frame();
-    let slot = core::str::from_utf8(&want.slot).map_err(|_| Stopped::Unread(Unread::Text("a path is not UTF-8")))?;
+    let slot = core::str::from_utf8(&want.slot).map_err(|why| Stopped::PathNotUtf8 { valid: why.valid_up_to(), len: want.slot.len() })?;
     let probed = match known {
         Some(probed) => probed,
         None => sweep::probe_slot(cx, root, stamps, slot, want.module, scratch).map_err(Stopped::Unread)?,
@@ -9859,6 +9877,26 @@ pub(crate) fn outline_found<'h>(cx: &Cx, root: &Dir<ReadWrite>, stamps: &FromMet
     match outline_one(cx, root, stamps, &want, None, plants.lints, alloc) {
         Ok(one) => Ok(one),
         Err(Stopped::Unread(error)) => Err(error),
+        // `want.slot` is the bytes of `found.slot`, a `&str`, copied above.
+        Err(Stopped::PathNotUtf8 { .. }) => unreachable!("outline_found: the slot was copied from a `&str`, so it is UTF-8"),
+    }
+}
+
+#[cfg(test)]
+mod path_text_tests {
+    use super::{EngineCheckError, slot_str};
+    use blaze_drive::Name;
+
+    /// A slot that is not UTF-8 is a typed error naming the file, how far it is text, and the
+    /// site: never a fixed sentence that says which of a dozen places refused it.
+    #[test]
+    fn a_path_not_utf8_names_the_file_and_the_site() {
+        let name = Name::file(b"a/b.rs");
+        let refused = slot_str(b"a/\xffb.rs", Some(name), "plan").expect_err("not UTF-8");
+        assert!(matches!(refused, EngineCheckError::PathNotUtf8 { name: Some(got), valid: 2, len: 6, at: "plan" } if got == name), "{refused:?}");
+        let said = std::format!("{refused}");
+        assert!(said.contains("its first 2 of 6 bytes") && said.contains("`plan`"), "{said}");
+        assert_eq!(slot_str(b"a/b.rs", None, "plan").expect("UTF-8"), "a/b.rs");
     }
 }
 

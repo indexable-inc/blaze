@@ -397,6 +397,9 @@ pub(crate) enum BackRefused {
     /// The crate list it was sealed with does not open: a version 5 list of an old home (D160),
     /// or bytes of no list.
     List { key: Key, why: blaze_world::crate_list::ListError },
+    /// The crate list opens but a row's planners' fact (`what`) does not read (names.rs
+    /// `ListRefused::Fact`).
+    ListFact { key: Key, row: usize, what: &'static str },
 }
 
 impl fmt::Display for BackRefused {
@@ -410,6 +413,7 @@ impl fmt::Display for BackRefused {
             BackRefused::Payload { key, why } => write!(f, "the record at {key:?}: {why}"),
             BackRefused::Graph { key, why } => write!(f, "the record at {key:?}: {why}"),
             BackRefused::List { key, why } => write!(f, "the record at {key:?}: its crate list: {why}"),
+            BackRefused::ListFact { key, row, what } => write!(f, "the record at {key:?}: its crate list's row {row}: {what} (names.rs `of_list`)"),
         }
     }
 }
@@ -751,8 +755,10 @@ fn read_back<'f>(
     };
     let made = match names {
         Ok(made) => made,
-        Err(crate::names::NamesError::List(why)) => return refused(BackRefused::List { key, why }),
-        Err(_) => return Ok(Err(UnitsCause::World)),
+        // Either refusal is the stored record's, said as the cause the graph is discovered again
+        // (`UnitsCause::Refused`), never as "the world could not be made" (`UnitsCause::World`).
+        Err(crate::names::ListRefused::Open(why)) => return refused(BackRefused::List { key, why }),
+        Err(crate::names::ListRefused::Fact { row, what }) => return refused(BackRefused::ListFact { key, row, what }),
     };
     // The control of the tests that count the world's makes: the eager make, planted.
     #[cfg(test)]

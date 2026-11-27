@@ -139,6 +139,25 @@ pub enum NamesError {
     ListDiffers { differences: usize },
 }
 
+/// Why [`Names::of_list`] refused a crate list: the only two ways it can, so a caller matches
+/// both and no third arm guesses at the rest.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ListRefused {
+    /// The list does not open (blaze-world crate_list.rs).
+    Open(blaze_world::crate_list::ListError),
+    /// A row whose planners' fact this crate cannot read.
+    Fact { row: usize, what: &'static str },
+}
+
+impl From<ListRefused> for NamesError {
+    fn from(refused: ListRefused) -> NamesError {
+        match refused {
+            ListRefused::Open(why) => NamesError::List(why),
+            ListRefused::Fact { row, what } => NamesError::ListFact { row, what },
+        }
+    }
+}
+
 impl core::fmt::Display for NamesError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -1277,8 +1296,8 @@ impl<'f> Names<'f> {
     /// The names read from the crate list `list` (its bytes held to the command's end), the
     /// world made by need from `maker`'s record ([`Names::made_or_make`]). No world is made and
     /// no graph decoded here: O(crates), the list's rows read in place (end-state.md D157).
-    pub(crate) fn of_list(list_bytes: &'static [u8], maker: Option<Maker<'f>>, heap: Alloc<'static>) -> Result<Names<'f>, NamesError> {
-        let list = CrateList::open(list_bytes).map_err(NamesError::List)?;
+    pub(crate) fn of_list(list_bytes: &'static [u8], maker: Option<Maker<'f>>, heap: Alloc<'static>) -> Result<Names<'f>, ListRefused> {
+        let list = CrateList::open(list_bytes).map_err(ListRefused::Open)?;
         let n = list.len();
         let mut by_subject = blaze_own::Vec::with_capacity_in(n, heap);
         by_subject.extend((0..n).map(|r| (blaze_drive::key::crate_scope_name(&list.key(r)).subject, r)));
@@ -1287,7 +1306,7 @@ impl<'f> Names<'f> {
         for r in 0..n {
             if let Some(name) = list.script(r) {
                 if name[0] != Kind::Script as u8 {
-                    return Err(NamesError::ListFact { row: r, what: "a script part of another kind than `Script`" });
+                    return Err(ListRefused::Fact { row: r, what: "a script part of another kind than `Script`" });
                 }
                 let mut subject = [0u8; 32];
                 subject.copy_from_slice(&name[1..]);
@@ -1299,14 +1318,14 @@ impl<'f> Names<'f> {
             let ran_as = match module.ran_as {
                 1 => crate::scripts::RanAs::Wasm,
                 2 => crate::scripts::RanAs::Native,
-                _ => return Err(NamesError::ListFact { row: module.row, what: "a module's placement byte that no `RanAs` has" }),
+                _ => return Err(ListRefused::Fact { row: module.row, what: "a module's placement byte that no `RanAs` has" }),
             };
             modules.push(ModuleAt { subject: ContentId(module.subject), crate_at: module.row, ran_as });
         }
         // The list holds them sorted by (subject, row) (crate_list.rs `open` checks it).
         let mut script_placed = blaze_own::Vec::with_capacity_in(scripts.len(), heap);
         for (at, _) in scripts.iter() {
-            let module = modules.iter().find(|module| module.crate_at == *at).ok_or(NamesError::ListFact { row: *at, what: "a crate that reads a build script's run with no module lookup (ruling D115 (3))" })?;
+            let module = modules.iter().find(|module| module.crate_at == *at).ok_or(ListRefused::Fact { row: *at, what: "a crate that reads a build script's run with no module lookup (ruling D115 (3))" })?;
             script_placed.push(module.ran_as);
         }
         // The public crates, in the list's order, then their runs placed on the wasm path (as
