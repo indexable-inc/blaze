@@ -217,6 +217,14 @@ impl fmt::Display for List {
     }
 }
 
+pub struct Name(&'static str);
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.0)
+    }
+}
+
 pub struct Wrap<T>(T);
 
 impl<T: fmt::Display> fmt::Display for Wrap<T> {
@@ -290,10 +298,21 @@ impl Show for List {{
 }}
 
 {}
+
+pub struct Name(&'static str);
+
+impl Show for Name {{
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {{
+        out.str(self.0);
+    }}
+}}
+
+{}
 {}"#,
         bridge("Point"),
         bridge("Shape"),
         bridge("List"),
+        bridge("Name"),
         &A_LIB[A_LIB.find("\npub struct Wrap").unwrap_or(0)..],
     )
 }
@@ -376,6 +395,28 @@ impl fmt::Display for Id {
         write!(f, "#{}", self.0)
     }
 }
+
+pub struct Tag(&'static str);
+
+impl fmt::Display for Tag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.0)
+    }
+}
+"#;
+
+/// C's one file: B's `Id` alone.
+const C_LIB: &str = r#"mod text;
+
+use core::fmt;
+
+pub struct Id(u32);
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
 "#;
 
 const B_LIB_DISPLAY: &str = r#"mod text;
@@ -395,6 +436,21 @@ impl Show for Id {
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", Shown(self))
+    }
+}
+
+pub struct Tag(&'static str);
+
+impl Show for Tag {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str(self.0);
+    }
+}
+
+/// The bridge for `{}` users: the text is [`Show`]'s.
+impl fmt::Display for Tag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
     }
 }
 "#;
@@ -492,19 +548,19 @@ pub fn run() {
     let a = tmp.path().join("a");
     lay(&a, &Fixture { files: &[("src/lib.rs", A_LIB), ("src/dbg.rs", A_DBG)] });
     let a_lib = a_lib_display();
-    run_twice(&a, Mode::Display, 3, &[("generic-bound", 1), ("fails", 1)], &[("src/lib.rs", a_lib.as_str()), ("src/dbg.rs", A_DBG)]);
+    run_twice(&a, Mode::Display, 4, &[("generic-bound", 1), ("fails", 1)], &[("src/lib.rs", a_lib.as_str()), ("src/dbg.rs", A_DBG)]);
     run_twice(&a, Mode::Debug, 3, &[("debug-builder", 1)], &[("src/lib.rs", a_lib.as_str()), ("src/dbg.rs", A_DBG_DEBUG)]);
     // B: two placeholders put a width on unpinned values, so a writing impl's bridge does not
-    // pad; then `format`.
+    // pad, while one that `pad`s its whole text does; then `format`.
     let b = tmp.path().join("b");
     lay(&b, &Fixture { files: &[("src/lib.rs", B_LIB), ("src/text.rs", B_TEXT)] });
-    run_twice(&b, Mode::Display, 1, &[], &[("src/lib.rs", B_LIB_DISPLAY), ("src/text.rs", B_TEXT)]);
+    run_twice(&b, Mode::Display, 2, &[], &[("src/lib.rs", B_LIB_DISPLAY), ("src/text.rs", B_TEXT)]);
     run_twice(&b, Mode::Format, 3, &[("needs-alloc", 1), ("side-effect-order", 1)], &[("src/lib.rs", B_LIB_DISPLAY), ("src/text.rs", B_TEXT_FORMAT)]);
     // C: no blaze-text in the manifest: every site is a wall and nothing changes.
     let c = tmp.path().join("c");
-    lay(&c, &Fixture { files: &[("src/lib.rs", B_LIB)] });
+    lay(&c, &Fixture { files: &[("src/lib.rs", C_LIB)] });
     let manifest = c.join("crates/fx/Cargo.toml");
     std::fs::write(&manifest, "[package]\nname = \"fx\"\nversion = \"0.0.0\"\n").unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    run_twice(&c, Mode::Display, 0, &[("no-dep", 1)], &[("src/lib.rs", B_LIB)]);
+    run_twice(&c, Mode::Display, 0, &[("no-dep", 1)], &[("src/lib.rs", C_LIB)]);
     println!("{SCRIPT} selftest: ok");
 }

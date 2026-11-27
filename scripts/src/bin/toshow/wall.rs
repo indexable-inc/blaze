@@ -47,8 +47,9 @@ pub enum Wall {
     /// A `debug_struct`/`debug_tuple` impl while the workspace has `{:#?}` or `dbg!` sites
     /// (the count): the builders print those pretty, blaze-text has no pretty form.
     PrettyUsers(usize),
-    /// `f.pad(..)` while `Shown` does not truncate to a precision as `pad` does.
-    PadPrecision,
+    /// `f.pad(..)` beside other writes: `pad` cut and padded only its argument, the bridge's
+    /// `Shown` would do the whole text.
+    PadAmongWrites,
     /// A `write!` whose destination's type the text does not pin as a blaze `Put`.
     SinkUnknown,
     /// A `write!` into a `FixedString`: its `fmt::Write` refuses with an error the code may
@@ -106,7 +107,7 @@ impl Wall {
             Wall::DebugBuilder(_) => "debug-builder",
             Wall::WidthSemantics(_) => "width-semantics",
             Wall::PrettyUsers(_) => "pretty-users",
-            Wall::PadPrecision => "pad-precision",
+            Wall::PadAmongWrites => "pad-among-writes",
             Wall::SinkUnknown => "sink-unknown",
             Wall::FallibleSink => "fallible-sink",
             Wall::BadFormat(_) => "bad-format",
@@ -146,7 +147,7 @@ impl fmt::Display for Wall {
             Wall::DebugBuilder(what) => write!(f, "`{what}` has no form here"),
             Wall::WidthSemantics(n) => write!(f, "whether the impl honours a width is unknown, and {n} placeholders in the workspace put one on an unpinned value"),
             Wall::PrettyUsers(n) => write!(f, "a builder impl prints `{{:#?}}` pretty; {n} `{{:#?}}`/`dbg!` sites in the workspace would get the compact form"),
-            Wall::PadPrecision => f.write_str("`pad` truncates to a precision; `Shown` does not yet"),
+            Wall::PadAmongWrites => f.write_str("`f.pad(..)` beside other writes: `pad` cut and padded its argument only, `Shown` would do the whole text"),
             Wall::SinkUnknown => f.write_str("the destination's type is not pinned as a blaze `Put` by the text"),
             Wall::FallibleSink => f.write_str("a `FixedString` reports a refusal through `fmt::Write`'s error; as a `Put` it keeps it"),
             Wall::BadFormat(why) => write!(f, "the format string does not parse: {why}"),

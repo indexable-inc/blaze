@@ -21,8 +21,9 @@
 //! (`write!`, `write_str`) ignored the width and gets `write!(f, "{}", Shown(self))`, which
 //! ignores it too; one that hands the formatter to a field honoured whatever the field does,
 //! and gets `Shown`'s padding only when no placeholder in the workspace puts a width or a
-//! precision on an unpinned value (else `width-semantics`); `f.pad` truncates to a precision,
-//! which `Shown` does not, so it is a wall (`pad-precision`) until it does.
+//! precision on an unpinned value (else `width-semantics`); one that `f.pad`s its whole text
+//! gets `Shown`'s padding, which cuts to a precision and pads as `pad` does, and a `pad`
+//! beside other writes, where `pad` reached only its argument, is a wall (`pad-among-writes`).
 //!
 //! A body is rewritten site by site, each site's `fmt::Result` absorbed where it stands: a
 //! statement (`write!(f, ..)?;` to `out.str(..);`), a block's tail (`out.str(..);`), a match
@@ -44,10 +45,6 @@ use crate::spec::{cook, escape};
 use crate::toks::{NONE, opens};
 use crate::wall::Wall;
 use crate::{FileCx, Names, Plan, edit_for};
-
-/// `Shown` truncates to a precision as `Formatter::pad` does. While it does not, `f.pad(..)`
-/// is a wall.
-pub const SHOWN_HONOURS_PRECISION: bool = false;
 
 /// Core and std types whose `Debug` is hand-written: reflection would read their fields.
 const CORE_MANUAL: &[&str] = &[
@@ -171,6 +168,11 @@ pub struct Body {
     pub text: String,
     /// A site hands the formatter on (`x.fmt(f)`), so the width reached the value.
     pub delegates: bool,
+    /// The sites rewritten, and how many of them were `f.pad(..)`.
+    pub sites: usize,
+    pub pads: usize,
+    /// A `f.pad(..)?`: more may be written after the padded text.
+    pub pad_then_more: bool,
     pub needs: BTreeSet<Need>,
 }
 
@@ -204,6 +206,7 @@ pub fn translate_body(fx: &FileCx<'_, '_>, f: &Func, sink: &str, method: Option<
         }
         let site = site_at(fx, i, sink, method, &mut body)?;
         if let Some((a, b, text)) = site {
+            body.sites += 1;
             if let Rendered::Chain(c) = &text {
                 body.needs.extend(c.needs.iter().copied());
             }
@@ -312,8 +315,13 @@ fn site_at(fx: &FileCx<'_, '_>, i: usize, sink: &str, method: Option<Of>, body: 
         let calls = match src.s(i + 2) {
             "write_str" => format!(".str({arg})"),
             "write_char" => format!(".char({arg})"),
-            "pad" if !SHOWN_HONOURS_PRECISION => return Err(Wall::PadPrecision),
-            "pad" => format!(".str({arg})"),
+            // The bridge's `Shown` cuts and pads the whole text as `pad` did its argument
+            // (`bridge_for` says when that is the same text).
+            "pad" => {
+                body.pads += 1;
+                body.pad_then_more |= src.is(close + 1, TokenKind::Question);
+                format!(".str({arg})")
+            }
             "write_fmt" => {
                 let m = i + 4;
                 let inner = src.word(m, "format_args")
@@ -525,6 +533,12 @@ enum Bridge {
 }
 
 fn bridge_for(fx: &FileCx<'_, '_>, body: &Body) -> Result<Bridge, Wall> {
+    // `pad` cut and padded its argument; `Shown` does the whole text, the same text when the
+    // argument is all there is: one site, or every site a `pad` none of which goes on.
+    if body.pads > 0 {
+        let whole = body.sites == 1 || (body.pads == body.sites && !body.pad_then_more);
+        return if whole { Ok(Bridge::Pads) } else { Err(Wall::PadAmongWrites) };
+    }
     if fx.work.width_users == 0 {
         return Ok(Bridge::Pads);
     }
@@ -564,7 +578,7 @@ pub fn rewrite_impl(fx: &FileCx<'_, '_>, imp: &Impl, of: Of, plan: &mut Plan) ->
             }
             let calls = builder(fx, f, &sink)?;
             let text = format!("{{\n{fn_indent}    {out}{calls};\n{fn_indent}}}");
-            (Body { text, delegates: true, needs: BTreeSet::new() }, Bridge::Pads)
+            (Body { text, delegates: true, ..Body::default() }, Bridge::Pads)
         }
         Of::Debug if ["debug_list", "debug_set", "debug_map", "finish_non_exhaustive"].iter().any(|w| src.has_word(f.body.0, f.body.1, w)) => {
             let what = ["debug_list", "debug_set", "debug_map", "finish_non_exhaustive"].into_iter().find(|w| src.has_word(f.body.0, f.body.1, w)).unwrap_or("");

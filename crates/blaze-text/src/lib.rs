@@ -29,6 +29,7 @@
 //! | `format_args!("x = {x}")` | `show_with(\|out\| _ = out.str("x = ").int(x))` |
 //! | `{x}` of a float | `.float(x)`: `{}`'s form (`1`, `0.1`, `1e300` in full) |
 //! | `{x}` of an integer bound by reference (`x: &u32`) | `.int(x)`: `&I` is an [`Integer`] too |
+//! | `f.pad(s)` in a `Display`; `{:>8.3}` of a converted type where code is not yet moved | `.str(s)` in its `Show`, and the bridge `Shown(x)`, which cuts to a precision and pads to a width as `Formatter::pad` does |
 //! | `{x:?}` | `.debug(&x)` (`.float_debug(x)` for a float alone: `1.0`, `1e16`) |
 //! | `println!(..)` | bstd's `out.line_with(cx, \|o\| o.str(..))?` |
 //!

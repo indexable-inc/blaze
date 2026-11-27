@@ -29,33 +29,71 @@ impl Put for ToFormatter<'_, '_> {
     }
 }
 
+/// The text as `Formatter::pad` writes a string: a precision cuts it to that many characters,
+/// then a width pads it with the fill on the side the alignment names (left when none named;
+/// centred, the odd fill goes after). So a converted type in `{:>8}` or `{:.3}` of code not
+/// yet moved prints as a `pad`-ing `Display` did. The `0` and `+` flags do nothing here, as
+/// they do nothing to `pad`.
 impl<T: Show> fmt::Display for Shown<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Width and alignment from the format string apply, measured in characters.
+        let (width, precision, fill, align) = (f.width(), f.precision(), f.fill(), f.align());
         let mut out = ToFormatter { f, result: Ok(()) };
-        if let Some(width) = out.f.width() {
-            let mut count = Count::new();
-            self.0.show(&mut count);
-            let pad = width.saturating_sub(count.chars);
-            let fill = out.f.fill();
-            let (before, after) = match out.f.align() {
-                Some(fmt::Alignment::Right) => (pad, 0),
-                Some(fmt::Alignment::Center) => (pad / 2, pad - pad / 2),
-                Some(fmt::Alignment::Left) | None => (0, pad),
-            };
-            let mut one = [0u8; 4];
-            let fill = fill.encode_utf8(&mut one);
-            for _ in 0..before {
-                out.put_str(fill);
-            }
-            self.0.show(&mut out);
-            for _ in 0..after {
-                out.put_str(fill);
-            }
+        let Some(width) = width else {
+            show_upto(&self.0, &mut out, precision);
             return out.result;
+        };
+        // Measured in characters, as `pad` measures.
+        let mut count = Count::new();
+        show_upto(&self.0, &mut count, precision);
+        let pad = width.saturating_sub(count.chars);
+        let (before, after) = match align {
+            Some(fmt::Alignment::Right) => (pad, 0),
+            Some(fmt::Alignment::Center) => (pad / 2, pad - pad / 2),
+            Some(fmt::Alignment::Left) | None => (0, pad),
+        };
+        let mut one = [0u8; 4];
+        let fill = fill.encode_utf8(&mut one);
+        for _ in 0..before {
+            out.put_str(fill);
         }
-        self.0.show(&mut out);
+        show_upto(&self.0, &mut out, precision);
+        for _ in 0..after {
+            out.put_str(fill);
+        }
         out.result
+    }
+}
+
+/// `value`'s text into `out`, cut after `precision` characters when there is one.
+fn show_upto<T: Show + ?Sized>(value: &T, out: &mut dyn Put, precision: Option<usize>) {
+    match precision {
+        None => value.show(out),
+        Some(left) => value.show(&mut Upto { inner: out, left }),
+    }
+}
+
+/// A sink passing on at most `left` more characters and dropping the rest: `pad`'s precision.
+struct Upto<'p> {
+    inner: &'p mut dyn Put,
+    left: usize,
+}
+
+impl Put for Upto<'_> {
+    fn put_str(&mut self, text: &str) {
+        if self.left == 0 {
+            return;
+        }
+        match text.char_indices().nth(self.left) {
+            // More than `left` characters: the first `left` of them.
+            Some((end, _)) => {
+                self.inner.put_str(&text[..end]);
+                self.left = 0;
+            }
+            None => {
+                self.left -= text.chars().count();
+                self.inner.put_str(text);
+            }
+        }
     }
 }
 

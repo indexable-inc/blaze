@@ -587,6 +587,17 @@ fn show_and_columns() {
     assert_eq!(text(|o| _ = o.left(&"name", 8).right(&Fixed(2.5f64, 1), 6).byte(b'|')), "name       2.5|");
     assert_eq!(format!("{}", Shown(ParseError { at: 3, expected: "a digit" })), "expected a digit at byte 3");
     assert_eq!(format!("[{:^7}]", Shown("ab")), "[  ab   ]");
+    // `Shown` pads and cuts as `Formatter::pad` does a `str`: every spec against `format!`.
+    macro_rules! pads {
+        ($($spec:literal),* $(,)?) => {$(
+            for s in ["", "a", "abcdef", "héllo wörld", "tab\t\u{301}e"] {
+                assert_eq!(format!($spec, Shown(s)), format!($spec, s), "{} of {s:?}", $spec);
+            }
+        )*};
+    }
+    pads!("{}", "{:.0}", "{:.1}", "{:.3}", "{:.30}", "{:8}", "{:<8}", "{:>8}", "{:^8}", "{:^9}", "{:>8.3}", "{:^9.2}", "{:*<6.1}", "{:é^7}", "{:2.5}", "{:08.2}", "{:+.2}");
+    let (w, p) = (11usize, 4usize);
+    assert_eq!(format!("{:>w$.p$}", Shown("héllo wörld")), format!("{:>w$.p$}", "héllo wörld"));
     assert_eq!(text(|o| _ = o.repeat('-', 20).repeat('é', 2)), "--------------------éé");
 }
 
