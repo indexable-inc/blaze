@@ -402,7 +402,7 @@ impl Terminal {
         if !self.progress {
             return;
         }
-        use std::fmt::Write as _;
+        use core::fmt::Write as _;
         let (state, percent) = match progress {
             Progress::Clear => (0, 0),
             Progress::Normal(it) => (1, it.min(100)),

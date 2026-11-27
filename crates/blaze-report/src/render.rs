@@ -393,7 +393,7 @@ fn below<'p>(path: &'p str, dir: &str) -> Option<&'p str> {
 
 /// A time: `0.12s` below 10 seconds, `38s` below a minute, `1m12s`, `2h05m`.
 pub(crate) fn took_into(out: &mut String, ns: u64) {
-    use std::fmt::Write as _;
+    use core::fmt::Write as _;
     let secs = ns / 1_000_000_000;
     // Writing to a String cannot fail.
     let _ = match secs {
@@ -421,7 +421,7 @@ fn styled(out: &mut String, caps: Caps, style: &str, write: impl FnOnce(&mut Str
 }
 
 fn spaces(out: &mut String, count: usize) {
-    out.extend(std::iter::repeat_n(' ', count));
+    out.extend(core::iter::repeat_n(' ', count));
 }
 
 /// A text cut at its spaces for wrapping: each atom a word or a styled span, the spaces

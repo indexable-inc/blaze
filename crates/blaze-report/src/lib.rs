@@ -369,7 +369,7 @@ impl Text {
 
 /// `n` in decimal at the end of `out`.
 fn push_number(out: &mut String, n: u64) {
-    use std::fmt::Write as _;
+    use core::fmt::Write as _;
     // Writing to a String cannot fail.
     let _ = write!(out, "{n}");
 }

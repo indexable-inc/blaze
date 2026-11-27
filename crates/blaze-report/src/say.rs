@@ -13,7 +13,7 @@
 //! time and are prose (another program's message) go in as [`Words`], which is the one
 //! explicit way to say so.
 
-use std::time::Duration;
+use core::time::Duration;
 
 use crate::{Span, Text};
 
