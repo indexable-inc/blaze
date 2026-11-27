@@ -1,59 +1,46 @@
-//! blaze v2's hash-consing of query values.
+//! blaze v2's values stored once by content: [`Consed`], what a value's content is;
+//! [`content_of`], its [`ContentId`] (the BLAKE3 of the type's domain, then what
+//! [`Consed::hash_content`] feeds); and [`ContentMap`], the single-owner map of values found by
+//! that id, in an allocator its caller names. bstd re-exports the four (`bstd::map::{Content,
+//! ContentMap, Mismatch, content_of}`).
 //!
-//! - Equal values are stored once: a [`HashCons`] of `T` hands out one [`Interned`] handle (and
-//!   one dense [`Idx`]) per distinct value, so comparing two values is comparing two pointers.
-//! - A value's [`ContentId`] is computed once, when it is interned ([`Consed::hash_content`]),
-//!   and kept beside it: its first 128 bits are the value's [`Fingerprint`], which early cutoff
-//!   compares without hashing the value again. A value made of interned parts hashes their
-//!   content IDs, not their values, so interning a new composite costs its direct parts only.
-//! - Reads take no lock and write nothing shared: an [`Idx`] or a fingerprint to `&T` is acquire
-//!   loads and index arithmetic. An insert locks only the shard its fingerprint falls in.
-//! - Two unequal values with one content ID, or one fingerprint, stop the process naming the
-//!   type ([`HashCons::intern`]): they would alias in every memo that compares fingerprints.
-//! - Determinism: an [`Idx`] (and an [`Interned`]'s address) depends on the order threads
-//!   interned in, so neither goes into a hash, a key or an output. [`Interned`] hashes as its
-//!   fingerprint, has no `Ord`, and persists as its value's bytes; a pack of a whole interner
-//!   ([`HashCons::write_pack`]) is sorted by content ID; [`blaze_ids::Hasher`] takes no `Idx`.
-//! - Values persist by content and are interned again on load ([`Load`], [`HashCons::load`],
-//!   [`HashCons::load_pack`]), each checked against the content ID it was written with.
+//! - Two unequal values with one content ID stop the process naming the type
+//!   ([`ContentMap::insert`]): they would alias in every table keyed by the id.
+//! - A value that comes with an id from outside is stored only when the id is its own
+//!   ([`ContentMap::insert_claimed`]).
+//! - Determinism: the map's order never reaches an output; what it prints is sorted by id.
+//!
+//! The shared, sharded interner that was here (`HashCons`, `Interned`, its packs and
+//! `hash_std`) was deleted with nothing calling it (D172); the shared tables are blaze-core's
+//! `SharedMap` and blaze-ids' interner.
+//!
+//! A sans-IO core: it reaches no clock, environment or IO, and allocates only in the map's own
+//! allocator.
 
-// No unsafe code of its own; `blaze_format::record!` writes the `unsafe impl Record` of the
-// pack's records, allowed on that module alone.
-#![cfg_attr(not(test), no_std)]
-#![deny(unsafe_code)]
-// `ContentMap` names its allocator.
-#![feature(allocator_ext)]
+#![no_std]
+// `ContentMap` names its allocator; blaze's lints name their tool (inert under rustc).
+#![feature(allocator_ext, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![forbid(unsafe_code)]
 
-
-extern crate alloc;
-mod content_map;
-mod persist;
-mod std_hash;
-mod table;
-
+// The tests' models and printing.
 #[cfg(test)]
-mod tests;
+extern crate std;
 
-/// Counts allocations so the read and hit paths' tests hold them to none.
-#[cfg(all(test, not(blaze_check)))]
-#[global_allocator]
-static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
+mod content_map;
 
 use blaze_ids::{ContentId, Domain, Hasher};
 
-pub use crate::{
-    content_map::{ContentMap, Mismatch},
-    persist::{Load, PACK_SCHEMA},
-    std_hash::hash_std,
-    table::{HashCons, Interned},
-};
+pub use crate::content_map::{ContentMap, Mismatch};
 
-/// A value that is hash-consed: fingerprinted once, when it is interned.
+/// A value stored by content: its id is computed from what it feeds.
 ///
 /// [`Consed::hash_content`] must feed everything [`Eq`] compares, and nothing it ignores:
-/// equal values feed equal bytes, unequal values different bytes. An interned part is fed by
-/// its content ID ([`Interned::hash_into`]), never by its [`Idx`] or address. A value that
-/// breaks this is found when its twin is interned, and the process stops naming its type.
+/// equal values feed equal bytes, unequal values different bytes. A part that is itself stored
+/// by content is fed by its content ID, never by an index or an address. A value that breaks
+/// this is found when its twin is inserted, and the process stops naming its type.
 pub trait Consed: Eq + Send + Sync + Sized {
     /// The domain of the type's content IDs, naming it and the version of its content
     /// (`"blaze v2 <what> <n>"`): declared once as a `static`.
@@ -63,7 +50,7 @@ pub trait Consed: Eq + Send + Sync + Sized {
     fn hash_content(&self, hasher: &mut Hasher);
 }
 
-/// The content ID of `value`: what [`HashCons::intern`] computes once per value it is given.
+/// The content ID of `value`: what [`ContentMap::insert`] computes once per value it is given.
 pub fn content_of<T: Consed>(value: &T) -> ContentId {
     let mut hasher = Hasher::of(T::domain());
     value.hash_content(&mut hasher);
