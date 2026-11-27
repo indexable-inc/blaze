@@ -1,13 +1,11 @@
-//! The `_in` forms (a buffer in the caller's allocator, the bstd move) against the forms they
-//! replace, on `alloc`'s `Vec` and `String`: equal bytes for equal input, or a caller that moves
-//! changes what it writes. A wrong `_in` body (a missed `truncate` after the 8-byte store, a sign
-//! byte of the unsigned form, the nibbles swapped) fails here.
+//! [`Put`] on `blaze_own::Vec` (a buffer in the caller's allocator, the bstd move) against the
+//! `Put` it replaces, on `alloc`'s `Vec`: equal bytes for equal input, or a caller that moves
+//! changes what it writes. A wrong body (a missed `truncate` after the 8-byte store, a sign byte
+//! of the unsigned form) fails here.
 //!
 //! Expected: `test own_tests::in_forms_write_the_bytes_the_old_forms_write ... ok`.
 
-
 use crate::cursor::Put;
-use crate::hex;
 
 /// Values at every length boundary of LEB128 (1 to 10 bytes, both signs), so both paths of
 /// blaze-leb128's `append` run under the `Put` on `blaze_own::Vec`: the 8-byte store with room
@@ -46,15 +44,5 @@ fn in_forms_write_the_bytes_the_old_forms_write() {
                 assert_eq!(new.as_slice(), old.as_slice(), "put_sleb on blaze_own::Vec of {value}");
             }
         }
-    }
-    let bytes: [u8; 6] = [0x00, 0x0f, 0xf0, 0x5a, 0xa5, 0xff];
-    for len in 0..=bytes.len() {
-        let old = hex::encode(&bytes[..len]);
-        let new = hex::encode_in(&bytes[..len], alloc);
-        assert_eq!(new.as_str(), old.as_str(), "hex::encode_in of {len} bytes");
-        let mut appended = blaze_own::String::new_in(alloc);
-        appended.push_str("x");
-        hex::encode_into_in(&bytes[..len], &mut appended);
-        assert_eq!(appended.as_str(), ["x", old.as_str()].concat(), "hex::encode_into_in of {len} bytes");
     }
 }

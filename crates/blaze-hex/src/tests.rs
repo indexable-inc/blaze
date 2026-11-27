@@ -97,6 +97,70 @@ fn display_and_comparison_write_nothing_extra() {
     assert!(!is_encoding("0fa5ff", &[0x00, 0x0f, 0xa5, 0xff]));
 }
 
+/// Moved from blaze-format's `hex` tests when it was deleted: a sign or space where a digit
+/// goes (`u8::from_str_radix`, which two old copies used, took `+5` for a byte), a mismatch in
+/// the last digit, and an append after text already there.
+#[test]
+fn a_checksum_is_its_digits_and_nothing_else() {
+    let checksum = "75".repeat(32);
+    assert_eq!(decode_array::<32>(checksum.as_bytes()), Ok([0x75; 32]));
+    assert_eq!(decode_array::<32>(format!("+5{}", &checksum[2..]).as_bytes()), Err(DecodeError::NotADigit { at: 0, byte: b'+' }));
+    assert_eq!(decode_array::<32>(format!(" 5{}", &checksum[2..]).as_bytes()), Err(DecodeError::NotADigit { at: 0, byte: b' ' }));
+    assert_eq!(decode_array::<1>(b"g0"), Err(DecodeError::NotADigit { at: 0, byte: b'g' }));
+    assert!(!is_encoding("000fa5fe", &[0x00, 0x0f, 0xa5, 0xff]));
+    let mut appended = String::new_in(heap());
+    appended.push_str("x");
+    encode_append(&[0x00, 0x0f, 0xf0, 0x5a, 0xa5, 0xff], &mut appended);
+    assert_eq!(appended.as_str(), "x000ff05aa5ff");
+}
+
+/// blaze-global's `bundle::unhex` as it was (`to_digit(16)`, either case): the reference for
+/// [`decode_array`].
+fn decode_reference<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
+    if text.len() != 2 * N {
+        return None;
+    }
+    let digit = |it: u8| (it as char).to_digit(16).map(|it| it as u8);
+    let mut out = [0; N];
+    for (at, pair) in text.chunks_exact(2).enumerate() {
+        out[at] = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Some(out)
+}
+
+/// blaze-inproc's `handshake::unhex` as it was (lowercase only): the reference for
+/// [`decode_lower_array`].
+fn decode_lower_reference<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
+    if text.len() != 2 * N {
+        return None;
+    }
+    let digit = |it: u8| match it {
+        b'0'..=b'9' => Some(it - b'0'),
+        b'a'..=b'f' => Some(it - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0; N];
+    for (at, pair) in text.chunks_exact(2).enumerate() {
+        out[at] = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Some(out)
+}
+
+/// The fixed decodes accept and refuse what the copies they replaced did, on texts of digits,
+/// near-digits and any byte.
+#[test]
+fn decodes_as_the_copies_did() {
+    check(Config::DEFAULT, |tape| {
+        let text: StdVec<u8> = tape.vec(0..=19, "text", |tape| match tape.below(2, "kind") {
+            0 => *tape.one_of(b"09afAFg+", "digit or near one"),
+            _ => tape.int::<u8>("any byte"),
+        });
+        assert_eq!(decode_array::<8>(&text).ok(), decode_reference::<8>(&text));
+        assert_eq!(decode_lower_array::<8>(&text).ok(), decode_lower_reference::<8>(&text));
+        assert_eq!(decode_array::<4>(&text).ok(), decode_reference::<4>(&text));
+    });
+}
+
 /// The vector path is its scalar twin at every length and alignment around the 16-byte blocks.
 #[test]
 fn the_vector_path_is_the_scalar_one() {

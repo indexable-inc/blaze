@@ -39,13 +39,14 @@ use blaze_ids::ContentId;
 pub use blaze_keyed::kind::Tier;
 use blaze_keyed::store::{Refused, SegmentRef, StoreError, Verifier, WireError};
 pub use blaze_keyed::store::Statement;
+use blaze_hex::Hex;
 use blaze_own::{Alloc, BTreeMap, BTreeSet, Vec};
 #[cfg(feature = "sign")]
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
 use crate::{
     name::{BadName, ObjectName, Toolchain},
-    wire::{Bounded, Hex, hex, key_at, sig_at, u32_at, u64_at},
+    wire::{Bounded, hex, key_at, sig_at, u32_at, u64_at},
 };
 #[cfg(feature = "sign")]
 use crate::wire::{put_u32, put_u64};
@@ -56,7 +57,7 @@ pub struct PublicKey(pub [u8; 32]);
 
 impl PublicKey {
     pub fn from_hex(text: &str) -> Option<PublicKey> {
-        blaze_format::hex::decode::<32>(text.trim()).map(PublicKey)
+        blaze_hex::decode_array::<32>(text.trim().as_bytes()).ok().map(PublicKey)
     }
 }
 
@@ -112,7 +113,8 @@ impl Signer {
     /// The signer of a seed in hex (64 digits), `what` naming where it came from. The error
     /// never holds the text.
     pub fn from_hex(what: &'static str, text: &str) -> Result<Signer, BadSeed> {
-        let seed = blaze_format::hex::decode::<32>(text.trim()).ok_or(BadSeed { what })?;
+        // Not the `DecodeError`: it names a byte of the seed.
+        let seed = blaze_hex::decode_array::<32>(text.trim().as_bytes()).map_err(|_| BadSeed { what })?;
         Ok(Signer::from_seed(&seed))
     }
 

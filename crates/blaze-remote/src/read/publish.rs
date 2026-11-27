@@ -6,13 +6,13 @@
 //! origin is filled by adding objects and then replacing the head.
 
 use blaze_cas::plain::{Entry, Namespace, check_segment};
+use blaze_hex::Hex;
 use blaze_ids::ContentId;
 use blaze_keyed::store::{ENTRY, StoreError};
 use blaze_own::{Alloc, Vec};
 
 use super::form::{self, Head, Object, PAGE_ENTRIES_MOST, REMOTE_ENTRY, Row};
 use crate::trust::Signer;
-use crate::wire::Hex;
 use crate::wire_segment::{self, WireSegmentError};
 
 /// Why segments were not sealed into an origin's objects: each names the segment.

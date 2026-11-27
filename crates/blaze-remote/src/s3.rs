@@ -31,7 +31,7 @@ pub struct Signed<'a> {
 }
 
 fn sha256_hex<'a>(bytes: &[u8], alloc: Alloc<'a>) -> String<Alloc<'a>> {
-    blaze_format::hex::encode_in(digest::digest(&digest::SHA256, bytes).as_ref(), alloc)
+    blaze_hex::encode_in(digest::digest(&digest::SHA256, bytes).as_ref(), alloc)
 }
 
 /// HMAC-SHA256 of `message` under `key`: its 32-byte tag.
@@ -147,7 +147,7 @@ pub fn sign<'a>(
     let k_region = hmac_sha256(&k_date, b"auto");
     let k_service = hmac_sha256(&k_region, b"s3");
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = blaze_format::hex::encode_in(&hmac_sha256(&k_signing, to_sign.as_bytes()), alloc);
+    let signature = blaze_hex::encode_in(&hmac_sha256(&k_signing, to_sign.as_bytes()), alloc);
     headers.push((
         String::from_str_in("authorization", alloc),
         format_in!(alloc, "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}", credentials.access_key_id),

@@ -37,11 +37,12 @@ use core::fmt;
 use blaze_cas::plain::{Entry, Namespace};
 use blaze_ids::ContentId;
 use blaze_ids::fuse::Fuse8;
+use blaze_hex::Hex;
 use blaze_keyed::store::{ENTRY, FOOTER, HEADER, SEGMENT_MOST};
 use blaze_own::{Alloc, Vec};
 
 use crate::trust::{Ledger, PublicKey};
-use crate::wire::{Hex, id_at, key_at, sig_at, u32_at, u64_at};
+use crate::wire::{id_at, key_at, sig_at, u32_at, u64_at};
 use crate::wire_segment::{WIRE_MIN_LEN, WIRE_MOST};
 
 /// The read path's own objects' format.
