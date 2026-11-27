@@ -32,15 +32,15 @@
 // part by its lazy node's index instead of a pointer finds its tree by a lookup through the
 // file's tree on every step, several dependent loads where this has one.
 
-use std::{
+use core::{
     cell::{Cell, RefCell},
     fmt,
     hash::{Hash, Hasher},
     iter,
     ops::Range,
     ptr,
-    sync::Arc,
 };
+use std::sync::Arc;
 
 use blaze_hash::{FixedState, Map};
 use std::alloc::Global;
@@ -740,7 +740,7 @@ impl SyntaxToken {
 
     #[inline]
     pub fn ancestors(&self) -> impl Iterator<Item = SyntaxNode> {
-        std::iter::successors(self.parent(), SyntaxNode::parent)
+        core::iter::successors(self.parent(), SyntaxNode::parent)
     }
 
     #[inline]
@@ -1069,7 +1069,7 @@ impl Iterator for Preorder {
     type Item = WalkEvent<SyntaxNode>;
 
     fn next(&mut self) -> Option<WalkEvent<SyntaxNode>> {
-        let skip = std::mem::take(&mut self.skip_subtree);
+        let skip = core::mem::take(&mut self.skip_subtree);
         let event = match self.last.take() {
             None if self.done => None,
             // clone: the walk keeps its start to stop at and returns entering it, a count bump
@@ -1118,7 +1118,7 @@ impl Iterator for PreorderWithTokens {
     type Item = WalkEvent<SyntaxElement>;
 
     fn next(&mut self) -> Option<WalkEvent<SyntaxElement>> {
-        let skip = std::mem::take(&mut self.skip_subtree);
+        let skip = core::mem::take(&mut self.skip_subtree);
         let event = match self.last.take() {
             None if self.done => None,
             // clone: the walk keeps its start to stop at and returns entering it, a count bump

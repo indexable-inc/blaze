@@ -9,13 +9,13 @@
 //! up or sideways out of a part's children comes back to the file's tree. A view never stands at
 //! a part's root element: that element is the lazy node, so equal elements are equal views.
 
-use std::{
+use core::{
     fmt,
     hash::{Hash, Hasher},
     iter,
     marker::PhantomData,
-    sync::Arc,
 };
+use std::sync::Arc;
 
 use crate::{
     flat::FlatTree, Direction, FlatTreeBuilder, Language, NodeOrToken, SyntaxKind, TextRange,
@@ -35,7 +35,7 @@ impl NodeId {
     pub const FILE: u32 = u32::MAX;
 }
 
-const _: () = assert!(std::mem::size_of::<NodeId>() == 8);
+const _: () = assert!(core::mem::size_of::<NodeId>() == 8);
 
 /// The tree an element is in: the file's (`part == NodeId::FILE`, `tree == file`) or the part
 /// of the file's lazy node `part`.
@@ -539,7 +539,7 @@ impl<'t, L: Language> Node<'t, L> {
         let (place, at) = self.inner();
         let numbers = elided.iter().map(|node| {
             assert!(
-                std::ptr::eq(node.tree, place.tree),
+                core::ptr::eq(node.tree, place.tree),
                 "the elided {:?} at {:?} is not in the flat tree of the {:?} it is cut from",
                 node.kind(),
                 node.text_range(),
@@ -1073,7 +1073,7 @@ impl<'t, L: Language> Iterator for Preorder<'t, L> {
     type Item = WalkEvent<Node<'t, L>>;
 
     fn next(&mut self) -> Option<WalkEvent<Node<'t, L>>> {
-        let skip = std::mem::take(&mut self.skip_subtree);
+        let skip = core::mem::take(&mut self.skip_subtree);
         let event = match self.last {
             None if self.done => None,
             None => Some(WalkEvent::Enter(self.start)),
@@ -1115,7 +1115,7 @@ impl<'t, L: Language> Iterator for PreorderWithTokens<'t, L> {
     type Item = WalkEvent<Element<'t, L>>;
 
     fn next(&mut self) -> Option<WalkEvent<Element<'t, L>>> {
-        let skip = std::mem::take(&mut self.skip_subtree);
+        let skip = core::mem::take(&mut self.skip_subtree);
         let event = match self.last {
             None if self.done => None,
             None => Some(WalkEvent::Enter(self.start)),

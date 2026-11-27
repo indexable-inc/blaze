@@ -1,12 +1,12 @@
-use std::{fmt, iter, marker::PhantomData, ops::Range};
+use core::{fmt, iter, marker::PhantomData, ops::Range};
 
 use crate::{
     cursor, Direction, FlatTreeBuilder, NodeOrToken, SyntaxKind, SyntaxText, TextRange, TextSize,
     TokenAtOffset, WalkEvent,
 };
 
-pub trait Language: Sized + Copy + fmt::Debug + Eq + Ord + std::hash::Hash {
-    type Kind: Sized + Copy + fmt::Debug + Eq + Ord + std::hash::Hash;
+pub trait Language: Sized + Copy + fmt::Debug + Eq + Ord + core::hash::Hash {
+    type Kind: Sized + Copy + fmt::Debug + Eq + Ord + core::hash::Hash;
 
     fn kind_from_raw(raw: SyntaxKind) -> Self::Kind;
     fn kind_to_raw(kind: Self::Kind) -> SyntaxKind;
