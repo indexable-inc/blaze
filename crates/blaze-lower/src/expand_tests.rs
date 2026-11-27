@@ -17,6 +17,7 @@ use blaze_own::Alloc;
 
 use crate::by_name::ByName;
 use crate::columns::View;
+use crate::driver::{Refused, Unresolved};
 use crate::form::*;
 use crate::{Cfg, CfgAnswer, Edition, Lowered, lower_body_expanding};
 
@@ -346,7 +347,7 @@ fn lower_items(defs: &[(&'static str, &str)], text: &str) -> (crate::FileStats, 
 fn an_item_macro_chain_is_refused_at_the_depth_bound() {
     let (stats, records) = lower_items(&[("once", "() => { once!{} }")], "once!{}");
     assert_eq!(stats.macro_calls_expanded, u64::from(crate::EXPANSION_DEPTH));
-    assert_eq!(records.1, [(String::from("once"), crate::Bound::Depth)]);
+    assert_eq!(records.1, [(String::from("once"), Refused::Bound(crate::Bound::Depth))]);
 }
 
 /// An item macro whose output calls it twice is refused at the item's budget: the depth bound
@@ -357,7 +358,7 @@ fn an_item_macro_that_fans_out_is_refused_at_the_budget() {
     assert_eq!(stats.macro_calls_expanded, u64::from(crate::EXPANSION_BUDGET));
     assert!(stats.macro_calls_over_budget > 0);
     assert!(records.1.iter().all(|(path, _)| path == "twice"), "each refusal names the macro");
-    assert!(records.1.contains(&(String::from("twice"), crate::Bound::Budget)));
+    assert!(records.1.contains(&(String::from("twice"), Refused::Bound(crate::Bound::Budget))));
 }
 
 /// Every range of a body whose expansions are longer than its item reads its own bytes through
@@ -613,7 +614,7 @@ fn bstd_outcome_status_expands_its_write() {
 /// What [`crate::lower_file`] gave for each item: its text, which record, and that record's
 /// dump with its unhandled rows, diagnostics and conversion.
 #[derive(Default)]
-struct Records(StdVec<(String, crate::What, String)>, StdVec<(String, crate::Bound)>);
+struct Records(StdVec<(String, crate::What, String)>, StdVec<(String, Refused)>);
 
 impl crate::Sink for Records {
     fn record(&mut self, item: &crate::ItemRef<'_>, what: crate::What, _: ContentId, outcome: crate::Outcome<'_, '_>) {
@@ -630,7 +631,7 @@ impl crate::Sink for Records {
     }
 
     fn refused(&mut self, _: &crate::ItemRef<'_>, refusal: crate::Refusal<'_>) {
-        self.1.push((String::from(refusal.path), refusal.bound));
+        self.1.push((String::from(refusal.path), refusal.why));
     }
 }
 
@@ -840,6 +841,78 @@ fn derived(text: &str) -> (crate::FileStats, Records) {
     let mut records = Records::default();
     let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, Alloc::global());
     (stats, records)
+}
+
+/// A resolver whose every answer is one planted refusal.
+struct Planted(crate::by_name::NoMacro<'static>);
+
+impl<'d> crate::by_name::MacroNames<'d> for Planted {
+    fn resolve<'a>(
+        &self,
+        _: &str,
+        _: crate::by_name::PathAt,
+        _: blaze_expand::ProcKind,
+        _: Alloc<'a>,
+    ) -> Result<crate::by_name::Resolved<'d, 'a>, crate::by_name::NoMacro<'a>>
+    where
+        'd: 'a,
+    {
+        Err(self.0)
+    }
+}
+
+/// `text`'s items lowered with every path resolved to `no`.
+fn planted(no: crate::by_name::NoMacro<'static>, text: &str) -> (crate::FileStats, Records) {
+    let names: &'static Planted = Box::leak(Box::new(Planted(no)));
+    let alloc: Alloc<'static> = blaze_own::testing::heap().alloc();
+    let mut expander = ByName::with_names(names, Host, alloc);
+    let mut records = Records::default();
+    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, alloc);
+    (stats, records)
+}
+
+/// A derive or an attribute whose path the resolver could not read is a typed refusal handed
+/// to the sink, never the item lowered without the derive's impl (or with the attribute read
+/// as inert) and a counter bumped: a step over records not held yet is a Need
+/// (`Refused::is_need`), another refusal names its cause, and only a path found to name
+/// nothing is `Unsupported` (an inert attribute's item is lowered).
+/// CONTROLS: in by_name.rs `derive`, put back `Err(_) => return Expansion::Unsupported`: the
+/// Need and Path asserts fail; in by_name.rs `attr`, put back `let Ok(resolved) = .. else {
+/// return Expansion::Unsupported }`: the attribute's item is lowered and its assert fails; in
+/// driver.rs `queue_expansion`, make the `Unsupported` arm bump the stat only: `records.1` of
+/// the not-found derive is empty and its assert fails.
+#[test]
+fn an_unresolved_derive_or_attribute_is_a_refusal_naming_why() {
+    use blaze_scope::names::{PathError, Unheld, Why as PathWhy};
+    use blaze_scope::resolve::MacroDefError;
+    use crate::by_name::NoMacro;
+    let derive = "#[derive(Later)]\nstruct S { a: u8 }\n";
+    let module = blaze_id::ItemKey(ContentId([3; 32]));
+    let not_read = PathError { module, at: 0, why: PathWhy::NotRead { module, layer: Unheld::Step } };
+    let (stats, records) = planted(NoMacro::Names(MacroDefError::Path(not_read)), derive);
+    assert_eq!(records.1, [(String::from("Later"), Refused::Unresolved(Unresolved::Need(not_read)))]);
+    assert!(records.1[0].1.is_need());
+    assert_eq!((stats.needs, stats.macro_calls_unsupported, stats.macro_calls_failed), (1, 0, 0), "{stats:#?}");
+
+    let private = PathError { module, at: 0, why: PathWhy::Private };
+    let (stats, records) = planted(NoMacro::Names(MacroDefError::Path(private)), derive);
+    assert_eq!(records.1, [(String::from("Later"), Refused::Unresolved(Unresolved::Path(private)))]);
+    assert_eq!((stats.needs, stats.macro_calls_failed), (0, 1), "{stats:#?}");
+
+    let not_found = PathError { module, at: 0, why: PathWhy::NotFound };
+    let (stats, records) = planted(NoMacro::Names(MacroDefError::Path(not_found)), derive);
+    assert_eq!(records.1, [(String::from("Later"), Refused::Unsupported)]);
+    assert_eq!(stats.macro_calls_unsupported, 1, "{stats:#?}");
+
+    // An attribute whose path did not resolve takes the item: nothing of it is lowered.
+    let attr = "#[later]\nfn f() {}\n";
+    let (_, records) = planted(NoMacro::Names(MacroDefError::Path(private)), attr);
+    assert_eq!(records.1, [(String::from("later"), Refused::Unresolved(Unresolved::Path(private)))]);
+    assert!(!records.0.iter().any(|(t, _, _)| t.contains("fn f")), "the item is lowered as if its attribute were inert: {:#?}", records.0);
+    // An attribute found to name no macro is inert: the item is lowered, nothing refused.
+    let (_, records) = planted(NoMacro::Names(MacroDefError::Path(not_found)), attr);
+    assert!(records.1.is_empty(), "{:#?}", records.1);
+    assert!(records.0.iter().any(|(t, _, _)| t.contains("fn f")), "{:#?}", records.0);
 }
 
 /// `#[cfg_attr(pred, derive(..))]` runs its derives when `pred` holds under the unit's cfg set

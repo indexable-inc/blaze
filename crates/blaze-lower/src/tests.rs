@@ -487,6 +487,18 @@ fn labels_find_their_loop() {
     assert!(l.view().diags().filter_map(Result::ok).any(|d| d.kind == DiagKind::UndeclaredLabel));
 }
 
+/// A tuple index past `u32::MAX` names no field: a diagnostic at the index, never a hole that
+/// says nothing. CONTROL: in machine.rs `FIELD_EXPR`, drop the `self.diag(..)` of the index
+/// that does not parse: the first assert fails. The index `0` has none.
+#[test]
+fn a_tuple_index_that_is_no_u32_is_a_diagnostic() {
+    let l = body("fn f(t: (u8,)) { t.4294967296; }");
+    let kinds: StdVec<_> = l.view().diags().filter_map(Result::ok).map(|d| d.kind).collect();
+    assert_eq!(kinds, [DiagKind::Syntax], "{}", dump_of(&l));
+    let l = body("fn f(t: (u8,)) { t.0; }");
+    assert!(l.view().diags().next().is_none(), "{}", dump_of(&l));
+}
+
 #[test]
 fn closures_see_out_and_shadow_in() {
     let text = "fn f(x: u8, y: u8) { let g = |x: u8| x + y; x; }";
@@ -521,7 +533,7 @@ impl Sink for Collect {
     }
 
     fn refused(&mut self, item: &ItemRef<'_>, refusal: crate::Refusal<'_>) {
-        panic!("{}: {} refused, {}", item.item_text(), refusal.path, refusal.bound);
+        panic!("{}: {} refused, {}", item.item_text(), refusal.path, refusal.why);
     }
 }
 

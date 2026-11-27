@@ -2,8 +2,10 @@
 //! [`crate::scoped::Scoped`] (the names library's `Names::macro_definition` in the body's
 //! module, any crate). [`Lists`], the stand-in by last name over blaze-expand's builtins and
 //! the caller's `macro_rules!` definitions, stays only for tests and census runs that have no
-//! names. It never guesses past its resolver (a path it names no macro for is
-//! [`Expansion::Unsupported`] and a [`MacroFinding`]). Sans-IO: the definitions and the host
+//! names. It never guesses past its resolver (a body call's path it names no macro for is
+//! [`Expansion::Unsupported`] and a [`MacroFinding`]; an item-form call's is
+//! [`Expansion::Unsupported`] only when the path was read and names nothing, else
+//! [`Expansion::Unresolved`] with why, [`NoMacro::expansion`]). Sans-IO: the definitions and the host
 //! ([`ExpandCx`]: the environment, cfg, included files, positions) are the caller's.
 //!
 //! An eager builtin (`concat!`, `env!`, `include_str!` and their kin) whose input has macro
@@ -19,7 +21,7 @@ use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc, Vec};
 use blaze_surface::Edition;
 
-use crate::driver::{BodyCall, BodyOut, CallInput, Expand, Expansion, InputMarks, LocalForm, LocalMacro};
+use crate::driver::{BodyCall, BodyOut, CallInput, Expand, Expansion, InputMarks, LocalForm, LocalMacro, Unresolved};
 
 /// How deep eager inputs nest (`concat!(concat!(..))`) before the call is refused.
 pub const EAGER_DEPTH: u32 = 8;
@@ -35,8 +37,8 @@ pub enum Resolved<'d, 'a> {
 
 /// What a call's path names for `kind` (a function-like call, an attribute or a derive), as
 /// the caller resolves it: [`crate::scoped::Scoped`] (blaze-scope's `Names::macro_definition`
-/// in the body's module), or [`Lists`]. An error is a path that names no macro: the call is
-/// [`Expansion::Unsupported`] and a body call's [`MacroFinding`], never looked up another way.
+/// in the body's module), or [`Lists`]. An error is a path that names no macro: a body call's
+/// [`MacroFinding`], an item-form call's [`NoMacro::expansion`], never looked up another way.
 pub trait MacroNames<'d> {
     fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
     where
@@ -97,6 +99,33 @@ pub enum NoMacro<'a> {
     /// names ([`MacroNames::expansion_block`]): the words name why. The path is not read at
     /// an outer block in its place, because the block may bind its first segment.
     Block(&'static str),
+}
+
+impl NoMacro<'_> {
+    /// What an item-form call (an item macro call, an attribute, a derive) whose path named no
+    /// macro became: [`Expansion::Unsupported`] only when the path was read and names nothing
+    /// of the name (not listed, blaze-scope's `Why::NotFound`); every other refusal is
+    /// [`Expansion::Unresolved`] with its cause, a step over records not held yet a Need
+    /// ([`Unresolved::Need`]). Never "no macro" for a path that was not read.
+    pub fn expansion(&self) -> Expansion {
+        use blaze_scope::names::Why;
+        use blaze_scope::resolve::MacroDefError;
+        let why = match *self {
+            NoMacro::NotListed => return Expansion::Unsupported,
+            NoMacro::Names(MacroDefError::Path(e)) => match e.why {
+                Why::NotFound => return Expansion::Unsupported,
+                Why::NotRead { .. } => Unresolved::Need(e),
+                _ => Unresolved::Path(e),
+            },
+            NoMacro::Names(MacroDefError::NoSource { krate, .. }) => Unresolved::NoSource { krate },
+            NoMacro::Names(MacroDefError::Refused(_)) => Unresolved::NoDefinition,
+            NoMacro::Site(why) => Unresolved::Site(why),
+            NoMacro::NotAPath => Unresolved::NotAPath,
+            NoMacro::LocalWithoutCrate => Unresolved::LocalWithoutCrate,
+            NoMacro::Block(why) => Unresolved::Block(why),
+        };
+        Expansion::Unresolved(why)
+    }
 }
 
 impl core::fmt::Display for NoMacro<'_> {
@@ -1118,7 +1147,9 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
                 out.non_local = non_local;
                 Expansion::Expanded
             }
-            Err(Refused::Unknown(_)) => Expansion::Unsupported,
+            // "No macro of the name" only for a path read and found to name none; a path the
+            // resolver could not read carries why (`NoMacro::expansion`).
+            Err(Refused::Unknown(why)) => why.expansion(),
             // A text call has no range to report at: the caller sees the failure.
             Err(Refused::ReadList(_) | Refused::Failed(_)) => Expansion::Failed,
         }
@@ -1201,7 +1232,12 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         edition: Edition,
         out: &mut BodyOut<'_>,
     ) -> Expansion {
-        let Ok(resolved) = self.resolve(path, PathAt { mark: path_mark, written: None, block: None }, ProcKind::Attr) else { return Expansion::Unsupported };
+        // An inert attribute (`#[inline]`) is a path found to name no macro
+        // (`Expansion::Unsupported`); a path the resolver could not read is refused with why.
+        let resolved = match self.resolve(path, PathAt { mark: path_mark, written: None, block: None }, ProcKind::Attr) {
+            Ok(resolved) => resolved,
+            Err(why) => return why.expansion(),
+        };
         let def;
         let own;
         let prepared = match resolved {
@@ -1249,8 +1285,8 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         let def = match self.resolve(path, PathAt { mark: path_mark, written: None, block: None }, ProcKind::Derive) {
             Ok(Resolved::Def(def)) => def,
             // A `macro_rules!` is no derive.
-            Ok(Resolved::Prepared(_)) => return Expansion::Failed,
-            Err(_) => return Expansion::Unsupported,
+            Ok(Resolved::Prepared(_)) => return Expansion::Unresolved(Unresolved::NotADerive),
+            Err(why) => return why.expansion(),
         };
         let site = CallSite { edition, panic_edition: edition, ctx: Ctx::root(edition) };
         let call = Call::derive(item, facts, site);
