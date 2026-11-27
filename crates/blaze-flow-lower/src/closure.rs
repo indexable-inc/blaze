@@ -978,7 +978,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     /// Whether declared type `root` in `heads` contains any `Param`, `Alias`, or `Opaque` node
     /// whose declared region slot count may differ from the substituted actual type's position
     /// count (so two differences could cancel out and make `s.len() == n` despite shifted slots).
-    fn declared_has_subst_node(&self, root: PTy, heads: &blaze_borrow::Columns<'_>, e: ExprId) -> bool {
+    /// Past the walk's bound: `true` (the typed walk, which lays every slot or refuses by
+    /// name). A node or its children not read: refused (`Form::SigColumnType`), never "slots
+    /// aligned", which would lay the slots by count past a node that may shift them.
+    fn declared_has_subst_node(&self, root: PTy, heads: &blaze_borrow::Columns<'_>, e: ExprId) -> Result<bool, Refusal> {
         use blaze_borrow::RegionTypes;
         let mut stack: Vec<PTy, A> = Vec::new_in(self.alloc);
         stack.push(root);
@@ -986,22 +989,21 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         while let Some(cur) = stack.pop() {
             steps += 1;
             if steps > MOST_POSITIONS {
-                return true;
+                return Ok(true);
             }
-            match self.head_node(cur, e) {
-                Ok(PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..)) => return true,
-                Ok(_) => {}
-                Err(_) => return false,
+            if let PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) = self.head_node(cur, e)? {
+                return Ok(true);
             }
-            if let Ok(kids) = heads.kids(cur) {
-                for ci in 0..kids.len() {
-                    if let Some(child) = kids.get(ci) {
-                        stack.push(child);
-                    }
+            let Ok(kids) = heads.kids(cur) else {
+                return self.refuse(Form::SigColumnType, e);
+            };
+            for ci in 0..kids.len() {
+                if let Some(child) = kids.get(ci) {
+                    stack.push(child);
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     /// Resolves the expecting `fn(...) -> ...` pointer type and its region column for a closure
@@ -1685,7 +1687,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             }
             return Ok(());
         }
-        let needs_typed = to_u32(s.len()) != n || (!pairs.is_empty() && pairs.iter().any(|&(d, _)| self.declared_has_subst_node(d, heads, e)));
+        let mut needs_typed = to_u32(s.len()) != n;
+        if !needs_typed {
+            for &(d, _) in pairs {
+                if self.declared_has_subst_node(d, heads, e)? {
+                    needs_typed = true;
+                    break;
+                }
+            }
+        }
         if needs_typed {
             // The counts part where a type parameter or a projection of the clause stands for
             // a type with positions (`P: FnMut(&Self::Item) -> bool` with `Item = (&'a A, &'b

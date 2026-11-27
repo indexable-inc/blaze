@@ -110,10 +110,27 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         let out = self.info(dest);
         let site = crate::one_call::CallSite { e, vs, ins: &[], tp: dest, ty: dest_ty, out, callee: Some((item, g)) };
         let output_override = Some(blaze_borrow::Typed { ty: written, col: slots });
+        // Only a written return type that does not line up with the call (two types out of
+        // step, a value whose positions are not its slots, a clause the contract cannot hold)
+        // is the coarse note. A fact not read (a head's regions, a count, a selection), a
+        // record that disagrees with itself, a bound or a malformed input is the call's own
+        // refusal, passed up by its name: never read as "unaligned".
         match self.call_one(&site, output_override, false, true) {
             Ok(()) => Ok(None),
-            Err(r @ Refusal { form: Form::Malformed | Form::Bound | Form::Builder, .. }) => Err(r),
-            Err(_) => Ok(Some(AwaitUnrelated::SignatureUnaligned)),
+            Err(Refusal {
+                form:
+                    Form::OneRule {
+                        why:
+                            crate::one_call::OneRuleWhy::Shape { .. }
+                            | crate::one_call::OneRuleWhy::HigherRanked { .. }
+                            | crate::one_call::OneRuleWhy::PositionsNotSlots { .. }
+                            | crate::one_call::OneRuleWhy::Wrapped
+                            | crate::one_call::OneRuleWhy::ProjectionClause { .. },
+                        ..
+                    },
+                ..
+            }) => Ok(Some(AwaitUnrelated::SignatureUnaligned)),
+            Err(r) => Err(r),
         }
     }
 

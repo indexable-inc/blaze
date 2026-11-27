@@ -90,6 +90,9 @@ mod field_regions_tests;
 /// A `Copy` impl bounds only the arguments it names (lane RB10).
 #[cfg(test)]
 mod copy_args_tests;
+/// An unanswered drop fact is the stricter reading, noted; a misaligned one is refused.
+#[cfg(test)]
+mod drop_facts_tests;
 /// A reference argument's loan through `unify_call`'s hub (lane RB10's repro for RB8).
 #[cfg(test)]
 mod hub_call_tests;
@@ -507,7 +510,9 @@ pub trait Facts {
     /// [`Facts::copy_args`] counts it), whether `adt`'s drop glue drops a value of that
     /// argument: `[false]` for `slice::Iter<'a, T>` (holds `NonNull<T>`, `*const T`,
     /// `PhantomData<&'a T>`), `[true]` for `Option<T>`. Read only when
-    /// [`AdtFacts::needs_drop`] is `false`. `None`: every argument may be dropped.
+    /// [`AdtFacts::needs_drop`] is `false`. `None`: not read; every argument is taken as
+    /// dropped and the step noted ([`Form::DropFactUnread`], [`Lowered::coarse`]). A row of
+    /// another length than the type's arguments is refused ([`Form::DropFactUnaligned`]).
     fn drop_args(&self, _adt: ItemKey) -> Option<&[bool]> {
         None
     }
@@ -515,7 +520,8 @@ pub trait Facts {
     /// overriding an ADT's uninstantiated structural `needs_drop: true` (e.g. `Flatten<I>` or
     /// `Split<'a, P>` whose generic `PNode::Alias` field resolves to a non-dropping type at this
     /// concrete instantiation). Only consulted when `f.needs_drop && !f.drop_impl`.
-    /// `None`: conservative (falls back to `true`).
+    /// `None`: not known; taken as `true` and the step noted ([`Form::DropFactUnread`],
+    /// [`Lowered::coarse`]).
     fn inst_needs_drop(&self, _ty: PTy) -> Option<bool> {
         None
     }
@@ -523,15 +529,21 @@ pub trait Facts {
     /// lifetimes inside that argument via a non-`#[may_dangle]` `Drop` impl (RFC 1327):
     /// `[true]` for `BufWriter<W>` (and `struct Outer<W>(BufWriter<W>)`), `[false, true]` for
     /// `Arc<T, A>` / `Vec<T, A>` / `Box<T, A>` (`#[may_dangle] T`), `[false, false]` for
-    /// `Map<S, F>` (holds `Arc<F>`). `None`: conservative (`true` when `drop_impl`, `false` when
-    /// structural).
+    /// `Map<S, F>` (holds `Arc<F>`). `None`: not read; every dropped argument is taken as
+    /// strict (but a `Box`'s `#[may_dangle] T`) and the step noted ([`Form::DropFactUnread`],
+    /// [`Lowered::coarse`]): taking it as glue could accept an invalid drop. A row of another
+    /// length than the type's arguments is refused ([`Form::DropFactUnaligned`]).
     fn drop_strict(&self, _adt: ItemKey) -> Option<&[bool]> {
         None
     }
     /// For each declared lifetime parameter `0..lifetimes` of `adt`, whether dropping `adt` may
     /// observe that lifetime (via a `Drop` impl, a dropping field whose drop observes it, a
-    /// strict `Drop` arg, or a trait object/opaque/alias in a dropping field). `None`:
-    /// conservative (`true` whenever `drop_impl || needs_drop`).
+    /// strict `Drop` arg, or a trait object/opaque/alias in a dropping field). `None` for an ADT
+    /// with a `Drop` impl: every lifetime observed, RFC 1327's rule for a lifetime that is not
+    /// `#[may_dangle]` (the answerer does not read `#[may_dangle]` on lifetimes yet). `None` for
+    /// structural drop glue: not read; every lifetime taken as observed and the step noted
+    /// ([`Form::DropFactUnread`], [`Lowered::coarse`]). A row of another length than the ADT's
+    /// lifetimes is refused ([`Form::DropFactUnaligned`]).
     fn drop_lifetimes(&self, _adt: ItemKey) -> Option<&[bool]> {
         None
     }
@@ -827,6 +839,29 @@ pub enum Form {
     /// relates them one way or through one of them only. `why` says which relation. Made only
     /// as [`Lowered::coarse`]: the body is refused by it only if it has a finding.
     Unified { why: Unified },
+    /// A drop fact of `adt` ([`DropFact`]) was not answered where a value of it drops: the drop
+    /// was related by the stricter reading (every argument dropped, every dropped argument
+    /// strict, every lifetime observed, the instance dropping). Made only as
+    /// [`Lowered::coarse`]: the body is refused by it only if it has a finding, never reported
+    /// as an error the stricter reading may have made.
+    DropFactUnread { adt: ItemKey, fact: DropFact },
+    /// A drop fact row of `adt` whose length `row` is not the type's count `args` (its
+    /// arguments, or for [`DropFact::Lifetimes`] its lifetime parameters): a malformed record,
+    /// never guessed.
+    DropFactUnaligned { adt: ItemKey, fact: DropFact, row: u32, args: u32 },
+}
+
+/// Which drop fact of an ADT ([`Form::DropFactUnread`], [`Form::DropFactUnaligned`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DropFact {
+    /// [`Facts::drop_args`].
+    Args,
+    /// [`Facts::drop_strict`].
+    Strict,
+    /// [`Facts::drop_lifetimes`].
+    Lifetimes,
+    /// [`Facts::inst_needs_drop`] of a type of the ADT.
+    Instance,
 }
 
 /// Which relation of the lowering made positions equal that Rust's rule does not
@@ -2073,7 +2108,11 @@ pub struct DropWalk<'a, 'c, F: Facts, A: Allocator + Copy> {
 }
 
 /// Whether dropping a value of `root` may run code, memoized in `walk.drop_memo`
-/// (`0` = unknown, `1` = false, `2` = true).
+/// (`0` = unknown, `1` = false, `2` = true). A drop fact not answered
+/// ([`Facts::drop_args`], [`Facts::inst_needs_drop`]) is taken as "drops", unnoted: this is
+/// drop elaboration's question (blaze-body-lower), where a drop of a value that needs none runs
+/// empty glue and changes no program's behaviour. The borrow lowering, where "drops" reads
+/// regions, asks [`pty_needs_drop_noting`].
 pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(
     walk: DropWalk<'a, 'c, F, A>,
     root: PTy,
@@ -2081,6 +2120,21 @@ pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(
     node: impl Fn(PTy) -> Option<PNode>,
     list: impl Fn(List) -> Option<&'a [PTy]>,
     on_err: impl Fn(DropWalkError) -> E,
+) -> Result<bool, E> {
+    pty_needs_drop_noting(walk, root, is_copy, node, list, on_err, |_, _| {})
+}
+
+/// [`pty_needs_drop`], calling `unread(adt, fact)` each time an unanswered drop fact of `adt`
+/// is taken as "drops" (the stricter reading), so the caller can note it. A [`Facts::drop_args`]
+/// row of another length than the ADT's arguments is [`DropWalkError::Malformed`].
+pub fn pty_needs_drop_noting<'a, 'c, F: Facts, A: Allocator + Copy, E>(
+    walk: DropWalk<'a, 'c, F, A>,
+    root: PTy,
+    is_copy: impl FnOnce() -> Result<bool, E>,
+    node: impl Fn(PTy) -> Option<PNode>,
+    list: impl Fn(List) -> Option<&'a [PTy]>,
+    on_err: impl Fn(DropWalkError) -> E,
+    unread: impl Fn(ItemKey, DropFact),
 ) -> Result<bool, E> {
     let root_ix = root.0 as usize;
     if let Some(cell) = walk.drop_memo.get(root_ix) {
@@ -2153,8 +2207,12 @@ pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(
             PNode::Adt(k, l) => {
                 let f = walk.facts.adt(k).ok_or_else(|| on_err(DropWalkError::UnknownAdt))?;
                 if f.needs_drop {
-                    if !f.drop_impl && walk.facts.inst_needs_drop(t) == Some(false) {
-                        continue;
+                    if !f.drop_impl {
+                        match walk.facts.inst_needs_drop(t) {
+                            Some(false) => continue,
+                            Some(true) => {}
+                            None => unread(k, DropFact::Instance),
+                        }
                     }
                     if let Some(rc) = walk.drop_memo.get(root_ix) {
                         rc.set(2);
@@ -2173,7 +2231,13 @@ pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(
                             }
                         }
                     }
-                    _ => stack.extend_from_slice(s),
+                    Some(_) => return Err(on_err(DropWalkError::Malformed)),
+                    None => {
+                        if !s.is_empty() {
+                            unread(k, DropFact::Args);
+                        }
+                        stack.extend_from_slice(s);
+                    }
                 }
             }
             // A future holds its captures and its saved values: dropping it may run code.
@@ -2530,6 +2594,39 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     fn coarse_step(&self, form: Form, e: ExprId) {
         if self.coarse.get().is_none() {
             self.coarse.set(Some(Refusal { form, range: range_of(self.body, e) }));
+        }
+    }
+
+    /// A drop fact row of `adt` read for a value of `count` arguments (or, for
+    /// [`DropFact::Lifetimes`], lifetimes): `Some` when answered, `None` when not read (the
+    /// caller takes the stricter reading and notes it, [`Form::DropFactUnread`]). A row of
+    /// another length is a malformed record, refused by name ([`Form::DropFactUnaligned`]).
+    fn drop_row<'f>(&self, row: Option<&'f [bool]>, count: usize, adt: ItemKey, fact: DropFact, e: ExprId) -> Result<Option<&'f [bool]>, Refusal> {
+        match row {
+            Some(r) if r.len() == count => Ok(Some(r)),
+            Some(r) => self.refuse(
+                Form::DropFactUnaligned {
+                    adt,
+                    fact,
+                    row: u32::try_from(r.len()).unwrap_or(u32::MAX),
+                    args: u32::try_from(count).unwrap_or(u32::MAX),
+                },
+                e,
+            ),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the instantiated type `ty` of ADT `adt` (structural glue, no `Drop` impl)
+    /// drops ([`Facts::inst_needs_drop`]). Not known: it drops (the stricter reading), noted
+    /// ([`Form::DropFactUnread`]).
+    fn inst_drops(&self, ty: PTy, adt: ItemKey, e: ExprId) -> bool {
+        match self.facts.inst_needs_drop(ty) {
+            Some(drops) => drops,
+            None => {
+                self.coarse_step(Form::DropFactUnread { adt, fact: DropFact::Instance }, e);
+                true
+            }
         }
     }
 
@@ -3024,7 +3121,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         } else {
             None
         };
-        let ans = pty_needs_drop(
+        // An unanswered drop fact taken as "drops" reads regions a drop may not: noted, so a
+        // finding it makes is refused by its name, never reported (`Form::DropFactUnread`).
+        let ans = pty_needs_drop_noting(
             DropWalk {
                 facts: self.facts,
                 copy_memo: &self.copy_memo,
@@ -3041,6 +3140,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 DropWalkError::UnknownAdt => Refusal { form: Form::UnknownAdt, range: range_of(self.body, e) },
                 DropWalkError::Bound => Refusal { form: Form::Bound, range: range_of(self.body, e) },
             },
+            |adt, fact| self.coarse_step(Form::DropFactUnread { adt, fact }, e),
         )?;
         if let Some(slot) = inline_slot {
             slot.set((root.0, if ans { 2 } else { 1 }));
@@ -3163,10 +3263,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         for _ in 0..af.lifetimes {
                             todo.push(Step::Pos(OriginLive::Full));
                         }
-                    } else if mode == DropMode::None
-                        || af.union
-                        || (af.needs_drop && !af.drop_impl && self.facts.inst_needs_drop(ty) == Some(false))
-                    {
+                    } else if mode == DropMode::None || af.union || (af.needs_drop && !af.drop_impl && !self.inst_drops(ty, k, e)) {
                         for &x in args.iter().rev() {
                             todo.push(Step::Ty(x, DropMode::None));
                         }
@@ -3174,33 +3271,57 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             todo.push(Step::Pos(OriginLive::NoDrop));
                         }
                     } else if af.drop_impl || af.needs_drop {
-                        let strict = self.facts.drop_strict(k);
+                        // Not read: every argument strict but a `Box`'s `#[may_dangle] T`
+                        // (the stricter reading), noted (`Form::DropFactUnread`).
+                        let strict = self.drop_row(self.facts.drop_strict(k), args.len(), k, DropFact::Strict, e)?;
+                        if strict.is_none() && !args.is_empty() {
+                            self.coarse_step(Form::DropFactUnread { adt: k, fact: DropFact::Strict }, e);
+                        }
                         for (j, &x) in args.iter().enumerate().rev() {
+                            // The row's length is the arguments' (`drop_row`).
                             let is_strict = match strict {
-                                Some(s) if s.len() == args.len() => s.get(j).copied().unwrap_or(true),
-                                _ => af.drop_impl && !(af.is_box && j == 0),
+                                Some(s) => s.get(j).copied().unwrap_or(true),
+                                None => !(af.is_box && j == 0),
                             };
                             todo.push(Step::Ty(x, if is_strict { DropMode::Strict } else { DropMode::Glue }));
                         }
-                        let drop_lts = self.facts.drop_lifetimes(k);
-                        for j in (0..af.lifetimes).rev() {
+                        let lts = usize::try_from(af.lifetimes).map_err(|_| Refusal { form: Form::Bound, range: range_of(self.body, e) })?;
+                        let drop_lts = self.drop_row(self.facts.drop_lifetimes(k), lts, k, DropFact::Lifetimes, e)?;
+                        // A `Drop` impl's lifetimes are each observed (RFC 1327) unless
+                        // `#[may_dangle]`, which the answerer does not read on lifetimes; for
+                        // structural glue an unread row is the stricter reading, noted.
+                        if drop_lts.is_none() && lts > 0 && !af.drop_impl {
+                            self.coarse_step(Form::DropFactUnread { adt: k, fact: DropFact::Lifetimes }, e);
+                        }
+                        for j in (0..lts).rev() {
                             let live_lt = match drop_lts {
-                                Some(d) if usize::try_from(af.lifetimes) == Ok(d.len()) => {
-                                    usize::try_from(j).ok().and_then(|ix| d.get(ix).copied()).unwrap_or(true)
-                                }
-                                _ => true,
+                                // The row's length is the lifetimes' (`drop_row`).
+                                Some(d) => d.get(j).copied().unwrap_or(true),
+                                None => true,
                             };
                             todo.push(Step::Pos(if live_lt { OriginLive::Full } else { OriginLive::NoDrop }));
                         }
                     } else {
-                        let drop_args = self.facts.drop_args(k);
-                        let strict = self.facts.drop_strict(k);
+                        let drop_args = self.drop_row(self.facts.drop_args(k), args.len(), k, DropFact::Args, e)?;
+                        let strict = self.drop_row(self.facts.drop_strict(k), args.len(), k, DropFact::Strict, e)?;
                         for (j, &x) in args.iter().enumerate().rev() {
+                            // Rows' lengths are the arguments' (`drop_row`). Not read: the
+                            // argument dropped, and strict (the stricter readings), noted.
                             let arg_drops = match drop_args {
-                                Some(d) if d.len() == args.len() => d.get(j).copied().unwrap_or(true),
-                                _ => true,
+                                Some(d) => d.get(j).copied().unwrap_or(true),
+                                None => {
+                                    self.coarse_step(Form::DropFactUnread { adt: k, fact: DropFact::Args }, e);
+                                    true
+                                }
                             };
-                            let arg_strict = strict.is_some_and(|s| s.len() == args.len() && s.get(j).copied().unwrap_or(false));
+                            let arg_strict = arg_drops
+                                && match strict {
+                                    Some(s) => s.get(j).copied().unwrap_or(true),
+                                    None => {
+                                        self.coarse_step(Form::DropFactUnread { adt: k, fact: DropFact::Strict }, e);
+                                        true
+                                    }
+                                };
                             let next = if !arg_drops {
                                 DropMode::None
                             } else if arg_strict {

@@ -648,13 +648,15 @@ impl<F: Facts> Selected for CallSel<'_, F> {
         self.facts.is_into_future_trait(trait_)
     }
     fn fn_def_sig(&self, item: ItemKey) -> Result<(blaze_typeck::region_facts::ParamsView<'_>, blaze_typeck::region_facts::ColView<'_>, ImplWhere<'_>), NotSelected> {
+        // Not read: `HeadUnread`, passed up by blaze-borrow (relate.rs `builtin_fn_trait`).
+        // Never an empty where-clause list: its outlives bounds are enforced at the proof, and
+        // dropping them would accept a call that breaks one.
         let regions = self.facts.regions();
-        let Ok(sig) = regions.sig(item) else { return Err(NotSelected::Builtin) };
-        let where_ = match (regions.clauses(item), regions.outlives(item)) {
-            (Ok(views), Ok(outlives)) => ImplWhere { params: sig.params.outlives(), outlives, views },
-            _ => ImplWhere::NONE,
+        let Ok(sig) = regions.sig(item) else { return Err(NotSelected::HeadUnread) };
+        let (Ok(views), Ok(outlives)) = (regions.clauses(item), regions.outlives(item)) else {
+            return Err(NotSelected::HeadUnread);
         };
-        Ok((sig.params, sig.col, where_))
+        Ok((sig.params, sig.col, ImplWhere { params: sig.params.outlives(), outlives, views }))
     }
     fn trait_clauses(&self, trait_: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
         let regions = self.facts.regions();
@@ -1823,16 +1825,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let regions = facts.regions();
             let static_ = self.universal(Region::Static);
             let owner = self.body.owner;
-            let own_opt = facts.sig(owner).ok();
-            if let Some(own) = own_opt {
-                for i in 0..own.params().count() {
-                    self.universal(Region::Param(i));
-                }
+            // The owner's head and bounds not read: refused by name (as `call_one_in`), never
+            // a proof without the owner's universals or with no bounds assumed.
+            let own = match facts.sig(owner) {
+                Ok(own) => own,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            for i in 0..own.params().count() {
+                self.universal(Region::Param(i));
             }
             for &p in sc.seen.iter() {
                 self.param_origin(p);
             }
-            let bounds: &[ClauseView<'_>] = regions.clauses(owner).unwrap_or(&[]);
+            let bounds: &[ClauseView<'_>] = match regions.clauses(owner) {
+                Ok(b) => b,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            let own_opt = Some(own);
             let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
             let mut buffered_subsets: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
             let proven = {
@@ -1992,16 +2001,23 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let actual_arg = Arg { ty: field_ty.ty, at: actual_range };
             let static_ = self.universal(Region::Static);
             let owner = self.body.owner;
-            let own_opt = facts.sig(owner).ok();
-            if let Some(own) = own_opt {
-                for i in 0..own.params().count() {
-                    self.universal(Region::Param(i));
-                }
+            // The owner's head and bounds not read: refused by name (as `call_one_in`), never
+            // a proof without the owner's universals or with no bounds assumed.
+            let own = match facts.sig(owner) {
+                Ok(own) => own,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            for i in 0..own.params().count() {
+                self.universal(Region::Param(i));
             }
             for &p in sc.seen.iter() {
                 self.param_origin(p);
             }
-            let bounds: &[ClauseView<'_>] = facts.regions().clauses(owner).unwrap_or(&[]);
+            let bounds: &[ClauseView<'_>] = match facts.regions().clauses(owner) {
+                Ok(b) => b,
+                Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
+            };
+            let own_opt = Some(own);
             let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
             let field_typed = Typed { ty: col.ty(), col: col.as_slice() };
             let fields = [field_typed];
