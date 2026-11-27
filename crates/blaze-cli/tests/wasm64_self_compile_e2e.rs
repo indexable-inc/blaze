@@ -558,7 +558,6 @@ pub extern "C-unwind" fn main() -> u32 {
         decls: "__rustc_proc_macro_decls_rust__".to_owned(),
         dir: dir.clone(),
         compiled: dir.join("compiled"),
-        native_dylib: None,
     };
 
     let rt = Runtime::new(blaze_own::testing::heap()).expect("Runtime initializes");

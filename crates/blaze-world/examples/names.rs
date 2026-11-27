@@ -1143,7 +1143,12 @@ fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, roo
     use blaze_proc_macro::hook::ProcMacros;
     let runtime: &'static blaze_proc_macro::host::Runtime = Box::leak(Box::new(blaze_proc_macro::host::Runtime::timed(proc_clock, heap).unwrap_or_else(|e| panic!("the proc-macro runtime: {e}"))));
     let records: &'static blaze_proc_macro::record::DirStore = Box::leak(Box::new(blaze_proc_macro::record::DirStore::new(out)));
-    let mut procs = ProcMacros::new(runtime, records, blaze_proc_macro::host::Limits::STANDARD);
+    let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
+        runtime,
+        store: records,
+        limits: blaze_proc_macro::host::Limits::STANDARD,
+        comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+    });
     let mut keys = vec![None; world.crates.len()];
     let mut packages = Vec::with_capacity(world.crates.len());
     let mut macro_units = Vec::new();

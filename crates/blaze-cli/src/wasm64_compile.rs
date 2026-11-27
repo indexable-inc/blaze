@@ -2104,9 +2104,12 @@ fn compile_unit_to_wasm64(
     });
     let mut pm_hook = match (pm_rt.as_ref(), pm_dir_store.as_ref()) {
         (Some(rt), Some(ds)) => Some(blaze_proc_macro::hook::ProcMacros::new(
-            rt,
-            ds,
-            blaze_proc_macro::host::Limits::STANDARD,
+            blaze_proc_macro::hook::ProcMacrosOpts {
+                runtime: rt,
+                store: ds,
+                limits: blaze_proc_macro::host::Limits::STANDARD,
+                comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+            },
         )),
         _ => None,
     };
