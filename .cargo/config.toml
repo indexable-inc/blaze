@@ -27,6 +27,8 @@ linker = "arm-linux-gnueabihf-gcc-8"
 
 [env]
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
+# libghostty-vt-sys (under harness-vt) builds Ghostty's terminal core with zig; this shim fetches the pinned one.
+ZIG = { value = "crates/harness/scripts/zig", relative = true }
 
 # blaze's crates built for a browser: there are no threads to drop syntax trees on
 # (crates/syntax, `no_async_drops`).
