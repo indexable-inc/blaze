@@ -17,10 +17,10 @@ blaze-own.workspace = true
 blaze-text.workspace = true
 blaze-data.workspace = true
 blaze-json.workspace = true
+# A pasted picture's bytes in a Claude message (chat/claude.rs).
+blaze-base64.workspace = true
 harness-ghostty-config.workspace = true
 anyhow.workspace = true
-# A pasted picture's bytes in a Claude message (chat/claude.rs).
-base64.workspace = true
 bytes.workspace = true
 crossterm.workspace = true
 libc.workspace = true
