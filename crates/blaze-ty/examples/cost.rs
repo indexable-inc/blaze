@@ -15,7 +15,7 @@
 
 use std::time::Instant;
 
-use blaze_ty::{AllInvariant, CanonBuf, IntTy, Mode, Mutability, Region, Ty, TyCx, Tys};
+use blaze_ty::{AllInvariant, IntTy, Mutability, Region, Ty, TyCx, Tys};
 
 /// `n` as a float (every count here is under 2^32).
 fn f(n: usize) -> f64 {
@@ -158,16 +158,4 @@ fn main() {
         assert!(r.is_ok());
     }
     println!("subst, 1,000,000 fields all changed (siblings): {:.1} ns/field", per(start, WIDE * WIDE_ROUNDS));
-
-    // Canonicalize: a small goal with three variables, key and all.
-    let (a, b, c) = (cx.next_ty_var(), cx.next_ty_var(), cx.next_int_var());
-    let goal = cx.tys.tuple_of(&[a, b, c, a, i32_]);
-    let mut buf = CanonBuf::new_in(heap.alloc());
-    const CANON: usize = 200_000;
-    let start = Instant::now();
-    for _ in 0..CANON {
-        let r = cx.canonicalize(goal.node(), Mode::Input { param_env: false }, &mut buf);
-        assert!(r.is_ok());
-    }
-    println!("canonicalize (6-node goal, 3 variables): {:.1} ns, key {} words", per(start, CANON), buf.key.len());
 }
