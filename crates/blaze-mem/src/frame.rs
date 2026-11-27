@@ -51,6 +51,8 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
+use blaze_own::alloc_ref::{Describe, Full, Parent, Who};
+
 use crate::{
     MemError, Region, Tag,
     align::align_up,
@@ -231,8 +233,16 @@ pub struct Frame {
     current: Cell<*mut Block>,
     /// Bytes of the blocks it holds: whole chunks, spans' committed pages.
     held: Cell<usize>,
-    /// The most bytes it hands out.
+    /// The most bytes it hands out, its children's shares included ([`Frame::bound`]).
     limit: usize,
+    /// Bytes of `limit` granted to live children ([`Frame::child`], [`Frame::shared_child`]),
+    /// given back when each drops: the frame's own use stays within `limit - granted`, so its
+    /// use and its children's bounds never sum past `limit`.
+    granted: Cell<usize>,
+    /// Its name (its tag's, or the one its `ChildOpts` gave) and, for a child, its parent's
+    /// name and bound: what its [`Full`] names.
+    name: &'static str,
+    parent: Option<Parent>,
     /// The subsystem of the task using it, for [`tag::task_ended`].
     tag: Cell<Tag>,
     id: u32,
@@ -243,8 +253,9 @@ pub struct Frame {
     lent: Cell<bool>,
     /// The bytes an outer task's frame lent this one, `start..end`; empty when none.
     window: (usize, usize),
-    /// The use before the last allocation the frame refused, until the caller takes it or reset.
-    exhaustion: Cell<Option<usize>>,
+    /// The use before the last allocation the frame refused and the bytes it wanted, until the
+    /// caller takes it ([`Frame::take_refusal`]) or a reset.
+    exhaustion: Cell<Option<(usize, usize)>>,
     /// [`sealed`] of `id` while the frame is alive, [`UNSEALED`] once dropped: what [`task`]
     /// checks of the frame a thread says encloses it before using it.
     seal: Cell<u64>,
@@ -281,15 +292,77 @@ pub struct Marker {
 
 impl Frame {
     /// A frame for tasks of `tag`, of at most [`FRAME_RESERVE`]: no memory until it is used.
+    ///
+    /// A ROOT constructor (docs/v2/plan/design/bounds-have-parents.md), as
+    /// [`Frame::with_reserve`] is.
     #[track_caller]
     pub fn new(tag: Tag) -> Result<Frame, MemError> {
         Frame::with_reserve(FRAME_RESERVE, tag)
     }
 
     /// A frame of at most `bytes`, which takes blocks as it is used.
+    ///
+    /// A ROOT constructor: its bound is a parent of none, so it is for the scheduler's task
+    /// frames, a stage with no task above it, and tests. Memory a task's work needs beside its
+    /// frame is a share of that frame ([`Frame::child`]), so the two never sum past the task's
+    /// bound. The `freestanding-bound` lint reports a call elsewhere.
     #[track_caller]
     pub fn with_reserve(bytes: usize, tag: Tag) -> Result<Frame, MemError> {
         Ok(Frame::empty(bytes, tag, IDS.fetch_add(1, Ordering::Relaxed), false))
+    }
+
+    /// A child of `parent` of `bytes`, which `parent` has granted it ([`Frame::grant`]):
+    /// named `name`, made at the caller's place.
+    #[track_caller]
+    pub(crate) fn child_of(bytes: usize, tag: Tag, name: &'static str, parent: Parent) -> Frame {
+        let mut frame = Frame::empty(bytes, tag, IDS.fetch_add(1, Ordering::Relaxed), false);
+        frame.name = name;
+        frame.parent = Some(parent);
+        frame
+    }
+
+    /// The most it hands out now: its limit less what its live children were granted.
+    #[inline]
+    pub fn bound(&self) -> usize {
+        self.limit - self.granted.get()
+    }
+
+    /// Who it is, for a [`Full`] or a child's [`Parent`].
+    pub fn who(&self) -> Who {
+        Who { name: self.name, at: self.opened_at, parent: self.parent }
+    }
+
+    /// Takes `bytes` of its bound for a child: refused, naming this frame, when that is more
+    /// than it has neither used nor granted. The frame's bump end is pulled in at once, so not
+    /// a byte past the new bound is handed out.
+    pub(crate) fn grant(&self, bytes: usize) -> Result<(), MemError> {
+        let free = self.bound().saturating_sub(self.used());
+        if bytes > free {
+            return Err(self.exhausted(bytes));
+        }
+        self.granted.set(self.granted.get() + bytes);
+        let current = self.current.get();
+        if !current.is_null() {
+            let end = self.usable_end(current, header(current).before);
+            if end < self.end.get() {
+                self.end.set(end.max(self.cursor.get().addr()));
+            }
+        }
+        Ok(())
+    }
+
+    /// A child's grant of `bytes` back, at its drop.
+    pub(crate) fn give_back(&self, bytes: usize) {
+        let granted = self.granted.get();
+        assert!(bytes <= granted, "blaze-mem: a child gave back {bytes} bytes of a frame that granted {granted}");
+        self.granted.set(granted - bytes);
+        // The bump end grows back to the larger bound in the current block, so its tail is not
+        // left for a new chunk; not while the block's tail is lent to an inner task (its
+        // `take_back` restores the end then, to the bound of that moment).
+        let current = self.current.get();
+        if !current.is_null() && !self.lent.get() {
+            self.end.set(self.usable_end(current, header(current).before));
+        }
     }
 
     #[track_caller]
@@ -308,6 +381,9 @@ impl Frame {
             current: Cell::new(ptr::null_mut()),
             held: Cell::new(0),
             limit,
+            granted: Cell::new(0),
+            name: tag.name(),
+            parent: None,
             tag: Cell::new(tag),
             id,
             task,
@@ -351,7 +427,10 @@ impl Frame {
     /// to, `end` being where the bump stopped before; nothing when the frame moved on since.
     fn take_back(&self, end: usize) {
         if self.lent.replace(false) {
-            self.end.set(end);
+            // A child granted meanwhile pulled the bound in: the end comes back no further.
+            let current = self.current.get();
+            let bound = if current.is_null() { end } else { self.usable_end(current, header(current).before) };
+            self.end.set(end.min(bound));
         }
     }
 
@@ -392,7 +471,9 @@ impl Frame {
         self.held.get()
     }
 
-    /// The most it hands out: [`FRAME_RESERVE`] or what [`Frame::with_reserve`] was given.
+    /// The most it and its children hand out together: [`FRAME_RESERVE`], what
+    /// [`Frame::with_reserve`] was given, or a child's share. Its own part now is
+    /// [`Frame::bound`].
     pub fn reserved(&self) -> usize {
         self.limit
     }
@@ -448,17 +529,30 @@ impl Frame {
     }
 
     fn exhausted(&self, more: usize) -> MemError {
-        self.exhaustion.set(Some(self.used()));
+        self.exhaustion.set(Some((self.used(), more)));
         MemError::Exhausted {
             tag: self.tag.get(),
-            reserved: self.limit,
+            reserved: self.bound(),
             wanted: self.used().saturating_add(more),
         }
     }
 
-    /// Takes the use remembered when the frame last refused an allocation.
+    /// The account of its last refusal for want of room, if one was since the last reset or
+    /// take: who it is, its bound, its use and what was wanted ([`Describe::refusal`] reads it
+    /// without taking it).
+    pub fn take_refusal(&self) -> Option<Full> {
+        self.exhaustion.take().map(|(used, wanted)| self.full(used, wanted))
+    }
+
+    /// The use of [`Frame::take_refusal`]'s account alone: beside it until its callers
+    /// (blaze-ladder tables/head.rs, tables/task.rs; blaze-cli engine_bodies.rs) port, then
+    /// deleted.
     pub fn take_exhaustion(&self) -> Option<usize> {
-        self.exhaustion.take()
+        self.exhaustion.take().map(|(used, _)| used)
+    }
+
+    fn full(&self, used: usize, wanted: usize) -> Full {
+        Full { who: self.who(), bound: self.bound(), used, wanted }
     }
 
     /// Makes the current block one `layout` fits in at the cursor: the current span grown, a
@@ -472,7 +566,7 @@ impl Frame {
                 wanted: align,
             });
         }
-        if self.used().saturating_add(size) > self.limit {
+        if self.used().saturating_add(size) > self.bound() {
             return Err(self.exhausted(size));
         }
         let current = self.current.get();
@@ -529,7 +623,7 @@ impl Frame {
             Some(region) => region.base().addr().get() + region.committed(),
             None => head.end,
         };
-        end.min(data(block).addr().saturating_add(self.limit.saturating_sub(before)))
+        end.min(data(block).addr().saturating_add(self.bound().saturating_sub(before)))
     }
 
     /// Makes `block` current at its start, after what the frame used so far.
@@ -959,7 +1053,7 @@ impl Frame {
             if current.is_null() || header(current).span.is_none() || end > header(current).end {
                 return Ok(false);
             }
-            if self.used().saturating_add(end - self.cursor.get().addr()) > self.limit {
+            if self.used().saturating_add(end - self.cursor.get().addr()) > self.bound() {
                 return Ok(false);
             }
             self.commit_span(current, end)?;
@@ -1119,7 +1213,24 @@ impl core::fmt::Debug for Frame {
             .field("peak", &self.peak())
             .field("committed", &self.committed())
             .field("reserved", &self.limit)
+            .field("bound", &self.bound())
+            .field("name", &self.name)
             .finish()
+    }
+}
+
+// Sound under `min_specialization`: a concrete type (blaze-own spec.rs's notes).
+impl Describe for Frame {
+    /// Its last refusal for want of room, kept until [`Frame::take_refusal`] or a reset.
+    fn refusal(&self) -> Option<Full> {
+        self.exhaustion.get().map(|(used, wanted)| self.full(used, wanted))
+    }
+}
+
+/// `&Frame` is how a frame is an allocator (`Vec<T, &Frame>`, `Erased::new(&frame)`).
+impl Describe for &Frame {
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(*self)
     }
 }
 
@@ -2433,19 +2544,23 @@ mod tests {
         let fitting = Layout::from_size_align(32, 1).expect("a layout");
         let too_large = Layout::from_size_align(40, 1).expect("a layout");
         assert!(frame.try_alloc_layout(fitting).is_ok());
-        assert_eq!(frame.take_exhaustion(), None, "a fitting allocation leaves no exhaustion");
+        assert_eq!(frame.take_refusal(), None, "a fitting allocation leaves no exhaustion");
 
         let used = frame.used();
         assert!(frame.try_alloc_layout(too_large).is_err(), "the frame refuses past its reserve");
         assert_eq!(frame.used(), used, "a refused allocation does not advance the frame");
-        assert_eq!(frame.take_exhaustion(), Some(used), "the refused allocation records its use");
-        assert_eq!(frame.take_exhaustion(), None, "taking exhaustion clears it");
+        let seen = Describe::refusal(&frame).expect("the account is there to read");
+        let full = frame.take_refusal().expect("the refused allocation records its use");
+        assert_eq!(seen, full, "reading the account does not take it");
+        assert_eq!((full.used, full.wanted, full.bound), (used, 40, 64), "its use, what it wanted, its bound");
+        assert_eq!((full.who.name, full.who.parent), (Tag::Other.name(), None), "a root named by its tag");
+        assert_eq!(frame.take_refusal(), None, "taking exhaustion clears it");
 
         assert!(frame.try_alloc_layout(too_large).is_err(), "a second allocation is refused");
         frame.reset();
-        assert_eq!(frame.take_exhaustion(), None, "reset clears an unconsumed exhaustion");
+        assert_eq!(frame.take_refusal(), None, "reset clears an unconsumed exhaustion");
         assert!(frame.try_alloc_layout(fitting).is_ok());
-        assert_eq!(frame.take_exhaustion(), None, "a fitting allocation after reset leaves none");
+        assert_eq!(frame.take_refusal(), None, "a fitting allocation after reset leaves none");
     }
 
     #[test]

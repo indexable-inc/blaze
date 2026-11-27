@@ -117,6 +117,7 @@
 #![feature(
     allocator_ext,
     atomic_internals,
+    auto_traits,
     coerce_unsized,
     const_cmp,
     const_trait_impl,
@@ -130,6 +131,7 @@
     generic_atomic,
     macro_attr,
     marker_trait_attr,
+    negative_impls,
     portable_simd,
     register_tool,
     rustc_attrs,

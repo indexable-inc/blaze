@@ -69,6 +69,73 @@ pub struct Table {
     pub grow: unsafe fn(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant,
     pub grow_zeroed: unsafe fn(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant,
     pub shrink: unsafe fn(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant,
+    /// Why the allocator is full, if it is ([`Describe::refusal`]): what a handle's owner reads
+    /// after a refused take, and what [`fail_in`](crate::error) prints.
+    pub refusal: unsafe fn(header: NonNull<Header>) -> Option<Full>,
+}
+
+/// Who an allocator is: the name it was given (its tag's, or the one a child's `ChildOpts` gives
+/// in blaze-mem), where it was made, and the parent its bound is a share of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Who {
+    pub name: &'static str,
+    /// The constructor's caller.
+    pub at: &'static core::panic::Location<'static>,
+    /// `None` for a root: its bound is its own.
+    pub parent: Option<Parent>,
+}
+
+/// The allocator a child's bound was taken out of, and that allocator's bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parent {
+    pub name: &'static str,
+    pub bound: usize,
+}
+
+/// An allocator ran out of its bound: `used` of `bound` bytes were in use when `wanted` more
+/// were asked. For a child, its bound is the share its parent gave it, so this is the parent's
+/// budget for it running out (docs/v2/plan/design/bounds-have-parents.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Full {
+    pub who: Who,
+    pub bound: usize,
+    pub used: usize,
+    pub wanted: usize,
+}
+
+impl fmt::Display for Full {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Full { who, bound, used, wanted } = *self;
+        match who.parent {
+            None => write!(
+                f,
+                "`{}` (made at {}) is full: {used} of its {bound} bytes used, {wanted} more wanted",
+                who.name, who.at
+            ),
+            Some(parent) => write!(
+                f,
+                "`{}` (made at {}, a share of `{}`'s {} bytes) is full: {used} of its {bound} bytes used, \
+                 {wanted} more wanted: the parent's budget for it ran out",
+                who.name, who.at, parent.name, parent.bound
+            ),
+        }
+    }
+}
+
+/// What an allocator says of its last refusal: the one way an owner reads a [`Full`] of any
+/// allocator (blaze-mem's `Root`, `Frame`, `SharedBump`, and the handles over them). Every
+/// [`Allocator`] has it: one that keeps no account answers `None`.
+pub trait Describe {
+    /// Why its last take was refused for want of room, if one was; `None` when it was not, or
+    /// when the allocator keeps no account.
+    fn refusal(&self) -> Option<Full>;
+}
+
+impl<A: Allocator + ?Sized> Describe for A {
+    #[inline]
+    default fn refusal(&self) -> Option<Full> {
+        None
+    }
 }
 
 /// The first field of an allocator that hands out [`Alloc`] handles: its table.
@@ -129,6 +196,7 @@ impl<T: Headed> Entries for T {
         grow: grow::<T>,
         grow_zeroed: grow_zeroed::<T>,
         shrink: shrink::<T>,
+        refusal: refusal::<T>,
     };
 }
 
@@ -182,6 +250,11 @@ unsafe fn grow_zeroed<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old:
 unsafe fn shrink<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
     // SAFETY: the entries' contract, passed on; `shrink`'s own is the caller's.
     unsafe { this::<T>(header).shrink(ptr, old, new) }
+}
+
+unsafe fn refusal<T: Headed>(header: NonNull<Header>) -> Option<Full> {
+    // SAFETY: the entries' contract, passed on.
+    Describe::refusal(unsafe { this::<T>(header) })
 }
 
 /// The allocator as a value: one word, `Copy`, borrowing the allocator it stands for for `'a`
@@ -397,6 +470,16 @@ unsafe impl Allocator for Alloc<'_> {
     }
 }
 
+// Sound under `min_specialization`: a concrete type, its one lifetime standing once (spec.rs's
+// notes). The handle's allocator answers through its table.
+impl Describe for Alloc<'_> {
+    #[inline]
+    fn refusal(&self) -> Option<Full> {
+        // SAFETY: the handle's invariants are the entry's contract.
+        unsafe { (self.table().refusal)(self.header) }
+    }
+}
+
 // SAFETY: a copy is the same address, so the same allocator (invariant 3); copying or dropping
 // a handle touches nothing of it.
 unsafe impl AllocatorClone for Alloc<'_> {}
@@ -432,6 +515,14 @@ impl<'a> SharedAlloc<'a> {
     #[inline]
     pub fn local(self) -> Alloc<'a> {
         self.alloc
+    }
+}
+
+// Sound under `min_specialization`, as `Alloc`'s.
+impl Describe for SharedAlloc<'_> {
+    #[inline]
+    fn refusal(&self) -> Option<Full> {
+        self.alloc.refusal()
     }
 }
 
@@ -499,6 +590,14 @@ unsafe impl AllocatorClone for SharedAlloc<'_> {}
 #[derive(Clone, Copy)]
 pub struct Bump<'a> {
     alloc: Alloc<'a>,
+}
+
+// Sound under `min_specialization`, as `Alloc`'s.
+impl Describe for Bump<'_> {
+    #[inline]
+    fn refusal(&self) -> Option<Full> {
+        self.alloc.refusal()
+    }
 }
 
 impl<'a> Bump<'a> {
@@ -716,6 +815,15 @@ unsafe impl<A: Allocator> Allocator for Erased<A> {
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.inner.shrink(ptr, old, new) }
+    }
+}
+
+// Sound under `min_specialization`: the one bound, `A: Allocator`, is implied by `Erased<A>`
+// being well-formed (its definition's bound). The wrapper says what its allocator says.
+impl<A: Allocator> Describe for Erased<A> {
+    #[inline]
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(&self.inner)
     }
 }
 

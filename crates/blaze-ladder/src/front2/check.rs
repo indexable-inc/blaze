@@ -108,9 +108,18 @@ pub enum CheckFail {
     ReadsDiffer { owner: ItemKey, diff: Box<super::body_reads::ReadsDiff> },
     /// Comptime `inline for` unrolling failed on `owner` at `at`.
     InlineFor { owner: ItemKey, at: tc::Range, why: &'static str },
-    /// A check round's scratch frame (`Store::round_scratch`, 1 GiB reserved) could not be made.
+    /// A check round's scratch frame (`Store::round_scratch`, [`ROUND_SCRATCH`]) could not be made.
     Frame { owner: ItemKey, error: blaze_mem::MemError },
 }
+
+/// The most a body's check round holds in its scratch (`Store::round_scratch`): committed as
+/// used, never reserved. Derived from the body's own scratch bound (blaze-cli engine_bodies.rs
+/// `BODY_SCRATCH`, 1 GiB, sized by the recorder's `MOST_READS` cells), since a round is one
+/// body's check. Still a root of its own, and a bound no parent holds: the scratch lives in the
+/// long-lived `Store` (front2 heads.rs), which no body's task frame outlives, so it cannot be
+/// that frame's child until the store takes its scratch from the body's frame
+/// (docs/v2/plan/design/bounds-have-parents.md, "Not built").
+const ROUND_SCRATCH: usize = 1 << 30;
 
 impl core::fmt::Display for CheckFail {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -793,7 +802,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
         } else {
             let taken = match r.store.round_scratch.take() {
                 Some(frame) => Ok(frame),
-                None => blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Infer),
+                None => blaze_mem::Frame::with_reserve(ROUND_SCRATCH, blaze_mem::Tag::Infer),
             };
             match taken {
                 Ok(mut rf) => {

@@ -111,12 +111,12 @@ two racing computations agree and compute-outside, insert-if-absent, keep-the-fi
 | `paths.proofs` (`VerifiedNames`, `OnceCell` per crate) | a crate's names record verified once | yes: the loader's bytes of the crate; its one side effect is a `Log` row on failure | `OnceLock` (CLAIMED) |
 | `items.open` (blaze-scope `RecordItems`, `OnceCell` per crate) and its `load: Rc<Loader>` | a crate's items record opened once | yes | `OnceLock`, `Arc`; blaze-scope items_record.rs |
 | blaze-scope `ItemsRecord::seen` (`RefCell<Map<At, Seen>>`), `current` (`RefCell<Map<file, CurrentFile>>`), `atoms` (`OnceCell`), `decoded` (`Cell`) | each text read once, checked against its digest; each file's items "as it is now"; cfg atoms; a statistic | `seen`, `current`: pure only if the loader's text of a file is fixed for the command (the snapshot's, not a fresh read: front_load.rs `StoreLoad::file` reads `texts`; to be confirmed); `decoded`: a statistic | sharded maps of PUBLISHED values; `CurrentFile`s made in a shared allocator; `decoded` atomic |
-| `beginnings` (`RefCell<Map<[u8;16], Option<ItemKey>>>`) | `key_beginning`'s answer | yes: binary searches over immutable rows; a race files `KeysBeginAlike` twice (a log row, not a value) | sharded map, keep first |
-| `marks` (`RefCell<Map<(crate, call), Result<TextMarks>>>`, at most `MOST_MARKED_TEXTS`) | an expansion's origin column opened once | **no, as written**: its computation REMOVES the call's entry of `origin_parts` (below), so a second racing computation finds none, files a gap in the `Log` and answers `NoExpansion`: the two disagree, and the gap voids that worker's make | `text_marks` must peek the parts, not take them (as `call_origin` and `call_text` do), or claim the key (one computation a key, others wait on it) |
-| `origin_parts` (`Rc<RefCell<Map>>`, shared with `Loader`) | a hand-off: a text read leaves its origin parts for its marks, which take them | **no**: take-once state, not a memo | kept as a memo (never removed; bounded by the expansions read) or the text's read and its marks made one claimed computation |
+| `beginnings` | `key_beginning`'s answer | yes: binary searches over immutable rows; a race files `KeysBeginAlike` twice (a log row, not a value) | **ported (D226)**: `bstd::sync::Memo`, a void search not kept; `Sync` once its allocator is shared (shared-memo.md) |
+| `marks` (`RefCell<Map<(crate, call), Result<TextMarks>>>`, at most `MOST_MARKED_TEXTS`) | an expansion's origin column opened once | **yes since 2026-11-27**: `text_marks` peeks the call's `origin_parts` (as `call_origin` and `call_text` do) instead of removing them, so racing computations agree | a `Memo`, after the log per make (its gaps) and a shared allocator |
+| `origin_parts` (`Rc<RefCell<Map>>`, shared with `Loader`) | the origin parts a text read brought, kept for its marks | kept, never taken (2026-11-27): a memo of the read | a `Memo` beside the items memo |
 | `local_starts` (`RefCell<Map<crate, Result<Map>>>`) | a crate's written-local item starts, built once by the caller's `build` | yes if `build` is (local_position.rs `in_source` scans the crate's bodies over these records); `build` runs with no borrow held | sharded map, keep first |
 | `incoherent` (`Cell<Option<(&[usize], ContentId)>>`) | `name_lang_crates`' fact, set once | yes: of the lang crates the suite names (one list a suite) | `OnceLock`; its slice made in a shared allocator, not `self.frame` |
-| `extensions` (`OnceCell` per crate) | a crate root's `#![blaze::...]` flags | yes: file 0's text | `OnceLock` |
+| `extensions` | a crate root's `#![blaze::...]` flags | yes: file 0's text | **ported (D226)**: a `Memo` by crate; a root that did not read is no longer kept as "no extensions" |
 | `origins_opened` (`Cell<u64>`), `HeadLowerings` (heads.rs `Cell<u64>`) | statistics | n/a | atomics |
 | `reread_origins`, `no_impls`, `no_bucket_impl`, `no_item`, `no_lifetimes` (`Cell`s) | planted bugs, set by a test before it asks | n/a: configuration | set at construction (an options field) or atomics |
 | `scratch` (`RefCell<ThroughScratch>`) | the glob walk's working memory, cleared by each walk | not a memo: per-call state | one a worker (handed to the walk) or one a call; never shared |
@@ -125,9 +125,11 @@ two racing computations agree and compute-outside, insert-if-absent, keep-the-fi
 | `load: &dyn Load` (front_load.rs `StoreLoad`: `unserved: RefCell`, by-need crate records, `bump`), `body_sources` and run_names.rs `RunEnvs`, `SharedTrees`/`TreesSeen` | the caller's effect layer | n/a | `Load + Sync` and its implementers made so |
 
 The lock policy (lock-policy.md, D179) names the shape these memos become: CLAIMED, each value
-PUBLISHED (as the engine's head maps), not a lock held across the computation. No lock was
-added: none of this is in this lane's paths, and a `Sync` over the unsynchronised cells above
-would be a data race in the compiler.
+PUBLISHED (as the engine's head maps), not a lock held across the computation. That shape is
+now one type, `bstd::sync::Memo` (D226, shared-memo.md: compute with no lock held, the first
+publish kept, the compute `Immutable` by type), and the lint `blaze::thread_bound_cache` counts
+the cell caches left; shared-memo.md lists what still blocks deleting `MAX_CODE_WORKERS`, in
+order.
 
 ### Why a make cannot yet be reset per entry
 

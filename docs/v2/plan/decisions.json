@@ -1818,6 +1818,14 @@
    "recommended": "A fourth variant Answer::Error(E): one residual holding the need and the error, split again by every receiver, where an Err(_) arm catches both (classes 1 and 2 merged).",
    "why": "Class 2 of the 2026-11-27 cleanup: the query traits answer 290 facts as Option or bool, whose None/false is both 'there is none' and 'not computed yet', so a lookup made before its record is filed reads an empty answer and the result depends on the order of the work (rule 21).",
    "state": "decided by the owner 2026-11-27 (design approved); the type and the Selected port written, not compiled; the lint written, not registered"
+  },
+  {
+   "id": "D226",
+   "date": "2026-11-27",
+   "decision": "One shared memo, bstd::sync::Memo<K, V, A> (docs/v2/plan/design/shared-memo.md): Sync when K, V and A are, one value a key published once and read lock-free in place, no removal and no interior mutation of a value; the compute runs with no lock held and the first publish wins (a racing loser's value is compared by MemoOpts::agree and dropped); an Err from get_or_try_compute is never kept; at most `most` keys. Purity is the bound F: Immutable, a bstd auto trait that no UnsafeCell and no &mut satisfies (no fifth effect); AssumedPure::new(reason, f) is the counted escape. The token lint blaze::thread_bound_cache flags a RefCell/Cell/UnsafeCell field around a map, set, vec or option; crates fall by a per-crate ratchet and deny it at zero. Records' beginnings and extensions are the first port; text_marks peeks the origin parts.",
+   "recommended": "Claim-and-wait (D179's parking CLAIMED: one computation a key, the others wait under a deadline): rejected because a code worker is a thread that cannot park, every pure lookup would carry a Stopped, and a compute that asks its own key waits on itself; a fifth effect `pure`: rejected because extensions.md section 6 removes the effect attributes and the effect summary is not built, so nothing could check it.",
+   "why": "blaze test on blaze takes 1,726 s with code making capped at MAX_CODE_WORKERS = 16 because Records caches through RefCell/Cell in the worker's !Sync frame (test-serving.md); a memo that cannot be written thread-bound or impure removes the class (class 6 of the 2026-11-27 cleanup).",
+   "state": "decided by the coordinator 2026-11-27 under the owner's 2026-11-27 answers; Memo, its model tests, the two ports and the lint written, not compiled; the lint not registered"
   }
  ]
 }

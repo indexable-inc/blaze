@@ -26,6 +26,9 @@ code-builder = ["blaze-export"]
 doctest = false
 
 [dependencies]
+# front2's names records hold their pure caches in `bstd::sync::Memo`; tests/hosted.rs also
+# takes the host table a hosted rung is started with from it.
+blaze-std.workspace = true
 # The profile's `panic` as the root manifest writes it (`layout::panic::ProfilePanic`):
 # `panic_strategy::of_profile` maps it to the builder's strategy. The bare reader only.
 blaze-manifest = { workspace = true, default-features = false }
@@ -121,8 +124,6 @@ blaze-lir = { workspace = true, features = ["eval"] }
 # write and read records through it.
 blaze-cas.workspace = true
 blaze-sim.workspace = true
-# tests/hosted.rs: the host table a hosted rung is started with, its calls recorded.
-blaze-std.workspace = true
 # tests/front2_borrows.rs: `blaze_own::testing::heap()`, the test's root allocator.
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # tests/per_fn_bump_frame_allocs.rs: per-function Global heap allocation budget proof.

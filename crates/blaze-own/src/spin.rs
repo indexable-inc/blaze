@@ -160,7 +160,14 @@ impl<T, Y: Yield> SpinMutex<T, Y> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn new(opts: SpinMutexOpts<T, Y>) -> SpinMutex<T, Y> {
-        let SpinMutexOpts { name, value, yielder, rounds } = opts;
+        // A const fn may not run a generic destructor, and the const checker counts a
+        // destructured parameter as one that may still drop (E0493): each field is read out
+        // once and the options are then forgotten whole.
+        let (name, rounds) = (opts.name, opts.rounds);
+        // SAFETY: `opts` is owned here and forgotten below without being used again, so each
+        // of these two fields is read exactly once and never dropped in place.
+        let (value, yielder) = unsafe { (core::ptr::read(&opts.value), core::ptr::read(&opts.yielder)) };
+        core::mem::forget(opts);
         SpinMutex { held: AtomicBool::new(false), name, rounds, yielder, value: UnsafeCell::new(value) }
     }
 
@@ -317,7 +324,12 @@ impl<T, Y: Yield> OnceCell<T, Y> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn new(opts: OnceCellOpts<Y>) -> OnceCell<T, Y> {
-        let OnceCellOpts { name, yielder, rounds } = opts;
+        // As in `SpinMutex::new`: no destructor of a generic type runs in a const fn (E0493).
+        let (name, rounds) = (opts.name, opts.rounds);
+        // SAFETY: `opts` is owned here and forgotten below without being used again, so its
+        // yielder is read exactly once and never dropped in place.
+        let yielder = unsafe { core::ptr::read(&opts.yielder) };
+        core::mem::forget(opts);
         OnceCell {
             state: AtomicU8::new(EMPTY),
             name,

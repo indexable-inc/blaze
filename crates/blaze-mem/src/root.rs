@@ -69,6 +69,7 @@ use core::{
 };
 use std::io;
 
+use blaze_own::alloc_ref::{Describe, Full, Who};
 use blaze_own::{Alloc, Headed, Header, SharedAlloc};
 
 use crate::{MemError, Region, Tag};
@@ -430,6 +431,9 @@ pub struct Root {
     region: Region,
     /// The maker's choice for blocks live at the drop ([`RootOpts::live_at_drop`]).
     live_at_drop: LiveAtDrop,
+    /// Its name, where it was made and, for a child (`Frame::shared_child`), the parent its
+    /// reservation is a share of: what its [`Full`] names. Written once, at construction.
+    who: Who,
     /// First shard to allocate from this root (`usize::MAX` until claimed); when a second shard
     /// uses the root, `shared_mode` flips to `true` and enables multi-block batch carving.
     owner_shard: AtomicUsize,
@@ -460,7 +464,19 @@ const _: () = assert!(LOCAL_FLUSH < LOCAL_HIGH_WATER);
 impl Root {
     /// A root reserving `opts.reserve` bytes of address space for `opts.tag`, committing nothing
     /// until its first block. Errs when the kernel refuses the reservation.
+    ///
+    /// A ROOT constructor (docs/v2/plan/design/bounds-have-parents.md): its bound is a parent of
+    /// none, so it is for a program's entry, a stage with no task above it, and tests; anything
+    /// inside a task takes a share of the task's frame instead (`Frame::shared_child`). The
+    /// `freestanding-bound` lint reports it elsewhere.
+    #[track_caller]
     pub fn new(opts: RootOpts) -> Result<Root, MemError> {
+        let who = Who { name: opts.tag.name(), at: core::panic::Location::caller(), parent: None };
+        Root::new_as(opts, who)
+    }
+
+    /// A root that is `who`: a child's, whose reservation its parent granted.
+    pub(crate) fn new_as(opts: RootOpts, who: Who) -> Result<Root, MemError> {
         let region = Region::reserve(opts.reserve, opts.tag)?;
         assert!(
             crate::align::is_aligned(region.base().addr().get(), MAX_ALIGN),
@@ -473,6 +489,7 @@ impl Root {
             header: Header::of::<Root>(),
             region,
             live_at_drop: opts.live_at_drop,
+            who,
             owner_shard: AtomicUsize::new(usize::MAX),
             shared_mode: AtomicBool::new(false),
             carved: Padded(AtomicUsize::new(0)),
@@ -608,7 +625,9 @@ impl Root {
     /// Why its last take was refused ([`MemError::Exhausted`] naming the reservation, a commit
     /// the kernel refused, a size or alignment past what a root gives); `None` if none was.
     /// The allocator's error, `AllocError`, carries nothing, so this is where it is named.
-    pub fn refusal(&self) -> Option<MemError> {
+    /// Its exhaustion, with who the root is and what it held, is [`Describe::refusal`]'s
+    /// [`Full`], the one way every allocator says it is full; this is the kind of any refusal.
+    pub fn refused_why(&self) -> Option<MemError> {
         let wanted = self.refusal.0.wanted.load(Ordering::Acquire);
         let why = match self.refusal.0.kind.load(Ordering::Acquire) {
             Refused::EXHAUSTED => Refused::Exhausted { wanted },
@@ -618,6 +637,13 @@ impl Root {
             _ => return None,
         };
         Some(why.error(self.region.tag(), self.region.reserved()))
+    }
+
+    /// [`Root::refused_why`] under its old name, beside it until its last caller (blaze-scope
+    /// resolve.rs's parallel-arena test) ports; then deleted (rule 92: `refusal` is
+    /// `Describe::refusal`'s name, the [`Full`]).
+    pub fn refusal(&self) -> Option<MemError> {
+        self.refused_why()
     }
 
     /// Where `ptr` is within the reservation, if it is in it: the same on every run of the same
@@ -1070,6 +1096,27 @@ unsafe impl Allocator for Root {
 // `Root::new`, the only constructor, and never written after (the field is private).
 unsafe impl Headed for Root {}
 
+// Sound under `min_specialization`: a concrete type (blaze-own spec.rs's notes).
+impl Describe for Root {
+    /// Its last refusal for want of room: its bound the reservation, its use the carved bytes.
+    /// A commit the kernel refused or a size past its classes is no exhaustion: `None` here,
+    /// named by [`Root::refused_why`].
+    fn refusal(&self) -> Option<Full> {
+        if self.refusal.0.kind.load(Ordering::Acquire) != Refused::EXHAUSTED {
+            return None;
+        }
+        let wanted = self.refusal.0.wanted.load(Ordering::Acquire);
+        let used = self.carved.0.load(Ordering::Acquire);
+        Some(Full { who: self.who, bound: self.region.reserved(), used, wanted })
+    }
+}
+
+impl Describe for &Root {
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(*self)
+    }
+}
+
 impl Drop for Root {
     fn drop(&mut self) {
         self.check_live_at_end("dropped");
@@ -1093,14 +1140,37 @@ pub struct SharedBump {
 }
 
 impl SharedBump {
+    /// A ROOT constructor, as [`Root::new`]'s: inside a task, take a share of its frame
+    /// instead (`Frame::shared_child`), so the arena's bound is a part of the task's.
+    #[track_caller]
     pub fn new(reserve: usize, tag: Tag) -> Result<Self, MemError> {
         let root = Root::new(RootOpts { reserve, tag, live_at_drop: LiveAtDrop::Freed })?;
         Ok(Self { header: Header::of::<SharedBump>(), root })
     }
 
-    /// Why its last take was refused ([`Root::refusal`]); `None` if none was.
-    pub fn refusal(&self) -> Option<MemError> {
-        self.root.refusal()
+    /// An arena that is `who`, reserving the `reserve` bytes its parent granted it.
+    pub(crate) fn new_as(reserve: usize, tag: Tag, who: Who) -> Result<Self, MemError> {
+        let root = Root::new_as(RootOpts { reserve, tag, live_at_drop: LiveAtDrop::Freed }, who)?;
+        Ok(Self { header: Header::of::<SharedBump>(), root })
+    }
+
+    /// The kind of its last refusal ([`Root::refused_why`]); `None` if none was. Its
+    /// exhaustion with who it is: [`Describe::refusal`].
+    pub fn refused_why(&self) -> Option<MemError> {
+        self.root.refused_why()
+    }
+}
+
+// Sound under `min_specialization`: a concrete type.
+impl Describe for SharedBump {
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(&self.root)
+    }
+}
+
+impl Describe for &SharedBump {
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(*self)
     }
 }
 
