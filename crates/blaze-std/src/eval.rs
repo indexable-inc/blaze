@@ -93,7 +93,7 @@
 //! - A point that calls itself, directly or through others: its body would hold its own
 //!   [`Point`] as a constant, which code identity refuses (`hir_ty_identity::SELF_READ`).
 
-use alloc::{boxed::Box, vec::Vec};
+use blaze_own::{Box, Vec};
 use core::alloc::AllocError;
 use core::{any::Any, cell::Cell, fmt};
 
@@ -898,7 +898,8 @@ where
                 let kept: Kept = kept;
                 Ok(kept)
             }
-            Err(error) => Err(error),
+            // The arena had no room: the refused clone is dropped, nothing is kept.
+            Err(_refused) => Err(AllocError),
         })
     }
 }
