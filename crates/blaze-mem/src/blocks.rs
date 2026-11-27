@@ -43,7 +43,10 @@
 //! count; carving is one `fetch_add`, plus a commit system call every quarter of what the class
 //! has committed; a large block's give is a system call, and a cold take faults its pages in.
 
-use std::{fmt, marker::PhantomData, mem, ops::Deref, ptr::NonNull, sync::OnceLock};
+use core::{fmt, marker::PhantomData, mem, ops::Deref, ptr::NonNull};
+// The classes and a class's scratch region are made once for the process (a class is a
+// process-wide reservation, the allocator's own definition); blaze-own has no once-cell.
+use std::sync::OnceLock;
 
 // The class's counts are `core`'s atomics even under `cfg(blaze_check)`, as tag's lines are:
 // process-wide counters every test shares, which a model execution would reset.
@@ -226,7 +229,7 @@ pub(crate) fn fold_thread(gathered: &tag::Gathered) {
         if warm == 0 && cold == 0 {
             continue;
         }
-        if let Some(Ok(class)) = CLASS[slot].get() {
+        if let Some(class) = CLASS[slot].get() {
             class.fold(Free::Warm, warm, false);
             class.fold(Free::Cold, cold, false);
         }
@@ -242,7 +245,9 @@ struct Trimmed {
     busy: bool,
 }
 
-static CLASS: [OnceLock<Result<Class, String>>; CLASSES] = [const { OnceLock::new() }; CLASSES];
+/// Each class once made. A class whose reservation was refused is not kept: that call returns
+/// the refusal (a typed [`MemError`]) and the next call of the class asks the kernel anew.
+static CLASS: [OnceLock<Class>; CLASSES] = [const { OnceLock::new() }; CLASSES];
 
 impl Class {
     /// A class of `size`-byte blocks over `space` bytes of address space, at `slot` of
@@ -645,7 +650,7 @@ pub fn snapshot() -> Snapshot {
     let _ = tag::gathered(fold_thread);
     let mut snapshot = Snapshot::default();
     for (counters, class) in snapshot.classes.iter_mut().zip(&CLASS) {
-        if let Some(Ok(class)) = class.get() {
+        if let Some(class) = class.get() {
             *counters = class.counters();
         }
     }
@@ -658,7 +663,7 @@ pub fn trim_all() -> usize {
     let _ = tag::gathered(fold_thread);
     let mut given = 0usize;
     for class in &CLASS {
-        if let Some(Ok(class)) = class.get() {
+        if let Some(class) = class.get() {
             if class.counts.warm.load(Ordering::Relaxed) > 0 {
                 let trimmed = class.trim_to(0);
                 if !trimmed.busy {
@@ -697,19 +702,7 @@ fn class_of(bytes: usize, align: usize, tag: Tag) -> Result<usize, MemError> {
 }
 
 fn class(index: usize) -> Result<&'static Class, MemError> {
-    let class = CLASS[index].get_or_init(|| {
-        // alloc: once, when a class cannot be reserved
-        Class::new(class_size(index), CLASS_BYTES, Some(index), Tag::Chunks)
-            .map_err(|error| error.to_string())
-    });
-    match class {
-        Ok(class) => Ok(class),
-        Err(message) => Err(MemError::Reserve {
-            tag: Tag::Chunks,
-            bytes: CLASS_BYTES,
-            os: std::io::Error::other(message.as_str()),
-        }),
-    }
+    CLASS[index].get_or_try_init(|| Class::new(class_size(index), CLASS_BYTES, Some(index), Tag::Chunks))
 }
 
 /// A block of at least `bytes`, aligned to `align` (a power of two up to [`MAX_ALIGN`]),
