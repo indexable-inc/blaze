@@ -4286,9 +4286,13 @@ impl<'f> BodiesStage<'f> {
             ReachFrom::MembersRecord => {
                 let refused = |unit: Option<Name>| EngineCheckError::ReadyRefused(ReadyRefused::Members { unit });
                 let Some(graph) = graph else { return Err(refused(None).into()) };
+                // No record, one of another form (made again, D160) or over another graph: the
+                // phase path walks the trees and writes it (`not_ready_edit`). A record of this
+                // form whose bytes do not read is a failure under every driver (rule 3).
                 let view = match self.open_members(cx, store, g)? {
                     Some(Ok(view)) if view.header.graph_out == graph.out => view,
-                    _ => return Err(refused(None).into()),
+                    None | Some(Ok(_)) | Some(Err(crate::engine_members_record::MembersRefused::Magic)) => return Err(refused(None).into()),
+                    Some(Err(why)) => return Err(EngineCheckError::ReadyRefused(ReadyRefused::MembersRecord(why)).into()),
                 };
                 Reach::of_members_shared(list, scoped, view, found, g).map_err(|unknown| refused(Some(unknown.unit)))?
             }

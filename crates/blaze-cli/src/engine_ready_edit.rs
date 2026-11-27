@@ -223,6 +223,10 @@ pub(crate) enum ReadyRefused {
     /// (engine_body_plan.rs `Reach::of_members`, D191), and none opens over today's graph
     /// (`unit: None`), or it holds no entry of member `unit`: the phase path walks the trees.
     Members { unit: Option<Name> },
+    /// The last members record is there but its bytes do not read (a form or version of its
+    /// own, [`crate::engine_members_record::MembersRefused::Magic`], is `Members { unit: None }`:
+    /// made again by D160): the stored answer contradicts itself.
+    MembersRecord(crate::engine_members_record::MembersRefused),
 }
 
 impl core::fmt::Display for ReadyRefused {
@@ -240,6 +244,7 @@ impl core::fmt::Display for ReadyRefused {
             ReadyRefused::ModuleTree { file } => write!(f, "--driver=ready cannot serve this request: the edited file {file} names other files than its stored outline (its module tree moved), and the ready path walks no module tree (engine_ready_edit.rs `wake`)"),
             ReadyRefused::Members { unit: None } => f.write_str("--driver=ready cannot serve this request: no members record opens over today's unit graph, and the ready plan reads which units reach each file from it (engine_bodies.rs `plan_reach`; a request on the phase path writes it)"),
             ReadyRefused::Members { unit: Some(unit) } => write!(f, "--driver=ready cannot serve this request: the last members record holds no entry of the member unit {unit}, and the ready plan reads which files its module tree reaches from it (engine_bodies.rs `plan_reach`; a request on the phase path writes it)"),
+            ReadyRefused::MembersRecord(why) => write!(f, "the stored answer's members record does not read for the ready plan: {why} (engine_bodies.rs `plan_reach`): the answer contradicts itself"),
         }
     }
 }
@@ -260,7 +265,12 @@ impl ReadyRefused {
             ReadyRefused::Members { .. } => Some(PhasesWhy::Members),
             ReadyRefused::NoList => Some(PhasesWhy::NoList),
             ReadyRefused::SkippedTargets { targets } => Some(PhasesWhy::SkippedTargets { targets }),
-            ReadyRefused::Unsorted { .. } | ReadyRefused::NoRow { .. } | ReadyRefused::Graph(_) | ReadyRefused::ListFact { .. } | ReadyRefused::NoPlace { .. } => None,
+            ReadyRefused::Unsorted { .. }
+            | ReadyRefused::NoRow { .. }
+            | ReadyRefused::Graph(_)
+            | ReadyRefused::ListFact { .. }
+            | ReadyRefused::NoPlace { .. }
+            | ReadyRefused::MembersRecord(_) => None,
         }
     }
 }

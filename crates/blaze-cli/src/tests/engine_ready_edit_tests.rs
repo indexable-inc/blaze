@@ -1540,3 +1540,17 @@ fn shadowed_assert_eq_macro_invalidates_crate_scope_soundly() {
     assert_eq!(auto.stored.expect("auto stored").pages, phases.stored.expect("phases stored").pages, "Auto pages equal Phases");
     assert_eq!(auto_lines, phases_lines, "Auto stdout lines equal Phases");
 }
+
+/// A members record that is missing or of another form chooses the phase path (it writes one);
+/// a record of this form whose bytes do not read is the request's failure under every driver,
+/// never mapped to "no record" so the phases quietly rebuild over it (rule 3).
+#[test]
+fn an_unreadable_members_record_is_a_failure_not_a_missing_one() {
+    use crate::engine_members_record::MembersRefused;
+    use crate::engine_ready_edit::ReadyRefused;
+    assert_eq!(ReadyRefused::Members { unit: None }.not_ready_edit(), Some(crate::engine_ready_edit::PhasesWhy::Members));
+    assert_eq!(ReadyRefused::MembersRecord(MembersRefused::Trailing { at: 9 }).not_ready_edit(), None);
+    assert_eq!(ReadyRefused::MembersRecord(MembersRefused::Order { at: 3 }).not_ready_edit(), None);
+    let said = ReadyRefused::MembersRecord(MembersRefused::Trailing { at: 9 }).to_string();
+    assert!(said.contains("members record") && said.contains("plan_reach"), "the refusal names the record and the place: {said}");
+}
