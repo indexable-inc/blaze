@@ -63,7 +63,8 @@ fn native() -> Io {
         above: 0,
         limits: Limits::USUAL,
     };
-    Io::native(world).expect("a native world")
+    let heap = crate::mem::Heap::of(blaze_own::testing::heap());
+    Io::native_in_heap(blaze_core::testing::os(), world, heap).expect("a native world")
 }
 
 /// Waits (bounded) until every worker of `pool` has its thread up and is parked: a
