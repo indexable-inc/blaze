@@ -717,7 +717,7 @@ impl Iocp {
     }
 
     /// Where the TCP listen `listen` listens, for one asked of port 0.
-    pub fn local_addr(&self, listen: Tag) -> Option<std::net::SocketAddr> {
+    pub fn local_addr(&self, listen: Tag) -> Option<core::net::SocketAddr> {
         let id = self.listens.get(&listen)?;
         match &self.requests.get(*id)?.op {
             Op::Accept(accepting) => accepting.listener.local_addr(),

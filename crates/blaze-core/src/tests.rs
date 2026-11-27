@@ -2173,7 +2173,7 @@ fn a_file_name_cloned_into_effects_allocates_nothing() {
 /// a directory made twice and removed twice, and one whose parent is not there; an empty write
 /// of the standard error and a read of none of the standard input, which end at once.
 fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
-    let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let loopback: core::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let made = || name("made");
     let options = crate::dgram::Options::default();
     let mut effects = vec![
@@ -2186,7 +2186,7 @@ fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
         Effect::WriteOut { stream: crate::Stream::Stderr, bytes: Vec::new(), tag: Tag(15) },
         Effect::ReadStdin { most: 0, into: Vec::new(), tag: Tag(16) },
     ];
-    let mut bound: [Option<(crate::Dgram, std::net::SocketAddr)>; 2] = [None, None];
+    let mut bound: [Option<(crate::Dgram, core::net::SocketAddr)>; 2] = [None, None];
     let mut seen = BTreeMap::new();
     let mut out = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2337,7 +2337,7 @@ fn every_driver_runs_the_host_s_effects_or_refuses_them_naming_why() {
 fn a_host_effect_that_fails_names_what_it_is_about() {
     let root = dir("host-errors");
     let mut driver = crate::native(root.path(), 1).unwrap();
-    let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let loopback: core::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let mut answers = Vec::new();
     let options = crate::dgram::Options::default();
     let mut effects = vec![Effect::Bind { at: loopback, options, tag: Tag(1) }];

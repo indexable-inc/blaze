@@ -96,7 +96,7 @@ fn on_path(kind: Kind) -> bool {
 impl Uring {
     /// Where the listen `listen` listens, while it does: the port a TCP listen of port 0 was
     /// given. `None` for a Unix socket's.
-    pub fn local_addr(&self, listen: Tag) -> Option<std::net::SocketAddr> {
+    pub fn local_addr(&self, listen: Tag) -> Option<core::net::SocketAddr> {
         let id = self.listens.get(&listen)?;
         self.listeners.get(Handle::from_bits(self.ops.get(*id)?.of))?.local_addr()
     }

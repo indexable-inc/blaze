@@ -1008,7 +1008,7 @@ pub enum Effect {
     /// is bound at; an address another socket has, or an option the system refuses, fails
     /// naming it.
     Bind {
-        at: std::net::SocketAddr,
+        at: core::net::SocketAddr,
         options: dgram::Options,
         tag: Tag,
     },
@@ -1528,7 +1528,7 @@ pub enum Address {
         fd: i32,
         at: FileName,
     },
-    Tcp(std::net::SocketAddr),
+    Tcp(core::net::SocketAddr),
 }
 
 /// `unix:<name>`, `unix:<name> (fd <fd>)` or `tcp:<addr>`, for errors and logs.
@@ -1965,7 +1965,7 @@ pub enum Done {
     /// picked, where it was asked for port 0).
     Bound {
         sock: Dgram,
-        local: std::net::SocketAddr,
+        local: core::net::SocketAddr,
         /// Its buffers as the kernel said them once every option was set: what a buffer asked
         /// became (the simulation's: [`sockopt::Buffers::simulated`]).
         buffers: sockopt::Buffers,
@@ -1984,7 +1984,7 @@ pub enum Done {
     /// Of an [`Effect::Unbind`].
     Unbound,
     /// Of an [`Effect::Resolve`]: at least one address.
-    Resolved(Vec<std::net::SocketAddr>),
+    Resolved(Vec<core::net::SocketAddr>),
     /// Of an [`Effect::Resolve`]: the name has no address, or the system could not say.
     Unresolved(dgram::Unresolved),
     /// Of an [`Effect::Now`]: the time since the Unix epoch.
@@ -2019,8 +2019,8 @@ impl Done {
         mut batch: dgram::Batch,
         clear: bool,
         sock: Dgram,
-        local: Option<std::net::SocketAddr>,
-        peer: Option<std::net::SocketAddr>,
+        local: Option<core::net::SocketAddr>,
+        peer: Option<core::net::SocketAddr>,
         errno: Option<i32>,
         why: impl fmt::Display,
     ) -> Done {

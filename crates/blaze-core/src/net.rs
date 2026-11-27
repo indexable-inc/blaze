@@ -63,7 +63,7 @@ impl Listener {
     }
 
     /// The address a TCP listen was given (its port, where it asked for port 0).
-    pub(crate) fn local_addr(&self) -> Option<std::net::SocketAddr> {
+    pub(crate) fn local_addr(&self) -> Option<core::net::SocketAddr> {
         match self {
             Listener::Unix { .. } => None,
             Listener::Tcp(listener, _) => listener.local_addr().ok(),
