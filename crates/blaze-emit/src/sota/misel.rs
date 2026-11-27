@@ -365,6 +365,11 @@ fn map_mra_err(err: MRaError) -> TierError {
             inst: None,
             what: "misel mra: LivenessDidNotConverge",
         },
+        MRaError::MissingCallClobbers { .. } => TierError::Refused {
+            tier: TIER,
+            inst: None,
+            what: "misel mra: call instruction has no CallClobbers row",
+        },
         MRaError::InvalidParallelCopy { .. } => TierError::Refused {
             tier: TIER,
             inst: None,
