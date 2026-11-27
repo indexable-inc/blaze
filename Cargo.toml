@@ -70,7 +70,6 @@ exclude = [
     # The standard library's own workspace (docs/toolchain.md).
     "library",
     # Patched below; its own tests need dev-dependencies blaze has no use for.
-    "vendor/sonic-rs",
     # Patched below; its own tests need dev-dependencies blaze has no use for (vendor/wasmtime/SOURCE.md).
     "vendor/wasmtime",
     # blaze's zstd, picked per target: patched below (vendor/zstd-sys/SOURCE.md); libzstd-rs-sys
