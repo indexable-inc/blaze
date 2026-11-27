@@ -30,6 +30,7 @@ pub(crate) enum FsOp {
     ReadGitdirFile,
     ReadCommondirFile,
     ReadConfig,
+    ReadCredentials,
     ReadHook,
     WriteHook,
     SetPermissions,
