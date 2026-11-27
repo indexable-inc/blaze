@@ -15,6 +15,10 @@ name = "harness-browser"
 path = "src/main.rs"
 
 [dependencies]
+blaze-data.workspace = true
+blaze-json.workspace = true
+blaze-own.workspace = true
+blaze-text.workspace = true
 harness-proto.workspace = true
 harness-mach.workspace = true
 libc.workspace = true
@@ -33,6 +37,7 @@ objc2-metal = { workspace = true, features = ["objc2-io-surface"] }
 objc2-io-surface.workspace = true
 
 [dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
 # Property tests and the DSTs (slots.rs, cdp_ids.rs): blaze's own test engine (crates/blaze-sim).
 blaze-sim.workspace = true
 

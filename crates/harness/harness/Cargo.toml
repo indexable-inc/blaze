@@ -13,6 +13,8 @@ name = "harness"
 path = "src/main.rs"
 
 [dependencies]
+blaze-own.workspace = true
+blaze-text.workspace = true
 anyhow.workspace = true
 # A pasted picture's bytes in a Claude message (chat/claude.rs).
 base64.workspace = true
@@ -34,5 +36,6 @@ harness-chat.workspace = true
 harness-proto = { workspace = true, features = ["tokio"] }
 
 [dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
 # Property tests: blaze's own test engine (crates/blaze-sim).
 blaze-sim.workspace = true

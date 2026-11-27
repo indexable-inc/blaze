@@ -16,6 +16,11 @@ repository.workspace = true
 json = []
 
 [dependencies]
+blaze-data.workspace = true
+blaze-json.workspace = true
+blaze-own.workspace = true
+blaze-std.workspace = true
+blaze-text.workspace = true
 harness-native-flecs-derive.workspace = true
 hyperion-api-layouts.workspace = true
 hyperion-ecs = { workspace = true, features = ["pipeline", "meta"] }
@@ -23,8 +28,6 @@ hyperion-ecs-core.workspace = true
 hyperion-layout.workspace = true
 hyperion-panic.workspace = true
 inventory.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 
 [lints.rust]
 # Talks to flecs: every unsafe block carries a SAFETY note.
@@ -32,3 +35,6 @@ unsafe_code = "allow"
 
 [lints.clippy]
 dbg_macro = "warn"
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }

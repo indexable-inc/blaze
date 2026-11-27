@@ -15,6 +15,9 @@ name = "harness-video"
 path = "src/main.rs"
 
 [dependencies]
+blaze-own.workspace = true
+blaze-std.workspace = true
+blaze-text.workspace = true
 # The app, as a library: its scene world (tokens, prims, hn.* widgets) is what a video's scene loads into.
 harness-native.workspace = true
 harness-native-flecs = { workspace = true, features = ["json"] }
@@ -38,6 +41,7 @@ hyperion-flecs-c = { workspace = true, features = ["prefab", "constraint_traits"
 png.workspace = true
 
 [dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
 harness-native-ui-motion-api.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

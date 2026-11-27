@@ -11,3 +11,9 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-own.workspace = true
+blaze-std.workspace = true
+blaze-text.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }

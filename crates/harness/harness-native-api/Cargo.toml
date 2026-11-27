@@ -11,6 +11,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-std.workspace = true
 harness-native-ui-spring-api.workspace = true
 harness-native-ui-input-api.workspace = true
 harness-native-flecs.workspace = true

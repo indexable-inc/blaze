@@ -11,7 +11,11 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-own.workspace = true
+blaze-text.workspace = true
 harness-native-flecs.workspace = true
 harness-native-ui-look-api.workspace = true
 hyperion-api-layouts.workspace = true
 
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }

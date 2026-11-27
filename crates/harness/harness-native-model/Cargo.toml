@@ -11,6 +11,8 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-json.workspace = true
+blaze-std.workspace = true
 harness-native-flecs.workspace = true
 harness-native-api.workspace = true
 harness-vt.workspace = true

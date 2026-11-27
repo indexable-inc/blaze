@@ -12,6 +12,9 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-hash.workspace = true
+blaze-own.workspace = true
+blaze-text.workspace = true
 harness-native-flecs.workspace = true
 harness-native-api.workspace = true
 harness-native-blaze.workspace = true
@@ -72,6 +75,7 @@ objc2-core-media.workspace = true
 objc2-core-video = { workspace = true, features = ["CVMetalTexture", "CVMetalTextureCache", "objc2-metal"] }
 
 [dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
 # Property tests: blaze's own test engine (crates/blaze-sim).
 blaze-sim.workspace = true
 # shader_port.rs checks harness-native-shaders' port of shaders/harness.slang against this crate's structs, binding table

@@ -1,6 +1,6 @@
 [package]
 name = "harness-vt"
-description = "The harness terminal state machine: Ghostty's libghostty-vt (its terminal core, over the C API) behind the small API the daemon and the native app use"
+description = "The harness terminal state machine: blaze-vt (bstd::vt, a sans-IO terminal core) behind the small API the daemon and the native app use"
 license = "Apache-2.0"
 publish = false
 
@@ -11,12 +11,11 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-own.workspace = true
+blaze-std.workspace = true
+blaze-text.workspace = true
+blaze-vt.workspace = true
 harness-ghostty-config.workspace = true
 
-# Apple only, as the crate is (`#![cfg(target_vendor = "apple")]` in src/lib.rs): blaze's workspace is checked and
-# tested on Linux too, where this sys crate's build (zig through Nix, and the network) is not to run.
-[target.'cfg(target_vendor = "apple")'.dependencies]
-# Safe bindings over libghostty-vt's C API. Its sys crate builds Ghostty from source with zig at the commit it pins
-# (ghostty-org/ghostty 521cf2c5d30bd48028ca61546c64e7913764073d, 2026-10-21); zig comes from crates/harness/scripts/zig
-# (`ZIG` in the root .cargo/config.toml).
-libghostty-vt.workspace = true
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }

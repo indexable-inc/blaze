@@ -19,6 +19,10 @@ name = "harness-native"
 path = "src/main.rs"
 
 [dependencies]
+blaze-hash.workspace = true
+blaze-own.workspace = true
+blaze-std.workspace = true
+blaze-text.workspace = true
 harness-native-blaze.workspace = true
 pulldown-cmark = { workspace = true, features = ["html"] }
 harness-native-model.workspace = true
@@ -89,3 +93,6 @@ harness-mach.workspace = true
 
 [lints.rust]
 unsafe_code = "allow"
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
