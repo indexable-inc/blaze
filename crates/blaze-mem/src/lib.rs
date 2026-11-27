@@ -35,7 +35,9 @@
 //! SwissTable group probe every interner shares is [`swiss`]'s.
 //!
 //! Nothing here limits memory: a commit the kernel refuses is a typed [`MemError`], and the
-//! kernel's limit is the one ceiling.
+//! kernel's limit is the one ceiling. A bound below it is a share of its parent's ([`bound`]:
+//! `frame.child(ChildOpts { name, share }, tag)`), and a full allocator says who it is, its
+//! bound, its use and its parent (`blaze_own::alloc_ref::Describe::refusal`).
 //!
 //! The store's buffer pool reads and gives back pages of one sparse [`Region`] by ranges
 //! ([`Region::reuse`], [`Region::evict`]), counted to [`Tag::Pool`], and copies bytes the evictor
@@ -46,6 +48,10 @@
 //! invariant holds and where it is upheld (docs/v2/plan/design/unsafe.md).
 
 #![feature(allocator_ext)]
+// Each allocator's own account of a refusal (`blaze_own::alloc_ref::Describe` for `Frame`,
+// `Root`, `SharedBump`) specializes blaze-own's blanket `None`: concrete types only, within
+// `min_specialization`'s sound subset (blaze-own spec.rs's notes).
+#![feature(min_specialization)]
 // `OnceLock::get_or_try_init`: a class, a chunk space or a segment whose reservation the kernel
 // refused is not kept, so its typed `MemError` reaches the caller whole (blocks.rs, chunks.rs).
 #![feature(once_cell_try)]
@@ -63,6 +69,7 @@ pub mod align;
 pub mod append;
 pub mod arena;
 pub mod blocks;
+pub mod bound;
 pub mod chunks;
 pub mod column;
 pub mod counted;
@@ -98,6 +105,7 @@ pub mod text;
 pub use append::AppendVec;
 pub use arena::{Arena, ArenaLocal};
 pub use blocks::Kept;
+pub use bound::{Child, ChildOpts, Lease, Share, SharedChild};
 pub use column::{Block, Column};
 pub use error::MemError;
 pub use frame::{Frame, Marker};
