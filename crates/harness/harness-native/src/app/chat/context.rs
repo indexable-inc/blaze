@@ -7,7 +7,7 @@
 //! the look is all scene data.
 use super::pick::tokens;
 use super::*;
-use harness_proto::event::{ContextCall, ContextPart, ContextUse};
+use super::wire::{ContextCall, ContextPart, ContextUse};
 use core::fmt::Write as _;
 
 /// The scene's ink slots for the parts of the whole, in order (hn.ChatContextInk); a part past the last takes the first

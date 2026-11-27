@@ -4,7 +4,7 @@
 //! the time (Unix seconds) in, words out, in the caller's allocator.
 use blaze_own::{Alloc, String, Vec};
 use blaze_text::{Writes, text_in};
-use harness_proto::peek::{GhCheck, GhCheckState};
+use super::wire::{GhCheck, GhCheckState};
 
 /// The checks line: `2 of 9 running · 4m` (the longest running one's time) while any runs, `3 of 9 queued` while some
 /// only wait, else `1 failed` or `All checks passed`; a failure is said first while others still run.
@@ -133,8 +133,11 @@ pub(super) fn clock(secs: i64, alloc: Alloc<'_>) -> String<Alloc<'_>> {
 mod tests {
     use super::*;
 
+    /// A check named `name` in the test heap.
     fn check(name: &str, state: GhCheckState, started: i64) -> GhCheck {
-        GhCheck { name: name.into(), state, workflow: Default::default(), step: Default::default(), started, completed: 0, url: Default::default() }
+        let a = super::super::wire::test_al();
+        let blank = || String::new_in(a);
+        GhCheck { name: String::from_str_in(name, a), state, workflow: blank(), step: blank(), started, completed: 0, url: blank() }
     }
 
     fn span(secs: i64, alloc: Alloc<'_>) -> String<Alloc<'_>> {

@@ -21,7 +21,7 @@ use harness_native_ui_input_api::Tooltip;
 use harness_native_ui_look_api::TextStyle;
 use harness_native_ui_text_api::{MarkdownText, Text};
 use model::chat::group::{self, Act, Grouped, Piece};
-use model::chat::{Detail, Item, Transcript};
+use wire::{Detail, Item, Transcript};
 use blaze_own::Alloc;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -60,6 +60,47 @@ impl App {
     /// The app's [`InlineCx`]: its vocabulary, its formulas and its allocator.
     pub(super) fn inline_cx(&self) -> InlineCx<'_> {
         InlineCx { forms: &self.forms, formulas: &self.formulas, alloc: self.alloc }
+    }
+}
+
+/// The protocol's and the transcript's types in the one allocator the app holds protocol values in (crate::proto's
+/// [`H`](crate::proto::H), the shared heap: what the link hands the chat and what the transcripts it feeds are in, so a
+/// model list from the link and one from a transcript are one type), the names the chat's modules use for them.
+pub(in crate::app) mod wire {
+    /// The allocator every protocol and transcript value the chat holds lives in.
+    pub type Al = crate::proto::H;
+    /// Text in [`Al`].
+    pub type Str = crate::proto::Str;
+
+    pub type Transcript = harness_native_model::chat::Transcript<Al>;
+    pub type Item = harness_native_model::chat::Item<Al>;
+    pub type Detail = harness_native_model::chat::Detail<Al>;
+    pub type Effect = harness_native_model::chat::Effect<Al>;
+    pub type Fed = harness_native_model::chat::Fed<Al>;
+
+    pub type Event = harness_proto::event::Event<Al>;
+    pub type Body = harness_proto::event::Body<Al>;
+    pub use crate::proto::ModelChoice;
+    pub type ContextUse = harness_proto::event::ContextUse<Al>;
+    pub type ContextPart = harness_proto::event::ContextPart<Al>;
+    pub use harness_proto::event::ContextCall;
+    pub type PlanWindow = harness_proto::event::PlanWindow<Al>;
+
+    pub use crate::proto::{GhChecks, GhItem, GhRef, PageMeta};
+    pub type GhCheck = harness_proto::peek::GhCheck<Al>;
+    pub use harness_proto::peek::{GhCheckState, GhCi, GhKind, GhState};
+
+    /// The test heap's handle, what a test's protocol values live in.
+    #[cfg(test)]
+    pub fn test_al() -> Al {
+        blaze_own::testing::heap().shared()
+    }
+}
+
+impl App {
+    /// The allocator the chat makes protocol and transcript values in ([`wire::Al`]).
+    pub(super) fn wire_alloc(&self) -> wire::Al {
+        self.shared
     }
 }
 

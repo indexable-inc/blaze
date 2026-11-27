@@ -38,7 +38,7 @@ use harness_native_ui_look_api::Fill;
 use harness_native_ui_node_api::Laid;
 use harness_native_ui_text_api::{Highlight, Icon, InlineHot, InlineLive, InlineMark, InlineState, PageView, Picture};
 use super::checks;
-use harness_proto::peek::{GhCheckState, GhChecks, GhCi, GhItem, GhKind, GhRef, GhState, PageMeta};
+use super::wire::{GhCheckState, GhChecks, GhCi, GhItem, GhKind, GhRef, GhState, PageMeta};
 use blaze_own::{ABTreeMap, AString, AVec, Alloc};
 use blaze_text::{PutDisplay, Writes, text_in};
 
@@ -130,14 +130,14 @@ fn page_ref(w: WorldRef<'_>, tag: &Tag) -> Option<(String, String)> {
 }
 
 /// A tag's GitHub ref and its live key, for a component the scene keeps by a `github.*` feed.
-fn gh_ref(w: WorldRef<'_>, tag: &Tag) -> Option<(GhRef, String)> {
+fn gh_ref(w: WorldRef<'_>, tag: &Tag, al: super::wire::Al) -> Option<(GhRef, String)> {
     let (feed, key) = vocab::keyed(w, tag)?;
     let kind = match feed.as_str() {
         "github.pr" => GhKind::Pr,
         "github.issue" => GhKind::Issue,
         _ => return None,
     };
-    let repo = tag.prop("repo").ok()?;
+    let repo = super::wire::Str::from_str_in(&tag.prop("repo").ok()?, al);
     let n = tag.prop("n").ok()?.parse::<u64>().ok()?;
     Some((GhRef { kind, repo, n }, key))
 }
@@ -284,7 +284,7 @@ impl App {
                         continue;
                     }
                     for tag in self.inline_cx().inline(&src).tags {
-                        if let Some((gh, key)) = gh_ref(w, &tag.tag) {
+                        if let Some((gh, key)) = gh_ref(w, &tag.tag, self.wire_alloc()) {
                             if !refs.contains(&gh) {
                                 refs.push(gh.clone());
                             }
@@ -483,7 +483,7 @@ impl App {
         let alloc = self.alloc;
         let mut lines: Lines = AVec::new_in(alloc);
         let mut page_view = None;
-        if let Some((r, _)) = gh_ref(w, tag) {
+        if let Some((r, _)) = gh_ref(w, tag, self.wire_alloc()) {
             let (item, checks) = {
                 let p = self.link.peeks();
                 (p.gh.get(&r).cloned(), p.checks.get(&r).cloned())
