@@ -121,7 +121,6 @@ std-allow-rust = [
     "blaze-ctx",
     "blaze-cunit",
     "blaze-data",
-    "blaze-dbsp",
     "blaze-deflate",
     "blaze-diag-parse",
     "blaze-drive",
@@ -176,7 +175,6 @@ std-allow-rust = [
     "blaze-math",
     "blaze-mem",
     "blaze-memchr",
-    "blaze-memo",
     "blaze-meter",
     "blaze-native",
     "blaze-new",
@@ -585,7 +583,6 @@ blaze-queue = { path = "crates/blaze-queue" }
 # Spans and events, the one home of tracing (crates/blaze-trace; docs/v2/plan/design/end-state.md, D178).
 blaze-trace = { path = "crates/blaze-trace" }
 blaze-sys = { path = "crates/blaze-sys" }
-blaze-dbsp = { path = "crates/blaze-dbsp" }
 # `blaze audit`: sources pinned by strong digests, advisories, yanked versions (sans-IO).
 blaze-audit = { path = "crates/blaze-audit" }
 blaze-fetch = { path = "crates/blaze-fetch" }
@@ -689,8 +686,6 @@ blaze-launch = { path = "crates/blaze-launch" }
 blaze-launch-rt = { path = "crates/blaze-launch-rt" }
 blaze-inproc-rt = { path = "crates/blaze-inproc-rt" }
 # The session memo the front end runs on, and its attributes.
-blaze-memo = { path = "crates/blaze-memo" }
-blaze-memo-macros = { path = "crates/blaze-memo-macros" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-mem = { path = "crates/blaze-mem" }
 blaze-meter = { path = "crates/blaze-meter" } # D169: each stretch's use (allocations, faults, instructions, effects, store, hashing, waits) from thread-local counters, read without a lock.

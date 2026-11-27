@@ -21,7 +21,6 @@ blaze-cond	3
 blaze-consteval	47
 blaze-core	99
 blaze-data	78
-blaze-dbsp	29
 blaze-deflate	5
 blaze-drive	17
 blaze-emit	17
@@ -56,8 +55,6 @@ blaze-lir	29
 blaze-lower	20
 blaze-manifest	243
 blaze-mem	5
-blaze-memo	4
-blaze-memo-macros	51
 blaze-native	1
 blaze-new	7
 blaze-own	93

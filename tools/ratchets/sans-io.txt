@@ -55,7 +55,6 @@ blaze-core	923	19	280	83	2	0	803	44	68	37	2	734	1	1	0	1	20	20
 blaze-ctx	6	0	0	0	0	0	40	0	1	2	0	16	0	0	24	0	0	0
 blaze-cunit	0	0	9	1	0	0	0	0	0	0	0	0	0	0	0	0	0	0
 blaze-data	1	1	0	0	0	0	0	0	0	0	0	0	0	1	0	1	0	0
-blaze-dbsp	0	6	0	39	0	0	0	0	0	0	0	0	0	0	0	0	0	0
 blaze-deflate	11	1	0	0	0	0	5	0	1	1	0	11	0	0	13	1	0	0
 blaze-diag-parse	0	0	0	0	0	2	0	0	0	0	0	0	0	0	0	0	0	0
 blaze-drive	0	0	0	5	0	0	0	0	0	0	0	0	0	0	0	1	0	0
@@ -105,8 +104,6 @@ blaze-manifest	160	0	135	11	0	0	464	0	0	4	0	25	1	1	0	1	0	0
 blaze-math	0	0	0	0	0	0	1	0	0	0	0	5	0	0	5	1	0	0
 blaze-mem	47	5	0	4	0	0	24	34	2	4	0	28	1	1	0	1	0	0
 blaze-memchr	2	1	7	0	0	0	2	0	1	0	0	2	0	0	3	1	0	0
-blaze-memo	115	9	112	31	0	0	10	18	0	0	0	0	1	0	8	0	4	4
-blaze-memo-macros	2	0	7	0	0	0	41	0	0	0	0	0	1	1	0	0	0	0
 blaze-meter	0	0	0	0	0	0	0	4	0	0	0	0	0	1	0	0	0	0
 blaze-native	0	0	5	13	0	17	0	0	0	0	0	0	0	0	0	1	0	0
 blaze-new	27	0	15	0	0	0	58	0	0	1	0	20	1	1	0	0	0	0
