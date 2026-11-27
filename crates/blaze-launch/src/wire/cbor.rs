@@ -2,12 +2,13 @@
 //! protocol uses: unsigned integers, byte strings, text, arrays, maps keyed by text, true,
 //! false and null, each head in the shortest form that holds it and every length definite.
 //!
-//! blaze-protocol's codec (`blaze_protocol::cbor`) is the one for any serde type, on `std`
-//! and a global heap. The launcher has neither, and its messages are a dozen fixed shapes, so
-//! they are written and read here by hand, into and out of the caller's bytes. The bytes are
-//! the ones that codec writes for the same shapes (a struct is a map keyed by its field
-//! names, in the order of the keys' encodings), and `tests/wire.rs` holds every message to
-//! `blaze_protocol::cbor::check`.
+//! The heads are blaze-cbor's ([`blaze_cbor::Head`], the shortest form), so one home writes
+//! every head of the encoding. The rest is here: the messages are a dozen fixed shapes,
+//! written onto any [`Bytes`] sink (blaze-cbor's writers take a blaze-own `Vec` alone) in the
+//! order of their keys' encodings, which the caller keeps (a struct is a map keyed by its
+//! field names), and read by expecting exactly that order with [`WireError`]s that name the
+//! field, which blaze-cbor's [`Reader`](blaze_cbor::Reader) does not have. `tests/wire.rs`
+//! holds every message to [`blaze_cbor::check`].
 
 use super::WireError;
 use crate::sink::Bytes;
@@ -33,23 +34,10 @@ impl<'a, O: Bytes> Writer<'a, O> {
         Writer { out }
     }
 
+    /// The head in its shortest form, blaze-cbor's (the one home of the encoding's heads):
+    /// `Head` is its form for a sink that is not a blaze-own `Vec`, which `O` need not be.
     fn head(&mut self, major: u8, value: u64) {
-        let major = major << 5;
-        if value < 24 {
-            self.out.push(major | value as u8);
-        } else if value <= 0xff {
-            self.out.push(major | 24);
-            self.out.push(value as u8);
-        } else if value <= 0xffff {
-            self.out.push(major | 25);
-            self.out.extend_from_slice(&(value as u16).to_be_bytes());
-        } else if value <= 0xffff_ffff {
-            self.out.push(major | 26);
-            self.out.extend_from_slice(&(value as u32).to_be_bytes());
-        } else {
-            self.out.push(major | 27);
-            self.out.extend_from_slice(&value.to_be_bytes());
-        }
+        self.out.extend_from_slice(blaze_cbor::Head::new(major, value).as_bytes());
     }
 
     pub fn uint(&mut self, value: u64) {

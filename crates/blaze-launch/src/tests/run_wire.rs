@@ -1,9 +1,9 @@
 //! The run wire's bytes ([`crate::wire::run`]): every message is one item of the core
-//! deterministic encoding (blaze-protocol's `cbor::check`, the oracle), reads back as the message
-//! it was, and every cut of it is a typed refusal; a patch-protocol item, a run item of another
-//! schema and an unknown variant are refused by name.
+//! deterministic encoding (blaze-cbor's `check`, the oracle), reads back as the message it was,
+//! and every cut of it is a typed refusal; a patch-protocol item, a run item of another schema
+//! and an unknown variant are refused by name.
 
-use blaze_protocol::cbor;
+use crate::tests::deterministic;
 use blaze_sim::{Config, Tape};
 
 use crate::wire::run::{Declared, Down, Failure, HookKind, Needed, RUN_SCHEMA, Symbol, Up};
@@ -179,7 +179,7 @@ fn every_run_message_round_trips_and_every_cut_is_refused() {
         stream.extend_from_slice(&encoded(&message, id));
         let (item, took) = split(&stream).expect("a frame").expect("a whole frame");
         assert_eq!(took, one, "{owned:?}");
-        if let Err(why) = cbor::check(item) {
+        if let Err(why) = deterministic(item) {
             panic!("{owned:?} is not deterministic CBOR: {why}");
         }
         match message {
@@ -226,7 +226,7 @@ fn a_need_by_slot_is_these_bytes() {
     assert_eq!(RUN_SCHEMA, 6, "a schema step changes the pinned bytes: update NEED");
     let need = Up::Need { need: Needed::Slot(Slot(3)), thread: Thread(7) };
     assert_eq!(encoded(&Message::Up(need), 1), NEED);
-    assert_eq!(cbor::check(&NEED[4..]).map_err(|it| it.to_string()), Ok(()));
+    assert_eq!(deterministic(&NEED[4..]).map_err(|it| it.to_string()), Ok(()));
     assert_eq!(Up::decode(&NEED[4..]), Ok((1, need)));
 }
 

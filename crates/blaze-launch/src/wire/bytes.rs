@@ -104,7 +104,7 @@ mod tests {
         let part = [7u8; 300];
         let down = Down::Bytes { record: RecordId([0xab; 32]), at: 1000, total: 1300, part: &part };
         let item = item_of(&down);
-        if let Err(why) = blaze_protocol::cbor::check(&item) {
+        if let Err(why) = crate::tests::deterministic(&item) {
             panic!("Bytes is not deterministic CBOR: {why}");
         }
         assert_eq!(Down::decode(&item), Ok((4, down)));

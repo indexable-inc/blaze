@@ -1,11 +1,11 @@
 //! The patch protocol: what the launcher and the daemon say to each other over the launcher's
 //! Unix socket (docs/v2/plan/design/launcher.md, section 2; rule `no-mcp`).
 //!
-//! One versioned schema ([`SCHEMA`]) in CBOR's core deterministic encoding, framed as
-//! blaze-protocol frames its own: a four-byte big-endian length, then one item, the message
-//! `{id, body, schema}`. A body is a map of the variant's name to its fields, a struct a map
-//! keyed by its field names (blaze-protocol's shapes for serde), so the daemon may read these
-//! with a derive and a person with any CBOR tool. One value has one encoding: the keys of a
+//! One versioned schema ([`SCHEMA`]) in CBOR's core deterministic encoding (blaze-cbor's,
+//! whose `check` the tests hold every message to), framed by a four-byte big-endian length,
+//! then one item, the message `{id, body, schema}`. A body is a map of the variant's name to
+//! its fields, a struct a map keyed by its field names, so a person may read these with any
+//! CBOR tool. One value has one encoding: the keys of a
 //! map come in the order of their encodings, which this module writes by hand and reads by
 //! expecting exactly that order. Anything else is refused, naming the first offence and its
 //! offset: a schema that is not this one, an unknown variant or key, an integer not in its
@@ -40,7 +40,7 @@ use crate::{CodeId, Slot, Thread, Tier, Txn};
 /// program (launcher.md, section 4).
 pub const SCHEMA: u32 = 3;
 
-/// The longest item a frame carries, as blaze-protocol's.
+/// The longest item a frame carries: 16 MiB.
 pub const LONGEST_FRAME: u32 = 16 << 20;
 
 /// How deep a body's items nest at most: a list of structs inside a variant inside a message.
