@@ -319,7 +319,7 @@ fn a_malformed_entry_is_refused_with_its_line_not_a_package_named_empty() {
 }
 
 /// A path proc-macro crate whose path dependency has a `dev-dependency` in `Cargo.lock`
-/// (`blaze-memo-macros -> blaze-hash -> [dev] blaze-alloc-count`): `closure_of_packages` over
+/// (`pm -> shared -> [dev] dev-only` below): `closure_of_packages` over
 /// the compiled UnitGraph deps hashes only the compiled path dep and never touches the unpinned
 /// dev-dependency, while still refusing an unpinned compiled path dep.
 #[test]

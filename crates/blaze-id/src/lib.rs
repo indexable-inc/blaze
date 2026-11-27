@@ -86,8 +86,7 @@ pub use crate::carried::Carried;
 /// whose meaning is an order reached at run time, and nothing of the machine (a path, a time,
 /// a host name). A table keyed by one may outlive `Memo::next`, and a record holding one may be
 /// read by another process: an impl that breaks this hands out ids of dead arenas or reads one
-/// item's work as another's. It is `unsafe` as blaze_query's `Value`, a contract of the same
-/// kind, is.
+/// item's work as another's. It is `unsafe` because the compiler cannot check that contract.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not `blaze_id::Portable`: it may not be written to a record or key a table that outlives a snapshot",
     note = "an interned id is local to its snapshot: write its `blaze_id::ItemKey` (`blaze_id::key_of`) and read it back with `blaze_id::resolve`"

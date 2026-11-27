@@ -1312,7 +1312,7 @@ fn a_constructor_is_keyed_and_gated_by_its_adts_head_task() {
 }
 
 /// Regression test for D191 `ViewOfAnotherUnit` when a workspace library is compiled on BOTH
-/// `Side::Target` and `Side::Macro` (e.g. `blaze-int` reached by `blaze-memo-macros`) as well as
+/// `Side::Target` and `Side::Macro` (a library a workspace proc-macro crate depends on) as well as
 /// `test = true`, plus the residual collision path where two member units share every `MemberView`
 /// field (e.g. a lib and an example on the same root/name/package).
 ///

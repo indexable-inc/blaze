@@ -1196,13 +1196,14 @@ impl DeferredInputs<'_> {
 }
 
 kind! {
-    /// One session-memo entry of the crate being built, in its crate's own image
-    /// (blaze-memo's `image`): the entry's read list and its value's bytes, filed when the
-    /// entry is computed and read back after the crate's arena is dropped by an edit. Filed by
-    /// key; on a hit blaze-memo checks the entry's read list once against its own facts now
-    /// (all equal: the value is the entry, with no further check in that snapshot; else the
-    /// query runs again): the read list is blaze-memo's, not the driver's. The value is a plain
-    /// record (`blaze_format::Record::PLAIN`), so the bytes are the value.
+    /// One session-memo entry of the crate being built, in its crate's own image: the entry's
+    /// read list and its value's bytes, filed when the entry is computed and read back after
+    /// the crate's arena is dropped by an edit. Filed by key; on a hit the memo checks the
+    /// entry's read list once against its own facts now (all equal: the value is the entry,
+    /// with no further check in that snapshot; else the query runs again): the read list is
+    /// the memo's, not the driver's. The value is a plain record
+    /// (`blaze_format::Record::PLAIN`), so the bytes are the value. Its one user, blaze-memo,
+    /// was deleted (6add9be9ab); nothing files this kind now.
     MemoEntry {
         tag: 25, version: 1, layout: Flat, grain: Item, trace: Key, keep: DiskAndResident,
         root: Traced, inputs: MemoEntryInputs,
@@ -1210,8 +1211,8 @@ kind! {
 }
 
 /// A memo entry's key: the toolchain, the query (its kind's id, a hash of its path and name)
-/// and the key's stable bytes (blaze-memo's `Stable`: an input by its fact id, data by its
-/// bytes), which mean the same item in every snapshot and process.
+/// and the key's stable bytes (an input by its fact id, data by its bytes), which mean the
+/// same item in every snapshot and process.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoEntryInputs<'a> {
     pub tool: ToolId,

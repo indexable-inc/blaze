@@ -1,6 +1,6 @@
 //! Every file the manifest, workspace and config readers look at, by absolute path as cargo names
-//! it. [`Disk`] reads the machine's; the workspace-load queries (`crates/blaze-units/src/load/`)
-//! read a view's through `blaze_query::Cx`. The set is closed and known where each reader is
+//! it. [`Disk`] reads the machine's; the tests' `Mem` reads a table of texts. The set is closed
+//! and known where each reader is
 //! made, so readers take it as a type parameter, never as a trait object.
 
 use std::borrow::Cow;

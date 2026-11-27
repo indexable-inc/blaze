@@ -56,7 +56,7 @@
 //! other direction, and safe, since it only refuses more: a type that is plain integers but
 //! means something only on this machine (an interned id, a slot of a process-local table, a
 //! file descriptor) says so, and every type holding one stops being flat. blaze's interned ids
-//! should (blaze-memo's `Gid`), once their crates are on bstd.
+//! should, once their crates are on bstd.
 
 use core::alloc::Allocator;
 use core::{ops::FnPtr, ptr::NonNull};

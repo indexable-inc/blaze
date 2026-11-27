@@ -48,7 +48,7 @@ fn give_back<T: 'static>(slot: &'static LocalKey<RefCell<Option<T>>>) -> Option<
 }
 
 /// The `take` of the functions that carry a thread-local with a job that switches out (a job on
-/// a fiber waiting on a query, which may resume on another thread; `blaze_query::carry`): a
+/// a fiber waiting on a query, which may resume on another thread): a
 /// value the job set or lent the thread-local and reads again after the wait. What the slot
 /// holds is moved off the thread, which is left with the default: boxed, or `None` when it is
 /// the default (`is_default`, and then left in place), so a thread-local no job set costs
