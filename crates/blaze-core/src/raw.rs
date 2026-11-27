@@ -385,22 +385,14 @@ mod unix {
     /// `IOPRIO_CLASS_IDLE` (`who` 0 is the calling thread).
     #[cfg(target_os = "linux")]
     pub(crate) fn idle_io<R>(f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
-        const IOPRIO_WHO_PROCESS: core::ffi::c_long = 1;
-        const IOPRIO_CLASS_IDLE: core::ffi::c_long = 3;
-        const IOPRIO_CLASS_SHIFT: core::ffi::c_long = 13;
-        // SAFETY: no pointers; asks the calling thread's IO priority.
-        let was = unsafe { libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) };
-        if was < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let idle = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
-        // SAFETY: no pointers; sets the calling thread's IO priority.
-        if unsafe { libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, idle) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        use blaze_sys::linux::task::{IoPriority, ioprio_get, ioprio_set};
+        let os = |errno: blaze_sys::Errno| io::Error::from_raw_os_error(i32::from(errno.raw()));
+        // The calling thread's IO priority, put back exactly after.
+        let was = ioprio_get().map_err(os)?;
+        ioprio_set(IoPriority::IDLE).map_err(os)?;
         let result = f();
-        // SAFETY: as above, back to what it was.
-        unsafe { libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, was) };
+        // Back to what it was; as before, a refusal of the restore is not looked at.
+        _ = ioprio_set(was);
         result
     }
 
