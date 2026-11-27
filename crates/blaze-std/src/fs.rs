@@ -112,7 +112,7 @@ use crate::{
 
 // The folders above the start folder, read-only.
 mod ancestors;
-pub use ancestors::{Ancestor, AncestorError, AncestorKind};
+pub use ancestors::{AboveShown, Ancestor, AncestorError, AncestorKind};
 
 // Many paths looked at in one effect: the batched stat; and sorted paths of many folders, each
 // folder listed whole or its paths stamped, chosen by a count (`Dir::facts_of`).
