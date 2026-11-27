@@ -331,10 +331,8 @@ impl<'a> BgitDiskStore<'a> {
     }
 
     /// Appends OIDs of all objects written into the in-memory overlay since the last `flush()`.
-    pub(crate) fn overlay_oids(&self, out: &mut AVec<'a, Oid>) -> io::Result<()> {
-        self.overlay
-            .list_oids(out)
-            .map_err(|e| io::Error::other(format!("{e}")))
+    pub(crate) fn overlay_oids(&self, out: &mut AVec<'a, Oid>) -> Result<(), GitError> {
+        self.overlay.list_oids(out)
     }
 
     /// Verifies the full CRC-32 checksum of `index.bgix` and every record across all slabs.

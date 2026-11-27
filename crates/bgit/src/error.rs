@@ -8,7 +8,7 @@
 
 use std::{error::Error as StdError, fmt, fs, io, path::Path, path::PathBuf};
 
-use blaze_git::{GitError, storage::RefUpdateStatus};
+use blaze_git::{GitError, storage::RefUpdateStatus, vfs::VfsError};
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::CommitWhy};
 
 /// The file-system operation that failed, named by what bgit was doing with the path.
@@ -95,6 +95,9 @@ pub(crate) enum BgitError {
     /// The OS trust store returned a certificate rustls refuses (`index` in the store's order).
     RootCertificate { index: usize, source: rustls::Error },
     Socket { op: SocketOp, peer: String, source: io::Error },
+    /// The mounted VFS could not compute its overlay's dirty set at `generation` (publishing
+    /// `overlay.bgov` for `bgit status` on the mount).
+    VfsDirtyStatus { generation: u64, source: VfsError },
 }
 
 impl BgitError {
@@ -109,7 +112,8 @@ impl BgitError {
             | BgitError::NonUtf8TreeEntry { .. }
             | BgitError::UnsafeTreeEntry { .. }
             | BgitError::NonUtf8SymlinkTarget { .. }
-            | BgitError::RootCertificate { .. } => io::ErrorKind::InvalidData,
+            | BgitError::RootCertificate { .. }
+            | BgitError::VfsDirtyStatus { .. } => io::ErrorKind::InvalidData,
             BgitError::MonitorLockPoisoned { .. } => io::ErrorKind::Other,
         }
     }
@@ -152,6 +156,12 @@ impl fmt::Display for BgitError {
                 write!(f, "bgit: OS trust store certificate #{index} refused by rustls: {source}")
             }
             BgitError::Socket { op, peer, source } => write!(f, "bgit: {op:?} to {peer}: {source}"),
+            BgitError::VfsDirtyStatus { generation, source: VfsError::Io(source) } => {
+                write!(f, "bgit vfs: overlay dirty status (gen {generation}): {source}")
+            }
+            BgitError::VfsDirtyStatus { generation, source } => {
+                write!(f, "bgit vfs: overlay dirty status (gen {generation}): {source:?}")
+            }
         }
     }
 }

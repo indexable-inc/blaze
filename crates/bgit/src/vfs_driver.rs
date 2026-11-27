@@ -445,7 +445,7 @@ impl<'a> SharedVfsState<'a> {
         let (counts, entries) = self
             .vfs
             .dirty_status(UntrackedMode::Normal, &self.store, alloc)
-            .map_err(|e| io::Error::other(format!("vfs overlay dirty status (gen {generation}): {e}")))?;
+            .map_err(|source| io::Error::from(BgitError::VfsDirtyStatus { generation, source }))?;
         let mut buf = OwnVec::new_in(alloc);
         encode_overlay_status(
             generation,
