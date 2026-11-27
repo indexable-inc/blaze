@@ -1097,6 +1097,11 @@ impl SharedBump {
         let root = Root::new(RootOpts { reserve, tag, live_at_drop: LiveAtDrop::Freed })?;
         Ok(Self { header: Header::of::<SharedBump>(), root })
     }
+
+    /// Why its last take was refused ([`Root::refusal`]); `None` if none was.
+    pub fn refusal(&self) -> Option<MemError> {
+        self.root.refusal()
+    }
 }
 
 // SAFETY: every method delegates directly to `Root`'s `Allocator` implementation.
