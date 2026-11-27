@@ -727,13 +727,7 @@ fn parse_hex_escape(cursor: &mut Cursor<'_>, esc_offset: usize) -> Result<char, 
 
 #[inline]
 fn hex_value(ch: char) -> Option<u8> {
-    let code = u32::from(ch);
-    match ch {
-        '0'..='9' => u8::try_from(code.saturating_sub(u32::from('0'))).ok(),
-        'a'..='f' => u8::try_from(code.saturating_sub(u32::from('a')).saturating_add(10)).ok(),
-        'A'..='F' => u8::try_from(code.saturating_sub(u32::from('A')).saturating_add(10)).ok(),
-        _ => None,
-    }
+    blaze_hex::nibble(u8::try_from(ch).ok()?)
 }
 
 /// Parse a character class `[...]` or `[^...]` after consuming `[`.

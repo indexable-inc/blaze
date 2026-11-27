@@ -198,24 +198,7 @@ impl InodeStamp {
         h.update(&self.mtime_nsec.to_le_bytes());
         h.update(&self.ctime_sec.to_le_bytes());
         h.update(&self.ctime_nsec.to_le_bytes());
-        let dig = h.finalize();
-        let mut hex = [0u8; 64];
-        for (i, &b) in dig.iter().enumerate() {
-            if let Some(hi) = hex.get_mut(i * 2) {
-                *hi = hex_digit(b >> 4);
-            }
-            if let Some(lo) = hex.get_mut(i * 2 + 1) {
-                *lo = hex_digit(b & 0x0f);
-            }
-        }
-        hex
-    }
-}
-
-const fn hex_digit(nibble: u8) -> u8 {
-    match nibble & 0x0f {
-        d @ 0..=9 => b'0' + d,
-        d => b'a' + (d - 10),
+        blaze_hex::encode_array(&h.finalize())
     }
 }
 

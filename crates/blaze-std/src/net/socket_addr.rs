@@ -69,12 +69,12 @@ impl IpText {
     }
 
     fn hex(&mut self, group: u16) {
+        let [high, low] = group.to_be_bytes();
         let mut started = false;
-        for shift in [12u32, 8, 4, 0] {
-            let nibble = (group >> shift) & 0xf;
-            if nibble != 0 || started || shift == 0 {
+        for (at, nibble) in [high >> 4, high & 0xf, low >> 4, low & 0xf].into_iter().enumerate() {
+            if nibble != 0 || started || at == 3 {
                 started = true;
-                self.push(b"0123456789abcdef"[usize::from(nibble)]);
+                self.push(blaze_hex::digit(nibble));
             }
         }
     }
