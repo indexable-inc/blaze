@@ -1521,6 +1521,14 @@ impl Conv<'_, '_, '_, '_, '_> {
                     self.out.field_inits.push(tc::FieldInit { name, expr: f.expr });
                     named.push((text, i, name));
                 }
+                // The literal's own schema (blaze-typeck rules/adt.rs `expr_record`, state 4, is
+                // its one reader) is knowable from its text only when it writes every field: no
+                // base. `{ a: 9, ..base }` is the base's record type (state 1); `{ a: 1, .. }`
+                // and `{ .. }` are the EXPECTED record type's, whose unwritten fields take its
+                // defaults (state 3; docs/v2/plan/design/records.md, "Values"). Their names here
+                // are a subset, so a schema filed from them would quietly drop the `..`: none is
+                // filed. With no record type expected such a literal is ill-formed (defaults of
+                // which type?), a user's error for the checker to name at the literal.
                 if matches!(base, tc::StructBase::None) {
                     named.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
                     let mut sorted_names = Vec::with_capacity_in(named.len(), alloc);
