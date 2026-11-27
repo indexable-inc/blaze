@@ -29,7 +29,7 @@ fn headless_repl() {
         Bytes, ColDisplay, DateTime, EngineState, ErrorKind, Nanos, PathKind, Record, ShellError,
         Span, Table, Value,
     };
-    use blaze_shell::host::run_command_line;
+    use blaze_shell::host::{RunOpts, run_command_line};
 
     let alloc = Alloc::global();
     let cwd = std::env::current_dir()
@@ -41,6 +41,10 @@ fn headless_repl() {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let mut state = EngineState::new(&cwd, &env_refs, alloc);
+    let capture_deadline = core::time::Duration::from_secs(
+        blaze_shell::config::load_cached(state.get_env("HOME").unwrap_or(""))
+            .external_capture_deadline_secs,
+    );
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -53,7 +57,11 @@ fn headless_repl() {
         if trimmed.is_empty() {
             continue;
         }
-        let res = run_command_line(trimmed, state.fork(), false);
+        let res = run_command_line(
+            trimmed,
+            state.fork(),
+            RunOpts { allow_interactive_pty: false, watch: None, capture_deadline },
+        );
         for l in &res.streamed_lines {
             let _ = writeln!(stdout, "{l}");
         }
@@ -72,7 +80,6 @@ mod macos_app {
     use core::cell::RefCell;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use core::sync::atomic::AtomicU32;
     use std::sync::mpsc;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -111,7 +118,7 @@ mod macos_app {
     use blaze_shell::editor::{CommandPalette, Editor, HistoryEntry, PaletteAction};
     use blaze_shell::font::Fonts;
     use blaze_shell::host::{
-        InteractiveSpawn, RustCellMeta, run_command_line, run_command_line_with_pid,
+        ExternalEnd, InteractiveSpawn, RunOpts, RunWatch, RustCellMeta, run_command_line,
     };
     use blaze_shell::image_atlas::ImageAtlas;
     use blaze_shell::keys;
@@ -553,6 +560,9 @@ mod macos_app {
         streamed_lines: Vec<String>,
         rust_meta: Option<RustCellMeta>,
         interactive_spawn: Option<InteractiveSpawn>,
+        /// How each captured external program of the line ended (the host's
+        /// `ExecResult::external_ends`).
+        external_ends: Vec<ExternalEnd>,
         value: SendValue,
         new_rust_cell: Option<String>,
     }
@@ -670,17 +680,16 @@ mod macos_app {
                     });
                 }
                 for blk in pane.store.active_blocks() {
-                    if let BlockBody::Running { pid: os_pid, .. } = &blk.body {
-                        let p = os_pid.load(core::sync::atomic::Ordering::Relaxed);
-                        if p > 0 {
-                            out.push(blaze_sysmon::ShellPanePid {
-                                pid: p,
-                                pane_id: u64::from(pid.0),
-                                block_id: blk.id.0,
-                                pane_number: pane_num,
-                                is_alt_screen: false,
-                            });
-                        }
+                    if let BlockBody::Running { run, .. } = &blk.body
+                        && let Some(p) = run.pid()
+                    {
+                        out.push(blaze_sysmon::ShellPanePid {
+                            pid: p,
+                            pane_id: u64::from(pid.0),
+                            block_id: blk.id.0,
+                            pane_number: pane_num,
+                            is_alt_screen: false,
+                        });
                     }
                 }
             }
@@ -1295,6 +1304,20 @@ mod macos_app {
             let state_before = self.store.active_state().fork();
             let prompt_snap = self.prompt.clone();
             let started_ms = now_ms();
+            // The bound of an external program nobody watches (a plain `Duration`: the config
+            // handle is an `Rc` and stays on this thread).
+            let capture_deadline = {
+                let cfg = blaze_shell::config::load_cached(&self.home);
+                if let Some(bad) = &cfg.external_capture_deadline_rejected {
+                    eprintln!(
+                        "blaze-shell: [external] capture_deadline_secs = {:?} in {} is not a whole number of seconds above 0; external programs nobody watches stop after the default {}s",
+                        bad.as_str(),
+                        blaze_shell::config::config_path(&self.home).display(),
+                        cfg.external_capture_deadline_secs
+                    );
+                }
+                core::time::Duration::from_secs(cfg.external_capture_deadline_secs)
+            };
 
             // 4. Native `blaze-git` rich structured overrides (`git status`, `git branch`, `git stash list`)!
             let t_git = Instant::now();
@@ -1342,7 +1365,7 @@ mod macos_app {
                 } else {
                     "running…".to_owned()
                 };
-                let pid_slot = Arc::new(AtomicU32::new(0));
+                let run = Arc::new(RunWatch::new(Instant::now()));
                 let block_id = self.store.record_block(
                     trimmed.to_owned(),
                     prompt_snap.clone(),
@@ -1351,7 +1374,7 @@ mod macos_app {
                     started_ms,
                     0,
                     0,
-                    BlockBody::Running { label, pid: Arc::clone(&pid_slot) },
+                    BlockBody::Running { label, run: Arc::clone(&run) },
                 );
                 self.running_jobs += 1;
                 self.auto_scroll_bottom = true;
@@ -1388,10 +1411,19 @@ mod macos_app {
                             st.push_rust_cell(&cell_src);
                         }
                         let prior_count = st.rust_cells.len();
-                        // Non-interactive background CLI commands run captured (`allow_interactive_pty = false`)
-                        // so they publish their OS PID immediately, never hijack the prompt, and update their
-                        // single block in-place when complete!
-                        let res = run_command_line_with_pid(&src_owned, st, false, Some(&pid_slot));
+                        // The line's foreground program gets a terminal (`allow_interactive_pty`):
+                        // the job hands it back and `poll_async_jobs` turns this block into a PTY
+                        // block, so the program prints its own progress and runs until it ends or
+                        // is cancelled. Captured stages stream into `run` (pid, last line, cancel).
+                        let res = run_command_line(
+                            &src_owned,
+                            st,
+                            RunOpts {
+                                allow_interactive_pty: true,
+                                watch: Some(&*run),
+                                capture_deadline,
+                            },
+                        );
                         let elapsed = t0.elapsed();
                         let duration_ms = elapsed.as_millis() as u64;
                         let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
@@ -1413,6 +1445,7 @@ mod macos_app {
                             streamed_lines: res.streamed_lines,
                             rust_meta: res.rust_meta,
                             interactive_spawn: res.interactive_spawn,
+                            external_ends: res.external_ends,
                             value,
                             new_rust_cell,
                         });
@@ -1421,7 +1454,15 @@ mod macos_app {
             }
 
             let t0 = Instant::now();
-            let res = run_command_line(trimmed, state_before.fork(), is_interactive_tty_cmd(trimmed));
+            let res = run_command_line(
+                trimmed,
+                state_before.fork(),
+                RunOpts {
+                    allow_interactive_pty: is_interactive_tty_cmd(trimmed),
+                    watch: None,
+                    capture_deadline,
+                },
+            );
             let elapsed = t0.elapsed();
             let duration_ms = elapsed.as_millis() as u64;
             let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
@@ -1451,7 +1492,11 @@ mod macos_app {
                 && exit_code == 0
                 && matches!(res.outcome.value, Value::Nothing)
             {
-                let ls_res = run_command_line("ls", state_after.fork(), false);
+                let ls_res = run_command_line(
+                    "ls",
+                    state_after.fork(),
+                    RunOpts { allow_interactive_pty: false, watch: None, capture_deadline },
+                );
                 if ls_res.outcome.exit_code == 0 {
                     ls_res.outcome.value
                 } else {
@@ -1475,6 +1520,8 @@ mod macos_app {
             );
             if let Some(blk) = self.store.block_mut(block_id) {
                 blk.duration_ns = duration_ns;
+                blk.external_end =
+                    res.external_ends.into_iter().rev().find(ExternalEnd::needs_statement);
             }
             self.store.set_active_state(state_after);
             if new_cwd != prompt_snap.cwd {
@@ -1503,6 +1550,18 @@ mod macos_app {
                 self.scroll_to_block = None;
                 self.auto_scroll_bottom = true;
             }
+        }
+
+        /// Ctrl-C at an empty prompt: when this pane's newest block is a command still running,
+        /// cancel its run (SIGINT, then SIGTERM, then SIGKILL to the running program's group;
+        /// the output is kept). True when a cancel was sent.
+        fn cancel_newest_running(&self) -> bool {
+            let blocks = self.store.active_blocks();
+            let Some(BlockBody::Running { run, .. }) = blocks.last().map(|b| &b.body) else {
+                return false;
+            };
+            run.cancel();
+            true
         }
 
         fn poll_async_jobs(&mut self, cols: u16, rows: u16, cell_px: (u32, u32)) -> bool {
@@ -1551,6 +1610,8 @@ mod macos_app {
                     blk.exit_code = exit_code;
                     blk.state_after = active;
                     blk.body = body;
+                    blk.external_end =
+                        done.external_ends.into_iter().rev().find(ExternalEnd::needs_statement);
                 }
                 self.editor.record_history_entry(HistoryEntry {
                     command: done.source,
@@ -4566,7 +4627,9 @@ mod macos_app {
                                 } else if ctrl && key == Key::KeyN {
                                     shell.editor.move_down();
                                 } else if ctrl && key == Key::KeyC {
-                                    if shell.editor.vim_mode() == VimMode::Normal {
+                                    if shell.editor.text.is_empty() && shell.cancel_newest_running() {
+                                        // At an empty prompt Ctrl-C cancelled the running command.
+                                    } else if shell.editor.vim_mode() == VimMode::Normal {
                                         shell.editor.clear_line();
                                         shell.editor.enter_vim_insert();
                                     } else {
@@ -4642,9 +4705,12 @@ mod macos_app {
                                         }
                                     }
                                     Key::KeyC => {
-                                        shell.editor.dismiss_completions();
-                                        shell.editor.clear_line();
-                                        popup_engaged = false;
+                                        // At an empty prompt Ctrl-C cancels the running command.
+                                        if !shell.editor.text.is_empty() || !shell.cancel_newest_running() {
+                                            shell.editor.dismiss_completions();
+                                            shell.editor.clear_line();
+                                            popup_engaged = false;
+                                        }
                                     }
                                     Key::KeyU => {
                                         shell.editor.clear_line();
