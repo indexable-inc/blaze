@@ -335,28 +335,25 @@ pub fn lookup_or_cache_app_icon(app_bundle_path: &str) -> Option<String> {
 ///
 /// Refuses `pid == 0` or values exceeding `i32::MAX` so POSIX `kill(0, sig)` / `kill(-1, sig)`
 /// can never broadcast to a process group.
-pub fn send_process_signal(pid: u32, sigkill: bool) -> Result<(), String> {
+pub fn send_process_signal(pid: u32, sigkill: bool) -> Result<(), SignalError> {
     if pid == 0 {
-        return Err("refusing to signal pid 0 (process group / kernel_task)".to_owned());
+        return Err(SignalError::PidZero);
     }
-    let raw_pid = i32::try_from(pid)
-        .map_err(|_| format!("pid {pid} exceeds POSIX pid_t range (i32::MAX)"))?;
+    let raw_pid = i32::try_from(pid).map_err(|_| SignalError::PidOutOfRange { pid })?;
 
     const SIGKILL: i32 = 9;
     const SIGTERM: i32 = 15;
     let sig = if sigkill { SIGKILL } else { SIGTERM };
-    let sig_name = if sigkill { "SIGKILL" } else { "SIGTERM" };
+    let signal = if sigkill { "SIGKILL" } else { "SIGTERM" };
 
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::macos_proc::kill_pid(raw_pid, sig)
-            .map_err(|err| format!("failed to send {sig_name} to pid {pid}: {err}"))
+        blaze_sys::macos_proc::kill_pid(raw_pid, sig).map_err(|errno| SignalError::Kill { signal, pid, errno })
     }
 
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        blaze_sys::posix::signal::kill(raw_pid, sig)
-            .map_err(|err| format!("failed to send {sig_name} to pid {pid}: {err}"))
+        blaze_sys::posix::signal::kill(raw_pid, sig).map_err(|errno| SignalError::Kill { signal, pid, errno })
     }
 
     #[cfg(not(any(
@@ -364,8 +361,56 @@ pub fn send_process_signal(pid: u32, sigkill: bool) -> Result<(), String> {
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     )))]
     {
-        let _ = (raw_pid, sig, sig_name);
-        Err(format!("send_process_signal(pid={pid}) is unsupported on this platform"))
+        let _ = (raw_pid, sig, signal);
+        Err(SignalError::Unsupported { pid })
+    }
+}
+
+/// Why [`send_process_signal`] sent nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SignalError {
+    /// pid 0 is the caller's process group (and `kernel_task`): never signalled.
+    PidZero,
+    /// A pid past POSIX `pid_t`'s range (`i32::MAX`), which `kill` would read as a group.
+    PidOutOfRange { pid: u32 },
+    /// `kill(pid, signal)` failed.
+    Kill { signal: &'static str, pid: u32, errno: blaze_sys::Errno },
+    /// This target has no `kill` in blaze-sys.
+    Unsupported { pid: u32 },
+}
+
+impl blaze_text::Show for SignalError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
+        match *self {
+            SignalError::PidZero => _ = out.str("refusing to signal pid 0 (process group / kernel_task)"),
+            SignalError::PidOutOfRange { pid } => {
+                _ = out.str("pid ").int(pid).str(" exceeds POSIX pid_t range (i32::MAX)")
+            }
+            SignalError::Kill { signal, pid, errno } => {
+                _ = out
+                    .str("failed to send ")
+                    .str(signal)
+                    .str(" to pid ")
+                    .int(pid)
+                    .str(": ")
+                    .str(errno.name())
+                    .str(" (")
+                    .int(errno.raw())
+                    .str("): ")
+                    .str(errno.what())
+            }
+            SignalError::Unsupported { pid } => {
+                _ = out.str("send_process_signal(pid=").int(pid).str(") is unsupported on this platform")
+            }
+        }
+    }
+}
+
+/// The bridge `{}` callers need: the text is `Show`'s.
+impl core::fmt::Display for SignalError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 
@@ -1701,8 +1746,9 @@ mod tests {
 
     #[test]
     fn send_process_signal_refuses_pid_zero() {
-        assert!(send_process_signal(0, false).is_err());
-        assert!(send_process_signal(0, true).is_err());
+        assert!(send_process_signal(0, false) == Err(SignalError::PidZero));
+        assert!(send_process_signal(0, true) == Err(SignalError::PidZero));
+        assert!(send_process_signal(u32::MAX, true) == Err(SignalError::PidOutOfRange { pid: u32::MAX }));
     }
 
     #[test]
