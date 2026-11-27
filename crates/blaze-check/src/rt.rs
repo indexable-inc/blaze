@@ -6,16 +6,13 @@
 //! in a thread-local `RefCell` and is borrowed only inside the explorer's own code, never across
 //! a switch or a call into the program, so all of it is safe code.
 
-use std::{
+use core::{
     any::Any,
     cell::RefCell,
     panic::Location,
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
+use std::{collections::VecDeque, rc::Rc, sync::Arc};
 
 use crate::{
     clock::{Clock, MAX_THREADS, Tid},
@@ -225,7 +222,7 @@ pub(crate) struct Runtime {
     /// the object at an index is most often the same atomic in the next execution (they differ
     /// only past the branch that changed), so its history's capacity is reused and a warm store
     /// allocates nothing.
-    pub(crate) histories: Vec<std::collections::VecDeque<memory::Store>>,
+    pub(crate) histories: Vec<VecDeque<memory::Store>>,
     /// Raw bytes tracked by `cell::read`, `write` and `free`.
     pub(crate) bytes: memory::ByteMap,
 }
@@ -262,7 +259,7 @@ impl Runtime {
         self.active = Some(0);
         self.running = true;
         self.objects.clear();
-        let reserved = std::iter::once(Object::Fence).chain((0..MAX_THREADS).map(|_| Object::Park));
+        let reserved = core::iter::once(Object::Fence).chain((0..MAX_THREADS).map(|_| Object::Park));
         for obj in reserved {
             self.objects.push(Entry { obj, last: None, last_store: None });
         }
@@ -610,7 +607,7 @@ pub(crate) fn thread_end() {
     let locals = with(|rt| {
         let thread = rt.current();
         rt.threads[thread].dropping_locals = true;
-        std::mem::take(&mut rt.threads[thread].locals)
+        core::mem::take(&mut rt.threads[thread].locals)
     });
     let mut locals = locals.unwrap_or_default();
     while let Some((_, value)) = locals.pop() {

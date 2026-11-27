@@ -12,13 +12,13 @@
 //! concurrency"). Outside a model it is the order the calls ran in. The history's own
 //! bookkeeping is `std`'s, invisible to the model: it adds no schedule point.
 
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
+use core::{
     fmt::{self, Debug},
     hash::{Hash, Hasher},
     panic::Location,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::{clock::Clock, rt};
 
