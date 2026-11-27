@@ -98,6 +98,12 @@ pub(crate) enum Resolution {
     Made { resolved: Resolved, ok: bool, unresolved: u32, oracle: Option<OracleCrate> },
     /// It needs these crates' records first.
     Need(std::vec::Vec<CrateItemKey, Global>),
+    /// Its solve panicked (its message went to the error stream): it fails alone (rule 20) as
+    /// a panic, which stands on no reads (engine_scripts.rs `stands_on_reads`), never filed as
+    /// its answer. `words` name the allocator that refused when one did (the crate's parallel
+    /// arena, [`ArenaFull`], or its task frame), read at the source; `used`: its task frame's
+    /// committed bytes.
+    Panicked { used: u64, words: String },
 }
 
 /// Which of the sysroot crates `all` (core, alloc, std, proc_macro, bstd, by world index) the
@@ -119,15 +125,37 @@ pub(crate) fn sysroot_given(toolchain: bool, at: usize, all: [Option<usize>; 5],
 /// (commits 0 bytes until declarative macros are prepared; freed in bulk on drop, rule 70).
 const PREPARES_RESERVE: usize = 2 << 30;
 
-/// Virtual address-space reservation for one crate's parallel intra-crate bump arena
-/// (`lower_modules`, `Cells::scope`, and wave-batched macro expansion; commits lazily and
-/// frees in bulk at end of `resolve_metered`).
-const PAR_CRATE_RESERVE: usize = 1 << 30;
+/// The crate's parallel arena ([`resolve_metered`]'s `par_bump_holder`): the thread-safe part of
+/// the crate task's memory, holding what parallel workers make that outlives one call
+/// (`lower_modules`, `Cells::scope`, every wave-batched expansion's text, tokens, places,
+/// outline and lowered items). It is never reset within the crate, so it holds the SUM of the
+/// crate's parallel expansions, which the serial path keeps in the task frame: its bound is
+/// therefore the task's own stated bound, [`SCOPE_FRAME`], never a smaller one. (It was a
+/// hidden 1 GiB until 2026-11-27: `objc2-foundation 0.3.2`'s `extern_methods!` expansions
+/// filled it and nine workers panicked at once on requests under 2 KB, with the task frame
+/// at 983 MiB of 4 GiB.) A `blaze_mem::Root` never grows past its reservation, so filling it
+/// fails the crate, naming this arena ([`ArenaFull`]); reserving commits nothing.
+const PAR_ARENA: usize = SCOPE_FRAME;
 
-/// Per-item scratch frame reservation inside parallel `FilePar::map` worker calls (virtual
-/// address space reserved, committed on demand; chunk-cached in `blaze_mem`, dropped immediately
-/// after each item). Large proc-macro expansions (`alloy_sol_types::sol!`) exceed 64 MiB.
-const PAR_CALL_SCRATCH: usize = 1 << 30;
+/// The crate's parallel arena ([`PAR_ARENA`]) refused an allocation: `error` is its root's own
+/// refusal (`blaze_mem::Root::refusal`: the reservation and the bytes wanted). Which macro call
+/// asked last is not named on purpose: the arena holds the sum of the crate's parallel
+/// expansions, so the call that tipped it is no more the cause than any other.
+struct ArenaFull<'n> {
+    crate_name: &'n str,
+    error: bstd::mem::MemError,
+}
+
+impl ArenaFull<'_> {
+    /// The crate's failure words (the record's `failed`).
+    fn words(&self) -> String {
+        let ArenaFull { crate_name, error } = self;
+        std::format!(
+            "crate `{crate_name}`: resolving its names, its parallel arena (names/scope.rs `PAR_ARENA`, {PAR_ARENA} bytes, the crate task's bound) is full: {error}; \
+             it holds every macro expansion the crate's parallel workers made, so the crate's expansions together outgrew the task's bound"
+        )
+    }
+}
 
 /// Stage-scoped compiled declarative macro cache (`Prepares`), shared across all crates in one
 /// `Names` stage so `core`/`std`/`serde`/`cfg_if!` macros are lexed and compiled once per build
@@ -399,15 +427,28 @@ impl Par for FilePar<'_> {
             }));
         }
         shared.drain();
+        // A helper that failed (a panic in its items: an arena or a frame full, a bug) left its
+        // claimed slots empty. `Par::map` gives every index's value in order, so a failed helper
+        // fails the crate on its own thread (rule 20), naming the helper's failure; never a
+        // result list with holes that the caller zips against its requests (rule 3).
+        let mut failed = None;
         for job in jobs {
-            let _ = job.join(self.cx);
+            if let Err(why) = job.join(self.cx) {
+                failed.get_or_insert(why);
+            }
         }
-        let _ = scope.join(self.cx);
+        if let Err(why) = scope.join(self.cx) {
+            failed.get_or_insert(why);
+        }
         drop(guard);
+        if let Some(why) = failed {
+            panic!("names: parallel map of {n} items: a helper failed: {why}");
+        }
         out.reserve(n);
-        for slot in slots {
-            if let Some(value) = slot.into_inner() {
-                out.push(value);
+        for (idx, slot) in slots.into_iter().enumerate() {
+            match slot.into_inner() {
+                Some(value) => out.push(value),
+                None => panic!("names: parallel map of {n} items: item {idx} has no value though every helper ended"),
             }
         }
     }
@@ -422,12 +463,17 @@ impl Par for FilePar<'_> {
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Alloc<'_>)) -> blaze_scope::task::Scratch {
         if self.in_par_map.load(Ordering::Acquire) > 0 {
-            if let Ok(local) = Frame::with_reserve(PAR_CALL_SCRATCH, Tag::Expand) {
-                let erased = Erased::new(&local);
-                work(erased.handle());
-                return blaze_scope::task::Scratch::Reset;
-            }
-            return blaze_scope::task::Scratch::Kept;
+            // One call's working memory on a parallel worker: its own frame of the serial
+            // path's bound ([`CALL_SCRATCH`]), dropped after the call, so the most it holds is
+            // the largest single call, never a sum. A frame that cannot be made fails the
+            // crate here, naming it (rule 3), never a quiet run in the crate's arena.
+            let local = match Frame::with_reserve(CALL_SCRATCH, Tag::Expand) {
+                Ok(local) => local,
+                Err(error) => panic!("names: a parallel macro call's scratch frame ({CALL_SCRATCH} bytes) could not be made: {error}"),
+            };
+            let erased = Erased::new(&local);
+            work(erased.handle());
+            return blaze_scope::task::Scratch::Reset;
         }
         self.meter.call_scratch(work)
     }
@@ -646,10 +692,12 @@ fn resolve_metered(
     let par_workers = usize::try_from(job.workers.get().min(cx.workers())).unwrap_or(1);
     // Declared BEFORE `erased` and `texts` so its backing `Root` outlives `'a` (every
     // `CrateNames<'a>` / `DeclsBuilder<'a>` / `ExpansionText<'a>` allocated in it).
+    // An arena that cannot be reserved fails the crate, naming it (rules 3, 19), never a quiet
+    // serial solve in its place.
     let par_bump_holder: Option<blaze_own::Box<bstd::mem::SharedBump, blaze_own::SharedAlloc<'static>>> = if par_workers > 1 {
-        match bstd::mem::SharedBump::new(PAR_CRATE_RESERVE, Tag::Nameres) {
+        match bstd::mem::SharedBump::new(PAR_ARENA, Tag::Nameres) {
             Ok(sb) => Some(blaze_own::Box::new_in(sb, job.kept)),
-            Err(_) => None,
+            Err(error) => return failed_with(std::format!("crate `{}`: its parallel arena ({PAR_ARENA} bytes) could not be reserved: {error}", job.input.name)),
         }
     } else {
         None
@@ -702,7 +750,7 @@ fn resolve_metered(
             seen: RefCell::new(None),
             in_par_map: AtomicUsize::new(0),
         };
-        let done = match shared_prepares {
+        let solved = crate::work::unwinding(|| match shared_prepares {
             Some(shared) => resolve_crate_verified_with(&job.input, job.deps, job.sysroot, &par_texts, job.at, &par, shared.prepares(), resolve_opts, bump),
             None => {
                 // When parallel workers are active without a stage-wide `SharedPrepares`, back
@@ -710,6 +758,24 @@ fn resolve_metered(
                 // threads never allocate into the single-threaded `frame`.
                 let local_prepares = Prepares::new_in(parallel_bump.unwrap_or(bump));
                 resolve_crate_verified_with(&job.input, job.deps, job.sysroot, &par_texts, job.at, &par, local_prepares, resolve_opts, bump)
+            }
+        });
+        let done = match solved {
+            Ok(done) => done,
+            // The solve panicked (its message is above; a parallel helper's failure reaches
+            // here through `FilePar::map`). The crate fails alone (rule 20), saying which of its
+            // allocators refused, read at the source as engine_bodies.rs `frame_limit` does:
+            // the bstd panic names only the type and size it wanted.
+            Err(crate::work::Panicked) => {
+                let crate_name = job.input.name;
+                let used = frame.committed();
+                let arena = par_bump_holder.as_deref().and_then(bstd::mem::SharedBump::refusal);
+                let words = match (arena, frame.take_exhaustion()) {
+                    (Some(error), _) => ArenaFull { crate_name, error }.words(),
+                    (None, Some(at)) => std::format!("crate `{crate_name}`: resolving its names, its task frame is full: {at} of {SCOPE_FRAME} bytes used (names/scope.rs `SCOPE_FRAME`)"),
+                    (None, None) => std::format!("crate `{crate_name}`: resolving its names panicked (its message is above) with {used} of its frame's {SCOPE_FRAME} bytes used"),
+                };
+                return Resolution::Panicked { used: used as u64, words };
             }
         };
         (done, par.seen.into_inner())

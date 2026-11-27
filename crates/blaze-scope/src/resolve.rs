@@ -6284,9 +6284,9 @@ mod parallel_determinism_tests {
     }
 
     impl TestSharedBump {
-        fn new() -> Self {
+        fn new(reserve: usize) -> Self {
             let root = Root::new(RootOpts {
-                reserve: 512 << 20,
+                reserve,
                 tag: Tag::Nameres,
                 live_at_drop: LiveAtDrop::Freed,
             })
@@ -6514,9 +6514,9 @@ mod parallel_determinism_tests {
         let serial_items = crate::items_record::encode(serial.names, serial_bump.alloc()).expect("serial items record");
 
         // Parallel run (4 real OS threads, shared Root-backed Prepares + parallel_bump).
-        let shared_prepares_box = blaze_own::Box::new_in(TestSharedBump::new(), h_alloc);
+        let shared_prepares_box = blaze_own::Box::new_in(TestSharedBump::new(512 << 20), h_alloc);
         let shared_prepares = Prepares::new_in(Bump::of(&*shared_prepares_box));
-        let par_bump_box = blaze_own::Box::new_in(TestSharedBump::new(), h_alloc);
+        let par_bump_box = blaze_own::Box::new_in(TestSharedBump::new(512 << 20), h_alloc);
         let par_bump = Bump::of(&*par_bump_box);
         let par_frame = Frame::new(Tag::Nameres).expect("par frame");
         let par_erased = Erased::new(&par_frame);
@@ -6548,6 +6548,100 @@ mod parallel_determinism_tests {
             assert_eq!(p_exp.made.map(|m| m.text), s_exp.made.map(|m| m.text), "expansion text for {call:?} must match");
             assert_eq!(p_exp.made.and_then(|m| m.origins.ok()), s_exp.made.and_then(|m| m.origins.ok()), "expansion origins for {call:?} must match");
         }
+    }
+
+    /// What the crate's parallel arena (`ResolveOpts::parallel_bump`; blaze-cli names/scope.rs
+    /// `PAR_ARENA`) must be sized by: it is never reset within a crate, so it holds the SUM of
+    /// the outputs of every call a wave expands in parallel (text, tokens, places, outline,
+    /// lowered items), not the largest one. One crate, eight `wide!` calls in one wave, each
+    /// writing 2,048 items (objc2-foundation's `extern_methods!` blocks, in miniature): in a
+    /// 1 MiB arena the parallel solve is refused by the arena itself (its root says
+    /// `Exhausted` at its own reservation; the per-call scratch frames have room), and with
+    /// nothing else changed but the arena's reservation it completes and names what the serial
+    /// solve names (rule 23: the reservation removed as the cause, the refusal goes). It was a
+    /// hidden 1 GiB in blaze-cli, below the task's 4 GiB, until objc2-foundation filled it.
+    #[test]
+    fn parallel_arena_holds_the_sum_of_a_waves_expansions() {
+        const CALLS: usize = 8;
+        const ITEMS: usize = 2048;
+        let holder_root = Root::new(RootOpts::TEST_ARENA).expect("fixture holder root");
+        let h_alloc = holder_root.shared();
+        let mut root_src = blaze_own::String::from_str_in("#![no_core]\nmacro_rules! wide { ($($name:ident)*) => { $(pub struct $name;)* }; }\n", h_alloc);
+        for c in 0..CALLS {
+            root_src.push_str("wide!(");
+            for i in 0..ITEMS {
+                root_src.push_str(&blaze_own::format_in!(h_alloc, " W{c}_{i}"));
+            }
+            root_src.push_str(");\n");
+        }
+        let file_entries = [("/pkg/src/lib.rs", root_src.as_str())];
+        let sources = FixtureSources(&file_entries);
+        let input = CrateInput {
+            name: "wide_crate",
+            key: CrateItemKey(ContentId::of("blaze-scope parallel arena", b"crate")),
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/pkg/src/lib.rs",
+            shown_from: "/pkg",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+
+        let serial_frame = Frame::new(Tag::Nameres).expect("serial frame");
+        let serial_erased = Erased::new(&serial_frame);
+        let serial_bump = serial_erased.bump();
+        let serial = resolve_crate_verified_with(
+            &input,
+            &[],
+            Sysroot::default(),
+            &sources,
+            0,
+            &Serial,
+            Prepares::new_in(serial_bump),
+            ResolveOpts { write_inner: false, parallel_bump: None, par_workers: 1 },
+            serial_bump,
+        )
+        .expect("serial resolve");
+        let serial_items = crate::items_record::encode(serial.names, serial_bump.alloc()).expect("serial items record");
+
+        // One parallel solve of the crate with an arena of `reserve` bytes: the solve's items
+        // record, or (it panicked: the arena refused) the arena root's own refusal.
+        let solve = |reserve: usize| -> Result<blaze_own::Vec<u8, _>, Option<blaze_mem::MemError>> {
+            let prepares_box = blaze_own::Box::new_in(TestSharedBump::new(512 << 20), h_alloc);
+            let arena_box = blaze_own::Box::new_in(TestSharedBump::new(reserve), h_alloc);
+            let par_frame = Frame::new(Tag::Nameres).expect("par frame");
+            let par_erased = Erased::new(&par_frame);
+            let par_local = par_erased.bump();
+            let par = ThreadPar::new(4);
+            let ran = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                let done = resolve_crate_verified_with(
+                    &input,
+                    &[],
+                    Sysroot::default(),
+                    &sources,
+                    0,
+                    &par,
+                    Prepares::new_in(Bump::of(&*prepares_box)),
+                    ResolveOpts { write_inner: false, parallel_bump: Some(Bump::of(&*arena_box)), par_workers: 4 },
+                    par_local,
+                )
+                .expect("parallel resolve");
+                let items = crate::items_record::encode(done.names, par_local.alloc()).expect("par items record");
+                blaze_own::Vec::from_slice_in(&*items, h_alloc)
+            }));
+            assert!(par.map_calls.load(Ordering::Relaxed) >= 1, "the wave ran through `par.map`");
+            ran.map_err(|_| arena_box.root.refusal())
+        };
+
+        match solve(1 << 20) {
+            Err(Some(blaze_mem::MemError::Exhausted { reserved, .. })) => assert_eq!(reserved, 1 << 20, "the 1 MiB arena itself refused"),
+            Err(other) => panic!("the parallel solve failed, but not by the arena's reservation: {other:?}"),
+            Ok(_) => panic!("{CALLS} calls of {ITEMS} items each fit a 1 MiB arena: the fixture no longer exceeds it"),
+        }
+        let fits = solve(512 << 20).expect("the same crate with a 512 MiB arena solves");
+        assert_eq!(&*fits, &*serial_items, "the parallel solve names what the serial one does");
     }
 
     #[test]

@@ -2341,6 +2341,15 @@ impl Job<'_, '_> {
         let (resolved, ok, unresolved, oracle) = match resolution {
             Resolution::Made { resolved, ok, unresolved, oracle } => (resolved, ok, unresolved, oracle),
             Resolution::Need(keys) => return need(&keys),
+            // A panic stays a panic (it stands on no reads), with the words saying which
+            // allocator refused (names/scope.rs `resolve_metered`).
+            Resolution::Panicked { used, words } => {
+                return Ok(WorkerAnswer {
+                    done: crate::engine_tasks::failed_with(task, failure_reads(self.deps, snap_ref, script_input.map(|s| (s, false)), alloc), alloc),
+                    result: Err((TaskFailure { name, why: Why::Panicked { used, limit: crate::names::SCOPE_FRAME as u64 } }, Some(blaze_own::String::from_str_in(&words, alloc)))),
+                    scope_bytes,
+                });
+            }
         };
         // THE NEED (D161): the files the resolution read that no outline holds, with the resolved
         // crate still in hand, served here: each outlined on this worker as the walk outlines a
