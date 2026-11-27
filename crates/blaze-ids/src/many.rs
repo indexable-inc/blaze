@@ -1,4 +1,4 @@
-//! [`ContentId::of_many`]: many short inputs hashed a SIMD lane each.
+//! [`ContentId::of_many_in`](crate::ContentId::of_many_in): many short inputs hashed a SIMD lane each.
 //!
 //! A one-chunk input's blocks before its last go through [`leading_lanes`], and each input's
 //! last block, of any length, through the same lane-wise compression, 16 at a time on AVX-512
