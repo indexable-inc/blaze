@@ -526,6 +526,18 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         // origins instead of rigid placeholders.
         let mut slots: Vec<SigSlot, A> = Vec::new_in(self.alloc);
         self.sig_slots(row, closure, &mut slots)?;
+        // Rust takes the closure's signature from the expecting object's (rustc
+        // `deduce_closure_signature` on `ty::Dynamic`): only the regions its `for<..>` binds
+        // (written, or elided in `Fn(&T)`) are chosen per call; a lifetime it names (`dyn
+        // Fn(&S<'a>)`'s `'a`) is the owner's, one region for every call. With the object not
+        // read, `sig_slots` laid every input per call, which may make a false "borrowed data
+        // escapes" (blaze-remote cmd.rs `let connect: Connect<'_, '_, 'a> = &mut |settings|
+        // ..`): the stricter reading is named, so a finding it may have made refuses the body
+        // by that name. Here, in the closure's own lowering only: the owner's flow relates no
+        // per-call position, so the reading makes no finding there.
+        if slots.iter().any(|s| matches!(s, SigSlot::Late(_))) && self.object_sig_unread(row, inputs.len(), closure) {
+            self.coarse_step(Form::ClosureObjectSigUnread, closure);
+        }
         let mut expected_sig_npos = 0usize;
         for &t in inputs {
             expected_sig_npos += to_usize(self.npos(t, closure)?);
@@ -759,7 +771,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     /// - Otherwise (written, inferred, expected by a trait object or a fn pointer): every
     ///   input position universal, each a region of its own (a written elided `&T` is one
     ///   bound per call, and a call this body does not see may choose any region for one the
-    ///   type check inferred), every output position the owner's.
+    ///   type check inferred), every output position the owner's. For a trait object whose
+    ///   expecting type was not found, that is the stricter reading, noted
+    ///   (`Form::ClosureObjectSigUnread`).
     pub(crate) fn sig_slots(&self, row: usize, e: ExprId, out: &mut Vec<SigSlot, A>) -> Result<(), Refusal> {
         out.clear();
         let ck: &'c Checked<'c> = self.ck;
@@ -831,6 +845,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                     static_as_static = true;
                     (Some((in_s, Some(decl_tup), None)), out_part)
                 } else {
+                    // Not read: every input laid per call below, the stricter reading the
+                    // closure's own lowering names (`object_sig_unread`).
                     (None, None)
                 }
             }
@@ -925,6 +941,21 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             }
         }
         Ok(())
+    }
+
+    /// Whether closure row `row` (of `n_inputs` inputs, expression `e`) took its signature from
+    /// a trait object (`SigFrom::Object`) whose expecting type [`Self::object_expectation`]
+    /// does not find, so `sig_slots` laid its inputs by the stricter reading.
+    fn object_sig_unread(&self, row: usize, n_inputs: usize, e: ExprId) -> bool {
+        let ck: &'c Checked<'c> = self.ck;
+        if ck.closures.column::<4>().get(row) != Some(&SigFrom::Object) {
+            return false;
+        }
+        let Some(&ce) = ck.closures.column::<0>().get(row) else { return true };
+        let facts: &'b F = self.facts;
+        let arity = crate::one_call::FactsArity { facts };
+        let heads = blaze_borrow::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
+        self.object_expectation(ce, n_inputs, &heads, e).is_none()
     }
 
     /// Whether `ce` (a closure with `SigFrom::FnPtr`) is passed directly as an argument to a

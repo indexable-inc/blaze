@@ -824,6 +824,15 @@ pub enum Form {
     /// an opaque return type), whose calls may bind a region per call (closure.rs
     /// `closure_sig_kept`).
     ClosureSigErased,
+    /// A closure whose signature a trait object expected (`SigFrom::Object`: `let f: &dyn
+    /// Fn(&S<'a>) = &|s| ..`, through a type alias or not) whose expecting object's regions were
+    /// not read (closure.rs `object_expectation` searches struct fields, call and method
+    /// arguments and the owner's signature, never a `let`'s written type): which positions the
+    /// object's `for<..>` binds and which name the owner's lifetimes (`'a` above) is not
+    /// known, so every input position was laid per call, the stricter reading. Made only as
+    /// [`Lowered::coarse`]: the body is refused by it only if it has a finding, never reported
+    /// as the "borrowed data escapes" the stricter reading may have made.
+    ClosureObjectSigUnread,
     /// The one call rule (one_call.rs, D156) did not relate the call of `callee`: why, by name.
     /// Made only under `one_call::OneRule`, never in production until the flip.
     OneRule { callee: ItemKey, why: one_call::OneRuleWhy },

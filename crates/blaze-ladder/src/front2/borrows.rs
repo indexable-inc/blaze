@@ -417,6 +417,9 @@ fn stricter_reason(form: blaze_flow_lower::Form) -> Option<(&'static str, &'stat
                 blaze_flow_lower::Unified::AggregateHub => "AggregateHub",
             },
         ),
+        // A closure's inputs laid per call since its expecting trait object was not read
+        // (closure.rs `object_sig_unread`: a `let`'s written type).
+        Form::ClosureObjectSigUnread => ("ClosureObjectSigUnread", "ObjectUnread"),
         // blaze-flow-lower records no other form as `coarse` (lib.rs `Lowered::coarse`): no
         // bracket, the note's rest names the form by its `Debug`.
         _ => return None,
