@@ -321,10 +321,9 @@ impl Machine<'_, '_, '_, '_> {
             for k in 0..n.src.len {
                 let at = (n.src.start + k) as usize;
                 let kid = match n.shape {
-                    Shape::Struct { .. } => match FieldInit::decode(self.out.rows[at]) {
-                        Ok(init) => init.expr,
-                        Err(_) => continue,
-                    },
+                    // The struct expression's field rows (`put_rows(f, ROW_FIELD_INIT)`): one that
+                    // does not read back is a bug of the lowering, never a field skipped.
+                    Shape::Struct { .. } => FieldInit::decode(self.out.rows[at]).expect("a field initializer row the lowering wrote").expr,
                     _ => ExprId(self.out.ids[at]),
                 };
                 let mut a = self.assignee(kid, within);
@@ -376,9 +375,8 @@ impl Machine<'_, '_, '_, '_> {
                 Shape::Struct { path, rest } => {
                     let start = idx(self.out.rows.len());
                     for (k, p) in below.iter().zip(below_pats) {
-                        let Ok(init) = FieldInit::decode(self.out.rows[(n.src.start + k.index) as usize]) else {
-                            continue;
-                        };
+                        let init = FieldInit::decode(self.out.rows[(n.src.start + k.index) as usize])
+                            .expect("a field initializer row the lowering wrote");
                         let kr = self.out.expr_ranges[k.expr.0 as usize];
                         self.out.rows.push(FieldPat { name: init.name, pat: *p, shorthand: false }.encode());
                         self.out.row_ranges.push(kr);
