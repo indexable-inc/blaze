@@ -342,17 +342,18 @@ pub(crate) unsafe fn keep_base_pages(_ptr: NonNull<u8>, _bytes: usize) {}
 /// [`Thp::Unavailable`]: crate::huge::Thp::Unavailable
 #[cfg(target_os = "linux")]
 pub(crate) fn opt_out_unadvised(pages: crate::huge::Pages) -> crate::huge::Thp {
+    use blaze_sys::linux::{Prctl, prctl};
+
     use crate::huge::{Pages, Thp};
-    /// `prctl.h`'s `PR_THP_DISABLE_EXCEPT_ADVISED` (Linux 6.18).
-    const PR_THP_DISABLE_EXCEPT_ADVISED: core::ffi::c_ulong = 1 << 1;
-    let (flags, then) = match pages {
-        Pages::Transparent => (PR_THP_DISABLE_EXCEPT_ADVISED, Thp::AdvisedOnly),
-        Pages::Base | Pages::Reserved => (0, Thp::Off),
+    let (request, then) = match pages {
+        // `PR_THP_DISABLE_EXCEPT_ADVISED` (Linux 6.18).
+        Pages::Transparent => (Prctl::ThpDisableExceptAdvised, Thp::AdvisedOnly),
+        Pages::Base | Pages::Reserved => (Prctl::ThpDisable(true), Thp::Off),
     };
-    let (on, unused): (core::ffi::c_ulong, core::ffi::c_ulong) = (1, 0);
-    // SAFETY: sets one flag of this process's memory descriptor; reads and writes no memory.
-    let set = unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, on, flags, unused, unused) };
-    if set == 0 { then } else { Thp::Unavailable }
+    match prctl(request) {
+        Ok(()) => then,
+        Err(_) => Thp::Unavailable,
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -568,13 +569,11 @@ pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> io::Result<Rese
 /// The range is inside one live reservation of [`reserve`]; changing its policy touches no data.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> io::Result<()> {
-    /// `mempolicy.h`'s `MPOL_PREFERRED`.
-    const MPOL_PREFERRED: core::ffi::c_long = 1;
     /// The nodes a mask names: 1024.
     const MASK_WORDS: usize = 16;
-    let bits = core::ffi::c_ulong::BITS as usize;
+    let bits = u64::BITS as usize;
     let at = node as usize;
-    let mut mask = [0 as core::ffi::c_ulong; MASK_WORDS];
+    let mut mask = [0u64; MASK_WORDS];
     let Some(word) = mask.get_mut(at / bits) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -583,32 +582,22 @@ pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> io::Resu
         ));
     };
     *word |= 1 << (at % bits);
-    // The kernel reads one bit fewer than `maxnode` says.
-    let maxnode = (MASK_WORDS * bits + 1) as core::ffi::c_ulong;
-    // SAFETY: `mbind` reads `MASK_WORDS` words of `mask`, a live array, and changes only the
-    // policy of the range, which the caller says is a reservation of ours.
-    let status = timed(Kind::Advise, || unsafe {
-        libc::syscall(
-            libc::SYS_mbind,
-            ptr.as_ptr(),
-            bytes,
-            MPOL_PREFERRED,
-            mask.as_ptr(),
-            maxnode,
-            0,
-        )
+    // SAFETY: the caller says the range is a page-aligned reservation of ours; `mbind` reads
+    // the mask, a live array, and changes only the range's policy, no byte of it.
+    let bound = timed(Kind::Advise, || unsafe {
+        blaze_sys::linux::mbind(ptr, bytes, blaze_sys::linux::MemPolicy::Preferred, &mask)
     });
-    if status == 0 {
-        return Ok(());
-    }
-    let why = io::Error::last_os_error();
-    match why.raw_os_error() {
-        Some(code) if node == 0 && code == blaze_sys::Errno::NoSys.raw() as i32 => Ok(()),
-        // alloc: the error of a placement refused, once
-        _ => Err(io::Error::new(
-            why.kind(),
-            format!("binding {bytes} bytes to NUMA node {node} (mbind): {why}"),
-        )),
+    match bound {
+        Ok(()) => Ok(()),
+        Err(blaze_sys::Errno::NoSys) if node == 0 => Ok(()),
+        Err(errno) => {
+            let why = io::Error::from_raw_os_error(errno.raw() as i32);
+            // alloc: the error of a placement refused, once
+            Err(io::Error::new(
+                why.kind(),
+                format!("binding {bytes} bytes to NUMA node {node} (mbind): {why}"),
+            ))
+        }
     }
 }
 
@@ -671,13 +660,10 @@ fn whole(bytes: usize) -> io::Result<core::alloc::Layout> {
 /// (a populate never replaces a page that is there).
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> io::Result<()> {
-    /// `mman-common.h`'s `MADV_POPULATE_WRITE`.
-    const MADV_POPULATE_WRITE: core::ffi::c_int = 23;
     // SAFETY: the caller says the range is inside a live reservation of ours, readable and
     // writable; populating makes zero pages where there are none and leaves the rest alone.
-    let _ = timed(Kind::Populate, || unsafe {
-        libc::madvise(ptr.as_ptr().cast(), bytes, MADV_POPULATE_WRITE)
-    });
+    // A refusal is advice declined (above): the pages come at their first touch.
+    let _declined = timed(Kind::Populate, || unsafe { madvise(ptr, bytes, Advice::PopulateWrite) });
     Ok(())
 }
 
