@@ -479,7 +479,7 @@ impl App {
                     let text = hit.map_or_else(|| if selected.is_some() { "Open this chat to view its conversation." } else { "Search your Claude, Codex and Harness chats by title, ID, or anything said in the conversation." }, |h| h.snippet.as_str());
                     let mut paint = self.paint.borrow_mut();
                     let mut measure = |s: &str, style: &harness_native_ui_look_api::TextStyle, md: bool| paint.width(s, style, md);
-                    chat::fill_markdown(excerpt, text, &mut measure);
+                    chat::fill_markdown(excerpt, text, &mut measure, self.inline_cx());
                 }
             }
         }
