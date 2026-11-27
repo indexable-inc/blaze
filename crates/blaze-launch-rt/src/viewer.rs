@@ -1186,8 +1186,8 @@ fn percent_decode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
+            let hi = blaze_hex::nibble(bytes[i + 1]);
+            let lo = blaze_hex::nibble(bytes[i + 2]);
             if let (Some(h), Some(l)) = (hi, lo) {
                 out.push(((h << 4) | l) as u8);
                 i += 3;

@@ -26,6 +26,8 @@ blaze-sha1.workspace = true
 blaze-run.workspace = true
 # `zygote`: the driver's vectors, in the allocator the caller names.
 blaze-own.workspace = true
+# Hex, its one home: record paths and ids, `BLAZE_LAUNCH_*` symbols, fault and signal lines.
+blaze-hex.workspace = true
 # `code_unwind`: a code record's unwind entry (blaze-code eh.rs), registered before its slot's
 # word is published.
 blaze-code.workspace = true
