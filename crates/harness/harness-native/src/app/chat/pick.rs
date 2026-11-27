@@ -532,7 +532,7 @@ impl App {
                 st.pick = None;
             }
         }
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         st.pick = if st.pick == Some(page) { None } else { Some(page) };
         st.pick_nav = PickNav::default();
         drop(states);
@@ -653,7 +653,7 @@ impl App {
     /// Open chat `sid`'s models with `why` at their top (cmd+N's remembered model is no longer offered).
     pub(in crate::app) fn chat_pick_refuse(&mut self, sid: u64, why: String) {
         let mut states = self.chat.borrow_mut();
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         st.pick = Some(Pick::Model);
         st.pick_nav = PickNav { error: Some(why), ..PickNav::default() };
         drop(states);
@@ -762,7 +762,7 @@ impl App {
         let now = self.time;
         let changed = {
             let mut states = self.chat.borrow_mut();
-            let st = states.entry(sid).or_default();
+            let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             let changed = st.effort.shown != effort;
             if changed || st.effort.wish.is_some() {
                 st.effort.wish = Some(Wish { effort: effort.to_owned(), at: now, sent: false, held });
@@ -822,7 +822,7 @@ impl App {
         let feel: PickFeel = crate::look::pick_feel(self.world.world_ref());
         // The fingers' way: AppKit's deltas follow the content, which follows the fingers only under natural scrolling.
         let k = if ev.precise { 1.0 / z } else { 1.0 } * if ev.inverted { 1.0 } else { -1.0 };
-        let steps = self.chat.borrow_mut().entry(sid).or_default().effort.swipe.wheel(
+        let steps = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.swipe.wheel(
             ev.dx * k,
             ev.dy * k,
             ev.precise,
@@ -838,13 +838,13 @@ impl App {
         if steps != 0 {
             let moved = self.chat_effort_step(sid, steps.signum(), false, held, true);
             if moved == Some(false) {
-                self.chat.borrow_mut().entry(sid).or_default().effort.swipe.hold();
+                self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.swipe.hold();
             }
             for _ in 1..steps.unsigned_abs() {
                 self.chat_effort_step(sid, steps.signum(), false, held, true);
             }
         }
-        if !held && let Some(w) = self.chat.borrow_mut().entry(sid).or_default().effort.wish.as_mut().filter(|w| w.held) {
+        if !held && let Some(w) = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).effort.wish.as_mut().filter(|w| w.held) {
             w.held = false;
             w.at = self.time;
         }
@@ -942,7 +942,7 @@ impl App {
         let (page, query) = page.split_once(':').unwrap_or((page, ""));
         if let Some(p) = Pick::parse(page) {
             let mut states = self.chat.borrow_mut();
-            let st = states.entry(sid).or_default();
+            let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             st.pick = Some(p);
             st.pick_nav.search.edit(Edit::Type(query));
         }

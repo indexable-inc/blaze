@@ -163,14 +163,19 @@ fn tally<'c>(calls: impl IntoIterator<Item = &'c group::Call>) -> Vec<(&'static 
     out
 }
 
-thread_local! {
-    /// The step the live line last filled is on (the chat in front's turn): what a tucked-away window's item shows.
-    static LIVE_FACE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("think") };
+/// The step the live line last filled is on (the chat in front's turn): what a tucked-away window's item shows. A world
+/// singleton, `think` until a live line sets it (the app sets that first value at startup).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) struct LiveFace(pub &'static str);
+
+impl LiveFace {
+    /// Before any turn's live line filled.
+    pub(in crate::app) const FIRST: Self = Self("think");
 }
 
 /// The step the turn in front is on, as its live line last showed it.
-pub(in crate::app) fn live_face() -> &'static str {
-    LIVE_FACE.with(core::cell::Cell::get)
+pub(in crate::app) fn live_face(w: WorldRef<'_>) -> &'static str {
+    w.try_get::<&LiveFace>(|f| f.0).unwrap_or(LiveFace::FIRST.0)
 }
 
 /// The kind of step `calls` are on now: the newest step of the newest call still running; `think` when none runs (the
@@ -505,7 +510,10 @@ pub(super) fn fill_line(row: View<'_>, l: &Line) {
         }
         // The step it is on, to the ear (src/audio.rs: a new one plays its cue), and for a tucked-away window's item.
         crate::audio::step(kind);
-        LIVE_FACE.with(|f| f.set(kind));
+        let w = e.world();
+        if w.try_get::<&LiveFace>(|f| f.0) != Some(kind) {
+            w.set(LiveFace(kind));
+        }
     }
     let tally: &[(&'static str, usize)] = if l.live.is_some() { &[] } else { &l.tally };
     if let Some(items) = h.part("items") {

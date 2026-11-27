@@ -22,6 +22,7 @@ use harness_native_ui_look_api::TextStyle;
 use harness_native_ui_text_api::{MarkdownText, Text};
 use model::chat::group::{self, Act, Grouped, Piece};
 use model::chat::{Detail, Item, Transcript};
+use blaze_own::Alloc;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -39,7 +40,7 @@ mod palette;
 mod steps;
 
 pub(super) use rename::Rename;
-pub(super) use steps::live_face;
+pub(super) use steps::{LiveFace, live_face};
 pub(super) use pick::{effort_meter, model_icon};
 
 pub(super) use genui::Live as GenLive;
@@ -589,8 +590,9 @@ enum Drag {
     List { unit: Unit, span: (Spot, Spot) },
 }
 
-impl Default for ChatState {
-    fn default() -> Self {
+impl ChatState {
+    /// A pane's state as it first shows, its collections in `alloc` (the app's).
+    pub(super) fn new(alloc: Alloc<'static>) -> Self {
         Self {
             heights: view::Heights::default(),
             fold: HashMap::new(),
@@ -619,7 +621,7 @@ impl Default for ChatState {
             follow: Follow::default(),
             stepped: 0.0,
             on_screen: false,
-            peek: peek::Peek::default(),
+            peek: peek::Peek::new(alloc),
             mention: mention::Mention::default(),
             images: Vec::new(),
             ctx_open: false,
@@ -1277,15 +1279,11 @@ struct Shows<'a> {
 }
 
 impl<'a> Shows<'a> {
-    fn of(st: &'a ChatState) -> Self {
-        Self { fold: &st.fold, cut: &st.cut, all: all_steps() }
+    /// `all`: the person keeps every step of a turn in view (native.json `chat_steps: "all"`), which the app reads once
+    /// per launch into [`App::steps_all`].
+    fn of(st: &'a ChatState, all: bool) -> Self {
+        Self { fold: &st.fold, cut: &st.cut, all }
     }
-}
-
-/// Whether the person keeps every step of a turn in view (native.json `chat_steps: "all"`), read once per launch.
-fn all_steps() -> bool {
-    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ALL.get_or_init(|| crate::prefs::get("chat_steps").and_then(|v| v.as_str().map(|s| s == "all")).unwrap_or(false))
 }
 
 /// How much of a text block still streaming in can show without what shows changing as more comes (byte offset): up to
@@ -1701,7 +1699,7 @@ impl App {
         if model.is_none() && effort.is_none() {
             return;
         }
-        self.chat.borrow_mut().entry(sid).or_default().started = Some((model.map(str::to_owned), effort.map(str::to_owned)));
+        self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).started = Some((model.map(str::to_owned), effort.map(str::to_owned)));
         self.chats.borrow_mut().entry(sid).or_default().start_on(model, effort);
     }
 
@@ -1713,7 +1711,7 @@ impl App {
         let pv = View::of(w.entity_from_id(pane));
         self.external_footer(pv, external);
         let mut states = self.chat.borrow_mut();
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         if external.is_none() && !st.draft_read {
             st.read_draft(sid);
         }
@@ -1768,7 +1766,7 @@ impl App {
         let chats = self.chats.borrow();
         let empty = Transcript::default();
         let t = chats.get(&sid).unwrap_or(&empty);
-        let (rows, nested) = rows_nested(t, Shows::of(st));
+        let (rows, nested) = rows_nested(t, Shows::of(st, self.steps_all));
         // The pictures shown (a sent message's, the draft's): each one's size read once.
         let pics = rows.iter().flat_map(|(_, r)| match r {
             Row::Pictures(images, _) => images.as_slice(),
@@ -1905,7 +1903,7 @@ impl App {
             .world_ref()
             .entity_from_id(e)
             .try_cloned::<&model::Cwd>()
-            .map_or_else(|| std::env::var("HOME").unwrap_or_default(), |c| c.s.as_str().to_owned());
+            .map_or_else(|| self.home.as_str().to_owned(), |c| c.s.as_str().to_owned());
         self.fill_chat_peek(pv, st, t, &rows, focused, &cwd);
         // Each card in view as its hover card would be: the same lines, from the same answers.
         for (id, i) in cards {
@@ -2106,7 +2104,7 @@ impl App {
         if let Some(pop) = foot.part("activity_pop") {
             // The running turn's item in the transcript (its line's head, hn.StepLineLive) opens the turn's card: what it
             // is on, for how long, and the steps so far.
-            let turn = working.then(|| turn_chip(t, now));
+            let turn = working.then(|| turn_chip(t, now, self.home.as_str()));
             let head = foot.entity().parent().and_then(|pane| View::of(pane).part("list")).and_then(|l| l.part("rows")).and_then(|rows| {
                 let mut found = None;
                 rows.entity().each_child(|c| {
@@ -2265,7 +2263,7 @@ impl App {
             let chats = self.chats.borrow();
             let mut states = self.chat.borrow_mut();
             for &sid in &shown {
-                let st = states.entry(sid).or_default();
+                let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
                 if !st.on_screen {
                     if let Some(t) = chats.get(&sid) {
                         st.catch_up(t);
@@ -2286,7 +2284,7 @@ impl App {
             let Some(list) = View::of(w.entity_from_id(p)).part("list") else { continue };
             let Some(l) = list.entity().try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { continue };
             let mut states = self.chat.borrow_mut();
-            let st = states.entry(sid).or_default();
+            let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             let reshown = back.contains(&sid);
             // A drag or a page on the overlay scroller moved the list: that is the origin now, off the bottom.
             if let Some(s) = list.entity().try_cloned::<&ScrollState>().filter(|s| (s.y - st.y).abs() > 0.01)
@@ -2421,7 +2419,7 @@ impl App {
             let caret =
                 input_text(w, p).and_then(|t| words_caret(&mut self.paint.borrow_mut(), t.entity())).map(|[_, y, _, h]| [y, y + h]);
             let mut states = self.chat.borrow_mut();
-            moving |= states.entry(sid).or_default().input_scroll.step(area.entity(), caret, points_per_pixel);
+            moving |= states.entry(sid).or_insert_with(|| ChatState::new(self.alloc)).input_scroll.step(area.entity(), caret, points_per_pixel);
         }
         moving
     }
@@ -2443,7 +2441,7 @@ impl App {
             Some((self.session_of(*o.id())?, area.entity()))
         });
         if let Some((sid, area)) = input {
-            let took = self.chat.borrow_mut().entry(sid).or_default().input_scroll.wheel(
+            let took = self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).input_scroll.wheel(
                 area,
                 [ev.dx * k, ev.dy * k],
                 ev.precise,
@@ -2466,7 +2464,7 @@ impl App {
             return false;
         };
         let mut states = self.chat.borrow_mut();
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         let t = st.clock.elapsed().as_secs_f64();
         st.engine.wheel(
             Input {
@@ -2491,7 +2489,7 @@ impl App {
     pub(super) fn chat_toggle(&mut self, block: &str) {
         let Some((_, _, sid)) = self.focused_chat().or_else(|| self.any_chat_with(block)) else { return };
         let mut states = self.chat.borrow_mut();
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         let open = is_open(&st.fold, block);
         st.fold.insert(block.to_owned(), !open);
         drop(states);
@@ -2503,7 +2501,7 @@ impl App {
     pub(super) fn chat_turn_toggle(&mut self, rest: &str) {
         let Some((sid, key)) = rest.split_once(':').and_then(|(s, k)| Some((s.parse::<u64>().ok()?, k))) else { return };
         let mut states = self.chat.borrow_mut();
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         let open = is_open(&st.fold, key);
         st.fold.insert(key.to_owned(), !open);
         drop(states);
@@ -2540,7 +2538,7 @@ impl App {
         if self.external_session(sid).is_some() {
             return true;
         }
-        f(&mut self.chat.borrow_mut().entry(sid).or_default().draft);
+        f(&mut self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).draft);
         self.poke();
         true
     }
@@ -2772,7 +2770,7 @@ impl App {
             return false;
         }
         let mut states = self.chat.borrow_mut();
-        let st = states.entry(sid).or_default();
+        let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         for (p, wh) in paths.iter().zip(sizes) {
             st.sizes.insert(p.clone(), wh);
             if !st.images.contains(p) {
@@ -2796,7 +2794,7 @@ impl App {
         let mut states = self.chat.borrow_mut();
         let was = states.get(&sid).is_some_and(|st| st.ctx_open);
         for st in states.values_mut() { st.ctx_open = false; }
-        states.entry(sid).or_default().ctx_open = !was;
+        states.entry(sid).or_insert_with(|| ChatState::new(self.alloc)).ctx_open = !was;
         drop(states);
         self.poke();
     }
@@ -2912,7 +2910,7 @@ impl App {
         if let Some((a, b)) = st.sel.filter(|(a, b)| a != b) {
             let chats = self.chats.borrow();
             let empty = Transcript::default();
-            let rows = rows(chats.get(&sid).unwrap_or(&empty), Shows::of(st));
+            let rows = rows(chats.get(&sid).unwrap_or(&empty), Shows::of(st, self.steps_all));
             let text = transcript_text(&rows, a.min(b), a.max(b));
             return Some((!text.is_empty()).then_some((text, Copied::Transcript)));
         }
@@ -2923,7 +2921,7 @@ impl App {
         // A table row: the one under the pointer, else the first one opened, as a markdown table of its header and it.
         let chats = self.chats.borrow();
         let empty = Transcript::default();
-        let rows = rows(chats.get(&sid).unwrap_or(&empty), Shows::of(st));
+        let rows = rows(chats.get(&sid).unwrap_or(&empty), Shows::of(st, self.steps_all));
         let at = |key: &str, r: usize| {
             let t = rows.iter().find(|(k, _)| k == key).and_then(|(_, row)| row_table(row))?;
             (r < t.rows.len()).then(|| (t.row_markdown(r), Copied::TableRow(key.to_owned(), r)))
@@ -2992,7 +2990,7 @@ impl App {
         let Some((sid, key)) = head.split_once(':') else { return };
         let (Ok(sid), Ok(r)) = (sid.parse::<u64>(), r.parse::<usize>()) else { return };
         let mut states = self.chat.borrow_mut();
-        let open = &mut states.entry(sid).or_default().rows_open;
+        let open = &mut states.entry(sid).or_insert_with(|| ChatState::new(self.alloc)).rows_open;
         if open.get(key) == Some(&r) {
             open.remove(key);
         } else {
@@ -3029,7 +3027,7 @@ impl App {
         let reading = self.chat.borrow().get(&sid).is_some_and(|st| st.reading);
         if reading {
             let mut states = self.chat.borrow_mut();
-            let st = states.entry(sid).or_default();
+            let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             st.sel = (n > 0).then_some((Spot { row: 0, part: 0, at: 0 }, Spot { row: n, part: 0, at: 0 }));
             st.draft.anchor = st.draft.caret;
             drop(states);
@@ -3062,7 +3060,7 @@ impl App {
         }
         let (lay, _, _, sid) = self.input_layout()?;
         let mut states = self.chat.borrow_mut();
-        along_lines(&mut states.entry(sid).or_default().draft, &lay, m)
+        along_lines(&mut states.entry(sid).or_insert_with(|| ChatState::new(self.alloc)).draft, &lay, m)
     }
 
     /// Where the focused chat's caret is (window points, zoomed), for the input method's candidate window: the start of
@@ -3192,7 +3190,7 @@ impl App {
         if in_input {
             let at = self.input_index(x, y);
             let mut states = self.chat.borrow_mut();
-            let st = states.entry(sid).or_default();
+            let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             (st.sel, st.reading) = (None, false);
             if let Some(i) = at.filter(|_| st.draft.marked.is_none()) {
                 let span = st.draft.press(i, unit);
@@ -3202,7 +3200,7 @@ impl App {
             let rows = self.chat_rows(sid);
             let spot = self.transcript_spot(p, &rows, x, y);
             let mut states = self.chat.borrow_mut();
-            let st = states.entry(sid).or_default();
+            let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
             st.draft.anchor = st.draft.caret;
             (st.sel, st.reading) = (None, true);
             if let Some(s) = spot {
@@ -3235,7 +3233,7 @@ impl App {
         match drag {
             Drag::Input { unit, span } => {
                 if let Some(i) = self.input_index(x, y) {
-                    self.chat.borrow_mut().entry(sid).or_default().draft.drag_to(i, unit, span);
+                    self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).draft.drag_to(i, unit, span);
                 }
             }
             Drag::List { unit, span: (a0, a1) } => {
@@ -3243,7 +3241,7 @@ impl App {
                 if let Some(at) = self.transcript_spot(p, &rows, x, y) {
                     let s = Self::spot_span(&rows, at, unit);
                     let sel = if s.0 < a0 { (a1, s.0) } else { (a0, s.1) };
-                    self.chat.borrow_mut().entry(sid).or_default().sel = Some(sel);
+                    self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).sel = Some(sel);
                 }
             }
         }
@@ -3286,7 +3284,7 @@ impl App {
         let m = harness_native_render::markdown::inline(&t.src);
         let w = self.world.world_ref();
         let target = if let Some(t) = m.tags.iter().find(|t| (t.start..t.end).contains(&s.at)) {
-            let home = std::env::var("HOME").unwrap_or_default();
+            let home = self.home.as_str();
             let cwd = self
                 .focused_chat()
                 .filter(|c| c.2 == sid)
@@ -3313,8 +3311,8 @@ impl App {
         let chats = self.chats.borrow();
         let empty = Transcript::default();
         let states = self.chat.borrow();
-        let none = ChatState::default();
-        rows(chats.get(&sid).unwrap_or(&empty), Shows::of(states.get(&sid).unwrap_or(&none)))
+        let none = ChatState::new(self.alloc);
+        rows(chats.get(&sid).unwrap_or(&empty), Shows::of(states.get(&sid).unwrap_or(&none), self.steps_all))
     }
 }
 
@@ -3522,7 +3520,8 @@ pub(super) fn step_words(e: &model::chat::Effect) -> String {
 /// and how long that step has run), else its running tool's main argument (a shell's command), else what its newest
 /// words or reasoning are, timed from the turn's start. Its card: what the turn is on, how long the turn has run, and
 /// the steps its cells took so far ([`turn_steps`]).
-fn turn_chip(t: &Transcript, now: u64) -> Chip {
+/// `home`: the home directory, a path under it said from `~`.
+fn turn_chip(t: &Transcript, now: u64, home: &str) -> Chip {
     let since = turn_start(t);
     let turn = t.turn_since.map(|s| ran_for(now.saturating_sub(s))).unwrap_or_default();
     let mut words = "Working".to_owned();
@@ -3567,7 +3566,7 @@ fn turn_chip(t: &Transcript, now: u64) -> Chip {
         }
     }
     let took = from.map(|s| ran_for(now.saturating_sub(s))).unwrap_or_default();
-    let steps = turn_steps(t, since);
+    let steps = turn_steps(t, since, home);
     // Its item, large, over its words: the kind of the step it is on (the newest listed; thinking between steps).
     let kind = steps.iter().rev().find_map(|l| match l {
         PopLine::Step(kind, _) => Some(*kind),
@@ -3597,9 +3596,9 @@ impl StepWords {
     /// Split `words` (what the step says it does or did) about its target `target` (its command or path; `exec`: a
     /// command): the words before the target are the verb, the target (a command shortened as a row says it, a path
     /// from `~`) what. Words that do not name their target are the verb alone.
-    pub(super) fn of(words: &str, target: &str, exec: bool) -> Self {
+    pub(super) fn of(words: &str, target: &str, exec: bool, home: &str) -> Self {
         let target = target.lines().next().unwrap_or("").trim();
-        let what = if exec { super::short_cmd(target) } else { tilde_path(target) };
+        let what = if exec { super::short_cmd(target) } else { tilde_path(target, home) };
         // Where the target begins in the words: its first few characters, else its first word (a command the words
         // shortened past its directory).
         let head: String = target.chars().take(12).collect();
@@ -3619,15 +3618,14 @@ impl StepWords {
 }
 
 /// `p` from the home directory as `~` when it is under it.
-fn tilde_path(p: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+fn tilde_path(p: &str, home: &str) -> String {
     match p.strip_prefix(home.trim_end_matches('/')).filter(|r| !home.is_empty() && (r.is_empty() || r.starts_with('/'))) {
         Some(r) => format!("~{r}"),
         None => p.to_owned(),
     }
 }
 
-fn turn_steps(t: &Transcript, since: usize) -> Vec<PopLine> {
+fn turn_steps(t: &Transcript, since: usize, home: &str) -> Vec<PopLine> {
     let mut all: Vec<PopLine> = Vec::new(); // alloc: a turn's steps, while its card is up
     for i in &t.items[since.min(t.items.len())..] {
         let Item::Tool { block, .. } = i else { continue };
@@ -3642,7 +3640,7 @@ fn turn_steps(t: &Transcript, since: usize) -> Vec<PopLine> {
                 _ if e.done.is_empty() => step_words(e),
                 _ => e.done.clone(),
             };
-            all.push(PopLine::Step(kind, StepWords::of(&words, &e.target, e.kind == "exec" || e.kind == "build")));
+            all.push(PopLine::Step(kind, StepWords::of(&words, &e.target, e.kind == "exec" || e.kind == "build", home)));
         }
     }
     if all.is_empty() {
@@ -4332,16 +4330,17 @@ mod tests {
         for l in &lines {
             t.apply(&harness_proto::event::Event::from_json(l).unwrap());
         }
-        let c = turn_chip(&t, 4_000 + 360_000);
+        let home = "/home/t";
+        let c = turn_chip(&t, 4_000 + 360_000, home);
         assert_eq!((c.words.as_str(), c.took.as_str()), ("blaze check", "6 min"));
         assert!(c.pop.iter().any(|l| matches!(l, PopLine::Step(_, s) if s.verb == "Read a.rs")), "its card lists the steps so far");
         assert!(
             c.pop.iter().any(|l| matches!(l, PopLine::Step(_, s) if s.verb == "Running" && s.what == "blaze check" && !s.path)),
             "a command: its verb in words, what it runs in the code face"
         );
-        let read = StepWords::of("Read /Volumes/x/crates/a.rs", "/Volumes/x/crates/a.rs", false);
+        let read = StepWords::of("Read /Volumes/x/crates/a.rs", "/Volumes/x/crates/a.rs", false, home);
         assert_eq!((read.verb.as_str(), read.what.as_str(), read.path), ("Read", "/Volumes/x/crates/a.rs", true), "a path, cut in its middle");
-        let failed = StepWords::of("Couldn't run git -C /x fetch", "git -C /x fetch", true);
+        let failed = StepWords::of("Couldn't run git -C /x fetch", "git -C /x fetch", true, home);
         assert_eq!((failed.verb.as_str(), failed.what.as_str()), ("Couldn't run", "git -C /x fetch"));
         // The message sent meanwhile waits over the composer, not in the transcript, until Claude takes it.
         assert_eq!(t.queued, vec![2]);
