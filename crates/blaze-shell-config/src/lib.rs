@@ -541,7 +541,7 @@ mod tests {
     use super::*;
 
     fn test_alloc() -> Alloc<'static> {
-        Alloc::global()
+        blaze_own::testing::heap().alloc()
     }
 
     #[test]

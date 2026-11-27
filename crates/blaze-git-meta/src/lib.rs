@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn parses_github_remotes() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let ssh = parse_github_remote("git@github.com:indexable-inc/blaze.git", alloc).unwrap();
         assert_eq!(ssh.owner.as_str(), "indexable-inc");
         assert_eq!(ssh.repo.as_str(), "blaze");
@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn resolves_github_noreply_avatars() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         match resolve_avatar_source("7644264+andrewgazelka@users.noreply.github.com", alloc) {
             AvatarSource::GitHubUserId { id, login } => {
                 assert_eq!(id, 7_644_264);
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn parses_batched_dir_log_first_commit_per_child() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let raw = "\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fAndrew\x1fa@b.c\x1f1700000002\x1fnewer touch\x1f\nsrc/main.rs\nCargo.toml\n\x1ebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x1fbbbbbbb\x1fBob\x1fb@b.c\x1f1700000001\x1folder touch\x1f\nsrc/lib.rs\nREADME.md\n";
         let got = parse_dir_commits_in(raw, "", 64, alloc);
         assert_eq!(got.len(), 3);
@@ -662,7 +662,7 @@ mod tests {
 
     #[test]
     fn parses_git_blame_porcelain_with_repeated_commits() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let raw = "\
 1111111111111111111111111111111111111111 1 1 2
 author Andrew Gazelka
@@ -689,7 +689,7 @@ filename src/main.rs
 
     #[test]
     fn avatar_index_round_trips() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut rows = Vec::new_in(alloc);
         rows.push(AvatarIndexRow {
             email_key: avatar_cache_key_in("Andrew@Indexable.com", alloc),
@@ -730,7 +730,7 @@ filename src/main.rs
 
     #[test]
     fn parses_git_log_commits_with_shortstat_and_limit() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let raw = "\
 \x1ea1b2c3d\x1f1700000100\x1ffeat commit two
  1 file changed, 2 insertions(+), 1 deletion(-)
@@ -780,7 +780,7 @@ filename src/main.rs
 
     #[test]
     fn parses_git_diff_numstat_text_and_skips_binary() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let raw = "12\t3\tsrc/prompt.rs\n-\t-\tassets/logo.png\n0\t5\told.md\r\n\n";
         let got = parse_git_diff_numstat_in(raw, alloc);
         assert_eq!(got.len(), 2);
