@@ -892,6 +892,17 @@ pub(crate) fn field_default_allowed<'n, S: NamesSource<'n>>(names: S, adt: LibKe
     }
 }
 
+/// The member name of the field default of field `field` of variant `variant` of an ADT, whose
+/// anonymous constant's text is `text` (`const _: T = v;`, [`Store::adt`]): its key is
+/// `Keys::member(adt, MemberKind::Anon, name)`. A function of what the ADT's head record holds
+/// (the variant and field index, the default's fn head's text) and nothing else, so a store
+/// filed from that record (front2/tables/head.rs `file_keys`) files the same key with its
+/// origin, which a lowering of the default asks for (body.rs `lower_member`). The text holds
+/// the field's type and the default's expression (rule 21: the value's inputs).
+pub(crate) fn field_default_name(variant: usize, field: usize, text: &str, alloc: Alloc<'static>) -> blaze_own::String<Alloc<'static>> {
+    blaze_own::format_in!(alloc, "field default {variant}.{field}: {text}")
+}
+
 /// An ADT head's own syntax errors (its lowering's `Syntax` findings) refuse it at their place
 /// (rule 3: a head is never made from text that does not parse). The parser takes `= value`
 /// only after a NAMED field (RFC 3681), so a tuple field's `u8 = 1` is a syntax error whose
@@ -5864,14 +5875,15 @@ impl<'n> Store<'n> {
                 field_default_allowed(names, key, kind, ctor, r)?;
                 let ty_text = v.text_at(v.type_range(f.ty)?)?.trim();
                 let value_text = v.text_at(at)?.trim();
+                let src = blaze_own::format_in!(alloc, "const _: {ty_text} = {value_text};");
+                let text: &'n str = self.locals.keep_text(src.as_str());
                 // Keyed by the ADT, the field's place and the default's text (rule 21: the
-                // text is the value's input; the ADT's generics are its head's).
-                let label = blaze_own::format_in!(alloc, "field default {vi}.{j}: {ty_text} = {value_text}");
+                // text is the value's input; the ADT's generics are its head's), by the one
+                // name a store filed from this head's record files too.
+                let label = field_default_name(vi, j, text, alloc);
                 let dk = keys
                     .member(ck, MemberKind::Anon, label.as_str())
                     .map_err(|c| Why::Program(format!("{c}").into_boxed_str(), r))?;
-                let src = blaze_own::format_in!(alloc, "const _: {ty_text} = {value_text};");
-                let text: &'n str = self.locals.keep_text(src.as_str());
                 defaults.push(Some(dk));
                 default_heads.push((dk, text, ty));
             }

@@ -207,7 +207,11 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 44: `FnQualifiers` bit 7 carries `#[rustc_deprecated_safe_2024]` (`TypeAttrs::DEPRECATED_SAFE_2024`).
 /// 45: `TraitHead::self_outlives_params` and `HeadRef::Trait::super_lifetimes` carry parameterized
 /// `Self: 'a` and supertrait lifetime edges for RFC 1156 default trait object lifetimes.
-pub const VERSION: u32 = 45;
+/// 46: an ADT's field default keys are named by heads.rs `field_default_name` (its variant and
+/// field index and its `const _: T = v;` text, all in the record), so a store filed from the
+/// record files each default's `Anon` origin (tables/head.rs `file_field_defaults`); a record
+/// of form 45 holds keys of the old name. Same layout, new keys (rule 21).
+pub const VERSION: u32 = 46;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
