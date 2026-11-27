@@ -29,7 +29,7 @@
     "blaze": {
       "repo": "indexable-inc/blaze",
       "rev": "{blaze}",
-      "runs": [{ "select": ["-p", "blaze-engine", "--bin", "blaze-engine"], "args": ["--version"], "contains": "blaze " }],
+      "runs": [{ "select": ["-p", "blaze-cli", "--bin", "blaze"], "args": ["--version"], "contains": "blaze " }],
       "test": ["-p", "syntax-tree"]
     },
     "cargo": {

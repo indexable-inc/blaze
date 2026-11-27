@@ -27,16 +27,10 @@ harness/toolchain_bump.py
 harness/toolchain_pins.py
 harness/unittests.py
 harness/v2/bounds.py
-harness/v2/frontend/borrowck_flow.py
-harness/v2/frontend/cases.py
-harness/v2/lane_commit.py
 harness/v2/lean_differential.py
-harness/v2/lean_gate.py
 harness/v2/mir_semantics.py
-harness/v2/nostd.py
 harness/v2/pins.py
 harness/v2/ran.py
-harness/v2/ready_check.py
 harness/v2/real_smoke.py
 library/compiler-builtins/ci/ci-util.py
 library/compiler-builtins/etc/update-api-list.py
