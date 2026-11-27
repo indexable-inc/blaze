@@ -269,11 +269,18 @@ fn stale_older_format_answer_in_worktree_falls_back_to_current_base_and_control_
     assert_eq!(fixed.entered(blaze_engine::Stage::Bodies), 0, "stale BEL7 fallback enters 0 bodies:\n{}", fixed.profile);
     assert_eq!(fixed.entered(blaze_engine::Stage::Names), 0, "stale BEL7 fallback enters 0 names:\n{}", fixed.profile);
     assert_eq!(fixed.errors, 0);
+    // The adopted base is said, with why A2's own answer was not read: never a silent swap.
+    assert!(
+        fixed.profile.contains("base         another worktree's workspace base; this checkout's own answer not used: unreadable ("),
+        "the profile names the base and why A2's own answer was not used:\n{}",
+        fixed.profile
+    );
 
     // Planted bug control (rule 43): disabling stale fallback rebuilds A2 from `no answer`.
     let control = run_case(BasePlant::NoStaleFallback);
     assert!(!control.engine().from_last, "control must start from no answer:\n{}", control.profile);
     assert!(control.entered(blaze_engine::Stage::Bodies) > 0, "control must rebuild bodies:\n{}", control.profile);
+    assert!(control.profile.contains("base         none: answered in full"), "the control's profile says it had no base:\n{}", control.profile);
 }
 
 #[test]
@@ -313,6 +320,11 @@ fn stale_older_tools_answer_in_worktree_falls_back_to_current_binary_base_and_co
     assert!(fixed.engine().from_last, "A2 must reuse A1's current-binary base:\n{}", fixed.profile);
     assert_eq!(fixed.entered(blaze_engine::Stage::Bodies), 0, "A2 must enter 0 bodies by adopting A1's current-binary base:\n{}", fixed.profile);
     assert_eq!(fixed.errors, 0);
+    assert!(
+        fixed.profile.contains("base         another worktree's workspace base; this checkout's own answer not used: written by other tools"),
+        "the profile names the adopted base and why A2's own answer was not used:\n{}",
+        fixed.profile
+    );
 
     // Planted bug control (rule 43): without stale-tools fallback, A2 keeps its older-tools own
     // answer and re-enters every body task.

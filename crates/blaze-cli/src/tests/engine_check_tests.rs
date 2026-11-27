@@ -2597,6 +2597,12 @@ fn missing_stored_answer_page_rebuilds_visibly_and_unwedges_checkout() {
     assert!(printed.contains("is not in the store"), "note must name missing page:\n{printed}");
     assert!(printed.contains("answering in full and writing it anew"), "note must explain full rebuild:\n{printed}");
     assert_eq!(recovered_ids, first_ids, "recovered check must produce identical findings");
+    // The recovery is counted where the request's profile says what its base was (rule 78).
+    let recovered_profile = profile(&io);
+    assert!(
+        recovered_profile.contains("time(s) after a record of the base went missing, first: a page or its root is missing or unreadable"),
+        "the profile counts the recovery and what it found missing:\n{recovered_profile}"
+    );
 
     // 3. Subsequent check hits the freshly written certificate with no unreadable note.
     let (_, after) = engine_from(&io, 2, false);

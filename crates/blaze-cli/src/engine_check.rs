@@ -3138,6 +3138,111 @@ enum StoredRecovery {
     Fresh,
 }
 
+/// Where a check's stored answer came from (the profile's `base:` line). The base is chosen
+/// once per attempt from facts read before any task (the own pointer, its tools, its lines, its
+/// root; engine_answer.rs "THE TOOLS" and the worktree bases), and an attempt that finds a record
+/// of its base missing mid-check starts again ([`StoredRecovery`], bounded: at most two). What
+/// was not used, and why, is kept here, never dropped: a base adopted in place of the
+/// checkout's own answer says why the own one was not read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct BaseLine {
+    pub(crate) from: BaseFrom,
+    /// Why this checkout's own answer is not the base, when it is not and one was there.
+    pub(crate) own_not_used: Option<OwnNotUsed>,
+    /// Attempts that found a record of their base missing and started again.
+    pub(crate) recoveries: u32,
+    /// What the first such attempt found missing.
+    pub(crate) first_missing: Option<crate::engine_answer::UnreadableKind>,
+}
+
+/// Why a check did not start from this checkout's own stored answer of its scope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OwnNotUsed {
+    /// It could not be read (its pointer, its lines, its root or its reach roots).
+    Unreadable(crate::engine_answer::UnreadableKind),
+    /// It was written by other tools and a base under today's tools was found.
+    ToolsMoved,
+}
+
+impl fmt::Display for OwnNotUsed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OwnNotUsed::Unreadable(kind) => write!(f, "unreadable ({kind})"),
+            OwnNotUsed::ToolsMoved => f.write_str("written by other tools"),
+        }
+    }
+}
+
+impl BaseLine {
+    /// The line of an attempt that has read no base yet.
+    const NONE: BaseLine = BaseLine { from: BaseFrom::Nothing, own_not_used: None, recoveries: 0, first_missing: None };
+
+    /// Records that `from` replaced this checkout's own answer for `why`.
+    fn adopted(&mut self, from: FallbackFrom, why: OwnNotUsed) {
+        self.from = BaseFrom::of(from);
+        self.own_not_used = Some(why);
+    }
+}
+
+/// Which stored answer a check's base is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BaseFrom {
+    /// None: the check answers in full (`--fresh`, no answer anywhere, or a recovery's last step).
+    Nothing,
+    /// This checkout's own answer of its scope.
+    Own,
+    /// This checkout's whole-workspace answer, narrowed to a scoped request.
+    OwnWhole,
+    /// Another worktree's workspace base.
+    OtherWorkspace,
+    /// The home's toolchain-only base.
+    Toolchain,
+}
+
+impl fmt::Display for BaseLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let from = match self.from {
+            BaseFrom::Nothing => "none: answered in full",
+            BaseFrom::Own => "this checkout's own answer",
+            BaseFrom::OwnWhole => "this checkout's whole-workspace answer",
+            BaseFrom::OtherWorkspace => "another worktree's workspace base",
+            BaseFrom::Toolchain => "the home's toolchain base",
+        };
+        write!(f, "base         {from}")?;
+        if let Some(why) = &self.own_not_used {
+            write!(f, "; this checkout's own answer not used: {why}")?;
+        }
+        if self.recoveries > 0 {
+            write!(f, "; started again {} time(s) after a record of the base went missing", self.recoveries)?;
+            if let Some(first) = &self.first_missing {
+                write!(f, ", first: {first}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Which base [`checking`]'s base lookup (`open_fallback_base`) found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallbackFrom {
+    /// This checkout's own whole-workspace answer (`whole_root`) reused by a scoped check.
+    OwnWhole,
+    /// Another worktree's workspace base from `BASES_ROOT`.
+    OtherWorkspace,
+    /// The home-wide pre-warmed toolchain-only base (`tool-base.*`).
+    Toolchain,
+}
+
+impl BaseFrom {
+    fn of(from: FallbackFrom) -> BaseFrom {
+        match from {
+            FallbackFrom::OwnWhole => BaseFrom::OwnWhole,
+            FallbackFrom::OtherWorkspace => BaseFrom::OtherWorkspace,
+            FallbackFrom::Toolchain => BaseFrom::Toolchain,
+        }
+    }
+}
+
 /// Lazy handle to the 79 KiB [`crate::engine_status::Board`]: allocated upfront only when an
 /// eager watcher (`--status-every` or live TUI) runs beside `checking`, and deferred until after
 /// certificate checks otherwise so sub-15 ms certificate hits allocate 0 bytes and spawn 0 threads.
@@ -3246,6 +3351,13 @@ fn check_live<'f, 's: 'f>(
     let allow_stale_fallback = true;
     let mut recovery = StoredRecovery::Normal;
     let mut prior_unreadable: Option<crate::engine_answer::Unreadable> = None;
+    // THE RECOVERY, decided here once (rule 78), by the contract of `missing_stored_record`: a
+    // check whose base names a record no longer in the store, before it printed anything,
+    // starts again from another base (`SkipOwn`) and then from none (`Fresh`): at most two
+    // more attempts, each counted on the profile's `base:` line with what the first found
+    // missing. Nothing printed is repeated; under `--driver=ready` or `--fresh` the error stops.
+    let mut recoveries: u32 = 0;
+    let mut first_missing: Option<crate::engine_answer::UnreadableKind> = None;
     let (result, request_mem_slot) = loop {
         let mut used_pointer: Option<(blaze_drive::Key, bool)> = None;
         // Lazily initialized on first arena use (after certified no-op checks) so certified
@@ -3332,8 +3444,15 @@ fn check_live<'f, 's: 'f>(
             _ => None,
         };
         let Some((next, unreadable)) = next_recovery else {
+            if recoveries > 0 {
+                let line = phases.base.get_or_insert(BaseLine::NONE);
+                line.recoveries = recoveries;
+                line.first_missing = first_missing;
+            }
             break (attempt, request_mem_slot);
         };
+        recoveries += 1;
+        first_missing.get_or_insert(unreadable.kind());
         board = eager_watch.then(|| board_in(heap, &asking, phases.now().since_start()));
         active = None;
         recovery = next;
@@ -3470,15 +3589,6 @@ fn checking<'f, 's: 'f>(
     let whole_root = crate::engine_answer::root_name(place.checkout, frame);
     let answer_root = crate::engine_answer::scoped_root_name(place.checkout, check_scope, frame);
     let view_slot = crate::engine_lines::ViewSlot::load(&opened.lent, answer_root.as_str(), fresh, shown, &tools, frame)?;
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum FallbackFrom {
-        /// This checkout's own whole-workspace answer (`whole_root`) reused by a scoped check.
-        OwnWhole,
-        /// Another worktree's workspace base from `BASES_ROOT`.
-        OtherWorkspace,
-        /// The home-wide pre-warmed toolchain-only base (`tool-base.*`).
-        Toolchain,
-    }
     #[expect(clippy::too_many_arguments, reason = "fallback base lookup helper")]
     fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sharing>(
         cx: &Cx,
@@ -3526,8 +3636,9 @@ fn checking<'f, 's: 'f>(
     #[cfg(not(test))]
     let allow_stale_fallback = true;
     // The pointer and the last request's lines, in a frame of their own ([`own_frame`]).
-    let (mut unreadable, mut pointer, mut last_lines, mut preopened_root, mut other_checkout, mut own_whole, mut base_aux) = own_frame(|| -> Result<_, CliError> {
+    let (mut unreadable, mut pointer, mut last_lines, mut preopened_root, mut other_checkout, mut own_whole, mut base_aux, mut base_line) = own_frame(|| -> Result<_, CliError> {
         let mut unreadable: Option<crate::engine_answer::Unreadable> = prior_unreadable;
+        let mut base_line = BaseLine::NONE;
         let mut pointer = None;
         let mut last_lines = None;
         let mut preopened_root: Option<blaze_engine::pages::Root<'_>> = None;
@@ -3546,7 +3657,13 @@ fn checking<'f, 's: 'f>(
                         base_aux = loaded.aux;
                         other_checkout = from != FallbackFrom::OwnWhole;
                         own_whole = from == FallbackFrom::OwnWhole;
-                        unreadable = None;
+                        // The missing record the last attempt met is said on the `base:` line
+                        // (its recoveries) and as why the own answer is not read: not printed.
+                        if let Some(missing) = unreadable.take() {
+                            base_line.adopted(from, OwnNotUsed::Unreadable(missing.kind()));
+                        } else {
+                            base_line.from = BaseFrom::of(from);
+                        }
                     }
                     phases.mark_cx(cx, "stored answer's pointer read", frame);
                     phases.mark_cx(cx, "stored answer's lines read", frame);
@@ -3567,6 +3684,7 @@ fn checking<'f, 's: 'f>(
                                 last_lines = Some(lines);
                                 own_whole = true;
                                 loaded_own_whole = true;
+                                base_line.from = BaseFrom::OwnWhole;
                             }
                             if !loaded_own_whole
                                 && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
@@ -3577,6 +3695,7 @@ fn checking<'f, 's: 'f>(
                                 base_aux = loaded.aux;
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
+                                base_line.from = BaseFrom::of(from);
                             }
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
                             phases.mark_cx(cx, "stored answer's lines read", frame);
@@ -3595,6 +3714,7 @@ fn checking<'f, 's: 'f>(
                                 base_aux = loaded.aux;
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
+                                base_line.adopted(from, OwnNotUsed::Unreadable(why.kind()));
                                 if from == FallbackFrom::Toolchain {
                                     unreadable = Some(why);
                                 }
@@ -3625,12 +3745,14 @@ fn checking<'f, 's: 'f>(
                                 other_checkout = from != FallbackFrom::OwnWhole;
                                 own_whole = from == FallbackFrom::OwnWhole;
                                 used_fallback = true;
+                                base_line.adopted(from, OwnNotUsed::ToolsMoved);
                             }
                             if !used_fallback {
                                 match crate::engine_answer::load_lines_in(cx, &mut store, own_ptr.lines, frame, heap.shared())? {
                                     Ok(lines) => {
                                         pointer = Some(own_ptr);
                                         last_lines = Some(lines);
+                                        base_line.from = BaseFrom::Own;
                                     }
                                     Err(why) => {
                                         if allow_stale_fallback
@@ -3642,6 +3764,7 @@ fn checking<'f, 's: 'f>(
                                             base_aux = loaded.aux;
                                             other_checkout = from != FallbackFrom::OwnWhole;
                                             own_whole = from == FallbackFrom::OwnWhole;
+                                            base_line.adopted(from, OwnNotUsed::Unreadable(why.kind()));
                                             if from == FallbackFrom::Toolchain {
                                                 unreadable = Some(why);
                                             }
@@ -3658,7 +3781,7 @@ fn checking<'f, 's: 'f>(
                 StoredRecovery::Fresh => {}
             }
         }
-        Ok((unreadable, pointer, last_lines, preopened_root, other_checkout, own_whole, base_aux))
+        Ok((unreadable, pointer, last_lines, preopened_root, other_checkout, own_whole, base_aux, base_line))
     })?;
     // The planted control (engine_answer.rs `RootPlant::PerTools`): an answer under other tools
     // is not read, as when the root's name held the tools.
@@ -3672,7 +3795,10 @@ fn checking<'f, 's: 'f>(
         other_checkout = false;
         own_whole = false;
         base_aux = crate::engine_answer::BaseAux::default();
+        base_line = BaseLine::NONE;
     }
+    // The base as chosen, on the profile's `base:` line; the root's read below may change it.
+    phases.base = Some(base_line);
     // What the stored answer is to this request: the one decision of the certificate and the
     // wake (engine_ready_edit.rs `StoredBase`). Another checkout's answer, or one under other
     // tools, is read as a base whose every row stands or is entered by its own key and reads
@@ -3935,6 +4061,8 @@ fn checking<'f, 's: 'f>(
             preopened_root = None;
             own_whole = true;
             base = crate::engine_ready_edit::StoredBase::Own;
+            base_line.from = BaseFrom::OwnWhole;
+            phases.base = Some(base_line);
             base_aux = crate::engine_answer::BaseAux::default();
             *used_pointer = pointer.as_ref().map(|p| (p.key, false));
             followed_kept = Some(whole_followed);
@@ -3997,6 +4125,8 @@ fn checking<'f, 's: 'f>(
                         crate::engine_ready_edit::StoredBase::OtherCheckout
                     };
                     *used_pointer = pointer.as_ref().map(|p| (p.key, !own_whole));
+                    base_line.adopted(from, OwnNotUsed::Unreadable(why.kind()));
+                    phases.base = Some(base_line);
                     if from == FallbackFrom::Toolchain {
                         unreadable = Some(why);
                     }
@@ -4014,6 +4144,8 @@ fn checking<'f, 's: 'f>(
                     }
                     Some(loaded.root)
                 } else {
+                    base_line.from = BaseFrom::Nothing;
+                    phases.base = Some(base_line);
                     unreadable = Some(why);
                     None
                 }

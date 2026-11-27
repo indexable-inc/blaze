@@ -60,6 +60,9 @@ pub struct Phases {
     pub(crate) cleanup: Option<crate::store::roots::BeforeCommit>,
     /// The published set named by `--origin`, taken before the first phase (store/take.rs).
     pub(crate) published: Option<crate::store::take::Taken>,
+    /// Which stored answer the check started from, why its own was not, and the recoveries
+    /// after a record of it went missing (engine_check.rs `BaseLine`).
+    pub(crate) base: Option<crate::engine_check::BaseLine>,
     /// The command's own frame, by what took its bytes ([`Phases::mark_in`], [`Phases::took`]).
     held: Held,
     /// What each phase used on this thread (D169), beside `rows`: the meter's difference of
@@ -173,6 +176,7 @@ impl Phases {
             run_names: None,
             cleanup: None,
             published: None,
+            base: None,
             held: Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) },
             used: [Ok(blaze_meter::Used::ZERO); MOST],
             meter: blaze_meter::Meter::now(),
@@ -202,6 +206,7 @@ impl Phases {
         self.run_names = None;
         self.cleanup = None;
         self.published = None;
+        self.base = None;
         self.held = Held { phase_at: 0, kind_at: 0, kind_since: None, phases: [0; MOST], kinds: [("", 0, 0, 0); MOST_KINDS], len: 0, seen: (0, 0) };
         self.meter = blaze_meter::Meter::now();
         self.waits_at = blaze_meter::Waited::ZERO;
@@ -477,6 +482,9 @@ impl fmt::Display for Phases {
         }
         if let Some(taken) = self.published {
             writeln!(f, "{taken}")?;
+        }
+        if let Some(base) = &self.base {
+            writeln!(f, "{base}")?;
         }
         let held = &self.held;
         write!(f, "frame        the command's frame: {} of {} bytes used · by phase (bytes):", held.seen.0, held.seen.1)?;

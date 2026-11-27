@@ -719,6 +719,50 @@ impl fmt::Display for Unreadable {
     }
 }
 
+/// Which [`Unreadable`] a stored answer was, without its payload: what the profile's `base:`
+/// line (engine_check.rs `BaseLine`) keeps after the reason itself is printed or replaced.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UnreadableKind {
+    Names,
+    Missing,
+    Older,
+    Lines,
+    Torn,
+    Headers,
+    Pages,
+    MissingReach,
+}
+
+impl Unreadable {
+    pub(crate) const fn kind(&self) -> UnreadableKind {
+        match self {
+            Unreadable::Names { .. } => UnreadableKind::Names,
+            Unreadable::Missing { .. } => UnreadableKind::Missing,
+            Unreadable::Older => UnreadableKind::Older,
+            Unreadable::Lines(_) => UnreadableKind::Lines,
+            Unreadable::Torn(_) => UnreadableKind::Torn,
+            Unreadable::Headers { .. } => UnreadableKind::Headers,
+            Unreadable::Pages(_) => UnreadableKind::Pages,
+            Unreadable::MissingReach { .. } => UnreadableKind::MissingReach,
+        }
+    }
+}
+
+impl fmt::Display for UnreadableKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            UnreadableKind::Names => "its root names other than one key",
+            UnreadableKind::Missing => "a record its root names is not in the store",
+            UnreadableKind::Older => "its pointer is of an older form",
+            UnreadableKind::Lines => "its lines record",
+            UnreadableKind::Torn => "its pointer's write was cut short",
+            UnreadableKind::Headers => "its pointer's header index field",
+            UnreadableKind::Pages => "a page or its root is missing or unreadable",
+            UnreadableKind::MissingReach => "one of its reach roots is missing",
+        })
+    }
+}
+
 /// What the certificate prints, kept in the pointer so a request with nothing changed reads no
 /// page: the files outlined, whether the crates' names were checked, the rows with findings,
 /// and the cells and tasks owed.
