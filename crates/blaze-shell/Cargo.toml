@@ -23,6 +23,8 @@ path = "src/main.rs"
 
 [dependencies]
 blaze-own = { workspace = true, features = ["std"] }
+# Typed errors' text (`Show`, bridged to `Display` by `Shown`): svg_icons, pty, sysmon_driver, render.
+blaze-text.workspace = true
 bgit.workspace = true
 blaze-base64.workspace = true
 blaze-git.workspace = true
@@ -55,3 +57,7 @@ objc2-quartz-core.workspace = true
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-core-text.workspace = true
+
+[dev-dependencies]
+# A test's root allocator (`blaze_own::testing::heap()`), in place of the global heap.
+blaze-own = { workspace = true, features = ["std", "testing"] }
