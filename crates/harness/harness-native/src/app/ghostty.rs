@@ -153,7 +153,7 @@ impl App {
             self.chrome_laid = None;
         }
         if refont {
-            self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, self.grid.scale);
+            self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, self.grid.scale, self.alloc);
         }
         let themed = [cfg.light.background.is_some(), cfg.dark.background.is_some()];
         self.tint_tokens(themed);

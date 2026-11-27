@@ -40,20 +40,23 @@ pub fn load_genui(app: &App, strip: f32) -> Result<u64, String> {
     Ok(root_id)
 }
 
-/// The tree `HARNESS_NATIVE_GENUI` names, read.
-pub fn genui_tree() -> Result<serde_json::Value, String> {
-    let path = std::env::var("HARNESS_NATIVE_GENUI").map_err(|_| "HARNESS_NATIVE_GALLERY=genui needs HARNESS_NATIVE_GENUI=<tree.json>".to_owned())?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("HARNESS_NATIVE_GENUI {path}: {e}"))?;
+/// The tree `HARNESS_NATIVE_GENUI` (as `config` read it) names, read.
+pub fn genui_tree(config: &crate::config::Config) -> Result<serde_json::Value, String> {
+    let path = config
+        .get(crate::config::Var::Genui)
+        .ok_or_else(|| "HARNESS_NATIVE_GALLERY=genui needs HARNESS_NATIVE_GENUI=<tree.json>".to_owned())?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("HARNESS_NATIVE_GENUI {path}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("HARNESS_NATIVE_GENUI {path}: {e}"))
 }
 
 /// The cells a CellRef in the gallery's tree shows, when `HARNESS_NATIVE_GENUI_CELLS` names a JSON file of them: an
-/// object by tool call id, each `{cell, status, ui, logs, value}` as a transcript's `tool_detail` has them. Read once.
-pub fn genui_cells() -> Result<Option<&'static std::collections::HashMap<String, harness_native_model::chat::Detail>>, String> {
+/// object by tool call id, each `{cell, status, ui, logs, value}` as a transcript's `tool_detail` has them. Read once
+/// (the `CELLS` cell: a read-once cache of a shot's fixture file, still a static; to become an App field).
+pub fn genui_cells(config: &crate::config::Config) -> Result<Option<&'static std::collections::HashMap<String, harness_native_model::chat::Detail>>, String> {
     static CELLS: std::sync::OnceLock<Result<Option<std::collections::HashMap<String, harness_native_model::chat::Detail>>, String>> = std::sync::OnceLock::new();
     let read = || -> Result<Option<_>, String> {
-        let Ok(path) = std::env::var("HARNESS_NATIVE_GENUI_CELLS") else { return Ok(None) };
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("HARNESS_NATIVE_GENUI_CELLS {path}: {e}"))?;
+        let Some(path) = config.get(crate::config::Var::GenuiCells) else { return Ok(None) };
+        let text = std::fs::read_to_string(path).map_err(|e| format!("HARNESS_NATIVE_GENUI_CELLS {path}: {e}"))?;
         let all: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("HARNESS_NATIVE_GENUI_CELLS {path}: {e}"))?;
         let serde_json::Value::Object(m) = all else { return Err(format!("HARNESS_NATIVE_GENUI_CELLS {path}: not an object of cells by call")) };
         let word = |d: &serde_json::Value, k: &str| d[k].as_str().unwrap_or("").to_owned();

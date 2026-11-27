@@ -35,6 +35,11 @@ pub const PAGE: usize = 100;
 /// How long one `run_read` waits for new output.
 const RUN_WAIT_MS: u64 = 1000;
 
+/// The daemon's home: `$HARNESS_HOME`, else `$HOME/.harness`.
+///
+/// STILL READ FROM THE PROCESS ENVIRONMENT HERE: the link's request threads open the socket under it with no app at
+/// hand. The end state is a `sock: Arc<Path>` field on [`Link`] made from `Config::harness_home` and handed to
+/// `open`/`request`/`record`/`runs`/`watch_feed`/`follow`, with this function deleted (W5's report lists it).
 pub fn home() -> PathBuf {
     std::env::var_os("HARNESS_HOME").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".harness")
@@ -205,10 +210,10 @@ fn runs(limit: usize, before: Option<u64>, q: Option<String>) -> std::io::Result
         .map(|v| v["runs"].as_array().cloned().unwrap_or_default()))
 }
 
-/// The `harness` binary to start the daemon with: `$HARNESS_BIN`, else the `harness` next to this app's own binary
-/// (one build makes both, so the app never starts a daemon from another build).
-fn harness_bin() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("HARNESS_BIN") {
+/// The `harness` binary to start the daemon with: `$HARNESS_BIN` (as `config` read it), else the `harness` next to this
+/// app's own binary (one build makes both, so the app never starts a daemon from another build).
+fn harness_bin(config: &crate::config::Config) -> Result<PathBuf, String> {
+    if let Some(p) = config.get(crate::config::Var::HarnessBin) {
         return Ok(p.into());
     }
     let exe = std::env::current_exe().map_err(|e| format!("harness-native: locating its own binary: {e}"))?;
@@ -220,12 +225,12 @@ fn harness_bin() -> Result<PathBuf, String> {
     }
 }
 
-/// Connect, or start the daemon and wait for its socket (100 tries 50 ms apart, as the CLI does).
-pub fn ensure_daemon() -> Result<(), String> {
+/// Connect, or start the daemon `config` names and wait for its socket (100 tries 50 ms apart, as the CLI does).
+pub fn ensure_daemon(config: &crate::config::Config) -> Result<(), String> {
     if UnixStream::connect(sock()).is_ok() {
         return Ok(());
     }
-    let bin = harness_bin()?;
+    let bin = harness_bin(config)?;
     std::fs::create_dir_all(home()).map_err(|e| e.to_string())?;
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -716,10 +721,10 @@ impl Link {
     /// Ask the daemon after `refs` (`github_status`, in batches of [`REFS_MAX`]; `fresh` past its cache), those not
     /// already being asked. Each answer lands in [`Peeks::gh`]; a failed request lands as an item per ref whose error
     /// names it and why, its state unknown.
-    pub fn github(&self, refs: Vec<GhRef>, fresh: bool) {
+    pub fn github(&self, refs: &[GhRef], fresh: bool) {
         let refs: Vec<GhRef> = {
             let mut p = self.peeks();
-            let new: Vec<GhRef> = refs.into_iter().filter(|r| !p.asking_gh.contains(r)).collect();
+            let new: Vec<GhRef> = refs.iter().filter(|r| !p.asking_gh.contains(r)).cloned().collect();
             p.asking_gh.extend(new.iter().cloned());
             new
         };

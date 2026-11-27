@@ -9,8 +9,8 @@ use crate::draw::Draw;
 use crate::pack::{GlyphInst, PanelInst, SpriteInst};
 use crate::text::nerd_rules::{Constraint, Metrics, Rect as GRect};
 use crate::text::{AtlasGlyph, FontId, Fonts, GlyphCache, RunGlyph, SUBPX};
-use std::collections::HashMap;
-use std::rc::Rc;
+use blaze_hash::{BuildKeyHasher, Fnv1a64, Map};
+use blaze_own::{Alloc, Rc};
 
 /// A colour as the shaders take it (straight RGBA, sRGB).
 pub type Rgba = [f32; 4];
@@ -150,10 +150,12 @@ pub struct Grid {
     faces: [FontId; 4],
     nerd: Option<FontId>,
     emoji: Option<FontId>,
-    /// Each grapheme's font, by a hash of it and its style.
-    picks: HashMap<u64, Pick>,
+    /// Each grapheme's font, by a hash of it and its style (the key is a hash already).
+    picks: Map<u64, Pick, BuildKeyHasher, Alloc<'static>>,
     /// Shaped runs by a hash of their font and cells.
-    runs: HashMap<u64, Rc<[RunGlyph]>>,
+    runs: Map<u64, Rc<[RunGlyph], Alloc<'static>>, BuildKeyHasher, Alloc<'static>>,
+    /// Where the caches and the shaped runs live: the app's heap (`App::alloc`).
+    alloc: Alloc<'static>,
     /// Shaped runs found in `runs` and shaped anew, since this grid was made (F3's overlay, src/app/stats.rs).
     pub shape_hits: u64,
     pub shape_misses: u64,
@@ -182,14 +184,8 @@ impl Sel {
     }
 }
 
-fn fnv_mix(h: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-}
-
-const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
-
 impl Grid {
-    pub fn new(fonts: &mut Fonts, size: f32, scale: f32) -> Self {
+    pub fn new(fonts: &mut Fonts, size: f32, scale: f32, alloc: Alloc<'static>) -> Self {
         let faces = [(false, false), (true, false), (false, true), (true, true)]
             .map(|(b, i)| fonts.term_font(size, b, i));
         let fm = fonts.term_metrics(faces[0]);
@@ -235,8 +231,9 @@ impl Grid {
             faces,
             nerd: fonts.nerd_font(size),
             emoji: fonts.emoji_font(size),
-            picks: HashMap::new(),
-            runs: HashMap::new(),
+            picks: Map::new(blaze_hash::MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
+            runs: Map::new(blaze_hash::MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
+            alloc,
             shape_hits: 0,
             shape_misses: 0,
             blink: Blink::default(),
@@ -264,7 +261,7 @@ impl Grid {
     /// The font chain for `text` in `style`: primary, Nerd symbols, Apple Color Emoji for emoji presentation, then
     /// CoreText's own fallback (a colour font from it drawn as an emoji).
     fn pick(&mut self, fonts: &mut Fonts, text: &str, style: u8) -> Pick {
-        let key = fnv_mix(fnv_mix(FNV0, &[style]), text.as_bytes());
+        let key = Fnv1a64::new().byte(style).str(text).get();
         if let Some(p) = self.picks.get(&key) {
             return *p;
         }
@@ -298,11 +295,8 @@ impl Grid {
     }
 
     /// `cells` shaped in `font`, from the cache when it has them (by content hash).
-    fn shaped(&mut self, fonts: &mut Fonts, font: FontId, cells: &[&str]) -> Rc<[RunGlyph]> {
-        let mut key = fnv_mix(FNV0, &font.to_le_bytes());
-        for c in cells {
-            key = fnv_mix(fnv_mix(key, c.as_bytes()), &[0xff]);
-        }
+    fn shaped(&mut self, fonts: &mut Fonts, font: FontId, cells: &[&str]) -> Rc<[RunGlyph], Alloc<'static>> {
+        let key = cells.iter().fold(Fnv1a64::new().u64_le(font), |h, c| h.str(c).byte(0xff)).get();
         if let Some(r) = self.runs.get(&key) {
             self.shape_hits += 1;
             return r.clone();
@@ -311,7 +305,8 @@ impl Grid {
         if self.runs.len() > 8192 {
             self.runs.clear();
         }
-        let r: Rc<[RunGlyph]> = fonts.shape_cells(font, cells).into();
+        // The shaper (harness-native-render, W3's) still hands back a std Vec: copied once into the cache's block.
+        let r = Rc::from_slice_in(&fonts.shape_cells(font, cells), self.alloc);
         self.runs.insert(key, r.clone());
         r
     }
@@ -319,9 +314,11 @@ impl Grid {
     /// The cursor's opacity this frame (1 solid, 0 hidden): a smooth fade on the app clock when it blinks and the pane
     /// is focused, held solid for `paint::BLINK_PAUSE` after the cursor moved or its row changed.
     fn cursor_alpha(&mut self, snap: &Snapshot, p: &Paint<'_>, blinking: bool, shown: bool) -> f32 {
-        let row = snap.rows.get(usize::from(snap.cursor.0)).map_or(FNV0, |r| {
-            r.iter().fold(FNV0, |h, c| fnv_mix(fnv_mix(h, c.text.as_bytes()), &[0]))
-        });
+        let row = snap
+            .rows
+            .get(usize::from(snap.cursor.0))
+            .map_or(Fnv1a64::new(), |r| r.iter().fold(Fnv1a64::new(), |h, c| h.str(&c.text).byte(0)))
+            .get();
         if (snap.cursor, row) != (self.blink.at, self.blink.row) {
             self.blink = Blink { at: snap.cursor, row, since: p.time };
         }

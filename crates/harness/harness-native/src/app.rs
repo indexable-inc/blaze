@@ -218,6 +218,17 @@ pub struct Chrome {
 
 pub struct App {
     pub world: World,
+    /// The heap `main` was granted (`bstd::mem::Heap::alloc`): what the app's long-lived state and caches are made in
+    /// ([`App::alloc`]); a frame's scratch takes a frame of its own.
+    alloc: blaze_own::Alloc<'static>,
+    /// Every environment variable the app reads, read once by `main` ([`App::config`], src/config.rs).
+    config: crate::config::Config,
+    /// `$HOME` as `main` read it ("" when unset): chat's paths and `~` (src/app/chat.rs, peek.rs, mention.rs).
+    home_dir: String,
+    /// The wall clock in Unix milliseconds, set at the top of each [`App::frame`]: the one "now" the frame's cores read.
+    unix_ms: i64,
+    /// Whether a chat shows every step of a turn (native.json `chat_steps` = `all`), read once at start.
+    steps_all: bool,
     /// Fonts, glyph atlas, layouts and pictures, and the paint pass shared with harness-video (harness-native-render).
     paint: core::cell::RefCell<Painter>,
     terms: model::Terms,
@@ -424,18 +435,24 @@ fn clip_text(s: &str, n: usize) -> String {
     }
 }
 
-/// `~` for the home directory at the front of a path.
-fn tilde(p: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && p.starts_with(&h) => format!("~{}", &p[h.len()..]),
+/// `~` for the home directory `home` (`Config::home`) at the front of a path.
+fn tilde(home: &str, p: &str) -> String {
+    match p.strip_prefix(home) {
+        Some(rest) if !home.is_empty() => format!("~{rest}"),
         _ => p.to_owned(),
     }
 }
 
 /// The app's world before anything runs in it: every component registered, the tokens, the primitives and the harness
 /// scene (with its included widget files) loaded. Err names the first script that failed and flecs's error. No window,
-/// Metal or daemon: the `scenes_load` test builds it headless, and harness-video loads a video's scene into it.
+/// Metal or daemon: the `scenes_load` test builds it headless, and harness-video loads a video's scene into it. Without
+/// flecs's explorer; the app's own world is [`scene_world_with`] its configuration's choice.
 pub fn scene_world() -> Result<World, String> {
+    scene_world_with(script::Explorer::Off)
+}
+
+/// [`scene_world`], with flecs's REST explorer served when `explorer` says so (`HARNESS_NATIVE_EXPLORER=1`).
+pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, String> {
     harness_native_ecs::init_os_api();
     harness_native_flecs::set_message_source(harness_native_ecs::last_error);
     // SAFETY: the OS API is set, and this binary links flecs (harness-native-ecs).
@@ -459,7 +476,7 @@ pub fn scene_world() -> Result<World, String> {
     world.component::<crate::audio::RainOn>().writable();
     world.component::<crate::audio::Song>().writable();
     world.component::<chat::GenOn>();
-    script::install(&world);
+    script::install(&world, explorer);
     let _ = world.entity_named(APP);
     world.set(Clock::default());
     world.set(PointerState::default());
@@ -477,8 +494,17 @@ pub fn scene_world() -> Result<World, String> {
 }
 
 impl App {
-    pub fn new(wake: Wake) -> Result<Self, String> {
-        let world = scene_world()?;
+    /// The app on `main`'s `grants` (its heap and the configuration it read), waking its host through `wake`.
+    pub fn new(wake: Wake, grants: crate::Grants) -> Result<Self, String> {
+        let crate::Grants { alloc, config } = grants;
+        let explorer = if config.is(crate::config::Var::Explorer, "1") {
+            script::Explorer::On
+        } else {
+            script::Explorer::Off
+        };
+        let world = scene_world_with(explorer)?;
+        // The live face chat's cards draw starts at its first (src/app/chat.rs `LiveFace`, a world singleton).
+        world.set(chat::LiveFace::FIRST);
         let app = world.entity_named(APP);
         let w = world.world_ref();
         // The rule's delays for a finished run with no session and a past top-level session, from the scene's tokens
@@ -528,7 +554,7 @@ impl App {
             .unwrap_or_else(|| "This Mac".into());
         let (terms, run_terms, chats) =
             model::install(w, &host, &crate::link::sock().display().to_string(), rx);
-        let key_file = keys::KeyFile::watch(wake.clone());
+        let key_file = keys::KeyFile::watch(config.harness_home(), wake.clone());
         let look = ghostty::Look::new(wake.clone());
         let browser_wake = wake.clone();
         let link = Link::start(tx, wake);
@@ -589,9 +615,23 @@ impl App {
             row_menu: row_menu.id(),
         };
         let mut paint = Painter::new(TypeLook { code_scale: 1.0, ..TypeLook::default() });
-        let grid = Grid::new(&mut paint.fonts, TERM_SIZE, 2.0);
+        let grid = Grid::new(&mut paint.fonts, TERM_SIZE, 2.0, alloc);
+        // F3's overlay as it was left (native.json `stats`), or HARNESS_NATIVE_STATS=1|0 over that.
+        let stats_asked = match config.get(crate::config::Var::Stats) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        let home_dir = config.home().to_owned();
+        let steps_all =
+            crate::prefs::get("chat_steps").and_then(|v| v.as_str().map(|s| s == "all")).unwrap_or(false);
         let mut app = Self {
             world,
+            alloc,
+            config,
+            home_dir,
+            unix_ms: 0,
+            steps_all,
             paint: core::cell::RefCell::new(paint),
             terms,
             run_terms,
@@ -602,7 +642,7 @@ impl App {
             chat: core::cell::RefCell::default(),
             genui: core::cell::RefCell::default(),
             rename: None,
-            peek_live: core::cell::RefCell::default(),
+            peek_live: core::cell::RefCell::new(chat::PeekLive::new(alloc)),
             gen_prims: core::cell::RefCell::default(),
             watching: HashMap::new(),
             pending_run: None,
@@ -682,14 +722,22 @@ impl App {
         app.load_keys()?;
         // The browser pane's width as it was last dragged (native.json `web_width`).
         app.web_restore_width();
-        // F3's overlay as it was left (native.json `stats`), or HARNESS_NATIVE_STATS=1|0 over that.
-        let stats = match std::env::var("HARNESS_NATIVE_STATS").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => crate::prefs::get("stats").and_then(|v| v.as_bool()).unwrap_or(false),
-        };
+        let stats = stats_asked.unwrap_or_else(|| crate::prefs::get("stats").and_then(|v| v.as_bool()).unwrap_or(false));
         app.set_stats(stats);
         Ok(app)
+    }
+
+    /// The heap `main` was granted, for what lives as long as the app (its tables, caches, a chat's state). The seam
+    /// every part of the app takes its allocator from (src/app/chat.rs included); a frame's scratch takes a frame.
+    #[must_use]
+    pub(crate) fn alloc(&self) -> blaze_own::Alloc<'static> {
+        self.alloc
+    }
+
+    /// Every environment variable the app reads, as `main` read them once (src/config.rs).
+    #[must_use]
+    pub(crate) fn config(&self) -> &crate::config::Config {
+        &self.config
     }
 
     pub fn zoom(&self) -> f32 {
@@ -1143,7 +1191,7 @@ impl App {
                 // it works and when it started or ended are the row's tooltip.
                 let doing = if busy { o.try_cloned::<&model::Object>().and_then(|ob| me.chats.borrow().get(&ob.id).and_then(doing_of)) } else { None };
                 let when = ago(now.saturating_sub(model::when(o)));
-                let folder = o.try_cloned::<&model::Cwd>().map(|c| folder_of(c.s.as_str())).unwrap_or_default();
+                let folder = o.try_cloned::<&model::Cwd>().map(|c| folder_of(me.config.home(), c.s.as_str())).unwrap_or_default();
                 // What it is (its icon on the row) and its number, which its name never carries: the tooltip's last words.
                 let kind = model::kind_name(o);
                 let number = o.try_cloned::<&model::Object>().map(|ob| format!(" \u{b7} {} s{}", capitalised(kind), ob.id)).unwrap_or_default();
@@ -1244,7 +1292,7 @@ impl App {
                     .map(|n| n.s.as_str().to_owned())
                     .unwrap_or_default();
                 let cwd =
-                    o.try_cloned::<&model::Cwd>().map(|n| tilde(n.s.as_str())).unwrap_or_default();
+                    o.try_cloned::<&model::Cwd>().map(|n| tilde(me.config.home(), n.s.as_str())).unwrap_or_default();
                 let code = o.try_cloned::<&model::ExitCode>().map(|c| c.code);
                 let join = |v: Vec<String>| {
                     v.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  \u{00B7}  ")
@@ -2057,7 +2105,7 @@ impl App {
         let chats = self.chats.borrow();
         let Some(t) = chats.get(&sid) else { return ("done", false) };
         if t.busy {
-            return (harness_native_render::block::item(chat::live_face()), true);
+            return (harness_native_render::block::item(chat::live_face(self.world.world_ref())), true);
         }
         let failed = t.items.iter().rev().find(|i| !matches!(i, model::chat::Item::TurnEnd { .. })).is_some_and(|i| matches!(i, model::chat::Item::Error { .. }));
         (if failed { "fail" } else { "done" }, false)
@@ -2074,6 +2122,10 @@ impl App {
         upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8]),
     ) -> Draw {
         self.time += dt;
+        // The wall clock, once a frame: what chat's cores read as "now" (src/app/chat.rs), never the clock itself.
+        self.unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         self.poll_chat_library();
         self.pending = self.pending.saturating_sub(1);
         self.stats_begin();
@@ -2085,7 +2137,7 @@ impl App {
         let scale = backing * z;
         if self.grid.scale != scale {
             // Cells are whole device pixels: new metrics at a new scale (the pane's grid may change size with them).
-            self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, scale);
+            self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, scale, self.alloc);
         }
         self.step_sidebar(dt);
         self.step_side_drag(dt);
@@ -2733,7 +2785,7 @@ impl App {
     /// A new object of `kind` in `cwd` (else home), its agent started on `model` at `effort` when given; selected once
     /// the list has it.
     fn spawn_on(&mut self, kind: &str, model: Option<String>, effort: Option<String>, cwd: Option<String>) {
-        let cwd = cwd.or_else(|| std::env::var("HOME").ok());
+        let cwd = cwd.or_else(|| self.config.get(crate::config::Var::Home).map(str::to_owned));
         let (cols, rows) = self.focused_cells().unwrap_or((120, 40));
         let slot = self.spawned.clone();
         let asked = (model.clone(), effort.clone());
@@ -2922,9 +2974,8 @@ fn doing_of(t: &model::chat::Transcript) -> Option<Doing> {
     })
 }
 
-/// The last part of directory `cwd` (the home directory as `~`): where a session works, as its row trails it.
-fn folder_of(cwd: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+/// The last part of directory `cwd` (the home directory `home` as `~`): where a session works, as its row trails it.
+fn folder_of(home: &str, cwd: &str) -> String {
     let cwd = cwd.trim_end_matches('/');
     if !home.is_empty() && cwd == home.trim_end_matches('/') {
         return "~".to_owned();

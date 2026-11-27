@@ -51,8 +51,15 @@ unsafe extern "C" fn act(
     }
 }
 
-/// Before the scene loads: flecs.script.input (`on.click`) and `hn.act`; the explorer when asked for.
-pub fn install(world: &World) {
+/// Whether flecs's REST explorer is served (`HARNESS_NATIVE_EXPLORER=1`, read once by `main` into the app's config).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Explorer {
+    Off,
+    On,
+}
+
+/// Before the scene loads: flecs.script.input (`on.click`) and `hn.act`; the explorer when `explorer` asks for it.
+pub fn install(world: &World, explorer: Explorer) {
     let w = world.world_ref().raw().as_ptr();
     // SAFETY: a live world, before any script runs; the descriptor's strings are static.
     unsafe {
@@ -80,13 +87,13 @@ pub fn install(world: &World) {
         d.callback = Some(act);
         sys::ecs_async_function_init(w, &d);
     }
-    if std::env::var("HARNESS_NATIVE_EXPLORER").as_deref() == Ok("1") {
-        explorer(world);
+    if explorer == Explorer::On {
+        serve_explorer(world);
     }
 }
 
 /// flecs's REST server and stats on 127.0.0.1 (open https://flecs.dev/explorer, or the Flecs Shell in it).
-fn explorer(world: &World) {
+fn serve_explorer(world: &World) {
     let w = world.world_ref().raw().as_ptr();
     // SAFETY: a live world; EcsRest's ipaddr is copied by its set hook (a static string either way).
     unsafe {

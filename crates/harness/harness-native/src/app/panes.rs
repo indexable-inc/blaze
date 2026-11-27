@@ -1231,7 +1231,7 @@ impl App {
     /// saved under `$HARNESS_HOME/pastes`, then all attached to the focused chat's message, else their paths pasted
     /// ([`Self::paste_paths`]).
     pub fn paste_pictures(&mut self, pngs: &[Vec<u8>]) {
-        let dir = crate::link::home().join("pastes");
+        let dir = std::path::PathBuf::from(self.config().harness_home()).join("pastes");
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let mut paths = Vec::new(); // alloc: a paste's few pictures
         for (i, png) in pngs.iter().enumerate() {

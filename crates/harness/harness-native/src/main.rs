@@ -1,7 +1,13 @@
-//! The harness-native binary: the app in src/lib.rs.
+//! The harness-native binary: the app in src/lib.rs, on what this `main` is granted (D104): the process's heap and its
+//! environment, read once into the app's config.
 #[cfg(target_vendor = "apple")]
-fn main() {
-    harness_native::main()
+#[bstd::main]
+fn main(cx: &bstd::Cx, heap: bstd::mem::Heap, env: bstd::env::Env) -> Result<(), harness_native::config::ConfigError> {
+    let _ = cx;
+    let alloc = heap.alloc();
+    let config = harness_native::config::Config::read(&env, alloc)?;
+    harness_native::main(harness_native::Grants { alloc, config });
+    Ok(())
 }
 
 /// Off Apple targets the library is empty (src/lib.rs): the binary builds, so blaze's workspace check and tests on

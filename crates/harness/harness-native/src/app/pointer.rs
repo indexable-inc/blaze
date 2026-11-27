@@ -77,7 +77,7 @@ impl App {
         let now = self.pointer_shape();
         if now != self.shape {
             self.shape = now;
-            if std::env::var_os("HARNESS_NATIVE_CURSOR_LOG").is_some() {
+            if self.config().is_set(crate::config::Var::CursorLog) {
                 eprintln!(
                     "harness-native: pointer {} at {:.0},{:.0}",
                     self.pointer_line(),

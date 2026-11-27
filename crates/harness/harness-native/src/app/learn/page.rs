@@ -5,10 +5,11 @@ use super::{App, Learn, Screen, today};
 use harness_learn::{Input, Mark, Run, Step};
 use serde_json::{Value, json};
 
-/// The page to load: `$HARNESS_WEB_URL` (the dev server, while designing), else the build in crates/harness/web/dist.
-fn page_url() -> String {
-    if let Ok(url) = std::env::var("HARNESS_WEB_URL") {
-        return url;
+/// The page to load: `$HARNESS_WEB_URL` as `config` read it (the dev server, while designing), else the build in
+/// crates/harness/web/dist.
+fn page_url(config: &crate::config::Config) -> String {
+    if let Some(url) = config.get(crate::config::Var::WebUrl) {
+        return url.to_owned();
     }
     // Resolved: Chromium resolves `..` in the url it loads, and a UI view stays on the url it was opened at.
     let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../web/dist/index.html");
@@ -105,12 +106,13 @@ impl App {
     /// Each frame Learn is in front: the page's view opened, given the keys while the pane has them, sent the screen
     /// when it changed, and what it said done.
     pub(in crate::app) fn learn_page(&mut self, pane_focused: bool) {
-        let Some(view) = self.ui_view("learn", &page_url()) else {
+        let url = page_url(self.config());
+        let Some(view) = self.ui_view("learn", &url) else {
             // Refused or closed by the host: said once, in the log and on the pane's plate (browser.rs).
             let why = self.ui_failed("learn").map(str::to_owned);
             let mut l = self.learn.borrow_mut();
             if let Some(why) = why.filter(|w| *w != l.page_sent) {
-                eprintln!("harness-native: learn: the page {} could not be shown: {why}", page_url());
+                eprintln!("harness-native: learn: the page {url} could not be shown: {why}");
                 l.page_sent = why;
             }
             return;
