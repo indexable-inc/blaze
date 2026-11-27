@@ -2422,6 +2422,8 @@ impl FrontEnd for Front2Program<'_> {
         Some(self.fns.get(*self.by_key.get(&key)?)?.nounwind)
     }
 
+    /// KNOWN FALLBACK, the lazy front end's (lazy/front_end.rs `fn_attrs`): no row answers no
+    /// attributes until blaze-build's `Adts::fn_attrs` can say "not tabled".
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
         self.by_key.get(&key).and_then(|&i| self.fns.get(i)).map_or_else(blaze_lir::func::FnAttrs::default, |r| r.fn_attrs)
     }

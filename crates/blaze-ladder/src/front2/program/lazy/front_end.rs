@@ -318,6 +318,13 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         super::seam_rules::nounwind_from(tabled, self.front.names, &self.front.keys, &self.store, key)
     }
 
+    /// From the fn's row. KNOWN FALLBACK, kept until blaze-build's `Adts::fn_attrs` can say
+    /// "not tabled": a key with no row answers no attributes. The run loop's builds ask for
+    /// `function(i).key`, which has its row, but a body built outside the rows (the const
+    /// evaluator's `Records` world, a callee asked before its `check_one`, as `fn_abi` says)
+    /// is not proven to have one, so an `expect` here could fail a job that is right. The
+    /// end state: `Adts::fn_attrs -> Option<FnAttrs>`, `None` refused by blaze-build by name
+    /// for a `Kind::Body` owner (walk.rs naked/nounwind, blaze-body-build `set_attrs`).
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
         self.rows
             .by_key
