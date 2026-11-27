@@ -12,6 +12,12 @@
 //!
 //! Sans-IO, on bstd: a transcript holds everything in the allocator it was made with ([`Transcript::new_in`]); the free
 //! functions that make text take theirs.
+#![no_std]
+#![feature(allocator_api)]
+
+#[cfg(test)]
+extern crate std;
+
 pub mod group;
 
 use core::alloc::{Allocator, AllocatorClone};
