@@ -10,7 +10,8 @@
 //! parser's errors as rows `[start, end, message offset, message length]`, their messages,
 //! and the tree's record (`syntax_tree`'s `FlatTree::write_image`).
 
-use std::{ops::Range, sync::Arc};
+use core::ops::Range;
+use std::sync::Arc;
 
 use blaze_bytes::{Bytes, le::get_u32 as u32_at};
 pub use syntax_tree::ImageError;
@@ -142,7 +143,7 @@ pub fn read(
         let word = |k: usize| u32_at(bytes, row + 4 * k).map_or(0, |it| it as usize);
         let (start, end, message) = (word(0), word(1), word(2));
         let message = messages.get(message..message.saturating_add(word(3)));
-        let message = message.and_then(|it| std::str::from_utf8(it).ok());
+        let message = message.and_then(|it| core::str::from_utf8(it).ok());
         let (Some(message), true) = (message, start <= end && end <= text.len()) else {
             return Err(wrong("an error of a parse that is not one"));
         };

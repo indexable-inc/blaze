@@ -98,7 +98,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     for parse in &parses {
         for event in parse.tree().syntax().preorder_with_tokens() {
             if let WalkEvent::Enter(it) = event {
-                std::hint::black_box((it.kind(), it.text_range()));
+                core::hint::black_box((it.kind(), it.text_range()));
                 elements += 1;
             }
         }
@@ -110,7 +110,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     for parse in &parses {
         let mut of_file = Vec::new();
         for (i, node) in parse.tree().syntax().descendants().enumerate() {
-            std::hint::black_box((node.kind(), node.text_range()));
+            core::hint::black_box((node.kind(), node.text_range()));
             if i % 16 == 0 {
                 of_file.push(SyntaxNodePtr::new(&node));
             }
@@ -122,7 +122,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     for (parse, of_file) in parses.iter().zip(&ptrs) {
         let root = parse.tree().syntax().clone();
         for ptr in of_file {
-            std::hint::black_box(ptr.to_node(&root));
+            core::hint::black_box(ptr.to_node(&root));
         }
     }
     let found = start.elapsed();

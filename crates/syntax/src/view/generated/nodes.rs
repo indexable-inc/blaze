@@ -7,7 +7,7 @@ use crate::{
     T,
     view::{self, AstChildren, AstNode, Node, Token, support},
 };
-use std::fmt;
+use core::fmt;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Abi<'t> {
     pub(crate) syntax: Node<'t>,

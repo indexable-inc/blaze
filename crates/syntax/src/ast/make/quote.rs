@@ -78,14 +78,14 @@ macro_rules! quote_impl_ {
     ( @extract_pounded_in_repetition $builder:ident
         [ $($repetition:tt)* ] [ ]
     ) => {
-        ::std::compile_error!("repetition in `ast::make::quote!()` without variable");
+        ::core::compile_error!("repetition in `ast::make::quote!()` without variable");
     };
 
     // Base case - repetition var found.
     ( @extract_pounded_in_repetition $builder:ident
         [ $($repetition:tt)* ] [ $repetition_var:ident ]
     ) => {
-        ::std::iter::IntoIterator::into_iter($repetition_var).for_each(|$repetition_var| {
+        ::core::iter::IntoIterator::into_iter($repetition_var).for_each(|$repetition_var| {
             $crate::ast::make::quote::quote_impl!( @append $builder $($repetition)* );
         });
     };
@@ -93,7 +93,7 @@ macro_rules! quote_impl_ {
     ( @extract_pounded_in_repetition $builder:ident
         [ $($repetition:tt)* ] [ $repetition_var1:ident ] # $repetition_var2:ident $($rest:tt)*
     ) => {
-        ::std::compile_error!("repetition in `ast::make::quote!()` with more than one variable");
+        ::core::compile_error!("repetition in `ast::make::quote!()` with more than one variable");
     };
 
     ( @extract_pounded_in_repetition $builder:ident

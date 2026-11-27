@@ -407,12 +407,12 @@ fn exact_errors_allocate_only_their_box() {
     assert!(!want.is_empty());
     assert_eq!(parse.errors_exact().as_deref(), Some(&want[..]));
     blaze_alloc_count::assert_at_most(1 + want.len() as u64, "exact errors", || {
-        std::hint::black_box(parse.errors_exact());
+        core::hint::black_box(parse.errors_exact());
     });
     let clean = SourceFile::parse("fn f() {}", Edition::CURRENT);
     assert_eq!(clean.errors_exact(), None);
     blaze_alloc_count::assert_at_most(0, "no errors", || {
-        std::hint::black_box(clean.errors_exact());
+        core::hint::black_box(clean.errors_exact());
     });
 
     let outline = SourceFile::parse_outline(text, Edition::CURRENT);

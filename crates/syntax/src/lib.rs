@@ -55,7 +55,7 @@ pub mod syntax_editor;
 pub mod utils;
 pub mod view;
 
-use std::{cell::RefCell, marker::PhantomData};
+use core::{cell::RefCell, marker::PhantomData};
 
 use blaze_mem::scratch::Scratch;
 
@@ -99,8 +99,8 @@ pub struct Parse<T> {
 
 /// What the derived `PartialEq` compares, without bounding the marker `T`: the tree's content
 /// (never its address), the errors, the outline's edition and the extensions.
-impl<T> std::hash::Hash for Parse<T> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl<T> core::hash::Hash for Parse<T> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.tree.hash(state);
         self.errors.hash(state);
         self.outline.hash(state);

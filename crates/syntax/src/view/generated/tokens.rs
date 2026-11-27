@@ -4,7 +4,7 @@ use crate::{
     SyntaxKind::{self, *},
     view::{AstToken, Token},
 };
-use std::fmt;
+use core::fmt;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Byte<'t> {
     pub(crate) syntax: Token<'t>,

@@ -1,7 +1,7 @@
 //! There are many AstNodes, but only a few tokens, so we hand-write them here.
 
-use std::ops::Range;
-use std::{borrow::Cow, num::ParseIntError};
+use core::{num::ParseIntError, ops::Range};
+use std::borrow::Cow;
 
 use parser::SyntaxKind;
 use parser::unescape::{

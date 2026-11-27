@@ -2,7 +2,7 @@
 //!
 //! We don't normally run fuzzying, so this is hopelessly bitrotten :(
 
-use std::str::{self, FromStr};
+use core::str::{self, FromStr};
 
 use parser::Edition;
 

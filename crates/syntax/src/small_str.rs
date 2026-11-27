@@ -3,7 +3,8 @@
 //! and a longer text is one shared `Arc<str>`. The tree uses it for the names attribute helpers
 //! return (`simple_name`, `as_one_segment`), which are short.
 
-use std::{borrow::Borrow, fmt, hash, ops::Deref, sync::Arc};
+use core::{borrow::Borrow, fmt, hash, ops::Deref};
+use std::sync::Arc;
 
 /// The most bytes stored inline.
 pub(crate) const INLINE: usize = 23;
@@ -43,7 +44,7 @@ impl SmolStr {
             Repr::Inline { len, bytes } => {
                 let bytes = &bytes[..usize::from(*len)];
                 // SAFETY: `new` copied these bytes from a `str` whole, so they are UTF-8.
-                unsafe { std::str::from_utf8_unchecked(bytes) }
+                unsafe { core::str::from_utf8_unchecked(bytes) }
             }
             Repr::Static(text) => text,
             Repr::Heap(text) => text,
@@ -121,13 +122,13 @@ impl PartialEq<SmolStr> for &str {
 }
 
 impl PartialOrd for SmolStr {
-    fn partial_cmp(&self, other: &SmolStr) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &SmolStr) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for SmolStr {
-    fn cmp(&self, other: &SmolStr) -> std::cmp::Ordering {
+    fn cmp(&self, other: &SmolStr) -> core::cmp::Ordering {
         self.as_str().cmp(other.as_str())
     }
 }

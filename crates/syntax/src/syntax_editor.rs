@@ -4,7 +4,7 @@
 //!
 //! [`SyntaxEditor`]: https://github.com/dotnet/roslyn/blob/43b0b05cc4f492fd5de00f6f6717409091df8daa/src/Workspaces/Core/Portable/Editing/SyntaxEditor.cs
 
-use std::{
+use core::{
     cell::RefCell,
     fmt, iter,
     num::NonZeroU32,
@@ -571,7 +571,7 @@ fn is_ancestor_or_self_of_element(node: &SyntaxElement, ancestor: &SyntaxNode) -
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Range;
+    use core::ops::Range;
 
     use test_utils::expect;
 

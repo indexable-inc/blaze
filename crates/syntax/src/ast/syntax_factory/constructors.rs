@@ -2259,7 +2259,7 @@ impl SyntaxFactory {
 
     pub fn field_from_idents<'a>(
         &self,
-        parts: impl std::iter::IntoIterator<Item = &'a str>,
+        parts: impl core::iter::IntoIterator<Item = &'a str>,
     ) -> Option<ast::Expr> {
         make::ext::field_from_idents(parts)
     }

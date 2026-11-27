@@ -62,7 +62,7 @@ impl SyntaxMapping {
 
         // Build a list mapping up to the first mappable ancestor
         let to_first_upmap = if child != input_ancestor {
-            std::iter::successors(Some((child.index(), child.clone())), |(_, current)| {
+            core::iter::successors(Some((child.index(), child.clone())), |(_, current)| {
                 let parent = current.parent().unwrap();
 
                 if &parent == input_ancestor {

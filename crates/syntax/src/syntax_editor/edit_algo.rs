@@ -1,6 +1,6 @@
 //! Implementation of applying changes to a syntax tree.
 
-use std::{cmp::Ordering, ops::Range};
+use core::{cmp::Ordering, ops::Range};
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::radix;
@@ -36,7 +36,7 @@ impl PlannedChange {
     fn replacement_elements(&self) -> &[SyntaxElement] {
         match &self.change {
             Change::Insert(_, element) | Change::Replace(_, Some(element)) => {
-                std::slice::from_ref(element)
+                core::slice::from_ref(element)
             }
             Change::InsertAll(_, elements)
             | Change::ReplaceWithMany(_, elements)

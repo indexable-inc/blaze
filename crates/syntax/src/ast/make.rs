@@ -46,7 +46,7 @@ pub mod ext {
     }
 
     pub fn path_from_idents<'a>(
-        parts: impl std::iter::IntoIterator<Item = &'a str>,
+        parts: impl core::iter::IntoIterator<Item = &'a str>,
     ) -> Option<ast::Path> {
         let mut iter = parts.into_iter();
         let base = ext::ident_path(iter.next()?);
@@ -58,7 +58,7 @@ pub mod ext {
     }
 
     pub fn field_from_idents<'a>(
-        parts: impl std::iter::IntoIterator<Item = &'a str>,
+        parts: impl core::iter::IntoIterator<Item = &'a str>,
     ) -> Option<ast::Expr> {
         let mut iter = parts.into_iter();
         let base = expr_path(ext::ident_path(iter.next()?));
@@ -284,7 +284,7 @@ fn merge_gen_params(
         (Some(ps), Some(bs)) => {
             // make sure lifetime is placed before other generic params
             let (mut ps, mut bs) = (ps.generic_params().peekable(), bs.generic_params().peekable());
-            let generic_params = std::iter::from_fn(move || match (ps.peek(), bs.peek()) {
+            let generic_params = core::iter::from_fn(move || match (ps.peek(), bs.peek()) {
                 (Some(_), Some(ast::GenericParam::LifetimeParam(_))) | (None, _) => bs.next(),
                 (Some(_), _) => ps.next(),
             });
@@ -1391,7 +1391,7 @@ fn expr_from_text_with_edition<E: Into<ast::Expr> + AstNode>(text: &str, edition
     let node = match parse.tree().syntax().descendants().find_map(E::cast) {
         Some(it) => it,
         None => {
-            let node = std::any::type_name::<E>();
+            let node = core::any::type_name::<E>();
             panic!("Failed to make expr node `{node}` from text `{text}`")
         }
     };
@@ -1411,7 +1411,7 @@ fn ast_from_text_with_edition<N: AstNode>(text: &str, edition: Edition) -> N {
     let node = match parse.tree().syntax().descendants().find_map(N::cast) {
         Some(it) => it,
         None => {
-            let node = std::any::type_name::<N>();
+            let node = core::any::type_name::<N>();
             panic!("Failed to make ast node `{node}` from text `{text}`")
         }
     };

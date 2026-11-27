@@ -253,7 +253,7 @@ fn views_answer_as_handles_on_every_fixture_and_file() {
     let corpus = corpus();
     let mut work: Vec<(usize, bool)> =
         (0..corpus.len()).flat_map(|file| [(file, false), (file, true)]).collect();
-    work.sort_by_key(|&(file, _)| std::cmp::Reverse(corpus[file].1.len()));
+    work.sort_by_key(|&(file, _)| core::cmp::Reverse(corpus[file].1.len()));
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     std::thread::scope(|scope| {

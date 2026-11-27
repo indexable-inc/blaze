@@ -527,7 +527,7 @@ mod tests {
         let node = match parse.tree().syntax().descendants().find_map(N::cast) {
             Some(it) => it,
             None => {
-                let node = std::any::type_name::<N>();
+                let node = core::any::type_name::<N>();
                 panic!("Failed to make ast node `{node}` from text `{text}`")
             }
         };

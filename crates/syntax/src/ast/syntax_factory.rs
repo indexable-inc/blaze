@@ -8,7 +8,7 @@
 
 mod constructors;
 
-use std::cell::{RefCell, RefMut};
+use core::cell::{RefCell, RefMut};
 
 use crate::syntax_editor::SyntaxMapping;
 
