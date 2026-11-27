@@ -855,6 +855,9 @@ fn sans_io_use_groups() {
     assert_eq!(core("use ::std::{fmt, io::Read};"), [("io", "io")]);
     assert_eq!(core("use std::{self, io::{self, Read}};"), [("io", "io")]);
     assert_eq!(core("use std::{fmt::{self, Write}, os::{fd::RawFd}};"), [("io", "os")]);
+    // Two levels down, under a two-segment prefix: still the tree's `std`.
+    assert_eq!(core("use std::{fmt, os::unix::{net::UnixStream}};"), [("io", "os"), ("io", "net")]);
+    assert_eq!(core("use core::{fmt, ops::{net::Fake}};"), none);
     // An unprefixed group's entry is a root itself: `std::net` there is still std's.
     assert_eq!(core("use {core::fmt, std::net::UdpSocket};"), [("io", "net"), ("io", "UdpSocket")]);
     // A bare head after `,` or `{` outside a `use` is still a head.
