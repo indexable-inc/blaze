@@ -1911,10 +1911,7 @@ fn layout_block(
     }
 
     let running_pid: Option<u32> = match &block.body {
-        BlockBody::Running { pid, .. } => {
-            let p = pid.load(core::sync::atomic::Ordering::Relaxed);
-            if p > 0 { Some(p) } else { None }
-        }
+        BlockBody::Running { run, .. } => run.pid(),
         BlockBody::Terminal { pid, running: true, .. } => *pid,
         _ => None,
     };
@@ -2123,12 +2120,27 @@ fn layout_block(
                 m,
                 clip_id,
             ),
-            BlockBody::Running { label, pid } => {
+            BlockBody::Running { label, run } => {
                 scene.over_circle(x0 + 5.0, cur_y + m.ch * 0.5, 3.0, theme::FIRE, clip_id);
-                let p = pid.load(core::sync::atomic::Ordering::Relaxed);
-                let base = if label.is_empty() { "running…" } else { label.as_str() };
-                let txt = if p > 0 { format!("pid {p} · {base}") } else { base.to_owned() };
-                scene.text(x0 + 15.0, cur_y, txt, theme::INK_3, false, false, clip_id);
+                // `12s · blaze · pid N · <last line>`; the label until the first program starts.
+                let view = run.view(std::time::Instant::now());
+                let txt = if !view.program.is_empty() {
+                    view.status_line()
+                } else if label.is_empty() {
+                    "running…".to_owned()
+                } else {
+                    label.clone()
+                };
+                let max_cols = ((body_w - 15.0) / m.cw).floor().max(10.0) as usize;
+                scene.text(
+                    x0 + 15.0,
+                    cur_y,
+                    truncate_chars(&txt, max_cols),
+                    theme::INK_3,
+                    false,
+                    false,
+                    clip_id,
+                );
                 m.ch + 2.0
             }
             BlockBody::SysMon(state) => crate::sysmon_view::layout_sysmon_block(
@@ -2145,6 +2157,17 @@ fn layout_block(
             ),
         };
         cur_y += body_h;
+    }
+
+    // How the line's program ended when it did not just exit (cancelled, deadline, signal),
+    // under the output it kept, in the duration's muted ink.
+    if let Some(end) = &block.external_end {
+        cur_y += 3.0;
+        let max_cols = ((x1 - x0).max(120.0) / m.cw).floor().max(20.0) as usize;
+        for wrapped in wrap_lines(&end.to_string(), max_cols) {
+            scene.text(x0, cur_y, wrapped, theme::INK_4, false, false, clip_id);
+            cur_y += m.ch + 1.0;
+        }
     }
 
     (cur_y - y0).max(m.ch)
