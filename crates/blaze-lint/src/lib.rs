@@ -322,6 +322,18 @@ pub enum Rule {
     /// An error dropped where nothing says so (`.ok()`, `let _ =`, `Err(_) =>`, ...):
     /// `blaze::discarded_error`, rules/discarded_error.rs.
     DiscardedError = 49,
+    /// A name's spelling compared to a literal to decide what it is: `blaze::path_by_spelling`,
+    /// rules/path_by_spelling.rs.
+    PathBySpelling = 50,
+    /// `cfg!(target_*)` / `#[cfg(target_*)]` deciding a fact of the program by the host:
+    /// `blaze::host_target_fact`, rules/host_target_fact.rs.
+    HostTargetFact = 51,
+    /// A binding that hides a capability parameter of its function:
+    /// `blaze::capability_shadowed`, rules/capability_shadowed.rs.
+    CapabilityShadowed = 52,
+    /// core's `assert_eq!`/`assert_ne!` where bstd's print by reflection:
+    /// `blaze::core_assert_eq`, rules/core_assert_eq.rs.
+    CoreAssertEq = 53,
 }
 
 impl Rule {
@@ -796,6 +808,10 @@ pub enum Template {
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
     DiscardedError = 1049,
+    PathBySpelling = 1050,
+    HostTargetFact = 1051,
+    CapabilityShadowed = 1052,
+    CoreAssertEq = 1053,
 }
 
 impl Template {
