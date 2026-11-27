@@ -208,3 +208,10 @@ Format for new entries:
 - **Kind**: `bstd`
 - **Friction / Bug**: The no-std lane's brief asked for `Dir::txn_in(frame)`. std.md says nothing about a directory transaction: what it covers, how it commits, or how a crash is recovered. So it was not built. Per rule 43, a durable transaction also needs a DST before it lands.
 - **Request**: First a std.md section on what a `Dir` transaction is (a staged set of writes published by one rename, or a journal), then the API and a crash DST.
+
+### 2026-11-27 — a `let`'s closure object: gaps left on the stricter side
+
+- **Area**: `crates/blaze-ladder/src/front2/body.rs` (`written_regions`), `crates/blaze-flow-lower/src/closure.rs` (`lay_let_sig_part`, `object_sig_unread`)
+- **Kind**: stricter-is-better (each refuses or names a refusal; none accepts wrongly)
+- **Friction / Bug**: (1) A `'_` in a `let`'s alias argument (`let f: Named<'_, '_> = &mut |t| ..`) is an inferred region in Rust, but it is recorded `Elided` and laid per call. The body is then refused by `ClosureObjectSigUnread` instead of being checked. (2) A fn pointer or `dyn` nested inside the object's input (`dyn Fn(fn(&u8))`) is laid `Late(None)`. (3) A `let` through a cast, a tuple or array under a layer, a non-`Box` call or a method call records nothing, so the closure falls back to the stricter reading. (4) front2 makes a nested `ObjectDefault` inside `Fn` sugar `'static`.
+- **Request**: (1) Record a `let`'s `'_` as `Inferred` (owner regions), then narrow `object_sig_unread` to no record at all. (2) Have `lay_let_sig_part` descend into a nested binder. (3) Peel by the made type instead of the spelling, so any coercion site is covered (one walk with `unsize_to_object`).
