@@ -211,7 +211,10 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// field index and its `const _: T = v;` text, all in the record), so a store filed from the
 /// record files each default's `Anon` origin (tables/head.rs `file_field_defaults`); a record
 /// of form 45 holds keys of the old name. Same layout, new keys (rule 21).
-pub const VERSION: u32 = 46;
+/// 47: `FnHead::effects`, the declared effect row (`#[blaze::pure]`, `#[blaze::expect(..)]`,
+/// `noalloc`, `nopanic`, `nonblocking`; blaze-effects marks.rs `ItemRow`), two bytes after the
+/// cost contract (docs/v2/plan/design/effect-check.md).
+pub const VERSION: u32 = 47;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1338,6 +1341,7 @@ fn encode_into_scratch<'b>(
             o.flag(head.c_variadic);
             o.byte(head.qualifiers.byte());
             o.body.extend_from_slice(&head.cost.bits().to_le_bytes());
+            o.body.extend_from_slice(&head.effects.to_bytes());
             o.count(head.legacy_const_generics.len(), "a fn's legacy const generic positions")?;
             for &k in &head.legacy_const_generics {
                 o.u32(k);
@@ -3545,6 +3549,8 @@ impl<'r> In<'r, '_, '_, '_> {
         let qualifiers = super::heads::FnQualifiers::from_byte(byte).ok_or(E::Byte { what: "a fn's qualifiers", byte })?;
         let cost_bits = u16::from_le_bytes(self.array("a fn's cost contract")?);
         let cost = tc::CostContract::from_bits(cost_bits).ok_or(E::Shape { what: "a fn's cost contract" })?;
+        let effects = blaze_effects::ItemRow::from_bytes(self.array("a fn's declared effect row")?)
+            .ok_or(E::Shape { what: "a fn's declared effect row" })?;
         let legacy_const_generics = self.own("a fn's legacy const generic positions", |r| r.u32("a legacy const generic position"))?;
         let module = self.lib("a fn's module")?;
         let (params, consts, bounds, self_) = self.scope_own()?;
@@ -3565,6 +3571,7 @@ impl<'r> In<'r, '_, '_, '_> {
                 c_variadic,
                 qualifiers,
                 cost,
+                effects,
                 legacy_const_generics,
                 inputs,
                 output,
@@ -4018,6 +4025,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag");
             need!(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding");
             need!(h1.cost == h2.cost, "a fn's cost contract");
+            need!(h1.effects == h2.effects, "a fn's declared effect row");
             need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
             need!(h1.module == h2.module, "a fn's module");
             need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
