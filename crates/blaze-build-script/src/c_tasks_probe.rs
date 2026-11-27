@@ -996,10 +996,11 @@ fn mask_quoted_literals<'a>(text: &str, alloc: Alloc<'a>) -> AString<'a> {
         out.push(b);
         j += 1;
     }
-    match core::str::from_utf8(out.as_slice()) {
-        Ok(s) => String::from_str_in(s, alloc),
-        Err(_) => String::from_str_in(text, alloc),
-    }
+    // Bytes outside a literal are copied whole and every byte inside one becomes an ASCII space,
+    // so the output of a `&str` is UTF-8; the unmasked text is never answered in its place.
+    let masked = core::str::from_utf8(out.as_slice())
+        .expect("invariant mask_keeps_utf8: masking a str's literals byte-wise leaves UTF-8");
+    String::from_str_in(masked, alloc)
 }
 
 /// Checks materialized `OUT_DIR` probe source bytes (after C translation phase 2 line-splicing
