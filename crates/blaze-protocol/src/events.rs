@@ -1,58 +1,59 @@
-//! What a build says as it goes, for whoever watches it: `blaze build` and `run` render it
-//! live, `blaze status` and `watch` attach to a build another terminal started, `--events`
-//! writes it for tools, and `blaze why` reads the last build's. The daemon keeps each
-//! build's records in order; the same build gives the same records but for their times.
+//! What a build says as it goes: the records blaze-graph's plane and machine give, its
+//! graph's nodes and how they move. The same build gives the same records but for their
+//! times.
+//!
+//! The records are values in memory: nothing writes or reads them as bytes, so they have no
+//! wire form (the serde codec that gave them one is deleted, D172). The one type with a data
+//! form is [`NodeKind`], which blaze-graph's replay traces hold by its name.
 //!
 //! Times are nanoseconds since the build began and counts are integers: no floats.
 
+use core::alloc::Allocator;
 use core::fmt;
 use std::alloc::Global;
 use std::path::PathBuf;
 
+use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
 use blaze_kit::Heap4;
-use serde::{Deserialize, Serialize};
 
 /// One thing a build said, `at_ns` after it began.
-// clone: the edge; the daemon hands a build's records to each subscriber, and the plane's and
-// UI's models keep the ones they are told.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+// clone: the edge; the plane's and UI's models keep the records they are told.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
     pub at_ns: u64,
     pub event: Event,
 }
 
-crate::in_key_order! {
 // clone: as `Record`, which holds it.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// A build began: the command that asked for it, in the workspace at `root`.
-    Began { build: u64, command: String, root: PathBuf } keys [root, build, command],
+    Began { build: u64, command: String, root: PathBuf },
     /// A step of the build began, of what when it is of one crate or program.
-    Started { step: Step, of: Option<String> } keys [of, step],
+    Started { step: Step, of: Option<String> },
     /// The step began last ended.
-    Ended { step: Step, of: Option<String> } keys [of, step],
+    Ended { step: Step, of: Option<String> },
     /// How far the step under way is: `done` of `total` of what it counts ([`Step::counts`]),
     /// `total` 0 while it is not known, and what of it has taken longest so far.
-    Progress { step: Step, done: u64, total: u64, longest: Option<String> }
-        keys [done, step, total, longest],
+    Progress { step: Step, done: u64, total: u64, longest: Option<String> },
     /// How far the build of a crate is.
-    Crate { name: String, state: CrateState, fns: Fns } keys [fns, name, state],
+    Crate { name: String, state: CrateState, fns: Fns },
     /// Why a unit or a function was compiled again rather than taken as it was.
-    Rebuilt { name: String, krate: String, cause: Cause } keys [name, cause, krate],
+    Rebuilt { name: String, krate: String, cause: Cause },
     /// How many more functions were compiled again than the [`Event::Rebuilt`] records name.
-    Unlisted { count: u64 } keys [count],
+    Unlisted { count: u64 },
     /// What the store had of the build's compile, and when it had little, why.
-    Cache { cache: Cache } keys [cache],
+    Cache { cache: Cache },
     /// What blaze does not build, which fails the build (AGENTS.md, rule
     /// `no-fallback`: never a guess, a refusal that names what and why).
-    Refused { name: String, why: String } keys [why, name],
+    Refused { name: String, why: String },
     /// A line that is no step: a warning, a note.
-    Said { level: Level, text: String } keys [text, level],
+    Said { level: Level, text: String },
     /// The build is done.
-    Finished { ok: bool, summary: Summary } keys [ok, summary],
+    Finished { ok: bool, summary: Summary },
     /// A node of the build's graph (docs/v2/plan.md), said once, before it first moves: what it
     /// is and the nodes it waits for.
-    Node { id: u32, kind: NodeKind, name: String, deps: Vec<u32> } keys [id, deps, kind, name],
+    Node { id: u32, kind: NodeKind, name: String, deps: Vec<u32> },
     /// Nodes of the graph said together, each as its [`Event::Node`] would say it, before any
     /// of them first moves: node `i` of the `kinds.len()` is `first + i`, of kind `kinds[i]`,
     /// named `names[name_at[i]..name_at[i + 1]]` (in bytes) and waiting for
@@ -68,28 +69,25 @@ pub enum Event {
         name_at: Vec<u32>,
         deps: Vec<u32>,
         deps_at: Vec<u32>,
-    } keys [deps, first, kinds, names, deps_at, name_at],
+    },
     /// A node of the graph is now in `state`.
-    Moved { id: u32, state: NodeState } keys [id, state],
+    Moved { id: u32, state: NodeState },
     /// What held the build up: each node of it is the one the next waited for last, from the
     /// first to the one that finished last.
-    Critical { path: Vec<u32> } keys [path],
+    Critical { path: Vec<u32> },
     /// How busy the process was since it said this last, while at a step: `busy` hundredths
     /// of a core, of the `of` cores it may run on. Said when it moved by a tenth of a core.
-    Cores { busy: u32, of: u32 } keys [of, busy],
+    Cores { busy: u32, of: u32 },
     /// The functions compiling for longer than a moment ([`SLOW_NS`]), longest first, each
     /// for `ns` by this record: said when which they are changes, and empty once none is.
-    Compiling { functions: Vec<Slow> } keys [functions],
+    Compiling { functions: Vec<Slow> },
     /// The functions the build took [`SLOW_NS`] or more to compile, longest first, each in
     /// `ns`: said once, as it ends.
-    Slowest { functions: Vec<Slow> } keys [functions],
+    Slowest { functions: Vec<Slow> },
     /// Functions put in object `object` of the process's builds, as they were put in it. An
     /// object is `whole`, all of the program, or a patch of the last whole one with what an
-    /// edit compiled again. A function is in one record of an object. The daemon sends these
-    /// to no command: a cold build's are some megabytes.
-    Functions { object: u32, whole: bool, functions: Vec<Function> }
-        keys [whole, object, functions],
-}
+    /// edit compiled again. A function is in one record of an object.
+    Functions { object: u32, whole: bool, functions: Vec<Function> },
 }
 
 impl Event {
@@ -387,21 +385,17 @@ impl<'a> NodeBatch<'a> {
 pub const SLOW_NS: u64 = 200_000_000;
 
 /// A function slow to compile, of crate `krate`: `ns` is how long it took, or has so far.
-crate::in_key_order! {
 // clone: as `Record`, whose `Event::Compiling` holds it.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slow {
     pub krate: String,
     pub name: String,
     pub ns: u64,
 }
-keys [ns, name, krate]
-}
 
-crate::in_key_order! {
 /// A function or instance of the program a build writes: what the build page draws.
 // clone: as `Record`, whose `Event::Functions` holds it.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     /// Its number in its object, which the `calls` of the object's others name it by.
     pub id: u32,
@@ -418,11 +412,9 @@ pub struct Function {
     pub calls: Vec<u32>,
     pub how: How,
 }
-keys [id, how, key, name, calls, krate]
-}
 
 /// Where the code of a [`Function`] came from.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum How {
     /// Compiled by this build, in `ns` of a thread's time.
     Compiled { ns: u64 },
@@ -434,8 +426,10 @@ pub enum How {
     Stored,
 }
 
-/// What a node of the build's graph does (docs/v2/plan.md, "The graph").
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// What a node of the build's graph does (docs/v2/plan.md, "The graph"). Its one data form
+/// is its variant's name (`"Codegen"`): blaze-graph's traces hold it so ([`ToValue`] and
+/// [`FromValue`] below).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NodeKind {
     /// Reading the manifests and the lock file.
     Manifest,
@@ -507,10 +501,28 @@ const _: () = {
     }
 };
 
+/// The names of [`NodeKind`]'s variants, in [`NodeKind::ALL`]'s order: a kind's data form.
+const KIND_NAMES: [&str; NodeKind::ALL.len()] =
+    ["Manifest", "Fetch", "Script", "ScriptRun", "Macro", "Std", "Names", "Bodies", "Codegen", "Store", "Link", "Test"];
+
+impl<A: Allocator + Clone> ToValue<A> for NodeKind {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        KIND_NAMES[*self as usize].to_value(alloc)
+    }
+}
+
+/// Strict: text that names no kind is refused with the path, the nearest name and the known
+/// ones.
+impl<A: Allocator + Clone> FromValue<A> for NodeKind {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<NodeKind, ShapeError<A>> {
+        Ok(NodeKind::ALL[c.one_of(&KIND_NAMES)?])
+    }
+}
+
 /// Where a node of the build's graph is. A node only moves down this list, from `Waiting`
 /// to one of the last five.
 // clone: the plane hands each subscriber the state a node moved to.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodeState {
     /// A node it waits for is not done.
     Waiting,
@@ -549,7 +561,7 @@ impl NodeState {
 }
 
 /// The steps of a build, in the order they come.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Step {
     /// Reading the manifests and the lock file, running build scripts and proc macros:
     /// rust-analyzer's database is made.
@@ -645,7 +657,7 @@ impl Step {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CrateState {
     Waiting,
     /// Its functions are being compiled.
@@ -683,16 +695,13 @@ impl CrateState {
     }
 }
 
-crate::in_key_order! {
 /// The functions of a crate: how many the build has, how many are done, and of those how
 /// many came from the store or were unchanged rather than compiled.
-#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Fns {
     pub total: u64,
     pub done: u64,
     pub kept: u64,
-}
-keys [done, kept, total]
 }
 
 impl Fns {
@@ -703,7 +712,7 @@ impl Fns {
 
 /// Why something was compiled again.
 // clone: as `Record`; the UI keeps the causes it is told for the summary.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cause {
     /// Nothing was kept of it: no store entry, or no store.
     Cold,
@@ -754,17 +763,16 @@ impl fmt::Display for Short<'_> {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Note,
     Warning,
     Error,
 }
 
-crate::in_key_order! {
 /// What a finished build did, for its last line.
 // clone: as `Record`, whose `Event::Finished` holds it.
-#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
     pub took_ns: u64,
     pub crates: u64,
@@ -779,14 +787,11 @@ pub struct Summary {
     /// The steps that took longest, longest first: why the build took as long as it did.
     pub slowest: Vec<Took>,
 }
-keys [fns, more, cache, error, crates, rebuilt, slowest, took_ns]
-}
 
-crate::in_key_order! {
 /// The entries of compiled code a build asked the store for: found on this machine, fetched
 /// from the remote store, or compiled because neither had them.
 // clone: as `Record`; the UI keeps the last one for the summary.
-#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cache {
     pub found: u64,
     pub fetched: u64,
@@ -795,27 +800,12 @@ pub struct Cache {
     /// of another blaze whose entries are not this one's.
     pub cold: Option<String>,
 }
-keys [cold, found, fetched, compiled]
-}
 
-crate::in_key_order! {
 /// How long a step took, of what.
 // clone: as `Summary`, which holds it.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Took {
     pub step: Step,
     pub of: Option<String>,
     pub took_ns: u64,
-}
-keys [of, step, took_ns]
-}
-
-/// What a client asks the daemon of builds.
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub enum Subscribe {
-    /// The records of the build under way in the workspace at `root`, or the last one, from
-    /// its first, then each as it comes until it finishes.
-    Build { root: PathBuf },
-    /// Every build's, as they come, until the client hangs up.
-    All,
 }

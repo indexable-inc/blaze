@@ -1,6 +1,6 @@
 [package]
 name = "blaze-protocol"
-description = "What a build says as it goes (its records and graph nodes, read by blaze-graph), and the serde deterministic-CBOR codec (RFC 8949 4.2.1) slated to go for blaze-cbor"
+description = "What a build says as it goes: its records and graph nodes, read by blaze-graph (the old scheduler layer's vocabulary)"
 publish = false
 
 version.workspace = true
@@ -13,21 +13,16 @@ repository.workspace = true
 [lib]
 doctest = false
 
-[features]
-# `cbor::reference`: the codec as it was before it wrote in place and read in one pass, the
-# oracle of the differential tests here. Tests only.
-reference = []
-
 [dependencies]
 blaze-kit.workspace = true
-serde = { workspace = true, features = ["derive"] }
+# A node kind's data form, its name (`ToValue`/`FromValue` in src/events.rs), which
+# blaze-graph's replay traces hold.
+blaze-data.workspace = true
 
 [dev-dependencies]
-blaze-alloc-count.workspace = true
-blaze-fuzz.workspace = true
 blaze-ids.workspace = true
-blaze-sim.workspace = true
-serde_json.workspace = true
+# A test's root allocator (`blaze_own::testing::heap()`) and the `Vec` a list of kinds reads into.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
