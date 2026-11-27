@@ -9,10 +9,8 @@
 //! names, in the order of the keys' encodings), and `tests/wire.rs` holds every message to
 //! `blaze_protocol::cbor::check`.
 
-use alloc::vec::Vec;
-use core::alloc::Allocator;
-
 use super::WireError;
+use crate::sink::Bytes;
 
 const UNSIGNED: u8 = 0;
 const BYTES: u8 = 2;
@@ -26,12 +24,12 @@ const TRUE: u8 = 0xf5;
 const NULL: u8 = 0xf6;
 
 /// Writes items onto the end of the caller's buffer.
-pub struct Writer<'a, A: Allocator> {
-    out: &'a mut Vec<u8, A>,
+pub struct Writer<'a, O: Bytes> {
+    out: &'a mut O,
 }
 
-impl<'a, A: Allocator> Writer<'a, A> {
-    pub fn new(out: &'a mut Vec<u8, A>) -> Writer<'a, A> {
+impl<'a, O: Bytes> Writer<'a, O> {
+    pub fn new(out: &'a mut O) -> Writer<'a, O> {
         Writer { out }
     }
 

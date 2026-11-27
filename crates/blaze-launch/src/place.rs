@@ -17,13 +17,13 @@
 //! Nothing here touches memory or knows a process: the driver resolves the places
 //! (`blaze-launch-rt`), this module computes bytes.
 
-// The output buffers are `alloc`'s vector, the drivers' type (blaze-launch-rt records.rs fills
-// a `std` one) until the vector seam (D170); the pool's own table is blaze-own's.
-use alloc::vec::Vec;
+// The output buffers are the caller's ([`crate::sink::Bytes`]); the pool's own table is
+// blaze-own's.
 use core::alloc::Allocator;
 use core::fmt;
 
 use crate::record::{Datum, Fixup, Kind, Place, Record, Through, To, What};
+use crate::sink::Bytes;
 use crate::wire::Arch;
 
 /// What a place of a record is in this process.
@@ -239,13 +239,13 @@ fn thread_local(fixup: &Fixup, bounds: &[Bound]) -> Result<(u64, u64), PlaceErro
 /// Clears `out` and fills it with the body of `record` as it must be at address `at`: its
 /// code with every fixup written, then its pool (`pool`, [`pool`] of the same record).
 /// `bounds` gives what each place is, `data` the address each datum was placed at.
-pub fn place<A: Allocator, B: Allocator>(
+pub fn place<A: Allocator, O: Bytes>(
     record: &Record<'_>,
     pool: &Pool<A>,
     at: u64,
     bounds: &[Bound],
     data: &[u64],
-    out: &mut Vec<u8, B>,
+    out: &mut O,
 ) -> Result<(), PlaceError> {
     if bounds.len() != record.places.len() {
         let what = "the record's places and what the bind gave for them differ in number";
@@ -316,11 +316,11 @@ pub fn place<A: Allocator, B: Allocator>(
 
 /// Clears `out` and fills it with the bytes of `datum` (or of a static's `record`, through
 /// [`place_static`]) as they must be anywhere: each fixup is an absolute address.
-pub fn place_datum<B: Allocator>(
+pub fn place_datum<O: Bytes>(
     datum: &Datum<'_>,
     bounds: &[Bound],
     data: &[u64],
-    out: &mut Vec<u8, B>,
+    out: &mut O,
 ) -> Result<(), PlaceError> {
     out.clear();
     out.extend_from_slice(datum.bytes);
@@ -329,11 +329,11 @@ pub fn place_datum<B: Allocator>(
 
 /// Clears `out` and fills it with the initial value of the static `record` is of: its bytes,
 /// or its size in zeroes, with each fixup (an absolute address) written.
-pub fn place_static<B: Allocator>(
+pub fn place_static<O: Bytes>(
     record: &Record<'_>,
     bounds: &[Bound],
     data: &[u64],
-    out: &mut Vec<u8, B>,
+    out: &mut O,
 ) -> Result<(), PlaceError> {
     if record.what == What::Code {
         return Err(PlaceError { at: None, what: "a function's record placed as a static", value: 0 });
@@ -351,11 +351,11 @@ pub fn place_static<B: Allocator>(
     absolute(record.fixups.iter(), bounds, data, out)
 }
 
-fn absolute<B: Allocator>(
+fn absolute<O: Bytes>(
     fixups: impl Iterator<Item = Fixup>,
     bounds: &[Bound],
     data: &[u64],
-    out: &mut Vec<u8, B>,
+    out: &mut O,
 ) -> Result<(), PlaceError> {
     for fixup in fixups {
         if fixup.kind != Kind::Abs64 || fixup.to == To::Own {

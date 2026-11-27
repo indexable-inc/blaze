@@ -28,12 +28,11 @@ mod personality;
 pub mod run;
 mod thread_locals;
 
-use alloc::vec::Vec;
-use core::alloc::Allocator;
 use core::fmt;
 
 use cbor::{Reader, Writer};
 
+use crate::sink::Bytes;
 use crate::{CodeId, Slot, Thread, Tier, Txn};
 
 /// The version of the schema of every body. A reader of another refuses the message by name
@@ -161,7 +160,7 @@ pub struct StaticDef<'a> {
 /// What a list of a message holds: an item written and read as one CBOR item, which may
 /// borrow from the frame it is read out of.
 pub trait Listed<'a>: Copy + PartialEq + fmt::Debug {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>);
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>);
     fn read(from: &mut Reader<'a>) -> Result<Self, WireError>;
 }
 
@@ -204,7 +203,7 @@ impl<'a, T: Listed<'a>> List<'a, T> {
         }
     }
 
-    pub(crate) fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    pub(crate) fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.array(self.len());
         for item in self.iter() {
             item.write(to);
@@ -257,7 +256,7 @@ impl<'a, T: Listed<'a>> Iterator for ListIter<'a, T> {
 }
 
 impl Listed<'_> for Slot {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.uint(u64::from(self.0));
     }
 
@@ -267,7 +266,7 @@ impl Listed<'_> for Slot {
 }
 
 impl Listed<'_> for u32 {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.uint(u64::from(*self));
     }
 
@@ -277,7 +276,7 @@ impl Listed<'_> for u32 {
 }
 
 impl<'a> Listed<'a> for StaticDef<'a> {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.map(3);
         to.text("refs");
         self.refs.write(to);
@@ -300,7 +299,7 @@ impl<'a> Listed<'a> for StaticDef<'a> {
 }
 
 impl<'a> Listed<'a> for Bind<'a> {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.map(7);
         to.text("len");
         to.uint(self.len);
@@ -422,7 +421,7 @@ pub enum Tell<'a> {
 impl<'a> Ask<'a> {
     /// Writes the message as one frame onto the end of `out`. A message too long for a frame
     /// leaves `out` as it was.
-    pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+    pub fn encode<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
         frame(id, out, |to| match *self {
             Ask::Hello { program, pid, arch, os, page, holds, running } => {
                 // The keys in the order of their encodings: by length, then by bytes.
@@ -611,7 +610,7 @@ impl<'a> Ask<'a> {
 impl<'a> Tell<'a> {
     /// Writes the message as one frame onto the end of `out`. A message too long for a frame
     /// leaves `out` as it was.
-    pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+    pub fn encode<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
         frame(id, out, |to| match *self {
             Tell::Welcome { slots } => {
                 variant(to, "Welcome", 1);
@@ -784,10 +783,10 @@ pub fn split(bytes: &[u8]) -> Result<Option<(&[u8], usize)>, WireError> {
 
 /// One frame onto the end of `out`: the length, then `{id, body, schema}` with `body` writing
 /// the body.
-fn frame<A: Allocator>(
+fn frame<O: Bytes>(
     id: u64,
-    out: &mut Vec<u8, A>,
-    body: impl FnOnce(&mut Writer<'_, A>),
+    out: &mut O,
+    body: impl FnOnce(&mut Writer<'_, O>),
 ) -> Result<(), WireError> {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
@@ -809,7 +808,7 @@ fn frame<A: Allocator>(
 }
 
 /// A body's head: the map of one variant, its name, and the map of its `fields` fields.
-fn variant<A: Allocator>(to: &mut Writer<'_, A>, name: &str, fields: usize) {
+fn variant<O: Bytes>(to: &mut Writer<'_, O>, name: &str, fields: usize) {
     to.map(1);
     to.text(name);
     to.map(fields);
