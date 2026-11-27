@@ -4,10 +4,129 @@
 //! that Chrome has not written into the preferences yet (their id is Chrome's id for the path, [`unpacked_id`]).
 //!
 //! Chrome's own component extensions (location 5 and 10: the PDF viewer and the like) are not listed.
+//!
+//! Sans IO: every file is read through the [`Disk`] the caller hands in (disk.rs is the process's, a table in the
+//! tests), and paths are bytes joined with `/`. JSON objects are walked in their keys' sorted order, as serde_json's
+//! `BTreeMap` map walked them.
+#![blaze::sans_io]
+
+use core::alloc::Allocator;
+
+use blaze_data::{Map, Value};
+use blaze_json::{Duplicates, Limits};
+use blaze_own::{BTreeMap, String, Vec};
+use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_proto::browser::Extension;
-use serde_json::{Map, Value};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+
+/// What the listing reads files through: the caller's file system.
+pub trait Disk<A: Allocator> {
+    /// A failure of the file system, naming the path.
+    type Error: Show;
+    /// The bytes of the file at `path`, or `None` when nothing is there.
+    fn read(&mut self, path: &[u8], alloc: A) -> Result<Option<Vec<u8, A>>, Self::Error>;
+    /// The names in directory `dir`, or `None` when nothing is there.
+    fn names(&mut self, dir: &[u8], alloc: A) -> Result<Option<Vec<Vec<u8, A>, A>>, Self::Error>;
+    /// Whether a plain file is at `path`.
+    fn is_file(&mut self, path: &[u8]) -> bool;
+    /// `path` absolute, every link resolved.
+    fn canonical(&mut self, path: &[u8], alloc: A) -> Result<Vec<u8, A>, Self::Error>;
+}
+
+/// JSON files of a profile are read under the shipped bounds, a later duplicate key winning as serde_json's did.
+const LIMITS: Limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+
+/// Why the extensions cannot be listed, naming the file or extension.
+pub enum ListError<A: Allocator, E> {
+    Disk(E),
+    NotJson { path: Vec<u8, A>, error: blaze_json::Error },
+    NotObject { path: Vec<u8, A> },
+    NoDefaultLocale { root: Vec<u8, A>, text: String<A> },
+    NoMessages { root: Vec<u8, A>, text: String<A>, path: Vec<u8, A> },
+    NoMessage { path: Vec<u8, A>, root: Vec<u8, A>, text: String<A> },
+    NoName { id: String<A>, root: Vec<u8, A> },
+    NoVersion { id: String<A>, root: Vec<u8, A> },
+    NoManifest { id: String<A>, source: &'static str, prefs: Vec<u8, A>, root: Vec<u8, A> },
+    WentAway { path: Vec<u8, A> },
+}
+
+/// A path's bytes as text, each byte that is not UTF-8 shown as U+FFFD (as `Path::display` showed it).
+pub struct Lossy<'p>(pub &'p [u8]);
+
+impl Show for Lossy<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        for chunk in self.0.utf8_chunks() {
+            out.str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                out.char(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+}
+
+impl<A: Allocator, E: Show> Show for ListError<A, E> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::Disk(e) => out.show(e),
+            Self::NotJson { path, error } => out.show(&Lossy(path)).str(" is not a JSON object: ").put_display(error),
+            Self::NotObject { path } => out.show(&Lossy(path)).str(" is not a JSON object"),
+            Self::NoDefaultLocale { root, text } => {
+                out.str("the extension at ").show(&Lossy(root)).str(" names its ").str(text).str(" but has no default_locale")
+            }
+            Self::NoMessages { root, text, path } => out
+                .str("the extension at ")
+                .show(&Lossy(root))
+                .str(" names ")
+                .str(text)
+                .str(" but ")
+                .show(&Lossy(path))
+                .str(" is not there"),
+            Self::NoMessage { path, root, text } => {
+                let key = text.strip_prefix("__MSG_").and_then(|t| t.strip_suffix("__")).unwrap_or(text);
+                out.show(&Lossy(path))
+                    .str(" has no message ")
+                    .str(key)
+                    .str(" (the extension at ")
+                    .show(&Lossy(root))
+                    .str(" names ")
+                    .str(text)
+                    .str(")")
+            }
+            Self::NoName { id, root } => out.str("the manifest of extension ").str(id).str(" at ").show(&Lossy(root)).str(" has no name"),
+            Self::NoVersion { id, root } => {
+                out.str("the manifest of extension ").str(id).str(" at ").show(&Lossy(root)).str(" has no version")
+            }
+            Self::NoManifest { id, source, prefs, root } => out
+                .str("extension ")
+                .str(id)
+                .str(" (")
+                .str(source)
+                .str(" in ")
+                .show(&Lossy(prefs))
+                .str(") has no manifest.json at ")
+                .show(&Lossy(root)),
+            Self::WentAway { path } => out.show(&Lossy(path)).str(" went away while listing extensions"),
+        };
+    }
+}
+
+/// `base/name`.
+fn join<A: Allocator + Clone>(base: &[u8], name: &[u8], alloc: A) -> Vec<u8, A> {
+    let mut p = Vec::with_capacity_in(base.len() + 1 + name.len(), alloc);
+    p.extend_from_slice(base);
+    p.push(b'/');
+    p.extend_from_slice(name);
+    p
+}
+
+fn bytes<A: Allocator>(b: &[u8], alloc: A) -> Vec<u8, A> {
+    let mut v = Vec::with_capacity_in(b.len(), alloc);
+    v.extend_from_slice(b);
+    v
+}
+
+fn text<A: Allocator>(s: &str, alloc: A) -> String<A> {
+    String::from_str_in(s, alloc)
+}
 
 /// Chrome's `ManifestLocation` values that mean the Web Store or another packed install, and an unpacked load.
 fn source(location: i64) -> Option<&'static str> {
@@ -18,74 +137,88 @@ fn source(location: i64) -> Option<&'static str> {
     }
 }
 
-/// The unpacked extension directories under `dir/extensions/`.
+/// The unpacked extension directories under `dir/extensions/`, absolute and sorted.
 ///
 /// # Errors
-/// A directory that exists but cannot be read, naming it.
-pub fn unpacked_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let root = dir.join("extensions");
-    let rd = match std::fs::read_dir(&root) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()), // alloc: none there
-        Err(e) => return Err(format!("reading the unpacked extensions directory {}: {e}", root.display())),
-    };
-    let mut out = Vec::new(); // alloc: the directories, once at start or per listing
-    for entry in rd {
-        let entry = entry.map_err(|e| format!("reading {}: {e}", root.display()))?;
-        let p = entry.path();
-        if p.join("manifest.json").is_file() {
-            let abs = std::fs::canonicalize(&p).map_err(|e| format!("resolving the unpacked extension {}: {e}", p.display()))?;
-            out.push(abs);
+/// A directory that exists but cannot be read, or an entry that cannot be resolved, naming it.
+pub fn unpacked_dirs<A: Allocator + Clone, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<Vec<Vec<u8, A>, A>, ListError<A, D::Error>> {
+    let root = join(dir, b"extensions", alloc.clone());
+    let mut out = Vec::new_in(alloc.clone());
+    let Some(names) = disk.names(&root, alloc.clone()).map_err(ListError::Disk)? else { return Ok(out) };
+    for name in names.iter() {
+        let p = join(&root, name, alloc.clone());
+        if disk.is_file(&join(&p, b"manifest.json", alloc.clone())) {
+            out.push(disk.canonical(&p, alloc.clone()).map_err(ListError::Disk)?);
         }
     }
-    out.sort();
+    out.sort_unstable();
     Ok(out)
 }
 
-fn read_json(path: &Path) -> Result<Option<Map<String, Value>>, String> {
-    match std::fs::read(path) {
-        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| format!("{} is not a JSON object: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("reading {}: {e}", path.display())),
-    }
+fn read_json<A: Allocator + Clone, D: Disk<A>>(disk: &mut D, path: &[u8], alloc: A) -> Result<Option<Map<A>>, ListError<A, D::Error>> {
+    let Some(b) = disk.read(path, alloc.clone()).map_err(ListError::Disk)? else { return Ok(None) };
+    let v = blaze_json::read_in(&b, LIMITS, alloc.clone()).map_err(|error| ListError::NotJson { path: bytes(path, alloc.clone()), error })?;
+    v.into_map().map(Some).ok_or_else(|| ListError::NotObject { path: bytes(path, alloc) })
 }
 
 /// `__MSG_name__` resolved through the extension's `_locales/<default_locale>/messages.json`, as Chrome shows it.
-fn localized(text: &str, root: &Path, manifest: &Map<String, Value>) -> Result<String, String> {
-    let Some(key) = text.strip_prefix("__MSG_").and_then(|t| t.strip_suffix("__")) else { return Ok(text.to_owned()) }; // alloc: the name, once per extension
+fn localized<A: Allocator + Clone, D: Disk<A>>(disk: &mut D, name: &str, root: &[u8], manifest: &Map<A>, alloc: A) -> Result<String<A>, ListError<A, D::Error>> {
+    let Some(key) = name.strip_prefix("__MSG_").and_then(|t| t.strip_suffix("__")) else { return Ok(text(name, alloc)) };
     let Some(locale) = manifest.get("default_locale").and_then(Value::as_str) else {
-        return Err(format!("the extension at {} names its {text} but has no default_locale", root.display()));
+        return Err(ListError::NoDefaultLocale { root: bytes(root, alloc.clone()), text: text(name, alloc) });
     };
-    let path = root.join("_locales").join(locale).join("messages.json");
-    let messages = read_json(&path)?.ok_or_else(|| format!("the extension at {} names {text} but {} is not there", root.display(), path.display()))?;
-    let found = messages.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v.get("message")).and_then(Value::as_str);
-    found.map(str::to_owned).ok_or_else(|| format!("{} has no message {key} (the extension at {} names {text})", path.display(), root.display()))
+    let path = join(&join(&join(root, b"_locales", alloc.clone()), locale.as_bytes(), alloc.clone()), b"messages.json", alloc.clone());
+    let Some(messages) = read_json(disk, &path, alloc.clone())? else {
+        return Err(ListError::NoMessages { root: bytes(root, alloc.clone()), text: text(name, alloc), path });
+    };
+    let found = messages.sorted().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, v)| v.get("message")).and_then(Value::as_str);
+    match found {
+        Some(m) => Ok(text(m, alloc)),
+        None => Err(ListError::NoMessage { path, root: bytes(root, alloc.clone()), text: text(name, alloc) }),
+    }
 }
 
-fn popup(manifest: &Map<String, Value>) -> Option<String> {
-    ["action", "browser_action"].iter().find_map(|k| manifest.get(*k)?.get("default_popup")?.as_str()).filter(|s| !s.is_empty()).map(str::to_owned)
+fn popup<A: Allocator + Clone>(manifest: &Map<A>, alloc: A) -> Option<String<A>> {
+    ["action", "browser_action"]
+        .iter()
+        .find_map(|k| manifest.get(k)?.get("default_popup")?.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| text(s, alloc))
 }
 
-fn from_manifest(id: String, root: &Path, manifest: &Map<String, Value>, enabled: bool, source: &str) -> Result<Extension, String> {
-    let name = manifest.get("name").and_then(Value::as_str).ok_or_else(|| format!("the manifest of extension {id} at {} has no name", root.display()))?;
-    let version = manifest.get("version").and_then(Value::as_str).ok_or_else(|| format!("the manifest of extension {id} at {} has no version", root.display()))?;
+fn from_manifest<A: Allocator + Clone, D: Disk<A>>(
+    disk: &mut D,
+    id: String<A>,
+    root: &[u8],
+    manifest: &Map<A>,
+    enabled: bool,
+    source: &'static str,
+    alloc: A,
+) -> Result<Extension<A>, ListError<A, D::Error>> {
+    let Some(name) = manifest.get("name").and_then(Value::as_str) else { return Err(ListError::NoName { id, root: bytes(root, alloc) }) };
+    let Some(version) = manifest.get("version").and_then(Value::as_str) else {
+        return Err(ListError::NoVersion { id, root: bytes(root, alloc) });
+    };
+    let mut path = String::new_in(alloc.clone());
+    Lossy(root).show(&mut path);
     Ok(Extension {
-        name: localized(name, root, manifest)?,
-        version: version.to_owned(), // alloc: the version
+        name: localized(disk, name, root, manifest, alloc.clone())?,
+        version: text(version, alloc.clone()),
         enabled,
-        popup: popup(manifest),
-        source: source.to_owned(), // alloc: the source word
-        path: root.display().to_string(),
+        popup: popup(manifest, alloc.clone()),
+        source: text(source, alloc),
+        path,
         id,
     })
 }
 
 /// Whether a preferences entry is enabled: `disable_reasons` empty or 0, and `state` (older profiles) not 0.
-fn enabled(entry: &Map<String, Value>) -> bool {
+fn enabled<A: Allocator>(entry: &Map<A>) -> bool {
     let reasons_clear = match entry.get("disable_reasons") {
         None | Some(Value::Null) => true,
-        Some(Value::Array(a)) => a.is_empty(),
-        Some(Value::Number(n)) => n.as_i64() == Some(0),
+        Some(Value::List(a)) => a.is_empty(),
+        Some(Value::Int(n)) => n.as_i64() == Some(0),
+        Some(Value::Float(f)) => *f == 0.0,
         Some(_) => false,
     };
     reasons_clear && entry.get("state").and_then(Value::as_i64) != Some(0)
@@ -95,152 +228,158 @@ fn enabled(entry: &Map<String, Value>) -> bool {
 ///
 /// # Errors
 /// A preferences file or manifest that cannot be read or parsed, naming it.
-pub fn list(dir: &Path) -> Result<Vec<Extension>, String> {
-    let default = dir.join("profile").join("Default");
-    let mut by_id: BTreeMap<String, Extension> = BTreeMap::new();
+pub fn list<A: Allocator + Clone, D: Disk<A>>(disk: &mut D, dir: &[u8], alloc: A) -> Result<Vec<Extension<A>, A>, ListError<A, D::Error>> {
+    let default = join(&join(dir, b"profile", alloc.clone()), b"Default", alloc.clone());
+    let mut by_id: BTreeMap<String<A>, Extension<A>, A> = BTreeMap::new_in(alloc.clone());
     for file in ["Preferences", "Secure Preferences"] {
-        let path = default.join(file);
-        let Some(prefs) = read_json(&path)? else { continue };
-        let Some(settings) = prefs.get("extensions").and_then(|e| e.get("settings")).and_then(Value::as_object) else { continue };
-        for (id, entry) in settings {
-            let Some(entry) = entry.as_object() else { continue };
+        let path = join(&default, file.as_bytes(), alloc.clone());
+        let Some(prefs) = read_json(disk, &path, alloc.clone())? else { continue };
+        let Some(settings) = prefs.get("extensions").and_then(|e| e.get("settings")).and_then(Value::as_map) else { continue };
+        for (id, entry) in settings.sorted() {
+            let Some(entry) = entry.as_map() else { continue };
             let Some(src) = entry.get("location").and_then(Value::as_i64).and_then(source) else { continue };
             let Some(rel) = entry.get("path").and_then(Value::as_str) else { continue };
-            let root = if Path::new(rel).is_absolute() { PathBuf::from(rel) } else { default.join("Extensions").join(rel) };
-            let manifest = match entry.get("manifest").and_then(Value::as_object) {
-                Some(m) => m.clone(),
-                None => read_json(&root.join("manifest.json"))?
-                    .ok_or_else(|| format!("extension {id} ({} in {}) has no manifest.json at {}", src, path.display(), root.display()))?,
+            let root = if rel.starts_with('/') {
+                bytes(rel.as_bytes(), alloc.clone())
+            } else {
+                join(&join(&default, b"Extensions", alloc.clone()), rel.as_bytes(), alloc.clone())
             };
-            let ext = from_manifest(id.clone(), &root, &manifest, enabled(entry), src)?;
-            by_id.insert(id.clone(), ext);
+            let read;
+            let manifest = match entry.get("manifest").and_then(Value::as_map) {
+                Some(m) => m,
+                None => {
+                    read = read_json(disk, &join(&root, b"manifest.json", alloc.clone()), alloc.clone())?.ok_or_else(|| ListError::NoManifest {
+                        id: text(id, alloc.clone()),
+                        source: src,
+                        prefs: bytes(&path, alloc.clone()),
+                        root: bytes(&root, alloc.clone()),
+                    })?;
+                    &read
+                }
+            };
+            let ext = from_manifest(disk, text(id, alloc.clone()), &root, manifest, enabled(entry), src, alloc.clone())?;
+            by_id.insert(text(id, alloc.clone()), ext);
         }
     }
-    for root in unpacked_dirs(dir)? {
-        let id = unpacked_id(&root);
+    for root in unpacked_dirs(disk, dir, alloc.clone())?.iter() {
+        let id = unpacked_id(root, alloc.clone());
         if by_id.contains_key(&id) {
             continue;
         }
-        let mpath = root.join("manifest.json");
-        let manifest = read_json(&mpath)?.ok_or_else(|| format!("{} went away while listing extensions", mpath.display()))?;
-        by_id.insert(id.clone(), from_manifest(id, &root, &manifest, true, "unpacked")?);
+        let mpath = join(root, b"manifest.json", alloc.clone());
+        let Some(manifest) = read_json(disk, &mpath, alloc.clone())? else { return Err(ListError::WentAway { path: mpath }) };
+        let key = id.clone_in(alloc.clone());
+        by_id.insert(key, from_manifest(disk, id, root, &manifest, true, "unpacked", alloc.clone())?);
     }
-    Ok(by_id.into_values().collect())
+    let mut out = Vec::with_capacity_in(by_id.len(), alloc);
+    out.extend(by_id.into_iter().map(|(_, e)| e));
+    Ok(out)
 }
 
 /// Chrome's id for an unpacked extension at absolute path `path` (crx_file::id_util::GenerateIdForPath): the SHA-256
 /// of the path's bytes, its first 16 bytes in hex, each hex digit 0-f written a-p.
 #[must_use]
-pub fn unpacked_id(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let h = sha256(path.as_os_str().as_bytes());
-    h[..16].iter().flat_map(|b| [b >> 4, b & 0xf]).map(|n| char::from(b'a' + n)).collect()
-}
-
-/// SHA-256 (FIPS 180-4), for [`unpacked_id`] only.
-fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let mut msg = data.to_vec(); // alloc: one path's bytes, padded
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+pub fn unpacked_id<A: Allocator>(path: &[u8], alloc: A) -> String<A> {
+    let h = blaze_sha256::digest(path);
+    let mut id = String::with_capacity_in(32, alloc);
+    for n in h[..16].iter().flat_map(|b| [b >> 4, b & 0xf]) {
+        id.push(char::from(b'a' + n));
     }
-    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, c) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let chv = (e & f) ^ (!e & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(chv).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, x) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&x.to_be_bytes());
-    }
-    out
+    id
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::testing::TestHeap;
 
-    fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
+    /// The files of a test, by path; a directory is every path under it.
+    struct Table {
+        files: BTreeMap<Vec<u8, TestHeap>, Vec<u8, TestHeap>, TestHeap>,
     }
 
-    #[test]
-    fn sha256_vectors() {
-        assert_eq!(hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert_eq!(
-            hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
+    struct Never;
+    impl Show for Never {
+        fn show<P: Put + ?Sized>(&self, _: &mut P) {}
+    }
+
+    impl Table {
+        fn new() -> Self {
+            Self { files: BTreeMap::new_in(TestHeap) }
+        }
+        fn put(&mut self, path: &str, body: &str) {
+            self.files.insert(bytes(path.as_bytes(), TestHeap), bytes(body.as_bytes(), TestHeap));
+        }
+    }
+
+    impl Disk<TestHeap> for Table {
+        type Error = Never;
+        fn read(&mut self, path: &[u8], alloc: TestHeap) -> Result<Option<Vec<u8, TestHeap>>, Never> {
+            Ok(self.files.get(path).map(|b| bytes(b, alloc)))
+        }
+        fn names(&mut self, dir: &[u8], alloc: TestHeap) -> Result<Option<Vec<Vec<u8, TestHeap>, TestHeap>>, Never> {
+            let mut out: Vec<Vec<u8, TestHeap>, TestHeap> = Vec::new_in(alloc);
+            for (p, _) in self.files.iter() {
+                let Some(rest) = p.strip_prefix(dir).and_then(|r| r.strip_prefix(b"/")) else { continue };
+                let name = rest.split(|c| *c == b'/').next().unwrap_or(rest);
+                if !out.iter().any(|n| &n[..] == name) {
+                    out.push(bytes(name, alloc));
+                }
+            }
+            Ok(if out.is_empty() { None } else { Some(out) })
+        }
+        fn is_file(&mut self, path: &[u8]) -> bool {
+            self.files.contains_key(path)
+        }
+        fn canonical(&mut self, path: &[u8], alloc: TestHeap) -> Result<Vec<u8, TestHeap>, Never> {
+            Ok(bytes(path, alloc))
+        }
     }
 
     #[test]
     fn ids_are_32_letters_a_to_p() {
-        let id = unpacked_id(Path::new("/Users/a/.harness/browser/extensions/x"));
+        let id = unpacked_id(b"/Users/a/.harness/browser/extensions/x", TestHeap);
         assert_eq!(id.len(), 32);
         assert!(id.bytes().all(|c| (b'a'..=b'p').contains(&c)));
-        assert_ne!(id, unpacked_id(Path::new("/Users/a/.harness/browser/extensions/y")));
+        assert_ne!(id, unpacked_id(b"/Users/a/.harness/browser/extensions/y", TestHeap));
+    }
+
+    /// The id of the empty path is SHA-256("")'s first half, e3b0c442..., in letters: the hand-written hash this
+    /// replaced gave the same.
+    #[test]
+    fn the_id_is_the_sha256_in_letters() {
+        assert_eq!(unpacked_id(b"", TestHeap).as_str(), "odlameecjipmbmbejkplpemijjgpljce");
     }
 
     #[test]
     fn lists_preferences_and_unpacked() {
-        let dir = std::env::temp_dir().join(format!("harness-browser-ext-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = dir.join("profile/Default/Extensions/abc/1.0");
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("manifest.json"), r#"{"name":"Store One","version":"1.0","action":{"default_popup":"p.html"}}"#).unwrap();
-        std::fs::write(
-            dir.join("profile/Default/Secure Preferences"),
+        let mut t = Table::new();
+        t.put("/d/profile/Default/Extensions/abc/1.0/manifest.json", r#"{"name":"Store One","version":"1.0","action":{"default_popup":"p.html"}}"#);
+        t.put(
+            "/d/profile/Default/Secure Preferences",
             r#"{"extensions":{"settings":{"abc":{"location":1,"path":"abc/1.0","disable_reasons":[]},"pdf":{"location":5,"path":"/x"}}}}"#,
-        )
-        .unwrap();
-        let un = dir.join("extensions/mine");
-        std::fs::create_dir_all(un.join("_locales/en")).unwrap();
-        std::fs::write(un.join("manifest.json"), r#"{"name":"__MSG_n__","version":"2","default_locale":"en"}"#).unwrap();
-        std::fs::write(un.join("_locales/en/messages.json"), r#"{"N":{"message":"Mine"}}"#).unwrap();
-        let l = list(&dir).unwrap();
-        assert_eq!(l.len(), 2, "{l:?}");
+        );
+        t.put("/d/extensions/mine/manifest.json", r#"{"name":"__MSG_n__","version":"2","default_locale":"en"}"#);
+        t.put("/d/extensions/mine/_locales/en/messages.json", r#"{"N":{"message":"Mine"}}"#);
+        let Ok(l) = list(&mut t, b"/d", TestHeap) else { panic!("the listing fails") };
+        assert_eq!(l.len(), 2);
         let s = l.iter().find(|e| e.id == "abc").unwrap();
-        assert_eq!((s.name.as_str(), s.popup.as_deref(), s.source.as_str(), s.enabled), ("Store One", Some("p.html"), "store", true));
+        assert_eq!(
+            (s.name.as_str(), s.popup.as_ref().map(|p| p.as_str()), s.source.as_str(), s.enabled, s.path.as_str()),
+            ("Store One", Some("p.html"), "store", true, "/d/profile/Default/Extensions/abc/1.0")
+        );
         let u = l.iter().find(|e| e.source == "unpacked").unwrap();
         assert_eq!(u.name, "Mine");
-        assert_eq!(u.id, unpacked_id(&std::fs::canonicalize(&un).unwrap()));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(u.id, unpacked_id(b"/d/extensions/mine", TestHeap));
+    }
+
+    #[test]
+    fn a_missing_message_is_refused_naming_it() {
+        let mut t = Table::new();
+        t.put("/d/extensions/mine/manifest.json", r#"{"name":"__MSG_n__","version":"2","default_locale":"en"}"#);
+        t.put("/d/extensions/mine/_locales/en/messages.json", r#"{"other":{"message":"x"}}"#);
+        let Err(e) = list(&mut t, b"/d", TestHeap) else { panic!("the listing passes") };
+        let text = blaze_text::text_in(TestHeap, |out| out.show(&e));
+        assert!(text.contains("has no message n"), "{text}");
     }
 }
