@@ -198,7 +198,6 @@ explicit_outlives_requirements = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(bootstrap)',
-    "cfg(no_async_drops)",
 ] }
 unused_extern_crates = "warn"
 unused_lifetimes = "warn"
