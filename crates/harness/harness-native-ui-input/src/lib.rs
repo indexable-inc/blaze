@@ -15,9 +15,15 @@
 //!
 //! The state is the per-frame hit list shared by the systems, rebuilt every frame, the topmost hit and the shape a press
 //! holds; everything else is in the world.
+//!
+//! A driver over the flecs C API (its systems are flecs callbacks). The two `Rc`s below are std's and stay until the
+//! module entry hands the module an allocator (`harness_native_api::module!`'s `install(world)` takes none): the hit list
+//! is shared by two system closures flecs owns, so it needs a shared owner made in a heap the host grants.
 use core::cell::Cell;
 use core::cell::RefCell;
 use std::rc::Rc;
+
+use blaze_own::{Alloc, Vec as OwnVec};
 
 use harness_native_flecs::prelude::*;
 use harness_native_api::APP;
@@ -147,7 +153,7 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
     let axes = [ScrollAxis::Y, ScrollAxis::X];
     let geom = |a: ScrollAxis| scroller_axis(&c, laid, ext, at, st.wide(a), a);
     // What is on top is this scroll or inside it (or nothing), and the pointer is inside every clip around it.
-    let ours = top.is_none_or(|t| std::iter::successors(Some(w.entity_from_id(t)), |n| n.parent()).any(|n| n.id() == e.id()));
+    let ours = top.is_none_or(|t| core::iter::successors(Some(w.entity_from_id(t)), |n| n.parent()).any(|n| n.id() == e.id()));
     let seen = clipped(e, l);
     g.near = 0;
     if ours && seen.contains(p.x, p.y) {
@@ -330,7 +336,23 @@ fn release(app: EntityView<'_>, now: Option<u64>, pressed: Option<u64>) {
     app.remove((Pressed::id(), flecs::Wildcard::ID));
 }
 
-/// End the host's frame: the one-frame `Activated` tags come off, and the pointer's went-down and went-up are spent.
+/// End the host's frame: the one-frame `Activated` tags come off, and the pointer's went-down and went-up are spent. The
+/// ids are gathered in `alloc` (a frame's scratch) before any is removed, since removing one moves it out of the table
+/// the query walks.
+pub fn end_frame_in(world: WorldRef<'_>, alloc: Alloc<'_>) {
+    let mut done = OwnVec::new_in(alloc);
+    world.new_query::<&Activated>().each_entity(|e, _| done.push(*e.id()));
+    for &id in done.iter() {
+        let e = world.entity_from_id(id);
+        if e.is_alive() {
+            e.remove(Activated::id());
+        }
+    }
+    spend_pointer(world);
+}
+
+/// [`end_frame_in`] on std's heap: kept for harness-native's frame (`harness-native/src/app.rs`), which has no allocator
+/// to hand yet; delete it when that caller passes one.
 pub fn end_frame(world: WorldRef<'_>) {
     let mut done = Vec::new();
     world.new_query::<&Activated>().each_entity(|e, _| done.push(*e.id()));
@@ -340,30 +362,48 @@ pub fn end_frame(world: WorldRef<'_>) {
             e.remove(Activated::id());
         }
     }
+    spend_pointer(world);
+}
+
+/// The pointer's went-down and went-up, spent at the end of a frame.
+fn spend_pointer(world: WorldRef<'_>) {
     if let Some(p) = world.try_get::<&PointerState>(|p| *p).filter(|p| p.went_down || p.went_up) {
         world.set(PointerState { went_down: false, went_up: false, ..p });
     }
 }
 
-/// Move keyboard focus to the next (or previous) Focusable, wrapping. Order is entity creation order, which is the order
-/// a script declares them in.
+/// Move keyboard focus to the next (or previous) Focusable, wrapping. Order is entity creation order (ids ascending), which
+/// is the order a script declares them in. One walk, nothing allocated: the next is the least id above the focused one
+/// (the least of all past the end), the previous the greatest below it (the greatest of all before the start); with
+/// nothing focused, or a focus that is not a Focusable node, forward takes the first and back the last.
 pub fn cycle_focus(world: WorldRef<'_>, forward: bool) {
-    let mut order = Vec::new();
-    world.new_query::<(&Node, &Focusable)>().each_entity(|e, _| order.push(*e.id()));
-    if order.is_empty() {
-        return;
-    }
-    order.sort_unstable();
     let app = world.lookup(APP);
-    let at = app.target(Focused::id(), 0).and_then(|f| order.iter().position(|&i| i == *f.id()));
-    let n = order.len();
-    let next = match (at, forward) {
-        (None, true) => 0,
-        (None, false) => n - 1,
-        (Some(i), true) => (i + 1) % n,
-        (Some(i), false) => (i + n - 1) % n,
+    let focused = app.target(Focused::id(), 0).map(|f| *f.id());
+    let (mut least, mut most) = (None::<u64>, None::<u64>);
+    let (mut above, mut below) = (None::<u64>, None::<u64>);
+    let mut member = false;
+    world.new_query::<(&Node, &Focusable)>().each_entity(|e, _| {
+        let id = *e.id();
+        least = Some(least.map_or(id, |l| l.min(id)));
+        most = Some(most.map_or(id, |m| m.max(id)));
+        if let Some(f) = focused {
+            member |= id == f;
+            if id > f {
+                above = Some(above.map_or(id, |a| a.min(id)));
+            }
+            if id < f {
+                below = Some(below.map_or(id, |b| b.max(id)));
+            }
+        }
+    });
+    let (Some(least), Some(most)) = (least, most) else { return };
+    let next = match (member, forward) {
+        (false, true) => least,
+        (false, false) => most,
+        (true, true) => above.unwrap_or(least),
+        (true, false) => below.unwrap_or(most),
     };
-    app.add((Focused::id(), order[next]));
+    app.add((Focused::id(), next));
 }
 
 harness_native_api::module!(
