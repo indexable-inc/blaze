@@ -10,10 +10,10 @@
 //! [`Host`]: crate::host::Host
 //! [`Host::procs`]: crate::host::Host::procs
 
-use alloc::vec::Vec;
 use core::fmt;
 
 use blaze_mem::Frame;
+use blaze_own::Vec;
 
 use crate::{
     Stopped,
