@@ -1,4 +1,4 @@
-//! A workspace's pinned native inputs (docs/v2/plan/design/native-inputs.md, D231): the root
+//! A workspace's pinned native inputs (docs/v2/plan/design/native-inputs.md, D232): the root
 //! manifest's `[workspace.metadata.blaze.native.<name>]` tables and the pin file each names,
 //! read strictly. A key the reader does not know is an error naming it, its path and the known
 //! keys (blaze-data's [`Cursor::fields`]); nothing is guessed or defaulted past what is written

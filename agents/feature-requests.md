@@ -250,3 +250,10 @@ Format for new entries:
 - **Kind**: `language` (rule 4)
 - **Friction / Bug**: built (uncompiled): `SeenRoot::Git`, `ScriptRoot::git`, `script_sandbox::fetched_tree` (a git dependency's script is served its commit's whole record at `/repo`, the package at `/repo/<dir>`), `blaze_fetch::submodule` (`.gitmodules` + gitlinks to `Unit::Git`s). Not built: the fetch stage does not fetch submodule commits yet, and no caller hands their records to `fetched_tree`, so flecs-c's `vendor/flecs/distr/flecs.c` is now in the tree but inside an unpopulated submodule (refused by name). The crate side still sees `/package` for a git crate, so a script's `cargo:rustc-env` naming its manifest dir is not under the crate's root. The native runner writes a `Tree::Mem` whole and takes the written root as the package folder (wrong for a git tree). A link in a fetched record is served as its target's text, never followed.
 - **Request**: pieces C2, C3, D1-D3 of `docs/v2/plan/design/git-dep-root.md`, each with its file and signature there.
+
+### 2026-11-27 — pinned native inputs (D232): no bzip2 or xz decoder, and an opt-out table nothing read
+
+- **Area**: `crates/blaze-fetch/src/native.rs` (`Format::of`), `crates/blaze-deflate` (siblings wanted), `crates/blaze-report/src/rules.rs`, root `Cargo.toml` `[workspace.metadata.blaze.sandbox]`
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: CEF ships only `.tar.bz2` and LLVM/clang ship `.tar.xz`; the tree decodes gzip and zstd only, so `cef` cannot be unpacked even with the reader, mount and pin written. Separately, `unsandboxed-build-scripts` and `build-script-link-dirs` sat in the root manifest and in three rule texts for weeks with no reader: a `[workspace.metadata.blaze.*]` key nothing reads is silently ignored.
+- **Request**: (1) a streaming, bounded bzip2 decoder crate and an xz/LZMA2 one beside blaze-deflate (native-inputs.md, Open 3). (2) The workspace-metadata reader refuses any `[workspace.metadata.blaze.*]` table or key no reader takes, naming it (the strict `Cursor::fields` check at the table's root, one place), so a dead opt-out fails the load instead of reading as a promise.
