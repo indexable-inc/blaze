@@ -17,16 +17,20 @@
 //! (first key 32, digest 32, entries u32, zero u32), newest run first. Last come the signer's
 //! key (32) and signature (64). Within a run, shards are disjoint and sorted: shard i holds
 //! the keys from its first key up to the next shard's.
+//!
+//! Everything owned is in the allocator `'a` its caller names; every check is noted in the
+//! caller's [`Ledger`].
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
+use blaze_own::{Alloc, Vec, format_in};
 
 use crate::{
     segment::{SegmentId, SegmentRef},
-    trust::{PublicKey, Refusal, Why, verify_sig},
+    trust::{Check, Ledger, PublicKey, Refusal, Why, verify_sig},
     wire::{Bounded, id_at, key_at, put_u32, put_u64, sig_at, u32_at, u64_at},
 };
 #[cfg(feature = "sign")]
@@ -70,7 +74,7 @@ pub struct Entry {
 impl Entry {
     /// The entry, or [`Why::OutsideSegment`] when `at..at + len` is not inside `segment`'s
     /// payloads (from its header to its index).
-    pub fn new(key: [u8; 32], value: ContentId, segment: SegmentRef, at: u64, len: u32) -> Result<Entry, Why> {
+    pub fn new(key: [u8; 32], value: ContentId, segment: SegmentRef, at: u64, len: u32) -> Result<Entry, Why<'static>> {
         let fits = at >= blaze_cas::plain::HEADER as u64 && at.checked_add(u64::from(len)).is_some_and(|end| end <= segment.index_at());
         if !fits {
             return Err(Why::OutsideSegment);
@@ -92,7 +96,7 @@ impl Entry {
         self.len
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    fn encode(&self, out: &mut Vec<u8, Alloc<'_>>) {
         out.extend_from_slice(&self.key);
         out.extend_from_slice(&self.value.0);
         out.extend_from_slice(&self.segment.digest().0.0);
@@ -103,7 +107,7 @@ impl Entry {
         put_u32(out, self.segment.count());
     }
 
-    fn decode(bytes: &[u8]) -> Result<Entry, Why> {
+    fn decode(bytes: &[u8]) -> Result<Entry, Why<'static>> {
         let segment = SegmentRef::new(SegmentId(id_at(bytes, 64)), u64_at(bytes, 96), u64_at(bytes, 104), u32_at(bytes, 124)).map_err(Why::Wire)?;
         Entry::new(key_at(bytes, 0), id_at(bytes, 32), segment, u64_at(bytes, 112), u32_at(bytes, 120))
     }
@@ -123,15 +127,16 @@ pub fn shard_len(count: u32) -> usize {
     head_len(count) + count as usize * ENTRY
 }
 
-/// A shard of `entries` (sorted, distinct, 1 to [`SHARD_MOST`]): its digest and its bytes.
-pub fn encode(namespace: Namespace, generation: u64, entries: &[Entry]) -> (ContentId, Vec<u8>) {
+/// A shard of `entries` (sorted, distinct, 1 to [`SHARD_MOST`]): its digest and its bytes, in
+/// `alloc`.
+pub fn encode<'a>(namespace: Namespace, generation: u64, entries: &[Entry], alloc: Alloc<'a>) -> (ContentId, Vec<u8, Alloc<'a>>) {
     assert!(!entries.is_empty() && entries.len() <= SHARD_MOST, "a shard holds 1 to {SHARD_MOST} entries");
     let blocks = blocks_of(entries.len());
-    let mut body = Vec::with_capacity(entries.len() * ENTRY);
+    let mut body = Vec::with_capacity_in(entries.len() * ENTRY, alloc);
     for entry in entries {
         entry.encode(&mut body);
     }
-    let mut out = Vec::with_capacity(HEAD + blocks * HEAD_BLOCK + body.len());
+    let mut out = Vec::with_capacity_in(HEAD + blocks * HEAD_BLOCK + body.len(), alloc);
     out.extend_from_slice(b"BLRS");
     put_u32(&mut out, 1);
     put_u64(&mut out, namespace.0);
@@ -149,20 +154,20 @@ pub fn encode(namespace: Namespace, generation: u64, entries: &[Entry]) -> (Cont
 
 /// A shard's head, checked against the digest the root names.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Head {
+pub struct Head<'a> {
     pub count: u32,
     /// Per block: its first key and its digest.
-    pub blocks: Vec<([u8; 32], ContentId)>,
+    pub blocks: Vec<([u8; 32], ContentId), Alloc<'a>>,
 }
 
-impl Head {
-    pub fn decode(object: &str, bytes: &[u8], shard: &ShardRef, namespace: Namespace) -> Result<Head, Refusal> {
-        let refuse = |why| Refusal::new(object, None, why);
+impl<'a> Head<'a> {
+    pub fn decode(object: &str, bytes: &[u8], shard: &ShardRef, namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Head<'a>, Refusal<'a>> {
+        let refuse = |why| Refusal::new(object, None, why, alloc);
         let want = head_len(shard.count);
         if bytes.len() != want {
             return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
         }
-        crate::trust::note(crate::trust::Check::Digest, shard.digest.0);
+        ledger.note(Check::Digest, shard.digest.0);
         if ContentId::of(SHARD_DOMAIN, bytes) != shard.digest {
             return Err(refuse(Why::Digest));
         }
@@ -172,7 +177,9 @@ impl Head {
         if u64_at(bytes, 8) != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));
         }
-        let blocks = (0..blocks_of(shard.count as usize)).map(|i| (key_at(bytes, HEAD + i * HEAD_BLOCK), id_at(bytes, HEAD + i * HEAD_BLOCK + 32))).collect();
+        let n = blocks_of(shard.count as usize);
+        let mut blocks = Vec::with_capacity_in(n, alloc);
+        blocks.extend((0..n).map(|i| (key_at(bytes, HEAD + i * HEAD_BLOCK), id_at(bytes, HEAD + i * HEAD_BLOCK + 32))));
         Ok(Head { count: shard.count, blocks })
     }
 
@@ -195,18 +202,18 @@ impl Head {
 
 /// The entries of block `i` of a shard, checked against its digest in the head: sorted, each
 /// inside its segment, the block's first key the head's.
-pub fn decode_block(object: &str, head: &Head, i: usize, bytes: &[u8]) -> Result<Vec<Entry>, Refusal> {
-    let refuse = |why| Refusal::new(object, None, why);
+pub fn decode_block<'a>(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Vec<Entry, Alloc<'a>>, Refusal<'a>> {
+    let refuse = |why| Refusal::new(object, None, why, alloc);
     let want = head.block_entries(i) * ENTRY;
     if bytes.len() != want {
         return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
     }
     let (first, digest) = head.blocks[i];
-    crate::trust::note(crate::trust::Check::Digest, digest.0);
+    ledger.note(Check::Digest, digest.0);
     if ContentId::of(BLOCK_DOMAIN, bytes) != digest {
         return Err(refuse(Why::Digest));
     }
-    let mut out = Vec::with_capacity(head.block_entries(i));
+    let mut out: Vec<Entry, Alloc<'a>> = Vec::with_capacity_in(head.block_entries(i), alloc);
     for chunk in bytes.chunks(ENTRY) {
         let entry = Entry::decode(chunk).map_err(refuse)?;
         if out.last().is_some_and(|it: &Entry| it.key >= entry.key) {
@@ -225,33 +232,41 @@ pub fn decode_block(object: &str, head: &Head, i: usize, bytes: &[u8]) -> Result
 /// The head and every block checked here are kept in `known` (blocks up to its bound), so this
 /// client does not check them again (decision 18): a push whose root lost re-merges from what
 /// it already holds.
-pub fn decode_whole(object: &str, bytes: &[u8], shard: &ShardRef, namespace: Namespace, known: &mut crate::find::Cache) -> Result<Vec<Entry>, Refusal> {
+pub fn decode_whole<'a>(
+    object: &str,
+    bytes: &[u8],
+    shard: &ShardRef,
+    namespace: Namespace,
+    known: &mut crate::find::Cache<'a>,
+    alloc: Alloc<'a>,
+    ledger: &Ledger<'_>,
+) -> Result<Vec<Entry, Alloc<'a>>, Refusal<'a>> {
     let len = shard_len(shard.count);
     if bytes.len() != len {
-        return Err(Refusal::new(object, None, Why::Length { len: bytes.len() as u64, wanted: len as u64 }));
+        return Err(Refusal::new(object, None, Why::Length { len: bytes.len() as u64, wanted: len as u64 }, alloc));
     }
     let hl = head_len(shard.count);
     let head = match known.head(&shard.digest) {
         Some(head) => head.clone(),
         None => {
-            let head = Head::decode(object, &bytes[..hl], shard, namespace)?;
+            let head = Head::decode(object, &bytes[..hl], shard, namespace, alloc, ledger)?;
             known.keep_head(shard.digest, head.clone());
             head
         }
     };
-    let mut out = Vec::with_capacity(shard.count as usize);
+    let mut out = Vec::with_capacity_in(shard.count as usize, alloc);
     for i in 0..head.blocks.len() {
         if let Some(entries) = known.block(&shard.digest, i) {
             out.extend_from_slice(entries);
             continue;
         }
         let (at, n) = head.block_range(i);
-        let entries = decode_block(object, &head, i, &bytes[at as usize..(at + n) as usize])?;
+        let entries = decode_block(object, &head, i, &bytes[at as usize..(at + n) as usize], alloc, ledger)?;
         out.extend_from_slice(&entries);
         known.keep_merged_block(shard.digest, i, entries);
     }
     if out.first().map(|it| it.key) != Some(shard.first) {
-        return Err(Refusal::new(object, None, Why::Malformed("a shard whose first key is not its root's")));
+        return Err(Refusal::new(object, None, Why::Malformed("a shard whose first key is not its root's"), alloc));
     }
     Ok(out)
 }
@@ -267,15 +282,15 @@ pub struct ShardRef {
 /// One run: shards disjoint and sorted by first key. Made only by [`Run::new`], which checks
 /// what a root's reader checks, so every run that exists can be read back.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Run {
+pub struct Run<'a> {
     pub generation: u64,
-    shards: Bounded<ShardRef, SHARDS_MOST>,
+    shards: Bounded<'a, ShardRef, SHARDS_MOST>,
 }
 
-impl Run {
+impl<'a> Run<'a> {
     /// The run, or why not: no shards or more than [`SHARDS_MOST`], a shard of no entries or of
     /// more than [`SHARD_MOST`], or shards not sorted by their first keys.
-    pub fn new(generation: u64, shards: Vec<ShardRef>) -> Result<Run, Why> {
+    pub fn new(generation: u64, shards: Vec<ShardRef, Alloc<'a>>) -> Result<Run<'a>, Why<'a>> {
         if shards.is_empty() {
             return Err(Why::Malformed("a run of no shards"));
         }
@@ -310,7 +325,7 @@ impl Run {
 
 /// A namespace's root for one toolchain.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Root {
+pub struct Root<'a> {
     pub namespace: Namespace,
     pub generation: u64,
     pub keys_serial: u64,
@@ -318,13 +333,13 @@ pub struct Root {
     pub previous: ContentId,
     /// Newest first. At most [`RUNS_MOST`] runs of at most [`SHARDS_MOST`] shards: within
     /// [`ROOT_MOST`] by construction.
-    pub runs: Bounded<Run, RUNS_MOST>,
+    pub runs: Bounded<'a, Run<'a>, RUNS_MOST>,
 }
 
-impl Root {
+impl<'a> Root<'a> {
     #[cfg(feature = "sign")]
-    pub fn encode(&self, signer: &Signer) -> Vec<u8> {
-        let mut out = Vec::with_capacity(80 + self.runs.iter().map(|it| 16 + it.shards.len() * 72).sum::<usize>() + 96);
+    pub fn encode<'o>(&self, signer: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+        let mut out = Vec::with_capacity_in(80 + self.runs.iter().map(|it| 16 + it.shards.len() * 72).sum::<usize>() + 96, alloc);
         out.extend_from_slice(b"BLRR");
         put_u32(&mut out, 1);
         put_u64(&mut out, self.namespace.0);
@@ -353,8 +368,8 @@ impl Root {
 
     /// The root in `bytes` and the key that signed it, its signature checked under that key
     /// (whether the key is trusted is the caller's, from the key list the root names).
-    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace) -> Result<(Root, PublicKey), Refusal> {
-        let refuse = |why| Refusal::new(object, None, why);
+    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Root<'a>, PublicKey), Refusal<'a>> {
+        let refuse = |why| Refusal::new(object, None, why, alloc);
         if bytes.len() as u64 > ROOT_MOST {
             return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: ROOT_MOST }));
         }
@@ -363,8 +378,8 @@ impl Root {
         }
         let body = bytes.len() - 64;
         let signer = PublicKey(key_at(bytes, body - 32));
-        if let Err(why) = verify_sig(&signer, ROOT_DOMAIN, &bytes[..body], &sig_at(bytes, body)) {
-            return Err(Refusal::new(object, Some(signer.to_string()), Why::Signature(why)));
+        if let Err(why) = verify_sig(&signer, ROOT_DOMAIN, &bytes[..body], &sig_at(bytes, body), ledger) {
+            return Err(Refusal::new(object, Some(format_in!(alloc, "{signer}")), Why::Signature(why), alloc));
         }
         if u64_at(bytes, 8) != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));
@@ -375,7 +390,7 @@ impl Root {
         }
         let end = body - 32;
         let mut at = 80;
-        let mut runs = Vec::with_capacity(runs_n);
+        let mut runs = Vec::with_capacity_in(runs_n, alloc);
         for _ in 0..runs_n {
             if at + 16 > end {
                 return Err(refuse(Why::Malformed("a root cut short")));
@@ -386,7 +401,7 @@ impl Root {
             if n > (end - at) / 72 {
                 return Err(refuse(Why::Malformed("a run of more shards than the root holds")));
             }
-            let mut shards: Vec<ShardRef> = Vec::with_capacity(n);
+            let mut shards: Vec<ShardRef, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
             for _ in 0..n {
                 if u32_at(bytes, at + 68) != 0 {
                     return Err(refuse(Why::Malformed("a shard reference whose last four bytes are not zero")));
@@ -412,7 +427,7 @@ pub fn root_digest(bytes: &[u8]) -> ContentId {
 
 /// Whether the newest two runs are merged: while the newest is at least a quarter of the next
 /// (so a run is merged O(log n) times), or while there are more than [`RUNS_KEPT`].
-pub fn merge_next(runs: &[Run]) -> bool {
+pub fn merge_next(runs: &[Run<'_>]) -> bool {
     runs.len() >= 2 && (runs[0].entries() * 4 >= runs[1].entries() || runs.len() > RUNS_KEPT)
 }
 
