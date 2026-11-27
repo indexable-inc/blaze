@@ -4,6 +4,10 @@
 //! as the sidebar's tree and a chat's transcript do), and when the caret moves out of view (typing, arrows, a paste) the
 //! area glides on its `CaretScroll` spring until the caret's line shows `margin` points inside the view, wherever the
 //! caret is. Following the caret moves it quietly (`scroll_quietly`); a wheel shows its overlay scroller.
+//!
+//! Time is a value: [`FieldScroll::wheel_at`] and [`FieldScroll::step_at`] take `now` (nanoseconds on the host's monotonic
+//! clock). [`FieldScroll::wheel`] and [`FieldScroll::step`] read it from an `Instant` the scroll was made at, until their
+//! callers (harness-native's app.rs and library.rs) pass the frame's time; then they and the `Instant` go.
 use std::time::Instant;
 
 use harness_native_api::settle;
@@ -16,9 +20,10 @@ use harness_native_ui_node_api::Laid;
 /// One growing text area's scroll: its physics, the origin it shows, a glide to the caret, and where the caret's line was.
 pub struct FieldScroll {
     engine: Engine,
+    /// The old forms' clock: `now` for [`FieldScroll::wheel`] and [`FieldScroll::step`] (goes with them).
     clock: Instant,
-    /// When it last stepped (seconds on `clock`), for the glide's spring.
-    last: f64,
+    /// When it last stepped (seconds on the caller's clock), for the glide's spring; None before the first step.
+    last: Option<f64>,
     /// The origin shown (points down from the content's top; past 0 or the end while a rubber band holds).
     y: f32,
     /// Bumped for each origin it sets itself (a glide's step, a pull back inside): the engine takes it as a command.
@@ -34,7 +39,7 @@ impl Default for FieldScroll {
         Self {
             engine: Engine::new(config([0.0; 2], 0.0, 0.0, 0, 0.5), Mutation::None),
             clock: Instant::now(),
-            last: 0.0,
+            last: None,
             y: 0.0,
             rev: 0,
             glide: None,
@@ -76,12 +81,17 @@ impl FieldScroll {
     /// phases (`NSEventPhase` bits). It takes it only while the area has more words than it shows (else the wheel is the
     /// pane's); whether it did. A wheel lets go of a glide to the caret.
     pub fn wheel(&mut self, area: EntityView<'_>, delta: [f32; 2], precise: bool, phase: usize, momentum: usize) -> bool {
+        self.wheel_at(self.since_made(), area, delta, precise, phase, momentum)
+    }
+
+    /// [`FieldScroll::wheel`] at `now` (nanoseconds on the host's monotonic clock, the same clock every call of this scroll uses).
+    pub fn wheel_at(&mut self, now: u64, area: EntityView<'_>, delta: [f32; 2], precise: bool, phase: usize, momentum: usize) -> bool {
         let Some(l) = area.try_cloned::<&Laid>() else { return false };
         let content = area.try_cloned::<&ScrollExtent>().map_or(l.h, |x| x.h);
         if !overflows([l.w, l.h], [l.w, content], ScrollAxis::Y) {
             return false;
         }
-        let t = self.clock.elapsed().as_secs_f64();
+        let t = seconds(now);
         self.glide = None;
         self.engine.wheel(
             Input {
@@ -103,15 +113,29 @@ impl FieldScroll {
     /// # Panics
     /// When `area` has no `CaretScroll` (`ui.field.GrowingTextArea` gives it one): the area names itself.
     pub fn step(&mut self, area: EntityView<'_>, caret: Option<[f32; 2]>, points_per_pixel: f64) -> bool {
+        self.step_at(self.since_made(), area, caret, points_per_pixel)
+    }
+
+    /// The old forms' `now`: nanoseconds since this scroll was made.
+    fn since_made(&self) -> u64 {
+        u64::try_from(self.clock.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// [`FieldScroll::step`] at `now` (nanoseconds on the host's monotonic clock).
+    ///
+    /// # Panics
+    /// When `area` has no `CaretScroll`, as [`FieldScroll::step`].
+    pub fn step_at(&mut self, now: u64, area: EntityView<'_>, caret: Option<[f32; 2]>, points_per_pixel: f64) -> bool {
         let Some(l) = area.try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { return false };
         let look = area
             .try_cloned::<&CaretScroll>()
             .unwrap_or_else(|| panic!("text area {} has no CaretScroll (ui.field.GrowingTextArea sets it)", area.path()));
         let content = area.try_cloned::<&ScrollExtent>().map_or(l.h, |x| x.h);
         let max = (content - l.h).max(0.0);
-        let now = self.clock.elapsed().as_secs_f64();
-        let dt = (now - self.last).clamp(0.0, 0.1) as f32;
-        self.last = now;
+        let now = seconds(now);
+        // The first step has no last one: no time has passed for the glide (the old clock started at 0 with the scroll).
+        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1) as f32;
+        self.last = Some(now);
         // The scroll the last layout placed the words at: the caret's window place less it is a place in the content.
         let shown = area.try_cloned::<&ScrollState>().unwrap_or_default();
         let line = caret.map(|[top, foot]| [top - l.y + shown.y, foot - l.y + shown.y]);
@@ -162,6 +186,11 @@ impl FieldScroll {
         }
         self.engine.needs_frame() || self.glide.is_some()
     }
+}
+
+/// `now` nanoseconds as the physics' seconds.
+fn seconds(now: u64) -> f64 {
+    now as f64 / 1e9
 }
 
 #[cfg(test)]

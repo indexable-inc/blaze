@@ -135,13 +135,11 @@ impl<'a> View<'a> {
     /// Set the props of `template` (`hn.ObjRow`: the script template this row is an instance of) by name, SwiftUI's view
     /// inputs: the first call instantiates the template on this node, a later one re-runs only what reads a prop that
     /// changed. Nothing is written when the props are the ones written last. A prop the template lacks is a scene bug:
-    /// it panics in a debug build and is logged once otherwise.
+    /// it panics in a debug build and is logged once per refused set of props otherwise.
     pub fn props(self, template: &str, props: &[(&str, Prop<'_>)]) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        template.hash(&mut h);
-        props.hash(&mut h);
-        let h = h.finish();
+        use core::hash::BuildHasher;
+        // An in-process change test (the same props give the same hash in one run): blaze-hash's fixed-seed table hasher.
+        let h = blaze_hash::FixedState.hash_one((template, props));
         if self.0.try_cloned::<&PropsHash>().is_some_and(|p| p.h == h) {
             return self;
         }
@@ -152,8 +150,10 @@ impl<'a> View<'a> {
         };
         if let Err(e) = self.0.set_props(t.id(), props) {
             debug_assert!(false, "{template}: {e}");
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| eprintln!("harness-native: {template}: {e}"));
+            // Logged once per refused set of props on this node (a static `Once` once held "once per process"): the
+            // PropsHash below is written on a refusal too, so the same props are not tried, nor logged, again next frame.
+            // The line goes to a log sink when the host hands views one (the report's gap).
+            eprintln!("harness-native: {template}: {e}");
         }
         self.0.set(PropsHash { h });
         self
@@ -198,7 +198,7 @@ fn made_from(row: EntityView<'_>, base: Option<EntityView<'_>>) -> bool {
 }
 
 /// The hash of the props a [`View::props`] last wrote, so a frame that changes none writes nothing.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct PropsHash {
     pub h: u64,
 }
@@ -383,7 +383,7 @@ pub fn lazy_for_each_of<'a, 'p, K: AsRef<str>>(
 /// them: each is its row's best guess until the row is laid out at that width (the rows in view re-wrap every frame of a
 /// fold; a row out of view settles when it comes into view, the scroll held still by [`Stacked::shift`]). Forgetting them
 /// would put every row out of view back at the estimate, and the transcript above the view would jump.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Heights {
     width: f32,
     h: std::collections::HashMap<String, f32>,
@@ -419,7 +419,7 @@ pub fn anchor_shift(first: f32, rows: impl IntoIterator<Item = (f32, f32)>, top:
 
 /// What a [`lazy_stack`] call found: how tall all its rows are (measured or estimated), and how far the rows above the
 /// view grew since the last call (the scroll moves by it to keep what is in view still).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Stacked {
     pub content: f32,
     pub shift: f32,
@@ -490,9 +490,9 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
     let at = e.try_cloned::<&Laid>().unwrap_or_default();
     let parked_y = at.y + at.h + room + spec.overscan;
     let parked = (0..first).chain(last..count).filter(|&i| keep(i));
-    let rows = std::iter::once(("_top".to_owned(), "ui.Node", Slot::Gap(tops[first])))
+    let rows = core::iter::once(("_top".to_owned(), "ui.Node", Slot::Gap(tops[first])))
         .chain((first..last).map(|i| (keys[i].clone(), prefab(i), Slot::Row(i))))
-        .chain(std::iter::once(("_foot".to_owned(), "ui.Node", Slot::Gap(total - tops[last]))))
+        .chain(core::iter::once(("_foot".to_owned(), "ui.Node", Slot::Gap(total - tops[last]))))
         .chain(parked.map(|i| (keys[i].clone(), prefab(i), Slot::Parked(i))));
     for_each_of(parent, rows, |row, slot, new| match slot {
         Slot::Gap(h) => {

@@ -207,7 +207,7 @@ impl Table {
 /// `action` what a row's press sends (`{action}:{row}`; None: rows do not open), `presses` each row's own press in its place
 /// (row `r` sends `presses[r]`), `open` the row opened below, and `find` words to mark in every cell they are in (in the
 /// look's `Match` prefab; none when blank).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Opts<'s> {
     pub look: &'s str,
     pub shown: usize,
@@ -400,7 +400,7 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         let rows = (0..if stacked { shown } else { 0 }).flat_map(|r| {
             let md = n > 0 && data.cell(r, 0).kind == Kind::Markdown;
             let rule = (r > 0).then(|| (format!("d{r}"), "ui.TableStackRule", (r, false)));
-            rule.into_iter().chain(std::iter::once((format!("s{r}"), if md { "ui.TableStackRowMd" } else { "ui.TableStackRow" }, (r, true))))
+            rule.into_iter().chain(core::iter::once((format!("s{r}"), if md { "ui.TableStackRowMd" } else { "ui.TableStackRow" }, (r, true))))
         });
         for_each_of(stack, rows, |v, (r, row), _| {
             if !row {
@@ -587,7 +587,7 @@ fn keep_scroll(scroll: View<'_>, inner: View<'_>) -> f32 {
 
 /// The table `e` is in (a node of it, or the table itself), by its parts: the `ui.Table` node, its `scroll` and `inner`.
 fn table_of(e: EntityView<'_>) -> Option<EntityView<'_>> {
-    std::iter::successors(Some(e), |n| n.parent()).take(12).find(|n| {
+    core::iter::successors(Some(e), |n| n.parent()).take(12).find(|n| {
         n.lookup_child("scroll").and_then(|s| s.lookup_child("inner")).is_some_and(|i| i.lookup_child("body").is_some())
     })
 }
@@ -595,7 +595,7 @@ fn table_of(e: EntityView<'_>) -> Option<EntityView<'_>> {
 /// The table row node `e` is in (a cell, its words, the row itself): its table and its row's index.
 #[must_use]
 pub fn row_under(e: EntityView<'_>) -> Option<(EntityView<'_>, usize)> {
-    let row = std::iter::successors(Some(e), |n| n.parent()).take(6).find(|n| {
+    let row = core::iter::successors(Some(e), |n| n.parent()).take(6).find(|n| {
         n.parent().is_some_and(|p| matches!(p.name().as_str(), "body" | "rest") && p.parent().is_some_and(|i| i.name() == "inner"))
     })?;
     let r = row.name().strip_prefix('r')?.parse().ok()?;
