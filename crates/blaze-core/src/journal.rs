@@ -143,7 +143,7 @@ impl Names {
     }
 
     /// The name at `at` as a C string, for the system's calls.
-    pub fn c_str(&self, at: usize) -> &std::ffi::CStr {
+    pub fn c_str(&self, at: usize) -> &core::ffi::CStr {
         core::ffi::CStr::from_bytes_with_nul(self.with_nul(at)).expect("one NUL, at the end")
     }
 
