@@ -158,7 +158,8 @@ fn a_fresh_home_takes_the_set_whole_once_and_its_next_command_asks_nothing() {
         let line = taken.to_string();
         assert!(line.starts_with("published: set "), "{line}");
         assert!(line.contains(&format!(" generation 1: {N} records, {total} bytes taken in ")), "{line}");
-        assert!(line.contains(" ms (verify ") && line.ends_with(" ms); 0 already here"), "{line}");
+        assert!(line.contains(" ms (verify ") && line.ends_with(" ms); 0 already here; peer: off (not tried: a folder origin, a simulated command or no network)"), "{line}");
+        assert_eq!(taken.peer, super::PeerUse::NotTried, "a folder origin asks no peer");
         assert_eq!(named_by_root(&lent, &world.records), Ok(Some(N as usize)), "the root names the set whole");
         for (key, _) in &world.records.private {
             assert!(lent.get(&CasKey(*key)).expect("a get").is_none(), "a private record reached B");

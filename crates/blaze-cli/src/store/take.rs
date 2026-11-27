@@ -127,6 +127,220 @@ pub(crate) struct Taken {
     /// Reads of the origin: of its head, and of anything.
     pub head_reads: u32,
     pub reads: u32,
+    /// What the LAN `blaze peer` did: decided once, at the first wave ([`PeerUse`]).
+    pub peer: PeerUse,
+}
+
+/// The LAN `blaze peer` of one take, the strategy chosen ONCE (rule 78) and reported on the
+/// `published:` line. The peer is an optional accelerator by design (the module's step 2; no
+/// decision row in docs/v2/plan/decisions.json names it): the origin is the source of every
+/// segment, and the peer only hands over, verified, segments the origin would have sent.
+///
+/// - Before the first wave the route is stated: no probe at all ([`PeerUse::NotTried`]) for a
+///   folder origin, a simulated command or one with no network.
+/// - The first wave's `HAVE_SEGZ` probe decides: no answer or a failed probe turns the peer off
+///   for the whole run, never asked again; an answer pins that one peer for the run.
+/// - While on, each later wave asks the pinned peer which of its segments it holds; a segment it
+///   does not hold is the origin's by this decision, not by a retry.
+/// - The first failure of the pinned peer (a probe, a connection, a fetch, a segment not its
+///   row's, a worker) turns it off ONCE, kept with how many failed in that wave; the origin
+///   serves the rest. Nothing reconnects after a failure; a connection the peer itself closed
+///   after a served segment (its `Connection: close`, past its keep-alive bound) is opened again
+///   and counted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PeerUse {
+    /// No probe: the origin is a folder, the command is simulated, or it has no network.
+    NotTried,
+    /// A route to a peer, not yet asked: the set named no segment.
+    Unasked,
+    /// The first wave's probe had no LAN peer answer within the wait.
+    NoneAnswered { wait: Duration },
+    /// The first wave's probe failed.
+    ProbeFailed(PeerWhy),
+    /// The peer at `addr` answered the first wave's probe and served `segments` segments,
+    /// opening `reopened` connections it had closed itself; `off` its first failure, if any.
+    On { addr: SocketAddr, segments: u32, reopened: u32, off: Option<PeerOff> },
+}
+
+/// The pinned peer's first failure, which turned it off for the rest of the run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PeerOff {
+    pub step: PeerStep,
+    /// The segment asked for; none for a probe or a worker.
+    pub segment: Option<ContentId>,
+    pub why: PeerWhy,
+    /// The peer's failures in the wave it turned off in (each worker stops at its first).
+    pub failures: u32,
+}
+
+/// Which call of the peer failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PeerStep {
+    Probe,
+    Connect,
+    Fetch,
+    /// A verified segment, but its count, index or namespace is not its row's.
+    Row,
+    /// A fetching worker task failed (its `TaskError`).
+    Worker,
+}
+
+/// A [`crate::peer::SegzFetchError`] as the profile keeps it: `Taken` is held by value.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PeerWhy {
+    NotLan(IpAddr),
+    EmptyQuery,
+    TooManyDigests(usize),
+    /// The network call failed (the peer's socket, its deadline).
+    Net,
+    InvalidHost,
+    Http(u16),
+    Response(&'static str),
+    TooLarge { len: u64, most: u64 },
+    /// `BZS1` wire decoding refused the segment.
+    Wire,
+    Digest { wanted: ContentId, got: ContentId },
+    NotPublic,
+    NotItsRow,
+    WorkerFailed,
+}
+
+impl PeerWhy {
+    fn of(error: &crate::peer::SegzFetchError) -> PeerWhy {
+        use crate::peer::SegzFetchError as E;
+        match error {
+            E::NotLanPeer(ip) => PeerWhy::NotLan(*ip),
+            E::EmptyQuery => PeerWhy::EmptyQuery,
+            E::TooManyDigests(n) => PeerWhy::TooManyDigests(*n),
+            E::Net(_) => PeerWhy::Net,
+            E::InvalidHost => PeerWhy::InvalidHost,
+            E::HttpStatus(code) => PeerWhy::Http(*code),
+            E::BadResponse(what) => PeerWhy::Response(what),
+            E::TooLarge { len, most } => PeerWhy::TooLarge { len: *len, most: *most },
+            E::Wire(_) => PeerWhy::Wire,
+            E::DigestMismatch { wanted, got } => PeerWhy::Digest { wanted: *wanted, got: *got },
+            E::NotPublic(_) => PeerWhy::NotPublic,
+        }
+    }
+}
+
+impl fmt::Display for PeerWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeerWhy::NotLan(ip) => write!(f, "{ip} is not a LAN address"),
+            PeerWhy::EmptyQuery => f.write_str("an empty HAVE_SEGZ query"),
+            PeerWhy::TooManyDigests(n) => write!(f, "{n} digests, past what one HAVE_SEGZ asks"),
+            PeerWhy::Net => f.write_str("a network call failed"),
+            PeerWhy::InvalidHost => f.write_str("its host and port are not an address"),
+            PeerWhy::Http(code) => write!(f, "HTTP status {code}"),
+            PeerWhy::Response(what) => write!(f, "a bad HTTP response: {what}"),
+            PeerWhy::TooLarge { len, most } => write!(f, "{len} bytes, past the {most} a segment holds"),
+            PeerWhy::Wire => f.write_str("its BZS1 bytes were refused"),
+            PeerWhy::Digest { wanted, got } => write!(f, "the digest {got}, not {wanted}"),
+            PeerWhy::NotPublic => f.write_str("a segment not PUBLIC"),
+            PeerWhy::NotItsRow => f.write_str("a segment not its row's (count, index or namespace)"),
+            PeerWhy::WorkerFailed => f.write_str("its worker task failed"),
+        }
+    }
+}
+
+impl fmt::Display for PeerUse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PeerUse::NotTried => f.write_str("peer: off (not tried: a folder origin, a simulated command or no network)"),
+            PeerUse::Unasked => f.write_str("peer: off (not asked: the set named no segment)"),
+            PeerUse::NoneAnswered { wait } => write!(f, "peer: off (no LAN peer answered the first probe within {} ms)", wait.as_millis()),
+            PeerUse::ProbeFailed(why) => write!(f, "peer: off (the first probe failed: {why})"),
+            PeerUse::On { addr, segments, reopened, off } => {
+                write!(f, "peer: {addr} served {segments} segments ({reopened} connections it closed opened again)")?;
+                if let Some(off) = off {
+                    write!(f, "; off at its first failure, {:?}", off.step)?;
+                    if let Some(segment) = off.segment {
+                        write!(f, " of segment {segment}")?;
+                    }
+                    write!(f, ": {} ({} failed in that wave); the origin served the rest", off.why, off.failures)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl PeerUse {
+    /// Whether this wave asks a peer: before the first probe, and while the pinned peer is on.
+    const fn asks(&self) -> bool {
+        matches!(self, PeerUse::Unasked | PeerUse::On { off: None, .. })
+    }
+
+    /// The decision on one wave's probe: the mask of this wave's segments the pinned peer holds,
+    /// if it is asked for any.
+    #[must_use]
+    fn after_probe(&mut self, probed: Result<Option<crate::peer::DiscoveredSegzPeer>, crate::peer::SegzFetchError>, wait: Duration) -> Option<(SocketAddr, u32)> {
+        match (*self, probed) {
+            (PeerUse::Unasked, Ok(Some(found))) => {
+                *self = PeerUse::On { addr: found.addr, segments: 0, reopened: 0, off: None };
+                Some((found.addr, found.mask))
+            }
+            (PeerUse::Unasked, Ok(None)) => {
+                *self = PeerUse::NoneAnswered { wait };
+                None
+            }
+            (PeerUse::Unasked, Err(error)) => {
+                *self = PeerUse::ProbeFailed(PeerWhy::of(&error));
+                None
+            }
+            (PeerUse::On { addr, off: None, .. }, Ok(Some(found))) if found.addr == addr => Some((addr, found.mask)),
+            // The pinned peer holds none of this wave's segments (another peer may have answered
+            // best): the origin's, by the decision.
+            (PeerUse::On { off: None, .. }, Ok(_)) => None,
+            (PeerUse::On { off: None, .. }, Err(error)) => {
+                self.served(LanWave { hits: 0, reopened: 0, failed: Some(PeerOff { step: PeerStep::Probe, segment: None, why: PeerWhy::of(&error), failures: 1 }) });
+                None
+            }
+            // Not asked ([`PeerUse::asks`]): nothing changes.
+            (PeerUse::NotTried | PeerUse::NoneAnswered { .. } | PeerUse::ProbeFailed(_) | PeerUse::On { off: Some(_), .. }, _) => None,
+        }
+    }
+
+    /// One wave's fetch from the pinned peer counted; its first failure turns the peer off once.
+    fn served(&mut self, wave: LanWave) {
+        if let PeerUse::On { segments, reopened, off, .. } = self {
+            *segments = segments.saturating_add(wave.hits);
+            *reopened = reopened.saturating_add(wave.reopened);
+            if off.is_none() {
+                *off = wave.failed;
+            }
+        }
+    }
+}
+
+/// What one wave (or one worker's chunk of it) fetched from the pinned peer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct LanWave {
+    hits: u32,
+    reopened: u32,
+    /// The first failure, `failures` counting every one.
+    failed: Option<PeerOff>,
+}
+
+impl LanWave {
+    const NONE: LanWave = LanWave { hits: 0, reopened: 0, failed: None };
+
+    fn add(&mut self, other: LanWave) {
+        self.hits = self.hits.saturating_add(other.hits);
+        self.reopened = self.reopened.saturating_add(other.reopened);
+        self.failed = match (self.failed, other.failed) {
+            (Some(mut first), Some(more)) => {
+                first.failures = first.failures.saturating_add(more.failures);
+                Some(first)
+            }
+            (first, more) => first.or(more),
+        };
+    }
+
+    fn failed(step: PeerStep, segment: Option<ContentId>, why: PeerWhy) -> LanWave {
+        LanWave { hits: 0, reopened: 0, failed: Some(PeerOff { step, segment, why, failures: 1 }) }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,13 +363,14 @@ impl fmt::Display for Taken {
         match self.how {
             How::Took => write!(
                 f,
-                " generation {}: {} records, {} bytes taken in {:.1} ms (verify {:.1} ms); {} already here",
+                " generation {}: {} records, {} bytes taken in {:.1} ms (verify {:.1} ms); {} already here; {}",
                 self.generation,
                 self.records,
                 self.bytes,
                 ms(self.take_ns),
                 ms(self.verify_ns),
-                self.already
+                self.already,
+                self.peer
             ),
             How::Current => write!(f, " generation {}: nothing taken, the home holds it (its head asked once)", self.generation),
             How::Fresh { asked_ago_ns } => write!(
@@ -355,7 +570,7 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     let wall = clock.wall().as_ns();
     let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
     let rooted = lent.root_named(RootName::toolchain(toolchain).as_str()).is_some();
-    let mut taken = Taken { set, generation: seen.generation, how: How::Current, records: 0, bytes: 0, already: 0, take_ns: 0, verify_ns: 0, head_reads: 0, reads: 0 };
+    let mut taken = Taken { set, generation: seen.generation, how: How::Current, records: 0, bytes: 0, already: 0, take_ns: 0, verify_ns: 0, head_reads: 0, reads: 0, peer: PeerUse::NotTried };
     // The window: a wall clock stepped back past the last ask asks again.
     if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
         taken.how = How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns };
@@ -444,6 +659,22 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
         wire_bufs.push(blaze_own::Vec::new_in(kept_alloc));
     }
 
+    // The peer's route, stated before the first wave ([`PeerUse`]).
+    #[cfg(test)]
+    let skip_lan = plant.unverified;
+    #[cfg(not(test))]
+    let skip_lan = false;
+    let lan = match (cx, lan_peer) {
+        (Some(cx), Some(lan)) if !skip_lan => {
+            taken.peer = PeerUse::Unasked;
+            Some((cx, lan))
+        }
+        _ => {
+            taken.peer = PeerUse::NotTried;
+            None
+        }
+    };
+
     let rows = prefixed.rows.as_slice();
     let mut wave_start = 0usize;
     while wave_start < rows.len() {
@@ -472,13 +703,8 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
             lan_decoded.push(None);
         }
         let mut lan_hit_mask = 0u32;
-        #[cfg(test)]
-        let skip_lan = plant.unverified;
-        #[cfg(not(test))]
-        let skip_lan = false;
-        if !skip_lan
-            && let Some(cx) = cx
-            && let Some(lan) = lan_peer
+        if let Some((cx, lan)) = lan
+            && taken.peer.asks()
             && !wave_rows.is_empty()
         {
             let mut digests: blaze_own::Vec<ContentId, StoreAlloc> = blaze_own::Vec::with_capacity_in(wave_len, alloc);
@@ -486,25 +712,17 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                 digests.push(row.segment);
             }
             let (nonce, port_seed) = lan_probe_seeds(&set, head.generation, wave_start, now_ns(clock));
-            if let Ok(Some(peer)) = crate::peer::probe_lan_segz(
-                cx,
-                lan.net,
-                clock,
-                nonce,
-                port_seed,
-                lan.targets,
-                digests.as_slice(),
-                lan.wait,
-            ) && peer.mask != 0
+            let probed = crate::peer::probe_lan_segz(cx, lan.net, clock, nonce, port_seed, lan.targets, digests.as_slice(), lan.wait);
+            if let Some((peer_addr, peer_mask)) = taken.peer.after_probe(probed, lan.wait)
                 && let Some(active_lan_bufs) = lan_wire_bufs.as_mut_slice().get_mut(..wave_len)
             {
                 let verifying_lan = now_ns(clock);
-                fetch_wave_from_lan_peer(
+                let wave = fetch_wave_from_lan_peer(
                     cx,
                     lan.net,
                     clock,
-                    peer.addr,
-                    peer.mask,
+                    peer_addr,
+                    peer_mask,
                     wave_rows,
                     active_lan_bufs,
                     lan_decoded.as_mut_slice(),
@@ -513,6 +731,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                     alloc,
                 );
                 taken.verify_ns += now_ns(clock).saturating_sub(verifying_lan);
+                taken.peer.served(wave);
             }
         }
 
@@ -755,8 +974,10 @@ fn lan_probe_seeds(set: &ContentId, generation: u64, wave_start: usize, now_ns: 
 /// Fetches all segments advertised in `peer_mask` from a LAN `blaze peer` using up to
 /// [`LAN_SEGZ_WORKERS_MOST`] concurrent HTTP/1.1 keep-alive TCP connections, cryptographically
 /// verifying each segment's full canonical `BLPS` BLAKE3 digest and manifest row metadata before
-/// recording a hit.
+/// recording a hit. Each worker stops at its first failure ([`PeerUse`]); the wave's first and
+/// their count come back for the caller to turn the peer off once.
 #[expect(clippy::too_many_arguments, reason = "parallel keep-alive LAN peer wave fetcher")]
+#[must_use]
 fn fetch_wave_from_lan_peer<'w>(
     cx: &Cx,
     net: &bstd::net::Net,
@@ -769,20 +990,10 @@ fn fetch_wave_from_lan_peer<'w>(
     lan_hit_mask: &mut u32,
     kept_alloc: blaze_mem::Kept,
     alloc: StoreAlloc,
-) {
-    let matched = (0..wave_rows.len())
-        .filter(|&i| u32::try_from(i).ok().is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0))
-        .count();
-    if matched == 0 {
-        return;
-    }
-    let scope = cx.scope();
-    let avail = usize::try_from(scope.workers()).unwrap_or(1);
-    let worker_count = matched.min(LAN_SEGZ_WORKERS_MOST).min(avail).max(1);
-    if worker_count <= 1 {
-        let _ = scope.join(cx);
-        let fetched = fetch_lan_chunk(cx, net, clock, peer_addr, peer_mask, 0, wave_rows, lan_bufs, kept_alloc);
-        for (idx, verified) in fetched {
+) -> LanWave {
+    let mut wave = LanWave::NONE;
+    let mut took = |chunk: LanChunk<'w>, wave: &mut LanWave| {
+        for (idx, verified) in chunk.hits {
             if let Some(slot) = lan_decoded.get_mut(idx) {
                 *slot = Some(verified);
                 if let Ok(bit) = u32::try_from(idx) && bit < 32 {
@@ -790,13 +1001,27 @@ fn fetch_wave_from_lan_peer<'w>(
                 }
             }
         }
-        return;
+        wave.add(chunk.counted);
+    };
+    let matched = (0..wave_rows.len())
+        .filter(|&i| u32::try_from(i).ok().is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0))
+        .count();
+    if matched == 0 {
+        return wave;
+    }
+    let scope = cx.scope();
+    let avail = usize::try_from(scope.workers()).unwrap_or(1);
+    let worker_count = matched.min(LAN_SEGZ_WORKERS_MOST).min(avail).max(1);
+    if worker_count <= 1 {
+        // The scope was made to ask its workers; it holds no task.
+        if scope.join(cx).is_err() {
+            wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed));
+        }
+        took(fetch_lan_chunk(cx, net, clock, peer_addr, peer_mask, 0, wave_rows, lan_bufs, kept_alloc), &mut wave);
+        return wave;
     }
 
-    let mut tasks: blaze_own::Vec<
-        bstd::task::Task<'_, blaze_own::Vec<(usize, VerifiedWireSegment<'w, blaze_mem::Kept>), blaze_mem::Kept>>,
-        StoreAlloc,
-    > = blaze_own::Vec::with_capacity_in(worker_count, alloc);
+    let mut tasks: blaze_own::Vec<bstd::task::Task<'_, LanChunk<'w>>, StoreAlloc> = blaze_own::Vec::with_capacity_in(worker_count, alloc);
     let mut rem_rows = wave_rows;
     let mut rem_bufs = lan_bufs;
     let mut offset = 0usize;
@@ -839,20 +1064,26 @@ fn fetch_wave_from_lan_peer<'w>(
         tasks.push(task);
     }
     for task in tasks {
-        if let Ok(fetched) = task.join(cx) {
-            for (idx, verified) in fetched {
-                if let Some(slot) = lan_decoded.get_mut(idx) {
-                    *slot = Some(verified);
-                    if let Ok(bit) = u32::try_from(idx) && bit < 32 {
-                        *lan_hit_mask |= 1u32 << bit;
-                    }
-                }
-            }
+        match task.join(cx) {
+            Ok(chunk) => took(chunk, &mut wave),
+            Err(_) => wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed)),
         }
     }
-    let _ = scope.join(cx);
+    if scope.join(cx).is_err() {
+        wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed));
+    }
+    wave
 }
 
+/// One worker's segments from the pinned peer, and its count (at most one failure: it stops there).
+struct LanChunk<'w> {
+    hits: blaze_own::Vec<(usize, VerifiedWireSegment<'w, blaze_mem::Kept>), blaze_mem::Kept>,
+    counted: LanWave,
+}
+
+/// One worker's keep-alive fetches of its wanted rows from the pinned peer: it stops at its first
+/// failure and never reconnects after one; a connection the peer closed after a served segment
+/// (its stated `Connection: close`) is opened again and counted ([`PeerUse`]).
 #[expect(clippy::too_many_arguments, reason = "one keep-alive worker chunk for LAN peer BZS1 fetch")]
 fn fetch_lan_chunk<'w>(
     cx: &Cx,
@@ -864,74 +1095,60 @@ fn fetch_lan_chunk<'w>(
     rows_chunk: &[blaze_remote::read::form::Row],
     bufs_chunk: &'w mut [blaze_own::Vec<u8, blaze_mem::Kept>],
     kept_alloc: blaze_mem::Kept,
-) -> blaze_own::Vec<(usize, VerifiedWireSegment<'w, blaze_mem::Kept>), blaze_mem::Kept> {
-    let mut out: blaze_own::Vec<(usize, VerifiedWireSegment<'w, blaze_mem::Kept>), blaze_mem::Kept> =
-        blaze_own::Vec::with_capacity_in(rows_chunk.len(), kept_alloc);
-    let mut remaining = (0..rows_chunk.len())
-        .filter(|&local_i| {
-            u32::try_from(chunk_offset + local_i)
-                .ok()
-                .is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0)
-        })
-        .count();
-    if remaining == 0 {
-        return out;
-    }
-    if remaining == 1 {
-        for (local_i, (row, buf)) in rows_chunk.iter().zip(bufs_chunk.iter_mut()).enumerate() {
-            let idx = chunk_offset + local_i;
-            let wanted = u32::try_from(idx)
-                .ok()
-                .is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0);
-            if !wanted {
-                continue;
-            }
-            if let Ok(verified) = crate::peer::fetch_verified_segz_from_peer(cx, net, clock, peer_addr, row.segment, row.len, buf, kept_alloc) {
-                let described = verified.described();
-                if described.digest == row.segment
-                    && described.count == row.count
-                    && described.index_at == row.index_at
-                    && described.namespace == Namespace::PUBLIC
-                {
-                    out.push((idx, verified));
-                }
-            }
-            break;
-        }
-        return out;
-    }
-    let Ok(mut conn) = crate::peer::SegzPeerConn::connect(cx, net, clock, peer_addr) else {
-        return out;
-    };
-    for (local_i, (row, buf)) in rows_chunk.iter().zip(bufs_chunk.iter_mut()).enumerate() {
-        let idx = chunk_offset + local_i;
-        let wanted = u32::try_from(idx)
+) -> LanChunk<'w> {
+    let mut chunk = LanChunk { hits: blaze_own::Vec::with_capacity_in(rows_chunk.len(), kept_alloc), counted: LanWave::NONE };
+    let wanted = |local_i: usize| {
+        u32::try_from(chunk_offset + local_i)
             .ok()
-            .is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0);
-        if !wanted {
+            .is_some_and(|bit| bit < 32 && (peer_mask & (1u32 << bit)) != 0)
+    };
+    let mut remaining = (0..rows_chunk.len()).filter(|&local_i| wanted(local_i)).count();
+    let mut conn: Option<crate::peer::SegzPeerConn> = None;
+    for (local_i, (row, buf)) in rows_chunk.iter().zip(bufs_chunk.iter_mut()).enumerate() {
+        if !wanted(local_i) {
             continue;
         }
-        if !conn.is_open() {
-            match crate::peer::SegzPeerConn::connect(cx, net, clock, peer_addr) {
-                Ok(reconnected) => conn = reconnected,
-                Err(_) => break,
+        let mut open = match conn.take() {
+            Some(open) if open.is_open() => open,
+            was => {
+                // `was` is a connection closed by the peer after the segment it served.
+                if was.is_some() {
+                    chunk.counted.reopened = chunk.counted.reopened.saturating_add(1);
+                }
+                match crate::peer::SegzPeerConn::connect(cx, net, clock, peer_addr) {
+                    Ok(open) => open,
+                    Err(error) => {
+                        chunk.counted.add(LanWave::failed(PeerStep::Connect, Some(row.segment), PeerWhy::of(&error)));
+                        break;
+                    }
+                }
             }
-        }
+        };
         let keep_alive = remaining > 1;
         remaining -= 1;
-        if let Ok(verified) = conn.fetch_verified(cx, clock, row.segment, row.len, keep_alive, buf, kept_alloc) {
-            let described = verified.described();
-            if described.digest == row.segment
-                && described.count == row.count
-                && described.index_at == row.index_at
-                && described.namespace == Namespace::PUBLIC
-            {
-                out.push((idx, verified));
+        let fetched = open.fetch_verified(cx, clock, row.segment, row.len, keep_alive, buf, kept_alloc);
+        conn = Some(open);
+        match fetched {
+            Ok(verified) => {
+                let described = verified.described();
+                if described.digest == row.segment && described.count == row.count && described.index_at == row.index_at && described.namespace == Namespace::PUBLIC {
+                    chunk.hits.push((chunk_offset + local_i, verified));
+                    chunk.counted.hits = chunk.counted.hits.saturating_add(1);
+                } else {
+                    chunk.counted.add(LanWave::failed(PeerStep::Row, Some(row.segment), PeerWhy::NotItsRow));
+                    break;
+                }
+            }
+            Err(error) => {
+                chunk.counted.add(LanWave::failed(PeerStep::Fetch, Some(row.segment), PeerWhy::of(&error)));
+                break;
             }
         }
     }
-    conn.finish(cx, clock);
-    out
+    if let Some(open) = conn {
+        open.finish(cx, clock);
+    }
+    chunk
 }
 
 /// Decodes and streaming-verifies one `BZS1` wire segment against its manifest row's exact
@@ -1079,5 +1296,74 @@ mod pipeline_tests {
             "single-wave take must coalesce all segment puts + root + floor into ONE atomic commit"
         );
         assert_eq!(named_by_root(&lent, &world.records), Ok(Some(usize::try_from(N).unwrap_or(0))));
+    }
+}
+
+/// The LAN peer is decided once and turned off once ([`PeerUse`]): no answer or a failed first
+/// probe keeps it off for the run, unasked; the pinned peer's first failure turns it off, kept
+/// with its count; a later wave never asks it again; another peer answering best is not taken.
+#[cfg(test)]
+mod peer_use_tests {
+    use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use core::time::Duration;
+
+    use blaze_ids::ContentId;
+
+    use super::{LanWave, PeerOff, PeerStep, PeerUse, PeerWhy};
+    use crate::peer::{DiscoveredSegzPeer, SegzFetchError};
+
+    const WAIT: Duration = Duration::from_millis(20);
+
+    fn at(last: u8) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, last)), 4000)
+    }
+
+    fn found(last: u8, mask: u32) -> Result<Option<DiscoveredSegzPeer>, SegzFetchError> {
+        Ok(Some(DiscoveredSegzPeer { addr: at(last), mask, active_transfers: 0 }))
+    }
+
+    #[test]
+    fn the_lan_peer_is_decided_once_and_turned_off_once() {
+        // No answer at the first wave: off for the run, never asked again.
+        let mut peer = PeerUse::Unasked;
+        assert_eq!(peer.after_probe(Ok(None), WAIT), None);
+        assert_eq!(peer, PeerUse::NoneAnswered { wait: WAIT });
+        assert!(!peer.asks(), "a peer that did not answer the first probe is asked again");
+        assert_eq!(peer.after_probe(found(2, 1), WAIT), None, "an off peer takes a later answer");
+
+        // A failed first probe: off, with its reason.
+        let mut peer = PeerUse::Unasked;
+        assert_eq!(peer.after_probe(Err(SegzFetchError::HttpStatus(503)), WAIT), None);
+        assert_eq!(peer, PeerUse::ProbeFailed(PeerWhy::Http(503)));
+        assert!(!peer.asks());
+        assert!(peer.to_string().starts_with("peer: off (the first probe failed: "), "{peer}");
+
+        // An answer pins that peer; another peer answering best later takes nothing.
+        let mut peer = PeerUse::Unasked;
+        assert_eq!(peer.after_probe(found(2, 0b11), WAIT), Some((at(2), 0b11)));
+        peer.served(LanWave { hits: 2, reopened: 1, failed: None });
+        assert_eq!(peer.after_probe(found(3, 0b1), WAIT), None, "a second peer was taken mid-run");
+        assert_eq!(peer.after_probe(Ok(None), WAIT), None);
+        assert!(peer.asks(), "a wave the pinned peer holds nothing of turned it off");
+        assert_eq!(peer.after_probe(found(2, 0b1), WAIT), Some((at(2), 0b1)));
+
+        // Its first failure turns it off once; the count of that wave is kept; nothing after.
+        let segment = ContentId([7; 32]);
+        let mut failed = LanWave { hits: 1, reopened: 0, failed: None };
+        failed.add(LanWave::failed(PeerStep::Fetch, Some(segment), PeerWhy::Net));
+        failed.add(LanWave::failed(PeerStep::Connect, None, PeerWhy::Net));
+        peer.served(failed);
+        let off = PeerOff { step: PeerStep::Fetch, segment: Some(segment), why: PeerWhy::Net, failures: 2 };
+        assert_eq!(peer, PeerUse::On { addr: at(2), segments: 3, reopened: 1, off: Some(off) });
+        assert!(!peer.asks(), "a failed peer is asked again");
+        peer.served(LanWave::failed(PeerStep::Row, Some(segment), PeerWhy::NotItsRow));
+        assert_eq!(peer, PeerUse::On { addr: at(2), segments: 3, reopened: 1, off: Some(off) }, "a second failure replaced the first");
+        let line = peer.to_string();
+        assert!(line.contains("served 3 segments") && line.contains("off at its first failure, Fetch") && line.contains("(2 failed in that wave)"), "{line}");
+
+        // A probe failure of the pinned peer turns it off too.
+        let mut peer = PeerUse::On { addr: at(2), segments: 0, reopened: 0, off: None };
+        assert_eq!(peer.after_probe(Err(SegzFetchError::InvalidHost), WAIT), None);
+        assert!(matches!(peer, PeerUse::On { off: Some(PeerOff { step: PeerStep::Probe, why: PeerWhy::InvalidHost, failures: 1, .. }), .. }), "{peer:?}");
     }
 }
