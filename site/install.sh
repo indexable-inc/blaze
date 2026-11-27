@@ -34,9 +34,6 @@ case "$RELEASES" in
     https://*) ;;
     *) fail "BLAZE_RELEASES is $RELEASES, which is not an https:// address." "A release and its checksums come from there together, so they are fetched over HTTPS only." ;;
 esac
-# The pinned nightly is not copied here: its one home is the repository's pins/toolchain, which
-# the installed blaze knows (`blaze toolchain`) and which is published at this address.
-PINNED_TOOLCHAIN="https://raw.githubusercontent.com/$REPO/main/pins/toolchain"
 VERSION="${BLAZE_VERSION:-}"
 CHANNEL="${BLAZE_CHANNEL:-}"
 NO_TOOLCHAIN="${BLAZE_NO_TOOLCHAIN:-}"
@@ -111,7 +108,7 @@ case "$os" in
             fail "blaze's Linux builds need glibc, and this system uses musl (Alpine?)." \
                 "A glibc-based distribution (Debian, Ubuntu, Fedora, ...) or a container of one works."
         fi
-        # The newest glibc blaze's Linux builds ask for (GLIBC in .github/scripts/build_release.py).
+        # The newest glibc blaze's Linux builds ask for.
         glibc_floor=34
         glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
         glibc_major=${glibc%%.*}
@@ -128,7 +125,7 @@ case "$os" in
         esac
         ;;
     MINGW* | MSYS* | CYGWIN* | Windows_NT)
-        fail "this installer is for macOS and Linux." "On Windows, install with cargo and the nightly $PINNED_TOOLCHAIN names: cargo +<that nightly> install --locked blaze-engine"
+        fail "blaze does not support Windows yet." "It runs on macOS with Apple silicon and on Linux; there is no Windows build to install."
         ;;
     *) fail "blaze has no build for $os yet." "It runs on macOS with Apple silicon and on Linux (x86-64, ARM64)." ;;
 esac
@@ -240,7 +237,7 @@ unpacked="${1%/}"
 # A release from before the rename (#270) has its programs' old names, by which they find each
 # other: they keep them, but for the launchers of `blaze`, which is gone.
 old_release=""
-if [ ! -e "$unpacked/blaze-engine" ] && [ -x "$unpacked/ra-jit" ]; then # rename: old name
+if [ ! -e "$unpacked/blaze" ] && [ -x "$unpacked/ra-jit" ]; then # rename: old name
     old_release=1
     rm -f "$unpacked/cargo-blaze" "$unpacked/cargo-ra-jit" # rename: old name
 fi
