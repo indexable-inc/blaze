@@ -32,13 +32,6 @@ impl<A: Allocator + Clone> Out<A> {
         Self { map: Map::new_in(alloc.clone()), alloc }
     }
 
-    /// A map whose `key` names the variant `name`.
-    pub(crate) fn tagged(key: &str, name: &str, alloc: A) -> Self {
-        let mut out = Self::new(alloc);
-        out.tag(key, name);
-        out
-    }
-
     pub(crate) fn alloc(&self) -> A {
         self.alloc.clone()
     }
