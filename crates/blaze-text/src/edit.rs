@@ -236,7 +236,7 @@ mod tests {
     /// A refused allocation is the caller's error, not a distance.
     #[test]
     fn a_refused_table_is_an_error() {
-        let refusing = blaze_own::testing::FailAt::at(blaze_own::testing::heap(), 0);
+        let refusing = blaze_own::testing::FailAt::at(blaze_own::testing::heap().alloc(), 0);
         assert!(osa_distance_in("kitten", "sitting", usize::MAX, &refusing).is_err());
     }
 
