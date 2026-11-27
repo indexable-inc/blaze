@@ -1087,16 +1087,26 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
         cursor += 1;
     }
 
-    if capped {
-        return DropFactsSummary { needs_drop: true, drop_args: None, drop_strict: None, drop_lifetimes: None };
-    }
+    // Past the bound (`capped`), the ADTs not reached are absent from `nodes`, and each walk
+    // below takes an absent one at its strictest: the field walk sets `uncond` and collects its
+    // parameters as strict, the lifetime walk marks every lifetime parameter in its slots.
+    // `needs_drop`, `drop_args` and `drop_strict` are then not answered (the summary's `None`s
+    // below); `drop_lifetimes` still is, since a part whose slots hold no lifetime parameter of
+    // the ADT cannot observe one when dropped (the Reference, "Destructors": dropping a value
+    // drops its fields; a field's type that names no lifetime `'t` puts no drop-outlives
+    // constraint on `'t`). Before, a capped walk answered no lifetime row, so `struct S<'t> {
+    // r: &'t mut L, http: Http }` (bstd's `Http` reaches more than `MOST_DROP_ADTS` ADTs
+    // through its `Io`) kept `'t` live to the struct's drop at its scope's end: a false "move
+    // out of a value while it is borrowed" (blaze-cli store_http_tests.rs, take_http_tests.rs).
 
     // Monotone fixed point over `nodes`: each pass only sets `uncond = true` or sets bits in
-    // `params` / `strict_params` / `drop_lts`.
+    // `params` / `strict_params` / `drop_lts`. Not settled within `max_iters` passes: every
+    // answer is a lower bound only, so none is given (`converged`).
     let tys = r.store.tys.view();
     let arity = HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names };
     let reader = r.store.regions.reader(r.store.work_alloc());
     let max_iters = nodes.len().saturating_add(2);
+    let mut converged = false;
     for _ in 0..max_iters {
         let mut changed = false;
         for idx in 0..nodes.len() {
@@ -1347,11 +1357,19 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
             }
         }
         if !changed {
+            converged = true;
             break;
         }
     }
+    if !converged {
+        return DropFactsSummary { needs_drop: true, drop_args: None, drop_strict: None, drop_lifetimes: None };
+    }
 
     match nodes.first() {
+        Some(root) if capped => {
+            let drop_lifetimes = if root.lifetimes <= 64 { push_bool_mask(root.lifetimes, root.drop_lts, lt_need) } else { None };
+            DropFactsSummary { needs_drop: true, drop_args: None, drop_strict: None, drop_lifetimes }
+        }
         Some(root) => {
             let (needs_drop, drop_args) = if !root.uncond {
                 push_drop_mask(root_generics, root.params, need)
