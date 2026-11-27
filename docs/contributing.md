@@ -133,6 +133,19 @@ column. It reads the text, resolving no names: a rename, `vec!`, `format!` and a
 `alloc` with no path are missed, and its usage lists the rest
 (`scripts/src/bin/ambient.rs`); blaze's lints are the definition once blaze checks its own crates.
 
+Code may move between crates (splitting a crate that grew too large) under every one of these
+per-crate lists. Against the base, a crate's row may rise only by what files moved in whole from
+other crates held at the base, and must fall by what files moved out held there; a moved file may
+not hold more than it held at the base. A move is what git finds a rename (`git diff -M`), never
+declared by hand, so the tree's sum never rises, and a file that is only alike gets no credit. A
+crate held at 0 whatever its row (`tools/ratchets/sans-io-done.txt`) stays there. The rule has one
+home, `blaze_script::ratchet::Moves`. After a split, run each list's write command; the lists
+whose write never raises a row (`heap-write`, `reach-write`, `producers-write`, `sansio-write`)
+take `base` too (`{"command": "sansio-write", "base": "<rev>"}`), and then hold the receiving
+crate at what moved in. A split's new crate
+root is a new file, so it must already be `#![no_std]` and pass the per-crate checks, or the list
+refuses it.
+
 blaze's machinery stays out of the front end, in crates of its own: the code generator's backends, object and debug-info
 writing, the linker, the cargo drop-in, the store and the remote,
 the sandbox, and the harnesses. A change there is one ordinary
