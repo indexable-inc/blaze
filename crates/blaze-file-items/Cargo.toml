@@ -41,6 +41,8 @@ blaze-memchr.workspace = true
 # `Tokens`, `TokenRange`: an expansion's token record, outlined in place with no text
 # (`outline_token_record`, drive.md D122).
 blaze-tokens.workspace = true
+# A lexeme's length in the defined-token digest (digest.rs): LEB128's one home.
+blaze-leb128.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }

@@ -21,6 +21,8 @@ blaze-own.workspace = true
 # The wire writer's heads (`blaze_cbor::Head`); the tests hold its bytes to RFC 8949 4.2.1 with
 # `blaze_cbor::check`.
 blaze-cbor.workspace = true
+# LEB128 of the unwind entry (frame.rs): the one home, on blaze-own alone.
+blaze-leb128.workspace = true
 
 [dev-dependencies]
 # A test's root allocator (`blaze_own::testing::heap()`), in place of the global heap.

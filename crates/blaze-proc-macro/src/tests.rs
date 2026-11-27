@@ -67,28 +67,12 @@ fn folder(name: &str) -> PathBuf {
 mod op {
     use blaze_own::AVec;
 
-    pub fn uleb(mut value: u64, out: &mut AVec<'static, u8>) {
-        loop {
-            let byte = (value & 0x7f) as u8;
-            value >>= 7;
-            if value == 0 {
-                out.push(byte);
-                return;
-            }
-            out.push(byte | 0x80);
-        }
+    pub fn uleb(value: u64, out: &mut AVec<'static, u8>) {
+        blaze_leb128::write_u64_in(out, value);
     }
 
-    pub fn sleb(mut value: i64, out: &mut AVec<'static, u8>) {
-        loop {
-            let byte = (value & 0x7f) as u8;
-            value >>= 7;
-            let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
-            out.push(if done { byte } else { byte | 0x80 });
-            if done {
-                return;
-            }
-        }
+    pub fn sleb(value: i64, out: &mut AVec<'static, u8>) {
+        blaze_leb128::write_i64_in(out, value);
     }
 
     pub fn i32(value: i64) -> AVec<'static, u8> {

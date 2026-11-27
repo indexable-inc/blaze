@@ -55,8 +55,10 @@ blaze-cbor.workspace = true
 # `sync`'s new primitives and `par`: Vec, VecDeque, Box, Arc with an allocator always named.
 blaze-own.workspace = true
 # `id::Table`, `bits::ChunkedBitSet`, `vec::InlineVec` and the rest of the forms (D120). blaze-kit
-# sits on blaze-own, blaze-hash and blaze-int alone, none of which depends on bstd.
+# sits on blaze-own, blaze-hash, blaze-int and blaze-leb128 alone, none of which depends on bstd.
 blaze-kit.workspace = true
+# `snappy`'s preamble length: LEB128's one home, on blaze-own alone.
+blaze-leb128.workspace = true
 # `out::Held` is a `blaze_text::Put`: `Out::line_with` takes a chain of typed writers.
 blaze-text.workspace = true
 blaze-phf.workspace = true

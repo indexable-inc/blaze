@@ -734,14 +734,9 @@ fn defined_tokens(digest: &mut blaze_ids::Hasher, bytes: &[u8], lexed: &parser::
     use parser::SyntaxKind::{L_BRACK, L_CURLY, L_PAREN, LIFETIME_IDENT, R_BRACK, R_CURLY, R_PAREN};
     let token = |at: usize| (!lexed.kind(at).is_trivia()).then(|| (lexed.kind(at), lexed.text_range(at).start, lexed.text_range(at).end));
     let inside = |at: usize| token(at).filter(|&(_, start, end)| from <= start && end <= to);
-    let leb = |digest: &mut blaze_ids::Hasher, mut value: usize| loop {
-        let low = u8::try_from(value & 0x7F).expect("seven bits");
-        value >>= 7;
-        if value == 0 {
-            digest.update(&[low]);
-            break;
-        }
-        digest.update(&[low | 0x80]);
+    let leb = |digest: &mut blaze_ids::Hasher, value: usize| {
+        let (bytes, len) = blaze_leb128::encode_u64(value as u64);
+        digest.update(&bytes[..len]);
     };
     let left = |kind: parser::SyntaxKind| kind.is_punct() && !matches!(kind, L_PAREN | R_PAREN | L_CURLY | R_CURLY | L_BRACK | R_BRACK);
     digest.update(&[2]);

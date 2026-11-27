@@ -20,6 +20,8 @@ doctest = false
 # An event's `data:` line (standard, padded) and a page's key (URL-safe, unpadded).
 blaze-base64.workspace = true
 blaze-cbor.workspace = true
+# The recording's numbers (pack.rs): LEB128's one home, shortest form on read.
+blaze-leb128.workspace = true
 blaze-own.workspace = true
 # The rings (`blaze_trace::ring`, their one home): the emitter is their 64-byte width.
 blaze-trace.workspace = true
