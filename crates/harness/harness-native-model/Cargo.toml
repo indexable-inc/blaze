@@ -16,3 +16,10 @@ harness-native-api.workspace = true
 harness-vt.workspace = true
 harness-chat.workspace = true
 serde_json.workspace = true
+blaze-data.workspace = true
+blaze-hash.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-json.workspace = true
+blaze-own = { workspace = true, features = ["testing"] }
