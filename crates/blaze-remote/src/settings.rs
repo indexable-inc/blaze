@@ -1,4 +1,9 @@
-//! The cache's settings, read once at the entry point.
+//! Driver: the cache's settings, read once at the entry point. It reads two files of the
+//! settings directory, so it names `std` by path for exactly that: `std::fs::File` and its
+//! metadata (the mode a credentials file must have), `std::io` (the read and its error) and
+//! `std::path::Path` (the directory the caller hands in). The environment is not read here: the
+//! caller hands a view of it ([`EnvView`], rule 75). Everything it keeps is in the allocator its
+//! caller names.
 //!
 //! - `<root>/remote.json`: what the cache is. No file, or `"enabled": false`, means blaze
 //!   contacts nothing ([`Settings::contacts`] is `None`). Example shape, with no real value:
@@ -22,33 +27,32 @@
 //! Secrets are held as [`Secret`], whose Debug and Display are `<redacted>`. Nothing here
 //! prints a secret, and an error about one names the setting, never its value.
 
-use std::{
-    alloc::Global,
-    ffi::OsString,
-    fmt,
-    path::{Path, PathBuf},
-};
+use core::fmt;
 
 use blaze_cas::plain::Namespace;
 use blaze_data::{Cursor, FromValue, ShapeError};
+use blaze_own::{Alloc, EnvView, OsStr, String, Vec};
 
 use crate::{
-    name,
-    trust::{PublicKey, Signer},
+    name::{self, BadName},
+    trust::{BadSeed, PublicKey, Signer},
 };
 
 pub const FILE: &str = "remote.json";
 pub const CREDENTIALS: &str = "remote-credentials.json";
 
-/// The environment, as the entry point reads it.
-pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+/// The most bytes a settings or credentials file may be: a few hundred are expected.
+pub const FILE_MOST: u64 = 1 << 20;
+
+/// The environment, as the entry point hands it down: the pairs it chose (rule 75).
+pub type Env<'e> = EnvView<'e>;
 
 /// A secret: shown as `<redacted>`.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
+pub struct Secret<'a>(String<Alloc<'a>>);
 
-impl Secret {
-    pub fn new(text: String) -> Secret {
+impl<'a> Secret<'a> {
+    pub fn new(text: String<Alloc<'a>>) -> Secret<'a> {
         Secret(text)
     }
 
@@ -57,38 +61,41 @@ impl Secret {
     }
 }
 
-impl fmt::Debug for Secret {
+impl fmt::Debug for Secret<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
     }
 }
 
-impl fmt::Display for Secret {
+impl fmt::Display for Secret<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
     }
 }
 
 /// `remote.json`: every field optional, `enabled` true when absent, unknown fields refused.
-#[derive(Default)]
-struct FileForm {
+struct FileForm<'a> {
     enabled: bool,
-    bucket: Option<BucketForm>,
-    namespaces: Vec<NamespaceForm>,
-    root: Option<String>,
+    bucket: Option<BucketForm<'a>>,
+    namespaces: Vec<NamespaceForm<'a>, Alloc<'a>>,
+    root: Option<String<Alloc<'a>>>,
     sample_per_1024: Option<u32>,
 }
 
-impl FromValue<Global> for FileForm {
-    fn from_value(c: &Cursor<'_, '_, Global>) -> Result<FileForm, ShapeError<Global>> {
+impl<'a> FileForm<'a> {
+    /// No file: enabled, nothing else set.
+    fn absent(alloc: Alloc<'a>) -> FileForm<'a> {
+        FileForm { enabled: true, bucket: None, namespaces: Vec::new_in(alloc), root: None, sample_per_1024: None }
+    }
+}
+
+impl<'a> FromValue<Alloc<'a>> for FileForm<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<FileForm<'a>, ShapeError<Alloc<'a>>> {
         c.deny_unknown(&["enabled", "bucket", "namespaces", "root", "sample_per_1024"])?;
-        let mut namespaces = Vec::new();
-        if let Some(list) = c.field_opt("namespaces")? {
-            list.each(|it| {
-                namespaces.push(it.get::<NamespaceForm>()?);
-                Ok::<(), ShapeError<Global>>(())
-            })?;
-        }
+        let namespaces = match c.field_opt("namespaces")? {
+            Some(list) => list.get::<Vec<NamespaceForm<'a>, Alloc<'a>>>()?,
+            None => Vec::new_in(*c.alloc()),
+        };
         Ok(FileForm {
             enabled: c.opt("enabled")?.unwrap_or(true),
             bucket: c.opt("bucket")?,
@@ -99,17 +106,20 @@ impl FromValue<Global> for FileForm {
     }
 }
 
-#[derive(Default)]
-struct BucketForm {
-    endpoint: Option<String>,
-    name: Option<String>,
-    public_url: Option<String>,
+struct BucketForm<'a> {
+    endpoint: Option<String<Alloc<'a>>>,
+    name: Option<String<Alloc<'a>>>,
+    public_url: Option<String<Alloc<'a>>>,
     cas: Option<bool>,
-    transport: Option<String>,
+    transport: Option<String<Alloc<'a>>>,
 }
 
-impl FromValue<Global> for BucketForm {
-    fn from_value(c: &Cursor<'_, '_, Global>) -> Result<BucketForm, ShapeError<Global>> {
+impl BucketForm<'_> {
+    const ABSENT: BucketForm<'static> = BucketForm { endpoint: None, name: None, public_url: None, cas: None, transport: None };
+}
+
+impl<'a> FromValue<Alloc<'a>> for BucketForm<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<BucketForm<'a>, ShapeError<Alloc<'a>>> {
         c.deny_unknown(&["endpoint", "name", "public_url", "cas", "transport"])?;
         Ok(BucketForm {
             endpoint: opt_text(c, "endpoint")?,
@@ -121,64 +131,58 @@ impl FromValue<Global> for BucketForm {
     }
 }
 
-struct NamespaceForm {
-    name: String,
-    anchors: Vec<String>,
+struct NamespaceForm<'a> {
+    name: String<Alloc<'a>>,
+    anchors: Vec<String<Alloc<'a>>, Alloc<'a>>,
 }
 
-impl FromValue<Global> for NamespaceForm {
-    fn from_value(c: &Cursor<'_, '_, Global>) -> Result<NamespaceForm, ShapeError<Global>> {
+impl<'a> FromValue<Alloc<'a>> for NamespaceForm<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NamespaceForm<'a>, ShapeError<Alloc<'a>>> {
         c.deny_unknown(&["name", "anchors"])?;
-        Ok(NamespaceForm { name: c.field("name")?.text()?.to_owned(), anchors: texts(&c.field("anchors")?)? })
+        Ok(NamespaceForm { name: c.req("name")?, anchors: c.req("anchors")? })
     }
 }
 
-#[derive(Default)]
-struct CredentialsForm {
-    access_key_id: Option<String>,
-    secret_access_key: Option<String>,
-    signing_seed: Option<String>,
-    key_list: Option<PathBuf>,
+struct CredentialsForm<'a> {
+    access_key_id: Option<String<Alloc<'a>>>,
+    secret_access_key: Option<String<Alloc<'a>>>,
+    signing_seed: Option<String<Alloc<'a>>>,
+    key_list: Option<String<Alloc<'a>>>,
 }
 
-impl FromValue<Global> for CredentialsForm {
-    fn from_value(c: &Cursor<'_, '_, Global>) -> Result<CredentialsForm, ShapeError<Global>> {
+impl CredentialsForm<'_> {
+    const ABSENT: CredentialsForm<'static> = CredentialsForm { access_key_id: None, secret_access_key: None, signing_seed: None, key_list: None };
+}
+
+impl<'a> FromValue<Alloc<'a>> for CredentialsForm<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<CredentialsForm<'a>, ShapeError<Alloc<'a>>> {
         c.deny_unknown(&["access_key_id", "secret_access_key", "signing_seed", "key_list"])?;
         Ok(CredentialsForm {
             access_key_id: opt_text(c, "access_key_id")?,
             secret_access_key: opt_text(c, "secret_access_key")?,
             signing_seed: opt_text(c, "signing_seed")?,
-            key_list: opt_text(c, "key_list")?.map(PathBuf::from),
+            key_list: opt_text(c, "key_list")?,
         })
     }
 }
 
-/// The field `key` as text, if it is there and not null.
-pub(crate) fn opt_text(c: &Cursor<'_, '_, Global>, key: &str) -> Result<Option<String>, ShapeError<Global>> {
+/// The field `key` as text, if it is there and not null, in the cursor's allocator.
+pub(crate) fn opt_text<'a>(c: &Cursor<'_, '_, Alloc<'a>>, key: &str) -> Result<Option<String<Alloc<'a>>>, ShapeError<Alloc<'a>>> {
     match c.field_opt(key)? {
-        Some(field) if !field.is_null() => Ok(Some(field.text()?.to_owned())),
+        Some(field) if !field.is_null() => Ok(Some(String::from_str_in(field.text()?, *c.alloc()))),
         _ => Ok(None),
     }
 }
 
-/// A list of text.
-pub(crate) fn texts(c: &Cursor<'_, '_, Global>) -> Result<Vec<String>, ShapeError<Global>> {
-    let mut out = Vec::with_capacity(c.list()?.len());
-    c.each(|it| {
-        out.push(it.text()?.to_owned());
-        Ok::<(), ShapeError<Global>>(())
-    })?;
-    Ok(out)
-}
-
 /// Why JSON `bytes` are no `T`: where in the text, or which field; never a value, which may be
 /// a secret.
-pub(crate) enum Unread {
+#[derive(Debug)]
+pub enum Unread<'a> {
     Json(blaze_json::Error),
-    Shape(ShapeError<Global>),
+    Shape(ShapeError<Alloc<'a>>),
 }
 
-impl fmt::Display for Unread {
+impl fmt::Display for Unread<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unread::Json(e) => e.fmt(f),
@@ -187,20 +191,193 @@ impl fmt::Display for Unread {
     }
 }
 
-/// `bytes` read as JSON, then as a `T`.
-pub(crate) fn read_json<T: FromValue<Global>>(bytes: &[u8]) -> Result<T, Unread> {
-    let value = blaze_json::read_in(bytes, blaze_json::Limits::DEFAULT, Global).map_err(Unread::Json)?;
-    Cursor::root(&value, Global).get().map_err(Unread::Shape)
+/// `bytes` read as JSON, then as a `T`, both in `alloc`.
+pub(crate) fn read_json<'a, T: FromValue<Alloc<'a>>>(bytes: &[u8], alloc: Alloc<'a>) -> Result<T, Unread<'a>> {
+    let value = blaze_json::read_in(bytes, blaze_json::Limits::DEFAULT, alloc).map_err(Unread::Json)?;
+    Cursor::root(&value, alloc).get().map_err(Unread::Shape)
 }
+
+/// Why a file was not read.
+#[derive(Debug)]
+pub enum FileWhy {
+    /// The system's error.
+    Io(std::io::Error),
+    /// It is longer than `most` bytes.
+    TooBig { most: u64 },
+}
+
+impl fmt::Display for FileWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FileWhy::Io(e) => write!(f, "{e}"),
+            FileWhy::TooBig { most } => write!(f, "longer than the {most} bytes it may be"),
+        }
+    }
+}
+
+/// A file read whole: its bytes, in the caller's allocator, and its permission bits.
+pub(crate) struct Whole<'a> {
+    pub(crate) bytes: Vec<u8, Alloc<'a>>,
+    pub(crate) mode: u32,
+}
+
+/// The file at `path` read whole into `alloc`, at most `most` bytes; `None` when there is no
+/// such file. The mode is the opened file's own (no second lookup of the name).
+pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>) -> Result<Option<Whole<'a>>, FileWhy> {
+    use std::{io::Read, os::unix::fs::PermissionsExt};
+    let file = match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(FileWhy::Io(e)),
+        Ok(file) => file,
+    };
+    let mode = file.metadata().map_err(FileWhy::Io)?.permissions().mode();
+    let mut bytes = Vec::new_in(alloc);
+    let mut chunk = [0u8; 8192];
+    // One byte past the bound, so a file past it is seen to be.
+    let mut reader = file.take(most + 1);
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            // A signal arrived before any byte: the read is the same read, not a second try.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(FileWhy::Io(e)),
+        }
+    }
+    if bytes.len() as u64 > most {
+        return Err(FileWhy::TooBig { most });
+    }
+    Ok(Some(Whole { bytes, mode }))
+}
+
+/// `dir`/`file` as a path's bytes, in `alloc`: [`as_path`] reads them as a path (no `PathBuf`
+/// in the global heap).
+pub(crate) fn joined<'a>(dir: &std::path::Path, file: &str, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = dir.as_os_str().as_bytes();
+    let mut out = Vec::with_capacity_in(dir.len() + 1 + file.len(), alloc);
+    out.extend_from_slice(dir);
+    if !dir.ends_with(b"/") {
+        out.push(b'/');
+    }
+    out.extend_from_slice(file.as_bytes());
+    out
+}
+
+/// A path's bytes as the path std opens.
+pub(crate) fn as_path(bytes: &[u8]) -> &std::path::Path {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::Path::new(std::ffi::OsStr::from_bytes(bytes))
+}
+
+/// A settings file: the directory and the file's name in it.
+#[derive(Clone, Copy, Debug)]
+pub struct Place<'a> {
+    pub dir: &'a std::path::Path,
+    pub file: &'static str,
+}
+
+impl fmt::Display for Place<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let dir = self.dir.display();
+        match self.dir.as_os_str().is_empty() {
+            true => f.write_str(self.file),
+            false => write!(f, "{}/{}", dir, self.file),
+        }
+    }
+}
+
+/// Whose anchors a key text was given as.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AnchorsOf<'a> {
+    /// The namespace of this name in `remote.json`.
+    Namespace(String<Alloc<'a>>),
+    /// `BLAZE_CACHE_PUBLIC_ANCHORS`.
+    PublicVar,
+}
+
+impl fmt::Display for AnchorsOf<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnchorsOf::Namespace(name) => write!(f, "namespace {name}"),
+            AnchorsOf::PublicVar => f.write_str("BLAZE_CACHE_PUBLIC_ANCHORS"),
+        }
+    }
+}
+
+/// Why the settings were not read: each names the file or the setting, never a secret's value.
+#[derive(Debug)]
+pub enum SettingsError<'a> {
+    /// A settings file could not be read.
+    File { at: Place<'a>, why: FileWhy },
+    /// `remote.json` is not its form.
+    Form { at: Place<'a>, why: Unread<'a> },
+    /// The credentials file is not JSON, at this line and column (its text is never quoted).
+    CredentialsNotJson { at: Place<'a>, line: usize, column: usize },
+    /// The credentials file is JSON of another shape: the path of field names, never a value.
+    CredentialsShape { at: Place<'a>, why: ShapeError<Alloc<'a>> },
+    /// The credentials file can be read by others than its owner.
+    CredentialsMode { at: Place<'a>, mode: u32 },
+    /// A variable is set to bytes that are not UTF-8.
+    NotUtf8 { var: &'static str },
+    /// A setting is in a file and in the environment.
+    Twice { what: &'static str },
+    /// The transport is neither `h1` nor `h3`.
+    Transport(String<Alloc<'a>>),
+    /// A bucket address that is not `https://<host>`.
+    Address(String<Alloc<'a>>),
+    /// A name (the bucket's, the root's, a namespace's) is refused.
+    Name(BadName),
+    /// An anchor key that is not 64 hex digits.
+    Anchor { of: AnchorsOf<'a>, text: String<Alloc<'a>> },
+    /// The public namespace's anchors are in `remote.json` and in the environment.
+    PublicAnchorsTwice,
+    /// An access key id without its secret.
+    AccessWithoutSecret,
+    /// A secret access key without its id.
+    SecretWithoutAccess,
+    /// The signing seed is not one.
+    Seed(BadSeed),
+}
+
+impl From<BadName> for SettingsError<'_> {
+    fn from(it: BadName) -> Self {
+        SettingsError::Name(it)
+    }
+}
+
+impl fmt::Display for SettingsError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SettingsError::File { at, why } => write!(f, "{at}: {why}"),
+            SettingsError::Form { at, why } => write!(f, "{at}: {why}"),
+            SettingsError::CredentialsNotJson { at, line, column } => write!(f, "{at}: not the credentials form (line {line}, column {column})"),
+            SettingsError::CredentialsShape { at, why } => write!(f, "{at}: not the credentials form ({why})"),
+            SettingsError::CredentialsMode { at, mode } => write!(f, "{at}: its mode is {:o}: a file of credentials is read only when no one but its owner can read it (chmod 600)", mode & 0o777),
+            SettingsError::NotUtf8 { var } => write!(f, "{var} is not UTF-8"),
+            SettingsError::Twice { what } => write!(f, "{what} is set both in a settings file and in the environment: set it in one"),
+            SettingsError::Transport(text) => write!(f, "{TRANSPORT_SETTING} is {:?}: it is \"h1\" or \"h3\"", text.as_str()),
+            SettingsError::Address(url) => write!(f, "the bucket address {:?} is refused: it is `https://<host>` with no path and no credentials in it", url.as_str()),
+            SettingsError::Name(it) => write!(f, "{it}"),
+            SettingsError::Anchor { of, text } => write!(f, "{of}: {:?} is not 64 hex digits (an Ed25519 public key)", text.as_str()),
+            SettingsError::PublicAnchorsTwice => f.write_str("the public namespace's anchors are set both in remote.json and in BLAZE_CACHE_PUBLIC_ANCHORS: set them in one"),
+            SettingsError::AccessWithoutSecret => f.write_str("an access key id is set without its secret access key (BLAZE_CACHE_SECRET_ACCESS_KEY)"),
+            SettingsError::SecretWithoutAccess => f.write_str("a secret access key is set without its access key id (BLAZE_CACHE_ACCESS_KEY_ID)"),
+            SettingsError::Seed(it) => write!(f, "{it}"),
+        }
+    }
+}
+
+impl core::error::Error for SettingsError<'_> {}
 
 /// The bucket.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct BucketSettings {
+pub struct BucketSettings<'a> {
     /// The S3 endpoint, for signed requests (writes, and reads of a private namespace).
-    pub endpoint: Option<String>,
-    pub name: Option<String>,
+    pub endpoint: Option<String<Alloc<'a>>>,
+    pub name: Option<String<Alloc<'a>>>,
     /// Where public objects are read without a login.
-    pub public_url: Option<String>,
+    pub public_url: Option<String<Alloc<'a>>>,
     pub cas: bool,
     /// What anonymous reads go over.
     pub transport: Transport,
@@ -226,11 +403,12 @@ impl Transport {
         }
     }
 
-    fn parse(text: &str) -> Result<Transport, String> {
+    /// The transport `text` names, if it names one.
+    fn parse(text: &str) -> Option<Transport> {
         match text {
-            "h1" => Ok(Transport::H1),
-            "h3" => Ok(Transport::H3),
-            other => Err(format!("{TRANSPORT_SETTING} is {other:?}: it is \"h1\" or \"h3\"")),
+            "h1" => Some(Transport::H1),
+            "h3" => Some(Transport::H3),
+            _ => None,
         }
     }
 }
@@ -239,16 +417,16 @@ impl Transport {
 pub const TRANSPORT_SETTING: &str = "bucket.transport (BLAZE_CACHE_TRANSPORT)";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct NamespaceSettings {
-    pub name: String,
+pub struct NamespaceSettings<'a> {
+    pub name: String<Alloc<'a>>,
     pub namespace: Namespace,
-    pub anchors: Vec<PublicKey>,
+    pub anchors: Vec<PublicKey, Alloc<'a>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Credentials {
-    pub access_key_id: String,
-    pub secret: Secret,
+pub struct Credentials<'a> {
+    pub access_key_id: String<Alloc<'a>>,
+    pub secret: Secret<'a>,
 }
 
 /// What can leave this machine, as `blaze cache status` says it.
@@ -264,34 +442,37 @@ pub enum Leaves {
 }
 
 #[derive(Debug)]
-pub struct Settings {
+pub struct Settings<'a> {
     pub enabled: bool,
-    pub bucket: Option<BucketSettings>,
-    pub namespaces: Vec<NamespaceSettings>,
-    pub root: String,
+    pub bucket: Option<BucketSettings<'a>>,
+    pub namespaces: Vec<NamespaceSettings<'a>, Alloc<'a>>,
+    pub root: String<Alloc<'a>>,
     pub sample_per_1024: u32,
-    pub credentials: Option<Credentials>,
+    pub credentials: Option<Credentials<'a>>,
     pub signer: Option<Signer>,
-    pub key_list: Option<PathBuf>,
+    /// The signed key list's path, as text.
+    pub key_list: Option<String<Alloc<'a>>>,
     /// The directory the settings were read from: what the cache keeps of its own (the
     /// HTTP/3 tickets, [`crate::http3::TICKETS_FILE`]) goes there too.
-    pub dir: PathBuf,
+    pub dir: &'a std::path::Path,
     /// Where each setting came from, for `status`: (setting, "file" or "environment").
-    pub from: Vec<(&'static str, &'static str)>,
+    pub from: Vec<(&'static str, &'static str), Alloc<'a>>,
 }
 
-fn env_text(env: Env<'_>, name: &'static str) -> Result<Option<String>, String> {
-    match env(name) {
-        None => Ok(None),
-        Some(value) if value.is_empty() => Ok(None),
-        Some(value) => value.into_string().map(Some).map_err(|_| format!("{name} is not UTF-8")),
+/// The variable `name` as text in `alloc`; `None` when unset or empty.
+fn env_text<'a>(env: Env<'_>, name: &'static str, alloc: Alloc<'a>) -> Result<Option<String<Alloc<'a>>>, SettingsError<'a>> {
+    match env.get_str(OsStr::from_text(name)) {
+        Err(_) => Err(SettingsError::NotUtf8 { var: name }),
+        Ok(None) => Ok(None),
+        Ok(Some(value)) if value.is_empty() => Ok(None),
+        Ok(Some(value)) => Ok(Some(String::from_str_in(value, alloc))),
     }
 }
 
 /// One setting from a file or the environment, refused when it is in both.
-fn one<T>(what: &'static str, file: Option<T>, env: Option<T>, from: &mut Vec<(&'static str, &'static str)>) -> Result<Option<T>, String> {
+fn one<'a, T>(what: &'static str, file: Option<T>, env: Option<T>, from: &mut Vec<(&'static str, &'static str), Alloc<'a>>) -> Result<Option<T>, SettingsError<'a>> {
     match (file, env) {
-        (Some(_), Some(_)) => Err(format!("{what} is set both in a settings file and in the environment: set it in one")),
+        (Some(_), Some(_)) => Err(SettingsError::Twice { what }),
         (Some(it), None) => {
             from.push((what, "file"));
             Ok(Some(it))
@@ -304,84 +485,99 @@ fn one<T>(what: &'static str, file: Option<T>, env: Option<T>, from: &mut Vec<(&
     }
 }
 
-fn anchors(what: &str, texts: &[String]) -> Result<Vec<PublicKey>, String> {
-    texts.iter().map(|it| PublicKey::from_hex(it).ok_or_else(|| format!("{what}: {it:?} is not 64 hex digits (an Ed25519 public key)"))).collect()
+/// The anchor keys `texts` name, given as `of`'s.
+fn anchors<'a, S: AsRef<str>>(of: &AnchorsOf<'a>, texts: &[S], alloc: Alloc<'a>) -> Result<Vec<PublicKey, Alloc<'a>>, SettingsError<'a>> {
+    let mut out = Vec::with_capacity_in(texts.len(), alloc);
+    for text in texts {
+        let text = text.as_ref();
+        match PublicKey::from_hex(text) {
+            Some(key) => out.push(key),
+            None => return Err(SettingsError::Anchor { of: of.clone(), text: String::from_str_in(text, alloc) }),
+        }
+    }
+    Ok(out)
 }
 
-impl Settings {
-    /// The settings of `root` and `env`.
-    pub fn read(root: &Path, env: Env<'_>) -> Result<Settings, String> {
-        let path = root.join(FILE);
-        let form: FileForm = match std::fs::read(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileForm { enabled: true, ..FileForm::default() },
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-            Ok(bytes) => read_json(&bytes).map_err(|e| format!("{}: {e}", path.display()))?,
+impl<'a> Settings<'a> {
+    /// The settings of `root` and `env`, kept in `alloc`.
+    pub fn read(root: &'a std::path::Path, env: Env<'_>, alloc: Alloc<'a>) -> Result<Settings<'a>, SettingsError<'a>> {
+        let at = Place { dir: root, file: FILE };
+        let form: FileForm<'a> = match read_whole(as_path(&joined(root, FILE, alloc)), FILE_MOST, alloc) {
+            Err(why) => return Err(SettingsError::File { at, why }),
+            Ok(None) => FileForm::absent(alloc),
+            Ok(Some(file)) => read_json(&file.bytes, alloc).map_err(|why| SettingsError::Form { at, why })?,
         };
-        let cpath = root.join(CREDENTIALS);
-        let creds: CredentialsForm = match std::fs::read(&cpath) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => CredentialsForm::default(),
-            Err(e) => return Err(format!("{}: {e}", cpath.display())),
-            Ok(bytes) => {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(&cpath).map_err(|e| format!("{}: {e}", cpath.display()))?.permissions().mode();
-                if mode & 0o077 != 0 {
-                    return Err(format!("{}: its mode is {:o}: a file of credentials is read only when no one but its owner can read it (chmod 600)", cpath.display(), mode & 0o777));
+        let cat = Place { dir: root, file: CREDENTIALS };
+        let creds: CredentialsForm<'a> = match read_whole(as_path(&joined(root, CREDENTIALS, alloc)), FILE_MOST, alloc) {
+            Err(why) => return Err(SettingsError::File { at: cat, why }),
+            Ok(None) => CredentialsForm::ABSENT,
+            Ok(Some(file)) => {
+                if file.mode & 0o077 != 0 {
+                    return Err(SettingsError::CredentialsMode { at: cat, mode: file.mode });
                 }
                 // The error never quotes the file: it holds secrets.
-                read_json(&bytes).map_err(|e| match e {
+                read_json(&file.bytes, alloc).map_err(|e| match e {
                     Unread::Json(e) => {
-                        let (line, column) = e.line_col(&bytes);
-                        format!("{}: not the credentials form (line {line}, column {column})", cpath.display())
+                        let (line, column) = e.line_col(&file.bytes);
+                        SettingsError::CredentialsNotJson { at: cat, line, column }
                     }
                     // A path of field names, never a value.
-                    Unread::Shape(e) => format!("{}: not the credentials form ({e})", cpath.display()),
+                    Unread::Shape(why) => SettingsError::CredentialsShape { at: cat, why },
                 })?
             }
         };
-        let mut from = Vec::new();
-        let bucket_form = form.bucket.unwrap_or_default();
-        let endpoint = one("bucket.endpoint (BLAZE_CACHE_ENDPOINT)", bucket_form.endpoint, env_text(env, "BLAZE_CACHE_ENDPOINT")?, &mut from)?;
-        let name = one("bucket.name (BLAZE_CACHE_BUCKET)", bucket_form.name, env_text(env, "BLAZE_CACHE_BUCKET")?, &mut from)?;
-        let public_url = one("bucket.public_url (BLAZE_CACHE_PUBLIC_URL)", bucket_form.public_url, env_text(env, "BLAZE_CACHE_PUBLIC_URL")?, &mut from)?;
-        let transport = one(TRANSPORT_SETTING, bucket_form.transport, env_text(env, "BLAZE_CACHE_TRANSPORT")?, &mut from)?;
-        let transport = transport.as_deref().map(Transport::parse).transpose()?.unwrap_or_default();
+        let mut from = Vec::new_in(alloc);
+        let bucket_form = form.bucket.unwrap_or(BucketForm::ABSENT);
+        let endpoint = one("bucket.endpoint (BLAZE_CACHE_ENDPOINT)", bucket_form.endpoint, env_text(env, "BLAZE_CACHE_ENDPOINT", alloc)?, &mut from)?;
+        let name = one("bucket.name (BLAZE_CACHE_BUCKET)", bucket_form.name, env_text(env, "BLAZE_CACHE_BUCKET", alloc)?, &mut from)?;
+        let public_url = one("bucket.public_url (BLAZE_CACHE_PUBLIC_URL)", bucket_form.public_url, env_text(env, "BLAZE_CACHE_PUBLIC_URL", alloc)?, &mut from)?;
+        let transport = match one(TRANSPORT_SETTING, bucket_form.transport, env_text(env, "BLAZE_CACHE_TRANSPORT", alloc)?, &mut from)? {
+            None => Transport::default(),
+            Some(text) => Transport::parse(&text).ok_or(SettingsError::Transport(text))?,
+        };
         let bucket = (endpoint.is_some() || name.is_some() || public_url.is_some()).then(|| BucketSettings { endpoint, name, public_url, cas: bucket_form.cas.unwrap_or(true), transport });
         for url in bucket.iter().flat_map(|it| it.endpoint.iter().chain(it.public_url.iter())) {
             if !url.starts_with("https://") || url.contains('@') || url.trim_end_matches('/').matches('/').count() != 2 {
-                return Err(format!("the bucket address {url:?} is refused: it is `https://<host>` with no path and no credentials in it"));
+                return Err(SettingsError::Address(url.clone()));
             }
         }
         if let Some(name) = bucket.as_ref().and_then(|it| it.name.as_ref()) {
-            name::part("bucket", name).map_err(|it| it.to_string())?;
+            name::part("bucket", name)?;
         }
 
-        let mut namespaces = Vec::new();
+        let mut namespaces = Vec::with_capacity_in(form.namespaces.len() + 1, alloc);
         for it in &form.namespaces {
-            let namespace = name::namespace_named(&it.name).map_err(|e| e.to_string())?;
-            namespaces.push(NamespaceSettings { name: it.name.clone(), namespace, anchors: anchors(&format!("namespace {}", it.name), &it.anchors)? });
+            let namespace = name::namespace_named(&it.name)?;
+            let anchors = anchors(&AnchorsOf::Namespace(it.name.clone()), &it.anchors, alloc)?;
+            namespaces.push(NamespaceSettings { name: it.name.clone(), namespace, anchors });
         }
-        if let Some(text) = env_text(env, "BLAZE_CACHE_PUBLIC_ANCHORS")? {
+        if let Some(text) = env_text(env, "BLAZE_CACHE_PUBLIC_ANCHORS", alloc)? {
             if namespaces.iter().any(|it| it.namespace == Namespace::PUBLIC) {
-                return Err("the public namespace's anchors are set both in remote.json and in BLAZE_CACHE_PUBLIC_ANCHORS: set them in one".to_owned());
+                return Err(SettingsError::PublicAnchorsTwice);
             }
-            let texts: Vec<String> = text.split(',').map(|it| it.trim().to_owned()).filter(|it| !it.is_empty()).collect();
-            namespaces.push(NamespaceSettings { name: "public".to_owned(), namespace: Namespace::PUBLIC, anchors: anchors("BLAZE_CACHE_PUBLIC_ANCHORS", &texts)? });
+            let mut texts: Vec<&str, Alloc<'a>> = Vec::new_in(alloc);
+            texts.extend(text.split(',').map(str::trim).filter(|it| !it.is_empty()));
+            let anchors = anchors(&AnchorsOf::PublicVar, &texts, alloc)?;
+            namespaces.push(NamespaceSettings { name: String::from_str_in("public", alloc), namespace: Namespace::PUBLIC, anchors });
             from.push(("namespaces.public.anchors (BLAZE_CACHE_PUBLIC_ANCHORS)", "environment"));
         }
 
-        let access = one("access_key_id (BLAZE_CACHE_ACCESS_KEY_ID)", creds.access_key_id, env_text(env, "BLAZE_CACHE_ACCESS_KEY_ID")?, &mut from)?;
-        let secret = one("secret_access_key (BLAZE_CACHE_SECRET_ACCESS_KEY)", creds.secret_access_key, env_text(env, "BLAZE_CACHE_SECRET_ACCESS_KEY")?, &mut from)?;
+        let access = one("access_key_id (BLAZE_CACHE_ACCESS_KEY_ID)", creds.access_key_id, env_text(env, "BLAZE_CACHE_ACCESS_KEY_ID", alloc)?, &mut from)?;
+        let secret = one("secret_access_key (BLAZE_CACHE_SECRET_ACCESS_KEY)", creds.secret_access_key, env_text(env, "BLAZE_CACHE_SECRET_ACCESS_KEY", alloc)?, &mut from)?;
         let credentials = match (access, secret) {
             (Some(access_key_id), Some(secret)) => Some(Credentials { access_key_id, secret: Secret(secret) }),
             (None, None) => None,
-            (Some(_), None) => return Err("an access key id is set without its secret access key (BLAZE_CACHE_SECRET_ACCESS_KEY)".to_owned()),
-            (None, Some(_)) => return Err("a secret access key is set without its access key id (BLAZE_CACHE_ACCESS_KEY_ID)".to_owned()),
+            (Some(_), None) => return Err(SettingsError::AccessWithoutSecret),
+            (None, Some(_)) => return Err(SettingsError::SecretWithoutAccess),
         };
-        let seed = one("signing_seed (BLAZE_CACHE_SIGNING_SEED)", creds.signing_seed, env_text(env, "BLAZE_CACHE_SIGNING_SEED")?, &mut from)?;
-        let signer = seed.map(|it| Signer::from_hex("the signing seed (BLAZE_CACHE_SIGNING_SEED)", &it)).transpose()?;
-        let key_list = one("key_list (BLAZE_CACHE_KEY_LIST)", creds.key_list, env_text(env, "BLAZE_CACHE_KEY_LIST")?.map(PathBuf::from), &mut from)?;
-        let root_name = form.root.unwrap_or_else(|| "main".to_owned());
-        name::part("root", &root_name).map_err(|it| it.to_string())?;
+        let seed = one("signing_seed (BLAZE_CACHE_SIGNING_SEED)", creds.signing_seed, env_text(env, "BLAZE_CACHE_SIGNING_SEED", alloc)?, &mut from)?;
+        let signer = match seed {
+            None => None,
+            Some(it) => Some(Signer::from_hex("the signing seed (BLAZE_CACHE_SIGNING_SEED)", &it).map_err(SettingsError::Seed)?),
+        };
+        let key_list = one("key_list (BLAZE_CACHE_KEY_LIST)", creds.key_list, env_text(env, "BLAZE_CACHE_KEY_LIST", alloc)?, &mut from)?;
+        let root_name = form.root.unwrap_or_else(|| String::from_str_in("main", alloc));
+        name::part("root", &root_name)?;
         Ok(Settings {
             enabled: form.enabled,
             bucket,
@@ -391,14 +587,14 @@ impl Settings {
             credentials,
             signer,
             key_list,
-            dir: root.to_owned(),
+            dir: root,
             from,
         })
     }
 
     /// The bucket, when anything may contact it: enabled and configured. `None` means blaze
     /// contacts nothing.
-    pub fn contacts(&self) -> Option<&BucketSettings> {
+    pub fn contacts(&self) -> Option<&BucketSettings<'a>> {
         self.bucket.as_ref().filter(|_| self.enabled)
     }
 
@@ -411,7 +607,7 @@ impl Settings {
         }
     }
 
-    pub fn namespace(&self, namespace: Namespace) -> Option<&NamespaceSettings> {
+    pub fn namespace(&self, namespace: Namespace) -> Option<&NamespaceSettings<'a>> {
         self.namespaces.iter().find(|it| it.namespace == namespace)
     }
 }
