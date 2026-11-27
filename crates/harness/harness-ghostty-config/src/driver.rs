@@ -239,6 +239,16 @@ pub enum AppearanceError {
     KeyString,
 }
 
+impl Show for AppearanceError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            AppearanceError::KeyString => {
+                out.str("the system appearance: CoreFoundation would not make the AppleInterfaceStyle key string");
+            }
+        }
+    }
+}
+
 /// The system appearance, asked at most every [`Cadence::APPEARANCE`]:
 /// `HARNESS_NATIVE_APPEARANCE=light|dark` when set, else macOS's `AppleInterfaceStyle` (read
 /// through CFPreferences, synchronised).
