@@ -149,3 +149,27 @@ Format for new entries:
 - **Kind**: `tooling` (rule 1)
 - **Friction / Bug**: `native_script.rs` ran `rustc +<pin> --print sysroot` (and, if that failed, the active `rustc`'s) and granted the real rustc to every native (Seatbelt) build script as `$RUSTC`, read-and-exec, outside the run's key. That is deleted; `$RUSTC` is now the keyed environment's `rustc`, which no `PATH` folder holds, so a native script that probes it (`autocfg`, `version_check`, `rustversion`, `serde_core`/`thiserror`/`libc`-style probes) sees the start fail. Wasm scripts get these probes answered from the probe table (`spawn_route.rs` `Route::Rustc`); native scripts have no such answer.
 - **Request**: The native fact shim answers `rustc` (`-vV`, `--print cfg`, probe compiles) from the same probe table the wasm route uses, linked under the shim's folder like `sw_vers`, so a native script's `$RUSTC` is blaze and its answers are in the key.
+
+### 2026-11-27 — bstd's `Budget` cannot take an allocator without changing `Net::limit` and `Dir::quota`
+
+- **Area**: `crates/blaze-std/src/budget.rs` (`Budget::new`), `crates/blaze-std/src/net.rs` (`Net::limit`, line 312), `crates/blaze-std/src/fs.rs` (`Dir::quota`, line 1537)
+- **Kind**: `bstd`
+- **Friction / Bug**: `Budget::new(limit, outer)` makes an `alloc::sync::Arc<Budget>` in the global heap (comment `// alloc: once per limit set`). An allocator parameter (`Budget::new(.., alloc)`) means the chain of outer budgets becomes `blaze_own::Arc<Budget, A>`, so `Net` and `Dir` would carry `A`, and their public `limit(&self, bytes)` and `quota(&self, bytes)` would need an allocator argument. The no-std lane of 2026-11-27 was additive only, so this was not built.
+- **Request**: `Net::limit(bytes, alloc)` and `Dir::quota(bytes, alloc)` take the allocator the budget lives in (the `Heap` grant's), or the budget lives inline in the capability with the outer one borrowed, with all callers ported in one batch.
+
+### 2026-11-27 — Piped stdin, a two-pipe wait and byte-held commands for `Spawner::output`
+
+- **Area**: `crates/blaze-core` (`linked::run::Input`, `Command`, `DeadlineFd`), `crates/blaze-std/src/procs/linked/output.rs`, `crates/blaze-std/src/procs/hermetic/native.rs`
+- **Kind**: `bstd`
+- **Friction / Bug**: bstd's `Spawner::output` (2026-11-27) covers std's `Command::output` and `.status()`. Three gaps remain:
+  - stdin: `Input` is only `Inherit | Null`, so the eight files that pipe bytes into a child cannot move: blaze-shell host.rs, bgit lib.rs and remote_transport.rs, harness daemon.rs, github.rs and runs.rs, blaze-core spawn.rs, blaze-cli tests/run_output.rs.
+  - waiting: nothing waits on two descriptors at once, so stdout and stderr are read in 2 ms turns each (JANK, the same in `hermetic/native.rs`).
+  - bytes: `Command` holds std `OsString`/`PathBuf` made from text, so a part that is not UTF-8 is refused (`PartFault::NotText`).
+- **Request**: `Input::Bytes` with a `Started::stdin` write end; `DeadlineFd::read_either(&self, other, a, b, deadline, clock)` over `wait::readable(&mut [PollFd])`, replacing both 2 ms slices; and a `Command` that holds `blaze_own::OsStr` bytes.
+
+### 2026-11-27 — No `blaze-sys` fd pair type; the owned and borrowed descriptors already exist
+
+- **Area**: `crates/blaze-sys` (`OwnedFd`, `Fd`)
+- **Kind**: `bstd`
+- **Friction / Bug**: The no-std lane was asked for an fd pair type in blaze-sys. `OwnedFd` and the borrowed `blaze_sys::Fd` already exist, and `#[blaze::linear]` (must-consume) does not fit a descriptor that closes on drop, so nothing new was built. blaze-core still has 64 matches naming std's `OwnedFd`/`BorrowedFd`/`AsFd`.
+- **Request**: Port blaze-core's std fd uses onto `blaze_sys::{OwnedFd, Fd}` in one batch, then ban `std::os::fd` there with a clippy ban.
