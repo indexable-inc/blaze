@@ -56,6 +56,9 @@ mod left_out;
 /// `symbols_of` and the link table on ring's in-body `prefixed_extern!`: one symbol.
 #[cfg(test)]
 mod ring_in_body_tests;
+/// `#[linkage = ".."]` read once (`linkage_of`), honoured or refused by name, never absent.
+#[cfg(test)]
+mod linkage_tests;
 pub use left_out::{LeftAt, LeftOut};
 pub mod lazy;
 pub mod walk_report;
@@ -109,6 +112,9 @@ pub enum Front2Refusal {
     NoHead { function: Box<str> },
     /// A fn's attributes could not be read from its signature's lowering.
     Attrs { function: Box<str>, why: Box<str> },
+    /// Fn `item`'s `#[linkage = ".."]` is one blaze does not build as Rust does, or no linkage
+    /// ([`linkage_of`]): never read as absent.
+    Linkage { item: Box<str>, refused: LinkageRefused },
     /// The names source did not list crate `krate`'s items (over records: its items record
     /// did not read; the error is in the source's log).
     Unlisted { krate: usize },
@@ -204,6 +210,7 @@ impl core::fmt::Display for Front2Refusal {
             }
             Front2Refusal::NoHead { function } => write!(f, "front2: `{function}` has no head in the store (front2's)"),
             Front2Refusal::Attrs { function, why } => write!(f, "front2: `{function}`'s attributes: {why}"),
+            Front2Refusal::Linkage { item, refused } => write!(f, "front2: `{item}`: {refused}"),
             Front2Refusal::Unlisted { krate } => write!(f, "front2: the items of crate {krate} were not listed by the names source"),
             Front2Refusal::Unplaced { function } => write!(f, "front2: whether an `extern` block declares `{function}` was not answered by the names source"),
             Front2Refusal::Abi { function, abi } => write!(f, "front2: `{function}`'s ABI {abi:?} is neither Rust nor C"),
@@ -1570,6 +1577,119 @@ struct Symbols {
     extern_weak: bool,
 }
 
+/// A `#[linkage = ".."]` value: the nine LLVM linkages the pinned nightly reads
+/// (`feature(linkage)`; rustc_attr_parsing link_attrs.rs `LinkageParser`; any other string is
+/// "invalid linkage specified"). Read once by [`linkage_of`], for fns ([`symbols_of`]) and
+/// statics (statics.rs `static_attrs_of`) alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Linkage {
+    AvailableExternally,
+    Common,
+    ExternWeak,
+    External,
+    Internal,
+    LinkOnce,
+    LinkOnceOdr,
+    Weak,
+    WeakOdr,
+}
+
+impl Linkage {
+    /// Every value, in rustc's order.
+    pub const ALL: [Linkage; 9] = [
+        Linkage::AvailableExternally,
+        Linkage::Common,
+        Linkage::ExternWeak,
+        Linkage::External,
+        Linkage::Internal,
+        Linkage::LinkOnce,
+        Linkage::LinkOnceOdr,
+        Linkage::Weak,
+        Linkage::WeakOdr,
+    ];
+
+    /// The string the attribute writes.
+    pub const fn written(self) -> &'static str {
+        match self {
+            Linkage::AvailableExternally => "available_externally",
+            Linkage::Common => "common",
+            Linkage::ExternWeak => "extern_weak",
+            Linkage::External => "external",
+            Linkage::Internal => "internal",
+            Linkage::LinkOnce => "linkonce",
+            Linkage::LinkOnceOdr => "linkonce_odr",
+            Linkage::Weak => "weak",
+            Linkage::WeakOdr => "weak_odr",
+        }
+    }
+
+    /// Whether blaze's code and link model carries this linkage, so an item that writes it is
+    /// built as Rust builds it. blaze-code's records carry two bindings: a strong external
+    /// definition (every fn and static blaze makes) and a weak UNDEFINED reference
+    /// (`Space::WeakOutside`, null when nothing defines it). `external` is the first (what an
+    /// item without the attribute already is: visible by its symbol); `extern_weak` the second
+    /// (a foreign static's only; the item forms refuse it elsewhere). The seven others bind a
+    /// DEFINITION weakly, once per program, locally or not at all (`weak`, `weak_odr`,
+    /// `linkonce`, `linkonce_odr`, `common`, `internal`, `available_externally`): no record
+    /// carries that (blaze-export writes every definition `STB_GLOBAL`/`N_EXT`), so building one
+    /// would be a different program (a `weak` definition that must lose to a strong one would
+    /// clash or win instead).
+    pub const fn carried(self) -> bool {
+        matches!(self, Linkage::External | Linkage::ExternWeak)
+    }
+}
+
+/// Why a `#[linkage]` attribute is refused: never read as absent (rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkageRefused {
+    /// A value Rust reads that blaze's records cannot carry yet ([`Linkage::carried`]).
+    Unsupported { value: Linkage },
+    /// A string that is none of the nine values: Rust refuses it too ("invalid linkage
+    /// specified").
+    Unknown { written: Box<str> },
+    /// The attribute is not `#[linkage = "<string>"]`: its arguments as written.
+    Malformed { written: Box<str> },
+}
+
+impl core::fmt::Display for LinkageRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            LinkageRefused::Unsupported { value } => write!(
+                f,
+                "`#[linkage = \"{}\"]` is not supported yet: blaze's code records carry a strong external definition and a weak undefined reference only (program.rs `Linkage::carried`)",
+                value.written()
+            ),
+            LinkageRefused::Unknown { written } => write!(f, "`#[linkage = \"{written}\"]`: invalid linkage specified (not one of the nine values Rust reads)"),
+            LinkageRefused::Malformed { written } => write!(f, "`#[linkage{written}]`: the attribute takes one string, `#[linkage = \"..\"]`"),
+        }
+    }
+}
+
+/// Reads a `#[linkage]` attribute's arguments (`args`: the text after the path, `= "weak"`)
+/// into a value blaze builds as Rust does, or refuses it: an unknown or malformed value, or one
+/// blaze's records cannot carry ([`Linkage::carried`]).
+pub fn linkage_of(args: &str) -> Result<Linkage, LinkageRefused> {
+    let malformed = || LinkageRefused::Malformed { written: Box::from(args) };
+    let lit = args.trim().strip_prefix('=').ok_or_else(malformed)?.trim();
+    // A plain string, or a raw one (`r"weak"`, `r#"weak"#`); a value with escapes is no linkage
+    // name, so it is Unknown below once unquoted, never stripped of its backslashes.
+    let quoted = match lit.strip_prefix('r') {
+        Some(raw) => {
+            let opened = raw.trim_start_matches('#');
+            let hashes = raw.len() - opened.len();
+            let body_len = opened.len().checked_sub(hashes).ok_or_else(malformed)?;
+            if !opened.as_bytes()[body_len..].iter().all(|&b| b == b'#') {
+                return Err(malformed());
+            }
+            &opened[..body_len]
+        }
+        None => lit,
+    };
+    let inner = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')).ok_or_else(malformed)?;
+    let value = Linkage::ALL.into_iter().find(|l| l.written() == inner).ok_or_else(|| LinkageRefused::Unknown { written: Box::from(inner) })?;
+    if value.carried() { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
+}
+
 /// The identifier a signature's lowering declares, `r#` dropped: the symbol `#[no_mangle]`
 /// gives a fn (the Reference, [abi.no_mangle]: "the symbol name for the function ... will be
 /// the same as the item's name"), wherever the fn is declared, in a block too.
@@ -1623,10 +1743,15 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "track_caller" => out.track_caller = true,
             "cold" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::COLD,
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
+            // Every value read, none taken as absent: `external` is what the fn already is,
+            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), the
+            // rest are refused here ([`Linkage::carried`]).
             "linkage" => {
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
-                if t.trim().trim_start_matches('=').trim().trim_matches('"') == "extern_weak" {
-                    out.extern_weak = true;
+                match linkage_of(t).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
+                    Linkage::ExternWeak => out.extern_weak = true,
+                    Linkage::External => {}
+                    other => return Err(Front2Refusal::Linkage { item: path.into(), refused: LinkageRefused::Unsupported { value: other } }),
                 }
             }
             "inline" => {

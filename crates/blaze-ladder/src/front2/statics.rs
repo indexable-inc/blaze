@@ -230,7 +230,8 @@ pub(crate) fn foreign_kind<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: It
 }
 
 /// Whether static `k`'s signature carries `#[thread_local]` and/or `#[linkage = "extern_weak"]`
-/// (its attribute rows, read as program.rs `symbols_of` reads a fn's), plus whether its crate
+/// (its attribute rows, read as program.rs `symbols_of` reads a fn's; any other `#[linkage]`
+/// but `external` is refused, program.rs `Linkage::carried`), plus whether its crate
 /// targets single-threaded WebAssembly (`target_family = "wasm"` without `target_feature = "atomics"`).
 fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -> Result<(bool, bool, bool), Box<str>> {
     let refuse = |why: String| Box::<str>::from(format!("its attributes: {why}"));
@@ -260,9 +261,13 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
         if path == "thread_local" {
             thread_local = true;
         } else if path == "linkage" {
-            let val = text(a.args)?.trim().trim_start_matches('=').trim().trim_matches('"');
-            if val == "extern_weak" {
-                extern_weak = true;
+            // Every value read, none taken as absent (program.rs `linkage_of`): `external` is
+            // what the static already is, `extern_weak` is a foreign static's (refused on a
+            // Rust static by `one_static`), the rest are refused.
+            match super::program::linkage_of(text(a.args)?).map_err(|refused| refuse(format!("{refused}")))? {
+                super::program::Linkage::ExternWeak => extern_weak = true,
+                super::program::Linkage::External => {}
+                value => return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value }))),
             }
         }
     }
