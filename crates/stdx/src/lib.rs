@@ -28,7 +28,6 @@ pub mod file_lock;
 pub mod iter;
 pub mod lend;
 pub mod myers;
-pub mod panic_context;
 
 pub use either::Either;
 pub use lend::lend;
