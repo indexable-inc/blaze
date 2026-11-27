@@ -199,6 +199,24 @@ pub enum DiagCode {
     /// E0391: recursive cycle while inferring a return-type `_` placeholder (e.g. `Result<T, _>`
     /// or `-> _`); add an explicit return/error type to break the cycle.
     InferredErrorSetCycle,
+    /// `become` of what is no call (RFC 3407, rustc's check_tail_calls.rs: "`become` requires a
+    /// function call"; an operator is no call): at the operand. rustc gives the `become`
+    /// findings no code (rules/tail_call.rs).
+    BecomeNotACall,
+    /// `become` of a call whose callee is no fn item and no fn pointer (a closure, a call
+    /// through an `Fn*` trait): at the callee, `found` its type.
+    BecomeCallee,
+    /// `become` in a closure or an async block (an async fn's body is one): at the `become`.
+    BecomeInClosure,
+    /// `become` in a body that is no fn's (a const's, a static's): at the `become`.
+    BecomeOutsideFn,
+    /// `become` whose callee's inputs and output (regions erased, after inference) are not the
+    /// caller's: at the `become`, `expected` the caller's signature as a fn pointer, `found`
+    /// the callee's.
+    BecomeSignature,
+    /// `become` whose callee's ABI is not the caller's: at the `become`, the two signatures
+    /// as `BecomeSignature`.
+    BecomeAbi,
 }
 
 impl DiagCode {
@@ -278,6 +296,12 @@ impl DiagCode {
             DiagCode::UnionPatternFields => "E0784",
             DiagCode::OrPatternUnbound => "E0408",
             DiagCode::OrPatternBindingMode => "E0409",
+            DiagCode::BecomeNotACall
+            | DiagCode::BecomeCallee
+            | DiagCode::BecomeInClosure
+            | DiagCode::BecomeOutsideFn
+            | DiagCode::BecomeSignature
+            | DiagCode::BecomeAbi => "E0000",
         }
     }
 }

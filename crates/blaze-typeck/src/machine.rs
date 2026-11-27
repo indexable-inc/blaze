@@ -442,6 +442,7 @@ pub(crate) struct MachineSnapshot<S> {
     union_pats: usize,
     inferred_err_coercions: usize,
     deferred_try_obs: usize,
+    tail_calls: usize,
 }
 
 /// Per-match narrowing state for a structural union scrutinee (`rules/control.rs`).
@@ -698,6 +699,12 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// finalized in `finish_body`, preventing `impl<T> From<T> for T` from binding `inferred_err_var`
     /// prematurely to the first `?` error type.
     pub deferred_try_obs: Vec<(ItemKey, TyList, Cause), Alloc<'a>>,
+    /// The owner's signature as the body sees it (rules/control.rs `start_body`): its inputs
+    /// and its output, when the owner is a fn. What a `become`'s callee must match.
+    pub own_sig: Option<(TyList, Ty)>,
+    /// Each `become`'s callee signature, compared with `own_sig` over the settled types
+    /// (rules/tail_call.rs `tail_call_signatures`).
+    pub tail_calls: Vec<crate::rules::tail_call::PendingTailCall, Alloc<'a>>,
 }
 
 impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
@@ -835,6 +842,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             inferred_err_var: None,
             inferred_err_coercions: Vec::new_in(alloc),
             deferred_try_obs: Vec::new_in(alloc),
+            own_sig: None,
+            tail_calls: Vec::new_in(alloc),
             alloc,
         })
     }
@@ -2204,6 +2213,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             union_pats: self.union_pats.len(),
             inferred_err_coercions: self.inferred_err_coercions.len(),
             deferred_try_obs: self.deferred_try_obs.len(),
+            tail_calls: self.tail_calls.len(),
         }
     }
 
@@ -2236,6 +2246,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.union_pats.truncate(s.union_pats);
         self.inferred_err_coercions.truncate(s.inferred_err_coercions);
         self.deferred_try_obs.truncate(s.deferred_try_obs);
+        self.tail_calls.truncate(s.tail_calls);
     }
 
     /// Runs `f` in a snapshot that is always rolled back (`probe`).

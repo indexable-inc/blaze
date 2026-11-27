@@ -116,6 +116,8 @@ mod self_impl_args;
 mod self_paths;
 mod self_ty_paths;
 mod type_alias_paths;
+/// `become`: the operand a call, the callee's signature the caller's (rules/tail_call.rs).
+mod tail_call;
 mod trait_relative_value;
 mod inherent_impl_clauses;
 mod unsized_arg_hint;

@@ -162,6 +162,10 @@ pub enum Malformed {
     NoRecordSchema(ExprId),
     /// A record literal's field `name` that its filed schema does not hold.
     RecordFieldOutsideSchema { expr: ExprId, name: crate::ids::Name },
+    /// A `become` (the expression) whose checked operand has no callee the check knows: a
+    /// method call with no callee row in a body with no finding, or tail calls noted in a body
+    /// with no fn signature (rules/tail_call.rs).
+    TailCallee(ExprId),
 }
 
 /// How a region column did not walk with its type (`Malformed::RegionColumn`).
