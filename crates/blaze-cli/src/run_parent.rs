@@ -1083,6 +1083,9 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
     /// files: [`Front::named`] asks the maker's program first).
     fn records_shown(&mut self, item: ItemKey) -> Option<blaze_ladder::front2::item_shown::ItemShown> {
         use blaze_ladder::front2::source::NamesSource;
+        // Harmless: this only names an item in a report (a fault, a refusal), which then shows
+        // its key; the names records' own failure stops the run where the maker opens them
+        // (`maker`'s `self.names()?`), never here.
         let records = self.names().ok()?.records;
         let lib = records.key_beginning(item.0.to_be_bytes())?;
         Some(blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib))

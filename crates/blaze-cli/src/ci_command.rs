@@ -23,7 +23,6 @@ use blaze_report::frame::Choice;
 use blaze_report::frame::words::{self, Area, Kind as WordKind};
 use bstd::Cx;
 use bstd::entry::Status;
-use bstd::env::VarName;
 use bstd::fs::{Content, Dir, Durable, Fs, ReadWrite};
 use bstd::mem::{Bytes, Frame, format_in};
 use bstd::out::Out;
@@ -924,16 +923,13 @@ pub(crate) fn run(
     let ci_args = parse_ci_args(args)?;
     let started = clock.now();
 
-    let env_var = |name: &str| -> Option<&str> {
-        env?.get(&VarName::new(name).ok()?).ok().flatten()
-    };
-    let in_github = env_var("GITHUB_ACTIONS") == Some("true");
+    let in_github = crate::env_var(env, "GITHUB_ACTIONS")? == Some("true");
     let github_mode = match ci_args.style {
         OutputStyle::GitHub => true,
         OutputStyle::Plain => false,
         OutputStyle::Auto => in_github,
     };
-    let step_summary_path = env_var("GITHUB_STEP_SUMMARY").filter(|s| !s.is_empty());
+    let step_summary_path = crate::env_var(env, "GITHUB_STEP_SUMMARY")?.filter(|s| !s.is_empty());
 
     let mut flags = crate::Flags::empty();
     flags.dir = ci_args.dir;

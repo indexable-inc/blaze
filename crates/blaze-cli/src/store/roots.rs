@@ -230,6 +230,8 @@ pub(crate) fn keep_program<D: Driver>(lent: &Lent<D, StoreAlloc>, today: &start_
 /// root alive without replacing it).
 pub(crate) fn renew_program<D: Driver>(lent: &Lent<D, StoreAlloc>, name: &start_list::ListName) {
     let root = RootName::program(name);
+    // Harmless: `Renewed` is no failure; `Missing` (no `blaze run` rooted it yet, or it expired)
+    // has nothing to renew, and the next run roots it anew.
     let _ = lent.renew_root(root.as_str(), ROOT_LIFE_NS);
 }
 

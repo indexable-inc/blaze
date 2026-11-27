@@ -1251,6 +1251,8 @@ impl<'a> Stored<'a> {
             }
         });
         match cached {
+            // Never the default: a decoded shard holds `[Key; RADIX_LEAF_PAGES]` (blaze-engine
+            // pages.rs `decode_radix_shard`) and `slot_idx` is masked below that (`Root::shard_of`).
             Some(shard) => Ok(shard.keys.get(slot_idx).copied().unwrap_or_default()),
             None => Err(self.refused.get().copied().unwrap_or(PagesError::Count { page: pages::ROOT_PAGE, count: page })),
         }
@@ -2711,6 +2713,7 @@ pub(crate) fn adopt_certified<'m, D: Driver, S: Sharing>(
             let from_leaf = shard * leaves_per_reach;
             let to_leaf = (from_leaf + leaves_per_reach).min(root_dir.page_shards.len());
             for leaf_idx in from_leaf..to_leaf {
+                // Never the default: `to_leaf` is capped at `page_shards.len()`.
                 let shard_key = root_dir.page_shards.get(leaf_idx).copied().unwrap_or_default();
                 if shard_key == Key::default() {
                     continue;
@@ -2888,6 +2891,7 @@ pub(crate) fn verify_reach_roots<D: Driver>(
         let from_leaf = shard * leaves_per_reach;
         let to_leaf = (from_leaf + leaves_per_reach).min(root.page_shards.len());
         for leaf_idx in from_leaf..to_leaf {
+            // Never the default: `to_leaf` is capped at `page_shards.len()`.
             let shard_key = root.page_shards.get(leaf_idx).copied().unwrap_or_default();
             if shard_key == Key::default() {
                 continue;
@@ -3858,6 +3862,7 @@ fn publish_reach_shards_from<D: Driver>(
                 let from_leaf = shard * leaves_per_reach;
                 let to_leaf = (from_leaf + leaves_per_reach).min(encoded.page_shards.len());
                 for leaf_idx in from_leaf..to_leaf {
+                    // Never the default: `to_leaf` is capped at `page_shards.len()`.
                     let shard_key = encoded.page_shards.get(leaf_idx).copied().unwrap_or_default();
                     if shard_key == Key::default() {
                         continue;

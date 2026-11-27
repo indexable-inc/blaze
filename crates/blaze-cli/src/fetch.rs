@@ -1487,6 +1487,8 @@ mod net {
             room: u64,
             write: &mut dyn FnMut(&[u8], Result<&mut [u8], StoreFailure>) -> Option<u64>,
         ) -> Reserved {
+            // Harmless: no body is kept for a local archive's reserve (blaze-fetch drive.rs
+            // `Effect::Local`), whose `write` ignores this one and copies the archive's bytes.
             let body = self.io.kept.remove(&unit).unwrap_or_default();
             let made = match &mut self.io.disk {
                 Some(disk) => Ok(disk),

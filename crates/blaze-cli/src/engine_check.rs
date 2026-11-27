@@ -29,7 +29,6 @@ use blaze_drive::{Kind, Locate, Name, Why};
 use blaze_engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Phase, Planned, Pool, SMap, SSet, SVec, Stage, StoredPages, Task};
 use blaze_own::{SharedAlloc, Vec};
 use bstd::entry::Status;
-use bstd::env::VarName;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::Cx;
 use bstd::mem::{Frame, TASK_FRAME};
@@ -437,7 +436,7 @@ pub(crate) fn warm_toolchain(
         }
     }
     let request = request_frame()?;
-    let home_var = env.and_then(|e| e.get(&VarName::new("HOME").ok()?).ok().flatten());
+    let home_var = crate::env_var(env, "HOME")?;
     let home = crate::store::Home::of(cx, fs, home_var)?;
     let rel_ws = "v2/warm-toolchain";
     write_warm_file(cx, home.dir(), "v2/warm-toolchain/Cargo.toml", WARM_WORKSPACE_TOML, &request)?;
@@ -725,7 +724,7 @@ fn edge_at<'l, R>(
     frame: &'l Frame,
     then: impl for<'f> FnOnce(Edge<'f>, &mut Phases) -> Result<R, CliError>,
 ) -> Result<R, CliError> {
-    let var = |name: &str| -> Option<&str> { env?.get(&VarName::new(name).ok()?).ok().flatten() };
+    let var = |name: &str| -> Result<Option<&str>, CliError> { crate::env_var(env, name) };
     // The named origin, opened as `check-old` opens it (main.rs): a miss is read from it.
     // Declared before `shown`: the request's options and what it prints share one lifetime
     // (`checking` takes `&mut Shown<'f>`), so the origin must outlive the printer's state.
@@ -742,7 +741,7 @@ fn edge_at<'l, R>(
         Some(located) => located,
         None => match flags.dir {
             Some(raw) if why.is_none() && crate::single_file::is_script_arg(raw) => {
-                crate::single_file::prepare(cx, fs, var("HOME"), raw, frame)?
+                crate::single_file::prepare(cx, fs, var("HOME")?, raw, frame)?
             }
             _ => {
                 // `why`'s first word is its target, never a checkout: it stands where blaze was started.
@@ -760,7 +759,7 @@ fn edge_at<'l, R>(
     let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
-    let cargo_home = match (var("CARGO_HOME"), var("HOME")) {
+    let cargo_home = match (var("CARGO_HOME")?, var("HOME")?) {
         (Some(cargo), _) => Some(bstd::mem::format_in!(frame, "{cargo}")),
         (None, Some(home)) => Some(bstd::mem::format_in!(frame, "{}/.cargo", home.trim_end_matches('/'))),
         (None, None) => None,
@@ -776,12 +775,12 @@ fn edge_at<'l, R>(
     // `Driver::Phases` script plan or a native `run`/`test`/`export` actually needs the SDK.
     let lazy_sdk = LazySdk {
         fs,
-        sdkroot: var("SDKROOT"),
+        sdkroot: var("SDKROOT")?,
         xcrun_env: crate::sdk::XcrunEnv {
-            path: var("PATH"),
-            developer_dir: var("DEVELOPER_DIR"),
-            home: var("HOME"),
-            toolchains: var("TOOLCHAINS"),
+            path: var("PATH")?,
+            developer_dir: var("DEVELOPER_DIR")?,
+            home: var("HOME")?,
+            toolchains: var("TOOLCHAINS")?,
         },
         frame,
         resolved: core::cell::OnceCell::new(),
@@ -798,21 +797,21 @@ fn edge_at<'l, R>(
     let place = Place {
         checkout: served.root_text().unwrap_or(checkout_at),
         served,
-        cert_file: var("SSL_CERT_FILE"),
-        cert_dir: var("SSL_CERT_DIR"),
+        cert_file: var("SSL_CERT_FILE")?,
+        cert_dir: var("SSL_CERT_DIR")?,
         rustflags: blaze_manifest::rustflags::RustflagsEnv {
-            encoded: var("CARGO_ENCODED_RUSTFLAGS"),
-            plain: var("RUSTFLAGS"),
-            build: var("CARGO_BUILD_RUSTFLAGS"),
-            target: var(target_rustflags_var.as_str()),
+            encoded: var("CARGO_ENCODED_RUSTFLAGS")?,
+            plain: var("RUSTFLAGS")?,
+            build: var("CARGO_BUILD_RUSTFLAGS")?,
+            target: var(target_rustflags_var.as_str())?,
         },
-        home: var("HOME"),
+        home: var("HOME")?,
         max_store_bytes,
         cargo_home: cargo_home.as_ref().map(|cargo| cargo.as_str()),
         start: served.root_text(),
         sdk,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
-        lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")),
+        lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
     };
     let terminal = out.is_terminal();
     let caps = blaze_report::frame::detect(&var, terminal, out.size().map(|size| size.cols), flags.color);
@@ -2216,16 +2215,12 @@ pub(crate) fn open_pinned_standing<R>(
 ) -> Result<R, CliError> {
     let request = request_frame()?;
     let frame = &request;
-    let var = |name: &str| -> Option<&str> {
-        let env = env?;
-        let key = VarName::new(name).ok()?;
-        env.get(&key).ok().flatten()
-    };
+    let var = |name: &str| -> Result<Option<&str>, CliError> { crate::env_var(env, name) };
     let root = open_abs_dir(cx, fs, checkout_abs)?;
     let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
     let workers = NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN);
     let producers = crate::producers::table(host.build_id()?.as_bytes());
-    let cargo_home_buf = match (var("CARGO_HOME"), manifest_cargo_home) {
+    let cargo_home_buf = match (var("CARGO_HOME")?, manifest_cargo_home) {
         (Some(c), _) => Some(bstd::mem::format_in!(frame, "{c}")),
         (None, Some(c)) => Some(bstd::mem::format_in!(frame, "{c}")),
         (None, None) => Some(bstd::mem::format_in!(frame, "{}/.cargo", store_home.trim_end_matches('/'))),
@@ -2239,12 +2234,12 @@ pub(crate) fn open_pinned_standing<R>(
     };
     let lazy_sdk = LazySdk {
         fs,
-        sdkroot: var("SDKROOT").or(manifest_sdk_root),
+        sdkroot: var("SDKROOT")?.or(manifest_sdk_root),
         xcrun_env: crate::sdk::XcrunEnv {
-            path: var("PATH"),
-            developer_dir: var("DEVELOPER_DIR"),
-            home: var("HOME").or(Some(store_home)),
-            toolchains: var("TOOLCHAINS"),
+            path: var("PATH")?,
+            developer_dir: var("DEVELOPER_DIR")?,
+            home: var("HOME")?.or(Some(store_home)),
+            toolchains: var("TOOLCHAINS")?,
         },
         frame,
         resolved: core::cell::OnceCell::new(),
@@ -2257,13 +2252,13 @@ pub(crate) fn open_pinned_standing<R>(
     let place = Place {
         checkout: served.root_text().unwrap_or(checkout_abs),
         served,
-        cert_file: var("SSL_CERT_FILE"),
-        cert_dir: var("SSL_CERT_DIR"),
+        cert_file: var("SSL_CERT_FILE")?,
+        cert_dir: var("SSL_CERT_DIR")?,
         rustflags: blaze_manifest::rustflags::RustflagsEnv {
-            encoded: var("CARGO_ENCODED_RUSTFLAGS"),
-            plain: var("RUSTFLAGS"),
-            build: var("CARGO_BUILD_RUSTFLAGS"),
-            target: var(target_rustflags_var.as_str()),
+            encoded: var("CARGO_ENCODED_RUSTFLAGS")?,
+            plain: var("RUSTFLAGS")?,
+            build: var("CARGO_BUILD_RUSTFLAGS")?,
+            target: var(target_rustflags_var.as_str())?,
         },
         home: Some(store_home),
         max_store_bytes,
@@ -2271,7 +2266,7 @@ pub(crate) fn open_pinned_standing<R>(
         start: served.root_text().or(Some(checkout_abs)),
         sdk,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
-        lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")),
+        lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
     };
     let opened = crate::store::open_for_command(
         cx,

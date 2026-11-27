@@ -1071,13 +1071,7 @@ pub fn open_for_command(
 ) -> Result<Opened, CliError> {
     let mut home = Home::of(cx, fs, home_str)?;
     home.bg_gc = crate::gc::BgGc::detached(cx, host, home_str, max_store_bytes, heap.alloc());
-    let boot = match host.boot() {
-        Ok(boot) => Some(boot_fact(&boot)),
-        Err(why) => {
-            err.line(cx, format_args!("blaze: no boot fact ({why}): each segment an earlier command wrote is checked once"))?;
-            None
-        }
-    };
+    let boot = boot_or_said(cx, host, err)?;
     let nonce = nonce(rng);
     let ns = |clock: &Clock| u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
     let began = ns(clock);
@@ -1103,6 +1097,19 @@ pub(crate) fn boot_fact(boot: &blaze_core::Boot) -> u64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&boot.0[..8]);
     u64::from_le_bytes(first)
+}
+
+/// The machine's boot fact for a store open ([`Facts::boot`]), the one reader of it (rule 30):
+/// `None` when the host gives none, said on `said` with its cause (each segment an earlier
+/// command wrote is then checked once), never dropped unsaid.
+pub(crate) fn boot_or_said(cx: &Cx, host: &bstd::host::Host, said: &Out) -> Result<Option<u64>, CliError> {
+    match host.boot() {
+        Ok(boot) => Ok(Some(boot_fact(&boot))),
+        Err(why) => {
+            said.line(cx, format_args!("blaze: no boot fact ({why}): each segment an earlier command wrote is checked once"))?;
+            Ok(None)
+        }
+    }
 }
 
 /// How [`after_answer_printed_with`] disposes of the closed store once commits and lease release

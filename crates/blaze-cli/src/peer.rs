@@ -37,7 +37,7 @@ use bstd::args::Args;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::entry::Status;
-use bstd::env::{Env, VarName};
+use bstd::env::Env;
 use bstd::fs::{Dir, Fs, FsError, HomeError, ReadOnly};
 use bstd::mem::{Bytes, Frame, MemError, TASK_FRAME, Tag};
 use bstd::net::{
@@ -1724,11 +1724,7 @@ pub(crate) fn run(
     let net = net.ok_or(CliError::Peer(PeerError::NoNet))?;
     let frame = cx.frame();
 
-    let env_var = |name: &'static str| -> Option<&str> {
-        let key = VarName::new(name).ok()?;
-        env?.get(&key).ok().flatten()
-    };
-    let cargo_home = match (env_var("CARGO_HOME"), env_var("HOME")) {
+    let cargo_home = match (crate::env_var(env, "CARGO_HOME")?, crate::env_var(env, "HOME")?) {
         (Some(cargo), _) => bstd::mem::format_in!(frame, "{cargo}"),
         (None, Some(home)) => bstd::mem::format_in!(frame, "{}/.cargo", home.trim_end_matches('/')),
         (None, None) => return Err(CliError::Peer(PeerError::NoCargoHome)),

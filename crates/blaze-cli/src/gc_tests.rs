@@ -702,3 +702,24 @@ fn unlimited_budget_preserves_unexpired_build_script_files() {
         assert!(home.dir().stat(&cx, &Path::new(kept).expect("p")).expect("s").is_some(), "kept: {kept}");
     }
 }
+
+/// An edge variable the command's `Env` may not read is an error naming it (main.rs
+/// `env_var`), never read as unset: before, a narrowed `Env` gave the default budget. The
+/// cause removed (the variable allowed again), the same read answers its value.
+#[test]
+fn a_variable_the_env_may_not_read_is_an_error_never_unset() {
+    let vars = bstd::env::Vars::from_pairs_in(&[(super::ENV_MAX_GB, "3")], blaze_own::testing::heap().alloc());
+    let whole = bstd::env::Env::from_vars(vars);
+    assert_eq!(super::budget_from_env(Some(&whole)).expect("an allowed read"), Some(3 << 30));
+    assert_eq!(super::budget_from_env(None).expect("no grant"), None);
+    let home = bstd::env::VarName::new("HOME").expect("a name");
+    let narrowed = whole.only(core::slice::from_ref(&home));
+    match super::budget_from_env(Some(&narrowed)) {
+        Err(CliError::EnvNotAllowed(why)) => assert_eq!(why.name.as_str(), super::ENV_MAX_BYTES, "the first variable read is named"),
+        other => panic!("a narrowed Env must refuse the budget's variables, got {other:?}"),
+    }
+    match crate::env_var(Some(&whole), "NOT=A NAME") {
+        Err(CliError::EnvName(_)) => {}
+        other => panic!("a name that is no variable's must be refused, got {other:?}"),
+    }
+}

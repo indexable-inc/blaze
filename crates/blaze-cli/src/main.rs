@@ -173,6 +173,16 @@ use bstd::{Cx, Io, entry::Error};
 
 use crate::phases::Phases;
 
+/// The variable `name` of the command's environment as read at its edge (rule 75): `None`
+/// when there is no environment grant or the variable is unset. A name that is no variable's,
+/// or an `Env` narrowed so it may not read it, is the error naming it, never read as unset
+/// (rule 3). The one reader of an edge variable (rule 30).
+pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result<Option<&'e str>, CliError> {
+    let Some(env) = env else { return Ok(None) };
+    let key = bstd::env::VarName::new(name).map_err(CliError::EnvName)?;
+    env.get(&key).map_err(CliError::EnvNotAllowed)
+}
+
 /// Why a command stopped: each names its thing (rule 19).
 #[derive(Debug)]
 pub enum CliError {
@@ -186,6 +196,11 @@ pub enum CliError {
     /// by name, never quietly ignored and never run on the old checker instead (rule 3).
     NotOnEngine { flag: &'static str, why: &'static str },
     Missing(Missing),
+    /// A variable name blaze reads at its edge is no variable's name ([`env_var`]).
+    EnvName(bstd::env::VarNameError),
+    /// The command's `Env` was narrowed to other variables and may not read this one
+    /// ([`env_var`]): a command's grant that misses a variable it reads, never read as unset.
+    EnvNotAllowed(bstd::env::NotAllowed),
     Path(PathError),
     Fs(FsError),
     Out(OutError),
@@ -326,6 +341,8 @@ impl fmt::Display for CliError {
             CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
             CliError::Missing(missing) => write!(f, "{missing}"),
+            CliError::EnvName(error) => write!(f, "{error} (main.rs `env_var`)"),
+            CliError::EnvNotAllowed(error) => write!(f, "{error} (main.rs `env_var`)"),
             CliError::Path(error) => write!(f, "{error}"),
             CliError::Fs(error) => write!(f, "{error}"),
             CliError::Out(error) => write!(f, "{error}"),

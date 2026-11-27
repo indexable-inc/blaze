@@ -310,7 +310,7 @@ pub fn run(
     heap: &'static blaze_own::Heap,
 ) -> Result<bstd::entry::Status, crate::CliError> {
     // The home, read here at the edge (rule 75).
-    let home = env.and_then(|env| env.get(&bstd::env::VarName::new("HOME").ok()?).ok().flatten());
+    let home = crate::env_var(env, "HOME")?;
     run_with_store(cx, fs, args.each().skip(2), home, out, Some(StoreClean { host, rng, heap }))
 }
 
@@ -413,22 +413,39 @@ pub(crate) fn run_with_store<'w>(
                         crate::checkout::Checkout::Under(under) => under.as_str(),
                         crate::checkout::Checkout::Here => "",
                     };
+                    // The checkout's answers are keyed as `check` keys them (engine_check.rs `edge`:
+                    // the located root, then its served root's text). Where either cannot be made
+                    // the answers are left rooted and that is said with the cause: never unrooted
+                    // under another key, which would clear nothing and say nothing (rule 3). The
+                    // clean itself goes on: a broken manifest is a reason to clean.
                     let checkout_at = match crate::run_package::locate(cx, fs, &checkout, frame) {
-                        Ok(located) => located.at,
-                        Err(_) => checkout_rel,
+                        Ok(located) => Some(located.at),
+                        Err(why) => {
+                            out.line(cx, format_args!("cached answers for {checkout_rel:?} left rooted: its workspace root was not found: {why}"))?;
+                            None
+                        }
                     };
-                    let checkout_key = match crate::engine_script_reads::Served::at_edge(cx.is_simulated(), checkout_at, frame) {
-                        Ok(served) => served.root_text().unwrap_or(checkout_at),
-                        Err(_) => checkout_at,
+                    let checkout_key = match checkout_at.map(|at| (at, crate::engine_script_reads::Served::at_edge(cx.is_simulated(), at, frame))) {
+                        Some((at, Ok(served))) => Some(served.root_text().unwrap_or(at)),
+                        Some((at, Err(why))) => {
+                            out.line(cx, format_args!("cached answers for {at:?} left rooted: the checkout's root was not resolved: {why}"))?;
+                            None
+                        }
+                        None => None,
                     };
-                    let store_home = crate::store::Home::of(cx, fs, home)?;
-                    let boot = sc.host.boot().ok().map(|b| crate::store::boot_fact(&b));
-                    let facts = crate::store::Facts { boot, nonce: crate::store::nonce(sc.rng) };
-                    let lent = store_home.open_store(&blaze_cas::plain::Settings::default(), facts, sc.heap.alloc())?;
-                    let unrooted = crate::engine_answer::unroot_checkout(&lent, checkout_key, frame)?;
-                    if unrooted > 0 {
-                        let noun = if unrooted == 1 { "root" } else { "roots" };
-                        out.line(cx, format_args!("cleared {unrooted} cached answer {noun} for this checkout in {}{}", lead.as_str(), own_store.as_str()))?;
+                    if let Some(checkout_key) = checkout_key {
+                        let store_home = crate::store::Home::of(cx, fs, home)?;
+                        let boot = crate::store::boot_or_said(cx, sc.host, out)?;
+                        let facts = crate::store::Facts { boot, nonce: crate::store::nonce(sc.rng) };
+                        let lent = store_home.open_store(&blaze_cas::plain::Settings::default(), facts, sc.heap.alloc())?;
+                        let unrooted = crate::engine_answer::unroot_checkout(&lent, checkout_key, frame)?;
+                        if unrooted > 0 {
+                            let noun = if unrooted == 1 { "root" } else { "roots" };
+                            out.line(cx, format_args!("cleared {unrooted} cached answer {noun} for this checkout in {}{}", lead.as_str(), own_store.as_str()))?;
+                            any = true;
+                        }
+                    } else {
+                        // Said above, with its cause: not "nothing to remove".
                         any = true;
                     }
                 }

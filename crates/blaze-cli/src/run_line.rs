@@ -90,6 +90,9 @@ impl LineOpts {
     /// From `env`'s environment variables, whether `err` is a terminal and its size, `--color`,
     /// which command runs, `--view`, and whether `--status-every` is active.
     pub(crate) fn from_env(env: Option<&Env>, err: &Out, color: Choice, command: Command, view: View, status_every: bool) -> LineOpts {
+        // A refused read is taken as unset: it chooses only how the status line is drawn (colour,
+        // width, unicode, live redraw), never what is built, checked or kept. Still to port to
+        // main.rs `env_var` (a `Result`), with engine_export.rs's caller in the same piece.
         let var = |name: &str| -> Option<&str> { env?.get(&bstd::env::VarName::new(name).ok()?).ok().flatten() };
         Self::new(&|name| var(name).map(String::from), err, color, command, view, status_every)
     }

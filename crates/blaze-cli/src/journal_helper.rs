@@ -155,7 +155,7 @@ pub(crate) fn run(
     let served = crate::engine_script_reads::Served::at_edge(cx.is_simulated(), located.at, frame).map_err(HelperError::Root)?;
     // `HOME` as the program's start read it (rule 75): the socket is under blaze's folder in
     // it, as a command's ask reaches it (journal_ask.rs `Me::of`, engine_check.rs).
-    let home_text = env.and_then(|env| env.get(&bstd::env::VarName::new("HOME").ok()?).ok().flatten());
+    let home_text = crate::env_var(env, "HOME")?;
     let home = crate::store::Home::of(cx, fs, home_text)?;
     let me = Me::of(&build, served.root_text(), home_text, frame);
     let socket_text = core::str::from_utf8(&me.socket_path).unwrap_or("");
