@@ -316,7 +316,17 @@ fn send_app(app: &mut Option<SendRight>, poster: &Poster, msg: &AppDown<Al>, por
 }
 
 impl Host {
-    fn to_conn(&self, conn: u64, msg: &KernelDown<Al>) {
+    /// The host's allocator.
+    pub fn alloc(&self) -> Al {
+        self.alloc
+    }
+
+    /// The host's poster (a clone goes to a thread that will post back).
+    pub fn poster(&self) -> Poster {
+        self.poster.clone()
+    }
+
+    pub(crate) fn to_conn(&self, conn: u64, msg: &KernelDown<Al>) {
         if let Some(c) = self.conns.get(&conn) {
             // A connection whose writer ended is dropping; its Dropped command follows.
             let _ = c.tx.send(kernel::frame(msg, self.alloc));
