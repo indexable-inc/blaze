@@ -519,7 +519,7 @@ impl FileLock {
                     Ok(crate::rt::NativeBoundedRead::Grew) => Ok(BoundedRead::Grew),
                     Ok(crate::rt::NativeBoundedRead::Whole(bytes)) => Ok(BoundedRead::Whole(bytes)),
                     Err(crate::rt::NativeLockErr::Stopped(s)) => Err(FsError::new(FsOp::Read, &name, FsKind::Stopped(s))),
-                    Err(crate::rt::NativeLockErr::Driver(msg)) => Err(driver_error(FsOp::Read, &name, &msg.as_str())),
+                    Err(crate::rt::NativeLockErr::Driver(msg)) => Err(driver_error(FsOp::Read, &name, &msg)),
                 }
             }
         }
@@ -536,7 +536,7 @@ impl FileLock {
                 let name = self.dir.beneath(path);
                 crate::rt::publish_under_lock_off_thread(cx, native, name.as_str(), whole, false).map_err(|err| match err {
                     crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
-                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg.as_str()),
+                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
                 })
             }
         }
@@ -553,7 +553,7 @@ impl FileLock {
                 let name = self.dir.beneath(path);
                 crate::rt::publish_under_lock_off_thread(cx, native, name.as_str(), whole, true).map_err(|err| match err {
                     crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
-                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg.as_str()),
+                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
                 })
             }
         }
@@ -579,7 +579,7 @@ impl FileLock {
             FileLockKind::Native(native) => {
                 crate::rt::unlock_off_thread(cx, native).map_err(|err| match err {
                     crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &self.name, FsKind::Stopped(s)),
-                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &self.name, &msg.as_str()),
+                    crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &self.name, &msg),
                 })?;
                 self.unlocked = true;
                 Ok(())
@@ -2463,7 +2463,7 @@ impl Dir<ReadWrite> {
                 self.io.native_root_dir().ok_or_else(|| FsError::new(FsOp::Publish, &name, FsKind::NoRootDescriptor))?;
             let native = crate::rt::lock_exclusive_off_thread(cx, root_dir, name.as_str()).map_err(|err| match err {
                 crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
-                crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg.as_str()),
+                crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg),
             })?;
             return Ok(FileLock { kind: FileLockKind::Native(native), dir: self.share(), name, unlocked: false });
         }
