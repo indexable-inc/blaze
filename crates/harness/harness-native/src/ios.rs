@@ -303,7 +303,8 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
     let alloc = LAUNCH
         .with(|l| l.borrow().as_ref().map(|g| g.alloc))
         .ok_or_else(|| "harness-native: the scene connected without main's grants (ios::run hands them over)".to_owned())?;
-    let renderer = Renderer::new(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, alloc);
+    let renderer = Renderer::compiled(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, alloc)
+        .map_err(|e| format!("{}", blaze_text::Shown(&e)))?;
     // SAFETY: the view's layer is a CAMetalLayer (`layerClass`).
     let layer: Retained<CAMetalLayer> = unsafe { Retained::cast_unchecked(view.layer()) };
     layer.setDevice(Some(&**renderer.device()));

@@ -143,6 +143,47 @@ impl core::fmt::Display for ShaderError {
     }
 }
 
+/// Why [`Renderer::compiled`] could not make a renderer: a shader (its [`ShaderError`]), a brand mark (icons.rs), or a
+/// Metal object the device did not make.
+pub enum RendererError {
+    Shader(ShaderError),
+    Mark(crate::icons::MarkError),
+    /// The device made no command queue.
+    NoQueue,
+    /// The device made no sampler for the atlas and pictures.
+    NoSampler,
+    /// The device made no `ATLAS_SIZE`-square RGBA8 glyph atlas texture.
+    NoAtlas,
+    /// The device made no shared buffer for the brand marks' outline `curves` or `bands`.
+    NoOutlineBuffer(&'static str),
+}
+
+impl From<ShaderError> for RendererError {
+    fn from(e: ShaderError) -> Self {
+        Self::Shader(e)
+    }
+}
+
+impl Show for RendererError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("the harness renderer: ");
+        match self {
+            Self::Shader(e) => out.show(e),
+            Self::Mark(e) => out.show(e),
+            Self::NoQueue => out.str("Metal made no command queue"),
+            Self::NoSampler => out.str("Metal made no sampler"),
+            Self::NoAtlas => out.str("Metal made no glyph atlas texture"),
+            Self::NoOutlineBuffer(which) => out.str("Metal made no buffer for the brand marks' ").str(which),
+        };
+    }
+}
+
+impl core::fmt::Display for RendererError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
 /// The options shaders/gen/'s MSL is compiled with: what the build script's `xcrun metal -std=metal3.1 -ffast-math` gave.
 /// No SDK is chosen: the device's own compiler builds for the OS it runs on, so the old per-SDK table (macosx,
 /// iphoneos, iphonesimulator with `-mios-version-min=17.0`) has no counterpart; Metal 3.1 is still iOS 17's and macOS 14's.
@@ -190,27 +231,22 @@ fn pipeline(dev: &Dev, lib: &Library, vs: &'static str, fs: &'static str) -> Res
 }
 
 impl Renderer {
-    /// [`Self::compiled`], ending the process on a shader that does not compile. Kept until its callers (harness-native's
-    /// window.rs, shot.rs and ios.rs, harness-video's main.rs) take the error from [`Self::compiled`]; then it goes.
-    pub fn new(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Self {
-        Self::compiled(dev, scratch).unwrap_or_else(|e| panic!("{e}"))
-    }
-
     /// A renderer on `dev`, its shaders compiled from their checked-in MSL ([`library`]). The brand marks' outlines
     /// (icons.rs) are built in `scratch` and copied into Metal buffers; nothing of `scratch` is kept.
     ///
     /// # Errors
     /// A shader Metal does not compile, an entry point missing from it, or a pipeline Metal does not make, naming the
-    /// shader ([`ShaderError`]).
-    pub fn compiled(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, ShaderError> {
-        let queue = dev.newCommandQueue().expect("command queue");
+    /// shader ([`RendererError::Shader`]); a brand mark that does not load ([`RendererError::Mark`]); or a queue,
+    /// sampler, atlas or outline buffer the device does not make.
+    pub fn compiled(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, RendererError> {
+        let queue = dev.newCommandQueue().ok_or(RendererError::NoQueue)?;
         let lib = library(&dev, "harness", HARNESS_MSL)?;
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = dev.newSamplerStateWithDescriptor(&sd).expect("sampler");
+        let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or(RendererError::NoSampler)?;
         // SAFETY: a plain 2D descriptor of a supported format and a positive size.
         let ad = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
@@ -221,15 +257,15 @@ impl Renderer {
             )
         };
         ad.setUsage(MTLTextureUsage::ShaderRead);
-        let atlas = dev.newTextureWithDescriptor(&ad).expect("atlas");
-        let marks = crate::icons::Marks::new(scratch, scratch).unwrap_or_else(|e| panic!("{e}"));
-        let fixed = |bytes: &[u8]| {
+        let atlas = dev.newTextureWithDescriptor(&ad).ok_or(RendererError::NoAtlas)?;
+        let marks = crate::icons::Marks::new(scratch, scratch).map_err(RendererError::Mark)?;
+        let fixed = |which: &'static str, bytes: &[u8]| -> Result<Buf, RendererError> {
             let b = dev
                 .newBufferWithLength_options(
                     bytes.len().max(256),
                     MTLResourceOptions::StorageModeShared,
                 )
-                .expect("outline buffer");
+                .ok_or(RendererError::NoOutlineBuffer(which))?;
             // SAFETY: the buffer holds at least bytes.len() bytes of CPU-visible memory no GPU work uses yet.
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -238,10 +274,10 @@ impl Renderer {
                     bytes.len(),
                 )
             };
-            b
+            Ok(b)
         };
-        let curves = fixed(bytemuck::cast_slice(&marks.curves[..]));
-        let bands = fixed(bytemuck::cast_slice(&marks.bands[..]));
+        let curves = fixed("curves", bytemuck::cast_slice(&marks.curves[..]))?;
+        let bands = fixed("bands", bytemuck::cast_slice(&marks.bands[..]))?;
         let media = Rc::new(RefCell::new(Media::new(&dev)));
         Ok(Self {
             panel: pipeline(&dev, &lib, "panel_vs", "panel_fs")?,

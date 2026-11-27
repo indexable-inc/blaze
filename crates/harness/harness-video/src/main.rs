@@ -56,7 +56,7 @@ use harness_native_flecs::prelude::*;
 #[cfg(target_os = "macos")]
 use harness_native_render::draw::Draw;
 #[cfg(target_os = "macos")]
-use harness_native_render::gpu::{Dest, Renderer};
+use harness_native_render::gpu::{Dest, Renderer, RendererError};
 #[cfg(target_os = "macos")]
 use harness_native_render::pack::Frame;
 #[cfg(target_os = "macos")]
@@ -126,6 +126,8 @@ enum VideoError<'a> {
     Write { path: Text, io: std::io::Error },
     Png { path: Text, why: ImageError },
     NoMetal,
+    /// The renderer could not be made on the device: a shader, a brand mark or a Metal object.
+    Renderer(RendererError),
     NoFrames,
     /// The mp4's encoder, at `out`.
     Encode { out: &'a str, error: encode::EncodeError },
@@ -180,6 +182,7 @@ impl Show for VideoError<'_> {
             VideoError::Write { path, io } => _ = out.show(path).str(": ").put_display(io),
             VideoError::Png { path, why } => _ = out.show(path).str(": ").put_display(why),
             VideoError::NoMetal => _ = out.str("no Metal device"),
+            VideoError::Renderer(e) => _ = out.show(e),
             VideoError::NoFrames => _ = out.str("no frames to draw"),
             VideoError::Encode { out: path, error } => _ = out.str(path).str(": ").show(error),
             VideoError::Hdr(e) => _ = out.show(e),
@@ -495,7 +498,8 @@ fn video<'a>(cx: &Cx, args: &[&'a str], err: &Out, alloc: Alloc<'static>) -> Res
         return Ok(());
     }
     let (pw, ph) = stage.pixels();
-    let mut renderer = Renderer::new(objc2_metal::MTLCreateSystemDefaultDevice().ok_or(VideoError::NoMetal)?, alloc);
+    let mut renderer = Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or(VideoError::NoMetal)?, alloc)
+        .map_err(VideoError::Renderer)?;
     let tex = renderer.offscreen(pw as usize, ph as usize);
     let total = (v.seconds * v.fps).round() as u32;
     let dt = 1.0 / v.fps;
