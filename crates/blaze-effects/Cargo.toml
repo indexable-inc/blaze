@@ -1,0 +1,36 @@
+[package]
+name = "blaze-effects"
+description = "The effect summary (docs/v2/plan/design/effect-check.md): one row of effect words (panic, alloc, block, diverge, state) per body instance, read off blaze-body's one body by a reach walk (which memory a pointer reaches, from which parameter, through shared or exclusive hops), settled over the call graph's strongly connected components bottom-up, and the checks on it: a declared `expect(..)` list, the legacy absences (`pure`, `noalloc`, `nopanic`, `nonblocking`) as bounds, and a closure passed to a parameter whose type parameter carries a row"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+# core only beside the crates it names; the allocator is a value the caller passes in.
+[dependencies]
+# The body read (`Verified`): its rows, places, constants and callees; its `body` module
+# re-exports the checked record's handles (`PTy`, `ItemKey`, `Mutbl`), so blaze-typeck is not
+# named here.
+blaze-body.workspace = true
+# `Cast`: integer conversions that say what they do.
+blaze-int.workspace = true
+# `Vec` and `Alloc<'a>`: the walk's side tables and the summaries, in the allocator the caller
+# names.
+blaze-own.workspace = true
+# `EffectSet`, `EffectError`, `check_exact_effects`: the five words and the exact-list rule, one
+# home (crates/blaze-ty/src/effect_ty.rs).
+blaze-ty.workspace = true
+
+[dev-dependencies]
+# The test heap (`blaze_own::testing::heap()`).
+blaze-own = { workspace = true, features = ["std", "testing"] }
+
+[lints]
+workspace = true

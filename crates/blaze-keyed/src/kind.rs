@@ -1115,6 +1115,19 @@ kind! {
     }
 }
 
+kind! {
+    /// One body instance's effect summary (blaze-effects, docs/v2/plan/design/effect-check.md):
+    /// its row of the five words with the first site of each, and `state` reached through each
+    /// parameter with the hops taken. Its key is the body's result digest and, in `beyond`, the
+    /// keys of its callees' summaries, so a callee whose summary did not change moves nothing;
+    /// the bodies of one cycle of calls are settled together and each keyed with the others'
+    /// bodies. The version is blaze-effects' payload format.
+    EffectSummary {
+        tag: 29, version: 1, layout: Flat, grain: Instance, trace: Key, keep: Disk, root: Traced,
+        inputs: PerBody,
+    }
+}
+
 /// What a per-body findings record's key ([`BodyFindings`], [`ItemRows`]) is made of: all known
 /// once the body's own check is held.
 #[derive(Clone, Copy, Debug)]
@@ -1353,6 +1366,7 @@ tags![
     PlanRecord,
     CodeRecord,
     SpanTable,
+    EffectSummary,
 ];
 
 const fn same_name(a: &str, b: &str) -> bool {

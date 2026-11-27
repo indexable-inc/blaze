@@ -36,6 +36,7 @@ crates/blaze-ladder/src/seam.rs	crates/blaze-query	D225 (query-answers.md)	`Fron
 crates/blaze-proc-macro/src/server.rs	crates/blaze-macro-run/src/server.rs	D175 (D193 point 1, piece 0)	proc macros run through blaze-macro-run's session; blaze-proc-macro's server deleted
 crates/blaze-scope/src/resolve.rs	crates/blaze-scope/src/cells	D158	names decided by module cells on demand; CrateScope and the per-module core in resolve.rs deleted
 crates/blaze-std/src/hex.rs	crates/blaze-hex	rule 30: one home of hex text	bstd's hex callers ported to blaze-hex (bstd re-exports it or names it); hex.rs deleted
+crates/blaze-std/src/sync/memo.rs	crates/blaze-effects	D231 (effect-check.md)	`Memo::get_or_compute`'s `F: Immutable` bound and `AssumedPure::new` replaced by `#[blaze::pure] F` checked at each call by blaze-effects' check_bound_args; `Immutable`, `AssumedPure` and their impls deleted when the effect check runs on bstd in `blaze check`
 crates/blaze-typeck/src/region_facts.rs	crates/blaze-query	D225 (query-answers.md)	`RegionFacts`' reads answer Result<Answer<T, HeadNeed>, RegionsUnread>: `UnreadWhy::NoHead` (not filed and no such part at once) split into the need and an error; blaze-borrow `head_read` deleted
 crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	typeck `World`'s Option and bool facts answer blaze_query::Answer; the trait marked #[blaze::query]
 #
