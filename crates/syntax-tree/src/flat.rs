@@ -713,6 +713,13 @@ fn text_shift(placed: &[Placed], g: usize) -> (u32, u32) {
 }
 
 impl FlatTree {
+    /// The tag this tree's bytes count against ([`budget`]): what a cursor's side tables over it
+    /// are kept in too.
+    #[inline]
+    pub(crate) fn tag(&self) -> blaze_mem::Tag {
+        self.block.tag()
+    }
+
     /// The tree over `source` of `columns`, with [`FlatTree::ranks`] counted from its node bits,
     /// its `kept` nodes that [`keeps`] their hashes (ascending, the `n`th `kept_at(n)` with its
     /// hash or 0) and its lazy nodes: every column in one allocation, the block. The columns
