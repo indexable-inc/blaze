@@ -699,11 +699,16 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         }
         let param = self.env.params.iter().find(|(n, _)| *n == Name::of(name)).map(|&(_, i)| i);
         let is_const = param.is_some_and(|i| self.env.consts.iter().any(|(c, _)| *c == i));
+        // Only "no binding" is "no type" (as types.rs `names_a_type`): any other failure of the
+        // type namespace (records not held, a refused call, an ambiguity) is read as a type,
+        // whose builder resolves the same name and refuses it by that failure (a `Need`
+        // included), never as a constant.
         let a_type = !is_const
             && (param.is_some()
                 || match self.builder.resolver.path(self.env.module, false, &[name], Ns::Type) {
                     Ok(f) => f.consumed == 1 && matches!(f.kind, Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias | Kind::Builtin(_) | Kind::WideInt { .. }),
-                    Err(_) => false,
+                    Err(crate::resolve::ResolveError::Path(e)) if e.why == blaze_scope::names::Why::NotFound => false,
+                    Err(_) => true,
                 });
         if a_type {
             return Types::ty(self, view, t, tys).map(ConstTerm::Is);
@@ -721,8 +726,17 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             Err(why) => return self.term(Err(why), name, "a const argument", range),
             Ok(Some(LocalArg::Type) | None) => {}
         }
-        if !is_const && self.builder.resolver.path(self.env.module, false, &[name], Ns::Value).is_err() {
-            return Types::ty(self, view, t, tys).map(ConstTerm::Is);
+        if !is_const {
+            match self.builder.resolver.path(self.env.module, false, &[name], Ns::Value) {
+                Ok(_) => {}
+                // No value either: read as a type, whose refusal names it (E0412).
+                Err(crate::resolve::ResolveError::Path(e)) if e.why == blaze_scope::names::Why::NotFound => {
+                    return Types::ty(self, view, t, tys).map(ConstTerm::Is);
+                }
+                // Not told (records not held, a refused call, an ambiguity): refused by that
+                // failure, never a type's "cannot find".
+                Err(error) => return self.term(Err(Why::Resolve(error, range)), name, "a const argument", range),
+            }
         }
         let made = self.builder.const_term(tys, &self.env, name, range, &|tys| super::types::intern(tys, blaze_typeck::PNode::Infer));
         self.term(made, name, "a const argument", range)

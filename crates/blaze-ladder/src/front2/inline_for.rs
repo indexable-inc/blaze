@@ -2988,7 +2988,8 @@ fn specialize_one_imported<'n, S: NamesSource<'n>>(
     let spec_checked = unroll_concrete_body(r, prepared, &mut spec_body)?;
     // Update `spec_head.text` so `FnFacts::text` and `symbols_of` see the expanded text.
     if let Some(exp) = spec_body.expanded_text {
-        let _ = install_spec_head(r, orig_key, spec_key, &args_copy, Some(exp));
+        // Its failure stops the body: a head left with the unexpanded text is another fn's.
+        install_spec_head(r, orig_key, spec_key, &args_copy, Some(exp))?;
     }
     Ok(SpecializedBody {
         orig: orig_key,

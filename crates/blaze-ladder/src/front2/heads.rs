@@ -1663,6 +1663,38 @@ pub enum RegionGap {
     /// The clauses', fields', header's or captures' columns refused (heads_regions.rs, piece
     /// L1b), by the language's error or a construct by name.
     Clauses(RegionsRefusal),
+    /// An associated type of a trait restored from a frozen head record whose regions could
+    /// not be laid here ([`Store::ensure_assoc_regions`]): the step's error.
+    Assoc(AssocRegionsFailed),
+}
+
+/// Why a restored trait's associated type has no regions ([`Store::ensure_assoc_regions`]):
+/// the error of the step that failed, filed as the type's [`RegionGap::Assoc`], never dropped.
+#[derive(Debug)]
+pub enum AssocRegionsFailed {
+    /// The trait's or the member's text did not lower, the trait's members did not list, or a
+    /// head a bound needs was not made.
+    Head(HeadError),
+    /// A written part (a generic, a bound, the marks, an interned type) did not build.
+    Built(Why),
+    /// The member's marks were not read.
+    Marks(super::item_site::MarksLost),
+    /// The member's key could not be made.
+    Key(KeyClash),
+    /// The trait's or the member's lifetime scope refused.
+    Scope(RegionsRefusal),
+    /// Still asking for heads after 16 rounds (rule 18).
+    Rounds,
+    /// Refused with its trait's failure, which is filed under the associated type `first`.
+    Trait { first: ItemKey },
+}
+
+/// One round of an associated type's regions ([`Store::ensure_assoc_regions`]).
+enum AssocRound {
+    /// Laid, or refused by the region walk (a soft gap, filed as made).
+    Made(Result<super::head_record::FiledRegions, RegionGap>),
+    /// A head to make before asking again.
+    Need(LibKey),
 }
 
 impl RegionGap {
@@ -2363,6 +2395,9 @@ impl RegionGap {
             },
             RegionGap::Record(_) => Unlaid::Form,
             RegionGap::Clauses(_) => Unlaid::Columns,
+            // The head (restored) is made and its regions are not: the kind a frozen cell's
+            // producer gap is told by (D148), its cause in this store's `region_gaps`.
+            RegionGap::Assoc(_) => Unlaid::NotMade,
         }
     }
 }
@@ -5283,193 +5318,219 @@ impl<'n> Store<'n> {
     /// Lays and files region clauses for each associated type of a trait restored from a frozen
     /// head record (which stores `AssocSide::bounds` in `Store::preds` without `FiledRegions` for
     /// `AssocTyDef::item`). No-op if every associated type of `key` already has regions or a
-    /// recorded refusal.
+    /// recorded refusal. Every associated type it is asked for ends with its regions or a
+    /// refusal filed ([`RegionGap::Assoc`]): before, any failure on the way returned with
+    /// nothing filed, so a reader met "no head" and the cause was lost.
     pub fn ensure_assoc_regions<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey) {
         let ck = checker_of(key);
-        let needs_any = self.trait_defs.get(&ck).is_some_and(|def| {
-            def.assoc.iter().any(|a| {
-                self.regions.made(a.item).is_none()
-                    && self.regions.unread(a.item).why == tc::region_facts::UnreadWhy::NoHead
-            })
-        });
-        if !needs_any {
+        let alloc = self.tys.alloc();
+        let unfiled = |store: &Self, item: ItemKey| store.regions.made(item).is_none() && store.regions.unread(item).why == tc::region_facts::UnreadWhy::NoHead;
+        let mut needing: blaze_own::Vec<ItemKey, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        if let Some(def) = self.trait_defs.get(&ck) {
+            needing.extend(def.assoc.iter().map(|a| a.item).filter(|&item| unfiled(self, item)));
+        }
+        if needing.is_empty() {
             return;
         }
+        if let Err(failed) = self.lay_assoc_regions(names, keys, key) {
+            // The trait's own part failed: each associated type still unfiled is refused by
+            // it, the first with the error, the others naming the first.
+            let mut first = None;
+            let mut failed = Some(failed);
+            for &item in &needing {
+                if !unfiled(self, item) {
+                    continue;
+                }
+                let gap = match (failed.take(), first) {
+                    (Some(f), _) => f,
+                    (None, Some(first)) => AssocRegionsFailed::Trait { first },
+                    (None, None) => continue,
+                };
+                first.get_or_insert(item);
+                file_regions(self, item, Err(RegionGap::Assoc(gap)));
+            }
+        }
+    }
+
+    /// [`Store::ensure_assoc_regions`]'s work: the trait's generics, marks and bounds (`Err`:
+    /// the trait's part failed), then each associated type's regions or its own refusal, filed.
+    fn lay_assoc_regions<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey) -> Result<(), AssocRegionsFailed> {
+        let ck = checker_of(key);
         let mut lowered = None;
-        let Ok(frame) = self.lower_frame(names, key, &mut lowered) else { return };
+        let frame = self.lower_frame(names, key, &mut lowered).map_err(AssocRegionsFailed::Head)?;
         let module = frame.module;
         let v = frame.low.view();
         let alloc = self.tys.alloc();
+        let built = |e: lf::BadRow| AssocRegionsFailed::Built(Why::from(e));
         let mut ps: blaze_own::Vec<(Name, u32), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-        let mut own = 0u32;
-        if let Ok(rows) = v.rows(v.list(head::GENERICS)) {
-            let mut idx = 1u32;
-            for &n in rows {
-                match lf::GenericParam::decode(n) {
-                    Ok(lf::GenericParam::Lifetime { .. }) => {}
-                    Ok(lf::GenericParam::Type { name, .. }) | Ok(lf::GenericParam::Const { name, .. }) => {
-                        if let Ok(nm) = v.name(name) {
-                            ps.push((Name(nm), idx));
-                        }
-                        idx += 1;
-                    }
-                    Err(_) => return,
+        let mut idx = 1u32;
+        for &n in v.rows(v.list(head::GENERICS)).map_err(built)? {
+            match lf::GenericParam::decode(n).map_err(built)? {
+                lf::GenericParam::Lifetime { .. } => {}
+                lf::GenericParam::Type { name, .. } | lf::GenericParam::Const { name, .. } => {
+                    ps.push((Name(v.name(name).map_err(built)?), idx));
+                    idx += 1;
                 }
             }
-            own = idx.saturating_sub(1);
         }
+        let own = idx.saturating_sub(1);
         let mut cs: blaze_own::Vec<(u32, PTy), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
         if let Some(existing) = self.maps.const_params.get(&key) {
             cs.extend_from_slice(existing);
         }
-        let Ok(marks) = self.marks(names, key, v.item()) else { return };
+        let marks = self.marks(names, key, v.item()).map_err(AssocRegionsFailed::Built)?;
         let mut bounds: blaze_own::Vec<super::types::ParamBound, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut bound = false;
         for _ in 0..16u32 {
             bounds.clear();
             let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &cs, body: None };
             let b = Builder { resolver: Paths { names }, heads: &self.maps, marks };
             match b.param_bounds_in(&mut self.tys, &env, &v, 1, &mut bounds) {
-                Ok(()) => break,
-                Err(Why::Need(dep)) => {
-                    if self.ensure(names, keys, Want::Head(dep)).is_err() {
-                        return;
-                    }
+                Ok(()) => {
+                    bound = true;
+                    break;
                 }
-                Err(_) => return,
+                Err(Why::Need(dep)) => self.ensure(names, keys, Want::Head(dep)).map_err(AssocRegionsFailed::Head)?,
+                Err(why) => return Err(AssocRegionsFailed::Built(why)),
             }
         }
-        let Ok(scope) = Scope::item(&v, None, 0, alloc) else { return };
-        let Ok(mem_list) = members(names, key, alloc) else { return };
+        if !bound {
+            return Err(AssocRegionsFailed::Rounds);
+        }
+        let scope = Scope::item(&v, None, 0, alloc).map_err(AssocRegionsFailed::Scope)?;
+        let mem_list = members(names, key, alloc).map_err(AssocRegionsFailed::Head)?;
         for m in &mem_list {
             if !matches!(m.detail, ItemDetail::TypeAlias) {
                 continue;
             }
-            let Ok(item) = keys.member(ck, MemberKind::Type, m.name) else { continue };
+            let item = match keys.member(ck, MemberKind::Type, m.name) {
+                Ok(item) => item,
+                // No key to file under: the trait's def names the type's, so the refusal is
+                // filed there; a type the def does not name is the trait's failure.
+                Err(clash) => match self.trait_defs.get(&ck).and_then(|def| def.assoc.iter().find(|a| a.name == Name::of(m.name))).map(|a| a.item) {
+                    Some(item) => {
+                        file_regions(self, item, Err(RegionGap::Assoc(AssocRegionsFailed::Key(clash))));
+                        continue;
+                    }
+                    None => return Err(AssocRegionsFailed::Key(clash)),
+                },
+            };
             if self.regions.made(item).is_some() || self.regions.unread(item).why != tc::region_facts::UnreadWhy::NoHead {
                 continue;
             }
-            let Ok(low) = self.lower_alloc_here(names, key, m.text, alloc) else { continue };
+            let refuse = |store: &Self, failed: AssocRegionsFailed| file_regions(store, item, Err(RegionGap::Assoc(failed)));
+            let low = match self.lower_alloc_here(names, key, m.text, alloc) {
+                Ok(low) => low,
+                Err(e) => {
+                    refuse(self, AssocRegionsFailed::Head(e));
+                    continue;
+                }
+            };
             let mv = low.view();
+            // A member its `cfg` leaves out is no associated type: nothing to lay.
             if mv.cfg_out() {
                 continue;
             }
-            let Ok(m_marks) = super::item_site::member_marks(names, key, m.written_by, m.text) else { continue };
+            let m_marks = match super::item_site::member_marks(names, key, m.written_by, m.text) {
+                Ok(marks) => marks,
+                Err(lost) => {
+                    refuse(self, AssocRegionsFailed::Marks(lost));
+                    continue;
+                }
+            };
+            // `Some`: why this member's loop stopped without filing; `None` after the loop
+            // with nothing filed: the bound of rounds passed.
+            let mut failed: Option<AssocRegionsFailed> = None;
+            let mut filed = false;
             for _ in 0..16u32 {
-                let mut own_ps: blaze_own::Vec<(Name, u32), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-                own_ps.extend_from_slice(&ps);
-                let mut own_cs: blaze_own::Vec<(u32, PTy), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-                own_cs.extend_from_slice(&cs);
-                let mut of_type = 0u32;
-                let mut gen_need: Option<LibKey> = None;
-                let mut gen_err = false;
-                if let Ok(rows) = mv.rows(mv.list(head::GENERICS)) {
+                // One round: the regions made (or refused by the region walk, a soft gap), a
+                // head to make first, or this member's refusal.
+                let round = (|| -> Result<AssocRound, AssocRegionsFailed> {
+                    let built = |e: lf::BadRow| AssocRegionsFailed::Built(Why::from(e));
+                    let mut own_ps: blaze_own::Vec<(Name, u32), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                    own_ps.extend_from_slice(&ps);
+                    let mut own_cs: blaze_own::Vec<(u32, PTy), Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                    own_cs.extend_from_slice(&cs);
                     let base = own + 1;
                     let mut idx = base;
                     let cenv = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                     let cb = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks };
-                    for &n in rows {
-                        match lf::GenericParam::decode(n) {
-                            Ok(lf::GenericParam::Lifetime { .. }) => {}
-                            Ok(lf::GenericParam::Type { name, .. }) => {
-                                if let Ok(nm) = mv.name(name) {
-                                    own_ps.push((Name(nm), idx));
-                                }
+                    for &n in mv.rows(mv.list(head::GENERICS)).map_err(built)? {
+                        match lf::GenericParam::decode(n).map_err(built)? {
+                            lf::GenericParam::Lifetime { .. } => {}
+                            lf::GenericParam::Type { name, .. } => {
+                                own_ps.push((Name(mv.name(name).map_err(built)?), idx));
                                 idx += 1;
                             }
-                            Ok(lf::GenericParam::Const { name, ty, default: _ }) => {
-                                if let Ok(nm) = mv.name(name) {
-                                    own_ps.push((Name(nm), idx));
-                                }
+                            lf::GenericParam::Const { name, ty, default: _ } => {
+                                own_ps.push((Name(mv.name(name).map_err(built)?), idx));
                                 match cb.ty(&mut self.tys, &cenv, &mv, ty) {
                                     Ok(t) => own_cs.push((idx, t)),
-                                    Err(Why::Need(dep)) => {
-                                        gen_need = Some(dep);
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        gen_err = true;
-                                        break;
-                                    }
+                                    Err(Why::Need(dep)) => return Ok(AssocRound::Need(dep)),
+                                    Err(why) => return Err(AssocRegionsFailed::Built(why)),
                                 }
                                 idx += 1;
                             }
-                            Err(_) => {
-                                gen_err = true;
-                                break;
-                            }
                         }
                     }
-                    of_type = idx.saturating_sub(base);
-                }
-                if let Some(dep) = gen_need {
-                    if self.ensure(names, keys, Want::Head(dep)).is_err() {
+                    // The trait's `Self` and parameters, then the type's own.
+                    let mut arg_nodes: blaze_own::Vec<PTy, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                    for i in 0..idx {
+                        let n = if own_cs.iter().any(|(c, _)| *c == i) { PNode::ConstParam(i) } else { PNode::Param(i) };
+                        arg_nodes.push(intern(&mut self.tys, n).map_err(AssocRegionsFailed::Built)?);
+                    }
+                    let alias_args = intern_list(&mut self.tys, &arg_nodes).map_err(AssocRegionsFailed::Built)?;
+                    let alias = intern(&mut self.tys, PNode::Alias { trait_: ck, name: Name::of(m.name), args: alias_args }).map_err(AssocRegionsFailed::Built)?;
+                    let assoc_scope = Scope::item(&mv, Some(&scope), scope.params(), alloc).map_err(AssocRegionsFailed::Scope)?;
+                    let ap_scope = Scope::item(&mv, Some(&scope), scope.params(), alloc).map_err(AssocRegionsFailed::Scope)?;
+                    let mut ap = Preds::new_in(ap_scope);
+                    let own_env = Env { module, params: &own_ps, bounds: Bounds::Done(&bounds), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &own_cs, body: None };
+                    let b = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks };
+                    match b.assoc_ty_bounds(&mut self.tys, &own_env, &mv, alias, self.sized, &mut ap) {
+                        Ok(()) => {}
+                        Err(Why::Need(dep)) => return Ok(AssocRound::Need(dep)),
+                        Err(why) => return Err(AssocRegionsFailed::Built(why)),
+                    }
+                    let laid = match lay_listed(&b, &mut self.tys, &own_env, &mv, (&ap, &[]), SelfGiven::NONE, Captures::NONE, alloc) {
+                        Ok(l) => l,
+                        Err(Why::Need(dep)) => return Ok(AssocRound::Need(dep)),
+                        Err(why) => return Err(AssocRegionsFailed::Built(why)),
+                    };
+                    let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
+                    let pcount = assoc_scope.params();
+                    let mut ident: blaze_own::Vec<Region, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+                    for i in 0..pcount {
+                        ident.push(Region::Param(i));
+                    }
+                    let made = [(alias, &ident[..])];
+                    let cx = hreg::Cx { v: &mv, facts: &arity, written: &laid, scope: &assoc_scope, made: &made, alloc };
+                    let head = hreg::clause_regions(&cx, &mut self.tys, &ap, pcount, None).map_err(RegionGap::Clauses);
+                    let view = self.tys.view();
+                    Ok(AssocRound::Made(head.and_then(|h| super::head_record::FiledRegions::new(h, &arity, view, alloc).map_err(RegionGap::Record))))
+                })();
+                match round {
+                    Ok(AssocRound::Made(regions)) => {
+                        file_regions(self, item, regions);
+                        filed = true;
                         break;
                     }
-                    continue;
-                }
-                if gen_err {
-                    break;
-                }
-                let total = own + 1 + of_type;
-                let Ok(total_cap) = usize::try_from(total) else { break };
-                let mut arg_nodes: blaze_own::Vec<PTy, Alloc<'static>> = blaze_own::Vec::with_capacity_in(total_cap, alloc);
-                let mut intern_ok = true;
-                for i in 0..total {
-                    let n = if own_cs.iter().any(|(c, _)| *c == i) { PNode::ConstParam(i) } else { PNode::Param(i) };
-                    match intern(&mut self.tys, n) {
-                        Ok(t) => arg_nodes.push(t),
-                        Err(_) => {
-                            intern_ok = false;
+                    Ok(AssocRound::Need(dep)) => {
+                        if let Err(e) = self.ensure(names, keys, Want::Head(dep)) {
+                            failed = Some(AssocRegionsFailed::Head(e));
                             break;
                         }
                     }
-                }
-                if !intern_ok {
-                    break;
-                }
-                let Ok(alias_args) = intern_list(&mut self.tys, &arg_nodes) else { break };
-                let Ok(alias) = intern(&mut self.tys, PNode::Alias { trait_: ck, name: Name::of(m.name), args: alias_args }) else { break };
-                let Ok(assoc_scope) = Scope::item(&mv, Some(&scope), scope.params(), alloc) else { break };
-                let Ok(ap_scope) = Scope::item(&mv, Some(&scope), scope.params(), alloc) else { break };
-                let mut ap = Preds::new_in(ap_scope);
-                let own_env = Env { module, params: &own_ps, bounds: Bounds::Done(&bounds), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &own_cs, body: None };
-                let b = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks };
-                match b.assoc_ty_bounds(&mut self.tys, &own_env, &mv, alias, self.sized, &mut ap) {
-                    Ok(()) => {
-                        let laid = match lay_listed(&b, &mut self.tys, &own_env, &mv, (&ap, &[]), SelfGiven::NONE, Captures::NONE, alloc) {
-                            Ok(l) => l,
-                            Err(Why::Need(dep)) => {
-                                if self.ensure(names, keys, Want::Head(dep)).is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                            Err(_) => break,
-                        };
-                        let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
-                        let pcount = assoc_scope.params();
-                        let Ok(pcap) = usize::try_from(pcount) else { break };
-                        let mut ident: blaze_own::Vec<Region, Alloc<'static>> = blaze_own::Vec::with_capacity_in(pcap, alloc);
-                        for i in 0..pcount {
-                            ident.push(Region::Param(i));
-                        }
-                        let made = [(alias, &ident[..])];
-                        let cx = hreg::Cx { v: &mv, facts: &arity, written: &laid, scope: &assoc_scope, made: &made, alloc };
-                        let head = hreg::clause_regions(&cx, &mut self.tys, &ap, pcount, None).map_err(RegionGap::Clauses);
-                        let view = self.tys.view();
-                        let filed = head.and_then(|h| super::head_record::FiledRegions::new(h, &arity, view, alloc).map_err(RegionGap::Record));
-                        file_regions(self, item, filed);
+                    Err(f) => {
+                        failed = Some(f);
                         break;
                     }
-                    Err(Why::Need(dep)) => {
-                        if self.ensure(names, keys, Want::Head(dep)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
                 }
             }
+            if !filed {
+                refuse(self, failed.unwrap_or(AssocRegionsFailed::Rounds));
+            }
         }
+        Ok(())
     }
 
     /// A trait's predicates (its supertraits and where clauses on its generics, `Self` =

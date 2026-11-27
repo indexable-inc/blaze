@@ -135,6 +135,14 @@ pub enum Gap {
     /// (`World::member_visible`): why (a `pub(in path)` in the impl's crate, a module chain
     /// the names do not hold, no frame for the impl).
     MemberVisibility { impl_: ItemKey, name: Name, why: &'static str },
+    /// Whether the body may name field `name` of struct or union `adt` could not be told
+    /// (`World::member_visible`): why (a `pub(in path)` in the ADT's crate, a module chain the
+    /// names do not hold, no module for the ADT).
+    FieldVisibility { adt: ItemKey, name: Name, why: &'static str },
+    /// Trait method `method` was asked at ground arguments (check.rs `resolve_instance_full`,
+    /// a comptime call's impl) and its trait `trait_` has no library key to resolve it in (a
+    /// trait declared in a block): never read as "no impl".
+    NoTraitModule { trait_: ItemKey, method: ItemKey },
     /// Whether member `name` of inherent impl `impl_` is unstable under a feature the body's
     /// crate does not turn on could not be told (`World::member_unstable`): why.
     MemberStability { impl_: ItemKey, name: Name, why: &'static str },
@@ -200,6 +208,12 @@ impl core::fmt::Display for Gap {
             Gap::Sight(why) => write!(f, "{why}"),
             Gap::MemberVisibility { impl_, name, why } => {
                 write!(f, "whether the body may name the member {name:?} of inherent impl {impl_:?} (the Reference, \"Visibility and privacy\"): {why}")
+            }
+            Gap::FieldVisibility { adt, name, why } => {
+                write!(f, "whether the body may name the field {name:?} of ADT {adt:?} (the Reference, \"Visibility and privacy\"): {why}")
+            }
+            Gap::NoTraitModule { trait_, method } => {
+                write!(f, "the impl of trait method {method:?} at ground arguments: its trait {trait_:?} has no library key to resolve it in (check.rs `resolve_instance_full`)")
             }
             Gap::MemberStability { impl_, name, why } => {
                 write!(f, "whether the member {name:?} of inherent impl {impl_:?} is unstable under a feature this crate does not turn on (rustc's `eval_stability`): {why}")
@@ -821,8 +835,11 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
 
     fn member_visible_once(&self, container: ItemKey, name: Name) -> Fetch<bool> {
         use super::heads::MemberVis;
-        let gap = |why: &'static str| self.gap(Gap::MemberVisibility { impl_: container, name, why });
+        // What cannot be told is a gap for an ADT's field as for an impl's member: never
+        // "visible" (before: every unread chain, crate or form of an ADT field's restriction
+        // answered `Ok(true)`, so a privacy violation could check clean).
         let (vis, home, is_adt) = if let Some((i, provisional)) = self.store.impl_or_provisional(container) {
+            let gap = |why: &'static str| self.gap(Gap::MemberVisibility { impl_: container, name, why });
             if provisional {
                 self.store.note_provisional_read(container);
             }
@@ -838,13 +855,21 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             };
             (vis, frame.module, false)
         } else if let Some(adt) = self.store.adts.get(&container) {
+            let gap = |why: &'static str| self.gap(Gap::FieldVisibility { adt: container, name, why });
             let Some(at) = adt.fields.iter().position(|f| f.name == name) else { return Ok(true) };
-            let Some(&vis) = adt.field_vis.get(at) else { return Ok(true) };
+            // One visibility per field (head_record.rs refuses a row whose counts differ).
+            let Some(&vis) = adt.field_vis.get(at) else {
+                return gap("its head row holds no visibility for it");
+            };
             if vis == MemberVis::Public {
                 return Ok(true);
             }
-            let Some(lib) = self.keys.library_in(self.names, container) else { return Ok(true) };
-            let Some(home) = self.names.home_of(lib) else { return Ok(true) };
+            let Some(lib) = self.keys.library_in(self.names, container) else {
+                return gap("the ADT has no library key in the names");
+            };
+            let Some(home) = self.names.home_of(lib) else {
+                return gap("the names hold no module for the ADT");
+            };
             (vis, home, true)
         } else {
             return match self.detail(container) {
@@ -853,8 +878,15 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 _ => Ok(true),
             };
         };
+        let gap = |why: &'static str| {
+            if is_adt {
+                self.gap(Gap::FieldVisibility { adt: container, name, why })
+            } else {
+                self.gap(Gap::MemberVisibility { impl_: container, name, why })
+            }
+        };
         let (Some(home_crate), Some(body_crate)) = (self.names.crate_of(home), self.names.crate_of(self.module)) else {
-            return if is_adt { Ok(true) } else { gap("the names hold no crate for the impl's module or the body's") };
+            return gap("the names hold no crate for the item's module or the body's");
         };
         // `pub(crate)`, `pub(super)`, `pub(in ..)` and private never reach past the crate.
         if home_crate != body_crate {
@@ -876,47 +908,33 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                     match self.names.written_module(home, n) {
                         Ok(_) => deepest = Some(n),
                         Err(e) if matches!(e.why, blaze_scope::names::Why::SuperPastRoot) => break,
-                        Err(_) => return if is_adt { Ok(true) } else { gap("the impl's module chain is not held") },
+                        Err(_) => return gap("the item's module chain is not held"),
                     }
                 }
                 let Some(at_root) = deepest else {
-                    return if is_adt { Ok(true) } else { gap("the impl's module chain is not held") };
+                    return gap("the item's module chain is not held");
                 };
                 match at_root.checked_sub(depth) {
                     Some(up) => up,
-                    None => {
-                        return if is_adt {
-                            Ok(true)
-                        } else {
-                            gap("its `pub(in crate::..)` path is deeper than the impl's module: no ancestor (rustc E0742)")
-                        };
-                    }
+                    None => return gap("its `pub(in crate::..)` path is deeper than the item's module: no ancestor (rustc E0742)"),
                 }
             }
             MemberVis::InPath => {
-                return if is_adt {
-                    Ok(true)
-                } else {
-                    gap("it is `pub(in path)` in a form other than `crate::..` or `super::..`, and the body is in the impl's crate")
-                };
+                return gap("it is `pub(in path)` in a form other than `crate::..` or `super::..`, and the body is in the item's crate");
             }
         };
         let Ok(scope) = self.names.written_module(home, up) else {
-            return if is_adt {
-                Ok(true)
-            } else {
-                gap("the impl's module chain is not held (or `pub(super)` at the crate's root)")
-            };
+            return gap("the item's module chain is not held (or `pub(super)` at the crate's root)");
         };
         for n in 0..=u8::MAX {
             match self.names.written_module(self.module, n) {
                 Ok(m) if m == scope => return Ok(true),
                 Ok(_) => {}
                 Err(e) if matches!(e.why, blaze_scope::names::Why::SuperPastRoot) => return Ok(false),
-                Err(_) => return if is_adt { Ok(true) } else { gap("the body's module chain is not held") },
+                Err(_) => return gap("the body's module chain is not held"),
             }
         }
-        if is_adt { Ok(true) } else { gap("the body's module is deeper than 256 modules (rule 18)") }
+        gap("the body's module is deeper than 256 modules (rule 18)")
     }
 
     fn adt_once(&self, item: ItemKey) -> Fetch<Option<tc::Adt<'_>>> {

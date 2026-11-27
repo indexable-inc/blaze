@@ -108,6 +108,8 @@ pub enum CheckFail {
     ReadsDiffer { owner: ItemKey, diff: Box<super::body_reads::ReadsDiff> },
     /// Comptime `inline for` unrolling failed on `owner` at `at`.
     InlineFor { owner: ItemKey, at: tc::Range, why: &'static str },
+    /// A check round's scratch frame (`Store::round_scratch`, 1 GiB reserved) could not be made.
+    Frame { owner: ItemKey, error: blaze_mem::MemError },
 }
 
 impl core::fmt::Display for CheckFail {
@@ -150,6 +152,7 @@ impl core::fmt::Display for CheckFail {
             CheckFail::Resolve { owner, item, error, args } => write!(f, "in {owner:?}, the call of {item:?} at [{args}]: {error}"),
             CheckFail::Const { owner, key, shown, error } => write!(f, "checking {owner:?}: the constant {key:?} ({shown}) an array length names: {error:?}"),
             CheckFail::InlineFor { owner, at, why } => write!(f, "checking {owner:?} at {}..{}: inline for: {why}", at.start, at.end),
+            CheckFail::Frame { owner, error } => write!(f, "checking {owner:?}: its round's scratch frame was not made: {error:?}"),
         }
     }
 }
@@ -818,24 +821,9 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                     r.store.round_scratch = Some(rf);
                     res?
                 }
-                Err(_) => run_one_round(
-                    r,
-                    body,
-                    scope,
-                    owner,
-                    round,
-                    allow_diags,
-                    patched.as_ref(),
-                    &hints,
-                    &mut count,
-                    stalls,
-                    &mut root_keys,
-                    &mut all_gaps,
-                    alloc,
-                    alloc,
-                    None,
-                    |_, _| {},
-                )?,
+                // Before: the round ran in the caller's allocator instead, so its scratch grew
+                // the caller's frame for the rest of the check (rule 3).
+                Err(error) => return Err(CheckFail::Frame { owner, error }),
             }
         };
         let (needs, mut fills) = match step {
@@ -2286,7 +2274,11 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
 
 /// Resolves a trait method `item` at concrete ground `args` (interned in `r.store.tys`) to its
 /// selected impl method `(impl_item, impl_args)` (with `impl_args` copied into `r.store.tys`).
-/// Returns `Ok(None)` when `item` is not a trait method or resolves to no distinct impl body.
+/// Returns `Ok(None)` when `item` is not a trait method or resolves to no distinct impl body
+/// (the trait's provided method). Every other outcome is an error: a resolution that fails
+/// (no impl, overlap, a gap, a question no fill answers, a copy that does not take) never
+/// reads as "no impl" (before: `Ok(None)`, and the comptime call then ran the trait
+/// DECLARATION's body).
 pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     item: ItemKey,
@@ -2296,18 +2288,23 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         Some(Origin::Member { container, .. }) if !r.store.impls.contains_key(container) => *container,
         _ => return Ok(None),
     };
-    let Some(module) = r.keys.library_in(r.names, container) else { return Ok(None) };
+    let Some(module) = r.keys.library_in(r.names, container) else {
+        let mut gaps = Vec::new_in(Global);
+        gaps.push(Gap::NoTraitModule { trait_: container, method: item });
+        return Err(CheckFail::Gap { owner: item, gaps });
+    };
     let alloc = r.store.work_alloc();
     let mut ground = tc::PortableTys::new_in(alloc);
     let mut g_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
         blaze_own::Vec::with_capacity_in(args.len(), alloc);
+    // `copy_ty_into` refuses a node it cannot copy (an inference hole, an error, a future) or a
+    // walk past its bound: a ground call's arguments hold none, so this names the node.
+    let uncopied = |node: tc::PTy| CheckFail::Check { owner: item, error: tc::CheckError::Malformed(tc::Malformed::InstanceImportInfer { node }) };
     for &t in args {
-        let Some(copied) = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, alloc) else {
-            return Ok(None);
-        };
+        let copied = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, alloc).ok_or_else(|| uncopied(t))?;
         g_args.push(copied);
     }
-    let Ok(args_list) = ground.intern_list(&g_args) else { return Ok(None) };
+    let args_list = ground.intern_list(&g_args).map_err(|error| CheckFail::Check { owner: item, error })?;
     let spell = Spelling::fixed();
     let blocks = super::block_traits::BlockTraits::module(alloc);
     let self_ = SelfTy::None;
@@ -2322,6 +2319,8 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         path_marks: &[],
         path_ns: &[],
     };
+    // For a refusal past the last round ([`rounds_fail`]), as `callee_target`'s.
+    let (mut made, mut hole) = (0u64, None);
     for _ in 0..MOST_ROUNDS {
         let world = BodyWorld { reveal: super::opaque_auto::Reveal::All, ..world_at(r, &scope) };
         let out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
@@ -2329,29 +2328,36 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         if r.order == BuildOrder::Reversed {
             fills.reverse();
         }
+        let gaps = world.gaps.into_inner();
         match out {
+            Ok(_) if !gaps.is_empty() => return Err(CheckFail::Gap { owner: item, gaps }),
             Ok(res) => {
                 if res.item == item {
                     return Ok(None);
                 }
-                let Ok(raw_list) = ground.view().list(res.args) else { return Ok(None) };
+                let raw_list = ground.view().list(res.args).map_err(|error| CheckFail::Check { owner: item, error })?;
                 let mut resolved_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
                     blaze_own::Vec::with_capacity_in(raw_list.len(), alloc);
                 for &t in raw_list {
-                    let Some(copied) = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, alloc) else {
-                        return Ok(None);
-                    };
+                    let copied = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, alloc).ok_or_else(|| uncopied(t))?;
                     resolved_args.push(copied);
                 }
                 return Ok(Some((res.item, resolved_args)));
             }
-            Err(tc::ResolveError::Missing(_)) if !fills.is_empty() => {
+            // A question the world noted records for: made, asked again (the Need passed on
+            // to the next round, never read as "no impl").
+            Err(tc::ResolveError::Missing(q)) if !fills.is_empty() => {
+                made += fills.len() as u64;
+                hole = Some(q);
                 make_all(r, fills, item)?;
             }
-            Err(_) => return Ok(None),
+            Err(_) if !gaps.is_empty() => return Err(CheckFail::Gap { owner: item, gaps }),
+            Err(error) => return Err(CheckFail::Resolve { owner: item, item, error, args: shown_args(ground.view(), args_list) }),
         }
     }
-    Ok(None)
+    let mut last = Vec::new_in(Global);
+    last.extend(hole);
+    Err(rounds_fail(r, item, &format!("instance resolution at ground arguments of {}", key_shown(r, item)), made, MOST_ROUNDS, last))
 }
 
 /// The program's `Copy` trait, its key filed in the key map (no body need name the trait for

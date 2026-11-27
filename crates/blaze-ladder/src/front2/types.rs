@@ -1315,12 +1315,16 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             // A type if a type parameter, or the names library's answer in
                             // the type namespace is a type (a constant item answers there
                             // too, as the library files it: then it is a constant).
+                            // Only "no binding" is "no type": every other failure (a `Need`,
+                            // records not held, a refused call, an ambiguity) is passed up,
+                            // never read as a constant.
                             let names_a_type = || match at_mark(Ns::Type) {
-                                Ok(f) => f.consumed == 1 && matches!(f.kind, Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias | Kind::Builtin(_) | Kind::WideInt { .. }),
-                                Err(_) => false,
+                                Ok(f) => Ok(f.consumed == 1 && matches!(f.kind, Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias | Kind::Builtin(_) | Kind::WideInt { .. })),
+                                Err(Why::Resolve(crate::resolve::ResolveError::Path(e), _)) if e.why == blaze_scope::names::Why::NotFound => Ok(false),
+                                Err(why) => Err(why),
                             };
                             let local_type = matches!(local, Ok(Some(super::const_open::LocalArg::Type)));
-                            let is_type = local_type || (!is_const && (param.is_some() || names_a_type()));
+                            let is_type = local_type || (!is_const && (param.is_some() || names_a_type()?));
                             if is_type {
                                 self.path_ty(tys, env, v, tp, &[])?
                             } else if let Ok(Some(super::const_open::LocalArg::Const(bits))) = local {
