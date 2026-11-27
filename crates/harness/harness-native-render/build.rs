@@ -23,6 +23,13 @@ use std::process::Command;
 const SLANG: [&str; 2] = ["harness", "mascot"];
 
 fn main() {
+    // The crate is empty off Apple targets (`#![cfg(target_vendor = "apple")]` in lib.rs) and includes no metallib,
+    // so there is nothing to build: a workspace-wide check on Linux reaches this script and must not need xcrun. The
+    // target comes from cargo's CARGO_CFG_* variables; `cfg!` here would be the host's.
+    let vendor = std::env::var("CARGO_CFG_TARGET_VENDOR").expect("CARGO_CFG_TARGET_VENDOR");
+    if vendor != "apple" {
+        return;
+    }
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=shaders");
