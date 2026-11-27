@@ -19,6 +19,12 @@
 //! `blaze_data::decode_lossy`, so one entry that does not read is kept aside, never the whole file lost). Days are
 //! passed in as a count since any fixed epoch ([`Day`]), so nothing here reads a clock. Every type holds its text in
 //! the allocator it was read or built in; nothing here allocates anywhere else.
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+
+#[cfg(test)]
+extern crate std;
 
 pub mod course;
 pub mod intent;
