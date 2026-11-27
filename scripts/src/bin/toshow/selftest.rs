@@ -7,7 +7,7 @@ use std::path::Path;
 
 use blaze_script::{TempDir, fail};
 
-use crate::chain::{ArgIn, Chain, Ctx, FIXED, Gates, HEX, Pin, Ty, translate};
+use crate::chain::{ArgIn, BIN, Chain, Ctx, FIXED, Gates, HEX, HEX_UPPER, OCT, Pin, Ty, translate};
 use crate::grep::{deindent, dollar_safe};
 use crate::scan::{Scan, plain, type_pin};
 use crate::spec::{Align, ArgRef, Count, Piece, Trait, parse};
@@ -87,7 +87,10 @@ fn units() {
     expect(c("{:#06b}", &n()) == Ok(".str(\"0b\").bin_fixed(n, 4)".to_owned()), "`{:#06b}`");
     expect(c("{:8x}", &n()) == Ok(format!(".right(&{HEX}(n), 8)")), "`{:8x}`: a column of hex");
     expect(c("{:<8x}", &n()) == Ok(format!(".left(&{HEX}(n), 8)")), "`{:<8x}`");
-    expect(matches!(c("{:8X}", &n()), Err(Wall::NoEquivalent(_))), "`{:8X}` has no writer");
+    expect(c("{:8X}", &n()) == Ok(format!(".right(&{HEX_UPPER}(n), 8)")), "`{:8X}`: a column of upper hex");
+    expect(c("{:<8b}", &n()) == Ok(format!(".left(&{BIN}(n), 8)")), "`{:<8b}`: a column of binary");
+    expect(c("{:>8o}", &n()) == Ok(format!(".right(&{OCT}(n), 8)")), "`{:>8o}`: a column of octal");
+    expect(matches!(c("{:*>8x}", &n()), Err(Wall::NoEquivalent(_))) && matches!(c("{:#8x}", &n()), Err(Wall::NoEquivalent(_))), "a filled or prefixed hex column has no writer");
     // Precision, zeros, columns.
     let x = || [arg("x", Ty::Float, false, true)];
     expect(c("{:.2}", &x()) == Ok(".float_fixed(x, 2)".to_owned()), "`{:.2}`");
@@ -159,6 +162,9 @@ fn units() {
     let taken = Scan::new("x.rs", "struct Hex;");
     let r = crate::sites::render(&h, Ctx::Lazy, "", &Names { scan: &taken });
     expect(r == "show_with(|out| _ = out.right(&blaze_text::Hex(n), 8))", &format!("a name the file has taken is written in full: {r}"));
+    let h = tr("{:8X}{:8o}", &[arg("n", Ty::Int, false, true), arg("m", Ty::Int, false, true)], false, Ctx::Lazy, OPEN).unwrap_or_else(|w| fail(SCRIPT, &w.to_string()));
+    let r = crate::sites::render(&h, Ctx::Lazy, "", &names);
+    expect(r == "show_with(|out| _ = out.right(&HexUpper(n), 8).right(&Oct(m), 8))", &format!("each column form spelled: {r}"));
 
     // The edit's text.
     expect(deindent("a\n    b\n    }", 4) == Ok("a\nb\n}".to_owned()), "a fix loses the node's column");

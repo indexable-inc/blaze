@@ -4,7 +4,7 @@
 
 use blaze_lex::TokenKind;
 
-use crate::chain::{ArgIn, Chain, Ctx, FIXED, Gates, HEX, Need, translate};
+use crate::chain::{ArgIn, Chain, Ctx, Gates, Need, translate};
 use crate::scan::Scan;
 use crate::spec::{cook, parse};
 use crate::toks::{NONE, opens, str_kind};
@@ -44,7 +44,7 @@ pub fn chain_of(scan: &Scan<'_>, name: usize, open: usize, skip: usize, newline:
 /// A chain as the text of its site: on a sink (`head` the sink), in a fresh string (`head`
 /// the allocator), or as a lazy value.
 pub fn render(c: &Chain, ctx: Ctx, head: &str, names: &Names<'_>) -> String {
-    let calls = c.calls.replace(HEX, &names.get("Hex")).replace(FIXED, &names.get("Fixed"));
+    let calls = Need::ALL.into_iter().fold(c.calls.clone(), |calls, n| calls.replace(n.mark(), &names.get(n.name())));
     let lets: String = c.prelude.iter().map(|(n, e)| format!("let {n} = &{e}; ")).collect();
     match ctx {
         Ctx::Sink if calls.is_empty() => "{}".to_owned(),
@@ -183,10 +183,7 @@ pub fn plan_format(fx: &FileCx<'_, '_>, alloc: &str, plan: &mut Plan) {
                 plan.edits.push((line, edit));
                 plan.done += 1;
                 plan.names.insert("Writes");
-                for n in [e.head].into_iter().filter(|h| !h.is_empty()).chain(e.needs.iter().map(|n| match n {
-                    Need::Hex => "Hex",
-                    Need::Fixed => "Fixed",
-                })) {
+                for n in [e.head].into_iter().filter(|h| !h.is_empty()).chain(e.needs.iter().map(|n| n.name())) {
                     if names.short(n) {
                         plan.names.insert(n);
                     }

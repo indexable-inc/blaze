@@ -269,6 +269,40 @@ impl<I: Integer> Show for Hex<I> {
     }
 }
 
+/// An integer in uppercase hex, no prefix, as [`Writes::hex_upper`]: `{:8X}` is
+/// `.right(&HexUpper(x), 8)`.
+#[derive(Clone, Copy, Debug)]
+pub struct HexUpper<I: Integer>(pub I);
+
+impl<I: Integer> Show for HexUpper<I> {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.hex_upper(self.0);
+    }
+}
+
+/// An integer in binary, no prefix, as [`Writes::bin`]: `{:8b}` is `.right(&Bin(x), 8)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Bin<I: Integer>(pub I);
+
+impl<I: Integer> Show for Bin<I> {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.bin(self.0);
+    }
+}
+
+/// An integer in octal, no prefix, as [`Writes::oct`]: `{:8o}` is `.right(&Oct(x), 8)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Oct<I: Integer>(pub I);
+
+impl<I: Integer> Show for Oct<I> {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.oct(self.0);
+    }
+}
+
 /// Nanoseconds as [`Writes::duration`].
 #[derive(Clone, Copy, Debug)]
 pub struct Nanos(pub u64);

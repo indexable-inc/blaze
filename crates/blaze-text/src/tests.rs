@@ -112,6 +112,10 @@ fn one_int<I: Integer + Show + Display + LowerHex + UpperHex + Binary>(
     same("signed decimal", &x, text(|o| _ = o.int_signed(x)), format!("{x:+}"))?;
     same("centred column", &x, text(|o| _ = o.center(&x, 45)), format!("{x:^45}"))?;
     same("centred column, odd", &x, text(|o| _ = o.center(&x, 46)), format!("{x:^46}"))?;
+    same("hex column", &x, text(|o| _ = o.left(&crate::Hex(x), 40)), format!("{x:<40x}"))?;
+    same("upper hex column", &x, text(|o| _ = o.right(&crate::HexUpper(x), 40)), format!("{x:40X}"))?;
+    same("binary column", &x, text(|o| _ = o.right(&crate::Bin(x), 130)), format!("{x:130b}"))?;
+    same("octal column", &x, text(|o| _ = o.center(&crate::Oct(x), 51)), format!("{x:^51o}"))?;
     same("padded decimal", &x, text(|o| _ = o.int_padded(x, 30, ' ')), format!("{x:>30}"))?;
     same("zero-padded decimal", &x, text(|o| _ = o.int_zeros(x, 12)), format!("{x:012}"))?;
     same("right column", &x, text(|o| _ = o.right(&x, 25)), format!("{x:>25}"))?;

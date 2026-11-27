@@ -102,10 +102,13 @@ pub struct Gates {
     pub std_reach: bool,
 }
 
-/// Where a chain names blaze-text's `Hex`, `Fixed` and the sink: marks no Rust text holds (a
-/// NUL is `\0` in every literal [`escape`] writes), each spelled when the site is rendered,
-/// as the file's imports allow.
+/// Where a chain names blaze-text's column forms (`Hex`, `Fixed`, ..) and the sink: marks no
+/// Rust text holds (a NUL is `\0` in every literal [`escape`] writes), each spelled when the
+/// site is rendered, as the file's imports allow.
 pub const HEX: &str = "\u{0}Hex\u{0}";
+pub const HEX_UPPER: &str = "\u{0}HexUpper\u{0}";
+pub const BIN: &str = "\u{0}Bin\u{0}";
+pub const OCT: &str = "\u{0}Oct\u{0}";
 pub const FIXED: &str = "\u{0}Fixed\u{0}";
 pub const OUT: &str = "\u{0}out\u{0}";
 
@@ -113,7 +116,36 @@ pub const OUT: &str = "\u{0}out\u{0}";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Need {
     Hex,
+    HexUpper,
+    Bin,
+    Oct,
     Fixed,
+}
+
+impl Need {
+    pub const ALL: [Need; 5] = [Need::Hex, Need::HexUpper, Need::Bin, Need::Oct, Need::Fixed];
+
+    /// Its name in blaze-text.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Need::Hex => "Hex",
+            Need::HexUpper => "HexUpper",
+            Need::Bin => "Bin",
+            Need::Oct => "Oct",
+            Need::Fixed => "Fixed",
+        }
+    }
+
+    /// Where a chain names it before the site is rendered.
+    pub const fn mark(self) -> &'static str {
+        match self {
+            Need::Hex => HEX,
+            Need::HexUpper => HEX_UPPER,
+            Need::Bin => BIN,
+            Need::Oct => OCT,
+            Need::Fixed => FIXED,
+        }
+    }
 }
 
 /// A site's chain: the hoisted bindings (name, expression) in order, and the calls.
@@ -380,11 +412,11 @@ fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, 
         }
         Trait::LowerHex | Trait::UpperHex | Trait::Binary | Trait::Octal => {
             // A precision is ignored for an integer.
-            let (prefix, plain, fixed) = match s.ty {
-                Trait::LowerHex => ("0x", "hex", "hex_fixed"),
-                Trait::UpperHex => ("0x", "hex_upper", "hex_upper_fixed"),
-                Trait::Octal => ("0o", "oct", "oct_fixed"),
-                _ => ("0b", "bin", "bin_fixed"),
+            let (prefix, plain, fixed, column) = match s.ty {
+                Trait::LowerHex => ("0x", "hex", "hex_fixed", Need::Hex),
+                Trait::UpperHex => ("0x", "hex_upper", "hex_upper_fixed", Need::HexUpper),
+                Trait::Octal => ("0o", "oct", "oct_fixed", Need::Oct),
+                _ => ("0b", "bin", "bin_fixed", Need::Bin),
             };
             let prefix = if s.alt { format!(".str(\"{prefix}\")") } else { String::new() };
             match (width, s.zero) {
@@ -400,13 +432,16 @@ fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, 
                     };
                     Ok(format!("{prefix}.{fixed}({}, {digits})", e.v()))
                 }
-                (Some(w), false) if s.ty == Trait::LowerHex && !s.alt && s.fill == ' ' => {
-                    needs.insert(Need::Hex);
-                    match s.align {
-                        None | Some(Align::Right) => Ok(format!(".right(&{HEX}({}), {w})", e.v())),
-                        Some(Align::Left) => Ok(format!(".left(&{HEX}({}), {w})", e.v())),
-                        Some(Align::Center) => Ok(format!(".center(&{HEX}({}), {w})", e.v())),
-                    }
+                // A column of the digits, right by default as for every integer; the form's
+                // type takes an integer only, so a wrong pin does not build.
+                (Some(w), false) if !s.alt && s.fill == ' ' => {
+                    needs.insert(column);
+                    let side = match s.align {
+                        None | Some(Align::Right) => "right",
+                        Some(Align::Left) => "left",
+                        Some(Align::Center) => "center",
+                    };
+                    Ok(format!(".{side}(&{}({}), {w})", column.mark(), e.v()))
                 }
                 _ => none(),
             }

@@ -587,12 +587,7 @@ pub fn rewrite_impl(fx: &FileCx<'_, '_>, imp: &Impl, of: Of, plan: &mut Plan) ->
         _ => {
             let body = translate_body(fx, f, &sink, method_trait(scan))?;
             let bridge = bridge_for(fx, &body)?;
-            for need in &body.needs {
-                needs.insert(match need {
-                    Need::Hex => "Hex",
-                    Need::Fixed => "Fixed",
-                });
-            }
+            needs.extend(body.needs.iter().map(|n| n.name()));
             (Body { text: body.text.replace(OUT, &out), ..body }, bridge)
         }
     };

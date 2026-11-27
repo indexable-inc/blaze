@@ -14,7 +14,7 @@
 //! |---|---|
 //! | [`Put`] | a sink of UTF-8: [`String<A>`](blaze_own::String), blaze-own's [`FixedString<N>`](blaze_own::FixedString) (fixed, refuses when full, never truncates), [`Count`] (only measures, for count-then-fill) |
 //! | [`Writes`] | the chainable writers, on every `Put`: integers, hex, binary, floats, durations, byte counts, escapes, columns |
-//! | [`Show`] | a type's human form, in place of `Display` for blaze's own types; [`Fixed`], [`Hex`], [`Nanos`], [`Bytes`], [`Quoted`] make a writer's form a value, for columns |
+//! | [`Show`] | a type's human form, in place of `Display` for blaze's own types; [`Fixed`], [`Hex`], [`HexUpper`], [`Bin`], [`Oct`], [`Nanos`], [`Bytes`], [`Quoted`] make a writer's form a value, for columns |
 //! | [`Parse<'a>`] | a value and the rest of the text, the value free to borrow from it; combinators in [`parse`] |
 //! | [`adapt`] | the one module that names `core::fmt`: [`Shown`] makes a `Show` a `Display`; [`PutDisplay::put_display`] writes a foreign `Display` through `fmt`, named so its cost shows |
 //! | [`Writes::debug`], [`Dbg`], [`DebugForm`] | `{:?}` for any type, read by compile-time reflection, with no derive and no bound; a type supplies its own form by `DebugForm` |
@@ -35,6 +35,7 @@
 //! | `{x:+}` | `.int_signed(x)`; a float's `.float_signed(x)` (`+0`, `-0`, `NaN` unsigned) |
 //! | `{x:e}`, `{x:E}` of a float | `.exp(x, false)`, `.exp(x, true)` (`1e0`, `1.5E-7`) |
 //! | `{x:^8}` | `.center(&x, 8)` (an odd space after) |
+//! | `{x:8x}`, `{x:8X}`, `{x:<8b}`, `{x:^8o}` | `.right(&Hex(x), 8)`, `.right(&HexUpper(x), 8)`, `.left(&Bin(x), 8)`, `.center(&Oct(x), 8)` |
 //! | `{p:p}` of a thin pointer or a reference | `.pointer(p)` |
 //! | `println!(..)` | bstd's `out.line_with(cx, \|o\| o.str(..))?` |
 //!
@@ -195,5 +196,5 @@ pub use float::Float;
 pub use int::Integer;
 pub use parse::{IntSyntax, Parse, ParseError, Unquoted, parse_all, parse_int, parse_quoted_in};
 pub use put::{Count, Put, text_exact_in, text_in};
-pub use show::{Bytes, Dbg, Fixed, Hex, Nanos, Quoted, Show, ShowWith, show_with};
+pub use show::{Bin, Bytes, Dbg, Fixed, Hex, HexUpper, Nanos, Oct, Quoted, Show, ShowWith, show_with};
 pub use write::Writes;
