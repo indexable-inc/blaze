@@ -69,10 +69,10 @@ fn headless_repl() {
 
 #[cfg(target_os = "macos")]
 mod macos_app {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU32;
+    use core::sync::atomic::AtomicU32;
     use std::sync::mpsc;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -671,7 +671,7 @@ mod macos_app {
                 }
                 for blk in pane.store.active_blocks() {
                     if let BlockBody::Running { pid: os_pid, .. } = &blk.body {
-                        let p = os_pid.load(std::sync::atomic::Ordering::Relaxed);
+                        let p = os_pid.load(core::sync::atomic::Ordering::Relaxed);
                         if p > 0 {
                             out.push(blaze_sysmon::ShellPanePid {
                                 pid: p,
@@ -1178,7 +1178,7 @@ mod macos_app {
                 self.active_sysmon = Some(bid);
                 self.sysmon_fullscreen = false;
                 // Schedule first delta tick quickly (~220ms) so live CPU % & GPU % appear right away!
-                self.last_sysmon_tick = Instant::now() - std::time::Duration::from_millis(680);
+                self.last_sysmon_tick = Instant::now() - core::time::Duration::from_millis(680);
                 self.editor.record_history_entry(HistoryEntry {
                     command: trimmed.to_owned(),
                     host: prompt_snap.host,
@@ -2282,8 +2282,8 @@ mod macos_app {
         NoRunningTerminal,
     }
 
-    impl std::fmt::Display for AltScreenMoveError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    impl core::fmt::Display for AltScreenMoveError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.write_str(match self {
                 Self::OriginNotInActiveTab => "the pane is not in the active workspace tab",
                 Self::SplitFailed => "splitting the pane did not produce a new pane",
@@ -2670,7 +2670,7 @@ mod macos_app {
         }
         // SAFETY: `f` outlives `body()` and `Reset::drop` unconditionally clears the thread-local
         // hook before `f` can be invalidated (even across panics).
-        let raw: *mut dyn FnMut(ResizeEvent) = unsafe { std::mem::transmute(f) };
+        let raw: *mut dyn FnMut(ResizeEvent) = unsafe { core::mem::transmute(f) };
         let prev = RESIZE_HOOK.with(|c| c.borrow_mut().replace(raw));
         let _guard = Reset(prev);
         body()
@@ -3142,7 +3142,7 @@ mod macos_app {
         let mut last_app_icon_rev = blaze_shell::sysmon_driver::app_icon_revision();
         let mut last_agent_probe_rev = blaze_shell::agent_probe::probe_revision();
         let mut last_folder_proc_rev = blaze_shell::sysmon_driver::folder_proc_revision();
-        let mut last_folder_poll = Instant::now() - std::time::Duration::from_secs(5);
+        let mut last_folder_poll = Instant::now() - core::time::Duration::from_secs(5);
         let mut command_palette: Option<CommandPalette> = None;
         let mut find_bar: Option<blaze_shell::find::FindBar> = None;
         let mut find_needs_scroll = false;
@@ -5653,7 +5653,7 @@ mod macos_app {
                                             );
                                             shell.active_sysmon = Some(bid);
                                             shell.sysmon_fullscreen = false;
-                                            shell.last_sysmon_tick = Instant::now() - std::time::Duration::from_millis(680);
+                                            shell.last_sysmon_tick = Instant::now() - core::time::Duration::from_millis(680);
                                             shell.auto_scroll_bottom = true;
                                             dirty = true;
                                         }
@@ -6592,7 +6592,7 @@ mod macos_app {
             }
             let cur_fp_rev = blaze_shell::sysmon_driver::folder_proc_revision();
             if cur_fp_rev != last_folder_proc_rev
-                || last_folder_poll.elapsed() >= std::time::Duration::from_millis(1200)
+                || last_folder_poll.elapsed() >= core::time::Duration::from_millis(1200)
             {
                 last_folder_proc_rev = cur_fp_rev;
                 last_folder_poll = Instant::now();
@@ -6620,7 +6620,7 @@ mod macos_app {
             // Live ~900ms native telemetry sampling for any running Activity & GPU Monitor (`top`/`btop`).
             for pane in panes.values_mut() {
                 if let Some(sid) = pane.active_sysmon
-                    && pane.last_sysmon_tick.elapsed() >= std::time::Duration::from_millis(900)
+                    && pane.last_sysmon_tick.elapsed() >= core::time::Duration::from_millis(900)
                 {
                     pane.last_sysmon_tick = Instant::now();
                     if let Some(blk) = pane.store.block_mut(sid)
@@ -6732,7 +6732,7 @@ mod macos_app {
                     pane.pty_focused = false;
                     pane.pty_inline_rows_override = None;
                     if let Some(ap) = pane.active_pty.take() {
-                        let drain_deadline = Instant::now() + std::time::Duration::from_millis(15);
+                        let drain_deadline = Instant::now() + core::time::Duration::from_millis(15);
                         loop {
                             match ap.pty.read(&mut pty_buf) {
                                 PtyRead::Bytes(n) => {
@@ -6747,7 +6747,7 @@ mod macos_app {
                                     if Instant::now() >= drain_deadline {
                                         break;
                                     }
-                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                    std::thread::sleep(core::time::Duration::from_millis(1));
                                 }
                             }
                         }
