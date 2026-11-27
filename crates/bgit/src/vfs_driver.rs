@@ -675,7 +675,7 @@ fn serve_vfs_mount<'a>(
         let mut last_check = Instant::now();
         let mut idle_spins = 0u32;
         let mut dropped_conns = 0u64;
-        let mut served: io::Result<()> = Ok(());
+        let mut accept_loop: io::Result<()> = Ok(());
 
         while !shutdown.load(Ordering::Acquire) {
             let mut did_work = false;
@@ -750,7 +750,7 @@ fn serve_vfs_mount<'a>(
 
             if did_work {
                 if let Err(e) = state.publish_overlay_if_changed(alloc) {
-                    served = Err(e);
+                    accept_loop = Err(e);
                     shutdown.store(true, Ordering::Release);
                 }
                 idle_spins = 0;
@@ -779,7 +779,7 @@ fn serve_vfs_mount<'a>(
                 canon_mnt.display()
             ))),
         };
-        served.and(mounted_result)
+        accept_loop.and(mounted_result)
     });
 
     // Registry cleanup runs whether serving failed or not, then the first error is returned.

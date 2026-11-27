@@ -598,8 +598,8 @@ impl<'a> SmartHttpSession<'a> {
         git_v2: bool,
         body: &[u8],
     ) -> io::Result<HttpReply> {
+        self.ensure_connected()?;
         {
-            self.ensure_connected()?;
             let authority = self.target.authority();
             let auth_hdr = self.auth.as_deref();
             let Some(conn) = self.conn.as_mut() else {

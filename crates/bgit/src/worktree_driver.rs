@@ -965,20 +965,18 @@ fn checkout_tree_to_dir<'a>(
             if kind != Some(ObjectKind::Blob) {
                 return Err(BgitError::WrongObject { oid: te.oid, want: ObjectKind::Blob, got: kind }.into());
             }
-            {
-                if (te.mode & 0o170000) == 0o120000 {
-                    let s = symlink_target_str(blob.as_slice(), &target)?;
-                    remove_file_if_present(&target, FsOp::RemoveFile)?;
-                    symlink(s, &target).map_err(fs_err(FsOp::CreateSymlink, &target))?;
-                } else {
-                    fs::write(&target, blob.as_slice())
-                        .map_err(fs_err(FsOp::WriteWorktreeFile, &target))?;
-                    let perms = if te.mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                    fs::set_permissions(&target, fs::Permissions::from_mode(perms))
-                        .map_err(fs_err(FsOp::SetPermissions, &target))?;
-                }
-                count += 1;
+            if (te.mode & 0o170000) == 0o120000 {
+                let s = symlink_target_str(blob.as_slice(), &target)?;
+                remove_file_if_present(&target, FsOp::RemoveFile)?;
+                symlink(s, &target).map_err(fs_err(FsOp::CreateSymlink, &target))?;
+            } else {
+                fs::write(&target, blob.as_slice())
+                    .map_err(fs_err(FsOp::WriteWorktreeFile, &target))?;
+                let perms = if te.mode & 0o111 != 0 { 0o755 } else { 0o644 };
+                fs::set_permissions(&target, fs::Permissions::from_mode(perms))
+                    .map_err(fs_err(FsOp::SetPermissions, &target))?;
             }
+            count += 1;
         }
     }
     Ok(count)
