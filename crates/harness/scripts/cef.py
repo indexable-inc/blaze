@@ -93,7 +93,7 @@ class Input:
     op: Literal["fetch", "bundle", "install"]
     # bundle: the cargo profile directory under the target dir.
     profile: str = "release"
-    # bundle: the cargo target dir, default crates/harness/target.
+    # bundle: the cargo target dir, default the root workspace's target/.
     target_dir: str | None = None
     # fetch: the cache root, default ~/Library/Caches/inc.indexable.harness/cef (CEF_PATH for cef-dll-sys).
     cache: str | None = None
