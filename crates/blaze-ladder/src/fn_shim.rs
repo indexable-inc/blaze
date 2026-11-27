@@ -152,3 +152,33 @@ pub(crate) fn fn_shim_key_args(instance: Instance, ground: &mut PortableTys<'_>)
     all.extend_from_slice(ground.view().list(instance.args).map_err(malformed)?);
     ground.intern_list(&all).map_err(full)
 }
+
+#[cfg(test)]
+mod tests {
+    use blaze_build::{BuildError, Instance};
+    use blaze_typeck::{ItemKey, List, PNode, PortableTys};
+
+    /// THE CLASS: a shim reader that reads an instance's ground list or node it cannot read as
+    /// "not this shim" (clone_shim.rs, fn_shim.rs, `.ok()?`). An instance whose argument list is
+    /// past its ground table is `Err(Malformed)`; put `.ok()` back in `self_is_fn` (its
+    /// `map_err(past_ground)?` on `view.list`) and the first assertion fails with `Ok(false)`.
+    /// CONTROL: the same instance read in the table that holds its list is `Ok(false)` (a
+    /// tuple self is no fn).
+    #[test]
+    fn an_instance_past_its_ground_table_is_malformed_not_another_shape() {
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut held = PortableTys::new_in(alloc);
+        let unit = held.intern(PNode::Tuple(List::EMPTY)).expect("unit");
+        let args = held.intern_list(&[unit, unit]).expect("args");
+        let instance = Instance { item: ItemKey(0xF001), args };
+        let empty = PortableTys::new_in(alloc);
+        match super::self_is_fn(instance, &empty) {
+            Err(BuildError::Malformed { .. }) => {}
+            Err(other) => panic!("an unreadable list is Malformed, not {other:?}"),
+            Ok(is) => panic!("an unreadable list was read as an answer ({is})"),
+        }
+        assert!(matches!(super::self_is_fn(instance, &held), Ok(false)), "control: a tuple self is no fn");
+    }
+}
