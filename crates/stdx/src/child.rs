@@ -7,10 +7,10 @@
 //! The wait itself is `blaze_core::wait`'s: on Linux `exited`, one wait on the child's exit to
 //! the deadline; elsewhere a `try_wait` between sleeps of at most [`STEP`] to the deadline.
 
+use core::time::Duration;
 use std::{
     io::Read,
     process::{Child, ExitStatus, Output},
-    time::Duration,
 };
 
 use blaze_core::wait::{Clock as _, Deadline, Monotonic};

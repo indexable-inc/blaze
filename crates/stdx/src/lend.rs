@@ -1,6 +1,7 @@
 //! A value lent to a thread-local for the length of a call.
 
-use std::{cell::RefCell, num::NonZeroUsize, thread::LocalKey};
+use core::{cell::RefCell, num::NonZeroUsize};
+use std::thread::LocalKey;
 
 /// Runs `f` with `*value` moved into `slot`, and moves what `slot` holds back into `*value` when
 /// `f` returns or unwinds: state that the code `f` calls reads and adds to through the
@@ -23,7 +24,7 @@ pub fn lend<T: Default + 'static, R>(
         }
     }
 
-    lend_to(slot, std::mem::take(value));
+    lend_to(slot, core::mem::take(value));
     let _return = Return { slot, value };
     f()
 }
@@ -58,7 +59,7 @@ pub fn take_carried<T: Default + 'static>(
 ) -> Option<NonZeroUsize> {
     let taken = slot.try_with(|slot| {
         let mut slot = slot.borrow_mut();
-        (!is_default(&slot)).then(|| std::mem::take(&mut *slot))
+        (!is_default(&slot)).then(|| core::mem::take(&mut *slot))
     });
     taken.ok().flatten().map(boxed)
 }
@@ -109,7 +110,7 @@ fn boxed<T>(value: T) -> NonZeroUsize {
 #[allow(unsafe_code)]
 unsafe fn unboxed<T>(taken: NonZeroUsize) -> T {
     // SAFETY: the caller's contract: a `Box<T>` leaked and exposed by `boxed`, unboxed once.
-    *unsafe { Box::from_raw(std::ptr::with_exposed_provenance_mut::<T>(taken.get())) }
+    *unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut::<T>(taken.get())) }
 }
 
 #[cfg(test)]

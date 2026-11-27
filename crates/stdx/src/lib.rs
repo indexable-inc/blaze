@@ -69,7 +69,7 @@ pub fn ensure_sufficient_stack<R>(f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
-    static FIBER_STACK_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FIBER_STACK_LIMIT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// The lowest usable address of the fiber stack this thread runs now; 0 on the thread's own
@@ -112,7 +112,7 @@ impl Drop for FiberLimit {
 #[inline(always)]
 fn stack_pointer() -> usize {
     let here = 0u8;
-    std::ptr::addr_of!(here).addr()
+    core::ptr::addr_of!(here).addr()
 }
 
 /// On wasm a fiber's stack is linear memory with no guard below it (blaze-graph's
@@ -140,7 +140,7 @@ pub fn ensure_sufficient_stack<R>(f: impl FnOnce() -> R) -> R {
 /// The text a panic was raised with, as `catch_unwind` or a joined thread hands its payload:
 /// `panic!`'s `&'static str` or formatted `String`. `None` for any other payload.
 // dyn: a panic's payload, read once per panic caught
-pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
+pub fn panic_text(payload: &(dyn core::any::Any + Send)) -> Option<&str> {
     match payload.downcast_ref::<&'static str>() {
         Some(text) => Some(text),
         None => payload.downcast_ref::<String>().map(String::as_str),
@@ -201,7 +201,7 @@ impl JodChild {
     #[cfg(not(target_family = "wasm"))]
     pub fn into_inner(self) -> std::process::Child {
         // SAFETY: repr transparent, except on WASM
-        unsafe { std::mem::transmute::<Self, std::process::Child>(self) }
+        unsafe { core::mem::transmute::<Self, std::process::Child>(self) }
     }
 }
 

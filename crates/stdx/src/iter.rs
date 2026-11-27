@@ -2,9 +2,9 @@
 //! `itertools` crate: only these, each a few lines. A one-off adaptor is written out at its call
 //! site instead.
 
-use std::cell::Cell;
+use core::cell::Cell;
+use core::fmt::{self, Write as _};
 use std::collections::VecDeque;
-use std::fmt::{self, Write as _};
 
 /// The adaptors, on every iterator.
 pub trait IterExt: Iterator {
@@ -181,7 +181,7 @@ impl<I: Iterator, F: FnMut(&I::Item, &I::Item) -> bool> Iterator for KMergeBy<I,
         }
         let (_, rest) = self.heads.get_mut(least)?;
         match rest.next() {
-            Some(next) => Some(std::mem::replace(&mut self.heads[least].0, next)),
+            Some(next) => Some(core::mem::replace(&mut self.heads[least].0, next)),
             None => Some(self.heads.remove(least).0),
         }
     }

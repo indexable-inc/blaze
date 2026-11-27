@@ -2,7 +2,7 @@
 //! and an iterator that is one of two iterators of the same item. It replaces the `either`
 //! crate, with only what blaze calls.
 
-use std::fmt;
+use core::fmt;
 
 /// `Left(L)` or `Right(R)`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
