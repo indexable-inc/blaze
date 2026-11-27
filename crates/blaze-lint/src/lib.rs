@@ -319,6 +319,9 @@ pub enum Rule {
     CapabilityInSansIo = 48,
     // ---- module rules (rules.rs): each one line here, one in `Template`, its row and file
     // there. The ids go on without a gap.
+    /// An error dropped where nothing says so (`.ok()`, `let _ =`, `Err(_) =>`, ...):
+    /// `blaze::discarded_error`, rules/discarded_error.rs.
+    DiscardedError = 49,
 }
 
 impl Rule {
@@ -792,6 +795,7 @@ pub enum Template {
     ParallelVecs = 420,
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
+    DiscardedError = 1049,
 }
 
 impl Template {

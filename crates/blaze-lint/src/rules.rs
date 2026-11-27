@@ -27,12 +27,14 @@
 use crate::engine::{Cand, K, Plan, Tok};
 use crate::{Arg, Rule, Scope, Span, Template, TestBits};
 
+pub(crate) mod discarded_error;
+
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
 /// told apart by the finding's first argument ([`Sink::report`]).
 pub const TEMPLATE_BASE: u16 = 1000;
 
 /// Every module rule, in id order (the ids after lib.rs's built-in rules, without a gap).
-pub(crate) const MODULES: &[&Module] = &[];
+pub(crate) const MODULES: &[&Module] = &[&discarded_error::RULE];
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
 /// it) and the words of its message, printed after the finding's text.
