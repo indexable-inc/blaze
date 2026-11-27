@@ -217,7 +217,7 @@ impl Stage {
         // The inline components' labels, for the typesetter (which reads no world).
         harness_native_render::inline::install(w);
         let mut videos = OwnVec::new_in(alloc);
-        world.new_query::<&Video>().each_entity(|e, v| videos.push((OwnString::from_str_in(&e.path(), alloc), (*e.id(), *v))));
+        world.new_query::<&Video>().each_entity(|e, v| videos.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), (*e.id(), *v))));
         let (root, video) = match videos.as_slice() {
             [(_, v)] => *v,
             [] => return Err(VideoError::NoVideo { scene }),
@@ -249,7 +249,7 @@ impl Stage {
         use harness_native_ui_timeline_api::{Gain, GlyphsIn, Lasts, Onset, Pan, Pitch, Sound, Voice};
         let alloc = self.alloc;
         let mut marks = OwnVec::new_in(alloc);
-        self.world.new_query::<&BlazeMark>().each_entity(|e, m| marks.push((OwnString::from_str_in(&e.path(), alloc), *m)));
+        self.world.new_query::<&BlazeMark>().each_entity(|e, m| marks.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), *m)));
         // Each glyph that arrives (a `GlyphsIn`) rings as it does, in time order.
         let mut glints = OwnVec::new_in(alloc);
         self.world.new_query::<(&GlyphsIn, &Text)>().each(|(g, t)| {
@@ -274,7 +274,7 @@ impl Stage {
             let amp = e.try_get::<&Gain>(|g| g.amp).unwrap_or(0.0);
             let Pan { pos, sweep } = e.try_get::<&Pan>(|p| *p).unwrap_or_default();
             if !(o.at >= 0.0 && dur >= 0.0 && amp >= 0.0 && freq >= 0.0 && (-1.0..=1.0).contains(&pos)) && bad.is_none() {
-                bad = Some(VideoError::BadSound { path: OwnString::from_str_in(&e.path(), alloc), at: o.at, dur, freq, amp, pos });
+                bad = Some(VideoError::BadSound { path: blaze_text::text_in(alloc, |o| o.show(&e.path())), at: o.at, dur, freq, amp, pos });
             }
             let voice = match s.voice {
                 Voice::Bell => V::Bell,
@@ -285,7 +285,7 @@ impl Stage {
                 Voice::Whoosh => V::Whoosh,
                 Voice::Fire => V::Fire,
             };
-            notes.push((OwnString::from_str_in(&e.path(), alloc), Note { voice, at: o.at, dur, freq, amp, pan: pos, sweep }));
+            notes.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), Note { voice, at: o.at, dur, freq, amp, pan: pos, sweep }));
         });
         if let Some(err) = bad {
             return Err(err);

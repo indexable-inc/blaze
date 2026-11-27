@@ -107,7 +107,7 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
     let mut errors: Vec<CueError<'a>, Alloc<'a>> = Vec::new_in(alloc);
     world.new_query::<&Cue>().each_entity(|e, c| {
         let refused = |refused| CueError {
-            cue: String::from_str_in(&e.path(), alloc),
+            cue: blaze_text::text_in(alloc, |o| o.show(&e.path())),
             member: String::from_str_in(c.member.as_str(), alloc),
             refused,
         };
@@ -147,7 +147,7 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
         let (component, path) = first.parts();
         if let Err(refused) = set(world, first.node, component, path, value, alloc) {
             errors.push(CueError {
-                cue: String::from_str_in(&world.entity_from_id(first.cue).path(), alloc),
+                cue: blaze_text::text_in(alloc, |o| o.show(&world.entity_from_id(first.cue).path())),
                 member: String::from_str_in(first.c.member.as_str(), alloc),
                 refused,
             });
