@@ -20,8 +20,18 @@
 //! - **Reduce Motion** ([`Mascot::reduce_motion`]): the rest pose, still, with blinks only; a walk or hop arrives at
 //!   once.
 use super::rig::{Pose, Role};
-use std::collections::VecDeque;
-use std::f32::consts::{PI, TAU};
+use blaze_own::FixedVec;
+use core::f32::consts::{PI, TAU};
+
+/// The most legs a route holds: a walk, a hop up, a walk along (a route is a few legs a caller lays at once).
+pub const MAX_LEGS: usize = 8;
+
+/// [`Mascot::follow`] refused: the route already holds [`MAX_LEGS`] legs. `leg` is the first one not taken; the legs
+/// before it were added.
+#[derive(Clone, Copy)]
+pub struct RouteFull {
+    pub leg: Leg,
+}
 
 /// The fixed step the animation is integrated in, seconds.
 pub const STEP: f64 = 1.0 / 240.0;
@@ -64,7 +74,7 @@ impl Mood {
 
 /// A mood's clip as the scene tunes it: the crossfade into it (seconds), how fast and how much it moves, and how long
 /// a one-shot lasts (seconds).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Clip {
     pub blend: f32,
     pub speed: f32,
@@ -101,7 +111,7 @@ pub struct Motion {
     pub fidget_every: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Tuning {
     pub motion: Motion,
     /// One per [`Mood::ALL`], in its order.
@@ -116,21 +126,21 @@ impl Tuning {
 }
 
 /// How a leg of a route is gone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Gait {
     Walk,
     Hop,
 }
 
 /// One leg of a route: to a point (host points, the feet), walking or hopping.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Leg {
     pub to: [f32; 2],
     pub gait: Gait,
 }
 
 /// An underdamped spring of one angle.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Osc {
     x: f32,
     v: f32,
@@ -149,7 +159,7 @@ impl Osc {
 }
 
 /// A hop under way: its start (the crouch), its legs' ends, its arc's height in cells.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Hop {
     at: f64,
     from: [f32; 2],
@@ -312,7 +322,7 @@ fn over(p: &mut Pose, walk: &Pose, w: f32) {
 }
 
 /// One character's animation: its moods, its route, its layers and its clock.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Mascot {
     pub tuning: Tuning,
     /// The system's Reduce Motion: a still pose with blinks only.
@@ -344,7 +354,7 @@ pub struct Mascot {
     blink_next: f64,
     blink_k: u64,
     pos: [f32; 2],
-    route: VecDeque<Leg>,
+    route: FixedVec<Leg, MAX_LEGS>,
     hop: Option<Hop>,
     landed: Option<f64>,
     speed: f32,
@@ -392,7 +402,7 @@ impl Mascot {
             blink_next: 0.0,
             blink_k: 0,
             pos: at,
-            route: VecDeque::new(),
+            route: FixedVec::new(),
             hop: None,
             landed: None,
             speed: 0.0,
@@ -466,19 +476,28 @@ impl Mascot {
     }
 
     /// Walk to `at` along a straight line.
-    pub fn walk_to(&mut self, at: [f32; 2]) {
-        self.follow([Leg { to: at, gait: Gait::Walk }]);
+    pub fn walk_to(&mut self, at: [f32; 2]) -> Result<(), RouteFull> {
+        self.follow([Leg { to: at, gait: Gait::Walk }])
     }
 
     /// Hop to `at` in one arc.
-    pub fn hop_to(&mut self, at: [f32; 2]) {
-        self.follow([Leg { to: at, gait: Gait::Hop }]);
+    pub fn hop_to(&mut self, at: [f32; 2]) -> Result<(), RouteFull> {
+        self.follow([Leg { to: at, gait: Gait::Hop }])
     }
 
-    /// Go along `legs` in order, after what is left of its route.
-    pub fn follow(&mut self, legs: impl IntoIterator<Item = Leg>) {
-        self.route.extend(legs);
+    /// Go along `legs` in order, after what is left of its route. Refused past [`MAX_LEGS`]: the legs that fit are
+    /// taken and the error names the first that did not.
+    pub fn follow(&mut self, legs: impl IntoIterator<Item = Leg>) -> Result<(), RouteFull> {
+        let taken = self.route.try_extend(legs);
         self.poke();
+        taken.map_err(|full| RouteFull { leg: full.value })
+    }
+
+    /// The leg under way is done: drop it (none when the route was stopped under a hop).
+    fn leg_done(&mut self) {
+        if !self.route.is_empty() {
+            self.route.remove_shift(0);
+        }
     }
 
     /// Stop where it is (a hop under way lands first; a walk slows to a stop over what its pace needs).
@@ -489,7 +508,7 @@ impl Mascot {
     /// Where its route ends (where it stands, with none).
     #[must_use]
     pub fn goal(&self) -> [f32; 2] {
-        self.route.back().map_or(self.pos, |l| l.to)
+        self.route.last().map_or(self.pos, |l| l.to)
     }
 
     /// Nothing left to walk or hop, and standing still.
@@ -818,7 +837,7 @@ impl Mascot {
 
     /// Under Reduce Motion a route ends where it ends, at once.
     fn travel_at_once(&mut self) {
-        if let Some(last) = self.route.back() {
+        if let Some(last) = self.route.last() {
             self.pos = last.to;
         } else if let Some(hop) = self.hop {
             self.pos = hop.to;
@@ -836,7 +855,7 @@ impl Mascot {
         let most = 4.0 * m.stride * m.cadence * cell;
         let mut face = 0.0;
         if self.hop.is_none()
-            && let Some(leg) = self.route.front().copied()
+            && let Some(leg) = self.route.first().copied()
         {
             let d = [leg.to[0] - self.pos[0], leg.to[1] - self.pos[1]];
             let dist = d[0].hypot(d[1]);
@@ -853,8 +872,8 @@ impl Mascot {
                     let go = (self.speed * h).min(dist);
                     if dist <= go + 1e-4 {
                         self.pos = leg.to;
-                        self.route.pop_front();
-                        if !self.route.front().is_some_and(|l| l.gait == Gait::Walk) {
+                        self.leg_done();
+                        if !self.route.first().is_some_and(|l| l.gait == Gait::Walk) {
                             self.speed = 0.0;
                         }
                     } else {
@@ -899,7 +918,7 @@ impl Mascot {
                 self.pos = hop.to;
                 self.hop = None;
                 self.landed = Some(self.t);
-                self.route.pop_front();
+                self.leg_done();
             }
         }
         if let Some(at) = self.landed {
