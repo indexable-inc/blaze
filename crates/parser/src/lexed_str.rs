@@ -19,7 +19,8 @@ mod scan;
 #[cfg(test)]
 pub(crate) use scan::plant;
 
-use std::{borrow::Cow, ops};
+use core::ops;
+use std::borrow::Cow;
 
 use blaze_mem::scratch::{self, Lent};
 

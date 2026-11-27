@@ -118,7 +118,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// opens ([`Parser::with_unions`] with `true`), the `is` after a path type is left for the
     /// builtin.
     pub(crate) fn with_pattern_base(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let before = std::mem::replace(&mut self.pattern_base, true);
+        let before = core::mem::replace(&mut self.pattern_base, true);
         parse(self);
         self.pattern_base = before;
     }
@@ -164,9 +164,9 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// pattern type again.
     pub(crate) fn with_unions(&mut self, allowed: bool, parse: impl FnOnce(&mut Parser<'t, S>)) {
         let pattern_base = self.pattern_base && !allowed;
-        let pattern_base_before = std::mem::replace(&mut self.pattern_base, pattern_base);
+        let pattern_base_before = core::mem::replace(&mut self.pattern_base, pattern_base);
         let allowed = allowed && self.inp.any_extensions().error_unions();
-        let before = std::mem::replace(&mut self.unions, allowed);
+        let before = core::mem::replace(&mut self.unions, allowed);
         parse(self);
         self.unions = before;
         self.pattern_base = pattern_base_before;
@@ -198,7 +198,7 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Runs `parse` with every body in it parsed, in an outline too.
     pub(crate) fn in_full(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
-        let outline = std::mem::replace(&mut self.outline, false);
+        let outline = core::mem::replace(&mut self.outline, false);
         parse(self);
         self.outline = outline;
     }

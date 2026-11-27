@@ -5,8 +5,8 @@
 //! blaze-macro-eval's ports of rustc's lexer both cook through this; each keeps its own tokens
 //! and decides what an error does to it.
 
+use core::ops::Range;
 use std::borrow::Cow;
-use std::ops::Range;
 
 use rustc_lexer::{Base, LiteralKind, RawStrError, validate_raw_str};
 use crate::line_break::is_bare_cr;

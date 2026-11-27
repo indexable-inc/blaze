@@ -101,7 +101,7 @@ impl Output {
     /// The steps of a full parse or of an outline.
     pub fn steps(&self) -> impl Iterator<Item = OutlineStep<'_>> {
         let mut at = 0;
-        std::iter::from_fn(move || {
+        core::iter::from_fn(move || {
             let (step, next) = self.step(at)?;
             at = next;
             Some(step)

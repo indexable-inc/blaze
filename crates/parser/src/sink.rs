@@ -11,7 +11,8 @@
 //! Handles are `u32`s whose meaning is the sink's own: one for an open node ([`Sink::start`]),
 //! and for a finished node its start and its end ([`Done`]).
 
-use std::{borrow::Cow, num::NonZeroU32};
+use core::num::NonZeroU32;
+use std::borrow::Cow;
 
 use crate::{
     SyntaxKind::{self, TOMBSTONE},

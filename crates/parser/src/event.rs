@@ -2,7 +2,8 @@
 //! It is intended to be completely decoupled from the
 //! parser, so as to allow to evolve the tree representation
 //! and the parser algorithm independently.
-use std::{borrow::Cow, mem, num::NonZeroU32};
+use core::{mem, num::NonZeroU32};
+use std::borrow::Cow;
 
 use blaze_mem::scratch;
 
@@ -101,11 +102,11 @@ macro_rules! per_thread_buffer {
         pub(crate) struct $name(Vec<$item>);
 
         ::std::thread_local! {
-            static $shelf: ::std::cell::Cell<Vec<$item>> =
-                const { ::std::cell::Cell::new(Vec::new()) }; // alloc: none, empty
+            static $shelf: ::core::cell::Cell<Vec<$item>> =
+                const { ::core::cell::Cell::new(Vec::new()) }; // alloc: none, empty
         }
 
-        impl ::std::ops::Deref for $name {
+        impl ::core::ops::Deref for $name {
             type Target = Vec<$item>;
 
             #[inline]
@@ -114,7 +115,7 @@ macro_rules! per_thread_buffer {
             }
         }
 
-        impl ::std::ops::DerefMut for $name {
+        impl ::core::ops::DerefMut for $name {
             #[inline]
             fn deref_mut(&mut self) -> &mut Vec<$item> {
                 &mut self.0
@@ -134,7 +135,7 @@ macro_rules! per_thread_buffer {
 
             #[inline]
             fn unshelve() -> Option<Self> {
-                let buffer = $shelf.try_with(::std::cell::Cell::take).ok()?;
+                let buffer = $shelf.try_with(::core::cell::Cell::take).ok()?;
                 (buffer.capacity() != 0).then_some($name(buffer))
             }
 

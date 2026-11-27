@@ -347,7 +347,7 @@ impl<'b> Classes<'b> {
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(not(test), allow(dead_code))]
 mod x86 {
-    use std::arch::x86_64::*;
+    use core::arch::x86_64::*;
 
     use super::{
         CLASS, NIBBLE_CLASSES, NIBBLES, R_IDENT, R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPACE,
@@ -483,7 +483,7 @@ mod x86 {
             )
         };
         let (lo, hi) = (half_avx2(low, &tables), half_avx2(high, &tables));
-        std::array::from_fn(|k| lo[k] as u64 | (hi[k] as u64) << 32)
+        core::array::from_fn(|k| lo[k] as u64 | (hi[k] as u64) << 32)
     }
 
     /// [`super::raw_scalar`] on AVX-512 VBMI: [`CLASS`]'s first 128 entries are two registers,
@@ -534,7 +534,7 @@ mod x86 {
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(not(any(test, target_feature = "neon")), allow(dead_code))]
 mod arm {
-    use std::arch::aarch64::*;
+    use core::arch::aarch64::*;
 
     use super::{CLASS, Raw, SPECIAL_BIT};
 
