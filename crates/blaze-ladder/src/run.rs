@@ -18,7 +18,7 @@ use blaze_consteval::{
     Typed, value_of,
 };
 use blaze_ids::ContentId;
-use blaze_typeck::{Checked, ConstHolds, Fetch, PTys};
+use blaze_typeck::{Checked, Fetch, PTys};
 use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, StaticItem, Subst};
 /// The profile's overflow setting every build entry here takes (D101), for callers that do not
 /// name blaze-build.
@@ -27,11 +27,11 @@ pub use blaze_build::Panic;
 use blaze_emit::{Code, EmitError, Isa, Os, Via};
 use blaze_own::Alloc;
 use blaze_typeck::{
-    Adt, CheckError, DiagCode, ExprId, InferCtx, ItemKey, LangItem, List, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys,
+    Adt, CheckError, DiagCode, ExprId, ItemKey, LangItem, List, Mutbl, PNode, PTy, PatId, PortableTys,
     ResolveError,
 };
 
-use crate::front::{At, BlazeAttrs, FnKind, FnLang, Front, HOSTED_START};
+use crate::front::{At, FnKind, FnLang, HOSTED_START};
 use crate::crates::{CratesError, Inputs};
 use crate::program_texts::ProgramTexts;
 use crate::front2::program::{Front2Program, Front2Refusal};
@@ -209,7 +209,7 @@ pub enum RunError {
 /// placed body's unwind entry is registered (run.md piece 11, part C).
 pub const UNWIND_RAISE: &str = "_Unwind_RaiseException";
 
-/// What a run that stubs its refused instances ([`run_program`]) ended with: the program's
+/// What a run that stubs its refused instances ([`build_stubbed`], then [`ran_built`]) ended with: the program's
 /// status, and how many of the instances it reaches are not built (none of them was called).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ran {
@@ -331,8 +331,8 @@ impl RunError {
     /// checker or its backend refused the program); none for a failure of placing or running.
     pub fn refusals(self) -> std::vec::Vec<Refusal, Global> {
         let mut out = std::vec::Vec::new_in(Global);
-        // A construct the build does not take yet, at its place: the same finding the front end
-        // gives for one it does not take (`front::Why::Unsupported`).
+        // A construct the build does not take yet, at its place: a `RefusalRule::Unsupported`
+        // finding naming the construct.
         if let RunError::Build {
             ref function,
             error:
@@ -706,7 +706,7 @@ impl<P: FrontEnd> ConstWorld for FrontConsts<'_, P> {
         let Some(i) = self.program.fn_index(item) else { return Ok(None) };
         let function = self.program.function(i);
         let Some((body, l)) = function.body else { return Ok(None) };
-        // Not checked yet: the evaluator stops with `NeedKind::Body` (`condition_holds`).
+        // Not checked yet: the evaluator stops with `NeedKind::Body`.
         let Some(checked) = self.checked[i].as_ref() else { return Err(blaze_typeck::Missing) };
         let lits = Lits { text: &l.text, exprs: (&l.exprs, &l.expr_ranges), pats: (&l.pats, &l.pat_ranges) };
         let view = body.view(self.program.body_types(i));
@@ -780,8 +780,8 @@ fn eval_consts<P: FrontEnd>(
     let mut out = Vec::new_in(Global);
     for i in 0..program.fn_count() {
         let function = program.function(i);
-        // A `where const` condition is evaluated at each impl selection's arguments
-        // (`condition_holds`), never once on its own.
+        // A `where const` condition is evaluated at each impl selection's arguments (front2
+        // check.rs `eval_where_const`), never once on its own.
         if !matches!(function.kind, FnKind::Const | FnKind::Static) || function.body.is_none() || function.condition {
             continue;
         }
@@ -824,147 +824,6 @@ fn eval_consts<P: FrontEnd>(
         out.push((function.key, DataRecord { allocs }));
     }
     Ok(out)
-}
-
-/// Evaluations a condition's `Settle` loop runs at most, bodies checked included (rule 18).
-const CONDITION_STEPS: u32 = 4096;
-
-/// `where const` condition `cond`'s value at ground `args` (of `types`): the condition's body
-/// and each body it calls checked on demand, then evaluated in a [`Settle`] loop as
-/// [`eval_consts`] does. An evaluation error, a body that does not check, a value that is no
-/// `bool`, and a condition read while checking a body for another (`Front::nested_world`) are
-/// all `Error`: never true.
-pub(crate) fn condition_holds(program: &Front<'_>, cond: ItemKey, args: &[PTy], types: PTys<'_>) -> ConstHolds {
-    match settle_condition(program, cond, args, types) {
-        Some(true) => ConstHolds::True,
-        Some(false) => ConstHolds::False,
-        None => ConstHolds::Error,
-    }
-}
-
-fn settle_condition(program: &Front<'_>, cond: ItemKey, args: &[PTy], types: PTys<'_>) -> Option<bool> {
-    // The program's own allocator: the condition's scratch lives no longer than the program.
-    let alloc = program.alloc;
-    let mut ground = PortableTys::new_in(alloc);
-    let args = ground_list(&mut ground, args, types)?;
-    let mut checked = Vec::with_capacity_in(program.fns.len(), Global);
-    checked.resize_with(program.fns.len(), || None);
-    let mut store = Vec::new_in(Global);
-    let mut layout = Layouts::new_in(alloc);
-    let mut codes = Codes::new_in(alloc);
-    let mut settle = Settle::new(Need { kind: NeedKind::Value, item: cond, args }, 64, alloc);
-    let mut last = None;
-    let mut steps = 0;
-    while let Some(n) = settle.next() {
-        steps += 1;
-        if steps > CONDITION_STEPS {
-            return None;
-        }
-        let world = FrontConsts { program, checked: &checked, store: core::mem::replace(&mut store, Vec::new_in(Global)) };
-        let answer = value_of(&world, &mut layout, &mut codes, n.item, n.args, &mut ground, Limits::DEFAULT, alloc);
-        store = world.store;
-        match answer.ok()? {
-            Answer::Done(record) => {
-                last = Some(record.key);
-                if !store.iter().any(|r| r.key == record.key) {
-                    store.push(record);
-                }
-                settle.done();
-            }
-            Answer::Need(need) if need.kind == NeedKind::Body => {
-                let j = program.fn_index(need.item)?;
-                if checked[j].is_some() {
-                    return None;
-                }
-                checked[j] = Some(check_for_condition(program, j)?);
-            }
-            Answer::Need(need) => settle.need(need).ok()?,
-        }
-    }
-    let record = last.and_then(|key| store.iter().find(|r| r.key == key))?;
-    match record.data.allocs.first().map(|a| a.bytes.as_slice()) {
-        Some([0]) => Some(false),
-        Some([1]) => Some(true),
-        _ => None,
-    }
-}
-
-/// Fn `j`'s body checked in [`Front::nested_world`]; `None` when it does not check clean.
-fn check_for_condition(program: &Front<'_>, j: usize) -> Option<Checked<'static>> {
-    let body = program.fns[j].body.as_ref()?;
-    let view = body.body.view(program.tys.view());
-    let world = program.nested_world(j);
-    let mut cx = InferCtx::new_in(program.alloc);
-    match blaze_typeck::check(&view, &world, &mut cx, &Needs::new_in(program.alloc), program.alloc) {
-        Ok(Outcome::Done(done)) if done.diags.is_empty() => Some(done),
-        _ => None,
-    }
-}
-
-/// `args` of table `types` in `ground`: the table copied node by node (each node's children
-/// come before it, as `PortableTys::intern` requires), then the list.
-fn ground_list(ground: &mut PortableTys<'_>, args: &[PTy], types: PTys<'_>) -> Option<List> {
-    let mut map = Vec::with_capacity_in(types.len(), Global);
-    for &n in types.nodes() {
-        let node = match n {
-            PNode::Tuple(l) => PNode::Tuple(ground_of_list(ground, types, &map, l)?),
-            PNode::Record(s, l) => {
-                if let Some(names) = types.record_names(s) {
-                    let _ = ground.register_record_schema(s, names);
-                }
-                PNode::Record(s, ground_of_list(ground, types, &map, l)?)
-            }
-            PNode::Union(l) => PNode::Union(ground_of_list(ground, types, &map, l)?),
-            PNode::Ref(m, t) => PNode::Ref(m, *map.get(t.0 as usize)?),
-            PNode::Ptr(m, t) => PNode::Ptr(m, *map.get(t.0 as usize)?),
-            PNode::Array(t, len) => PNode::Array(*map.get(t.0 as usize)?, *map.get(len.0 as usize)?),
-            PNode::Slice(t) => PNode::Slice(*map.get(t.0 as usize)?),
-            PNode::Pat(t, l) => PNode::Pat(*map.get(t.0 as usize)?, ground_of_list(ground, types, &map, l)?),
-            PNode::Adt(k, l) => PNode::Adt(k, ground_of_list(ground, types, &map, l)?),
-            PNode::FnDef(k, l) => PNode::FnDef(k, ground_of_list(ground, types, &map, l)?),
-            PNode::FnPtr(l, h) => PNode::FnPtr(ground_of_list(ground, types, &map, l)?, h),
-            PNode::Closure { owner, ordinal, args } => PNode::Closure { owner, ordinal, args: ground_of_list(ground, types, &map, args)? },
-            PNode::Future(e, o, i) => PNode::Future(e, *map.get(o.0 as usize)?, *map.get(i.0 as usize)?),
-            PNode::Coroutine { owner, ordinal, args } => PNode::Coroutine { owner, ordinal, args: ground_of_list(ground, types, &map, args)? },
-            PNode::Alias { trait_, name, args } => PNode::Alias { trait_, name, args: ground_of_list(ground, types, &map, args)? },
-            PNode::Opaque(k, l) => PNode::Opaque(k, ground_of_list(ground, types, &map, l)?),
-            PNode::Dynamic(l) => PNode::Dynamic(ground_of_list(ground, types, &map, l)?),
-            PNode::ExTrait(k, l) => PNode::ExTrait(k, ground_of_list(ground, types, &map, l)?),
-            PNode::ExProj { trait_, name, args, term } => PNode::ExProj {
-                trait_,
-                name,
-                args: ground_of_list(ground, types, &map, args)?,
-                term: *map.get(term.0 as usize)?,
-            },
-            leaf @ (PNode::ExAuto(_) | PNode::Foreign(_)) => leaf,
-            PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: *map.get(ty.0 as usize)?, bits },
-            leaf @ (PNode::Bool
-            | PNode::ConstParam(_)
-            | PNode::Char
-            | PNode::Int(_)
-            | PNode::Uint(_)
-            | PNode::Float(_)
-            | PNode::Str
-            | PNode::Never
-            | PNode::Param(_)
-            | PNode::Infer
-            | PNode::Error) => leaf,
-        };
-        map.push(ground.intern(node).ok()?);
-    }
-    let mut out = Vec::with_capacity_in(args.len(), Global);
-    for a in args {
-        out.push(*map.get(a.0 as usize)?);
-    }
-    ground.intern_list(&out).ok()
-}
-
-fn ground_of_list(ground: &mut PortableTys<'_>, types: PTys<'_>, map: &[PTy], l: List) -> Option<List> {
-    let mut out = Vec::with_capacity_in(l.len as usize, Global);
-    for t in types.list(l).ok()? {
-        out.push(*map.get(t.0 as usize)?);
-    }
-    ground.intern_list(&out).ok()
 }
 
 /// The layout's facts from the front end: each the seam's own answer.
@@ -1235,7 +1094,7 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
     /// `Checked::const_args_of`): a path with arguments reads the value pulled for this
     /// instance before its walk, at exactly those arguments (front2/const_at.rs; the table is
     /// keyed by the constant and its arguments, so `<u8 as P>::S` and `<Q as P>::S` are two
-    /// rows). A front end that evaluates no constant at arguments (the old front) pulls none;
+    /// rows). A front end that evaluates no constant at arguments pulls none;
     /// its records were evaluated at NO arguments, and its evaluator refuses a generic
     /// parameter it has none for, so such a record read no parameter and is the same at every
     /// instance. front2 makes no record at no arguments for a path with arguments
@@ -1460,7 +1319,7 @@ fn static_image<P: FrontEnd>(
     refused: Option<&mut Vec<(Box<str>, Box<str>), Global>>,
 ) -> Result<(Option<StaticImage<Global>>, Option<TlsVars>), RunError> {
     let mut keys = Vec::new_in(Global);
-    // `eval_consts`'s records (the old front's tabled statics) and the front end's own
+    // `eval_consts`'s records (a front's tabled statics; front2 tables none) and the front end's own
     // (front2's, `static_records`): never both for one front.
     for (key, _) in values.iter().chain(program.static_records()) {
         if program.static_item(*key).is_some_and(|s| s.thread_local) {
@@ -1529,26 +1388,8 @@ fn static_image<P: FrontEnd>(
     Ok((Some(image), (!vars.is_empty()).then_some(vars)))
 }
 
-/// Runs the program of `files`, whose crate root is `root`, in this process: its status.
-/// `host` is the host's table (bstd's `wire::HostTable`, built by bstd's `Hosting`): a program
-/// that starts at bstd's hosted entry is called with it, and refused without one; any other
-/// program does not read it.
-/// `alloc` holds what the run keeps past the program (a trap's names): the caller's.
-pub fn run(files: &[SourceFile<'_>], root: &str, host: Option<NonNull<c_void>>, overflow: OverflowChecks, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
-    run_with(files, root, host, FrontChoice::Old(overflow), alloc)
-}
-
-/// Which front end answers the back half (crate::seam): one explicit input of the runner. The
-/// new one never hands a program to the old one: what it cannot do is a [`RunError::Front2`]
-/// naming it. Each carries the profile's `overflow-checks` (D101; [`NewFront::overflow`]).
-#[derive(Clone, Copy, Debug)]
-pub enum FrontChoice<'a> {
-    Old(OverflowChecks),
-    New(NewFront<'a>),
-}
-
-/// What the new front end needs: the package as the names library takes it, and the
-/// profile's overflow setting the build takes (the old front end takes it beside the files).
+/// What the front end needs: the package as the names library takes it, and the profile's
+/// overflow setting the build takes.
 #[derive(Clone, Copy, Debug)]
 pub struct NewFront<'a> {
     /// The package's name: its crate's name.
@@ -1563,12 +1404,13 @@ pub struct NewFront<'a> {
     pub overflow: OverflowChecks,
 }
 
-/// [`run`] through the front end `choice` names.
-pub fn run_with(files: &[SourceFile<'_>], root: &str, host: Option<NonNull<c_void>>, choice: FrontChoice<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
-    let built = match choice {
-        FrontChoice::Old(overflow) => build(files, root, overflow, alloc.local())?,
-        FrontChoice::New(new) => build_new(files, root, new, alloc.local())?,
-    };
+/// Runs the program of `files` (crate root `root`, package `new`) in this process: its status.
+/// `host` is the host's table (bstd's `wire::HostTable`, built by bstd's `Hosting`): a program
+/// that starts at bstd's hosted entry is called with it, and refused without one; any other
+/// program does not read it.
+/// `alloc` holds what the run keeps past the program (a trap's names): the caller's.
+pub fn run(files: &[SourceFile<'_>], root: &str, host: Option<NonNull<c_void>>, new: NewFront<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
+    let built = build_new(files, root, new, alloc.local())?;
     run_built(built, host, alloc)
 }
 
@@ -1653,43 +1495,13 @@ pub fn ran_built_given(mut built: Built, given: Given, alloc: blaze_own::SharedA
     }
 }
 
-/// What `blaze run` refuses of the program of `files`, every stage up to placing: empty when
-/// it would place and call `main`. blaze-cli's findings path calls this, and [`run`] stops at
-/// the same refusals, so the two cannot disagree (rule 30). Each stage stops at its first.
-/// `alloc` is the caller's, handed down from its entry: the program's records live in it.
-pub fn refusals(files: &[SourceFile<'_>], root: &str, overflow: OverflowChecks, alloc: Alloc<'static>) -> Vec<Refusal, Global> {
-    findings(files, root, overflow, alloc).0
-}
-
-/// [`refusals`], and the `blaze::` attributes the front end read: the advice about unknown
-/// names and the count nothing checks ([`BlazeAttrs::note`]). `blaze check`'s call.
-/// `overflow` is the setting `blaze run` would build with: with it on, an integer `+` needs
-/// core's `panic_const_add_overflow`, so the refusals can differ.
-pub fn findings(files: &[SourceFile<'_>], root: &str, overflow: OverflowChecks, alloc: Alloc<'static>) -> (Vec<Refusal, Global>, BlazeAttrs) {
-    let mut blaze = BlazeAttrs::default();
-    let refusals = match build_noting(files, root, &mut blaze, overflow, alloc) {
-        Ok(_) => Vec::new_in(Global),
-        Err(error) => error.refusals(),
-    };
-    (refusals, blaze)
-}
-
-/// Every stage of [`run`] before placing: read, check, build and emit.
-///
-/// Every body is checked once, generically. Instances are then built from `main` forward:
-/// slot `n` is the `n`th instance reached, and only reached instances are built (a generic fn
-/// once per list of ground arguments, an unreached fn never).
-/// `alloc` is the caller's, handed down from its entry: the build's tables live in it.
-pub fn build(files: &[SourceFile<'_>], root: &str, overflow: OverflowChecks, alloc: Alloc<'static>) -> Result<Built, RunError> {
-    build_noting(files, root, &mut BlazeAttrs::default(), overflow, alloc)
-}
-
 fn infer_frame() -> Result<blaze_mem::Frame, RunError> {
     blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).map_err(|e| RunError::Names { shown: std::format!("the command's frame: {e}").into_boxed_str() })
 }
 
-/// [`build`] through the new front end: the program's names resolved by the names library over
-/// the toolchain `new` names, then front2's answers to the back half.
+/// Every stage of [`run`] before placing: the program's names resolved by the names library
+/// over the toolchain `new` names, then front2's answers to the back half ([`build_with`]):
+/// read, check, build and emit.
 pub fn build_new(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>, alloc: Alloc<'static>) -> Result<Built, RunError> {
     // The in-process path (D91): the program's inputs say Unwind, Rust's default, so std binds
     // panic_unwind and a raise stops at D91's `UnwindRaised`; the code is built Abort.
@@ -1712,14 +1524,6 @@ pub fn build_over(names: &blaze_scope::resolve::Names<'_>, files: &[SourceFile<'
     let frame = infer_frame()?;
     let mut program = Front2Program::new(names, &frame, files, alloc).map_err(RunError::Front2)?;
     build_with(&mut program, texts.overflow, alloc)
-}
-
-/// `blaze run`'s call on the new front end: the program of `files` built with a STUB for each
-/// reached function this build of blaze cannot make ([`build_stubbed`]), placed and its entry
-/// called. `Ok` is the program's own status with the two counts the command's closing note
-/// prints ([`Ran`]); a called stub is [`RunError::NotBuilt`] naming that function's refusal.
-pub fn run_program(files: &[SourceFile<'_>], root: &str, host: Option<NonNull<c_void>>, new: NewFront<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<Ran, RunError> {
-    run_program_given(files, root, Given { host, args: None }, new, alloc)
 }
 
 /// `blaze run`'s first question of the program of `files` (crate root `root`, package `new`,
@@ -1764,26 +1568,6 @@ pub fn entry_start_of<'n, 'a, S: crate::front2::source::NamesSource<'n>>(names: 
     special::roots(names, frame, tables, alloc).map_err(RunError::Roots)
 }
 
-/// [`run_program`], given the host's table and the command line ([`Given`]). The in-process
-/// run: `blaze run` no longer calls it (every program runs in the launcher's child, run.md
-/// "Every program runs in the child"); tests and examples still do, and it is deleted at the
-/// switch. Handed a Rust program with std, its build ends at
-/// [`ran_built_given`]'s typed refusal ([`RunError::OwnProcess`]): no caller hands it one.
-pub fn run_program_given(files: &[SourceFile<'_>], root: &str, given: Given, new: NewFront<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<Ran, RunError> {
-    // The in-process path (D91), as [`build_new`]: inputs Unwind, code built Abort.
-    let panic = blaze_build::Panic::Unwind;
-    let tc = crate::library_set::toolchain_for(files, root, new, panic, alloc.local())?;
-    let texts = ProgramTexts::new(files, root, new, &tc, panic)?;
-    let user = texts.user();
-    let names_frame = infer_frame()?;
-    let names_erased = blaze_own::Erased::new(&names_frame);
-    let inputs = Inputs::new(&user, &tc).map_err(RunError::Crates)?;
-    let crates = inputs.crates();
-    let names = inputs.resolve(&crates, names_erased.bump()).map_err(|e| RunError::Names { shown: std::format!("{e}").into_boxed_str() })?;
-    let built = build_stubbed(&names, files, &texts, alloc.local())?;
-    ran_built_given(built, given, alloc)
-}
-
 /// [`build_over`] for a run that starts although some reached function cannot be built: a
 /// function not yet compiled is a stub (docs/v2/plan/design/bottom.md, section 11), and the
 /// first call of a stub whose function blaze cannot build stops the program AT THAT CALL with
@@ -1820,17 +1604,6 @@ pub fn build_stubbed(names: &blaze_scope::resolve::Names<'_>, files: &[SourceFil
     let plan = BuildPlan { entry: BuildEntry::Program, stub_refusals: true, overflow: texts.overflow, ub: IN_PROCESS_UB, panic: blaze_build::Panic::Abort };
     let built = build_from(&mut program, None, None, plan, alloc)?;
     built.ok_or(RunError::NoMain)
-}
-
-/// [`build`], the `blaze::` attributes the front end read put in `blaze`.
-fn build_noting(files: &[SourceFile<'_>], root: &str, blaze: &mut BlazeAttrs, overflow: OverflowChecks, alloc: Alloc<'static>) -> Result<Built, RunError> {
-    let mut program = Front::new(files, root, blaze, alloc).map_err(|refusal| {
-        let mut refusals = Vec::with_capacity_in(1, Global);
-        refusals.push(refusal);
-        let shown = plain(files, &refusals).into_boxed_str();
-        RunError::Lower { refusals, shown }
-    })?;
-    build_with(&mut program, overflow, alloc)
 }
 
 /// The back half over any front end (crate::seam): its bodies checked, consts and statics
@@ -3851,8 +3624,11 @@ mod missing_record_retry_tests {
         Discriminant,
     }
 
+    /// The sample program behind a front end that withholds its repr, valid-range and
+    /// discriminant answers until `make_asked` fills them; every other answer is the inner
+    /// program's, asked through the seam (`FrontEnd::..`, never an inherent method).
     struct LazyMissingFront<'a> {
-        inner: Front<'a>,
+        inner: Front2Program<'a>,
         prechecked: Option<CheckedBodies>,
         withhold_repr: bool,
         withhold_valid_range: bool,
@@ -3866,7 +3642,7 @@ mod missing_record_retry_tests {
     }
 
     impl<'a> LazyMissingFront<'a> {
-        fn new(inner: Front<'a>, alloc: Alloc<'static>) -> Self {
+        fn new(inner: Front2Program<'a>, alloc: Alloc<'static>) -> Self {
             Self {
                 inner,
                 prechecked: None,
@@ -3892,19 +3668,22 @@ mod missing_record_retry_tests {
     }
 
     impl FrontEnd for LazyMissingFront<'_> {
-        fn fn_count(&self) -> usize { self.inner.fn_count() }
-        fn function(&self, i: usize) -> FnFacts<'_> { self.inner.function(i) }
-        fn entry(&self) -> Option<usize> { self.inner.entry() }
-        fn types(&self) -> PTys<'_> { self.inner.types() }
-        fn body_types(&self, i: usize) -> PTys<'_> { self.inner.body_types(i) }
+        fn fn_count(&self) -> usize { FrontEnd::fn_count(&self.inner) }
+        fn function(&self, i: usize) -> FnFacts<'_> { FrontEnd::function(&self.inner, i) }
+        fn c_variadic(&self, key: ItemKey) -> Option<u32> { FrontEnd::c_variadic(&self.inner, key) }
+        fn legacy_const_generics(&self, key: ItemKey) -> &[u32] { FrontEnd::legacy_const_generics(&self.inner, key) }
+        fn fn_abi(&self, key: ItemKey) -> Option<Abi> { FrontEnd::fn_abi(&self.inner, key) }
+        fn entry(&self) -> Option<usize> { FrontEnd::entry(&self.inner) }
+        fn types(&self) -> PTys<'_> { FrontEnd::types(&self.inner) }
+        fn body_types(&self, i: usize) -> PTys<'_> { FrontEnd::body_types(&self.inner, i) }
         fn resolve(&self, i: usize, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError> {
-            self.inner.resolve(i, item, args, ground)
+            FrontEnd::resolve(&self.inner, i, item, args, ground)
         }
         fn holds(&self, i: usize, trait_: ItemKey, ty: PTy, ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
-            self.inner.holds(i, trait_, ty, ground)
+            FrontEnd::holds(&self.inner, i, trait_, ty, ground)
         }
         fn adt_drop_impl(&self, i: usize, drop_trait: ItemKey, adt: ItemKey, alloc: Alloc<'_>) -> Result<Option<ItemKey>, ResolveError> {
-            self.inner.adt_drop_impl(i, drop_trait, adt, alloc)
+            FrontEnd::adt_drop_impl(&self.inner, i, drop_trait, adt, alloc)
         }
         fn make_asked(&mut self, _i: usize) -> Result<bool, RunError> {
             self.make_asked_calls += 1;
@@ -3921,129 +3700,187 @@ mod missing_record_retry_tests {
             }
             Ok(added)
         }
-        fn sig(&self, i: usize) -> FnSig<'_> { self.inner.sig(i) }
-        fn fn_index(&self, key: ItemKey) -> Option<usize> { self.inner.fn_index(key) }
-        fn check_all(&mut self) -> Result<CheckedBodies, RunError> { self.inner.check_all() }
+        fn sig(&self, i: usize) -> FnSig<'_> { FrontEnd::sig(&self.inner, i) }
+        fn fn_index(&self, key: ItemKey) -> Option<usize> { FrontEnd::fn_index(&self.inner, key) }
+        fn check_all(&mut self) -> Result<CheckedBodies, RunError> { FrontEnd::check_all(&mut self.inner) }
+        fn restore_checked(&mut self, checked: &mut [Option<Checked<'static>>]) { FrontEnd::restore_checked(&mut self.inner, checked) }
         fn body_reads(&self, i: usize, checked: &Checked<'static>) -> Option<crate::front2::body_reads::ReadsDigest> {
-            self.inner.body_reads(i, checked)
+            FrontEnd::body_reads(&self.inner, i, checked)
         }
         fn check_one(&mut self, key: ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError> {
             if self.prechecked.is_none() {
-                self.prechecked = Some(self.inner.check_all()?);
+                self.prechecked = Some(FrontEnd::check_all(&mut self.inner)?);
             }
-            let Some(i) = self.inner.fn_index(key) else {
+            let Some(i) = FrontEnd::fn_index(&self.inner, key) else {
                 return Ok(None);
             };
             let done = self.prechecked.as_mut().and_then(|v| v.get_mut(i)).and_then(Option::take);
             Ok(done.map(|c| (i, c)))
         }
         fn evaluates_at_args(&self) -> bool { self.prechecked.is_some() }
-        fn fn_lang(&self, l: FnLang) -> Option<ItemKey> { self.inner.fn_lang(l) }
-        fn drop_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> { self.inner.drop_trait() }
-        fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, LangRefusal> { <Front<'_> as FrontEnd>::lang_item(&self.inner, item) }
-        fn lang_trait_fn(&self, trait_: LangItem, name: &str) -> Option<ItemKey> { self.inner.lang_trait_fn(trait_, name) }
-        fn object_trait(&self, t: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> { self.inner.object_trait(t) }
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.inner.adt(key) }
-        fn item_named(&self, key: ItemKey) -> Option<crate::front2::by_origin::Shown> { self.inner.item_named(key) }
+        fn fn_lang(&self, l: FnLang) -> Option<ItemKey> { FrontEnd::fn_lang(&self.inner, l) }
+        fn drop_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> { FrontEnd::drop_trait(&self.inner) }
+        fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, LangRefusal> { FrontEnd::lang_item(&self.inner, item) }
+        fn lang_trait_fn(&self, trait_: LangItem, name: &str) -> Option<ItemKey> { FrontEnd::lang_trait_fn(&self.inner, trait_, name) }
+        fn object_trait(&self, t: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> { FrontEnd::object_trait(&self.inner, t) }
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { FrontEnd::adt(&self.inner, key) }
+        fn item_named(&self, key: ItemKey) -> Option<crate::front2::by_origin::Shown> { FrontEnd::item_named(&self.inner, key) }
+        fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> { FrontEnd::type_names(&self.inner) }
         fn left_out(&self, _key: ItemKey) -> Option<&str> { self.left_out_why }
-        fn int_lit(&self, owner: ItemKey, e: ExprId) -> Option<u128> { self.inner.int_lit(owner, e) }
-        fn int_pat(&self, owner: ItemKey, p: PatId) -> Option<u128> { self.inner.int_pat(owner, p) }
-        fn string(&self, owner: ItemKey, e: ExprId) -> Option<&[u8]> { self.inner.string(owner, e) }
+        fn nounwind(&self, key: ItemKey) -> Option<bool> { FrontEnd::nounwind(&self.inner, key) }
+        fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs { FrontEnd::fn_attrs(&self.inner, key) }
+        fn track_caller(&self, key: ItemKey) -> Option<bool> { FrontEnd::track_caller(&self.inner, key) }
+        fn rust_start(&self) -> Option<&crate::front2::start::RustStart> { FrontEnd::rust_start(&self.inner) }
+        fn lang_named(&self, name: &str) -> Option<ItemKey> { FrontEnd::lang_named(&self.inner, name) }
+        fn static_records(&self) -> &[(ItemKey, DataRecord<Global>)] { FrontEnd::static_records(&self.inner) }
+        fn int_lit(&self, owner: ItemKey, e: ExprId) -> Option<u128> { FrontEnd::int_lit(&self.inner, owner, e) }
+        fn int_pat(&self, owner: ItemKey, p: PatId) -> Option<u128> { FrontEnd::int_pat(&self.inner, owner, p) }
+        fn string(&self, owner: ItemKey, e: ExprId) -> Option<&[u8]> { FrontEnd::string(&self.inner, owner, e) }
+        fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<Option<PTy>, ResolveError> {
+            FrontEnd::normalize(&self.inner, trait_, name, args, ground)
+        }
         fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
             if self.withhold_repr && self.filled.scan_for(&(AskedKind::Repr, key)).is_none() {
                 return Err(self.note_missing(AskedKind::Repr, key));
             }
-            <Front<'_> as FrontEnd>::repr(&self.inner, key)
+            FrontEnd::repr(&self.inner, key)
         }
         fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
             if self.withhold_valid_range && self.filled.scan_for(&(AskedKind::ValidRange, key)).is_none() {
                 return Err(self.note_missing(AskedKind::ValidRange, key));
             }
-            <Front<'_> as FrontEnd>::valid_range(&self.inner, key)
+            FrontEnd::valid_range(&self.inner, key)
         }
-        fn intrinsic(&self, item: ItemKey) -> Option<blaze_build::Intrinsic> { self.inner.intrinsic(item) }
-        fn static_item(&self, key: ItemKey) -> Option<StaticItem> { self.inner.static_item(key) }
+        fn intrinsic(&self, item: ItemKey) -> Option<blaze_build::Intrinsic> { FrontEnd::intrinsic(&self.inner, item) }
+        fn static_item(&self, key: ItemKey) -> Option<StaticItem> { FrontEnd::static_item(&self.inner, key) }
+        fn foreign_static(&self, key: ItemKey) -> Option<&str> { FrontEnd::foreign_static(&self.inner, key) }
         fn discriminant(&self, adt: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {
             if self.withhold_discriminant && self.filled.scan_for(&(AskedKind::Discriminant, adt)).is_none() {
                 return Err(self.note_missing(AskedKind::Discriminant, adt));
             }
-            <Front<'_> as FrontEnd>::discriminant(&self.inner, adt, variant)
+            FrontEnd::discriminant(&self.inner, adt, variant)
         }
-        fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)> { self.inner.ctor_of(key) }
-        fn code_of(&self, i: usize) -> ContentId { self.inner.code_of(i) }
+        fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)> { FrontEnd::ctor_of(&self.inner, key) }
+        fn code_of(&self, i: usize) -> ContentId { FrontEnd::code_of(&self.inner, i) }
     }
 
-    const SAMPLE: &str = "
-        struct Wrap(u8);
-        enum Tag { A, B }
-        fn main() {
-            let w = Wrap(1);
-            let t = Tag::B;
-            let _ = match t {
-                Tag::A => w.0,
-                Tag::B => 2u8,
-            };
-        }
-    ";
+    /// A `#![no_core]` program (no toolchain crate) with a tuple struct, whose layout asks its
+    /// repr and valid range, and an enum matched on, whose layout asks its discriminants.
+    const SAMPLE: &str = "#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
 
-    const SAMPLE_FILES: [SourceFile<'static>; 1] = [SourceFile { path: "main.rs", text: SAMPLE }];
+#[lang = \"sized\"]
+trait Sized {}
 
-    fn sample_front(alloc: Alloc<'static>) -> Front<'static> {
-        let mut blaze = BlazeAttrs::default();
-        Front::new(&SAMPLE_FILES, "main.rs", &mut blaze, alloc).expect("sample program lowers")
+#[lang = \"copy\"]
+trait Copy {}
+
+struct Wrap(u8);
+
+enum Tag { A, B }
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let w = Wrap(1);
+    let t = Tag::B;
+    let x = match t {
+        Tag::A => w.0,
+        Tag::B => 2u8,
+    };
+    x as i32
+}
+";
+
+    const SAMPLE_ROOT: &str = "src/main.rs";
+
+    const SAMPLE_FILES: [SourceFile<'static>; 1] = [SourceFile { path: SAMPLE_ROOT, text: SAMPLE }];
+
+    /// The sample's package: a Rust edition over no toolchain crate.
+    const SAMPLE_NEW: NewFront<'static> = NewFront { package: "sample", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+
+    /// `f` over the sample's names (resolved as [`build_new`] resolves them), a frame for its
+    /// programs and the test's allocator.
+    fn with_sample(f: impl for<'n> FnOnce(&'n blaze_scope::resolve::Names<'n>, &'n blaze_mem::Frame, Alloc<'static>)) -> Result<(), RunError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let panic = blaze_build::Panic::Unwind;
+        let tc = crate::library_set::toolchain_for(&SAMPLE_FILES, SAMPLE_ROOT, SAMPLE_NEW, panic, alloc)?;
+        let texts = ProgramTexts::new(&SAMPLE_FILES, SAMPLE_ROOT, SAMPLE_NEW, &tc, panic)?;
+        let user = texts.user();
+        let frame = infer_frame()?;
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).map_err(RunError::Crates)?;
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).map_err(|e| RunError::Names { shown: std::format!("{e}").into_boxed_str() })?;
+        f(&names, &frame, alloc);
+        Ok(())
+    }
+
+    /// The sample as front2's whole program over `names`.
+    fn sample_front<'n>(names: &'n blaze_scope::resolve::Names<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'static>) -> Front2Program<'n> {
+        Front2Program::new(names, frame, &SAMPLE_FILES, alloc).unwrap_or_else(|refusal| panic!("the sample program: {refusal}"))
     }
 
     #[test]
     fn build_with_retries_missing_discriminant_repr_and_valid_range() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut lazy = LazyMissingFront::new(sample_front(alloc), alloc);
-        lazy.withhold_repr = true;
-        lazy.withhold_valid_range = true;
-        lazy.withhold_discriminant = true;
+        with_sample(|names, frame, alloc| {
+            let mut lazy = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
+            lazy.withhold_repr = true;
+            lazy.withhold_valid_range = true;
+            lazy.withhold_discriminant = true;
 
-        build_with(&mut lazy, OverflowChecks::Off, alloc).expect("build_with retries MissingRecord/NoAdt and succeeds");
-        assert!(lazy.make_asked_calls >= 3, "expected retries for repr, valid_range, and discriminant, got {}", lazy.make_asked_calls);
-        assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::Repr));
-        assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::ValidRange));
-        assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::Discriminant));
+            build_with(&mut lazy, OverflowChecks::Off, alloc).expect("build_with retries MissingRecord/NoAdt and succeeds");
+            assert!(lazy.make_asked_calls >= 3, "expected retries for repr, valid_range, and discriminant, got {}", lazy.make_asked_calls);
+            assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::Repr));
+            assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::ValidRange));
+            assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::Discriminant));
+        })
+        .unwrap_or_else(|e| panic!("the sample: {e}"));
     }
 
     #[test]
     fn build_with_stops_cleanly_when_missing_discriminant_cannot_be_filled() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut lazy = LazyMissingFront::new(sample_front(alloc), alloc);
-        lazy.withhold_discriminant = true;
-        lazy.can_fill = false;
+        with_sample(|names, frame, alloc| {
+            let mut lazy = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
+            lazy.withhold_discriminant = true;
+            lazy.can_fill = false;
 
-        let err = build_with(&mut lazy, OverflowChecks::Off, alloc).err().expect("unfillable MissingRecord must fail");
-        assert_eq!(lazy.make_asked_calls, 1, "must stop after make_asked returns Ok(false) without looping");
-        assert!(
-            matches!(err, RunError::ItemRefused { error: BuildError::MissingRecord { .. }, .. }),
-            "expected ItemRefused(MissingRecord), got {err}"
-        );
+            let err = build_with(&mut lazy, OverflowChecks::Off, alloc).err().expect("unfillable MissingRecord must fail");
+            assert_eq!(lazy.make_asked_calls, 1, "must stop after make_asked returns Ok(false) without looping");
+            assert!(
+                matches!(err, RunError::ItemRefused { error: BuildError::MissingRecord { .. }, .. }),
+                "expected ItemRefused(MissingRecord), got {err}"
+            );
+        })
+        .unwrap_or_else(|e| panic!("the sample: {e}"));
     }
 
     #[test]
     fn build_with_reports_left_out_for_missing_record_without_retrying() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut lazy = LazyMissingFront::new(sample_front(alloc), alloc);
-        lazy.withhold_discriminant = true;
-        lazy.left_out_why = Some("adt head refused during survey");
+        with_sample(|names, frame, alloc| {
+            let mut lazy = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
+            lazy.withhold_discriminant = true;
+            lazy.left_out_why = Some("adt head refused during survey");
 
-        let err = build_with(&mut lazy, OverflowChecks::Off, alloc).err().expect("left_out ADT must report LeftOut");
-        assert_eq!(lazy.make_asked_calls, 0, "left_out ADT must not invoke make_asked");
-        assert!(
-            matches!(err, RunError::LeftOut { ref why, .. } if why.as_ref() == "adt head refused during survey"),
-            "expected LeftOut, got {err}"
-        );
+            let err = build_with(&mut lazy, OverflowChecks::Off, alloc).err().expect("left_out ADT must report LeftOut");
+            assert_eq!(lazy.make_asked_calls, 0, "left_out ADT must not invoke make_asked");
+            assert!(
+                matches!(err, RunError::LeftOut { ref why, .. } if why.as_ref() == "adt head refused during survey"),
+                "expected LeftOut, got {err}"
+            );
+        })
+        .unwrap_or_else(|e| panic!("the sample: {e}"));
     }
 
     #[test]
     fn make_one_retries_missing_discriminant_repr_and_valid_range_and_stops_when_unfillable() {
-        let alloc = blaze_own::testing::heap().alloc();
+        with_sample(|names, frame, alloc| make_one_retries(names, frame, alloc)).unwrap_or_else(|e| panic!("the sample: {e}"));
+    }
+
+    fn make_one_retries<'n>(names: &'n blaze_scope::resolve::Names<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'static>) {
         // Retry succeeds when make_asked fills withheld repr / valid_range / discriminant.
-        let mut lazy = LazyMissingFront::new(sample_front(alloc), alloc);
-        lazy.prechecked = Some(lazy.inner.check_all().expect("check_all"));
+        let mut lazy = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
+        lazy.prechecked = Some(FrontEnd::check_all(&mut lazy.inner).expect("check_all"));
         lazy.withhold_repr = true;
         lazy.withhold_valid_range = true;
         lazy.withhold_discriminant = true;
@@ -4066,8 +3903,8 @@ mod missing_record_retry_tests {
         assert!(!entry.is_empty());
 
         // Stops cleanly without looping when make_asked returns Ok(false).
-        let mut unfillable = LazyMissingFront::new(sample_front(alloc), alloc);
-        unfillable.prechecked = Some(unfillable.inner.check_all().expect("check_all"));
+        let mut unfillable = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
+        unfillable.prechecked = Some(FrontEnd::check_all(&mut unfillable.inner).expect("check_all"));
         unfillable.withhold_discriminant = true;
         unfillable.can_fill = false;
         let main_i = unfillable.entry().expect("main entry");
@@ -4087,8 +3924,8 @@ mod missing_record_retry_tests {
         );
 
         // Left-out ADT short-circuits to RunError::LeftOut without calling make_asked.
-        let mut left = LazyMissingFront::new(sample_front(alloc), alloc);
-        left.prechecked = Some(left.inner.check_all().expect("check_all"));
+        let mut left = LazyMissingFront::new(sample_front(names, frame, alloc), alloc);
+        left.prechecked = Some(FrontEnd::check_all(&mut left.inner).expect("check_all"));
         left.withhold_discriminant = true;
         left.left_out_why = Some("adt head refused");
         let main_i = left.entry().expect("main entry");
