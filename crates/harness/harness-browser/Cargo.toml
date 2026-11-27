@@ -18,6 +18,7 @@ path = "src/main.rs"
 blaze-data.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
+blaze-sha256.workspace = true
 blaze-text.workspace = true
 harness-proto.workspace = true
 harness-mach.workspace = true

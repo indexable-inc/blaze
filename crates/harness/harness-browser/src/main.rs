@@ -17,6 +17,9 @@
 //!
 //! macOS only: every item is gated on it, and off macOS the binary is the stub `main` below, so blaze's workspace
 //! check and tests on Linux pass over it (CEF and its bindings are macOS dependencies alone, Cargo.toml).
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+
 #[cfg(target_os = "macos")]
 mod app_class;
 #[cfg(target_os = "macos")]
