@@ -2,7 +2,7 @@
 //! thin-pack-capable unpacker into any [`ObjectStore`].
 //!
 //! 100% wire-compatible with `git index-pack`, `git unpack-objects`, `git-upload-pack`, and
-//! `git-receive-pack`, using `blaze-deflate` (zlib + CRC-32) and `blaze-git-fetch::sha1` with
+//! `git-receive-pack`, using `blaze-deflate` (zlib + CRC-32) and `blaze-sha1` with
 //! zero `std` and zero third-party crates.
 
 #![blaze::sans_io]
@@ -10,10 +10,10 @@
 use blaze_deflate::{Crc32, Level as DeflateLevel, ZlibEncoder};
 use blaze_git_fetch::{
     Kind as ObjectKind, Oid, PackLimits,
-    sha1::{Sha1, sha1},
     store::{self, Base},
 };
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
+use blaze_sha1::Sha1;
 use blaze_own::{
     AVec, Alloc, Vec,
     planted::{NoPlant, Planted},
@@ -373,7 +373,7 @@ pub fn assemble_pack_from_chunks<'a>(
             });
         }
     }
-    let trailer = sha1(out);
+    let trailer = blaze_sha1::digest(out);
     out.extend_from_slice(&trailer);
     Ok(entries)
 }
@@ -491,7 +491,7 @@ pub fn write_pack_from_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Planted
         entries.push(WrittenPackEntry { oid, offset: entry_start as u64, crc32: crc.finish() });
     }
 
-    let mut trailer = sha1(out);
+    let mut trailer = blaze_sha1::digest(out);
     if plant.has(GitEnginePlant::CorruptPackTrailer) {
         trailer[0] ^= 0xff;
     }
@@ -540,7 +540,7 @@ pub fn encode_loose_object<'a>(
     raw.extend_from_slice(len_slice);
     raw.push(0);
     raw.extend_from_slice(body);
-    let oid = Oid(sha1(&raw));
+    let oid = Oid(blaze_sha1::digest(&raw));
     out.clear();
     zlib_append(&raw, DeflateLevel::Fast, alloc, out)?;
     Ok(oid)
@@ -615,7 +615,7 @@ pub fn write_pack_index_v2<'a>(
         out.extend_from_slice(&loff.to_be_bytes());
     }
     out.extend_from_slice(pack_sha);
-    let idx_sha = sha1(out);
+    let idx_sha = blaze_sha1::digest(out);
     out.extend_from_slice(&idx_sha);
     Ok(())
 }

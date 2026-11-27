@@ -1,11 +1,11 @@
 //! Git's object id: the SHA-1 of an object's kind, length and bytes. A name, never a proof
-//! (see [`crate::sha1`]).
+//! (see blaze-sha1's crate doc).
 
 #![blaze::sans_io]
 
 use core::fmt;
 
-use crate::sha1::Sha1;
+use blaze_sha1::Sha1;
 
 /// An object id.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -183,6 +183,7 @@ blaze-tar.workspace = true
 blaze-deflate.workspace = true
 blaze-sha256.workspace = true
 blaze-git-fetch.workspace = true
+blaze-sha1.workspace = true
 # The HTTP origin's test publishes a signed origin (`read::publish`, behind `sign`) of segments
 # sealed by blaze-cas.
 blaze-remote = { workspace = true, default-features = false, features = ["sign"] }

@@ -171,7 +171,7 @@ fn pack_of(objects: &[(GitKind, &[u8])]) -> std::vec::Vec<u8> {
         out.push(byte);
         out.extend_from_slice(&zlib(bytes));
     }
-    let trailer = blaze_git_fetch::sha1::sha1(&out);
+    let trailer = blaze_sha1::digest(&out);
     out.extend_from_slice(&trailer);
     out
 }

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use blaze_git_fetch::{DeltaWhy, Kind, Oid, PackWhy, sha1::sha1, store::StoreWhy};
+use blaze_git_fetch::{DeltaWhy, Kind, Oid, PackWhy, store::StoreWhy};
 use blaze_own::{AString, AVec, Alloc, String as OString, Vec as OVec};
 use blaze_sim::{Broke, Config, Tape};
 
@@ -224,7 +224,7 @@ impl Pack {
     }
     fn finish(mut self) -> (std::vec::Vec<u8>, [u8; 20]) {
         self.bytes[8..12].copy_from_slice(&self.count.to_be_bytes());
-        let sum = sha1(&self.bytes);
+        let sum = blaze_sha1::digest(&self.bytes);
         self.bytes.extend_from_slice(&sum);
         (self.bytes, sum)
     }
@@ -256,7 +256,7 @@ fn idx(entries: &[(Oid, u64)], large: bool, pack_sum: [u8; 20]) -> std::vec::Vec
         }
     }
     out.extend_from_slice(&pack_sum);
-    let sum = sha1(&out);
+    let sum = blaze_sha1::digest(&out);
     out.extend_from_slice(&sum);
     out
 }
@@ -572,7 +572,7 @@ fn index(version: u32, entries: &[(&str, &[u8], i64)]) -> std::vec::Vec<u8> {
     out.extend_from_slice(b"TREE");
     out.extend_from_slice(&(tree.len() as u32).to_be_bytes());
     out.extend(tree);
-    let sum = sha1(&out);
+    let sum = blaze_sha1::digest(&out);
     out.extend_from_slice(&sum);
     out
 }

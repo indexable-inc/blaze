@@ -19,7 +19,7 @@ use blaze_git::{
     objects::TreeIter,
     storage::{ObjectStore, Signature, TreeBuildEntry, encode_tree, git_tree_name_cmp},
 };
-use blaze_git_fetch::{Kind as ObjectKind, Oid, sha1::sha1, store::Commit};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::{AVec, Alloc, Vec as OwnVec, planted::NoPlant};
 
 use crate::{
@@ -132,7 +132,7 @@ pub(crate) fn write_index(
         }
     }
 
-    let digest = sha1(&out);
+    let digest = blaze_sha1::digest(&out);
     out.extend_from_slice(&digest);
 
     let idx_path = index_path_for(repo_root);

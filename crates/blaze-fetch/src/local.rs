@@ -361,7 +361,7 @@ mod tests {
             let z = git_zlib(bytes);
             pack.extend_from_slice(z.as_slice());
         }
-        let pack_sha = blaze_git_fetch::sha1::sha1(pack.as_slice());
+        let pack_sha = blaze_sha1::digest(pack.as_slice());
         pack.extend_from_slice(&pack_sha);
 
         entries.sort_by(|a, b| a.0.0.cmp(&b.0.0));
@@ -382,7 +382,7 @@ mod tests {
             idx.extend_from_slice(&offset.to_be_bytes());
         }
         idx.extend_from_slice(&pack_sha);
-        let idx_sha = blaze_git_fetch::sha1::sha1(idx.as_slice());
+        let idx_sha = blaze_sha1::digest(idx.as_slice());
         idx.extend_from_slice(&idx_sha);
         (pack, idx)
     }

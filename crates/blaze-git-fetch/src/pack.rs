@@ -39,7 +39,6 @@ use blaze_own::{
 use crate::{
     oid::{Kind, Oid},
     plant::GitFetchPlant,
-    sha1::sha1,
 };
 
 /// How much a pack may hold, and the cache that reads it: every field is the caller's choice,
@@ -271,7 +270,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             return Err(fail(4, None, PackWhy::Version { version }));
         }
         let end = pack.len() - 20;
-        if sha1(&pack[..end]) != pack[end..] && !plant.has(GitFetchPlant::TrailerUnchecked) {
+        if blaze_sha1::digest(&pack[..end]) != pack[end..] && !plant.has(GitFetchPlant::TrailerUnchecked) {
             return Err(fail(end as u64, None, PackWhy::Checksum));
         }
         let count = be32(&pack[8..12]);

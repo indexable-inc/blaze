@@ -19,6 +19,8 @@ doctest = false
 blaze-own.workspace = true
 # Each pack entry is a zlib stream.
 blaze-deflate.workspace = true
+# Object ids and a pack's trailer: git's SHA-1, its one home.
+blaze-sha1.workspace = true
 
 [dev-dependencies]
 # Property tests and planted-bug controls.

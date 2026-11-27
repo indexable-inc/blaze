@@ -44,6 +44,8 @@ blaze-sim.workspace = true
 blaze-manifest = { workspace = true, default-features = false }
 # The census reads sources from the fetch store's records (`PackView`), never cargo's caches.
 blaze-fetch.workspace = true
+# git_tests.rs and its neighbours: the object ids and index trailers of the packs they build.
+blaze-sha1.workspace = true
 
 [lints]
 workspace = true
