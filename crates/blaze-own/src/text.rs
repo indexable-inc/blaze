@@ -306,6 +306,11 @@ impl<A: Allocator> AsRef<[u8]> for String<A> {
     }
 }
 
+// A bridge for callers still on std (the `std` feature; shipped crates turning it on:
+// blaze-mem, blaze-bstd-convert, blaze-ctx, blaze-file-items, blaze-ladder, blaze-launcher,
+// blaze-proc-macro, blaze-shell): a `String` handed to `std::fs`/`std::process` as a path. Only
+// this crate may write them (the orphan rule); they go when blaze-mem's `PathBuf<A>`/`OsStr`
+// views carry those calls.
 #[cfg(feature = "std")]
 impl<A: Allocator> AsRef<std::ffi::OsStr> for String<A> {
     fn as_ref(&self) -> &std::ffi::OsStr {

@@ -231,6 +231,11 @@ impl<'a> Alloc<'a> {
     }
 }
 
+// The one bridge to Rust's heap (the `std` feature), kept for callers not yet handed an
+// allocator: `Heap` (the process's heap as a capability, D102: stays, `Heap::process()` is the
+// program's entry) and `Alloc::global()`, `SharedAlloc::global()`, `Vec::into_global`,
+// `Erased<Global>::adopt` (D170: they go; about 2,000 calls in 430 files, most of them tests,
+// counted by tools/ratchets/alloc-global.txt). Nothing else of this crate names `std`'s heap.
 #[cfg(any(test, feature = "std"))]
 mod global {
     use std::alloc::Global;

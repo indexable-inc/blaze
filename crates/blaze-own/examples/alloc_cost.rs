@@ -10,6 +10,10 @@
 //!
 //! The handles pass through `black_box`, so the compiler cannot see which table they point at
 //! and every call is the indirect call a function taking `Alloc<'_>` makes.
+//!
+//! It names `std` on purpose: std's `Vec`, `String`, `PathBuf` and `HashSet`, the global heap
+//! and a host's files and threads are the baseline each of this crate's types is measured
+//! against. A measurement that never ships (D170's exemption for tools), not code to move.
 
 #![feature(allocator_ext)]
 
