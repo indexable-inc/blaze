@@ -1,7 +1,6 @@
 //! Whole-program all-crate bottom-up content-addressed ThinLTO for `blaze build --release`.
 //!
-//! Eliminates both the `Grain::Workspace`-only seeding restriction and the fixed `12,288`-body
-//! BFS cap of `optimize_export_workspace_par_cached`:
+//! Seeds every reached crate (not only `Grain::Workspace`) with no fixed body cap:
 //!
 //! 1. **Zero-LIR-decode direct call graph**: extracts direct `SiteKind::Call` (and AArch64 tail
 //!    `br x16`) edges across EVERY non-stub reached `RowKind::Instance` (`Workspace`, `Locked`
@@ -1381,7 +1380,7 @@ fn build_batch_pgo_par<R: LtoRunner>(
 }
 
 /// Ranks hot symbols across all optimized bodies from precomputed [`BodyHeat`]s and post-LTO
-/// direct call edges (deterministic, matching `rank_hot_symbols_with_heats`).
+/// direct call edges (deterministic, Rule 25).
 fn rank_hot_symbols_from_heats<'a, 's>(
     body_heats: &[BodyHeat],
     call_edges: &[(Symbol, Symbol)],

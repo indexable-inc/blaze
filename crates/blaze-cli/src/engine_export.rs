@@ -1206,7 +1206,7 @@ fn collect_lto_worker_parts<T>(
     Ok(out)
 }
 
-/// `Cx::scope`-backed parallel executor for `optimize_export_workspace_par`: dynamically steals
+/// `Cx::scope`-backed parallel executor for `optimize_export_all_par_cached`: dynamically steals
 /// work across `workers` with one reusable bump [`Frame`] per worker and returns results in exact
 /// ascending index order (Rule 25).
 struct CliLtoRunner<'c> {
