@@ -75,9 +75,9 @@ const FRONT_FIELDS: [&str; 5] = ["status", "summary", "date", "superseded_by", "
 const TREE: [&str; 11] =
     ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "demo", "licenses", "scripts"];
 /// Not checked for the docs they name: docs/ itself (its links are), the history, others' code,
-/// harness (its own workspace) and the flecs skills, about other projects.
+/// the harness's vendored crates (as vendor/) and the flecs skills, about other projects.
 const NOT_OURS: [&str; 6] =
-    ["docs/", "library/", "vendor/", "crates/harness/", ".agents/skills/flecs/", ".agents/skills/flecs-ui/"];
+    ["docs/", "library/", "vendor/", "crates/harness/vendor/", ".agents/skills/flecs/", ".agents/skills/flecs-ui/"];
 const ALLOWED_HEAD: &str = "# The Python files left (docs/v2/plan/design/scripts.md). `blaze run -q -p scripts --bin docs --
 # check` fails for a .py file that is not here; `... --bin docs -- write` takes out the lines whose
 # file is gone and never adds one. A new script is written in Rust.

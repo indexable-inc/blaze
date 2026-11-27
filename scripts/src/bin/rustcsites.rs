@@ -114,8 +114,8 @@ fn asks_blaze(lines: &[&str], index: usize) -> bool {
 }
 
 /// The `.rs` files under crates/ in `os.walk`'s order: a directory's files (by name) before its
-/// directories (by name, not `target`, not crates/harness, not a link), each path from the
-/// root.
+/// directories (by name, not `target`, not crates/harness/vendor (others' code, as vendor/ is),
+/// not a link), each path from the root.
 fn rust_files(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut todo = vec!["crates".to_owned()];
@@ -129,7 +129,7 @@ fn rust_files(root: &Path) -> Vec<String> {
             let link = entry.file_type().is_ok_and(|t| t.is_symlink());
             // `os.walk` counts a link to a directory as a directory, and does not enter it.
             if entry.path().is_dir() {
-                if !link && name != "target" && !(dir == "crates" && name == "harness") {
+                if !link && name != "target" && !(dir == "crates/harness" && name == "vendor") {
                     dirs.push(name);
                 }
             } else {
