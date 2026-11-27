@@ -19,7 +19,6 @@ mod keyed;
 pub mod bytes;
 pub mod cbor;
 pub mod events;
-pub mod now;
 
 #[doc(hidden)]
 pub use serde as __serde;
