@@ -31,6 +31,8 @@
 //!   from a [`Seed`] made by its spawner (std.md, "A `Seed`"): what of a context may cross,
 //!   grown into the task's `Cx` on the thread that runs it.
 
+#![blaze::bound_root = "the task's context: a task's lazy frame and a `Cx::scratch` frame are roots made at the size the task's scheduler or its caller names, the bound each allocation of the task is a share of"]
+
 use alloc::{rc::Rc, sync::Arc};
 use core::{
     cell::{Cell, OnceCell},
