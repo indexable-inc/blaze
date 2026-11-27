@@ -270,6 +270,25 @@ struct Keyer<'k, 'w, 'c, A: Allocator + Copy> {
     walk: &'k Walk<'w, 'c, A>,
     at: AskAt<'c>,
     budget: Cell<u32>,
+    /// The first malformed input a comparison met (`Walk::erased`). [`AskArgs::compare`]
+    /// answers `Keyed` alone, so the comparison says `Unknown` and records why here; the asker
+    /// reads it with [`Keyer::checked`] before taking the selection, so a malformed input is
+    /// refused by name and never matches a row loosely.
+    fault: Cell<Option<Refused>>,
+}
+
+impl<'k, 'w, 'c, A: Allocator + Copy> Keyer<'k, 'w, 'c, A> {
+    fn new(walk: &'k Walk<'w, 'c, A>, at: AskAt<'c>) -> Self {
+        Keyer { walk, at, budget: Cell::new(MOST_WALK_STEPS), fault: Cell::new(None) }
+    }
+
+    /// `answer` (what an ask with this key gave), or the malformed input a comparison met.
+    fn checked<T>(&self, answer: T) -> Result<T, Refused> {
+        match self.fault.get() {
+            Some(fault) => Err(fault),
+            None => Ok(answer),
+        }
+    }
 }
 
 impl<'c, A: Allocator + Copy> Keyer<'_, '_, 'c, A> {
@@ -309,7 +328,7 @@ impl<A: Allocator + Copy> AskArgs for Keyer<'_, '_, '_, A> {
 
     fn compare(&self, k: u32, ty: PTy) -> Keyed {
         match self.arg(k) {
-            Some(side) => self.walk.erased(side, ty, 0, &self.budget),
+            Some(side) => self.walk.erased(side, ty, 0, &self.budget, &self.fault),
             None => Keyed::Unknown,
         }
     }
@@ -761,13 +780,24 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     continue;
                 }
                 if (d > 0 || allow_top_norm) && (matches!(na, PNode::Alias { .. }) || matches!(nb, PNode::Alias { .. })) {
+                    // A refusal normalizing either side is "not proven the same", this probe's
+                    // answer for every refusal (as `node`, `kids_of` above): each caller then
+                    // does not take the clause or row as matching, the stricter reading.
                     let (a2, da) = if matches!(na, PNode::Alias { .. }) && self.fits(a).is_ok() {
-                        self.try_normalize_subject_flag(a, d)
+                        let Ok(r) = self.try_normalize_subject_flag(a, d) else {
+                            res = false;
+                            break;
+                        };
+                        r
                     } else {
                         (a, false)
                     };
                     let (b2, db) = if matches!(nb, PNode::Alias { .. }) && self.fits(b).is_ok() {
-                        self.try_normalize_subject_flag(b, d)
+                        let Ok(r) = self.try_normalize_subject_flag(b, d) else {
+                            res = false;
+                            break;
+                        };
+                        r
                     } else {
                         (b, false)
                     };
@@ -826,11 +856,18 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             if frame.next_k < ka.len() {
                 let k = frame.next_k;
                 frame.next_k = k + 1;
+                // A kid whose slots could not be counted is compared erased (its type, the
+                // parent's slots kept only for the table and environment: `erased_kid`), as a
+                // side that does not fit is above. A malformed split is "not proven the same".
                 let a_kid = if let Some(ar) = frame.a_rest {
                     match self.kid(frame.a, &ka, ar, k) {
                         Ok((kid, next_r)) => {
                             frame.a_rest = Some(next_r);
                             kid
+                        }
+                        Err(Refused::Malformed { .. }) => {
+                            res = false;
+                            break;
                         }
                         Err(_) => {
                             frame.a_rest = None;
@@ -847,6 +884,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         Ok((kid, next_r)) => {
                             frame.b_rest = Some(next_r);
                             kid
+                        }
+                        Err(Refused::Malformed { .. }) => {
+                            res = false;
+                            break;
                         }
                         Err(_) => {
                             frame.b_rest = None;
@@ -884,7 +925,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
 
     /// `a` (a side, followed through its environment) against `b` (a type of the caller's
     /// table), every region erased: the key a selection row is matched by ([`AskArgs`]).
-    fn erased(&self, a: Side<'c>, b: PTy, depth: u32, budget: &Cell<u32>) -> Keyed {
+    /// `Unknown` where structure does not decide (an impl parameter not bound yet, a count not
+    /// read, the step bound: [`Keyed::Unknown`]'s contract). A malformed input is recorded in
+    /// `fault` (the first one) and answered `Unknown`, for the asker to refuse
+    /// ([`Keyer::checked`]).
+    fn erased(&self, a: Side<'c>, b: PTy, depth: u32, budget: &Cell<u32>, fault: &Cell<Option<Refused>>) -> Keyed {
         const MAX_FRAMES: usize = 257; // MOST_WALK_DEPTH (256) + 1
         #[derive(Clone, Copy)]
         struct ErasedFrame<'c> {
@@ -910,7 +955,14 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 budget.set(budget.get() - 1);
                 let a = match self.resolve(a) {
                     Ok(Resolved::Side(s)) => s,
-                    Ok(Resolved::Unbound { .. }) | Err(_) => {
+                    Ok(Resolved::Unbound { .. }) | Err(Refused::Count { .. }) => {
+                        out = Keyed::Unknown;
+                        continue;
+                    }
+                    Err(err) => {
+                        if fault.get().is_none() {
+                            fault.set(Some(err));
+                        }
                         out = Keyed::Unknown;
                         continue;
                     }
@@ -1136,12 +1188,20 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                             }
                         }
                         if both_alias {
+                            // `a` with no impl selected: `b` is normalized first below (and
+                            // `a` is asked again against its value). Any other refusal (a
+                            // count, a malformed input, the budget) is the walk's: passed up.
                             let saved = (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v);
-                            if let Ok(a_norm) = self.normalize(a, na, d) {
-                                enter = Some((a_norm, b, v, bv, d + 1));
-                                continue;
+                            match self.normalize(a, na, d) {
+                                Ok(a_norm) => {
+                                    enter = Some((a_norm, b, v, bv, d + 1));
+                                    continue;
+                                }
+                                Err(Refused::Unselected { .. }) => {
+                                    (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
+                                }
+                                Err(err) => return Err(err),
                             }
-                            (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
                         } else if bv == BinderCtx::Clause {
                             // Inside `BinderCtx::Clause`, `a` comes from a caller's already-assumed
                             // clause (or its supertrait elaboration), whose impl well-formedness is
@@ -1287,8 +1347,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
 
     /// Normalize an outer `PNode::Alias` subject when possible (e.g. `<<I as Iterator>::Item as
     /// IntoIterator>::IntoIter` -> `option::IterMut`), keeping `s` unchanged if it is rigid.
-    fn try_normalize_subject(&mut self, s: Side<'c>, depth: u32) -> Side<'c> {
-        self.try_normalize_subject_flag(s, depth).0
+    fn try_normalize_subject(&mut self, s: Side<'c>, depth: u32) -> Result<Side<'c>, Refused> {
+        Ok(self.try_normalize_subject_flag(s, depth)?.0)
     }
 
     /// Normalizes alias `s` through selected impls/bounds, also returning whether at least one
@@ -1296,15 +1356,19 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// required because `<P as Tr>::Assoc` in a callee env (`P -> &Client`) and `<T as Tr>::Assoc`
     /// in `impl<T: Tr> Tr for &T` (`T -> Client`) share the same interned `PTy` index in `sig_types`
     /// while carrying different `EnvId`s.
-    fn try_normalize_subject_flag(&mut self, mut s: Side<'c>, depth: u32) -> (Side<'c>, bool) {
+    ///
+    /// Rigid is exactly [`Refused::Unselected`] (no impl or bound selected: the alias stays, its
+    /// state rolled back) or an impl's type parameter not bound yet. Any other refusal (a count
+    /// not known, a malformed input, the step bound) is passed up, never read as "rigid".
+    fn try_normalize_subject_flag(&mut self, mut s: Side<'c>, depth: u32) -> Result<(Side<'c>, bool), Refused> {
         if depth >= MOST_WALK_DEPTH / 2 {
-            return (s, false);
+            return Err(self.malformed(s.ty, Bad::StepBound));
         }
         let mut normalized = false;
         for step in 0..8u32 {
-            let Ok(Resolved::Side(cur)) = self.resolve(s) else { break };
+            let Resolved::Side(cur) = self.resolve(s)? else { break };
             s = cur;
-            let Ok(n @ PNode::Alias { .. }) = self.node(s) else { break };
+            let n @ PNode::Alias { .. } = self.node(s)? else { break };
             let saved = (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v);
             let env_mark = self.envs.len();
             let seen_mark = self.impl_seen.len();
@@ -1314,15 +1378,18 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     s = next;
                     normalized = true;
                 }
-                Err(_) => {
+                Err(err) => {
                     (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
                     self.impl_seen.truncate(seen_mark);
                     self.truncate_envs(env_mark);
-                    break;
+                    match err {
+                        Refused::Unselected { .. } => break,
+                        other => return Err(other),
+                    }
                 }
             }
         }
-        (s, normalized)
+        Ok((s, normalized))
     }
 
     /// The selected impl's (or bound's / builtin callable's) value for the alias `s` (its node `n`).
@@ -1338,7 +1405,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if kids.len() > 0 {
             let (raw_sub, mut rem) = self.kid(s, &kids, args_rest, 0)?;
             if let Resolved::Side(raw_sub) = self.resolve(raw_sub)? {
-                let (subject, changed) = self.try_normalize_subject_flag(raw_sub, depth);
+                let (subject, changed) = self.try_normalize_subject_flag(raw_sub, depth)?;
                 norm_subject = Some(subject);
                 if let Some(val) = self.try_normalize_non_impl(s, kids.len(), subject, trait_, name)? {
                     return Ok(val);
@@ -1353,7 +1420,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 if let Some(slot) = norm_args.get_mut(k as usize)
                     && let Resolved::Side(arg_s) = self.resolve(arg)?
                 {
-                    let (n, changed) = self.try_normalize_subject_flag(arg_s, depth);
+                    let (n, changed) = self.try_normalize_subject_flag(arg_s, depth)?;
                     if changed {
                         *slot = Some(n);
                     }
@@ -1365,8 +1432,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             Some(subject) => AskAt::SubjectKids { subject, of: s, len: kids.len(), norm: norm_args },
             None => AskAt::Kids(s),
         };
-        let key = Keyer { walk: &*self, at, budget: Cell::new(MOST_WALK_STEPS) };
-        let (head, value) = match selected.select_keyed(Ask { trait_, name: Some(name), written: s.ty }, &key) {
+        let key = Keyer::new(&*self, at);
+        let (head, value) = match key.checked(selected.select_keyed(Ask { trait_, name: Some(name), written: s.ty }, &key))? {
             Selection::Impl { head, value: Some(value) } => (head, value),
             Selection::Impl { value: None, .. } => return Err(self.malformed(s.ty, Bad::NoValue)),
             Selection::Not(why) => {
@@ -1625,8 +1692,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     fn normalize_rpitit(&mut self, s: Side<'c>, op_key: ItemKey, other: PNode, depth: u32) -> Result<RpititStep<'c>, Refused> {
         let Slots::Sig { env: call_env, .. } = s.slots else { return Ok(RpititStep::None) };
         let selected: &'c dyn Selected = self.selected;
-        let key = Keyer { walk: &*self, at: AskAt::Kids(s), budget: Cell::new(MOST_WALK_STEPS) };
-        let Some(target) = selected.rpitit_target(op_key, &key) else {
+        let key = Keyer::new(&*self, AskAt::Kids(s));
+        let Some(target) = key.checked(selected.rpitit_target(op_key, &key))? else {
             return Ok(RpititStep::None);
         };
         match target {
@@ -1977,7 +2044,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                                 // -> `<Idx as SliceIndex<[T]>>::Output`), the normalized alias/type
                                 // carries the same implied bound `: 'rhs`.
                                 if self.fits(s).is_ok() {
-                                    let (norm, changed) = self.try_normalize_subject_flag(s, 0);
+                                    let (norm, changed) = self.try_normalize_subject_flag(s, 0)?;
                                     if changed && let Some(slot) = stack.get_mut(sp) {
                                         *slot = Some((norm, under));
                                         sp += 1;
@@ -2249,8 +2316,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     }
                     PNode::Alias { trait_, name, .. } => {
                         let selected: &'c dyn Selected = self.selected;
-                        let key = Keyer { walk: &*self, at: AskAt::Kids(cur), budget: Cell::new(MOST_WALK_STEPS) };
-                        match selected.select_keyed(Ask { trait_, name: Some(name), written: cur.ty }, &key) {
+                        let key = Keyer::new(&*self, AskAt::Kids(cur));
+                        match key.checked(selected.select_keyed(Ask { trait_, name: Some(name), written: cur.ty }, &key))? {
                             Selection::Impl { value: Some(_), .. } => {
                                 let value = self.normalize(cur, n, d)?;
                                 enter = Some((value, d + 1));
@@ -2445,7 +2512,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if self.try_prove_trait_non_impl(raw_subject, trait_ref, false, trait_)? {
             return Ok(());
         }
-        let (subject, normalized) = self.try_normalize_subject_flag(raw_subject, 0);
+        let (subject, normalized) = self.try_normalize_subject_flag(raw_subject, 0)?;
         if (normalized || subject.ty != raw_subject.ty) && self.try_prove_trait_non_impl(subject, trait_ref, false, trait_)? {
             return Ok(());
         }
@@ -2462,7 +2529,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     if let Some(slot) = norm_args.get_mut((k + 1) as usize)
                         && let Ok(Resolved::Side(arg_s)) = self.resolve(arg)
                     {
-                        let (n, changed) = self.try_normalize_subject_flag(arg_s, 0);
+                        let (n, changed) = self.try_normalize_subject_flag(arg_s, 0)?;
                         if changed {
                             *slot = Some(n);
                         }
@@ -2473,8 +2540,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             }
         }
         let selected: &'c dyn Selected = self.selected;
-        let key = Keyer { walk: &*self, at: AskAt::Subject { subject, of: trait_ref, norm: norm_args }, budget: Cell::new(MOST_WALK_STEPS) };
-        match selected.select_keyed(Ask { trait_, name: None, written: trait_ref.ty }, &key) {
+        let key = Keyer::new(&*self, AskAt::Subject { subject, of: trait_ref, norm: norm_args });
+        match key.checked(selected.select_keyed(Ask { trait_, name: None, written: trait_ref.ty }, &key))? {
             Selection::Impl { head, .. } => {
                 let env = self.envs.impl_env(head.lifetimes, head.types).ok_or(self.malformed(trait_ref.ty, Bad::StepBound))?;
                 // The header subject-first ([`ImplHead::trait_ref`]); `trait_ref` here holds no
@@ -2541,7 +2608,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     }
 
     /// Region-preserving structural equality between two resolved sides (no normalization).
-    /// Conservative: returns `false` on any unbound parameter, budget exhaustion, or error.
+    /// `false` on any unbound parameter, budget exhaustion, or error: its one use
+    /// ([`Walk::impl_env_eq`]) only skips relating an impl's where-clauses a second time
+    /// (`impl_where`'s `impl_seen` dedup), so `false` relates them again. That costs work and
+    /// changes no answer; it is never "not equal, so take another route".
     fn exact_side_eq(&self, a: Side<'c>, b: Side<'c>) -> bool {
         const MAX_FRAMES: usize = 64;
         #[derive(Clone, Copy)]
@@ -2829,11 +2899,18 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 };
                 let cur = if matches!(node, PNode::Alias { .. }) {
                     let mut kb = *budget;
-                    if self.inert(cur, d, &mut kb).unwrap_or(false) {
-                        *budget = kb;
-                        continue;
+                    match self.inert(cur, d, &mut kb) {
+                        Ok(true) => {
+                            *budget = kb;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => break Err(e),
                     }
-                    self.try_normalize_subject(cur, d)
+                    match self.try_normalize_subject(cur, d) {
+                        Ok(norm) => norm,
+                        Err(e) => break Err(e),
+                    }
                 } else {
                     cur
                 };
@@ -3126,7 +3203,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             Resolved::Side(s) => s,
             Resolved::Unbound { param, .. } => return Err(self.malformed(subject.ty, Bad::Unconstrained { index: param })),
         };
-        let (subject, sub_changed) = self.try_normalize_subject_flag(raw_subject, 0);
+        let (subject, sub_changed) = self.try_normalize_subject_flag(raw_subject, 0)?;
         self.bound_len = 0;
         self.hr_len = 0;
         // Builtin `FnOnce::Output` on `FnDef`, `FnPtr`, or caller `Closure`.
@@ -3154,7 +3231,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         // then relate own lifetime slots and `[Self, A..]` invariantly, just as `walk_loop`'s
         // `same_alias` does.
         let term = if let Resolved::Side(term_res) = self.resolve(term)? {
-            self.try_normalize_subject(term_res, 0)
+            self.try_normalize_subject(term_res, 0)?
         } else {
             term
         };
@@ -3204,7 +3281,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 if let Some(slot) = norm_args.get_mut(k as usize)
                     && let Resolved::Side(arg_s) = self.resolve(arg)?
                 {
-                    let (n, changed) = self.try_normalize_subject_flag(arg_s, 0);
+                    let (n, changed) = self.try_normalize_subject_flag(arg_s, 0)?;
                     if changed {
                         *slot = Some(n);
                     }
@@ -3212,8 +3289,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             }
         }
         let selected: &'c dyn Selected = self.selected;
-        let key = Keyer { walk: &*self, at: AskAt::SubjectKids { subject, of: proj, len: last, norm: norm_args }, budget: Cell::new(MOST_WALK_STEPS) };
-        let (head, value) = match selected.select_keyed(Ask { trait_, name: Some(name), written: proj.ty }, &key) {
+        let key = Keyer::new(&*self, AskAt::SubjectKids { subject, of: proj, len: last, norm: norm_args });
+        let (head, value) = match key.checked(selected.select_keyed(Ask { trait_, name: Some(name), written: proj.ty }, &key))? {
             Selection::Impl { head, value: Some(value) } => (head, value),
             Selection::Impl { value: None, .. } => return Err(self.malformed(proj.ty, Bad::NoValue)),
             Selection::Not(why) => return Err(Refused::Unselected { item: self.item, node: proj.ty, trait_, name: Some(name), why }),
@@ -3290,7 +3367,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if self.try_prove_trait_non_impl(raw_subject, trait_ref, true, trait_)? {
             return Ok(());
         }
-        let (subject, normalized) = self.try_normalize_subject_flag(raw_subject, 0);
+        let (subject, normalized) = self.try_normalize_subject_flag(raw_subject, 0)?;
         // Normalize any alias trait arguments (`k in 1..kids.len()`) so both the all-inert check
         // and `select_keyed` see concrete normalized types (e.g. `EthApiError: From<M::Err> +
         // From<H::Err>` distinguishes `From<ErrA>` from `From<ErrB>` instead of colliding as
@@ -3304,7 +3381,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 nrest = r;
                 match self.resolve(arg)? {
                     Resolved::Side(s) => {
-                        let (n, changed) = self.try_normalize_subject_flag(s, 0);
+                        let (n, changed) = self.try_normalize_subject_flag(s, 0)?;
                         if changed && let Some(slot) = norm_args.get_mut(k as usize) {
                             *slot = Some(n);
                         }
@@ -3328,7 +3405,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     let arg = match norm_args.get(k as usize).copied().flatten() {
                         Some(n) => n,
                         None => match self.resolve(raw_arg)? {
-                            Resolved::Side(s) => self.try_normalize_subject(s, 0),
+                            Resolved::Side(s) => self.try_normalize_subject(s, 0)?,
                             Resolved::Unbound { .. } => {
                                 all_inert = false;
                                 break;
@@ -3350,8 +3427,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             return Ok(());
         }
         let param_miss = matches!(self.node(subject)?, PNode::Param(_));
-        let key = Keyer { walk: &*self, at: AskAt::SubjectKids { subject, of: trait_ref, len: kids.len(), norm: norm_args }, budget: Cell::new(MOST_WALK_STEPS) };
-        let head = match selected.select_keyed(Ask { trait_, name: None, written: trait_ref.ty }, &key) {
+        let key = Keyer::new(&*self, AskAt::SubjectKids { subject, of: trait_ref, len: kids.len(), norm: norm_args });
+        let head = match key.checked(selected.select_keyed(Ask { trait_, name: None, written: trait_ref.ty }, &key))? {
             Selection::Impl { head, .. } => head,
             Selection::Not(NotSelected::Builtin) if self.nothing_to_tie(trait_ref, 1)? => return Ok(()),
             Selection::Not(NotSelected::GenericSelf(_)) if selected.is_auto_trait(trait_) && self.nothing_to_tie(trait_ref, 1)? => return Ok(()),
@@ -3392,7 +3469,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         subject: Side<'c>,
         args_tuple: Side<'c>,
         want_output: Option<Side<'c>>,
-        _trait_: ItemKey,
+        trait_: ItemKey,
         node: PTy,
     ) -> Result<Option<Side<'c>>, Refused> {
         let args_tuple = match self.resolve(args_tuple)? {
@@ -3437,7 +3514,15 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             }
             PNode::FnDef(fn_item, _) => {
                 let selected: &'c dyn Selected = self.selected;
-                let Ok((params, sig_col, where_)) = selected.fn_def_sig(fn_item) else { return Ok(None) };
+                // `Builtin`: the selector offers no fn item signatures (the trait's provided
+                // body), and another route proves the bound or refuses it. Any other answer is
+                // the signature or its where-clauses not read: refused by name, never proven
+                // without the fn's own outlives bounds.
+                let (params, sig_col, where_) = match selected.fn_def_sig(fn_item) {
+                    Ok(sig) => sig,
+                    Err(NotSelected::Builtin) => return Ok(None),
+                    Err(why) => return Err(Refused::Unselected { item: self.item, node, trait_, name: None, why }),
+                };
                 self.fits(subject)?;
                 let sub_own = self.own(subject)?;
                 let sub_kids = self.kids_of(subject)?;
@@ -3546,10 +3631,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// normalized via caller's `where RpcNodeCoreFor<N>: RpcNodeCore<Evm = N::Evm>`) to match
     /// `subject` (`<N as FullNodeComponents>::Evm`) without relaxing `erased_sides_norm`'s `d > 0`
     /// guard for `walk_loop`'s `same_alias`.
-    fn match_clause_self(&mut self, clause: Side<'c>, c_own: SlotCount, ckids: &Kids<'c>, subject: Side<'c>) -> bool {
-        let Some(c_self) = self.erased_kid(clause, 0) else { return false };
+    fn match_clause_self(&mut self, clause: Side<'c>, c_own: SlotCount, ckids: &Kids<'c>, subject: Side<'c>) -> Result<bool, Refused> {
+        let Some(c_self) = self.erased_kid(clause, 0) else { return Ok(false) };
         if self.erased_sides(c_self, subject) {
-            return true;
+            return Ok(true);
         }
         if !self.in_erased_norm
             && let Some((_, crest)) = clause.slots.split(c_own)
@@ -3561,16 +3646,19 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             let env_mark = self.envs.len();
             let saved_budget = self.budget;
             let seen_mark = self.impl_seen.len();
-            let (c_norm, changed) = self.try_normalize_subject_flag(c0, 0);
-            let matched = changed && self.erased_sides(c_norm, subject);
+            let norm = self.try_normalize_subject_flag(c0, 0);
+            let matched = matches!(norm, Ok((c_norm, true)) if self.erased_sides(c_norm, subject));
             self.impl_seen.truncate(seen_mark);
             self.truncate_envs(env_mark);
             self.budget = saved_budget.saturating_sub(1);
+            // A clause's alias that is not rigid and still could not be normalized: refused
+            // by name, never taken as "this clause is not about the subject".
+            norm?;
             if matched {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     fn match_trait_clause(&mut self, clause: Side<'c>, binders: u32, subject: Side<'c>, trait_ref: Side<'c>, has_subject: bool, allow_alias: bool) -> Result<bool, Refused> {
@@ -3589,7 +3677,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if c_own != w_own || ckids.len() != non_self + 1 {
             return Ok(false);
         }
-        if !self.match_clause_self(clause, c_own, &ckids, subject) {
+        if !self.match_clause_self(clause, c_own, &ckids, subject)? {
             return Ok(false);
         }
         let w_off = u32::from(has_subject);
@@ -3725,7 +3813,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             return Ok(None);
         }
         if want_arg_count > 0 {
-            if !self.match_clause_self(clause, c_own, &ckids, subject) {
+            if !self.match_clause_self(clause, c_own, &ckids, subject)? {
                 return Ok(None);
             }
             if want_arg_count > 1 {
@@ -3834,7 +3922,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         vlen: &mut usize,
     ) -> Result<bool, Refused> {
         let env_mark = self.envs.len();
-        let (sub_chain, sub_clen) = self.alias_self_chain(subject);
+        let (sub_chain, sub_clen) = self.alias_self_chain(subject)?;
         let mut stack: [Option<(ItemKey, Side<'c>, Side<'c>, bool, u32)>; MAX_ELAB_STACK] = [None; MAX_ELAB_STACK];
         let mut sp = 0usize;
         if let Some(slot) = stack.get_mut(sp) {
@@ -3919,7 +4007,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         vlen: &mut usize,
     ) -> Result<Option<Side<'c>>, Refused> {
         let env_mark = self.envs.len();
-        let (sub_chain, sub_clen) = self.alias_self_chain(subject);
+        let (sub_chain, sub_clen) = self.alias_self_chain(subject)?;
         let mut stack: [Option<(ItemKey, Side<'c>, Side<'c>, bool, u32)>; MAX_ELAB_STACK] = [None; MAX_ELAB_STACK];
         let mut sp = 0usize;
         if let Some(slot) = stack.get_mut(sp) {
@@ -3993,7 +4081,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// `<RpcNodeCoreFor<N> as RpcNodeCore>::Evm == <N as FullNodeComponents>::Evm`), walking BOTH
     /// the raw ancestor chain (`RpcNodeCoreFor<N>`) and any normalized alias's ancestor chain
     /// (`N`) so caller bounds on either side remain reachable.
-    fn alias_self_chain(&mut self, subject: Side<'c>) -> ([Option<Side<'c>>; 16], usize) {
+    ///
+    /// A normalization of an ancestor that is refused but not rigid is passed up
+    /// ([`Walk::try_normalize_subject_flag`]).
+    fn alias_self_chain(&mut self, subject: Side<'c>) -> Result<([Option<Side<'c>>; 16], usize), Refused> {
         let mut out: [Option<Side<'c>>; 16] = [None; 16];
         let mut len = 0usize;
         let mut queue: [Option<Side<'c>>; 16] = [None; 16];
@@ -4078,7 +4169,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 qtail += 1;
             }
             if !self.in_erased_norm && matches!(self.node(inner), Ok(PNode::Alias { .. })) && self.fits(inner).is_ok() {
-                let (norm, did) = self.try_normalize_subject_flag(inner, 0);
+                let (norm, did) = self.try_normalize_subject_flag(inner, 0)?;
                 if did {
                     if let Some(slot) = out.get_mut(len) {
                         *slot = Some(norm);
@@ -4093,7 +4184,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
             }
         }
-        (out, len)
+        Ok((out, len))
     }
 
     /// Bind an opaque type's defining-item env from a clause whose child 0 is `Opaque(op_key, ..)`
@@ -4123,7 +4214,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         let op_in_clause = if matches!(self.node(c0)?, PNode::Opaque(k, _) if k == op_key) {
             c0
         } else {
-            let (chain, clen) = self.alias_self_chain(c0);
+            let (chain, clen) = self.alias_self_chain(c0)?;
             let Some(found) = chain.iter().take(clen).flatten().copied().find(|&a| matches!(self.node(a), Ok(PNode::Opaque(k, _)) if k == op_key)) else {
                 self.truncate_envs(env_mark);
                 return Ok(None);
@@ -4356,7 +4447,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             // If `subject` is a projection (e.g. `<N as FullNodeTypes>::Provider`), also
             // elaborate caller clauses on its ancestor `Self` (`N: FullNodeComponents`) so
             // subtrait where-clauses constraining associated types (`Self::Provider: Tr`) apply.
-            let (roots, rlen) = self.alias_self_chain(subject);
+            let (roots, rlen) = self.alias_self_chain(subject)?;
             for root_opt in roots.iter().take(rlen) {
                 let Some(root_self) = *root_opt else { continue };
                 for cv in clauses {
@@ -4439,7 +4530,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 // Also elaborate bounds of any ancestor `Opaque` or `Alias` in `subject`'s
                 // self-chain (e.g. `<impl ExecutableTxIterator<Evm> as ExecutableTxTuple>::Tx`,
                 // or `<<N as FullNodeTypes>::Provider as BlockReader>::Block`).
-                let (chain, clen) = self.alias_self_chain(subject);
+                let (chain, clen) = self.alias_self_chain(subject)?;
                 for anc in chain.iter().take(clen).flatten().copied() {
                     match self.node(anc) {
                         Ok(PNode::Opaque(op_key, _)) => {
@@ -4641,7 +4732,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     self.truncate_envs(env_mark);
                 }
             }
-            let (roots, rlen) = self.alias_self_chain(subject);
+            let (roots, rlen) = self.alias_self_chain(subject)?;
             for root_opt in roots.iter().take(rlen) {
                 let Some(root_self) = *root_opt else { continue };
                 for cv in clauses {
@@ -4764,7 +4855,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         return Ok(Some(term));
                     }
                 }
-                let (chain, clen) = self.alias_self_chain(subject);
+                let (chain, clen) = self.alias_self_chain(subject)?;
                 for anc in chain.iter().take(clen).flatten().copied() {
                     match self.node(anc) {
                         Ok(PNode::Opaque(op_key, _)) => {
