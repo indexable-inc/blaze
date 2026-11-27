@@ -1770,6 +1770,22 @@
    "recommended": "A lane's brief names the home of every shared helper it needs and the switches row its piece opens or closes (build-and-test skill); rule 62's 'delete what the end state replaces' points at tools/switches.txt.",
    "why": "A prose rule relies on its reader (type-then-lint-then-rule); duplicate helpers and half-finished replacements kept landing while rule 30 was prose only. The owner, 2026-11-27: \"do all of these and you can admin merge\".",
    "state": "decided by the owner 2026-11-27"
+  },
+  {
+   "id": "D220",
+   "date": "2026-11-27",
+   "decision": "blaze-cli is split into bstd crates by the plan in docs/v2/plan/design/cli-split.md: the fixtures to blaze-rungs, cores into blaze-run, blaze-screen and blaze-export, new crates blaze-peer, blaze-home, blaze-sweep, blaze-wasm64-make, blaze-kinds, blaze-run-parent, blaze-test-drive, blaze-export-drive, blaze-request and blaze-native-c (or blaze-cc), each with its own typed error, a request value and a per-driver capability struct in place of the 12-argument signature. Each file reaches zero ratchet counts before it moves (or the ratchet scripts learn a transfer, lane 0a); callers' paths are rewritten by the coordinator between waves; the engine, names and run-parent parts wait for D157, D158 and D159 rather than moving doomed code. blaze-cli keeps about 6k lines: main, flags, the error, the commands as request builders and printing. The in-crate D157 switch is a row in tools/switches.txt.",
+   "recommended": "Wave 0 (ratchet transfer, blaze-run's ServeLoop, the status-line machine, the new crates' interfaces) starts now; Wave 1 moves the leaves when the lanes holding their files finish.",
+   "why": "The owner, 2026-11-27: \"ideally move things out to subcrates written with bstd\". 88 of blaze-cli's 110 production modules are one strongly connected group, so a crate cut needs the symbols in the wrong home moved first (rule 30) and the cuts ordered around the open switches.",
+   "state": "decided by the coordinator 2026-11-27 on the owner's direction"
+  },
+  {
+   "id": "D221",
+   "date": "2026-11-27",
+   "decision": "blaze-ladder is split by the plan in docs/v2/plan/design/ladder-split.md at the checker-builder cut its producer rows name: new crates blaze-symbols, blaze-poly-canon, blaze-body-checker (front2) and blaze-code-builder (the builder), moves into blaze-borrow, blaze-export (the export LTO driver), blaze-lir, blaze-native and blaze-rungs (the 852 fixture programs). D1: the seam (seam.rs, front.rs, refusal.rs, run.rs's error types) goes into the existing blaze-facts, no new seam crate (one home, rule 30). D2: compile_module_a64 in blaze-emit, called only by its own tests, is deleted. D3: two rows in tools/switches.txt, the whole program to LazyProgram and the in-process line to blaze-run's Parent; the code on their old side is deleted, not re-homed.",
+   "recommended": "Wave 1 (fixtures, symbols, poly-canon, borrow leaves, builder-side files out of front2, the LTO pre-cut, the dead code, compile_module_a64) starts when the lanes holding those files finish; the checker's inner split waits for D156 and D161.",
+   "why": "The owner, 2026-11-27: \"ideally move things out to subcrates written with bstd\". 127 of the crate's 165 modules are one strongly connected group; the front reaches up into the builder only 122 times, so that is the one cheap, decisive cut.",
+   "state": "decided by the coordinator 2026-11-27 on the owner's direction"
   }
  ]
 }

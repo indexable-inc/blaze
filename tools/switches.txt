@@ -12,6 +12,7 @@ crates/blaze-build/src/walk.rs	crates/blaze-body-drops	D119 (backend-next.md "On
 crates/blaze-build/src/walk.rs	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: a checked body is lowered once by blaze-body-lower; the walk's lowering is deleted
 crates/blaze-cast	crates/blaze-int	rule 30: two homes of named number casts; no decision row names the survivor	blaze::as_cast's fixes and every blaze-cast caller ported to blaze-int's methods; the crate deleted
 crates/blaze-cli-spec/src/app.rs	crates/blaze-std/src/cli.rs	AGENTS.md scope (`bstd::cli` for CLI binaries); no decision row names the survivor	every CLI parses with bstd::cli; app.rs deleted
+crates/blaze-cli/src/engine_check.rs	crates/blaze-engine/src/kinds.rs	D157 (end-state.md; cli-split.md Wave 0e)	each stage of engine_check.rs's seven-way `checking` becomes a TaskKind run by blaze-engine (D157's order: Outline, Script, Lint, Body, Head, CrateNames, UnitGraph, Manifest); `checking`, HeadsOnce, member rows, listing records, the journal checkpoint and work::Record deleted
 crates/blaze-consteval/src/machine	crates/blaze-body-eval	D119 rule 7 (backend-next.md "One lowering", P5, P7)	P7: constants evaluated over the body by blaze-body-eval; the machine's own compiler deleted (its memory stays)
 crates/blaze-drive/src/answers.rs	crates/blaze-answer	D157 (end-state.md)	the answer table read and written through blaze-answer; answers.rs deleted
 crates/blaze-emit/src/sota/isel.rs	crates/blaze-emit/src/sota/misel.rs	docs/v2/plan/design/sota-a64-architecture.md (V3)	the Sota tier selects through MFunc (misel); V2's isel.rs deleted
@@ -21,5 +22,7 @@ crates/blaze-flow-lower	crates/blaze-body-flow	D119 (backend-next.md "One loweri
 crates/blaze-flow-lower	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: the one lowering is blaze-body-lower; blaze-flow-lower deleted
 crates/blaze-inproc	crates/blaze-launch	docs/v2/plan/design/launcher.md	dev runs and tests place code through blaze-launch; blaze-inproc's CodeMemory deleted
 crates/blaze-inproc	crates/blaze-launch-rt	docs/v2/plan/design/launcher.md	the launched program's side is blaze-launch-rt; blaze-inproc deleted
+crates/blaze-ladder/src/front2/program/tabled.rs	crates/blaze-ladder/src/front2/program/lazy	docs/v2/plan/design/one-front-end.md (ladder-split.md D3)	the ladders, the survey and the suite run over LazyProgram; Front2Program, tabled.rs, suite.rs, walk_report.rs, left_out.rs and reach/ deleted
+crates/blaze-ladder/src/place.rs	crates/blaze-run	D159 (ladder-split.md D3)	rungs run through blaze-run's Parent; place.rs, trap.rs, stub.rs, argv.rs, build_from and run/run_built deleted
 crates/blaze-proc-macro/src/server.rs	crates/blaze-macro-run/src/server.rs	D175 (D193 point 1, piece 0)	proc macros run through blaze-macro-run's session; blaze-proc-macro's server deleted
 crates/blaze-scope/src/resolve.rs	crates/blaze-scope/src/cells	D158	names decided by module cells on demand; CrateScope and the per-module core in resolve.rs deleted
