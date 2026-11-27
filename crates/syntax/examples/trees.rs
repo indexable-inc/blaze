@@ -126,18 +126,8 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
         }
     }
     let found = start.elapsed();
-    // A parse's tree is dropped on a thread of its own, so the next count waits for it.
+    // A parse's tree is freed where it is dropped, so the next count starts from here.
     drop(parses);
-    let mut last = HELD.load(Ordering::Relaxed);
-    loop {
-        let waited = Instant::now();
-        blaze_spin::busy_on(Duration::from_millis(300), || waited.elapsed());
-        let now = HELD.load(Ordering::Relaxed);
-        if now == last {
-            break;
-        }
-        last = now;
-    }
     Measured { parsed, held, walked, held_walked, nodes, found, elements }
 }
 

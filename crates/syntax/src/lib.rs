@@ -531,41 +531,6 @@ impl ast::MacroStmts {
     }
 }
 
-#[cfg(not(no_async_drops))]
-impl<T> Drop for Parse<T> {
-    fn drop(&mut self) {
-        // A count that is not the tree's last frees nothing: it is dropped here, not sent.
-        let Some(tree) = self.tree.take().and_then(Tree::into_unique) else {
-            return;
-        };
-        static PARSE_DROP_THREAD: std::sync::OnceLock<blaze_core::chan::Sender<FlatTree>> =
-            std::sync::OnceLock::new();
-        PARSE_DROP_THREAD
-            .get_or_init(|| {
-                let (sender, receiver) = blaze_core::chan::unbounded::<FlatTree>();
-                std::thread::Builder::new()
-                    .name("ParseNodeDropper".to_owned())
-                    .spawn(move || {
-                        loop {
-                            // block on a receive
-                            _ = receiver.recv();
-                            // then drain the entire channel
-                            while receiver.try_recv().is_ok() {}
-                            // and sleep for a bit
-                            #[allow(clippy::disallowed_methods, reason = "a thread of its own that batches drops: no job waits on it")]
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                        // why do this over just a `receiver.iter().for_each(drop)`? To reduce contention on the channel lock.
-                        // otherwise this thread will constantly wake up and sleep again.
-                    })
-                    .unwrap();
-                sender
-            })
-            .send(tree)
-            .unwrap();
-    }
-}
-
 /// `SourceFile` represents a parse tree for a single Rust file.
 pub use crate::ast::SourceFile;
 
