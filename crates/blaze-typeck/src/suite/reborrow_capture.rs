@@ -2,8 +2,9 @@
 //! precision (`capture_places.rs`):
 //!
 //! When a `&'a T` binding `pk` is passed to a parameter expecting `&Q` (e.g. `adjacent.get(pk)`
-//! in `crates/blaze-resolve/src/graph.rs:150` `path_to_top`), `coerce_borrowed` emits a shared
-//! reborrow `[Deref(None), Borrow(Not)]` (`&*pk`), matching rustc's `coerce_borrowed_pointer`.
+//! in the deleted blaze-resolve's `graph.rs:150` `path_to_top`, 2544cddab3), `coerce_borrowed`
+//! emits a shared reborrow `[Deref(None), Borrow(Not)]` (`&*pk`), matching rustc's
+//! `coerce_borrowed_pointer`.
 //! Under RFC 2229 (`truncate_capture_for_optimization`), an inner non-`move` closure therefore
 //! captures `*pk` by shared borrow (`len == 1`, `[Deref]`, stored `&N`, lifetime `'a`) rather
 //! than borrowing the enclosing closure's local stack slot `pk` (`len == 0`, stored `&&N`).

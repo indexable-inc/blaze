@@ -548,7 +548,8 @@ impl<T: Clone, A: Allocator + Clone> Clone for RawTable<T, A> {
 // SAFETY (`may_dangle`, as hashbrown's and std's tables): the drop only drops the `T`s it owns
 // (`marker: PhantomData<T>` tells dropck so) and frees its memory; it reads no borrow a `T`
 // holds, so a table of references may outlive what they point to by its drop, as a caller's
-// set of `&str` borrowed from the map it then returns (blaze-resolve's `summary.rs`).
+// set of `&str` borrowed from the map it then returns (the deleted blaze-resolve's `summary.rs`
+// did, 2544cddab3).
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawTable<T, A> {
     fn drop(&mut self) {
         if mem::needs_drop::<T>() && self.items != 0 {

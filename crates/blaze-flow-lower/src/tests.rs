@@ -1964,7 +1964,8 @@ fn slice_pattern_element_of_ref_slice_has_exact_origins() {
     }
 }
 
-/// `crates/blaze-resolve/src/lockfile.rs::encodable_package_id` shape (`counts[&id.name()]`):
+/// The shape of the deleted blaze-resolve's `lockfile.rs::encodable_package_id`
+/// (`counts[&id.name()]`, 2544cddab3):
 /// `Index<&Q>` where the index operand carries a reference lifetime (`idx_len == 1`) still maps
 /// `Output = Hold<'a>` from `Self = Map<S, Hold<'a>>` without recording `DerefTarget`.
 /// - POSITIVE: `fn get_ok<'m, 'a, 'k>(m: &'m Map<S, Hold<'a>>, k: &'k S) -> &'a S { m[k].r }`
