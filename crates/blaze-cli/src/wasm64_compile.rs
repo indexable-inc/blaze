@@ -48,7 +48,7 @@ use blaze_proc_macro::spawn_route::SpawnSetting;
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::crate_scope::{Kept, Ready, Solved, resolve_kept};
 use blaze_scope::graph::{CrateId, Sysroot};
-use blaze_scope::resolve::{CrateInput, SourceTexts, aligned};
+use blaze_scope::resolve::{CrateInput, Found, SourceTexts, Unread, aligned};
 use blaze_scope::task::{Par, Scratch, Serial, proc_macro_decls_key};
 use blaze_scope::{items_record, names_record};
 use blaze_surface::{Edition, ItemKind, ProcKind};
@@ -97,7 +97,7 @@ fn wasm64_sysroot_dir_name<'a>(
     h.id(producers.get::<blaze_ids::producer::Whole>().id());
     let key = h.finish();
     let hex_buf = hex_bytes_buf(&key.0);
-    let hex = core::str::from_utf8(&hex_buf).unwrap_or("");
+    let hex = hex_str(&hex_buf);
     bstd::mem::format_in!(alloc, "{tc_id}-{hex}")
 }
 
@@ -335,12 +335,14 @@ impl<'f> SourceRecords<'f> for PackDir<'f> {
 
 /// Serial `Par` whose macro-expansion scratch resets per call.
 struct CompilePar {
-    frame: RefCell<Option<Frame>>,
+    frame: RefCell<Frame>,
 }
 
 impl CompilePar {
-    fn new() -> Self {
-        Self { frame: RefCell::new(Frame::new(Tag::Expand).ok()) }
+    /// A frame that cannot be reserved stops the compile, never runs every call unreset.
+    fn new() -> Result<Self, SelfCompileError> {
+        let frame = Frame::new(Tag::Expand).map_err(|why| SelfCompileError::Failed(std::format!("reserving the wasm64 compile's macro scratch frame: {why:?}")))?;
+        Ok(Self { frame: RefCell::new(frame) })
     }
 }
 
@@ -350,10 +352,10 @@ impl Par for CompilePar {
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
-        let Ok(mut slot) = self.frame.try_borrow_mut() else {
-            return Scratch::Kept;
-        };
-        let Some(frame) = slot.as_mut() else {
+        // A call made while the scratch is held (a macro call inside one's work): `Kept` tells
+        // the asker the Par did not run it, so it runs in the crate's own allocator, the
+        // answer the trait has for it (blaze-scope fill.rs `Scratch::Kept`); no result moves.
+        let Ok(mut frame) = self.frame.try_borrow_mut() else {
             return Scratch::Kept;
         };
         frame.scope(|f| {
@@ -378,46 +380,45 @@ struct Wasm64Sources<'a, 'p> {
     proc_keys: AVec<'a, (usize, CrateItemKey)>,
     procs: Option<&'p blaze_proc_macro::hook::ProcMacros<'p>>,
     arena: &'a Arena,
+    /// The first file the table form (`read`, `read_data`) met unread: checked after the
+    /// resolve and after the emit ([`FirstUnread::check`]).
+    unread: FirstUnread<'a>,
 }
 
 impl<'a> Wasm64Sources<'a, '_> {
-    fn read_bytes_raw(&self, krate: usize, path: &str) -> Option<&'a [u8]> {
-        let origin = self.origins.get(krate)?;
+    /// The bytes of `path` of crate `krate`: `Absent` when its origin has no such file (a path
+    /// outside the crate's prefix, a virtual crate's other file, a pack without the entry),
+    /// `Unknown` when it is there and cannot be read, or `krate` is no crate of the closure.
+    fn found_bytes(&self, krate: usize, path: &str) -> Found<&'a [u8], Unread<'a>> {
+        let Some(origin) = self.origins.get(krate) else {
+            return Found::Unknown(unread_in(self.arena, path, &std::format_args!("crate {krate} is not in the wasm64 closure's {} crates", self.origins.len())));
+        };
         match origin {
-            CrateOrigin::Virtual { root, text } => (path == *root).then_some(text.as_bytes()),
+            CrateOrigin::Virtual { root, text } => Found::of_table((path == *root).then_some(text.as_bytes())),
             CrateOrigin::Checkout { pkg_dir, prefix } => {
-                let rel = path.strip_prefix(*prefix)?;
-                let full = pkg_dir.join(rel);
-                let bytes = std::fs::read(&full).ok()?;
-                Some(self.arena.local().alloc_slice_copy(&bytes))
+                let Some(rel) = path.strip_prefix(*prefix) else { return Found::Absent };
+                found_file(self.arena, &pkg_dir.join(rel))
             }
             CrateOrigin::Pack { view, prefix, dir } => {
-                let rel = path.strip_prefix(*prefix)?;
+                let Some(rel) = path.strip_prefix(*prefix) else { return Found::Absent };
                 let lookup = if dir.is_empty() {
                     rel.to_owned()
                 } else {
                     std::format!("{dir}/{rel}")
                 };
-                let entry = view.find_entry(&lookup)?;
-                let local = self.arena.local();
-                match entry.read_in(&local).ok()? {
-                    FileBytes::Borrowed(bytes) => Some(bytes),
-                    FileBytes::Owned(bytes) => Some(local.alloc_slice_copy(bytes.as_slice())),
-                }
+                found_entry(self.arena, *view, &lookup)
             }
             CrateOrigin::Toolchain { view, prefix } => {
-                let rel = path.strip_prefix(*prefix)?;
-                let entry = view.find_entry(rel)?;
-                let local = self.arena.local();
-                match entry.read_in(&local).ok()? {
-                    FileBytes::Borrowed(bytes) => Some(bytes),
-                    FileBytes::Owned(bytes) => Some(local.alloc_slice_copy(bytes.as_slice())),
-                }
+                let Some(rel) = path.strip_prefix(*prefix) else { return Found::Absent };
+                found_entry(self.arena, *view, rel)
             }
         }
     }
 
-    fn caller_package(&self, krate: usize) -> Arc<blaze_proc_macro::sandbox::Package> {
+    /// The package a proc macro called in crate `krate` is shown: its files and its
+    /// environment, a variable cargo sets whose value this build does not know given as
+    /// unknown (the macro's read of it is refused by name, never answered unset).
+    fn caller_package(&self, krate: usize) -> Result<Arc<blaze_proc_macro::sandbox::Package>, blaze_proc_macro::package_env::PackageEnvError> {
         let files = match self.origins.get(krate) {
             Some(CrateOrigin::Checkout { pkg_dir, .. }) => {
                 blaze_proc_macro::sandbox::Files::Folder(pkg_dir.clone())
@@ -426,6 +427,7 @@ impl<'a> Wasm64Sources<'a, '_> {
         };
         let mut pairs: std::vec::Vec<(std::string::String, std::string::String)> =
             std::vec::Vec::new();
+        let mut unknown: std::vec::Vec<std::string::String> = std::vec::Vec::new();
         if let Some(Some(env)) = self.envs.get(krate) {
             for key in [
                 "CARGO_PKG_NAME",
@@ -438,28 +440,35 @@ impl<'a> Wasm64Sources<'a, '_> {
                 "CARGO_MANIFEST_DIR",
                 "OUT_DIR",
             ] {
-                if let Ok(Some(val)) = env.get(key) {
-                    pairs.push((key.to_owned(), val.to_owned()));
+                match env.get(key) {
+                    Ok(Some(val)) => pairs.push((key.to_owned(), val.to_owned())),
+                    Ok(None) => {}
+                    Err(blaze_scope::crate_env::EnvUnknown) => unknown.push(key.to_owned()),
                 }
             }
         }
-        let env = blaze_proc_macro::package_env::PackageEnv::set_only(pairs)
-            .unwrap_or_else(|_| {
-                blaze_proc_macro::package_env::PackageEnv::set_only(std::vec::Vec::new())
-                    .expect("empty PackageEnv")
-            });
-        Arc::new(blaze_proc_macro::sandbox::Package { files, env })
+        let env = blaze_proc_macro::package_env::PackageEnv::new(pairs, unknown, std::vec::Vec::new())?;
+        Ok(Arc::new(blaze_proc_macro::sandbox::Package { files, env }))
     }
 }
 
 impl<'a> SourceTexts<'a> for Wasm64Sources<'a, '_> {
+    /// The table form, still asked by blaze-scope's include read and lib_features.rs: an
+    /// unread file is `None` here and kept in `unread`, so the compile fails naming it.
     fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
-        let bytes = self.read_bytes_raw(krate, path)?;
-        core::str::from_utf8(bytes).ok()
+        self.unread.table(self.source(krate, path))
+    }
+
+    fn source(&self, krate: usize, path: &str) -> Found<&'a str, Unread<'a>> {
+        found_text(self.arena, path, self.found_bytes(krate, path))
     }
 
     fn read_data(&self, krate: usize, _from: &str, path: &str) -> Option<&'a [u8]> {
-        self.read_bytes_raw(krate, path)
+        self.unread.table(self.found_bytes(krate, path))
+    }
+
+    fn source_data(&self, krate: usize, _from: &str, path: &str) -> Found<&'a [u8], Unread<'a>> {
+        self.found_bytes(krate, path)
     }
 
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'a>> {
@@ -483,8 +492,15 @@ impl<'a> SourceTexts<'a> for Wasm64Sources<'a, '_> {
                 why: blaze_expand::HostWhy::Refused,
             });
         };
-        let edition = self.editions.get(krate).copied().unwrap_or(Edition::E2021);
-        let package = self.caller_package(krate);
+        // A crate with no edition is no crate of the closure; a package whose environment is
+        // refused is a bug of its maker: each a refusal of the call, never a guessed edition
+        // or an emptied environment.
+        let Some(&edition) = self.editions.get(krate) else {
+            return Err(blaze_expand::HostError { ask: blaze_expand::HostAsk::ProcMacro, why: blaze_expand::HostWhy::Refused });
+        };
+        let Ok(package) = self.caller_package(krate) else {
+            return Err(blaze_expand::HostError { ask: blaze_expand::HostAsk::ProcMacro, why: blaze_expand::HostWhy::Failed });
+        };
         procs.run(def, &call, edition, &package, alloc)
     }
 }
@@ -497,7 +513,7 @@ fn toolchain_crate_env<'a>(
     crate_name: &'a str,
     read_folder: &'a str,
     alloc: Alloc<'a>,
-) -> Option<CrateEnv<'a>> {
+) -> Result<CrateEnv<'a>, SelfCompileError> {
     CrateEnv::of(
         EnvFacts {
             crate_name,
@@ -513,7 +529,7 @@ fn toolchain_crate_env<'a>(
         },
         alloc,
     )
-    .ok()
+    .map_err(|why| SelfCompileError::CrateEnv { krate: crate_name.to_owned(), why: std::format!("{why}") })
 }
 
 struct KeptRecords<'a> {
@@ -524,6 +540,8 @@ struct KeptRecords<'a> {
     arena: &'a Arena,
     expansions: OwnVec<blaze_own::BTreeMap<LibKey, &'a str, Alloc<'a>>, Alloc<'a>>,
     origins: OwnVec<blaze_own::BTreeMap<LibKey, &'a [u8], Alloc<'a>>, Alloc<'a>>,
+    /// The first file or origins `Load`'s `Option` seam met unread: checked after the emit.
+    unread: FirstUnread<'a>,
 }
 
 impl<'a> Load<'a> for KeptRecords<'a> {
@@ -544,24 +562,28 @@ impl<'a> Load<'a> for KeptRecords<'a> {
             return Some(text);
         }
         let pack = self.tc_packs.get(krate).copied().flatten()?;
-        let entry = pack.find_entry(path.as_str())?;
-        let local = self.arena.local();
-        let bytes = match entry.read_in(&local).ok()? {
-            FileBytes::Borrowed(b) => b,
-            FileBytes::Owned(b) => local.alloc_slice_copy(b.as_slice()),
-        };
-        core::str::from_utf8(bytes).ok()
+        let at = path.as_str();
+        self.unread.table(found_text(self.arena, at, found_entry(self.arena, pack, at)))
     }
 
+    /// An expansion's text and origins. Origins kept empty are an expansion that has none
+    /// (its `ExpansionText::origins` was `Err`: no column places the text), served as `None`, so
+    /// a finding in it is filed as unmapped by name; kept bytes that do not split are damage,
+    /// kept in `unread` and the compile fails on them, never served as no origins.
     fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'a>> {
         let text = self.expansions.get(krate)?.get(&call).copied()?;
-        let origins = self.origins.get(krate).and_then(|m| m.get(&call)).copied().map(|bytes| {
-            if bytes.is_empty() {
-                (&[][..], &[][..])
-            } else {
-                blaze_scope::expansion_origins::split(bytes).unwrap_or((&[][..], &[][..]))
-            }
-        });
+        let origins = match self.origins.get(krate).and_then(|m| m.get(&call)).copied() {
+            None => None,
+            Some([]) => None,
+            Some(bytes) => match blaze_scope::expansion_origins::split(bytes) {
+                Ok(parts) => Some(parts),
+                Err(why) => {
+                    let what = std::format!("the origins of expansion {call:?} of crate {krate}");
+                    self.unread.keep(unread_in(self.arena, &what, &std::format_args!("{why:?}")));
+                    None
+                }
+            },
+        };
         Some(LoadedExpansion { text, origins })
     }
 }
@@ -623,6 +645,26 @@ pub(crate) enum SelfCompileError {
     /// file): outside the task's key and reads, so callers return `Did::Hole` and never persist it
     /// as a cached `MacroModule` failure.
     StoreError(std::string::String),
+    /// An entry of the `<store>/wasm64-sysroot-v2/` cache is there but cannot be read, decoded
+    /// or published ([`SysrootCacheError`]): outside the task's key, so a hole as `StoreError`.
+    /// An entry that is not there is a miss, never this.
+    SysrootCache(SysrootCacheError),
+    /// A source file of the compiled closure (a checkout file, a fetched or toolchain pack's
+    /// entry) could not be read for a reason other than its absence (blaze-own found.rs
+    /// `Unread`): the compile stops naming it, never reading it as absent (D193 point 5).
+    SourceUnread { module: std::string::String, path: std::string::String, why: std::string::String },
+    /// A digest of a path package's files (the build script's own, or a path dependency's for
+    /// the deps digest) could not be made: the module's key would miss that input (rule 21).
+    FilesDigest { package: std::string::String, dir: std::path::PathBuf, why: std::string::String },
+    /// A module record found for a build script's key could not be read (blaze-proc-macro
+    /// script_unit.rs `ModuleLookupError`, or its `wasm-sha256` file): never compiled again in
+    /// its place.
+    ModuleRecord { package: std::string::String, why: std::string::String },
+    /// A crate's environment could not be made (blaze-scope crate_env.rs `CrateEnv::of`).
+    CrateEnv { krate: std::string::String, why: std::string::String },
+    /// A dependency build script's stored outputs record does not open (blaze-build-script
+    /// outputs.rs `OutputsRef::open`): its `rustc-cfg` atoms are unknown, never taken as none.
+    ScriptOutputs { package: std::string::String, why: std::string::String },
     /// Any non-Tier-2 compilation, resolution, linking, validation, or publication failure.
     Failed(std::string::String),
 }
@@ -632,8 +674,170 @@ impl SelfCompileError {
         matches!(self, SelfCompileError::Tier2Unsupported { .. })
     }
 
+    /// Whether the error is of the store or the disk, outside the task's key and reads: the
+    /// caller answers `Did::Hole` and never keeps it as the module's failure.
     pub(crate) fn is_hole(&self) -> bool {
-        matches!(self, SelfCompileError::StoreError(_))
+        matches!(
+            self,
+            SelfCompileError::StoreError(_)
+                | SelfCompileError::SysrootCache(_)
+                | SelfCompileError::SourceUnread { .. }
+                | SelfCompileError::FilesDigest { .. }
+                | SelfCompileError::ModuleRecord { .. }
+                | SelfCompileError::ScriptOutputs { .. }
+        )
+    }
+}
+
+/// Why an entry of the `<store>/wasm64-sysroot-v2/<dir>/<crate key>/` cache could not be used
+/// or kept: the path and the cause (rule 19). A missing entry folder is a miss and none of these.
+#[derive(Debug)]
+pub(crate) struct SysrootCacheError {
+    pub(crate) path: PathBuf,
+    pub(crate) why: SysrootCacheWhy,
+}
+
+#[derive(Debug)]
+pub(crate) enum SysrootCacheWhy {
+    /// The entry's folder or one of its files could not be read (a file missing from an entry
+    /// that is there is `NotFound` here: entries are published whole, by one rename).
+    Read(std::io::Error),
+    /// The entry's `expansions.bin` is not the table [`encode_expansions_table`] writes.
+    Expansions(ExpansionsRefused),
+    /// The resolve solved a sysroot crate but kept no `what` record for it (`Kept::made`,
+    /// `names` or `items` was not called): nothing whole to publish.
+    Incomplete { what: &'static str },
+    /// The entry could not be written (`what`: the folder or file) or published by its rename.
+    Write { what: &'static str, error: std::io::Error },
+}
+
+impl core::fmt::Display for SysrootCacheError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let path = self.path.display();
+        match &self.why {
+            SysrootCacheWhy::Read(error) => write!(f, "the wasm64 sysroot cache entry `{path}` could not be read: {error} (wasm64_compile.rs `Wasm64SysrootKept::open`; `blaze clean` removes it)"),
+            SysrootCacheWhy::Expansions(why) => write!(f, "the wasm64 sysroot cache entry `{path}`: {why} (`blaze clean` removes it)"),
+            SysrootCacheWhy::Incomplete { what } => write!(f, "the wasm64 sysroot crate for `{path}` was solved with no {what} record kept (wasm64_compile.rs `Wasm64SysrootKept`)"),
+            SysrootCacheWhy::Write { what, error } => write!(f, "the wasm64 sysroot cache entry `{path}`: writing {what}: {error} (wasm64_compile.rs `publish_sysroot_crate`)"),
+        }
+    }
+}
+
+/// Why an `expansions.bin` table does not decode ([`decode_expansions_table`]): the byte it
+/// stops at and what it needed there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpansionsRefused {
+    /// Shorter than its 4-byte count.
+    NoCount { len: usize },
+    /// The entry header at `at` (32-byte call key, two u32 lengths) runs past the end.
+    ShortHeader { at: usize },
+    /// The entry payload at `at` of `need` bytes runs past the end.
+    ShortPayload { at: usize, need: usize },
+    /// The entry text at `at` is not UTF-8.
+    Utf8 { at: usize },
+    /// Bytes after the last of the count's entries.
+    Trailing { at: usize },
+}
+
+impl core::fmt::Display for ExpansionsRefused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ExpansionsRefused::NoCount { len } => write!(f, "its expansions table is {len} bytes, shorter than its count"),
+            ExpansionsRefused::ShortHeader { at } => write!(f, "its expansions table's entry header at byte {at} runs past the end"),
+            ExpansionsRefused::ShortPayload { at, need } => write!(f, "its expansions table's entry at byte {at} needs {need} bytes past the end"),
+            ExpansionsRefused::Utf8 { at } => write!(f, "its expansions table's text at byte {at} is not UTF-8"),
+            ExpansionsRefused::Trailing { at } => write!(f, "its expansions table has bytes after its last entry, from byte {at}"),
+        }
+    }
+}
+
+/// The first read a table-form seam (`SourceTexts::read`, `Load::file`) could only answer
+/// `None` for although it had no answer (`Found::Unknown`): kept, and the compile stops on it
+/// once the asker returns ([`FirstUnread::check`]), so an unread file never passes as an
+/// absent one (D193 point 5, rule 3). The `source` form answers `Unknown` itself.
+struct FirstUnread<'a> {
+    first: RefCell<Option<Unread<'a>>>,
+}
+
+impl<'a> FirstUnread<'a> {
+    fn new() -> Self {
+        Self { first: RefCell::new(None) }
+    }
+
+    /// `found` as the table seam takes it: `Some` for `Known`, `None` for `Absent`, and for
+    /// `Unknown` `None` with the cause kept (the first only).
+    fn table<T>(&self, found: Found<T, Unread<'a>>) -> Option<T> {
+        match found {
+            Found::Known(value) => Some(value),
+            Found::Absent => None,
+            Found::Unknown(unread) => {
+                self.keep(unread);
+                None
+            }
+        }
+    }
+
+    /// Keeps `unread` unless an earlier one is kept.
+    fn keep(&self, unread: Unread<'a>) {
+        let mut first = self.first.borrow_mut();
+        if first.is_none() {
+            *first = Some(unread);
+        }
+    }
+
+    /// The error of the first unread file, if a table seam met one.
+    fn check(&self, module: &str) -> Result<(), SelfCompileError> {
+        match *self.first.borrow() {
+            Some(unread) => Err(SelfCompileError::SourceUnread {
+                module: module.to_owned(),
+                path: unread.path.to_owned(),
+                why: std::format!("{}", unread.why),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A [`Found::Unknown`]'s cause for `path`, its words held in `arena` (an `Unread` borrows).
+fn unread_in<'a>(arena: &'a Arena, path: &str, why: &dyn core::fmt::Display) -> Unread<'a> {
+    let local = arena.local();
+    let path: &'a str = local.alloc_str(path);
+    let words: &'a str = local.alloc_str(&std::format!("{why}"));
+    let why: &'a &'a str = local.alloc(words);
+    Unread { path, why }
+}
+
+/// A file read from disk as a lookup: `Absent` only when it is not there (not found, or a
+/// folder where a file was asked), `Unknown` with the OS's error otherwise.
+fn found_file<'a>(arena: &'a Arena, full: &Path) -> Found<&'a [u8], Unread<'a>> {
+    match std::fs::read(full) {
+        Ok(bytes) => Found::Known(arena.local().alloc_slice_copy(&bytes)),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory | std::io::ErrorKind::NotADirectory) => Found::Absent,
+        Err(error) => Found::Unknown(unread_in(arena, &full.display().to_string(), &error)),
+    }
+}
+
+/// A pack's entry `path` as a lookup: `Absent` when the pack has none, `Unknown` when its
+/// bytes do not decode.
+fn found_entry<'a>(arena: &'a Arena, view: PackView<'a>, path: &str) -> Found<&'a [u8], Unread<'a>> {
+    let Some(entry) = view.find_entry(path) else { return Found::Absent };
+    let local = arena.local();
+    match entry.read_in(&local) {
+        Ok(FileBytes::Borrowed(bytes)) => Found::Known(bytes),
+        Ok(FileBytes::Owned(bytes)) => Found::Known(local.alloc_slice_copy(bytes.as_slice())),
+        Err(refused) => Found::Unknown(unread_in(arena, path, &blaze_text::Shown(&refused))),
+    }
+}
+
+/// Bytes as text as a lookup: text that is not UTF-8 is there, and is `Unknown` as no text.
+fn found_text<'a>(arena: &'a Arena, path: &str, found: Found<&'a [u8], Unread<'a>>) -> Found<&'a str, Unread<'a>> {
+    match found {
+        Found::Known(bytes) => match core::str::from_utf8(bytes) {
+            Ok(text) => Found::Known(text),
+            Err(error) => Found::Unknown(unread_in(arena, path, &error)),
+        },
+        Found::Absent => Found::Absent,
+        Found::Unknown(unread) => Found::Unknown(unread),
     }
 }
 
@@ -654,6 +858,12 @@ impl core::fmt::Display for SelfCompileError {
                 }
             }
             SelfCompileError::StoreError(msg) | SelfCompileError::Failed(msg) => f.write_str(msg),
+            SelfCompileError::SysrootCache(error) => write!(f, "{error}"),
+            SelfCompileError::SourceUnread { module, path, why } => write!(f, "compiling `{module}` to wasm64: `{path}` could not be read ({why}): neither its bytes nor its absence is known"),
+            SelfCompileError::FilesDigest { package, dir, why } => write!(f, "the files digest of path package `{package}` at `{}`: {why} (its module's key needs it, rule 21)", dir.display()),
+            SelfCompileError::ModuleRecord { package, why } => write!(f, "the stored wasm64 build-script module of `{package}`: {why}"),
+            SelfCompileError::CrateEnv { krate, why } => write!(f, "the environment of crate `{krate}` for its wasm64 compile: {why}"),
+            SelfCompileError::ScriptOutputs { package, why } => write!(f, "the stored build-script outputs of `{package}` do not open: {why}"),
         }
     }
 }
@@ -767,19 +977,54 @@ pub(crate) fn compile_build_script(
     )
 }
 
+/// The files digest of path package `pkg_id`: `None` when it is no member or path package of
+/// the checkout (its key row is then its lock pin), an error when its files cannot be listed or
+/// read (the digest would miss them, rule 21).
 fn path_pkg_files_digest(
     checkout: &blaze_proc_macro::script_sandbox::RealRoot,
     members: &[(LockId, &str, blaze_world::PathKind)],
     pkg_id: LockId,
-) -> Option<std::string::String> {
-    let (_, dir, _) = members.iter().find(|(id, _, _)| *id == pkg_id)?;
+) -> Result<Option<std::string::String>, SelfCompileError> {
+    let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == pkg_id) else { return Ok(None) };
     let pkg_dir = if dir.is_empty() {
         checkout.path().to_path_buf()
     } else {
         checkout.path().join(dir)
     };
-    let mut files = blaze_proc_macro::module::package_files(&pkg_dir).ok()?;
-    Some(blaze_proc_macro::module::files_digest(&mut files))
+    match blaze_proc_macro::module::package_files(&pkg_dir) {
+        Ok(mut files) => Ok(Some(blaze_proc_macro::module::files_digest(&mut files))),
+        Err(why) => Err(SelfCompileError::FilesDigest { package: std::format!("{pkg_id:?}"), dir: pkg_dir, why: std::format!("{why}") }),
+    }
+}
+
+/// `script_unit::script_deps_digest` of `script` with each path dependency's files digest
+/// ([`path_pkg_files_digest`]): one that cannot be made stops it, never keyed as unpinned.
+fn deps_digest_of(
+    graph: &UnitGraph<'_>,
+    wasm_graph: Option<&UnitGraph<'_>>,
+    lock: &Lock<'_>,
+    script: UnitId,
+    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
+    members: &[(LockId, &str, blaze_world::PathKind)],
+) -> Result<Option<std::string::String>, SelfCompileError> {
+    let mut failed: Option<SelfCompileError> = None;
+    let digest = script_unit::script_deps_digest(graph, wasm_graph, lock, script, |dep_pkg| match path_pkg_files_digest(checkout, members, dep_pkg) {
+        Ok(digest) => digest,
+        Err(why) => {
+            // The first failure is the one named; the digest made past it is dropped below.
+            if failed.is_none() {
+                failed = Some(why);
+            }
+            None
+        }
+    });
+    if let Some(why) = failed {
+        return Err(why);
+    }
+    digest.map_err(|e| {
+        let name = graph.units.get(script.index()).map_or("<unknown>", |u| u.name.as_str());
+        SelfCompileError::Failed(std::format!("build-script deps digest of {name}: {e}"))
+    })
 }
 
 /// Recursively compiles `script_id` (and any build-script dependencies of its build-dependencies)
@@ -815,19 +1060,14 @@ fn ensure_build_script_unit(
             } else {
                 checkout.path().join(dir)
             };
-            script_unit::script_files_digest(&pkg_dir, unit.root.as_str()).map_err(|e| {
-                SelfCompileError::Failed(std::format!("reading build script files of {}: {e}", unit.name.as_str()))
+            script_unit::script_files_digest(&pkg_dir, unit.root.as_str()).map_err(|e| SelfCompileError::FilesDigest {
+                package: unit.name.as_str().to_owned(),
+                dir: pkg_dir.clone(),
+                why: std::format!("{e}"),
             })
         })
         .transpose()?;
-    let deps_digest = script_unit::script_deps_digest(graph, wasm_graph, lock, script_id, |dep_pkg| {
-        path_pkg_files_digest(checkout, members, dep_pkg)
-    })
-    .map_err(|e| {
-        let mut msg = blaze_own::String::new_in(heap.alloc());
-        let _ = write!(msg, "build-script deps digest of {}: {e}", unit.name.as_str());
-        SelfCompileError::Failed(msg.as_str().into())
-    })?;
+    let deps_digest = deps_digest_of(graph, wasm_graph, lock, script_id, checkout, members)?;
     if let Some(want_deps) = expected_deps
         && deps_digest.as_deref() != Some(want_deps)
     {
@@ -843,16 +1083,24 @@ fn ensure_build_script_unit(
         return Err(SelfCompileError::Failed(msg.as_str().into()));
     }
 
-    // Fast path: already compiled and cached on disk.
-    if let Ok(Some(record_dir)) = script_unit::module_of_files_and_deps(
+    // Fast path: already compiled and cached on disk. No record is a miss; a store that cannot
+    // be looked in, or a record without its digest (records are published whole, by one
+    // rename), is an error naming it, never compiled again in its place.
+    let found = script_unit::module_of_files_and_deps(
         store,
         unit.name.as_str(),
         unit.version.as_str(),
         &feats,
         files_digest.as_deref(),
         deps_digest.as_deref(),
-    ) && let Ok(digest) = std::fs::read_to_string(record_dir.join("wasm-sha256"))
-    {
+    )
+    .map_err(|why| SelfCompileError::ModuleRecord { package: unit.name.as_str().to_owned(), why: std::format!("{why}") })?;
+    if let Some(record_dir) = found {
+        let digest_path = record_dir.join("wasm-sha256");
+        let digest = std::fs::read_to_string(&digest_path).map_err(|why| SelfCompileError::ModuleRecord {
+            package: unit.name.as_str().to_owned(),
+            why: std::format!("`{}` could not be read: {why}", digest_path.display()),
+        })?;
         return Ok(digest.trim().to_owned());
     }
 
@@ -935,8 +1183,28 @@ fn ensure_proc_macro_unit(
         Ok(Some(blaze_proc_macro::module::files_digest(&mut files)))
     }, heap.alloc())
     .map_err(|e| std::format!("identifying proc-macro dep {} {}: {e}", unit.name.as_str(), unit.version.as_str()))?
-    .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?
-    .with_wasm_features(lock, graph, unit.package, |dep_id| path_pkg_files_digest(checkout, members, dep_id), heap.alloc());
+    .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?;
+    // A path dependency whose files digest cannot be made stops the identity (the first named),
+    // never keyed as unpinned (rule 21).
+    let mut digest_failed: Option<SelfCompileError> = None;
+    let identity = identity.with_wasm_features(
+        lock,
+        graph,
+        unit.package,
+        |dep_id| match path_pkg_files_digest(checkout, members, dep_id) {
+            Ok(digest) => digest,
+            Err(why) => {
+                if digest_failed.is_none() {
+                    digest_failed = Some(why);
+                }
+                None
+            }
+        },
+        heap.alloc(),
+    );
+    if let Some(why) = digest_failed {
+        return Err(why);
+    }
 
     let (mod_key, id_text, existing) = identity.with_id(|id| {
         (
@@ -1098,19 +1366,23 @@ struct TcUnit<'a> {
 struct TcPackTexts<'a, 'u> {
     units: &'u [TcUnit<'a>],
     arena: &'a Arena,
+    /// The first entry the table form met unread: checked after the scan.
+    unread: FirstUnread<'a>,
 }
 
 impl<'a> SourceTexts<'a> for TcPackTexts<'a, '_> {
+    /// The table form lib_features.rs asks: an entry that does not decode is `None` here and
+    /// kept in `unread`, so the scan fails naming it.
     fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
-        let u = self.units.get(krate)?;
-        let rel = path.strip_prefix(u.prefix)?;
-        let entry = u.pack.find_entry(rel)?;
-        let local = self.arena.local();
-        let bytes: &'a [u8] = match entry.read_in(&local).ok()? {
-            FileBytes::Borrowed(bytes) => bytes,
-            FileBytes::Owned(bytes) => local.alloc_slice_copy(bytes.as_slice()),
+        self.unread.table(self.source(krate, path))
+    }
+
+    fn source(&self, krate: usize, path: &str) -> Found<&'a str, Unread<'a>> {
+        let Some(u) = self.units.get(krate) else {
+            return Found::Unknown(unread_in(self.arena, path, &std::format_args!("toolchain unit {krate} is not among the {} scanned", self.units.len())));
         };
-        core::str::from_utf8(bytes).ok()
+        let Some(rel) = path.strip_prefix(u.prefix) else { return Found::Absent };
+        found_text(self.arena, path, found_entry(self.arena, u.pack, rel))
     }
 }
 
@@ -1129,7 +1401,21 @@ fn scan_wasm64_feature_rows<'a>(
     use blaze_build_script::probe_ask::{Needs, feature_rows};
     use blaze_scope::lib_features::{LibFeatures, LibFeaturesOpts};
 
-    let texts = TcPackTexts { units: tc_units, arena };
+    let texts = TcPackTexts { units: tc_units, arena, unread: FirstUnread::new() };
+    // The scan's refusal, or an entry the table form met unread (named first: the scan's own
+    // error may be that read's `None`).
+    let refused = |why: &dyn core::fmt::Display, krate: &str| -> blaze_own::AString<'a> {
+        let mut msg = blaze_own::String::new_in(alloc);
+        match *texts.unread.first.borrow() {
+            Some(unread) => {
+                let _ = write!(msg, "scan library features of `{krate}` for {triple}: {unread}");
+            }
+            None => {
+                let _ = write!(msg, "scan library features of `{krate}` for {triple}: {why}");
+            }
+        }
+        msg
+    };
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
     let mut seen: AVec<'a, bool> = OwnVec::new_in(alloc);
     seen.resize(tc_units.len(), false);
@@ -1168,9 +1454,11 @@ fn scan_wasm64_feature_rows<'a>(
             let Some(unit) = tc_units.get(at) else {
                 continue;
             };
-            let staged = texts
-                .read(at, unit.root)
-                .is_some_and(|text| text.contains("staged_api"));
+            let staged = match texts.source(at, unit.root) {
+                Found::Known(text) => text.contains("staged_api"),
+                Found::Absent => false,
+                Found::Unknown(unread) => return Err(refused(&unread, unit.name)),
+            };
             if !staged {
                 continue;
             }
@@ -1182,9 +1470,10 @@ fn scan_wasm64_feature_rows<'a>(
             }
             let cfg = blaze_scope::task::Cfg::from_atoms(atoms.as_slice(), alloc);
             if let Err(why) = features.scan(&texts, at, unit.root, &cfg) {
-                let mut msg = blaze_own::String::new_in(alloc);
-                let _ = write!(msg, "scan library features of `{}` for {triple}: {why}", unit.name);
-                return Err(msg);
+                return Err(refused(&why, unit.name));
+            }
+            if let Some(unread) = *texts.unread.first.borrow() {
+                return Err(refused(&unread, unit.name));
             }
         }
         let listed = features.listed(alloc);
@@ -1282,20 +1571,20 @@ fn run_dep_build_script(
     let files_digest = members
         .iter()
         .find(|(id, _, _)| *id == unit.package)
-        .and_then(|(_, dir, _)| {
+        .map(|(_, dir, _)| {
             let pkg_dir = if dir.is_empty() {
                 checkout.path().to_path_buf()
             } else {
                 checkout.path().join(dir)
             };
-            script_unit::script_files_digest(&pkg_dir, unit.root.as_str()).ok()
-        });
-    let deps_digest = script_unit::script_deps_digest(graph, Some(graph), lock, bs_id, |dep_pkg| {
-        path_pkg_files_digest(checkout, members, dep_pkg)
-    })
-    .map_err(|e| {
-        SelfCompileError::Failed(bstd::mem::format_in!(&frame, "dep build-script deps digest of {}: {e}", unit.name.as_str()).as_str().into())
-    })?;
+            script_unit::script_files_digest(&pkg_dir, unit.root.as_str()).map_err(|e| SelfCompileError::FilesDigest {
+                package: unit.name.as_str().to_owned(),
+                dir: pkg_dir.clone(),
+                why: std::format!("{e}"),
+            })
+        })
+        .transpose()?;
+    let deps_digest = deps_digest_of(graph, Some(graph), lock, bs_id, checkout, members)?;
     let setting = Setting {
         store,
         target: WASM64_TARGET,
@@ -1895,6 +2184,9 @@ fn mark_wasm64_sysroot<'a>(
     keep_tc: &mut [bool],
     alloc: Alloc<'a>,
 ) {
+    // Harmless discards: a u32 id always fits a usize on blaze's 64-bit hosts, and an id past
+    // the toolchain's rows is kept by nobody here and refused by name where a crate depends on
+    // it (`compile_unit_in`: "depends on unkept toolchain unit").
     let mut tc_todo: AVec<'a, usize> = OwnVec::new_in(alloc);
     for id in [sys.core.0, sys.alloc.0, sys.std.0, sys.proc_macro.0] {
         if let Ok(idx) = usize::try_from(id) {
@@ -2150,9 +2442,10 @@ fn compile_unit_in<'a>(
         }
         let feats_slice: &[&str] = feats.into_bump_slice();
 
-        let script_ref: Option<OutputsRef<'_>> = dep_script_bytes.get(&uid).and_then(|bytes| {
-            OutputsRef::open(bytes).ok()
-        });
+        let script_ref: Option<OutputsRef<'_>> = match dep_script_bytes.get(&uid) {
+            Some(bytes) => Some(OutputsRef::open(bytes).map_err(|why| SelfCompileError::ScriptOutputs { package: u.name.as_str().to_owned(), why: std::format!("{why:?}") })?),
+            None => None,
+        };
 
         let mut cfg: OwnVec<(&str, Option<&str>), Bump<'_>> =
             OwnVec::with_capacity_in(base_cfg.len() + feats_slice.len() + 8, bump);
@@ -2227,7 +2520,8 @@ fn compile_unit_in<'a>(
             },
             alloc,
         )
-        .ok();
+        .map_err(|why| SelfCompileError::CrateEnv { krate: u.crate_name.as_str().to_owned(), why: std::format!("{why}") })?;
+        let env = Some(env);
 
         let unit_edition = syntax_edition(u.edition);
         crates.push(CrateInput {
@@ -2279,7 +2573,7 @@ fn compile_unit_in<'a>(
             script: None,
         });
         origins.push(CrateOrigin::Virtual { root: shim_root, text: WASM64_PROC_MACRO_SHIM });
-        envs.push(toolchain_crate_env("blaze_wasm64_pm_shim", "/virtual/shim/", alloc));
+        envs.push(Some(toolchain_crate_env("blaze_wasm64_pm_shim", "/virtual/shim/", alloc)?));
         editions.push(Edition::E2024);
     }
 
@@ -2322,10 +2616,12 @@ fn compile_unit_in<'a>(
             script: None,
         });
         origins.push(CrateOrigin::Toolchain { view: u.pack, prefix: u.prefix });
-        envs.push(toolchain_crate_env(u.name, u.prefix, alloc));
+        envs.push(Some(toolchain_crate_env(u.name, u.prefix, alloc)?));
         editions.push(u.edition);
     }
 
+    // Harmless: a closure of more than u32::MAX crates cannot be held, so the conversion
+    // cannot fail; `None` is only a role the toolchain has no unit for.
     let role_id = |r: Role| {
         tc_units
             .iter()
@@ -2354,27 +2650,34 @@ fn compile_unit_in<'a>(
             proc_keys,
             procs: pm_hook,
             arena,
+            unread: FirstUnread::new(),
         },
         frame,
     ));
-    let par = CompilePar::new();
+    let par = CompilePar::new()?;
     let sysroot_dir = store
         .join("wasm64-sysroot-v2")
         .join(wasm64_sysroot_dir_name(tc_id, producers, alloc).as_str());
-    let mut sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump);
+    let mut sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump).map_err(SelfCompileError::SysrootCache)?;
     let sysroot_guard = if sysroot_kept.has_missing() {
+        // A poisoned lock guards nothing (the `()` it holds has no state a panic could have
+        // torn): the single flight goes on.
         let guard = SYSROOT_INIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump);
+        sysroot_kept = Wasm64SysrootKept::open(&sysroot_dir, tc_base, crates.as_slice(), bump).map_err(SelfCompileError::SysrootCache)?;
         if sysroot_kept.has_missing() { Some(guard) } else { None }
     } else {
         None
     };
     let ready = Ready::serial(core::time::Duration::from_secs(120));
-    let (solved, _) = resolve_kept(crates.as_slice(), sysroot, sources, &par, &ready, &sysroot_kept, bump)
-        .map_err(|(at, e)| {
-            let name = crates.get(at).map_or("<unknown>", |c| c.name);
-            classify_scope_resolve_error(name, &e)
-        })?;
+    let resolved = resolve_kept(crates.as_slice(), sysroot, sources, &par, &ready, &sysroot_kept, bump);
+    // A file the table form met unread first: the resolve's own error (an absent file, say)
+    // may be that read's `None`, so the unread file is the cause named.
+    let root_name = graph.units[root_unit.index()].name.as_str();
+    sources.unread.check(root_name)?;
+    let (solved, _) = resolved.map_err(|(at, e)| {
+        let name = crates.get(at).map_or("<unknown>", |c| c.name);
+        classify_scope_resolve_error(name, &e)
+    })?;
 
     // Extract proc-macro exports in exact `_DECLS` order (including macro-generated
     // `#[proc_macro*]` items such as `derive_more-impl`'s `create_derive!`) if in ProcMacro mode.
@@ -2414,6 +2717,7 @@ fn compile_unit_in<'a>(
         arena,
         expansions: OwnVec::with_capacity_in(crates.len(), alloc),
         origins: OwnVec::with_capacity_in(crates.len(), alloc),
+        unread: FirstUnread::new(),
     };
     for (krate, entry) in solved.iter().enumerate() {
         let tc_pack = (krate >= tc_base).then(|| tc_units[krate - tc_base].pack);
@@ -2442,6 +2746,10 @@ fn compile_unit_in<'a>(
                 for (call, e) in c.expansions.iter() {
                     if let Some(m) = e.made.as_ref() {
                         e_map.insert(*call, m.text);
+                        // `Err`: the expansion has no origins (blaze-scope resolve.rs
+                        // `ExpansionText::origins`; its finding says why where it is filed).
+                        // Kept as no bytes, which `KeptRecords::expansion` serves as `None`
+                        // (not served, filed by name), never as an empty column.
                         let bytes: &'a [u8] = match &m.origins {
                             Ok(b) => bump.alloc_slice_copy(b),
                             Err(_) => &[],
@@ -2454,8 +2762,7 @@ fn compile_unit_in<'a>(
                 {
                     let exp_bytes = encode_expansions_table(&e_map, &o_map);
                     let key_hex_buf = hex_bytes_buf(&crates[krate].key.0.0);
-                    let key_hex = core::str::from_utf8(&key_hex_buf).unwrap_or("");
-                    let _ = publish_sysroot_crate(&sysroot_dir, key_hex, fresh, &exp_bytes);
+                    publish_sysroot_crate(&sysroot_dir, hex_str(&key_hex_buf), fresh, &exp_bytes).map_err(SelfCompileError::SysrootCache)?;
                 }
                 kept.expansions.push(e_map);
                 kept.origins.push(o_map);
@@ -2473,8 +2780,9 @@ fn compile_unit_in<'a>(
                 kept.files.push(blaze_own::BTreeMap::new_in(alloc));
                 let mut e_map = blaze_own::BTreeMap::new_in(alloc);
                 let mut o_map = blaze_own::BTreeMap::new_in(alloc);
-                decode_expansions_table(cached.expansions, &mut e_map, &mut o_map)
-                    .map_err(SelfCompileError::StoreError)?;
+                decode_expansions_table(cached.expansions, &mut e_map, &mut o_map).map_err(|why| {
+                    SelfCompileError::SysrootCache(SysrootCacheError { path: cached.dir.join("expansions.bin"), why: SysrootCacheWhy::Expansions(why) })
+                })?;
                 kept.expansions.push(e_map);
                 kept.origins.push(o_map);
             }
@@ -2542,6 +2850,11 @@ fn compile_unit_in<'a>(
         heap.alloc(),
     )
     .map_err(|err| {
+        // A file or origins the table seams met unread is the cause named first (the emit's
+        // own error may be that read's `None`).
+        if let Err(unread) = sources.unread.check(module_name).and_then(|()| load.unread.check(module_name)) {
+            return unread;
+        }
         if let Some(Solved::Solved(scope)) = solved.first()
             && !scope.names.notes.is_empty()
         {
@@ -2556,6 +2869,8 @@ fn compile_unit_in<'a>(
         }
         err
     })?;
+    sources.unread.check(module_name)?;
+    load.unread.check(module_name)?;
     Ok(CompiledWasm64 { wasm, macros: exported_macros })
 }
 
@@ -2735,14 +3050,20 @@ fn publish_staged_module(
     }
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage = stage_root.join(std::format!("{key}.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage);
-    let stage = ensure_module_dir(stage)?;
+    // The stage's name is this process's and this call's own (pid, sequence): nothing else
+    // writes it, so a fresh folder is made and one there already is refused.
+    let stage = match std::fs::create_dir(&stage) {
+        Ok(()) => stage,
+        Err(source) => return Err(PublishModuleError { op: PublishModuleOp::CreateDir(stage), source }),
+    };
     for &(name, bytes) in files {
         std::fs::write(stage.join(name), bytes)
             .map_err(|source| PublishModuleError { op: PublishModuleOp::WriteFile(name), source })?;
     }
     if let Err(source) = std::fs::rename(&stage, &final_dir) {
         let published = final_dir.join("wasm-sha256").is_file();
+        // Harmless discard: the stage is this call's own and named by no record; one left by
+        // a failed removal is garbage no reader opens. The outcome is `published`.
         let _ = std::fs::remove_dir_all(&stage);
         if published {
             return Ok(());
@@ -2817,6 +3138,8 @@ fn publish_proc_macro_module(
 }
 
 struct CachedSysrootCrate<'a> {
+    /// The entry's folder: what an error about its bytes names.
+    dir: PathBuf,
     exports: &'a [u8],
     inner: &'a [u8],
     read: &'a [u8],
@@ -2846,34 +3169,50 @@ struct Wasm64SysrootKept<'a> {
 }
 
 impl<'a> Wasm64SysrootKept<'a> {
-    fn open(sysroot_dir: &Path, tc_base: usize, crates: &[CrateInput<'_>], bump: Bump<'a>) -> Self {
+    /// The cache's entry of each sysroot crate (`krate >= tc_base`): `None` (a miss) when its
+    /// folder is not there; an error naming the path when the folder is there and a file of
+    /// it cannot be read (entries are published whole by one rename, so a file missing from one
+    /// is damage, never a miss), or its folder cannot be looked at. The records' own bytes are
+    /// checked where they are read (`resolve_kept`'s read-list check, `decode_expansions_table`).
+    fn open(sysroot_dir: &Path, tc_base: usize, crates: &[CrateInput<'_>], bump: Bump<'a>) -> Result<Self, SysrootCacheError> {
         let mut loaded = std::vec::Vec::with_capacity(crates.len());
         for (krate, input) in crates.iter().enumerate() {
             if krate < tc_base {
                 loaded.push(None);
                 continue;
             }
-            let key_hex_buf = hex_bytes_buf(&input.key.0.0);
-            let dir = sysroot_dir.join(core::str::from_utf8(&key_hex_buf).unwrap_or(""));
-            let rec = (|| -> Option<CachedSysrootCrate<'a>> {
-                let exports = std::fs::read(dir.join("exports.bin")).ok()?;
-                let inner = std::fs::read(dir.join("inner.bin")).ok()?;
-                let read = std::fs::read(dir.join("read.bin")).ok()?;
-                let names = std::fs::read(dir.join("names.bin")).ok()?;
-                let items = std::fs::read(dir.join("items.bin")).ok()?;
-                let expansions = std::fs::read(dir.join("expansions.bin")).ok()?;
-                Some(CachedSysrootCrate {
-                    exports: aligned(&exports, bump),
-                    inner: aligned(&inner, bump),
-                    read: aligned(&read, bump),
-                    names: aligned(&names, bump),
-                    items: aligned(&items, bump),
-                    expansions: bump.alloc_slice_copy(&expansions),
-                })
-            })();
-            loaded.push(rec);
+            loaded.push(Self::open_entry(sysroot_dir.join(hex_str(&hex_bytes_buf(&input.key.0.0))), bump)?);
         }
-        Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) }
+        Ok(Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) })
+    }
+
+    /// One entry, the folder `dir`: `Ok(None)` (a miss) when it is not there, its six records
+    /// when it is, an error naming the path otherwise (a file of it missing included).
+    fn open_entry(dir: PathBuf, bump: Bump<'a>) -> Result<Option<CachedSysrootCrate<'a>>, SysrootCacheError> {
+        match std::fs::metadata(&dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(SysrootCacheError { path: dir, why: SysrootCacheWhy::Read(error) }),
+        }
+        let read_file = |name: &str| -> Result<std::vec::Vec<u8>, SysrootCacheError> {
+            let path = dir.join(name);
+            std::fs::read(&path).map_err(|error| SysrootCacheError { path, why: SysrootCacheWhy::Read(error) })
+        };
+        let exports = read_file("exports.bin")?;
+        let inner = read_file("inner.bin")?;
+        let read = read_file("read.bin")?;
+        let names = read_file("names.bin")?;
+        let items = read_file("items.bin")?;
+        let expansions = read_file("expansions.bin")?;
+        Ok(Some(CachedSysrootCrate {
+            exports: aligned(&exports, bump),
+            inner: aligned(&inner, bump),
+            read: aligned(&read, bump),
+            names: aligned(&names, bump),
+            items: aligned(&items, bump),
+            expansions: bump.alloc_slice_copy(&expansions),
+            dir,
+        }))
     }
 
     fn has_missing(&self) -> bool {
@@ -2953,6 +3292,12 @@ fn classify_scope_resolve_error(
     }
 }
 
+/// The text of [`hex_bytes_buf`]'s digits. Harmless default: every byte is one of `HEX`'s
+/// sixteen ASCII digits, so the UTF-8 check cannot fail and the `""` is never reached.
+fn hex_str(buf: &[u8; 64]) -> &str {
+    core::str::from_utf8(buf).unwrap_or("")
+}
+
 fn hex_bytes_buf(bytes: &[u8; 32]) -> [u8; 64] {
     const HEX: [u8; 16] = *b"0123456789abcdef";
     let mut out = [0u8; 64];
@@ -2987,33 +3332,48 @@ fn decode_expansions_table<'a>(
     bytes: &'a [u8],
     expansions: &mut blaze_own::BTreeMap<LibKey, &'a str, Alloc<'a>>,
     origins: &mut blaze_own::BTreeMap<LibKey, &'a [u8], Alloc<'a>>,
-) -> Result<(), std::string::String> {
+) -> Result<(), ExpansionsRefused> {
+    // A u32 read at `at` as a length. Harmless widening: blaze runs on 64-bit hosts only
+    // (macOS/Linux arm64), where every u32 fits a usize; `usize::MAX` then fails the bounds
+    // check below, never reads as a short length.
+    let len_at = |at: usize| -> usize {
+        usize::try_from(u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])).unwrap_or(usize::MAX)
+    };
     if bytes.len() < 4 {
-        return Err(std::string::String::from("truncated wasm64 sysroot expansions table"));
+        return Err(ExpansionsRefused::NoCount { len: bytes.len() });
     }
-    let count = usize::try_from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).unwrap_or(0);
+    let count = len_at(0);
     let mut at = 4usize;
     for _ in 0..count {
-        if at + 40 > bytes.len() {
-            return Err(std::string::String::from("truncated wasm64 sysroot expansion entry header"));
+        if bytes.len() - at < 40 {
+            return Err(ExpansionsRefused::ShortHeader { at });
         }
         let mut id = [0u8; 32];
         id.copy_from_slice(&bytes[at..at + 32]);
         let key = LibKey(ContentId(id));
-        let tlen = usize::try_from(u32::from_le_bytes([bytes[at + 32], bytes[at + 33], bytes[at + 34], bytes[at + 35]])).unwrap_or(0);
-        let olen = usize::try_from(u32::from_le_bytes([bytes[at + 36], bytes[at + 37], bytes[at + 38], bytes[at + 39]])).unwrap_or(0);
+        let tlen = len_at(at + 32);
+        let olen = len_at(at + 36);
+        let header = at;
         at += 40;
-        if at + tlen + olen > bytes.len() {
-            return Err(std::string::String::from("truncated wasm64 sysroot expansion entry payload"));
+        let need = tlen.saturating_add(olen);
+        if bytes.len() - at < need {
+            return Err(ExpansionsRefused::ShortPayload { at: header, need });
         }
-        let text = core::str::from_utf8(&bytes[at..at + tlen])
-            .map_err(|_| std::string::String::from("non-utf8 wasm64 sysroot expansion text"))?;
-        let orig = &bytes[at + tlen..at + tlen + olen];
-        at += tlen + olen;
+        let text = core::str::from_utf8(&bytes[at..at + tlen]).map_err(|_| ExpansionsRefused::Utf8 { at })?;
+        let orig = &bytes[at + tlen..at + need];
+        at += need;
         expansions.insert(key, text);
         origins.insert(key, orig);
     }
+    if at != bytes.len() {
+        return Err(ExpansionsRefused::Trailing { at });
+    }
     Ok(())
+}
+
+/// The error of writing `what` at `path` of the sysroot cache, as an `io::Error`'s map.
+fn sysroot_write_err(path: &Path, what: &'static str) -> impl FnOnce(std::io::Error) -> SysrootCacheError + '_ {
+    move |error| SysrootCacheError { path: path.to_path_buf(), why: SysrootCacheWhy::Write { what, error } }
 }
 
 fn publish_sysroot_crate(
@@ -3021,38 +3381,54 @@ fn publish_sysroot_crate(
     key_hex: &str,
     fresh: &FreshSysrootCrate,
     expansions: &[u8],
-) -> Result<(), std::string::String> {
-    if fresh.exports.is_empty() || fresh.names.is_empty() || fresh.items.is_empty() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(sysroot_dir)
-        .map_err(|e| std::format!("create {}: {e}", sysroot_dir.display()))?;
-    let stage_root = sysroot_dir.parent().unwrap_or(sysroot_dir).join(".stage");
-    std::fs::create_dir_all(&stage_root)
-        .map_err(|e| std::format!("create {}: {e}", stage_root.display()))?;
+) -> Result<(), SysrootCacheError> {
     let final_dir = sysroot_dir.join(key_hex);
-    if final_dir.join("expansions.bin").is_file() {
-        return Ok(());
+    // Each of the three is kept by the resolve of a solved crate (`Kept::made`, `names`,
+    // `items`; `keeps_names`/`keeps_items` are true): one empty is a solve that kept nothing
+    // whole, refused by name, never published in part nor quietly left unpublished.
+    for (what, bytes) in [("exports", &fresh.exports), ("names", &fresh.names), ("items", &fresh.items)] {
+        if bytes.is_empty() {
+            return Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Incomplete { what } });
+        }
     }
+    let write_err = sysroot_write_err;
+    std::fs::create_dir_all(sysroot_dir).map_err(write_err(sysroot_dir, "the cache folder"))?;
+    let stage_root = match sysroot_dir.parent() {
+        Some(parent) => parent.join(".stage"),
+        None => sysroot_dir.join(".stage"),
+    };
+    std::fs::create_dir_all(&stage_root).map_err(write_err(&stage_root, "the staging folder"))?;
+    match std::fs::metadata(final_dir.join("expansions.bin")) {
+        // Published already (by an earlier compile, or another process's): written once.
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Read(error) }),
+    }
+    // The stage's name is this process's and this call's own (pid, sequence): nothing else
+    // writes it, so a fresh one is made, and one there already is refused by `create_dir`.
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage = stage_root.join(std::format!("{key_hex}.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage)
-        .map_err(|e| std::format!("create {}: {e}", stage.display()))?;
-    std::fs::write(stage.join("exports.bin"), &fresh.exports)
-        .map_err(|e| std::format!("write exports.bin: {e}"))?;
-    std::fs::write(stage.join("inner.bin"), &fresh.inner)
-        .map_err(|e| std::format!("write inner.bin: {e}"))?;
-    std::fs::write(stage.join("read.bin"), &fresh.read)
-        .map_err(|e| std::format!("write read.bin: {e}"))?;
-    std::fs::write(stage.join("names.bin"), &fresh.names)
-        .map_err(|e| std::format!("write names.bin: {e}"))?;
-    std::fs::write(stage.join("items.bin"), &fresh.items)
-        .map_err(|e| std::format!("write items.bin: {e}"))?;
-    std::fs::write(stage.join("expansions.bin"), expansions)
-        .map_err(|e| std::format!("write expansions.bin: {e}"))?;
-    if std::fs::rename(&stage, &final_dir).is_err() {
+    std::fs::create_dir(&stage).map_err(write_err(&stage, "the stage"))?;
+    for (name, bytes) in [
+        ("exports.bin", fresh.exports.as_slice()),
+        ("inner.bin", fresh.inner.as_slice()),
+        ("read.bin", fresh.read.as_slice()),
+        ("names.bin", fresh.names.as_slice()),
+        ("items.bin", fresh.items.as_slice()),
+        ("expansions.bin", expansions),
+    ] {
+        std::fs::write(stage.join(name), bytes).map_err(write_err(&stage, name))?;
+    }
+    if let Err(error) = std::fs::rename(&stage, &final_dir) {
+        // Lost the race to another writer of the same entry (the rename onto its full folder
+        // fails): its entry is the same bytes (content-addressed), so it stands. Otherwise the
+        // publish failed. Harmless discard: the stage is this call's own and named by no
+        // entry; a stage left behind by a failed removal is garbage no reader opens.
         let _ = std::fs::remove_dir_all(&stage);
+        return match std::fs::metadata(final_dir.join("expansions.bin")) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Write { what: "the entry's rename", error } }),
+        };
     }
     Ok(())
 }
@@ -3826,5 +4202,70 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             Ok(None),
             "STD_ENV_ARCH must be unset (Ok(None)) so BodyHost/Host falls back to target_arch"
         );
+    }
+
+    /// The `<store>/wasm64-sysroot-v2/` cache (rule 3): an entry that is not there is a miss;
+    /// one whose file is missing, or whose expansions table is damaged, is the typed error
+    /// naming its path, never a miss that compiles the crate again in its place. CONTROL: the
+    /// whole entry, as `publish_sysroot_crate` writes it, opens and its table decodes.
+    #[test]
+    fn a_damaged_sysroot_cache_entry_is_an_error_and_a_missing_one_a_miss() {
+        let tmp = std::env::temp_dir().join(std::format!("blaze-wasm64-sysroot-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sysroot_dir = tmp.join("wasm64-sysroot-v2").join("dir");
+        let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = erased.handle();
+
+        // Missing: a miss.
+        let missing = Wasm64SysrootKept::open_entry(sysroot_dir.join("absent"), bump).expect("a missing entry is no error");
+        assert!(missing.is_none(), "a missing entry is a miss");
+
+        // CONTROL: a whole entry opens, and its expansions table decodes.
+        let mut e_map = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_map = blaze_own::BTreeMap::new_in(alloc);
+        e_map.insert(LibKey(ContentId([7; 32])), "fn x() {}");
+        o_map.insert(LibKey(ContentId([7; 32])), &b"or"[..]);
+        let table = encode_expansions_table(&e_map, &o_map);
+        let fresh = FreshSysrootCrate { exports: std::vec![1], inner: std::vec![2], read: std::vec![3], names: std::vec![4], items: std::vec![5] };
+        publish_sysroot_crate(&sysroot_dir, "whole", &fresh, &table).expect("publish");
+        let whole = Wasm64SysrootKept::open_entry(sysroot_dir.join("whole"), bump).expect("a whole entry opens").expect("present");
+        let mut e_back = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_back = blaze_own::BTreeMap::new_in(alloc);
+        decode_expansions_table(whole.expansions, &mut e_back, &mut o_back).expect("the table decodes");
+        assert_eq!(e_back.get(&LibKey(ContentId([7; 32]))).copied(), Some("fn x() {}"));
+
+        // A file missing from an entry that is there: the typed error naming that file.
+        publish_sysroot_crate(&sysroot_dir, "torn", &fresh, &table).expect("publish");
+        std::fs::remove_file(sysroot_dir.join("torn").join("read.bin")).expect("tear the entry");
+        match Wasm64SysrootKept::open_entry(sysroot_dir.join("torn"), bump) {
+            Err(SysrootCacheError { path, why: SysrootCacheWhy::Read(error) }) => {
+                assert_eq!(path, sysroot_dir.join("torn").join("read.bin"), "the error names the missing file");
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+            Err(other) => panic!("a torn entry: expected the read error, got {other}"),
+            Ok(found) => panic!("a torn entry read as {}", if found.is_some() { "a hit" } else { "a miss" }),
+        }
+
+        // A damaged expansions table: the typed refusal at its byte.
+        let mut cut = table.clone();
+        cut.truncate(cut.len() - 1);
+        let mut e_cut = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_cut = blaze_own::BTreeMap::new_in(alloc);
+        assert_eq!(decode_expansions_table(&cut, &mut e_cut, &mut o_cut), Err(ExpansionsRefused::ShortPayload { at: 4, need: 11 }));
+        let mut long = table.clone();
+        long.push(0);
+        let mut e_long = blaze_own::BTreeMap::new_in(alloc);
+        let mut o_long = blaze_own::BTreeMap::new_in(alloc);
+        assert_eq!(decode_expansions_table(&long, &mut e_long, &mut o_long), Err(ExpansionsRefused::Trailing { at: table.len() }));
+
+        // An incomplete solve is refused by name, never left unpublished in silence.
+        let empty = FreshSysrootCrate { exports: std::vec![1], items: std::vec![5], ..FreshSysrootCrate::default() };
+        match publish_sysroot_crate(&sysroot_dir, "incomplete", &empty, &table) {
+            Err(SysrootCacheError { why: SysrootCacheWhy::Incomplete { what: "names" }, .. }) => {}
+            other => panic!("an incomplete solve: expected Incomplete names, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
