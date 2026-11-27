@@ -564,7 +564,7 @@ impl FetchIo for Io<'_> {
 
 /// What a blaze-http error is to the machine: only no connection, a broken one and no answer
 /// in time are transient.
-fn failure(kind: &Kind) -> NetFailure {
+fn failure(kind: &Kind<'_>) -> NetFailure {
     match kind {
         Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
         Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,

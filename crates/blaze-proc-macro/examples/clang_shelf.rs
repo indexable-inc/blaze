@@ -12,7 +12,7 @@ use std::{process::ExitCode, time::Duration};
 
 use blaze_build_script::toolchain::clang_pin;
 use blaze_pins::{CLANG_JSON, CLANG_PATH};
-use blaze_http::{Event, Method, Request, driver::Handle};
+use blaze_http::{ConfigOpts, Event, Method, Request, driver::Handle};
 use blaze_proc_macro::record::native_world;
 use bstd::{fs::Durable, mem::TASK_FRAME, path::Path as BPath};
 
@@ -50,11 +50,20 @@ fn main() -> ExitCode {
     let done = BPath::new(&done_name).expect("a relative path");
     let file = root.create(&cx(), &part).unwrap_or_else(|error| panic!("{shelf}/{part_name}: {error}"));
 
-    let tls = blaze_http::roots::system(blaze_http::roots::Places { cert_file: None, cert_dir: None })
+    // The program's entry hands out the process's heap (a plain `fn main`, `Heap::process`'s one
+    // caller here): the roots as read on it, and the client, which crosses to its driver's
+    // thread, with its requests and answers on its shared handle.
+    let heap = blaze_own::Heap::process();
+    let tls = blaze_http::roots::system(blaze_http::roots::Places { cert_file: None, cert_dir: None }, heap.alloc())
         .unwrap_or_else(|error| panic!("the machine's TLS roots: {error}"));
-    let client = blaze_http::Client::new(blaze_http::Config::new(tls, "blaze-clang-shelf", Duration::from_secs(60)));
+    let client = blaze_http::Client::new(blaze_http::Config::new(ConfigOpts {
+        tls,
+        user_agent: "blaze-clang-shelf",
+        timeout: Duration::from_secs(60),
+        alloc: heap.shared(),
+    }));
     let handle = Handle::spawn(client, 1).unwrap_or_else(|error| panic!("blaze-http's driver: {error}"));
-    let mut request = Request::get(url.clone());
+    let mut request = Request::get(&url, heap.shared());
     request.method = Method::Get;
     request.gzip = false;
     request.most = pin.size;
