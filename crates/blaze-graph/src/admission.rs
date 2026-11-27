@@ -14,12 +14,10 @@
 #![forbid(unsafe_code)]
 
 use blaze_mem::Tag;
-use serde::{Deserialize, Serialize};
 
 /// A kind of task whose tasks are alike in what they hold: a query kind's number
 /// (the numbering of the deleted blaze-query), or one of the plane's own (a link, a test run).
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskKind(pub u32);
 
 /// The daemon's own task kinds, past every query kind (a `u16`) but the load's.
