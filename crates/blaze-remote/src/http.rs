@@ -204,22 +204,22 @@ fn header<'h, H: AsRef<str>>(headers: &'h [(H, H)], name: &str) -> Option<&'h st
 }
 
 /// The reply to an answer of `status` with `headers` and `body`, read as `want`, for `object`,
-/// in `alloc`.
-pub fn reply<'a, H: AsRef<str>>(object: &str, want: Want, status: u16, headers: &[(H, H)], body: &[u8], alloc: Alloc<'a>) -> Reply<'a> {
+/// in `alloc`. The body is taken whole: a read's reply holds it as it came, never copied.
+pub fn reply<'a, H: AsRef<str>>(object: &str, want: Want, status: u16, headers: &[(H, H)], body: Vec<u8, Alloc<'a>>, alloc: Alloc<'a>) -> Reply<'a> {
     let etag = header(headers, "etag").unwrap_or("");
     match (want, status) {
         (_, 404) => Reply::Missing,
         (Want::Put | Want::Finish, 412) => Reply::Precondition,
-        (Want::Get { ranged: false }, 200) | (Want::Get { ranged: true }, 206) => Reply::Got { bytes: Vec::from_slice_in(body, alloc), etag: String::from_str_in(etag, alloc) },
+        (Want::Get { ranged: false }, 200) | (Want::Get { ranged: true }, 206) => Reply::Got { bytes: body, etag: String::from_str_in(etag, alloc) },
         (Want::Get { ranged: true }, 200) => Reply::Failed { why: format_in!(alloc, "{object}: a ranged read answered with the whole object") },
         (Want::Head, 200) => match header(headers, "content-length").and_then(|it| it.parse().ok()) {
             Some(len) => Reply::Exists { len },
             None => Reply::Failed { why: format_in!(alloc, "{object}: an answer to HEAD with no length") },
         },
         (Want::Put | Want::Part, 200) if !etag.is_empty() => Reply::Done { etag: String::from_str_in(etag, alloc) },
-        (Want::Finish, 200) if !s3::is_error(body) => Reply::Done { etag: String::from_str_in(etag, alloc) },
+        (Want::Finish, 200) if !s3::is_error(&body) =>Reply::Done { etag: String::from_str_in(etag, alloc) },
         (Want::Finish, 200) => Reply::Failed { why: format_in!(alloc, "{object}: completing the upload answered an error") },
-        (Want::Begin, 200) => match s3::upload_id(body, alloc) {
+        (Want::Begin, 200) => match s3::upload_id(&body, alloc) {
             Some(upload) => Reply::Begun { upload },
             None => Reply::Failed { why: format_in!(alloc, "{object}: starting an upload answered no upload id") },
         },
@@ -227,10 +227,11 @@ pub fn reply<'a, H: AsRef<str>>(object: &str, want: Want, status: u16, headers: 
     }
 }
 
-/// The reply to one ask's [`Fetched`], for `object` read as `want`, in `alloc`.
+/// The reply to one ask's [`Fetched`], for `object` read as `want`, in `alloc`: the body
+/// copied once, out of the client's shared allocator into the machines' own.
 fn fetched<'a>(object: &str, want: Want, fetched: &Fetched<'_>, alloc: Alloc<'a>) -> Reply<'a> {
     match fetched {
-        Fetched::Answered { status, headers, body, .. } => reply(object, want, *status, headers, body, alloc),
+        Fetched::Answered { status, headers, body, .. } => reply(object, want, *status, headers, Vec::from_slice_in(body, alloc), alloc),
         // The error's text is its kind: never its address or headers.
         Fetched::Failed(error) => Reply::Failed { why: format_in!(alloc, "{object}: {error}") },
         Fetched::TimedOut => Reply::TimedOut,
