@@ -20,6 +20,8 @@ doctest = false
 # An event's `data:` line (standard, padded) and a page's key (URL-safe, unpadded).
 blaze-base64.workspace = true
 blaze-cbor.workspace = true
+# A socket's name and a pairing ticket in the URL: hex's one home.
+blaze-hex.workspace = true
 # The recording's numbers (pack.rs): LEB128's one home, shortest form on read.
 blaze-leb128.workspace = true
 blaze-own.workspace = true

@@ -409,20 +409,3 @@ pub fn event_id(text: &str) -> Option<(u64, u64)> {
     Some((decimal(epoch)?, decimal(seq)?))
 }
 
-/// Bytes in lowercase hex, two characters a byte, from `text`.
-pub fn hex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let text = text.as_bytes();
-    if text.len() != 2 * N {
-        return None;
-    }
-    let digit = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; N];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = (digit(text[2 * i])? << 4) | digit(text[2 * i + 1])?;
-    }
-    Some(out)
-}
