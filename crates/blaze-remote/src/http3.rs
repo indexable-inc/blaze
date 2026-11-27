@@ -339,7 +339,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                     headers[fields] = ("content-length", length.as_str());
                     fields += 1;
                 }
-                reply(&object, want, head.status, &headers[..fields], &body, self.alloc)
+                reply(&object, want, head.status, &headers[..fields], body, self.alloc)
             }
             RequestEnd::TimedOut => Reply::TimedOut,
             RequestEnd::NotStarted { why } => Reply::Failed { why: self.quic_failed(&object, &why) },
