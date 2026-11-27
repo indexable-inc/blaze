@@ -34,13 +34,23 @@ fails to compile there, naming the next type to convert.
 Evaluation order and hoisting: see the module doc of toshow/chain.rs.
 "#;
 
+#[path = "toshow/chain.rs"]
 mod chain;
+#[path = "toshow/grep.rs"]
 mod grep;
+#[path = "toshow/impls.rs"]
 mod impls;
+#[path = "toshow/scan.rs"]
 mod scan;
+#[path = "toshow/selftest.rs"]
+mod selftest;
+#[path = "toshow/sites.rs"]
 mod sites;
+#[path = "toshow/spec.rs"]
 mod spec;
+#[path = "toshow/toks.rs"]
 mod toks;
+#[path = "toshow/wall.rs"]
 mod wall;
 
 use std::{
@@ -161,8 +171,6 @@ pub struct Work {
     pub reaching: BTreeSet<String>,
     /// Placeholders with a width or a precision on a value the text does not pin strongly.
     pub width_users: usize,
-    /// `{:#?}` placeholders and `dbg!` calls.
-    pub pretty_users: usize,
     /// The crate's: why no `#[derive(Debug)]` of it may go, if one of its uses is there.
     pub derive_block: Option<&'static str>,
     /// The crate's: every word in the bodies of types deriving `Debug` and of `Debug` impls.
@@ -274,12 +282,7 @@ fn read_work(root: &Path, crate_files: &[(String, String)]) -> Result<Work, Tool
             }
         }
         for &(open, close) in &scan.trees {
-            if open >= 2 && src.word(open - 2, "dbg") {
-                work.pretty_users += 1;
-            }
-            let (w, p) = width_and_pretty(src, open, close);
-            work.width_users += w;
-            work.pretty_users += p;
+            work.width_users += width_users_in(src, open, close);
         }
     }
     // Reflection reaches a hand-written `Debug` through every type holding one.
@@ -350,12 +353,11 @@ fn words(src: &Src<'_>, a: usize, b: usize) -> BTreeSet<String> {
 }
 
 /// In one macro's tokens: placeholders with a width or precision on an argument the text
-/// does not pin strongly, and `{:#?}` placeholders. Every string literal is read as a format
-/// string, so both can only count too many.
-fn width_and_pretty(src: &Src<'_>, open: usize, close: usize) -> (usize, usize) {
+/// does not pin strongly. Every string literal is read as a format string, so this can only
+/// count too many.
+fn width_users_in(src: &Src<'_>, open: usize, close: usize) -> usize {
     let parts = src.split_commas(open + 1, close);
     let mut w = 0;
-    let mut p = 0;
     for (k, &(a, b)) in parts.iter().enumerate() {
         if b != a + 1 || src.kind(a).and_then(str_kind).is_none() {
             continue;
@@ -365,9 +367,6 @@ fn width_and_pretty(src: &Src<'_>, open: usize, close: usize) -> (usize, usize) 
         let mut next = 0;
         for piece in &pieces {
             let Piece::Arg { arg, spec, .. } = piece else { continue };
-            if spec.alt && spec.ty == Trait::Debug {
-                p += 1;
-            }
             let at = match arg {
                 ArgRef::Next => {
                     next += 1;
@@ -385,7 +384,7 @@ fn width_and_pretty(src: &Src<'_>, open: usize, close: usize) -> (usize, usize) 
             }
         }
     }
-    (w, p)
+    w
 }
 
 /// The run's result.
@@ -578,5 +577,3 @@ fn main() {
         }
     }
 }
-
-mod selftest;
