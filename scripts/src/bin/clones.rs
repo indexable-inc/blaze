@@ -103,7 +103,7 @@ use std::{
 };
 
 use blaze_script::{
-    Map, TempDir, Value, fail,
+    Map, Put, TempDir, Value, fail,
     finding::{self, Finding},
     input::{self, Fields, Input, InputError},
     json,
@@ -576,18 +576,18 @@ fn summary(counts: &BTreeMap<String, Vec<Site>>) -> String {
 
 /// The calls of `sites` by kind, and with `sources`, by what gave the kind, as a JSON object,
 /// `calls` first.
-fn tally(sites: &[Site], sources: bool) -> Map<String, Value> {
-    let mut out = Map::new();
-    out.insert("calls".to_owned(), Value::from(sites.len()));
+fn tally(sites: &[Site], sources: bool) -> Map {
+    let mut out = json::map();
+    out.put("calls", json::of(&sites.len()));
     for kind in Kind::ALL {
-        out.insert(kind.name().to_owned(), Value::from(sites.iter().filter(|it| it.what.kind == kind).count()));
+        out.put(kind.name(), json::of(&sites.iter().filter(|it| it.what.kind == kind).count()));
     }
     if sources {
-        let mut by = Map::new();
+        let mut by = json::map();
         for source in Source::ALL {
-            by.insert(source.name().to_owned(), Value::from(sites.iter().filter(|it| it.what.source == source).count()));
+            by.put(source.name(), json::of(&sites.iter().filter(|it| it.what.source == source).count()));
         }
-        out.insert("sources".to_owned(), Value::Object(by));
+        out.put("sources", Value::Map(by));
     }
     out
 }
@@ -597,27 +597,24 @@ fn tally(sites: &[Site], sources: bool) -> Map<String, Value> {
 fn report(counts: &BTreeMap<String, Vec<Site>>, with_sites: bool) -> Value {
     let all: Vec<Site> = counts.values().flatten().cloned().collect();
     let mut out = tally(&all, true);
-    let mut crates = Map::new();
+    let mut crates = json::map();
     for (krate, sites) in counts {
-        crates.insert(krate.clone(), Value::Object(tally(sites, false)));
+        crates.put(krate, Value::Map(tally(sites, false)));
     }
-    out.insert("crates".to_owned(), Value::Object(crates));
+    out.put("crates", Value::Map(crates));
     if with_sites {
-        let sites = all
-            .iter()
-            .map(|it| {
-                let mut site = Map::new();
-                site.insert("path".to_owned(), Value::from(it.path.clone()));
-                site.insert("line".to_owned(), Value::from(it.line));
-                site.insert("kind".to_owned(), Value::from(it.what.kind.name()));
-                site.insert("source".to_owned(), Value::from(it.what.source.name()));
-                site.insert("why".to_owned(), it.what.why.clone().map_or(Value::Null, Value::from));
-                Value::Object(site)
+        let sites = json::list(all.iter().map(|it| {
+            json!({
+                "path": it.path,
+                "line": it.line,
+                "kind": it.what.kind.name(),
+                "source": it.what.source.name(),
+                "why": it.what.why,
             })
-            .collect();
-        out.insert("sites".to_owned(), Value::Array(sites));
+        }));
+        out.put("sites", sites);
     }
-    Value::Object(out)
+    Value::Map(out)
 }
 
 fn main_with(tests: &Tests, it: &Args) {
@@ -642,8 +639,7 @@ fn main_with(tests: &Tests, it: &Args) {
         return;
     }
     if it.command == "classify" {
-        let shown = json::to_string_pretty(&report(&counts, it.sites)).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        println!("{shown}");
+        println!("{}", json::to_string_pretty(&report(&counts, it.sites)));
         return;
     }
     let text = ratchet::render(HEADER, &counts, &[]);
@@ -857,10 +853,29 @@ fn selftest(tests: &Tests) {
             && at(&["crates", "a", "calls"]) == Some(13)
             && at(&["crates", "b/c", "unknown"]) == Some(1)
             && said.get("sites").is_none(),
-        &format!("the report: {said}"),
+        &format!("the report: {}", json::to_string(&said)),
     );
     let listed = report(&counts, true);
-    expect(listed.get("sites").and_then(Value::as_array).is_some_and(|it| it.len() == 14), "the report with its sites");
+    expect(listed.get("sites").and_then(Value::as_list).is_some_and(|it| it.len() == 14), "the report with its sites");
+    // The bytes `classify` prints, of one crate with one call: the two-space pretty form, as it was.
+    let site = Site {
+        path: "crates/x/src/lib.rs".to_owned(),
+        line: 3,
+        what: Classified { kind: Kind::Deep, source: Source::Comment, why: Some("a \"copy\"".to_owned()) },
+    };
+    let printed = json::to_string_pretty(&report(&BTreeMap::from([("x".to_owned(), vec![site])]), true));
+    let want = "{\n  \"calls\": 1,\n  \"handle\": 0,\n  \"error-path\": 0,\n  \"deep\": 1,\n  \"unknown\": 0,\n  \"sources\": {\n    \
+                \"comment\": 1,\n    \"local\": 0,\n    \"field\": 0,\n    \"none\": 0\n  },\n  \"crates\": {\n    \"x\": {\n      \
+                \"calls\": 1,\n      \"handle\": 0,\n      \"error-path\": 0,\n      \"deep\": 1,\n      \"unknown\": 0\n    }\n  },\n  \
+                \"sites\": [\n    {\n      \"path\": \"crates/x/src/lib.rs\",\n      \"line\": 3,\n      \"kind\": \"deep\",\n      \
+                \"source\": \"comment\",\n      \"why\": \"a \\\"copy\\\"\"\n    }\n  ]\n}";
+    expect(printed == want, &format!("the bytes of `classify`: {printed}"));
+    // An unknown field is refused, naming it.
+    let refused = input::read(r#"{"command": "check", "colour": 1}"#).and_then(|it| input::of::<Args>(&it, "")).err().map(|it| it.0);
+    expect(
+        refused.as_deref().is_some_and(|it| it.starts_with("no field colour (the fields are ")),
+        &format!("an unknown field: {refused:?}"),
+    );
 
     // The ratchet. As recorded, nothing is wrong, and the list reads back as it was written.
     let rows = ratchet::parse_rows(LIST, &ratchet::render(HEADER, &counts, &[])).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
