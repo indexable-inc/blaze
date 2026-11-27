@@ -55,6 +55,8 @@ clones selftest | 120 | - | "$BLAZE_SCRIPTS/clones" selftest
 clones | 300 | base | "$BLAZE_SCRIPTS/clones" '{"command": "check"}'
 casts selftest | 120 | - | "$BLAZE_SCRIPTS/casts" selftest
 casts | 300 | base | "$BLAZE_SCRIPTS/casts" '{"command": "check"}'
+fmt selftest | 120 | - | "$BLAZE_SCRIPTS/fmts" selftest
+fmt | 300 | base | "$BLAZE_SCRIPTS/fmts" '{"command": "check"}'
 recursion selftest | 120 | - | "$BLAZE_SCRIPTS/recursion" selftest
 recursion | 300 | base | "$BLAZE_SCRIPTS/recursion" '{"command": "check"}'
 # One concept, one home (rules 24, 30): crates nothing uses, unfinished replacements, each concept's home.

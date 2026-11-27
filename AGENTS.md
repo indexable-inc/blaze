@@ -46,7 +46,7 @@ hardware-floor execution on 128-core servers and Apple Silicon Macs via one code
 point at the rule that took them in. Edit `scripts/src/bin/rules.rs` and run `write`.
 
 ### Memory and data (skill `memory-and-data`)
-- **11. bump-allocate**: Use `bstd`/`blaze-own`; name the `Alloc` (a frame, the `Heap` grant); never `std`/`alloc`/`.leak()`.
+- **11. bump-allocate**: Use `bstd`/`blaze-own`/`blaze-text`; name the `Alloc`; never `std`/`alloc`/`core::fmt`/`.leak()`.
 - **50. one-memory-measure**: Footprint is the measure, the kernel's limit the ceiling; nothing admits work by memory.
 - **51. outputs-are-records**: What outlives a task is a record written once, read in place; no cache but the page cache.
 

@@ -26,6 +26,7 @@ semver	crates/blaze-semver	blaze_semver::Version
 sha-1	crates/blaze-sha1	blaze_sha1
 sha-256	crates/blaze-sha256	blaze_sha256
 tar	crates/blaze-tar	blaze_tar
+text formatting (Show, Writes, debug)	crates/blaze-text	blaze_text
 text size and ranges	crates/blaze-text-size	blaze_text_size::TextRange
 toml	crates/blaze-toml	blaze_toml::Document
 unicode tables	crates/blaze-unicode	blaze_unicode
