@@ -180,6 +180,6 @@ impl App {
 
     /// The trackpad pulses asked for since the last call (window.rs plays them).
     pub fn take_haptics(&mut self) -> Vec<Haptic> {
-        std::mem::take(&mut self.drag.haptics)
+        core::mem::take(&mut self.drag.haptics)
     }
 }

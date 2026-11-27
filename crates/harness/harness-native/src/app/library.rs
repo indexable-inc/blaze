@@ -5,7 +5,7 @@ use harness_chat_library::{Hit, Index, Parsed, Roots};
 use std::sync::{Mutex, mpsc};
 
 const LIMIT: usize = 40;
-const LIVE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+const LIVE_POLL: core::time::Duration =core::time::Duration::from_secs(2);
 
 fn metadata_priority(query: &str, title: &str, ids: [&str; 2]) -> u8 {
     if query.is_empty() { return 3; }
@@ -58,9 +58,9 @@ pub(super) struct Library {
     next_request: u64,
     pending_open: Option<u64>,
     source_errors: HashMap<String, String>,
-    highlight: std::cell::RefCell<Option<String>>,
+    highlight: core::cell::RefCell<Option<String>>,
     worker_failed: bool,
-    scroll: std::cell::RefCell<[view::field::FieldScroll; 2]>,
+    scroll: core::cell::RefCell<[view::field::FieldScroll; 2]>,
 }
 
 impl Library {
@@ -185,7 +185,7 @@ fn run(rx: mpsc::Receiver<Command>, mail: Arc<Mutex<Mail>>, wake: Wake) {
     let mut polled = std::time::Instant::now();
     loop {
         // This service waits only for a UI request; dropping the UI's sender ends the worker.
-        let command = match rx.recv_timeout(if watching.is_some() { LIVE_POLL } else { std::time::Duration::from_secs(60) }) {
+        let command = match rx.recv_timeout(if watching.is_some() { LIVE_POLL } else { core::time::Duration::from_secs(60) }) {
             Ok(c) => c,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(key) = &watching {
@@ -380,7 +380,7 @@ impl App {
                 ids.insert(sid);
             }
             let priority = metadata_priority(&q, &s.title, [&s.chat_id, &s.key]);
-            let recent = std::cmp::Reverse(if q.is_empty() { s.updated_ms } else { 0 });
+            let recent = core::cmp::Reverse(if q.is_empty() { s.updated_ms } else { 0 });
             ranked.push((priority, recent, ranked.len(), (s.key.clone(), PalGlyph::Kind(s.agent.clone()), s.title.clone(), format!("{} · {}", capitalised(&s.agent), folder_of(&s.cwd)), entity.map_or_else(|| Do::OpenChat(s.key.clone()), Do::Select))));
         }
         // Current Harness chats are available immediately while a first external scan is still running.
@@ -401,7 +401,7 @@ impl App {
         });
         local.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.0.cmp(&b.2.0)));
         for (updated, priority, row) in local {
-            ranked.push((priority, std::cmp::Reverse(if q.is_empty() { updated } else { 0 }), ranked.len(), row));
+            ranked.push((priority, core::cmp::Reverse(if q.is_empty() { updated } else { 0 }), ranked.len(), row));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         ranked.into_iter().take(LIMIT).map(|(_, _, _, row)| row).collect()

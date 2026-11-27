@@ -6,7 +6,7 @@ use super::archive::SearchEdit;
 use super::*;
 use crate::keys::{self, Chord, Keymap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub(super) const KEYS: &str = include_str!("../../scene/20-keys.flecs");

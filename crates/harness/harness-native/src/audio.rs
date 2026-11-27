@@ -14,17 +14,17 @@ use crate::music::{self, Band, Rain};
 use harness_native_blaze::sound::{Note, soundtrack};
 use harness_native_flecs::prelude::*;
 use std::collections::HashMap;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod completion;
 pub use completion::Tracker as CompletionTracker;
 
 /// The numbers in `s`, a list in words (`"0 2 4 7 9"`), as `what` of `at`.
-fn numbers<T: std::str::FromStr>(s: &ScriptString, what: &str, at: &str) -> Result<Vec<T>, String>
+fn numbers<T: core::str::FromStr>(s: &ScriptString, what: &str, at: &str) -> Result<Vec<T>, String>
 where
-    T::Err: std::fmt::Display,
+    T::Err: core::fmt::Display,
 {
     s.as_str().split_whitespace().map(str::parse::<T>).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{at}: {what} {:?}: {e}", s.as_str()))
 }
@@ -242,7 +242,7 @@ impl Mixer {
 static MIXER: OnceLock<Mutex<Mixer>> = OnceLock::new();
 static CUES: OnceLock<Mutex<HashMap<String, Buf>>> = OnceLock::new();
 static MOODS: OnceLock<HashMap<String, music::Mood>> = OnceLock::new();
-static QUEUE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static QUEUE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 /// The step the running turn is on, used only by the optional music.
 static NOW: Mutex<String> = Mutex::new(String::new());
 
@@ -287,7 +287,7 @@ extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut QueueBuf
     // malloc aligns; nothing else touches it until it is enqueued again below.
     let (b, out) = unsafe {
         let b = &mut *buffer;
-        (b as *mut QueueBuffer, std::slice::from_raw_parts_mut(b.data.cast::<[f32; 2]>(), FRAMES))
+        (b as *mut QueueBuffer, core::slice::from_raw_parts_mut(b.data.cast::<[f32; 2]>(), FRAMES))
     };
     out.fill([0.0; 2]);
     // The lock is let go before any call into the queue: the queue's calls can wait on this callback.
@@ -305,7 +305,7 @@ extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut QueueBuf
     // SAFETY: the buffer is this queue's, filled above.
     unsafe {
         (*b).byte_size = (FRAMES * 8) as u32;
-        AudioQueueEnqueueBuffer(queue, b, 0, std::ptr::null());
+        AudioQueueEnqueueBuffer(queue, b, 0, core::ptr::null());
     }
 }
 
@@ -339,20 +339,20 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
     let _ = MIXER.set(Mutex::new(Mixer { level, music, ambient, rain: Rain::new(rain), playing: Vec::new(), band, rest: None, night: false, until: 0, clock: 0, idle: 0, paused: false }));
     // 32-bit float, interleaved stereo ('lpcm'; float | packed).
     let format = Format { sample_rate: f64::from(SR), format_id: 0x6C70_636D, format_flags: 1 | 8, bytes_per_packet: 8, frames_per_packet: 1, bytes_per_frame: 8, channels_per_frame: 2, bits_per_channel: 32, reserved: 0 };
-    let mut queue = std::ptr::null_mut();
+    let mut queue = core::ptr::null_mut();
     // SAFETY: a valid format and callback; a null run loop has the queue call back on its own thread.
-    let status = unsafe { AudioQueueNewOutput(&format, fill, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), 0, &mut queue) };
+    let status = unsafe { AudioQueueNewOutput(&format, fill, core::ptr::null_mut(), core::ptr::null(), core::ptr::null(), 0, &mut queue) };
     if status != 0 || queue.is_null() {
         return Err(format!("AudioQueueNewOutput: status {status}"));
     }
     for _ in 0..3 {
-        let mut b = std::ptr::null_mut();
+        let mut b = core::ptr::null_mut();
         // SAFETY: the queue just made; the buffer it allocates is primed by the callback itself.
         let status = unsafe { AudioQueueAllocateBuffer(queue, (FRAMES * 8) as u32, &mut b) };
         if status != 0 || b.is_null() {
             return Err(format!("AudioQueueAllocateBuffer: status {status}"));
         }
-        fill(std::ptr::null_mut(), queue, b);
+        fill(core::ptr::null_mut(), queue, b);
     }
     if let Some(m) = MIXER.get() {
         m.lock().unwrap_or_else(PoisonError::into_inner).rest = rest;
@@ -361,7 +361,7 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
     // Paused until something plays; with rain, something always does.
     if (ambient > 0.0 && !rain.is_empty()) || (music > 0.0 && MOODS.get().is_some_and(|m| m.contains_key("rest"))) {
         // SAFETY: the queue just made.
-        unsafe { AudioQueueStart(queue, std::ptr::null()) };
+        unsafe { AudioQueueStart(queue, core::ptr::null()) };
     } else if let Some(m) = MIXER.get() {
         m.lock().unwrap_or_else(PoisonError::into_inner).paused = true;
     }
@@ -396,7 +396,7 @@ fn with_mixer(f: impl FnOnce(&mut Mixer)) {
     // Started with the lock let go: AudioQueueStart can call the callback, which takes it.
     if wake {
         // SAFETY: the queue start made, never disposed.
-        unsafe { AudioQueueStart(queue, std::ptr::null()) };
+        unsafe { AudioQueueStart(queue, core::ptr::null()) };
     }
 }
 
@@ -489,12 +489,12 @@ mod live {
         let part = |name: &str, role, steps: &[u8], level, hold| music::Part { name: name.to_owned(), instrument: inst(hold), role, steps: steps.to_vec(), octave: 1, level, pan: 0.0, chance: 1.0, beats: 4.0, hz: 60.0 };
         let flow = music::Mood { tempo: 84.0, scale: vec![0, 2, 4, 7, 9], night: vec![], chords: vec![0, 3, 2, 4], parts: vec![part("pad", music::Role::Chord, &[0], 0.08, true), part("lead", music::Role::Motif, &[], 0.15, false)] };
         start(1.0, 0.6, 0.08, &[], vec![Cue("done".into(), 0.3, vec![n(0.0, 440.0), n(0.15, 554.37), n(0.3, 659.25)])], HashMap::from([("flow".to_owned(), flow)]), Vec::new()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        std::thread::sleep(core::time::Duration::from_millis(1500));
         cue("done");
         for _ in 0..80 {
             scene(1, false);
             step("edit");
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(core::time::Duration::from_millis(100));
         }
         let g = MIXER.get().unwrap().lock().unwrap();
         println!("clock {} paused {} band {}", g.clock, g.paused, g.band.playing());

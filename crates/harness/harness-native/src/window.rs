@@ -31,9 +31,9 @@ use objc2_quartz_core::{
     CAFrameRateRange, CAMetalDisplayLink, CAMetalDisplayLinkDelegate, CAMetalDisplayLinkUpdate,
     CAMetalLayer, kCAGravityTopLeft,
 };
-use std::cell::{OnceCell, RefCell};
+use core::cell::{OnceCell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const INITIAL: (f64, f64) = (1180.0, 760.0);
 /// Frame rates: while anything moves, and while only a breath moves.
@@ -81,7 +81,7 @@ fn tuck(st: &mut State, sid: u64) {
     if let Some(old) = st.mini.take() {
         old.close();
     }
-    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| {
         let now = objc2_quartz_core::CACurrentMediaTime();
         with(|st| {
             let Some(m) = st.mini.as_mut() else { return };
@@ -128,7 +128,7 @@ thread_local! {
     /// NSTextInputClient calls during `interpretKeyEvents` take it when they consume it.
     static IME_KEY: RefCell<Option<(Retained<NSEvent>, bool)>> = const { RefCell::new(None) };
     /// The session `HARNESS_NATIVE_SELECT` asked for, for the window to show once it is made.
-    static SELECT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static SELECT: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
 }
 
 fn composing() -> bool {
@@ -188,7 +188,7 @@ fn wake() {
 static UNSEEN: AtomicBool = AtomicBool::new(false);
 
 /// How long a wake out of sight waits before its step, so a burst of messages is one step.
-const UNSEEN_STEP: std::time::Duration = std::time::Duration::from_millis(100);
+const UNSEEN_STEP: core::time::Duration = core::time::Duration::from_millis(100);
 
 fn step_unseen_soon() {
     let when = dispatch2::DispatchTime::try_from(UNSEEN_STEP).expect("a short delay");
@@ -261,7 +261,7 @@ static FRAMES_DRAWN: AtomicU64 = AtomicU64::new(0);
 /// on by the time slept (den-native's `mascot_rest`), unless a frame was drawn meanwhile (their clocks ran with it).
 fn arm_kip_nap(secs: f64) {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    let Ok(when) = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs_f64(secs.clamp(0.05, 60.0))) else {
+    let Ok(when) = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs.clamp(0.05, 60.0))) else {
         return;
     };
     let _ = DispatchQueue::main().after(when, move || {
@@ -279,7 +279,7 @@ fn arm_kip_nap(secs: f64) {
 /// away, unless a frame was drawn meanwhile (that frame armed the next wake itself, if one is still due).
 fn arm_linger(secs: f64) {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    let Ok(when) = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs_f64(secs.clamp(0.02, 60.0))) else {
+    let Ok(when) = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs.clamp(0.02, 60.0))) else {
         return;
     };
     let _ = DispatchQueue::main().after(when, move || {
@@ -308,7 +308,7 @@ fn screen_headroom(view: &NSView) -> Headroom {
 /// How often an idle app on an HDR-capable screen looks at the headroom again: AppKit posts nothing when it moves (with
 /// brightness, or as other HDR content comes and goes; no public notification exists and CoreDisplay's private
 /// `CDNotificationRegisterCallback` is undocumented), and a drawn frame reads it anyway.
-const HEADROOM_WATCH: std::time::Duration = std::time::Duration::from_millis(500);
+const HEADROOM_WATCH: core::time::Duration = core::time::Duration::from_millis(500);
 
 /// The app went idle on a screen with room past white: look at the headroom once in [`HEADROOM_WATCH`] and draw again
 /// only if it moved (the frame re-arms this when it idles again), unless a frame was drawn meanwhile.
@@ -350,7 +350,7 @@ fn arm_stats_tick() {
 
 /// Hover help owns one short deadline while the view is idle. A generation makes a late callback inert.
 fn arm_tooltip(generation: u64, secs: f64) {
-    let when = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs_f64(secs))
+    let when = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs))
         .expect("hover help's bounded dwell");
     let _ = DispatchQueue::main().after(when, move || {
         if with(|st| st.app.tooltip_woke(generation)).unwrap_or(false) { wake(); }
@@ -1123,8 +1123,8 @@ impl HarnessView {
 fn bench_clock(view: &Retained<HarnessView>, hz: f64) {
     let view = view.clone();
     let tex: RefCell<Option<gpu::Tex>> = RefCell::new(None);
-    let last = std::cell::Cell::new(0.0f64);
-    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+    let last = core::cell::Cell::new(0.0f64);
+    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| {
         let Some((paused, texture)) = with(|st| {
             let size = st.layer.drawableSize();
             let (w, h) = (size.width.max(1.0) as usize, size.height.max(1.0) as usize);
@@ -1349,7 +1349,7 @@ fn chrome(window: &NSWindow) -> Chrome {
 /// a Space (and the screen); `windowChromeChanged:` handles its exit the same way.
 fn chrome_test(_window: &NSWindow) {
     fn later(secs: f64, f: fn(&NSWindow)) {
-        let when = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs_f64(secs))
+        let when = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs))
             .expect("a short delay");
         let _ = DispatchQueue::main().after(when, move || {
             let w = with(|st| st.window.clone());
@@ -1472,7 +1472,7 @@ fn make_window(mtm: MainThreadMarker) -> Result<(), String> {
     if std::env::var("HARNESS_NATIVE_SIDEBAR").as_deref() == Ok("0") {
         app.fold_sidebar_now();
     }
-    if let Some(sid) = SELECT.with(std::cell::Cell::get) {
+    if let Some(sid) = SELECT.with(core::cell::Cell::get) {
         app.select_session(sid);
     }
     // The menu bar, from the keys' actions and bindings (rebuilt in `frame` when they are loaded again).

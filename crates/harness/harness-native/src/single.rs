@@ -4,7 +4,7 @@ use crate::link::home;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use core::time::Duration;
 
 pub fn path() -> PathBuf {
     home().join("native.sock")

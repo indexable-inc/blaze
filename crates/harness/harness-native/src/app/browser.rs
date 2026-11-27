@@ -43,7 +43,7 @@ use harness_native_ui_text_api::Surface;
 use harness_proto::browser::{self as hb, AppDown, AppUp, Extension, Ime, KeyKind, Nav, PointerKind, ViewInfo, mods};
 use harness_proto::cbor;
 use harness_proto::msg::{Reply, Request};
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -775,7 +775,7 @@ impl App {
 
     /// What UI views' pages posted (`window.harnessPost`) since the last call, in order: the view and the text.
     pub(super) fn ui_messages(&mut self) -> Vec<(u64, String)> {
-        std::mem::take(&mut self.browser.ui_inbox)
+        core::mem::take(&mut self.browser.ui_inbox)
     }
 
     // ---- each frame -----------------------------------------------------------------------------------------------
@@ -785,7 +785,7 @@ impl App {
     pub(super) fn browser_frame_start(&mut self, dt: f32) {
         let mut nodes: Vec<(u64, BrowserView)> = Vec::new(); // alloc: this frame's browser nodes
         self.world.new_query::<&BrowserView>().each_entity(|e, bv| nodes.push((*e.id(), bv.clone())));
-        if std::mem::take(&mut self.browser.lost) {
+        if core::mem::take(&mut self.browser.lost) {
             // The host that held the pane's page is gone, and another's views are numbered from one again.
             let s = self.web();
             self.set_web(WebState { view: 0, ..s });
@@ -863,9 +863,9 @@ impl App {
     fn browser_drain(&mut self) {
         let (downs, broke) = {
             let mut i = self.browser.inbox.borrow_mut();
-            (std::mem::take(&mut i.downs), i.broke.take())
+            (core::mem::take(&mut i.downs), i.broke.take())
         };
-        let latch: Vec<String> = std::mem::take(&mut *self.browser.latch_errors.borrow_mut());
+        let latch: Vec<String> = core::mem::take(&mut *self.browser.latch_errors.borrow_mut());
         if let Some(why) = broke.or_else(|| latch.into_iter().next()) {
             self.browser.fail(why);
         }
@@ -1231,7 +1231,7 @@ impl App {
         let hovered: Vec<u64> = w
             .entity_named(APP)
             .target(Hovered::id(), 0)
-            .map(|t| std::iter::successors(Some(t), |n| n.parent()).take(4).map(|n| *n.id()).collect())
+            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(4).map(|n| *n.id()).collect())
             .unwrap_or_default();
         view::for_each_of(holder, floats, |f, view, _| {
             if view == 0 {
@@ -1341,7 +1341,7 @@ impl App {
     fn browser_under(&self) -> Option<(u64, u64, Laid)> {
         let w = self.world.world_ref();
         let hit = w.entity_named(APP).target(Hovered::id(), 0)?;
-        let node = std::iter::successors(Some(hit), |n| n.parent()).take(4).find(|n| n.has(BrowserView::id()))?;
+        let node = core::iter::successors(Some(hit), |n| n.parent()).take(4).find(|n| n.has(BrowserView::id()))?;
         let id = *node.id();
         let live = Some(id) == self.web_page()
             || node.has(BrowserFocus::id())
@@ -1411,7 +1411,7 @@ impl App {
             let Some(target) = pane.part(part).map(|p| p.id()) else { return false };
             w.entity_named(APP)
                 .target(Hovered::id(), 0)
-                .is_some_and(|h| std::iter::successors(Some(h), |n| n.parent()).take(12).any(|n| *n.id() == target))
+                .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(12).any(|n| *n.id() == target))
         };
         let (on_menu, on_bar) = (on("menu"), on("bar"));
         if !on_menu && !on_bar {

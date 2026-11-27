@@ -5,7 +5,7 @@
 //! 127.0.0.1:27750 and the stats it shows; nothing is imported, and nothing runs, without it.
 use harness_native_flecs::prelude::*;
 use hyperion_ecs::sys;
-use std::ffi::{CStr, c_char};
+use core::ffi::{CStr, c_char};
 use std::sync::Mutex;
 
 /// What scripts asked for since the last frame's actions: an action name and whether Option was down.
@@ -31,7 +31,7 @@ unsafe extern "C" fn act(
     // resolve and release once.
     unsafe {
         if argc == 2 {
-            let args = std::slice::from_raw_parts(argv, 2);
+            let args = core::slice::from_raw_parts(argv, 2);
             let name = *args[0].ptr.cast::<*const c_char>();
             let name = if name.is_null() {
                 String::new()
@@ -135,5 +135,5 @@ pub fn click(world: &World, target: u64, alt: bool) {
 
 /// What scripts asked for since the last call.
 pub fn drain() -> Vec<(String, bool)> {
-    std::mem::take(&mut *ACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    core::mem::take(&mut *ACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }

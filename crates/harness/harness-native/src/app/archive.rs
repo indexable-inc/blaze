@@ -73,7 +73,7 @@ enum ARow {
 fn midnight(now: u64) -> u64 {
     let secs = (now / 1000) as libc::time_t;
     // SAFETY: localtime_r writes the broken-down time into `tm`, which lives for the call.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
     unsafe { libc::localtime_r(&secs, &mut tm) };
     let into = u64::try_from(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec).unwrap_or(0) * 1000
         + now % 1000;
@@ -102,7 +102,7 @@ fn fmt_when(ms: u64, today: u64) -> String {
     }
     let secs = (ms / 1000) as libc::time_t;
     // SAFETY: as in `midnight`.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
     unsafe { libc::localtime_r(&secs, &mut tm) };
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] =

@@ -91,7 +91,7 @@ pub fn load(app: &App, strip: f32, prims: bool) -> Result<(), String> {
         let err = e.try_get::<&flecs::Script>(|s| {
             // SAFETY: `error` is null or a NUL-terminated string owned by the EcsScript component, alive for this call.
             (!s.error.is_null()).then(|| {
-                unsafe { std::ffi::CStr::from_ptr(s.error) }.to_string_lossy().into_owned()
+                unsafe { core::ffi::CStr::from_ptr(s.error) }.to_string_lossy().into_owned()
             })
         });
         if let Some(Some(err)) = err {

@@ -164,7 +164,7 @@ impl App {
             // A pane can have shown an ordinary chat immediately before this source snapshot.
             for name in ["activity", "activity_pop", "aside", "queued"] {
                 if let Some(slot) = foot.part(name) {
-                    view::for_each_of(slot, std::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
+                    view::for_each_of(slot, core::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
                     if slot.entity().try_cloned::<&harness_native_ui_layout_api::Padding>().is_some_and(|p| p != harness_native_ui_layout_api::Padding::default()) {
                         slot.set(harness_native_ui_layout_api::Padding::default());
                     }
@@ -175,7 +175,7 @@ impl App {
             let bar = View::of(w.entity_from_id(self.ids.side_chat));
             for slot in ["pick", "meter", "menu", "pop"] {
                 if let Some(slot) = bar.part(slot) {
-                    view::for_each_of(slot, std::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
+                    view::for_each_of(slot, core::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
                 }
             }
         }

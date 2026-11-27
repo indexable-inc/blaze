@@ -219,7 +219,7 @@ pub struct Chrome {
 pub struct App {
     pub world: World,
     /// Fonts, glyph atlas, layouts and pictures, and the paint pass shared with harness-video (harness-native-render).
-    paint: std::cell::RefCell<Painter>,
+    paint: core::cell::RefCell<Painter>,
     terms: model::Terms,
     /// The parsers of runs and stages being read, by entity id.
     run_terms: model::Terms,
@@ -229,15 +229,15 @@ pub struct App {
     sound_completions: crate::audio::CompletionTracker,
     library: library::Library,
     external: external::External,
-    chat: std::cell::RefCell<HashMap<u64, chat::ChatState>>,
+    chat: core::cell::RefCell<HashMap<u64, chat::ChatState>>,
     /// The cells' controls in use (chat/genui/control.rs): a field typed in, a slider dragged, a select open.
-    genui: std::cell::RefCell<chat::GenLive>,
+    genui: core::cell::RefCell<chat::GenLive>,
     /// A session's name being renamed in its sidebar row (cmd+R, chat/rename.rs).
     rename: Option<chat::Rename>,
     /// The live inline components' keys and the link's answers last written to the world (chat/peek.rs).
-    peek_live: std::cell::RefCell<chat::PeekLive>,
+    peek_live: core::cell::RefCell<chat::PeekLive>,
     /// The universal handlers' pointer, key and focus state (genui/common.rs).
-    gen_prims: std::cell::RefCell<chat::GenPrims>,
+    gen_prims: core::cell::RefCell<chat::GenPrims>,
     /// The runs and stages whose output the link follows (each shown by a pane), by entity: their run and stage.
     watching: HashMap<u64, (u64, Option<u32>)>,
     /// The sidebar's width (points) as last dragged, kept in native.json; None: the scene's.
@@ -254,7 +254,7 @@ pub struct App {
     shot_feed: HashMap<u64, Vec<u8>>,
     /// Chats attached for a look only (a sub-agent's chip over its parent's composer: its card says its step or last
     /// words), by session id: attached once each (chat.rs `watch_chat`); and those asked for and not attached yet.
-    watched: std::cell::RefCell<(std::collections::HashSet<u64>, Vec<u64>)>,
+    watched: core::cell::RefCell<(std::collections::HashSet<u64>, Vec<u64>)>,
     link: Link,
     grid: Grid,
     zoom: usize,
@@ -327,14 +327,14 @@ pub struct App {
     /// The Archive list's scroll (app/archive.rs).
     arch_scroll: archive::ListScroll,
     /// Learn, the home: its courses, what was learned, the lesson being walked (app/learn.rs).
-    learn: std::cell::RefCell<learn::Learn>,
+    learn: core::cell::RefCell<learn::Learn>,
     /// At home: nothing is selected on purpose, so the main card shows Learn and no session is selected in its place.
     /// True at launch and after the sidebar's Learn row; false once anything is selected.
     home: bool,
     /// What the start page asked, sent as the first message of the chat it started once that chat is up.
     first_message: Option<String>,
     /// The scroll of a lesson's step (app/learn.rs learn_wheel): the text areas' physics and overlay scroller.
-    learn_scroll: std::cell::RefCell<view::field::FieldScroll>,
+    learn_scroll: core::cell::RefCell<view::field::FieldScroll>,
     /// The sidebar tree's rows across frames, for folding rows in and away (src/app/fold.rs).
     fold: fold::TreeFold,
     /// The tree has the keyboard (a tree row was pressed): arrows move in it until a pane is pressed or another key typed.
@@ -404,7 +404,7 @@ fn script_error(e: EntityView<'_>) -> Option<String> {
     e.try_get::<&flecs::Script>(|s| {
         // SAFETY: `error` is null or a NUL-terminated string owned by the EcsScript component, alive for this call.
         (!s.error.is_null())
-            .then(|| unsafe { std::ffi::CStr::from_ptr(s.error) }.to_string_lossy().into_owned())
+            .then(|| unsafe { core::ffi::CStr::from_ptr(s.error) }.to_string_lossy().into_owned())
     })
     .flatten()
 }
@@ -505,7 +505,7 @@ impl App {
                 e.has(Lit::id())
             } else {
                 w.entity_from_id(app_id).target(Hovered::id(), 0).is_some_and(|t| {
-                    std::iter::successors(Some(t), |n| n.parent()).take(HOVER_DEPTH).any(|n| n.id() == e.id())
+                    core::iter::successors(Some(t), |n| n.parent()).take(HOVER_DEPTH).any(|n| n.id() == e.id())
                 })
             };
             // Hover lands at once, never eased: a wash fading out on one row while it fades in on the next shows two
@@ -592,22 +592,22 @@ impl App {
         let grid = Grid::new(&mut paint.fonts, TERM_SIZE, 2.0);
         let mut app = Self {
             world,
-            paint: std::cell::RefCell::new(paint),
+            paint: core::cell::RefCell::new(paint),
             terms,
             run_terms,
             chats,
             sound_completions: crate::audio::CompletionTracker::default(),
             library: library::Library::default(),
             external: external::External::default(),
-            chat: std::cell::RefCell::default(),
-            genui: std::cell::RefCell::default(),
+            chat: core::cell::RefCell::default(),
+            genui: core::cell::RefCell::default(),
             rename: None,
-            peek_live: std::cell::RefCell::default(),
-            gen_prims: std::cell::RefCell::default(),
+            peek_live: core::cell::RefCell::default(),
+            gen_prims: core::cell::RefCell::default(),
             watching: HashMap::new(),
             pending_run: None,
             shot_feed: HashMap::new(),
-            watched: std::cell::RefCell::default(),
+            watched: core::cell::RefCell::default(),
             side_w,
             drag: side_drag::SideDrag::default(),
             swiping: None,
@@ -656,9 +656,9 @@ impl App {
             headroom: harness_native_render::hdr::Headroom::SDR,
             tree: sidebar::TreeScroll::default(),
             arch_scroll: archive::ListScroll::default(),
-            learn: std::cell::RefCell::new(learn::Learn::default()),
+            learn: core::cell::RefCell::new(learn::Learn::default()),
             home: true,
-            learn_scroll: std::cell::RefCell::new(view::field::FieldScroll::default()),
+            learn_scroll: core::cell::RefCell::new(view::field::FieldScroll::default()),
             first_message: None,
             fold: fold::TreeFold::default(),
             tree_focus: false,
@@ -708,7 +708,7 @@ impl App {
     /// Something changed: draw a few frames (the line that asked is the reason F3's overlay shows).
     #[track_caller]
     pub fn poke(&mut self) {
-        self.poke_as(stats::Why::At(std::panic::Location::caller()));
+        self.poke_as(stats::Why::At(core::panic::Location::caller()));
     }
 
     /// [`poke`](Self::poke) with a reason tag (`daemon`, `key`, `layout`) for F3's overlay.
@@ -1857,7 +1857,7 @@ impl App {
                 let bar = View::of(w.entity_from_id(self.ids.side_chat));
                 for slot in ["pick", "meter", "menu", "pop"] {
                     if let Some(s) = bar.part(slot) {
-                        view::for_each_of(s, std::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
+                        view::for_each_of(s, core::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
                     }
                 }
                 self.chat_kind()
@@ -3095,7 +3095,7 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
         cues.push(crate::audio::Cue(c.name(), gain(c), notes));
     });
     let mut moods = HashMap::new(); // alloc: the scene's moods, read once
-    let bad = std::cell::RefCell::new(None);
+    let bad = core::cell::RefCell::new(None);
     // The parts under a mood or a song: each child that is a part (a `hn.sound.part` prefab's instance, its instrument
     // inherited with it), by name.
     let parts_of = |m: EntityView<'_>| {

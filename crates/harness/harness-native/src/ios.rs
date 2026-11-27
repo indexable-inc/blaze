@@ -25,7 +25,7 @@ use objc2_ui_kit::{
     UIApplication, UIApplicationDelegate, UIEvent, UIKeyInput, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UITextInputTraits, UITouch, UIView, UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
 };
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::sync::Arc;
 
 /// How far a finger moves (points) before its touch is a scroll, not a tap.
@@ -269,7 +269,7 @@ define_class!(
         fn will_connect(&self, scene: &UIScene, _session: &UISceneSession, _options: &UISceneConnectionOptions) {
             let mtm = self.mtm();
             // SAFETY: the app's scenes are window scenes (Info.plist's manifest names no other role).
-            let scene: &UIWindowScene = unsafe { &*std::ptr::from_ref(scene).cast() };
+            let scene: &UIWindowScene = unsafe { &*core::ptr::from_ref(scene).cast() };
             if let Err(e) = start(mtm, scene) {
                 eprintln!("harness-native: {e}");
                 std::process::exit(1);

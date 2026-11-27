@@ -70,7 +70,7 @@ pub struct Learn {
     /// A fill-in step's field, the same editor; what it holds is the run's answer typed ([`Learn::field`]).
     fill: Draft,
     /// The field with the keys this frame, its text node (for copy's flash); 0 when none shows.
-    field_node: std::cell::Cell<u64>,
+    field_node: core::cell::Cell<u64>,
     /// Why the last ask of the tutor failed, shown on the home.
     note: String,
     /// What the tutor is asked for now, and its generation: an answer of an older one (cancelled) is dropped.
@@ -81,8 +81,8 @@ pub struct Learn {
     starting: bool,
     /// The step's scroll area this frame (hn.LearnStep's `content`; 0 when no step shows), and whether the step is new
     /// (it starts at its top).
-    area: std::cell::Cell<u64>,
-    fresh: std::cell::Cell<bool>,
+    area: core::cell::Cell<u64>,
+    fresh: core::cell::Cell<bool>,
     /// Where the arrow keys are in an order check: the item highlighted (its place in the list now).
     at: usize,
     /// The session this launch started, and how many it started: at most one, ever.
@@ -90,8 +90,8 @@ pub struct Learn {
     starts: u32,
     /// The web page that draws Learn (learn/page.rs): its view (0 until the host opened it), the node showing it this
     /// frame (0 when none), and the screen last sent to it.
-    page_view: std::cell::Cell<u64>,
-    page_node: std::cell::Cell<u64>,
+    page_view: core::cell::Cell<u64>,
+    page_node: core::cell::Cell<u64>,
     page_sent: String,
 }
 
@@ -105,19 +105,19 @@ impl Default for Learn {
             run: None,
             draft: Draft::default(),
             fill: Draft::default(),
-            field_node: std::cell::Cell::new(0),
+            field_node: core::cell::Cell::new(0),
             note: String::new(),
             want: None,
             ask: 0,
             inbox: Arc::new(Mutex::new(Vec::new())),
-            area: std::cell::Cell::new(0),
-            fresh: std::cell::Cell::new(true),
+            area: core::cell::Cell::new(0),
+            fresh: core::cell::Cell::new(true),
             at: 0,
             starting: false,
             started: None,
             starts: 0,
-            page_view: std::cell::Cell::new(0),
-            page_node: std::cell::Cell::new(0),
+            page_view: core::cell::Cell::new(0),
+            page_node: core::cell::Cell::new(0),
             page_sent: String::new(),
         }
     }
@@ -133,7 +133,7 @@ fn today() -> harness_learn::Day {
     // SAFETY: localtime_r writes only the `tm` it is given.
     let off = unsafe {
         let t = now as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
+        let mut tm: libc::tm = core::mem::zeroed();
         libc::localtime_r(&t, &mut tm);
         tm.tm_gmtoff
     };
@@ -142,7 +142,7 @@ fn today() -> harness_learn::Day {
 
 impl Learn {
     fn load(&mut self) {
-        if self.shot || std::mem::replace(&mut self.loaded, true) {
+        if self.shot || core::mem::replace(&mut self.loaded, true) {
             return;
         }
         match std::fs::read(path()) {
@@ -324,7 +324,7 @@ impl App {
     /// Take what the link's threads brought since the last frame.
     fn learn_arrivals(&self) {
         let mut l = self.learn.borrow_mut();
-        let arrived: Vec<Arrived> = std::mem::take(&mut *l.inbox.lock().unwrap_or_else(|e| e.into_inner()));
+        let arrived: Vec<Arrived> = core::mem::take(&mut *l.inbox.lock().unwrap_or_else(|e| e.into_inner()));
         for a in arrived {
             match a {
                 Arrived::Tutor(id) => {
@@ -914,7 +914,7 @@ not the transcript.\n\nThe conversation:\n{}",
                     if more {
                         button(go, "Keep going", "learn:next");
                     } else {
-                        view::for_each_of(go, std::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
+                        view::for_each_of(go, core::iter::empty::<(&str, &str, ())>(), |_, (), _| {});
                     }
                 }
             }
@@ -1097,7 +1097,7 @@ fn fill_step(v: View<'_>, l: &Learn, run: &Run) {
     }
     if let Some(list) = v.part("answers") {
         match s.step {
-            Step::Read { .. } => view::for_each_of(list, std::iter::empty::<(String, &str, ())>(), |_, (), _| {}),
+            Step::Read { .. } => view::for_each_of(list, core::iter::empty::<(String, &str, ())>(), |_, (), _| {}),
             Step::Choice { options, answer, .. } => {
                 let rows = options.iter().enumerate().map(|(i, words)| {
                     let look = match (s.mark, s.picked == Some(i), i == *answer) {

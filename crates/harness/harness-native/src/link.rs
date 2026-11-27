@@ -19,10 +19,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use core::time::Duration;
 
 const POLL: Duration = Duration::from_millis(400);
 
@@ -77,8 +77,8 @@ const REPLY_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct Refused(pub String);
 
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -98,7 +98,7 @@ fn refusal(e: &std::io::Error) -> Option<&str> {
 fn peer_pid(s: &UnixStream) -> Option<i32> {
     use std::os::fd::AsRawFd;
     let mut pid: libc::pid_t = 0;
-    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let mut len = core::mem::size_of::<libc::pid_t>() as libc::socklen_t;
     // SAFETY: getsockopt writes at most `len` bytes into `pid`, which is that size.
     let r = unsafe {
         libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len)
@@ -587,7 +587,7 @@ impl Link {
                     }
                     if !events.is_empty() {
                         counted.fetch_add(events.len() as u64, Ordering::Relaxed);
-                        tx.send(Msg::Data { id, bytes: std::mem::take(&mut events) });
+                        tx.send(Msg::Data { id, bytes: core::mem::take(&mut events) });
                     }
                     match got {
                         Ok(Some((T_EVENT, _))) => {}

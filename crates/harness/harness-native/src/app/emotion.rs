@@ -55,7 +55,7 @@ pub fn apply(w: WorldRef<'_>, device: &str, session: u64, emotion: Emotion, reas
     }
     let mut found = None;
     w.new_query::<&model::Object>().each_entity(|e, object| {
-        if object.id == session && std::iter::successors(e.parent(), |p| p.parent()).take(64)
+        if object.id == session && core::iter::successors(e.parent(), |p| p.parent()).take(64)
             .any(|p| p.try_cloned::<&model::Device>().is_some_and(|d| d.sock.as_str() == device)) {
             found = Some(e);
         }

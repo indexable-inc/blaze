@@ -76,7 +76,7 @@ impl Dwell {
 
 fn source(w: WorldRef<'_>) -> Option<EntityView<'_>> {
     let hovered = w.entity_named(APP).target(Hovered::id(), 0)?;
-    std::iter::successors(Some(hovered), |n| n.parent())
+    core::iter::successors(Some(hovered), |n| n.parent())
         .take(HOVER_DEPTH)
         .find(|n| n.has(Tooltip::id()))
 }
