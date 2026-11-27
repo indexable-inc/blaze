@@ -160,6 +160,7 @@ std-allow-rust = [
     "blaze-ecs",
     "blaze-ecs-wasm",
     "blaze-ed25519",
+    "blaze-effects",
     "blaze-emit",
     "blaze-engine",
     "blaze-expand",
@@ -659,6 +660,7 @@ blaze-lir = { path = "crates/blaze-lir" }
 blaze-build = { path = "crates/blaze-build" } # A type-checked body to LIR (crates/blaze-cli/tests/ladder/README.md).
 blaze-body-build = { path = "crates/blaze-body-build" }
 blaze-consteval = { path = "crates/blaze-consteval" } # The constant evaluator (docs/v2/plan/design/consteval.md).
+blaze-effects = { path = "crates/blaze-effects" } # The effect summary per item and its check (effect-check.md).
 blaze-emit = { path = "crates/blaze-emit" } # The baseline tier: LIR to AArch64 machine code.
 blaze-tier = { path = "crates/blaze-tier" } # Piece 0 of the tiers (backend-next.md D99): the seam, the record rows, the template table's form, register descriptions, samples, keys.
 blaze-ladder = { path = "crates/blaze-ladder" } # The `blaze run` walking skeleton's straight line.
