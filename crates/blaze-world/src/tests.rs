@@ -653,7 +653,7 @@ fn a_dependencys_records_are_equal_in_two_workspaces() {
 
 /// Target-side `extern crate proc_macro;` on a non-`proc-macro` Rust library (e.g. `proc_macro2`
 /// with `feature = "proc-macro"`) resolves through `World::sysroot.proc_macro` and round-trips
-/// through `CrateList` v9; without `extern crate proc_macro;`, the same library fails with
+/// through `CrateList` (v9 on); without `extern crate proc_macro;`, the same library fails with
 /// unresolved `proc_macro` (proving `proc_macro` is NOT leaked into `Externs::prelude`).
 #[test]
 fn target_lib_extern_crate_proc_macro_resolves_and_negative_control_fails() {

@@ -212,40 +212,9 @@ const fn is_unreserved(b: u8) -> bool {
 }
 
 #[inline]
-const fn hex_upper_byte(nibble: u8) -> u8 {
-    match nibble & 0x0F {
-        0 => b'0',
-        1 => b'1',
-        2 => b'2',
-        3 => b'3',
-        4 => b'4',
-        5 => b'5',
-        6 => b'6',
-        7 => b'7',
-        8 => b'8',
-        9 => b'9',
-        10 => b'A',
-        11 => b'B',
-        12 => b'C',
-        13 => b'D',
-        14 => b'E',
-        15..=u8::MAX => b'F',
-    }
-}
-
-#[inline]
-const fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
-#[inline]
 fn pct_triple(b: u8) -> [u8; 3] {
-    [b'%', hex_upper_byte(b >> 4), hex_upper_byte(b & 0x0F)]
+    let [high, low] = blaze_hex::byte_upper(b);
+    [b'%', high, low]
 }
 
 #[inline]
@@ -350,7 +319,7 @@ fn percent_decode_impl<A: Allocator>(
             let Some(&lo_byte) = bytes.get(i + 2) else {
                 return Err(QueryError::TruncatedPercent { offset: base_offset + i });
             };
-            let (Some(hi), Some(lo)) = (decode_hex_nibble(hi_byte), decode_hex_nibble(lo_byte))
+            let (Some(hi), Some(lo)) = (blaze_hex::nibble(hi_byte), blaze_hex::nibble(lo_byte))
             else {
                 return Err(QueryError::InvalidPercentHex { offset: base_offset + i });
             };

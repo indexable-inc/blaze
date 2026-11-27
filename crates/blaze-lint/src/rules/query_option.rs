@@ -309,6 +309,30 @@ mod tests {
         assert_eq!(kinds(R, "#[blaze::query]\n#[doc = \"x\"]\npub unsafe trait F { fn a<T>(&self) -> bool where T: Copy; }"), ["bool"]);
     }
 
+    /// A marked trait whose fns are holes gives each `Scope::query` (and so a key apart), and
+    /// the fn's own unit is read from it; the same trait unmarked gives none (the control).
+    #[test]
+    fn the_trait_mark_reaches_its_fns_through_the_scope() {
+        use crate::{Findings, RuleSet, Span, Unit, lint};
+        let children = |text: &str| -> std::vec::Vec<bool> {
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut out = Findings::new_in(alloc);
+            let first = text.find("fn a").map_or(0, |at| at as u32);
+            let holes = [Span::new(first, first + "fn a(&self) -> bool;".len() as u32)];
+            let unit = Unit { text, holes: &holes, scope: FILE };
+            match lint(&RuleSet::only(&[R]), &unit, alloc, &mut out) {
+                Ok(linted) => linted.children.iter().map(|child| child.query).collect(),
+                Err(error) => panic!("lint refused {text:?}: {error:?}"),
+            }
+        };
+        assert_eq!(children("#[blaze::query]\npub trait F {\n    fn a(&self) -> bool;\n}"), [true]);
+        assert_eq!(children("pub trait F {\n    fn a(&self) -> bool;\n}"), [false]);
+        let marked = crate::Scope { query: true, ..FILE };
+        assert_ne!(marked.key(), FILE.key());
+        assert_eq!(found(R, "fn a(&self) -> bool;", marked), [("bool", "bool")]);
+        assert!(found(R, "fn a(&self) -> bool;", FILE).is_empty());
+    }
+
     /// Test code is held too (`exempt: TestBits::NONE`): a query trait in a test is still one.
     #[test]
     fn test_code_is_not_exempt() {

@@ -28,15 +28,16 @@ blaze-glob.workspace = true
 blaze-semver.workspace = true
 # `names`: `XID_Start` and `XID_Continue`, the identifier rule of a package name.
 blaze-unicode.workspace = true
+# `native`: the native table and its pin files read strictly (an unknown key named), the pin as
+# JSON. The layout test's `expected.json` reads with them too.
+blaze-data.workspace = true
+blaze-json.workspace = true
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`, the tests' root allocator.
 blaze-own = { workspace = true, features = ["testing"] }
 # `Root`: the root heap a test makes at its top (src/layout/meta_tests.rs), its handles borrowed.
 blaze-mem.workspace = true
-# `expected.json` (what cargo printed for each fixture) read for the layout's test.
-blaze-data.workspace = true
-blaze-json.workspace = true
 
 [lints]
 workspace = true

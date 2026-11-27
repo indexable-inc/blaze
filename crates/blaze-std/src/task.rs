@@ -82,6 +82,8 @@
 //! scope cancelled; a task still running then is a hang (rule 18), and the process stops,
 //! naming it, rather than free what it borrows.
 
+#![blaze::bound_root = "the scheduler: each spawned task's frame is a root the scope reserves at the size its spawn names (Scope::prepare), the bound every allocation inside the task is a share of"]
+
 mod claim;
 mod deque;
 mod help;

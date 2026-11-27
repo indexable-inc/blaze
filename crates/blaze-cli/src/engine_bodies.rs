@@ -8727,12 +8727,12 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         // A refused large allocation need not increase the peak, and an ordinary panic can
         // happen arbitrarily close to the limit. Read the typed refusal at its source.
         let frame_limit = |what: &'static str, heads: Option<&StretchStore<'_>>| {
-            let scratch_full = sc.take_exhaustion();
+            let scratch_full = sc.take_refusal().map(|full| full.used);
             let heads_full = heads.and_then(StretchStore::take_exhaustion);
             let freeze_full = freeze_exhausted.take();
             // A shared stretch has space left by its preceding bodies. No source cell
             // certifies that capacity. Only the body's private reservation starts empty.
-            match frame.take_exhaustion() {
+            match frame.take_refusal().map(|full| full.used) {
                 Some(used) => Some((used, frame.reserved(), what, Stands::OwedNextRequest)),
                 None => match heads_full {
                     Some((used, reserved)) => Some((used, reserved, what, Stands::OwedNextRequest)),

@@ -269,21 +269,15 @@ pub trait Writes: Put {
     /// Each byte as two lowercase hex digits.
     #[inline]
     fn hex_bytes(&mut self, bytes: &[u8]) -> &mut Self {
-        // Sixteen bytes at a time by a vector table lookup, the tail by the scalar table.
-        let mut blocks = bytes.chunks_exact(16);
-        for block in &mut blocks {
-            let hex = crate::simd::hex16(block);
-            match core::str::from_utf8(&hex) {
+        // blaze-hex's encode (sixteen bytes at a time by a vector table lookup), 32 bytes into a
+        // 64-digit stack piece, each piece pushed as one `&str`.
+        let mut piece = [0u8; 64];
+        for chunk in bytes.chunks(32) {
+            match blaze_hex::encode_into(chunk, &mut piece) {
                 Ok(text) => self.put_str(text),
-                Err(_) => unreachable!("hex digits are ASCII"),
+                Err(_) => unreachable!("64 digits hold 32 bytes"),
             }
         }
-        let mut tail = crate::ascii::Ascii::<32>::at_start();
-        for &b in blocks.remainder() {
-            tail.back(crate::ascii::LOWER[usize::from(b >> 4)]);
-            tail.back(crate::ascii::LOWER[usize::from(b & 15)]);
-        }
-        self.put_str(tail.as_str());
         self
     }
 

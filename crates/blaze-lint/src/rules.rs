@@ -14,9 +14,9 @@
 //!
 //! 1. `src/rules/<name>.rs` holding `pub(crate) const RULE: Module = Module { .. };` and its
 //!    tests (`#[cfg(test)] mod tests`, using [`tests::found`]).
-//! 2. lib.rs: the next free id after the last row of `enum Rule` (`MyRule = 54,` after
-//!    `CoreAssertEq = 53`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
-//!    (`MyRule = 1054,`). Lanes that add rules at once take ids in the order they commit.
+//! 2. lib.rs: the next free id after the last row of `enum Rule` (`MyRule = 58,` after
+//!    `RawKeyBytes = 57`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
+//!    (`MyRule = 1058,`). Lanes that add rules at once take ids in the order they commit.
 //! 3. Here: `mod <name>;` and `&<name>::RULE,` at the end of [`MODULES`] (rows in id order).
 //! 4. blaze-lint-defs `lints.rs`: the tool lint `blaze::<lint>` (so `#![deny(blaze::<lint>)]`
 //!    names a known lint), with its count in that crate's tests.
@@ -31,8 +31,12 @@ use crate::{Arg, Rule, Scope, Span, Template, TestBits};
 pub(crate) mod capability_shadowed;
 pub(crate) mod core_assert_eq;
 pub(crate) mod discarded_error;
+pub(crate) mod freestanding_bound;
 pub(crate) mod host_target_fact;
 pub(crate) mod path_by_spelling;
+pub(crate) mod query_option;
+pub(crate) mod raw_key_bytes;
+pub(crate) mod thread_bound_cache;
 
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
 /// told apart by the finding's first argument ([`Sink::report`]).
@@ -45,6 +49,10 @@ pub(crate) const MODULES: &[&Module] = &[
     &host_target_fact::RULE,
     &capability_shadowed::RULE,
     &core_assert_eq::RULE,
+    &query_option::RULE,
+    &thread_bound_cache::RULE,
+    &freestanding_bound::RULE,
+    &raw_key_bytes::RULE,
 ];
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
@@ -121,19 +129,24 @@ pub(crate) struct FileMark {
 }
 
 /// The file marks, a bit each in [`FileMarks`] by index.
-pub(crate) const FILE_MARKS: [FileMark; 2] = [
+pub(crate) const FILE_MARKS: [FileMark; 3] = [
     // A file whose string tables are spellings the language itself defines (keywords, the
     // built-in attributes' names, `cfg` keys): `path-by-spelling` does not report in it.
     FileMark { name: "spelling_table", reason: true },
     // A file that selects the HOST's system calls (blaze's own IO): `host-target-fact` does
     // not report its `cfg(target_*)`.
     FileMark { name: "host_glue", reason: false },
+    // A file that makes root allocators by design (the scheduler's task frames):
+    // `freestanding-bound` does not report its root constructors.
+    FileMark { name: "bound_root", reason: true },
 ];
 
 /// The bit of `#![blaze::spelling_table = ".."]`.
 pub(crate) const SPELLING_TABLE: FileMarks = FileMarks(1 << 0);
 /// The bit of `#![blaze::host_glue]`.
 pub(crate) const HOST_GLUE: FileMarks = FileMarks(1 << 1);
+/// The bit of `#![blaze::bound_root = ".."]`.
+pub(crate) const BOUND_ROOT: FileMarks = FileMarks(1 << 2);
 
 const _: () = assert!(FILE_MARKS.len() <= 16, "the file marks fit FileMarks");
 

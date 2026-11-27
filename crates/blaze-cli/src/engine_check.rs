@@ -2577,7 +2577,8 @@ fn try_test_selection_from_stored<'f>(
             }
             let dir = match list.env_facts(at).seen {
                 blaze_scope::crate_env::SeenRoot::Member { dir } => dir,
-                blaze_scope::crate_env::SeenRoot::Package => continue,
+                // Not a member's tree: a dependency (registry or git) has no member dir.
+                blaze_scope::crate_env::SeenRoot::Package | blaze_scope::crate_env::SeenRoot::Git { .. } => continue,
             };
             members.push((pkg, dir));
         }

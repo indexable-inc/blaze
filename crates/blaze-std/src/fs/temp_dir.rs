@@ -98,12 +98,7 @@ impl Dir<ReadWrite> {
         name.try_extend(prefix.as_bytes()).map_err(TempDirError::Stopped)?;
         name.try_extend(b".").map_err(TempDirError::Stopped)?;
         if let Some(nonce) = nonce {
-            let mut hex = [0u8; 16];
-            for (i, digit) in hex.iter_mut().enumerate() {
-                let nibble = (nonce >> (60 - 4 * i)) & 0xf;
-                *digit = b"0123456789abcdef"[nibble as usize];
-            }
-            name.try_extend(&hex).map_err(TempDirError::Stopped)?;
+            name.try_extend(&blaze_hex::encode_u64(nonce)).map_err(TempDirError::Stopped)?;
             name.try_extend(b".").map_err(TempDirError::Stopped)?;
         }
         let mut decimal = [0u8; 20];

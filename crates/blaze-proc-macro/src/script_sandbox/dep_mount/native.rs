@@ -135,10 +135,7 @@ pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, produc
             DepMount::Tree { .. } => match &producer.tree {
                 Tree::Mem { files, submodules, .. } => {
                     if let Some((sub, commit)) = submodules.first() {
-                        let mut hex = AString::new_in(alloc);
-                        for byte in commit {
-                            let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-                        }
+                        let hex = blaze_hex::Hex(&commit[..]);
                         return Err(LayError::Files {
                             folder: sub.as_str().to_owned(),
                             why: format!("dependency `links = \"{links}\"` contains unpopulated git submodule `{sub}` at commit {hex}"),
@@ -183,12 +180,8 @@ pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, produc
         }
         if let Some(area) = file_area {
             for (name, digest) in stored {
-                let mut hex = String::with_capacity(64);
-                for b in digest {
-                    use core::fmt::Write;
-                    let _ = write!(&mut hex, "{b:02x}");
-                }
-                let src = area.join(&hex);
+                let mut digits = [0u8; 64];
+                let src = area.join(blaze_hex::encode_into(&digest[..], &mut digits).map_err(|e| failed(format!("{name}: {e}")))?);
                 let dst = Path::new(folder).join(name);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| failed(format!("{name}: {e}")))?;

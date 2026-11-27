@@ -471,7 +471,7 @@ impl HermeticClangProbe {
         let Ok(prog) = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23") else {
             return Ok(None);
         };
-        let shelf_hex = hex_bytes(&pin.sha256, alloc);
+        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
         let clang_path = Path::new(home)
             .join(crate::native_setting::SHELF_DIR)
             .join(shelf_hex.as_str())
@@ -501,7 +501,7 @@ impl HermeticClangProbe {
         alloc: Alloc<'a>,
     ) -> Result<(HermeticClangProbe, [u8; 32]), AString<'a>> {
         let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
-        let shelf_hex = hex_bytes(&pin.sha256, alloc);
+        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
         let shelf_path = Path::new(home).join(crate::native_setting::SHELF_DIR).join(shelf_hex.as_str());
         let prog = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23").map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let clang_candidate = shelf_path.join(prog.shelf_path);
@@ -645,7 +645,7 @@ impl HermeticClangProbe {
                 let fail = |msg: AString<'_>| OwnArc::from_str_in(msg.as_str(), shared);
                 let prog = shelf_pins::shelf_program(CLANG_JSON, self.host.as_str(), "clang-23")
                     .map_err(|e| fail(own_fmt(format_args!("{e}"), alloc)))?;
-                let shelf_hex = hex_bytes(&self.shelf_digest, alloc);
+                let shelf_hex = blaze_hex::encode_in(&self.shelf_digest, alloc);
                 let clang_rel = bstd::path::Path::new(prog.shelf_path)
                     .map_err(|_| fail(own_fmt(format_args!("invalid shelf path `{}`", prog.shelf_path), alloc)))?;
                 let mut hasher = blaze_sha256::Sha256::new();
@@ -739,7 +739,7 @@ pub fn open_command_c_probes<'a>(
         // root directly (matching `sweep.rs` reading `v2/build-script/records/c-probe/<hex>`).
         let records: OwnArc<dyn CProbeStore, SharedAlloc<'static>> =
             OwnArc::new_in(DirStore::build_scripts(io.spawner(), io.boot().ok(), &blaze_v2), shared);
-        let shelf_hex = hex_bytes(&pin.sha256, alloc);
+        let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
         let shelf_sub_str = own_fmt(format_args!("toolchain/clang/{}", shelf_hex.as_str()), alloc);
         let Ok(shelf_sub) = bstd::path::Path::new(shelf_sub_str.as_str()) else {
             return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid c-probe shelf path", shared));
@@ -1395,24 +1395,6 @@ fn path_utf8<'a>(path: &Path, alloc: Alloc<'a>) -> Result<SharedStr, AString<'a>
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn hex_nibble(n: u8) -> char {
-    match n & 15 {
-        d @ 0..=9 => char::from(b'0' + d),
-        d => char::from(b'a' + (d - 10)),
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn hex_bytes<'a>(bytes: &[u8; 32], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = OwnString::with_capacity_in(64, alloc);
-    for byte in bytes {
-        out.push(hex_nibble(byte >> 4));
-        out.push(hex_nibble(byte & 15));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
@@ -1446,7 +1428,7 @@ mod tests {
         let home = std::env::var("HOME").expect("HOME must be set");
         let alloc = blaze_own::testing::heap().alloc();
         let pin = clang_pin(CLANG_JSON, host).expect("linux arm64 pin");
-        let pin_hex = super::hex_bytes(&pin.sha256, alloc);
+        let pin_hex = blaze_hex::encode_in(&pin.sha256, alloc);
         let shelf = Path::new(&home).join(crate::native_setting::SHELF_DIR).join(pin_hex.as_str());
         assert!(shelf.join("bin/clang-23").is_file(), "expected unpacked shelf binary at {}", shelf.join("bin/clang-23").display());
         let work_name = format!("blaze-cprobe-diff-{}", std::process::id());
@@ -1476,10 +1458,10 @@ mod tests {
         let table = Table::parse(raw_json.as_bytes(), alloc).expect("table parses");
         let flag_src: &[u8] = b"int main(void) { return 0; }";
         let flag_sha = blaze_sha256::digest(flag_src);
-        let flag_hex = super::hex_bytes(&flag_sha, alloc);
+        let flag_hex = blaze_hex::encode_in(&flag_sha, alloc);
         let family_src: &[u8] = b"#ifdef __clang__\n#pragma message \"clang\"\n#endif\n\n#ifdef __GNUC__\n#pragma message \"gcc\"\n#endif\n\n#ifdef __EMSCRIPTEN__\n#pragma message \"emscripten\"\n#endif\n\n#ifdef __VXWORKS__\n#pragma message \"VxWorks\"\n#endif\n";
         let family_sha = blaze_sha256::digest(family_src);
-        let family_hex = super::hex_bytes(&family_sha, alloc);
+        let family_hex = blaze_hex::encode_in(&family_sha, alloc);
 
         let mut checked = 0usize;
         for row in table.rows() {
@@ -1789,7 +1771,7 @@ mod tests {
             missing_probes.records.put(&sample_key, b"sample-record").expect("put sample c-probe");
             let expected_path = empty_home
                 .join(".blaze/v2/build-script/records/c-probe")
-                .join(super::hex_bytes(&sample_key.0.0, alloc).as_str());
+                .join(blaze_hex::encode_in(&sample_key.0.0, alloc).as_str());
             assert!(
                 expected_path.is_file(),
                 "c-probe store must write directly under .blaze/v2/build-script/records/c-probe/, missing {}",
@@ -3268,7 +3250,7 @@ mod tests {
         if let Ok(home) = std::env::var("HOME")
             && let Ok(pin) = clang_pin(CLANG_JSON, host)
         {
-            let pin_hex = super::hex_bytes(&pin.sha256, alloc);
+            let pin_hex = blaze_hex::encode_in(&pin.sha256, alloc);
             let candidate = Path::new(&home)
                 .join(crate::native_setting::SHELF_DIR)
                 .join(pin_hex.as_str())

@@ -29,10 +29,6 @@ const APPEND_BUDGET: Duration = Duration::from_secs(60);
 /// How long one wait for the download's next event may last: past it, the download is stuck.
 const WITHIN: Duration = Duration::from_secs(60);
 
-fn hex(bytes: &[u8]) -> std::string::String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn main() -> ExitCode {
     let args: std::vec::Vec<std::string::String> = std::env::args().collect();
     let [_, shelf] = args.as_slice() else {
@@ -40,7 +36,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let pin = clang_pin(CLANG_JSON, HOST).unwrap_or_else(|error| panic!("{error}"));
-    let want = hex(&pin.sha256);
+    let want = blaze_hex::Hex(&pin.sha256).to_string();
     let url = format!("{}/{}", pin.release, pin.name);
     let (io, root) = native_world(std::path::Path::new(shelf)).unwrap_or_else(|error| panic!("the shelf {shelf}: {error}"));
     let cx = || io.cx(APPEND_BUDGET, TASK_FRAME).unwrap_or_else(|_| panic!("the shelf {shelf}: the world stopped"));
@@ -102,7 +98,7 @@ fn main() -> ExitCode {
     }
     file.append(&cx(), &held, Durable::No).unwrap_or_else(|error| panic!("{shelf}/{part_name}: {error}"));
     file.close(&cx(), Durable::Yes).unwrap_or_else(|error| panic!("{shelf}/{part_name}: {error}"));
-    let digest = hex(&sha.finish());
+    let digest = blaze_hex::Hex(&sha.finish()).to_string();
     if got != pin.size || digest != want {
         root.remove(&cx(), &part, Durable::Yes).unwrap_or_else(|error| panic!("{shelf}/{part_name}: {error}"));
         eprintln!(

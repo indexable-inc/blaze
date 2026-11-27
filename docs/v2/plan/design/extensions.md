@@ -189,6 +189,20 @@ never re-proved. Contract tests: a generated test keyed like any test (test.md).
 
 ## 6. What bstd makes unnecessary (2026-11-16)
 
+**Revised (owner, 2026-11-27 15:01; D231, effect-check.md):** purity is an effect in the function
+type, assertable of a `Fn` the way `alloc` is. The effect set has a fifth word, `state` (memory
+behind a shared pointer made mutable, a `static mut` or interior-mutable `static`, a
+thread-local, an address made from an integer), and `pure` is a row, not a derived property:
+`panic`, `alloc`, `diverge`, never `state` or `block` (`EffectSet::PURE_BOUND`), written on a fn
+item, in a `Fn*` bound, a fn pointer or a `dyn Fn` type. `pure`, `noalloc`, `nopanic` and
+`nonblocking` are read as bounds on that row, `expect(..)` as the exact row; `pure` moves from
+DERIVE to KEEP below. The effect summary is computed by crates/blaze-effects (written, not
+compiled, not yet called by `blaze check`): until a crate opts in with `#![blaze::effects]` the
+marks stay inert, and nothing below says they are enforced. Written 2026-11-27, not compiled:
+a fn item's attribute forms reach its head as `FnHead::effects` (head record 47). The
+in-signature form and `#[blaze::pure] F` are specified in effect-check.md and not built.
+blaze-int carries `#![blaze::effects]`, but it is still `Unchecked`.
+
 The owner, 2026-11-16: on bstd an effect is a value you are handed (an allocator, `Io` or a
 narrower capability, `&Cx` for a wait), and under the blaze edition Rust's `std` has no name
 (std.md, "The blaze edition: opting in"). So a property the signature already states needs no
@@ -229,7 +243,7 @@ is not in the signature and not local.
 | lock order, lock across wait | bstd's `RankedLock<T, R>` (crates/blaze-std/src/sync/ranks.rs): taking a lock not above the token's rank is a compile error; a guard borrows the task's `Order`, the one way to `&Cx` | ranks.rs says it: code that also holds the bare `cx` can wait with a guard live "by convention until blaze's check". That check is local to one body: a guard or a non-`Send` value live across a call that takes `&Cx` |
 | suspend | a park happens only inside a call taking `&Cx`: the signature says "may suspend" | same local check as above (rule 27) |
 | positions | the new layer's records hold item-relative ranges by type (`BodyRange`, rule 71, 76); a file position is made only to print | none on the new layer; all 43 uses are in the old front end |
-| purity of a memo's compute (2026-11-27, D226, shared-memo.md) | bstd's `Immutable` auto trait (crates/blaze-std/src/sync/memo.rs): no `UnsafeCell` anywhere a value reaches, no `&mut`; `Memo::get_or_compute` takes only an `F: Immutable` closure, so a compute that captures a `Cell`, an atomic, a lock or a `&mut` does not compile. No fifth effect: a bound on the library's one entry point (written, not compiled) | the hidden-state hole above (a `static` with interior state), `unsafe` and ambient IO; `AssumedPure::new(reason, f)` is the counted escape (one use: source.rs's beginnings search, whose `&Records` holds `Cell`s) |
+| purity of a memo's compute (2026-11-27, D226, shared-memo.md) | bstd's `Immutable` auto trait (crates/blaze-std/src/sync/memo.rs): no `UnsafeCell` anywhere a value reaches, no `&mut`; `Memo::get_or_compute` takes only an `F: Immutable` closure, so a compute that captures a `Cell`, an atomic, a lock or a `&mut` does not compile. An interim bound on the library's one entry point (written, not compiled); superseded 2026-11-27 by the owner's word (D231): the bound becomes the effect row `#[blaze::pure] F` checked at the call by blaze-effects' `check_bound_args`, and `Immutable` and `AssumedPure` go when that check runs on bstd (a `tools/switches.txt` row) | the hidden-state hole above (a `static` with interior state), `unsafe` and ambient IO; `AssumedPure::new(reason, f)` is the counted escape (one use: source.rs's beginnings search, whose `&Records` holds `Cell`s) |
 | panic | **not in the signature** (a `Result` return does not exclude a panic) | needs the callees: propagation |
 | diverge | loops are local to a body; recursion is a cycle of calls | needs the call graph for cycles: propagation |
 
@@ -269,12 +283,12 @@ nopanic is a real claim. blaze-sim, -graph, -kernel are std test or old-layer cr
 | noalloc | DERIVE | no allocator in the signature; a per-item rule on global-heap paths in edition crates; the refuser | 542 | delete the attribute |
 | nonblocking | DERIVE | no `&Cx`/`Io`; spins are `diverge` | 520 | delete |
 | sans_io, capabilities, `effects` gate | DELETE | no capability in reach; `std` unnameable; "this module is sans-IO" derived per item from signatures | 272, 0, 0 | delete |
-| pure | DERIVE | no capability parameter, `Freeze` arguments by reference, `Freeze` statics, checked program | 260 | delete |
+| pure | KEEP (2026-11-27, D231; was DERIVE) | the row `panic, alloc, diverge` (no `state`, no `block`), checked by blaze-effects' summary on an opted-in crate; on a type parameter, the bound a closure argument is checked against at the call | 464 | none; checked once the crate opts in |
 | answers_request, bounded_turn (its io/block/sync/lock part) | LIBRARY | a narrowed capability (bstd `narrow.rs`) | 0, 0 | delete |
 | lock_checked, lock order | LIBRARY | `RankedLock<T, R>` | 0 | delete |
 | may_suspend, guard across a wait | DERIVE + KEEP local | "takes `&Cx`" is the suspend fact; one body check: guard or non-`Send` value live across such a call | 0 | delete |
 | renders_positions | DELETE | item-relative ranges by type | 43 (old front end, gone at the switch) | delete |
-| expect, may | KEEP `expect` with its four words (blaze-ty `EffectSet`); `may` refused | | 0 | |
+| expect, may | KEEP `expect` with its five words (blaze-ty `EffectSet`; `state` added 2026-11-27, D231); `may` refused | blaze-effects' `check_declared` (exact list), written, not compiled, not yet called | 1 | |
 | nopanic | RESPELL | an `expect(..)` list without `panic`; `panic` and `diverge` are the two words that need the callees (propagation) | 400 | rewrite as `expect(..)` |
 | linear, consumes | KEEP local | callee signatures + one body (ownership lane) | 17, 32 | none |
 | holds, program_lifetime | DERIVE | reflection (`PhantomData<T>`, no `Drop`, no parameter) | 2, 0 | delete |
@@ -288,5 +302,6 @@ nopanic is a real claim. blaze-sim, -graph, -kernel are std test or old-layer cr
 DERIVE attribute there is inert (accepted, recorded, unchecked); the fix that removes it runs when
 the crate moves onto the edition. No interim check. blaze's own crates lose nothing they have:
 nothing has checked these words since blaze-lints and hir-ty-pure's lints were deleted
-(8e87a017ff). The four-word effect set exists in function types (blaze-ty `effect_ty.rs`); no
-walk checks a body's effects on the item layer yet.
+(8e87a017ff). The five-word effect set exists in function types (blaze-ty `effect_ty.rs`); the
+walk that computes a body's summary is written (crates/blaze-effects, 2026-11-27) but not compiled
+and not called by `blaze check`, so no body's effects are checked on the item layer yet.

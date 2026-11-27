@@ -202,16 +202,6 @@ fn text<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
     out
 }
 
-fn hex<'a>(bytes: &[u8; 32], alloc: Alloc<'a>) -> AString<'a> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out: AString<'a> = String::new_in(alloc);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    out
-}
-
 /// `path` resolved (Seatbelt matches resolved paths), as text in `alloc`; `missing` makes the
 /// error for a path that cannot be resolved.
 fn resolved<'a>(
@@ -235,7 +225,7 @@ pub fn command_native_setting<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let digest = hex(&toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?.sha256, alloc);
+    let digest = blaze_hex::encode_in(&toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?.sha256, alloc);
     let shelf = text(&[home, "/", SHELF_DIR, "/", digest.as_str()], alloc);
     let work = text(&[home, "/", NATIVE_WORK_DIR, "/", command], alloc);
     native_setting(shelf.as_str(), sdk, work.as_str(), host, alloc)
@@ -258,7 +248,7 @@ pub fn native_setting<'a>(
         return Err(NativeSettingError::PinnedSysroot { host });
     }
 
-    let digest = hex(&pin.sha256, alloc);
+    let digest = blaze_hex::encode_in(&pin.sha256, alloc);
     let named = String::from_str_in(shelf, alloc);
     let shelf = resolved(&named, |path, error| NativeSettingError::NoShelf { path, error }, alloc)?;
     if shelf.as_str().rsplit('/').next() != Some(digest.as_str()) {
@@ -286,7 +276,7 @@ pub fn native_setting<'a>(
             };
             String::from_str_in(version, alloc)
         }
-        Sysroot::LinuxHost => hex(&blaze_sha256::digest(&settings), alloc),
+        Sysroot::LinuxHost => blaze_hex::encode_in(&blaze_sha256::digest(&settings), alloc),
         Sysroot::Pinned { .. } => return Err(NativeSettingError::PinnedSysroot { host }),
     };
 

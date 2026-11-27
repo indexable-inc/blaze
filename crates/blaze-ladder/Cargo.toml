@@ -68,6 +68,9 @@ blaze-flow-lower.workspace = true
 # (front2 tables/task.rs `keep_checked`).
 blaze-body.workspace = true
 blaze-body-lower.workspace = true
+# A fn head's declared effect row (front2 heads.rs `FnHead::effects`, blaze-effects marks.rs)
+# and, once the check hook lands, the effect check itself (docs/v2/plan/design/effect-check.md).
+blaze-effects.workspace = true
 blaze-emit.workspace = true
 # The code record's form (`bzcode03`) and its declared section (D106): `declare`, `Declares`.
 blaze-tier.workspace = true

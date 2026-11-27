@@ -795,7 +795,7 @@ impl<'n> StretchStore<'n> {
 
     /// Takes any recorded exhaustion of the stretch heads frame, returning `(used, reserved)`.
     pub fn take_exhaustion(&self) -> Option<(usize, usize)> {
-        self.heads_frame.take_exhaustion().map(|used| (used, self.heads_frame.reserved()))
+        self.heads_frame.take_refusal().map(|full| (full.used, self.heads_frame.reserved()))
     }
 
     /// Number of times this stretch store rolled over (due to taint or exceeding `cap`).

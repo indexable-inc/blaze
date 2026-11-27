@@ -83,6 +83,9 @@ pub(crate) struct Tok {
 #[derive(Clone, Copy)]
 struct Frame {
     block: Block,
+    /// A trait's braces whose attributes say `#[blaze::query]`: the fns directly in it are
+    /// facts `query-option` reads ([`crate::Scope::query`]).
+    query: bool,
 }
 
 /// A function seen by the recursion rule.
@@ -322,6 +325,7 @@ pub(crate) fn run_with<'a>(
         fns: &mut scratch.fns,
         children: &mut scratch.children,
         header: None,
+        header_query: false,
         sig: None,
         in_use: false,
         defining: false,
@@ -389,6 +393,7 @@ pub(crate) fn run_file_imports<'a>(
         fns: &mut scratch.fns,
         children: &mut scratch.children,
         header: None,
+        header_query: false,
         sig: None,
         in_use: false,
         defining: false,
@@ -433,6 +438,9 @@ pub(crate) struct Pass<'u, 's, 'a> {
     children: &'s mut AVec<'a, Scope>,
     /// From `impl`, `trait` or `mod` to the `{` or `;` after it: the block it opens.
     header: Option<Block>,
+    /// The `header` is a trait's whose attributes say `#[blaze::query]` (read only while
+    /// `query-option` runs): what its braces' [`Frame::query`] is.
+    header_query: bool,
     sig: Option<Sig>,
     /// From the word `use` to its `;`.
     in_use: bool,
@@ -901,8 +909,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Some(_) => Block::Other,
             None => self.header.unwrap_or(Block::Other),
         };
+        let query = block == Block::Trait && self.header_query;
         self.header = None;
-        self.frames.push(Frame { block });
+        self.header_query = false;
+        self.frames.push(Frame { block, query });
     }
 
     /// A child item: its scope, from where it is in this item's text.
@@ -932,6 +942,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             own_heads: self.scope.own_heads,
             statics: self.scope.statics,
             lock_reason: self.scope.lock_reason || self.reasoned(t.start),
+            // Only a hole directly in a marked trait's braces: a fn's body's items are not facts.
+            query: self.frames.last().is_some_and(|f| f.query),
             trust_unsafe: self.scope.trust_unsafe,
             in_hermetic: self.scope.in_hermetic,
             marks: self.scope.marks,
@@ -1006,6 +1018,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     }
                 }
                 W_IMPL | W_TRAIT | W_MOD if self.sig.is_none() => {
+                    // A `#[blaze::query]` trait's fns are `query-option`'s ([`Scope::query`]):
+                    // read only when it runs, as `lock_exception`'s reasons are.
+                    self.header_query = word_id == W_TRAIT && rules.runs(Rule::QueryOption) && {
+                        let view = crate::rules::View { text: self.text, toks: &self.toks[..], scope: self.scope };
+                        crate::rules::query_option::marks_query(&view, i)
+                    };
                     self.header = Some(match word_id {
                         W_IMPL => Block::Impl,
                         W_TRAIT => Block::Trait,

@@ -336,6 +336,18 @@ pub enum Rule {
     /// core's `assert_eq!`/`assert_ne!` where bstd's print by reflection:
     /// `blaze::core_assert_eq`, rules/core_assert_eq.rs.
     CoreAssertEq = 53,
+    /// A fact of a `#[blaze::query]` trait answered as `Option` or `bool`:
+    /// `blaze::query_option`, rules/query_option.rs.
+    QueryOption = 54,
+    /// A cache or slot behind a thread-bound cell in a struct field:
+    /// `blaze::thread_bound_cache`, rules/thread_bound_cache.rs.
+    ThreadBoundCache = 55,
+    /// A memory or time bound that is no share of a parent's: `blaze::freestanding_bound`,
+    /// rules/freestanding_bound.rs.
+    FreestandingBound = 56,
+    /// A key digest fed raw bytes or an integer's `MAX` by hand: `blaze::raw_key_bytes`,
+    /// rules/raw_key_bytes.rs.
+    RawKeyBytes = 57,
 }
 
 impl Rule {
@@ -814,6 +826,10 @@ pub enum Template {
     HostTargetFact = 1051,
     CapabilityShadowed = 1052,
     CoreAssertEq = 1053,
+    QueryOption = 1054,
+    ThreadBoundCache = 1055,
+    FreestandingBound = 1056,
+    RawKeyBytes = 1057,
 }
 
 impl Template {
@@ -1222,6 +1238,10 @@ pub struct Scope {
     /// An ancestor item carries `#[blaze::lock_exception(..)]` (D179): the locks the item
     /// constructs have their reason, which `lock-without-reason` reads.
     pub lock_reason: bool,
+    /// The item is a fn directly in a trait whose attributes say `#[blaze::query]`
+    /// (rules/query_option.rs `marks_query`, read by the engine's `hole`): what `query-option`
+    /// reads. An item-level mark, so not one of the file marks.
+    pub query: bool,
     /// The crate root carries a valid `#![blaze::trust(unsafe, reason = "..")]` grant
     /// ([`RootMarks::trust_unsafe`]): what `workspace-unsafe` reads.
     pub trust_unsafe: bool,
@@ -1248,6 +1268,7 @@ impl Scope {
             own_heads: OwnHeads::NONE,
             statics: 0,
             lock_reason: false,
+            query: false,
             trust_unsafe: false,
             in_hermetic: false,
             marks: FileMarks::NONE,
@@ -1303,7 +1324,8 @@ impl Scope {
     }
 
     /// Everything in the scope as one integer, for the record's key: two scopes with one key
-    /// are equal. The low 64 bits as before the file marks; the marks in bits 64..80.
+    /// are equal. The low 64 bits as before the file marks; the marks in bits 64..80;
+    /// `query` in bit 80.
     pub const fn key(&self) -> u128 {
         let c = &self.context;
         let clone_above = if c.clone_above.dist == 0 {
@@ -1358,7 +1380,7 @@ impl Scope {
             | (self.lock_reason as u64) << 60
             | (self.trust_unsafe as u64) << 61
             | (seqcst_bits >> 4) << 62;
-        (low as u128) | (self.marks.0 as u128) << 64
+        (low as u128) | (self.marks.0 as u128) << 64 | (self.query as u128) << 80
     }
 }
 

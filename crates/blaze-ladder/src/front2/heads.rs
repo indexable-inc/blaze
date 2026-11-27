@@ -1413,6 +1413,11 @@ pub struct FnHead<'n> {
     /// Opt-in checked complexity contract (`#[blaze::cost(...)]`), persisted in `K_FN` and
     /// exposed to `blaze-typeck` via `TypeAttrs::with_cost`.
     pub cost: tc::CostContract,
+    /// Its declared effect row (`#[blaze::pure]`, `#[blaze::expect(..)]`, `noalloc`, `nopanic`,
+    /// `nonblocking`), persisted in `K_FN` after `cost`: what the effect check holds the body
+    /// to (docs/v2/plan/design/effect-check.md). A head the front end makes with no text of
+    /// its own (a ctor, a synthesized default) is [`blaze_effects::ItemRow::Unmarked`].
+    pub effects: blaze_effects::ItemRow,
     /// `#[rustc_legacy_const_generics(i, ..)]`'s positions, as written: the call argument at
     /// each is the next own const generic argument (blaze-typeck rules/legacy_const.rs). Empty
     /// for every other fn.
@@ -3917,6 +3922,7 @@ impl<'n> Store<'n> {
                 c_variadic: false,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
@@ -4062,6 +4068,7 @@ impl<'n> Store<'n> {
                 c_variadic: false,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(decl),
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 legacy_const_generics: blaze_own::Vec::new_in(alloc),
                 inputs: blaze_own::Vec::new_in(alloc),
                 output: bool_ty,
@@ -5841,6 +5848,7 @@ impl<'n> Store<'n> {
                         let row = FnHead {
                             qualifiers: FnQualifiers::of(mv)?,
                             cost: tc::CostContract::NONE,
+                            effects: blaze_effects::ItemRow::Unmarked,
                             lib: key, text: m.text, text_prefix: None, text_inline: false, container: Some(ck), parent: own + 1, own: 0, declared: 0, self_param: false,
                             header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
                             module, params: exact_in(&ps, head_alloc), consts: exact_in(&cs, head_alloc), bounds: exact_in(&bounds, head_alloc), self_: env.self_, self_assoc: blaze_own::Vec::new_in(head_alloc),
@@ -6071,6 +6079,7 @@ impl<'n> Store<'n> {
                 text,
                 qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 text_prefix: None,
                 text_inline: true,
                 container: None,
@@ -6622,6 +6631,7 @@ impl<'n> Store<'n> {
             let row = FnHead {
                 qualifiers: FnQualifiers::of(cv)?,
                 cost: tc::CostContract::NONE,
+                effects: blaze_effects::ItemRow::Unmarked,
                 lib: key, text, text_prefix: None, text_inline: false, container: Some(ck), parent: generics, own: 0, declared: 0, self_param: false,
                 header, c_variadic: false, legacy_const_generics: blaze_own::Vec::new_in(head_alloc), inputs: blaze_own::Vec::new_in(head_alloc), output, has_body,
                 module: env.module, params: exact_in(env.params, head_alloc), consts: exact_in(env.consts, head_alloc), bounds: exact_in(bounds, head_alloc), self_: env.self_, self_assoc: exact_in(env.self_assoc, head_alloc),
@@ -6892,6 +6902,7 @@ impl<'n> Store<'n> {
                     text,
                     qualifiers: FnQualifiers::CONST.note_lifetimes(text),
                     cost: tc::CostContract::NONE,
+                    effects: blaze_effects::ItemRow::Unmarked,
                     text_prefix: None,
                     text_inline: true,
                     container: None,
@@ -7398,6 +7409,9 @@ impl<'n> Store<'n> {
         let mut qualifiers = FnQualifiers::of_flags(flags).note_lifetimes(text);
         let mut cost = tc::CostContract::NONE;
         let mut saw_cost = false;
+        // Its declared effect row (effect-check.md, "Rows and marks"): a wrong form is kept as
+        // the error the effect check names, never as unmarked.
+        let mut marks = blaze_effects::MarksReader::new();
         if container_const {
             qualifiers.0 |= FnQualifiers::CONST.0;
         }
@@ -7406,6 +7420,12 @@ impl<'n> Store<'n> {
             let a = v.attr(n)?;
             let path = v.text_at(a.path)?.trim();
             qualifiers.attribute(path);
+            let mark_args = match a.meta {
+                lf::AttrMeta::Path => blaze_effects::Args::None,
+                lf::AttrMeta::Tokens => blaze_effects::Args::Tokens(v.text_at(a.args)?),
+                lf::AttrMeta::KeyValue | lf::AttrMeta::Unsafe => blaze_effects::Args::Other,
+            };
+            marks.read(path, mark_args);
             if path == "rustc_legacy_const_generics" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
                 legacy_positions(v.text_at(a.args)?, r, &mut legacy_const_generics)?;
@@ -7561,6 +7581,7 @@ impl<'n> Store<'n> {
                 c_variadic,
                 qualifiers,
                 cost,
+                effects: marks.finish(),
                 legacy_const_generics,
                 inputs,
                 output,

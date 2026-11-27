@@ -36,6 +36,9 @@ pub mod crc32c;
 /// [`ContentId::of_array`] and [`ContentId::of_each`]: many IDs into the caller's slots.
 mod each;
 pub mod fuse;
+/// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest
+/// (docs/v2/plan/design/key-parts.md).
+pub mod key;
 pub mod keyed;
 mod many;
 pub use many::ManyScratch;

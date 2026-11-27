@@ -249,3 +249,17 @@ Format for new entries:
 - **Kind**: `language` (rule 21)
 - **Friction / Bug**: `hyperion-flecs-c`'s script compiles `flecs_distr::DIR`/`flecs.c`, where `flecs-distr` (git, a build-dependency) defines `DIR = env!("CARGO_MANIFEST_DIR")`. Under D96 (2) every dependency's root is `/package`, so inside the script the const names the script's OWN package. `dep_mount` renames `/package` paths only for `links` producers' `DEP_*` values. A deferred C request then names `/package/flecs.c` in the wrong tree. This is not yet observed: `check` defers the compile, so it surfaces at `run`/`build`.
 - **Request**: Serve each fetched package in a script's build-dependency closure read-only at a distinct, workspace-independent guest root. That root is the package's `CARGO_MANIFEST_DIR` when it is compiled for the script side, with its tree's digest in the key. Until then, a C request naming a `/package` file that the tree lacks fails at the script's run, naming the build-dependency, not later at the compile.
+
+### 2026-11-27 — git dependency root (D230): what stays open after the script side
+
+- **Area**: `crates/blaze-cli/src/fetch.rs` (~1226, `Machine::wanting`), `crates/blaze-drive/src/fetch_task.rs`, `crates/blaze-cli/src/scripts.rs` `files_of`/`tree_of`, `crates/blaze-world/src/list.rs:518-561` + `crate_list.rs:420,713,947`, `crates/blaze-proc-macro/src/native_unit.rs:507-516`
+- **Kind**: `language` (rule 4)
+- **Friction / Bug**: built (uncompiled): `SeenRoot::Git`, `ScriptRoot::git`, `script_sandbox::fetched_tree` (a git dependency's script is served its commit's whole record at `/repo`, the package at `/repo/<dir>`), `blaze_fetch::submodule` (`.gitmodules` + gitlinks to `Unit::Git`s). Not built: the fetch stage does not fetch submodule commits yet, and no caller hands their records to `fetched_tree`, so flecs-c's `vendor/flecs/distr/flecs.c` is now in the tree but inside an unpopulated submodule (refused by name). The crate side still sees `/package` for a git crate, so a script's `cargo:rustc-env` naming its manifest dir is not under the crate's root. The native runner writes a `Tree::Mem` whole and takes the written root as the package folder (wrong for a git tree). A link in a fetched record is served as its target's text, never followed.
+- **Request**: pieces C2, C3, D1-D3 of `docs/v2/plan/design/git-dep-root.md`, each with its file and signature there.
+
+### 2026-11-27 — pinned native inputs (D232): no bzip2 or xz decoder, and an opt-out table nothing read
+
+- **Area**: `crates/blaze-fetch/src/native.rs` (`Format::of`), `crates/blaze-deflate` (siblings wanted), `crates/blaze-report/src/rules.rs`, root `Cargo.toml` `[workspace.metadata.blaze.sandbox]`
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: CEF ships only `.tar.bz2` and LLVM/clang ship `.tar.xz`; the tree decodes gzip and zstd only, so `cef` cannot be unpacked even with the reader, mount and pin written. Separately, `unsandboxed-build-scripts` and `build-script-link-dirs` sat in the root manifest and in three rule texts for weeks with no reader: a `[workspace.metadata.blaze.*]` key nothing reads is silently ignored.
+- **Request**: (1) a streaming, bounded bzip2 decoder crate and an xz/LZMA2 one beside blaze-deflate (native-inputs.md, Open 3). (2) The workspace-metadata reader refuses any `[workspace.metadata.blaze.*]` table or key no reader takes, naming it (the strict `Cursor::fields` check at the table's root, one place), so a dead opt-out fails the load instead of reading as a promise.

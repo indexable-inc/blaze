@@ -329,7 +329,7 @@ const RULES: &[Rule<'static>] = &[
         id: "sandbox-everything",
         skill: "compiler-correctness",
         line: "Build scripts and proc macros run sandboxed; fail if no sandbox can be made.",
-        info: "Build scripts and proc macros always run sandboxed, on every platform; where no sandbox can be made, blaze stops. Sandboxed tests are an opt-in experiment. The only ways out are the documented manifest opt-outs and `BLAZE_SANDBOX=off`; nothing new that runs user code runs outside by default.",
+        info: "Build scripts and proc macros always run sandboxed, on every platform; where no sandbox can be made, blaze stops. Sandboxed tests are an opt-in experiment. There is no way out: a library or tool from outside the package is a pinned native input (`[workspace.metadata.blaze.native.<name>]`, docs/v2/plan/design/native-inputs.md) mounted read-only at `/native/<name>`, and a spawn is answered from the pinned tool's facts or refused by name.",
         reason: Some(r#""Everything should by default be in sandbox and yea it should have sandbox support macos" (Andrew, 2026-10-26). Sandboxed tests became an opt-in experiment on 2026-10-27 (Andrew)."#),
         link: Some("docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key"),
         also_in: &[],
@@ -1095,7 +1095,7 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
 - **Keys.** Flag a key that misses an input of its value (the text, what a name resolves to, cfg, features, target, toolchain, a type's layout, a late input such as `env!`) or holds anything of the machine (a path, a host name, a time, an address).
 - **Unsafe.** Flag unsafe code (loader, patcher, launcher) whose assumption no comment states.
 - **Durability and concurrency.** Flag a change to concurrent, durable, crash-recovering, billing or deleting code (atomics, locks, a sync, the generation flip, compaction) without a DST that crashes, fails syncs and interleaves it, with an oracle and a planted bug (`dst-not-review`); reasoning is a lead, not a substitute.
-- **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside the sandbox by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths) not through a documented opt-out.
+- **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside the sandbox by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths): there is no opt-out, and a native library or tool comes in only as a pinned native input.
 - **Trust.** Flag bytes trusted unverified: a fetched record mapped before its signed statement, digest and size limits are checked; a shared namespace written by anything but a trusted builder (CI, the remote workers); private code, read lists or names leaving their namespace; a path escaping its directory; a socket other users can reach; network CBOR decoded without limits.
 - **Secrets.** Flag secrets (tokens, signing keys) in logs, CI output, records or the store, and workflows that expose secrets to forked pull requests."#;
 

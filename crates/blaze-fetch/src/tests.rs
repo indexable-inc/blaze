@@ -8,6 +8,7 @@ mod index;
 mod local_step;
 mod peer_race;
 mod sim;
+mod submodule;
 
 #[test]
 fn digests_parse_and_print_as_algo_colon_hex() {

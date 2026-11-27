@@ -891,9 +891,11 @@ impl ScriptSandbox {
         let subject = |prefix: &str| blaze_own::format_in!(alloc, "{prefix}{key}").as_str().to_owned();
         self.record(subject(SPAWN_ANSWER), Some(answer.digest(alloc)));
         if let Some(grant) = setting.executor_id(alloc) {
-            // The package pin covers a fetched tree. A member's tree is mutable between
-            // commands, so reproduce the request's whole read grant with checkout cells.
-            if script.root.seen() == SeenRoot::Package || self.record_executor_tree(tree, alloc) {
+            // The package pin covers a fetched tree (a registry crate's, or a git package's
+            // repository at the locked commit, its submodules at their gitlinks' commits: D230).
+            // A member's tree is mutable between commands, so reproduce the request's whole
+            // read grant with checkout cells.
+            if matches!(script.root.seen(), SeenRoot::Package | SeenRoot::Git { .. }) || self.record_executor_tree(tree, alloc) {
                 self.record(subject(SPAWN_GRANT), Some(grant));
             }
         }

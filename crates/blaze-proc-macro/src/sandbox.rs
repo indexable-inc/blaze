@@ -95,6 +95,11 @@ pub enum Files {
     /// A record's files (a fetched package's, read in place from its fetch record), by their
     /// path from the package's folder, sorted by path, each once.
     Listed(std::sync::Arc<[(String, ListedBytes)]>),
+    /// A git package's record whole (D230): its repository's files by their path from the
+    /// repository's root, sorted by path, each once, served at `/repo` with the package at
+    /// `root`'s dir in it: the root its crate's `CARGO_MANIFEST_DIR` and its build script
+    /// (`script_sandbox::fetched_tree`) see, as Cargo's checkout of the repository gives it.
+    Repo { files: std::sync::Arc<[(String, ListedBytes)]>, root: crate::script_sandbox::ScriptRoot },
     /// A workspace member's (D96 (3)): its workspace's folder on disk, served at `/workspace`
     /// with the member at `root`'s dir in it; paths are from the workspace's folder.
     Member { workspace: PathBuf, root: crate::script_sandbox::ScriptRoot },
@@ -105,6 +110,7 @@ impl std::fmt::Debug for Files {
         match self {
             Files::Folder(dir) => write!(f, "Folder({})", dir.display()),
             Files::Listed(files) => write!(f, "Listed({} files)", files.len()),
+            Files::Repo { files, root } => write!(f, "Repo({} files at {})", files.len(), root.seen()),
             Files::Member { workspace, root } => write!(f, "Member({} at {})", workspace.display(), root.seen()),
         }
     }
@@ -118,11 +124,12 @@ enum Found {
 
 impl Files {
     /// What a macro served these files sees as its package's root (D96): `/package` for a
-    /// dependency's, `/workspace/<dir>` for a member's.
+    /// registry dependency's, `/repo/<dir>` for a git one's (D230), `/workspace/<dir>` for a
+    /// member's.
     pub fn seen(&self) -> blaze_expand::seen::SeenRoot<'_> {
         match self {
             Files::Folder(_) | Files::Listed(_) => blaze_expand::seen::SeenRoot::Package,
-            Files::Member { root, .. } => root.seen(),
+            Files::Member { root, .. } | Files::Repo { root, .. } => root.seen(),
         }
     }
 
@@ -161,7 +168,7 @@ impl Files {
     }
 
     fn submodule_covering(&self, rel: &str) -> Option<(&str, [u8; 20])> {
-        let Files::Listed(files) = self else { return None };
+        let (Files::Listed(files) | Files::Repo { files, .. }) = self else { return None };
         for (path, bytes) in files.iter() {
             let ListedBytes::Submodule(commit) = bytes else { continue };
             if rel == path.as_str()
@@ -194,7 +201,7 @@ impl Files {
             Files::Folder(root) | Files::Member { workspace: root, .. } => {
                 Ok(self.real(root, rel)?.and_then(|real| stat_of(&real)).map(|(filetype, size)| if filetype == Filetype::Directory { Found::Folder } else { Found::File(size) }))
             }
-            Files::Listed(files) => {
+            Files::Listed(files) | Files::Repo { files, .. } => {
                 if let Some((path, commit)) = self.submodule_covering(rel) {
                     let hex = Self::submodule_hex(&commit);
                     return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));
@@ -211,7 +218,7 @@ impl Files {
     fn bytes(&self, rel: &str) -> Result<Option<Vec<u8>>, String> {
         match self {
             Files::Folder(root) | Files::Member { workspace: root, .. } => Ok(self.real(root, rel)?.and_then(|real| std::fs::read(real).ok())),
-            Files::Listed(files) => {
+            Files::Listed(files) | Files::Repo { files, .. } => {
                 if let Some((path, commit)) = self.submodule_covering(rel) {
                     let hex = Self::submodule_hex(&commit);
                     return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));
@@ -225,7 +232,7 @@ impl Files {
     fn listing(&self, rel: &str) -> Result<Vec<(Vec<u8>, Filetype)>, String> {
         match self {
             Files::Folder(root) | Files::Member { workspace: root, .. } => Ok(self.real(root, rel)?.map(|real| listing(&real)).unwrap_or_default()),
-            Files::Listed(files) => {
+            Files::Listed(files) | Files::Repo { files, .. } => {
                 if let Some((path, commit)) = self.submodule_covering(rel) {
                     let hex = Self::submodule_hex(&commit);
                     return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));

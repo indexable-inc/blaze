@@ -18,6 +18,7 @@ hex	crates/blaze-hex	blaze_hex
 integer casts	crates/blaze-int	blaze_int::Int
 json	crates/blaze-json	blaze_json
 json string escaping	crates/blaze-text	blaze_text::escape::json
+key encoding (KeyPart, KeyWriter)	crates/blaze-ids	blaze_ids::key
 leb128	crates/blaze-leb128	blaze_leb128
 memchr	crates/blaze-memchr	blaze_memchr::memchr
 memo (claimed, published, shared)	crates/blaze-std	bstd::sync::Memo

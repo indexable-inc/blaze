@@ -42,7 +42,7 @@ use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::{AVec, Alloc, Bump, Erased, Vec as OwnVec};
 use blaze_proc_macro::module::{Exported, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
-use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
+use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree};
 use blaze_proc_macro::script_unit::{self, Setting};
 use blaze_proc_macro::spawn_route::SpawnSetting;
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
@@ -1581,35 +1581,16 @@ fn run_dep_build_script(
             .files(unit.package)
             .map_err(|e| std::format!("fetched files for {}: {e}", unit.name.as_str()))?;
         let git = match &lock.packages[unit.package.index()].source {
-            LockSource::Git { commit, .. } => {
-                blaze_build_script::git::Oid::parse_hex(commit.as_bytes())
-            }
+            // A git package is never taken for a registry crate (rule 3): a commit that is not
+            // 40 hex digits is refused by name, as scripts.rs `files_of` refuses it.
+            LockSource::Git { commit, .. } => Some(blaze_build_script::git::Oid::parse_hex(commit.as_bytes()).ok_or_else(|| {
+                std::format!("{}: the lock's commit `{commit}` is not 40 hex digits", unit.name.as_str())
+            })?),
             _ => None,
         };
-        let mut decoded: OwnVec<(&str, FileBytes<'_, &Frame>), &Frame> =
-            OwnVec::with_capacity_in(view.len(), &frame);
-        let mut submodules: OwnVec<(&str, [u8; 20]), &Frame> = OwnVec::new_in(&frame);
-        for entry in view.entries() {
-            if entry.mode == blaze_fetch::Mode::Submodule {
-                if let Some(commit) = entry.submodule_commit() {
-                    submodules.push((entry.path, commit));
-                }
-                continue;
-            }
-            let bytes = entry
-                .read_in(&frame)
-                .map_err(|e| std::format!("decode {} in {}: {}", entry.path, unit.name.as_str(), blaze_text::Shown(&e)))?;
-            decoded.push((entry.path, bytes));
-        }
-        (
-            mem_tree_with_submodules(
-                decoded.iter().map(|(p, b)| (*p, b.as_slice())),
-                submodules.iter().copied(),
-                dir.as_str(),
-                git,
-            ),
-            ScriptRoot::package(),
-        )
+        // The one mount plan of a fetched package (D230, script_sandbox.rs `fetched_tree`).
+        fetched_tree(&view, dir.as_str(), git, &[], &frame)
+            .map_err(|e| std::format!("the fetched tree of {}: {e}", unit.name.as_str()))?
     };
 
     let rt = ScriptRuntime::new(store).map_err(|e| std::format!("ScriptRuntime init: {e}"))?;

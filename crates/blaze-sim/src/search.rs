@@ -199,11 +199,10 @@ impl Given {
     }
 }
 
-/// A setting's value as a decimal number: digits only, no sign, no space.
-#[expect(
-    blaze::dropped_error,
-    reason = "the value is checked to be decimal digits first, so the parse can only fail by being out of the type's range, which `GivenError::NotANumber` says"
-)]
+/// A setting's value as a decimal number: digits only, no sign, no space. The value is checked
+/// to be decimal digits first, so the parse can only fail by being out of the type's range,
+/// which `GivenError::NotANumber` says (the `map_err` replaces the error and still returns it:
+/// `blaze::discarded_error` does not report it).
 fn number<N: core::str::FromStr>(setting: &'static str, value: &str) -> Result<N, GivenError> {
     let refused = || GivenError::NotANumber { setting, value: value.to_owned() };
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -938,7 +937,7 @@ enum Reach {
 
 /// The choices a record holds; a case draws at most `u32::MAX` (its bound is a `u32`).
 #[expect(
-    blaze::dropped_error,
+    blaze::discarded_error,
     reason = "a case draws at most `Config::most_choices`, a `u32`, so the conversion cannot fail; `u32::MAX` is that bound"
 )]
 fn choices_of(record: &Record) -> u32 {

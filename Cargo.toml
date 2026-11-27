@@ -70,7 +70,6 @@ exclude = [
     # The standard library's own workspace (docs/toolchain.md).
     "library",
     # Patched below; its own tests need dev-dependencies blaze has no use for.
-    "vendor/sonic-rs",
     # Patched below; its own tests need dev-dependencies blaze has no use for (vendor/wasmtime/SOURCE.md).
     "vendor/wasmtime",
     # blaze's zstd, picked per target: patched below (vendor/zstd-sys/SOURCE.md); libzstd-rs-sys
@@ -116,7 +115,6 @@ std-allow-rust = [
     "blaze-ask",
     "blaze-audit",
     "blaze-base-tools",
-    "blaze-base64",
     "blaze-bitflags",
     "blaze-blake3",
     "blaze-body",
@@ -162,6 +160,7 @@ std-allow-rust = [
     "blaze-ecs",
     "blaze-ecs-wasm",
     "blaze-ed25519",
+    "blaze-effects",
     "blaze-emit",
     "blaze-engine",
     "blaze-expand",
@@ -175,10 +174,8 @@ std-allow-rust = [
     "blaze-fmt",
     "blaze-format",
     "blaze-format-core",
-    "blaze-git",
     "blaze-git-fetch",
     "blaze-git-meta",
-    "blaze-glob",
     "blaze-graph",
     "blaze-h1",
     "blaze-h2",
@@ -192,7 +189,6 @@ std-allow-rust = [
     "blaze-impls",
     "blaze-inproc",
     "blaze-inproc-rt",
-    "blaze-int",
     "blaze-json",
     "blaze-keyed",
     "blaze-kit",
@@ -208,7 +204,6 @@ std-allow-rust = [
     "blaze-lower",
     "blaze-macro-run",
     "blaze-manifest",
-    "blaze-math",
     "blaze-mem",
     "blaze-memchr",
     "blaze-meter",
@@ -218,7 +213,6 @@ std-allow-rust = [
     "blaze-parquet",
     "blaze-pbr",
     "blaze-pg",
-    "blaze-phf",
     "blaze-pins",
     "blaze-preview",
     "blaze-proc-macro",
@@ -232,8 +226,6 @@ std-allow-rust = [
     "blaze-record",
     "blaze-remote",
     "blaze-report",
-    "blaze-rng",
-    "blaze-roots",
     "blaze-run",
     "blaze-rung-tiers",
     "blaze-rungs",
@@ -243,7 +235,6 @@ std-allow-rust = [
     "blaze-semver",
     "blaze-sh",
     "blaze-sha1",
-    "blaze-sha256",
     "blaze-shell",
     "blaze-shell-config",
     "blaze-sim",
@@ -264,7 +255,6 @@ std-allow-rust = [
     "blaze-swiss",
     "blaze-sys",
     "blaze-sysmon",
-    "blaze-tab",
     "blaze-tar",
     "blaze-term-api",
     "blaze-text",
@@ -279,9 +269,7 @@ std-allow-rust = [
     "blaze-typeck",
     "blaze-ui",
     "blaze-ui-wasm",
-    "blaze-unicode",
     "blaze-unit-graph",
-    "blaze-units",
     "blaze-url",
     "blaze-v2-proof",
     "blaze-vim",
@@ -289,7 +277,6 @@ std-allow-rust = [
     "blaze-wasi",
     "blaze-watch",
     "blaze-world",
-    "blaze-zstd",
     "const-ast",
     "edit-applier",
     "edition",
@@ -361,10 +348,12 @@ pin = "pins/llvm.json"
 env = "LLVM_SYS_231_PREFIX"
 packages = ["llvm-sys", "blaze-stencil/llvm-stencils"]
 
-[workspace.metadata.blaze.sandbox]
-# harness-native-render's build script runs `xcrun metal`, which needs the Metal toolchain's mount and xcrun's cache
-# under /var/folders: neither is inside the sandbox.
-unsandboxed-build-scripts = ["harness-native-render"]
+# The CEF binary distribution harness-browser links: fetched, verified against the pin and
+# mounted read-only for cef-dll-sys's build script (docs/v2/plan/design/native-inputs.md, D232).
+[workspace.metadata.blaze.native.cef]
+pin = "pins/cef.json"
+env = "CEF_PATH"
+packages = ["cef-dll-sys"]
 
 [workspace.package]
 version = "0.0.0"
@@ -407,10 +396,6 @@ aho-corasick.opt-level = 3
 memchr.opt-level = 3
 serde_json.opt-level = 3
 indexmap.opt-level = 3
-toml.opt-level = 3
-toml_parser.opt-level = 3
-toml_datetime.opt-level = 3
-winnow.opt-level = 3
 # The names pipeline (lex, outline, expand, resolve) runs inside every front-end test before its own work: a
 # test of the new front end resolves core, alloc, std and bstd first. Unoptimized that was about two minutes a
 # run, each run under the one build lock (2026-11-16); these crates are run by those tests, not developed by
@@ -553,16 +538,8 @@ debug = false
 incremental = false
 
 [patch.'crates-io']
-# Links the pinned LLVM statically, with a static libstdc++ on Linux (vendor/llvm-sys/SOURCE.md).
-llvm-sys = { path = "vendor/llvm-sys" }
-# Statics that name one section share it, as in LLVM's objects (vendor/cranelift-object/SOURCE.md).
-cranelift-object = { path = "vendor/cranelift-object" }
 # The unwind instructions hir-ty-codegen makes `.eh_frame` rows from (vendor/cranelift-codegen/SOURCE.md).
 cranelift-codegen = { path = "vendor/cranelift-codegen" }
-# A skipped string's `\u` takes four hex digits, as serde_json's (vendor/sonic-rs/SOURCE.md).
-sonic-rs = { path = "vendor/sonic-rs" }
-# The integer widths of `#![blaze::arbitrary_ints]` (vendor/rustc_ast_ir/SOURCE.md).
-ra-ap-rustc_ast_ir = { path = "vendor/rustc_ast_ir" }
 # The one zstd API: C zstd 1.5.7 on native targets; on wasm, where the seed has no C,
 # libzstd-rs-sys, zstd's dev branch after 1.5.7 in Rust, whose bytes match C's as the fixtures
 # pin (vendor/zstd-sys/SOURCE.md).
@@ -570,9 +547,6 @@ zstd-sys = { path = "vendor/zstd-sys" }
 # `std` without virtual memory builds, for the wasm seed's Pulley; native code is upstream's
 # (vendor/wasmtime/SOURCE.md).
 wasmtime = { path = "vendor/wasmtime" }
-# rsasm's master after 0.1.3, which has aarch64's exclusive and LSE atomics that compiler_builtins'
-# outline atomics are written in (vendor/rsasm/SOURCE.md).
-rsasm = { path = "vendor/rsasm" }
 # For one release: its trampolines assembled from .S by cc, not `global_asm!`, which stage 0 drops
 # (#1659); removed when stage 0 is a release built after 8498b0dfc1 (vendor/corosensei/SOURCE.md).
 corosensei = { path = "vendor/corosensei" }
@@ -581,7 +555,6 @@ corosensei = { path = "vendor/corosensei" }
 # wtransport are out of the graph: blaze-http's h3 core drives quinn-proto itself
 # (docs/v2/plan/design/http3-sans-io.md).
 quinn-proto = { path = "vendor/quinn-proto" }
-ra-ap-rustc_pattern_analysis = { path = "vendor/ra-ap-rustc_pattern_analysis" }
 # 0.23.46 plus a TLS 1.3 client ticket as bytes, so a process resumes (and sends 0-RTT) with a
 # ticket an earlier one got: the remote cache's HTTP/3 reads (vendor/rustls/SOURCE.md).
 rustls = { path = "vendor/rustls" }
@@ -590,41 +563,12 @@ rustls = { path = "vendor/rustls" }
 cef-dll-sys = { path = "crates/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
-arrow-array = { version = "60.1.0", default-features = false }
 astlog = { path = "tools/astlog/cli" }
-crossbeam-channel = "0.5.17"
-crossbeam-queue = "0.3.14"
 gpu = { path = "crates/gpu" }
 gpu-macros = { path = "crates/gpu-macros" }
 parking_lot = "0.12.5"
-aho-corasick = "1.1.5"
-arrayvec = "0.7.8"
-either = "1.19.0"
-expect-test = "1.5.1"
-indexmap = { version = "2.14.2", features = ["serde"] }
-itertools = "0.15.0"
 scripts = { path = "scripts" }
-smallvec = { version = "1.16.4", features = [
-    "const_new",
-    "union",
-    "const_generics",
-] }
 tracing = { version = "0.1.44", default-features = false, features = ["std", "release_max_level_debug"] }
-tracing-tree = "0.4.1"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = [
-    "registry",
-    "fmt",
-    "local-time",
-    "std",
-    "time",
-    "tracing-log",
-] }
-triomphe = { version = "0.1.17", default-features = false, features = ["std"] }
-thin-vec = "0.2.21"
-unicode-ident = "=1.0.24"
-unicode-normalization = "=0.1.25"
-unicode-security = "=0.1.2"
-regex = { version = "1.13.1", default-features = false, features = ["perf", "std", "unicode-perl"] }
 blaze-glob = { path = "crates/blaze-glob" }
 # local crates
 blaze-base-tools = { path = "crates/blaze-base-tools" }
@@ -723,6 +667,7 @@ blaze-lir = { path = "crates/blaze-lir" }
 blaze-build = { path = "crates/blaze-build" } # A type-checked body to LIR (crates/blaze-cli/tests/ladder/README.md).
 blaze-body-build = { path = "crates/blaze-body-build" }
 blaze-consteval = { path = "crates/blaze-consteval" } # The constant evaluator (docs/v2/plan/design/consteval.md).
+blaze-effects = { path = "crates/blaze-effects" } # The effect summary per item and its check (effect-check.md).
 blaze-emit = { path = "crates/blaze-emit" } # The baseline tier: LIR to AArch64 machine code.
 blaze-tier = { path = "crates/blaze-tier" } # Piece 0 of the tiers (backend-next.md D99): the seam, the record rows, the template table's form, register descriptions, samples, keys.
 blaze-ladder = { path = "crates/blaze-ladder" } # The `blaze run` walking skeleton's straight line.
@@ -730,7 +675,7 @@ blaze-world = { path = "crates/blaze-world" } # One world for run and check: the
 blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lint = { path = "crates/blaze-lint" }
 blaze-macro-run = { path = "crates/blaze-macro-run" }
-blaze-real ={ path = "crates/blaze-real" } # blaze's stages on a real checkout (tempo): the harness behind docs/v2/plan/design/tempo.md.
+blaze-real = { path = "crates/blaze-real" } # blaze's stages on a real checkout (tempo): the harness behind docs/v2/plan/design/tempo.md.
 blaze-radix = { path = "crates/blaze-radix" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
@@ -916,53 +861,32 @@ site-render = { path = "site/renderer/core" }
 site-snapshot = { path = "site/renderer/snapshot" }
 site-wasm = { path = "site/renderer/wasm" }
 
-# The pinned nightly's lexer and format-string parser, re-vendored on every bump
-# (harness/toolchain_bump.py).
+# The pinned nightly's lexer, re-vendored on every bump (harness/toolchain_bump.py).
 rustc_lexer = { path = "crates/rustc_lexer" }
-rustc_parse_format = { path = "vendor/rustc_parse_format", version = "0.0.0" }
 # rustc's layout code, from the tag of the stable in `pins/toolchain`.
 rustc_abi = { path = "crates/rustc_abi", version = "0.0.0", default-features = false }
-ra-ap-rustc_pattern_analysis = { version = "0.179", default-features = false }
-ra-ap-rustc_ast_ir = { version = "0.179", default-features = false }
 rustc_apfloat = "0.2.3"
-# The trait solver, with fixes of rustc's backported.
-rustc_type_ir = { path = "vendor/rustc_type_ir", version = "0.0.0", default-features = false }
-rustc_next_trait_solver = { path = "vendor/rustc_next_trait_solver", version = "0.0.0", default-features = false }
-
-# rust-analyzer's libraries, from crates.io
-la-arena = { version = "0.3.1" }
 
 # non-local crates
 anyhow = "1.0.104"
-bitflags = "2.13.2"
 # Official BLAKE3: the reference blaze-blake3 (`blaze_ids::b3`) is tested and benched against,
 # and what the crates not yet moved to blaze-blake3 call. `neon`: aarch64 picks NEON at compile
 # time; x86_64 detects AVX-512 at run time without a feature. `wasm32_simd`: its SIMD128 code
 # (Rust, no C) on wasm32, the seed's; it does nothing on any other target.
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
-# The Cranelift hir-ty-codegen compiles with.
-# `=`: the version of vendor/cranelift-codegen, which every crate here that needs it must match.
-cranelift-codegen = "=0.137.1"
-cranelift-frontend = "=0.137.1"
-# The reference interpreter and CLIF reader blaze-stencil's tests check each stencil with.
-cranelift-interpreter = "=0.137.1"
-cranelift-reader = "=0.137.1"
 # The runtime a proc macro's wasm32-wasip1 module runs on, in process (rule `proc-macros-on-wasm`,
-# crates/blaze-macro-eval/src/wasm.rs). `=`: the release whose Cranelift is 0.137.1, the one above,
+# crates/blaze-macro-eval/src/wasm.rs). `=`: the release whose Cranelift is 0.137.1,
 # so the patched `vendor/cranelift-codegen` is the only Cranelift in the tree. No component
 # model, async, GC, WASI crates or pooling allocator: blaze answers the module's imports itself.
 # No `parallel-compilation`: it compiles on rayon's pool, and a second pool beside blaze's
 # deadlocked the self-build (blaze_graph::par is the one pool). `vendor/wasmtime` by the patch above.
 wasmtime = { version = "=50.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
-# `vendor/llvm-sys` by the patch above.
-llvm-sys = "231"
 # The stackful fibers blaze-graph's scheduler parks a waiting job on.
 corosensei = "0.3.4"
 crossbeam-deque = "0.8.8"
 base64 = "0.23"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
 # QUIC under blaze-http's h3 core: quinn-proto's sans-IO endpoint, on rustls with ring, the crypto rustls already uses here; no `log`, no
 # `bloom` (no 0-RTT or Retry tokens to remember).
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"] }
@@ -972,41 +896,20 @@ bytes = "1.11.1"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 # `zdict_builder` trains the store's dictionary per kind; `zstdmt` lets long cold values use workers.
 zstd = { version = "0.14.3", default-features = false, features = ["zdict_builder", "zstdmt"] }
-# `tt`'s proc-macro wire views its columns as bytes with no unsafe code of its own.
-zerocopy = { version = "0.8.63", default-features = false, features = ["derive"] }
 # `safe-decode`: a rotted pack decodes to an error, never to an out-of-bounds read.
 # rustc renders its diagnostics with exactly this version; another lays some snippets out differently.
 annotate-snippets = "=0.12.16"
 # hir-ty's MIR provider table, which hir-ty-mir registers into.
 inventory = "0.3.25"
 libc = "0.2.191"
-memchr = "2.8.3"
-postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 syntax-tree = { path = "crates/syntax-tree", version = "0.0.0" }
-semver = "1.0.28"
 serde = { version = "1.0.229" }
 serde_json = "1.0.154"
-# blaze-ci's webhook payload decode, validating at SIMD speed (docs/v2/plan.md).
-sonic-rs = { version = "0.5", default-features = false }
-rustc-literal-escaper = "0.0.8"
-toml = "1.1.8"
-hashbrown = { version = "0.17.1", features = [
-    "inline-more",
-    "nightly",
-    "serde",
-], default-features = false }
 
 # Dependencies of one member, moved to the root (dedup, 2026-10-30).
-cargo-util-schemas = "=0.14.3"
-cov-mark = "2.2.0"
-cranelift-module = "=0.137.1"
-cranelift-object = "=0.137.1"
 diff = "=0.1.13"
 dissimilar = "1.0.11"
-drop_bomb = "0.1.5"
-filetime = "0.2.29"
-flate2 = { version = "1.1.10", default-features = false }
 # bstd::image's inflate (crates/blaze-std): the no-alloc core only (`inflate::core` into a buffer
 # the caller sized), the one flate2's rust backend already brings into the lock.
 miniz_oxide = { version = "0.9.1", default-features = false }
@@ -1025,12 +928,9 @@ objc2-video-toolbox = { version = "0.3.2", default-features = false, features = 
 block2 = "0.6.2"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 cef = { version = "=156.3.0", default-features = false }
-ciborium = "0.2.2"
 crossterm = "0.29.0"
 dispatch2 = "0.3.1"
 flecs-snapshot = { git = "https://github.com/indexable-inc/flecs-opinionated", rev = "959ccd42741ec72d075563b0161945fae80cdb88" }
-futures-channel = "0.3"
-futures-executor = "0.3"
 harfrust = "=0.14.0"
 icu_properties = "=2.3.0"
 icu_segmenter = "=2.3.0"
@@ -1072,31 +972,15 @@ tree-sitter-typescript = "0.23"
 unicode-bidi = "=0.3.18"
 # blaze-hash's hasher (`crates/blaze-hash`), not a crate's own pick.
 foldhash = "0.2.0"
-fst = { version = "0.4.7", default-features = false }
-# A request's method, status and header names (blaze-http, and blaze-registry with or without `net`).
-http = "1.5.0"
-# blaze-http's parsing of an answer's head.
-httparse = "1.10.1"
-inkwell = { version = "0.11.0", default-features = false }
-# The assembler of a blaze without LLVM (the seed): hir-ty-codegen's `asm/rsasm.rs`.
-rsasm = { version = "=0.1.3", default-features = false, features = ["x86", "aarch64"] }
-lzma-rust2 = { version = "0.24.0", default-features = false }
-# SHA-512 for blaze-fetch's pins; SHA-256 is blaze-sha256's.
-sha2 = "0.11"
 pathdiff = "0.2.3"
-percent-encoding = "2.3.2"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 rustc_hashes = { version = "0.179.0", package = "ra-ap-rustc_hashes" }
 rustc_index = { version = "0.179.0", package = "ra-ap-rustc_index", default-features = false }
 stacker = "0.1.25"
 syn = "2.0.117"
-synstructure = "0.13.2"
 tar = { version = "0.4.46", default-features = false }
-target-lexicon = "0.13.5"
 tempfile = "3.27.0"
-wasm-encoder = { version = "0.263.0", default-features = false }
-zip = { version = "9.1.3", default-features = false }
 
 # astlog, ix's Datalog over tree-sitter trees (tools/astlog/UPSTREAM), and what only it uses. The
 # grammars are the languages blaze lints: Rust, TOML and Python.
@@ -1105,7 +989,6 @@ astlog-core = { path = "tools/astlog/core" }
 astlog-engine = { path = "tools/astlog/engine" }
 edit-applier = { path = "tools/astlog/edit-applier" }
 error-chain = { path = "tools/astlog/error-chain" }
-similar = "3.2.1"
 tree-sitter = "0.26.13"
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"

@@ -232,8 +232,8 @@ pub mod fs;
 /// Unix shell glob matching (`Pattern`, `GlobSet`) and capability-confined directory globbing (`glob_dir`).
 pub mod glob;
 pub mod gpu;
-/// Strict, zero-dependency RFC 4648 §8 hexadecimal encoding and decoding.
-pub mod hex;
+/// Strict RFC 4648 §8 hexadecimal encoding and decoding (`blaze-hex`, the one home).
+pub use blaze_hex as hex;
 /// HTML/XML entity codec, zero-alloc streaming tokenizer, tag stripper, and allowlist XSS sanitizer.
 pub mod html;
 pub mod host;
@@ -386,6 +386,10 @@ pub mod telemetry;
 pub mod template;
 /// The terminal as a device: `Term`, its size, raw mode, styled text and keys.
 pub mod term;
+/// What `bstd::test::assert_eq!` / `assert_ne!` expand to call (both sides printed by
+/// reflection, no `Debug` bound), and `expect_ok` / `expect_err`: reached through `bstd::test`.
+#[doc(hidden)]
+pub mod test_asserts;
 /// Civil calendar dates, Unix epoch conversions, strict RFC 3339 parsing/formatting, and human durations.
 pub mod time;
 pub mod trace;
@@ -863,6 +867,10 @@ pub mod test {
     };
 
     pub use crate::simtest::{BUDGET, Outcome, seeded};
+    /// Asserts that print both sides by reflection, and a `Result`'s side taken without `Debug`
+    /// on the other (test_asserts.rs).
+    pub use crate::test_asserts::{expect_err, expect_ok};
+    pub use crate::{__bstd_test_assert_eq as assert_eq, __bstd_test_assert_ne as assert_ne};
     /// `#[bstd::test]` with grants (D109): the attribute's setup, the plan by parameter kind,
     /// the test entry, and its one-block report.
     pub use crate::simtest::granted::{

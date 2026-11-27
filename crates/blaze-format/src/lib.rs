@@ -3,9 +3,9 @@
 //!
 //! The format itself (records, their views, [`Writer`], [`record!`]) is blaze-format-core's,
 //! on `core` alone so a `#![no_std]` crate defines and reads records; this crate re-exports all
-//! of it at the paths it always had, and adds what needs `std`: the [`cursor`], [`hex`] and
-//! [`leb`] codecs, and the span side table ([`Spans`]). It brings no third-party package. See
-//! blaze-format-core's crate docs for the format.
+//! of it at the paths it always had, and adds what needs `std`: the [`cursor`] and [`hex`]
+//! codecs, and the span side table ([`Spans`]). LEB128 is blaze-leb128's, the one home. It
+//! brings no third-party package. See blaze-format-core's crate docs for the format.
 //!
 //! Spans are never in a record that is hashed: they sit in a side table ([`Spans`]), and a
 //! record names one by [`SpanRef`].
@@ -13,7 +13,7 @@
 //! # `core` only, and the `std` feature
 //!
 //! The crate is `#![no_std]`. What it writes it writes into a buffer in the caller's allocator
-//! (`blaze_own::Vec<u8, A>`: [`Writer`]`<`[`Own`]`<A>>`, `leb::write_u64_in`, `hex::encode_in`,
+//! (`blaze_own::Vec<u8, A>`: [`Writer`]`<`[`Own`]`<A>>`, `hex::encode_in`,
 //! [`cursor::Put`] on `blaze_own::Vec`), and [`Persist`] takes its writer explicitly. The `std`
 //! feature, on by default until every caller is ported (D170), keeps the deprecated forms on
 //! the global heap: `Aligned`, `Writer::on_the_global_heap_until_ported`, `hex::encode` and
@@ -30,7 +30,6 @@ extern crate std;
 
 pub mod cursor;
 pub mod hex;
-pub mod leb;
 
 use core::alloc::Allocator;
 use core::mem::offset_of;
