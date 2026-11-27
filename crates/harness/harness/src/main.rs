@@ -18,6 +18,8 @@ mod object;
 #[cfg(target_os = "macos")]
 mod daemon;
 #[cfg(target_os = "macos")]
+mod frame_io;
+#[cfg(target_os = "macos")]
 mod github;
 #[cfg(target_os = "macos")]
 mod inject;
@@ -27,6 +29,8 @@ mod page;
 mod paths;
 #[cfg(target_os = "macos")]
 mod profiles;
+#[cfg(target_os = "macos")]
+mod proto;
 #[cfg(target_os = "macos")]
 mod queries;
 #[cfg(target_os = "macos")]
