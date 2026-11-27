@@ -39,9 +39,6 @@ site/renderer/build.py
 site/renderer/fetch.py
 tools/astlog/scan.py
 tools/cpus.py
-tools/nix/life_launch.py
-tools/nix/unit_build.py
-tools/nix/unit_graph.py
 tools/typed-input/src/typed_input/__init__.py
 tools/unicode/casefold.py
 tools/v2/ast_views.py
