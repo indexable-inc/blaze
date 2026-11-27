@@ -2644,7 +2644,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         };
         self.owned[p.ix()] = LocalOwn::Drop(Owned { ty: g, flag, rest });
         if let Some(slot) = rest {
-            self.preregister_local_parts(p, g, slot);
+            self.preregister_local_parts(p, g, slot)?;
         }
         self.hold_all(p);
         self.init[p.ix()] = init;

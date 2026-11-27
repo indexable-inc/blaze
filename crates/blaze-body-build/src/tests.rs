@@ -2683,3 +2683,5 @@ fn coroutine_state_machine_executes_poll_resume_cancel_and_panics() {
     assert!(drop_err.is_err(), "build_drop_glue must refuse PNode::Coroutine rather than silently emitting a no-op");
     let _ = guard_a;
 }
+
+mod become_refusals;

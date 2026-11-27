@@ -4519,5 +4519,6 @@ mod coroutine_held;
 mod coroutine_id_agree;
 #[cfg(target_arch = "aarch64")]
 mod coroutines_emit;
+mod become_refusals;
 mod never_reads;
 mod track_caller;
