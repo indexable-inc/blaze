@@ -7,10 +7,10 @@
 //!   relocation batch linking ([`JitPool::link_batch`]), and atomic hot-patch tier-up trampolines
 //!   ([`TierSlot`], [`JitPool::retarget`]).
 
-use std::ops::Range;
-use std::sync::atomic::Ordering;
+use core::ops::Range;
+use core::sync::atomic::Ordering;
 
-use crate::alloc::{self, CodeHeap};
+use crate::alloc::{CodeHeap, GRAIN};
 pub use crate::link::{LinkUnit, LinkedBatch, Reloc, RelocKind, RelocTarget, apply_reloc};
 use crate::{Access, CodeRange, Error, sys};
 
@@ -258,7 +258,7 @@ impl JitPool {
     /// Does not flush the instruction cache immediately so multiple emissions can share a single
     /// [`JitPool::publish`] call.
     pub fn emit(&mut self, bytes: &[u8]) -> Result<CodeHandle, Error> {
-        self.emit_aligned(bytes, alloc::GRAIN)
+        self.emit_aligned(bytes, GRAIN)
     }
 
     /// Emits `bytes` into the pool aligned to `align` (a power of two, clamped to at least 16).
@@ -540,7 +540,7 @@ impl JitPool {
     pub fn alloc_tier_slot_address(&mut self, target_addr: u64) -> Result<TierSlot, Error> {
         #[cfg(target_arch = "aarch64")]
         {
-            let handle = self.reserve(AARCH64_TIER_SLOT_BYTES, alloc::GRAIN)?;
+            let handle = self.reserve(AARCH64_TIER_SLOT_BYTES, GRAIN)?;
             let offset = handle.range.offset;
             let off_usize = offset as usize;
             let target_word_offset = offset + AARCH64_TIER_TARGET_DELTA;
@@ -568,7 +568,7 @@ impl JitPool {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            let handle = self.reserve(X86_64_TIER_SLOT_BYTES, alloc::GRAIN)?;
+            let handle = self.reserve(X86_64_TIER_SLOT_BYTES, GRAIN)?;
             let offset = handle.range.offset;
             let off_usize = offset as usize;
             let target_word_offset = offset + X86_64_TIER_TARGET_DELTA;
@@ -673,7 +673,7 @@ impl JitPool {
     fn check_handle(&self, handle: CodeHandle) -> Result<(), Error> {
         let range = handle.range;
         if range.len == 0
-            || !range.offset.is_multiple_of(alloc::GRAIN)
+            || !range.offset.is_multiple_of(GRAIN)
             || range.end() > self.capacity
             || handle.len as u64 > range.len
         {
