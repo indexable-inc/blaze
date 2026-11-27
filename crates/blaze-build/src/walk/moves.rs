@@ -573,8 +573,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         // A local enum's switch owns its first `field_bit`s (a whole local's only: a local with
         // a field scrutinee is a struct or tuple, `field_path`'s `Shape::Fields`).
-        let base = match (cx.root.owner, prefix, self.layout(cx.root.g)) {
-            (Owner::Local(_), None, Ok(l)) => self.enum_field_base(l),
+        // Another owner, or a part below a prefix, has no switch bits: its base is 0. A local's
+        // refused layout is the error, never a base of 0 (its parts' bits would land on its
+        // variants').
+        let base = match (cx.root.owner, prefix) {
+            (Owner::Local(_), None) => {
+                let l = self.layout(cx.root.g).map_err(|error| Self::pat_ty_err(p, error))?;
+                self.enum_field_base(l)
+            }
             _ => 0u32,
         };
         let Some(bit) = self.part_bit(mask, start, len, base, Some(cx.root.expr))? else {
@@ -794,9 +800,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// whole-local or parent assignments in the same loop (e.g. `ignore::walk::Worker::get_work`
     /// and `regex_automata::nfa::thompson::literal_trie::LiteralTrie::compile`) already test those
     /// parts' bits when dropping the overwritten value.
-    pub(super) fn preregister_local_parts(&mut self, p: PatId, g: PTy, mask: SlotId) {
-        let layout_id = self.layout(g).ok();
-        let base = layout_id.map_or(0, |l| self.enum_field_base(l));
+    ///
+    /// The local's own layout is asked first and its refusal returned: a guessed field base of 0
+    /// would place an enum's part bits over its variant bits.
+    #[must_use = "a refused layout of the local is the build's error"]
+    pub(super) fn preregister_local_parts(&mut self, p: PatId, g: PTy, mask: SlotId) -> Result<(), BuildError> {
+        let own_l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
+        let own_is_enum = matches!(self.layouts[own_l as usize].shape, Shape::Enum { .. });
+        let base = self.enum_field_base(own_l);
         let mut pat_stack: Vec<PatId, A> = Vec::new_in(self.alloc);
         let expr_count = self.body.exprs.len();
         for i in 0..expr_count {
@@ -887,7 +898,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                         if let Ok((start, len)) = self.move_path(arm_pat, g, q) {
                                             let direct_enum_field = len == 1
                                                 && matches!(self.moves.steps.get(start as usize), Some(Step::Variant { .. }))
-                                                && layout_id.is_some_and(|l| matches!(self.layouts[l as usize].shape, Shape::Enum { .. }));
+                                                && own_is_enum;
                                             if len == 0 || direct_enum_field {
                                                 self.moves.steps.truncate(mark);
                                             } else if self.part_bit(mask, start, len, base, None).ok().flatten().is_none() {
@@ -922,6 +933,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 _ => continue,
             }
         }
+        Ok(())
     }
 
     /// Whether expressions `a` and `b` share an enclosing `loop` strictly inside `stop` (the
