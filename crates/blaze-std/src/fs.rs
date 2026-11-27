@@ -140,6 +140,10 @@ mod walk;
 // Directories made empty and removed empty (`Dir::make_dir`, `Dir::remove_dir`).
 mod dirs;
 
+// A folder removed with all beneath it, bounded by a walk (`Dir::remove_dir_all`).
+mod remove_all;
+pub use remove_all::{RemoveAllOpts, RemovedAll};
+
 // What changed beneath a folder since a saved place in the system's journal of changes, asked
 // with no process having been alive in between (`Dir::changes_since`).
 mod journal;
