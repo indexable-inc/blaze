@@ -99,6 +99,8 @@ fn one_int<I: Integer + Show + Display + LowerHex + UpperHex + Binary>(
     let planted = StdString::from(crate::int::decimal_planted(x, plant).as_str());
     same("planted decimal", &x, planted, format!("{x}"))?;
     same("decimal", &x, text(|o| _ = o.int(x)), format!("{x}"))?;
+    same("decimal by reference", &x, text(|o| _ = o.int(&x)), format!("{}", &x))?;
+    same("hex by reference", &x, text(|o| _ = o.hex(&&x)), format!("{:x}", &&x))?;
     same("hex", &x, text(|o| _ = o.hex(x)), format!("{x:x}"))?;
     same("upper hex", &x, text(|o| _ = o.hex_upper(x)), format!("{x:X}"))?;
     same("full hex", &x, text(|o| _ = o.hex_full(x)), format!("{x:0full$x}"))?;

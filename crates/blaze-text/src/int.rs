@@ -263,6 +263,29 @@ impl Integer for i128 {
     }
 }
 
+/// A reference to an integer is that integer, so `.int(x)` takes an argument bound by
+/// reference (`for x in &v`, `|&x|` not written) as `{}` did.
+impl<I: Integer> sealed::Sealed for &I {}
+impl<I: Integer> Integer for &I {
+    const BITS: u32 = I::BITS;
+    #[inline(always)]
+    fn negative(self) -> bool {
+        (*self).negative()
+    }
+    #[inline(always)]
+    fn magnitude(self) -> u128 {
+        (*self).magnitude()
+    }
+    #[inline(always)]
+    fn bits(self) -> u128 {
+        (*self).bits()
+    }
+    #[inline(always)]
+    fn decimal_into_planted<P: Planted<TextPlant>>(self, out: &mut Decimal, plant: P) {
+        (*self).decimal_into_planted(out, plant);
+    }
+}
+
 /// `x` in decimal with its sign.
 #[inline(always)]
 pub(crate) fn decimal<I: Integer>(x: I) -> Decimal {

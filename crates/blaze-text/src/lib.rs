@@ -28,6 +28,7 @@
 //! | `format!("x = {x}")` | `text_in(alloc, \|out\| out.str("x = ").int(x))` |
 //! | `format_args!("x = {x}")` | `show_with(\|out\| _ = out.str("x = ").int(x))` |
 //! | `{x}` of a float | `.float(x)`: `{}`'s form (`1`, `0.1`, `1e300` in full) |
+//! | `{x}` of an integer bound by reference (`x: &u32`) | `.int(x)`: `&I` is an [`Integer`] too |
 //! | `{x:?}` | `.debug(&x)` (`.float_debug(x)` for a float alone: `1.0`, `1e16`) |
 //! | `println!(..)` | bstd's `out.line_with(cx, \|o\| o.str(..))?` |
 //!
