@@ -24,6 +24,8 @@ blaze-sha256.workspace = true
 blaze-hash.workspace = true
 # Hex, its one home: digests named in hex, a git source's commit, `%XX` and `\xNN` escapes.
 blaze-hex.workspace = true
+# proc_macro_modules: a module's export section, read with LEB128's one home.
+blaze-leb128.workspace = true
 # `proc_macro_modules`: a git source's files, read from the fetch store's verified pack.
 blaze-fetch.workspace = true
 blaze-git-fetch.workspace = true

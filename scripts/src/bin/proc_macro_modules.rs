@@ -1958,22 +1958,8 @@ impl Plan<'_> {
 /// The name of the module's exported `__rustc_proc_macro_decls_*` global, from its export
 /// section.
 fn decls_export(wasm: &[u8]) -> Option<String> {
-    fn leb(bytes: &[u8], at: &mut usize) -> Option<u64> {
-        let mut value = 0u64;
-        let mut shift = 0;
-        loop {
-            let byte = *bytes.get(*at)?;
-            *at += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte < 0x80 {
-                return Some(value);
-            }
-            shift += 7;
-            if shift > 63 {
-                return None;
-            }
-        }
-    }
+    // Sizes, counts and indexes are wasm's `u32` LEB128 (at most 5 bytes).
+    let leb = |bytes: &[u8], at: &mut usize| blaze_leb128::read_u32(bytes, at).ok();
     let mut at = 8;
     while at < wasm.len() {
         let id = wasm[at];
