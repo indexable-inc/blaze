@@ -59,10 +59,6 @@ const EITHER: [u8; 256] = nibbles(true);
 /// The value of each byte as a lowercase digit, or [`BAD`].
 const LOWER_ONLY: [u8; 256] = nibbles(false);
 
-#[expect(
-    blaze::as_cast,
-    reason = "a `const fn` building a table, where `From` is not callable: an index below 256 and a value below 16"
-)]
 const fn nibbles(upper: bool) -> [u8; 256] {
     let mut table = [BAD; 256];
     let mut at = 0;
@@ -84,7 +80,6 @@ const fn nibbles(upper: bool) -> [u8; 256] {
 /// The lowercase digit of `nibble`'s low four bits.
 #[inline]
 #[must_use]
-#[expect(blaze::as_cast, reason = "a `const fn`: a value below 16 widened to an index")]
 pub const fn digit(nibble: u8) -> u8 {
     LOWER[(nibble & 0x0f) as usize]
 }
@@ -92,7 +87,6 @@ pub const fn digit(nibble: u8) -> u8 {
 /// The uppercase digit of `nibble`'s low four bits.
 #[inline]
 #[must_use]
-#[expect(blaze::as_cast, reason = "a `const fn`: a value below 16 widened to an index")]
 pub const fn digit_upper(nibble: u8) -> u8 {
     UPPER[(nibble & 0x0f) as usize]
 }
@@ -114,7 +108,6 @@ pub const fn byte_upper(value: u8) -> [u8; 2] {
 /// The value of the digit `byte`, either case.
 #[inline]
 #[must_use]
-#[expect(blaze::as_cast, reason = "a `const fn`: a byte widened to an index")]
 pub const fn nibble(byte: u8) -> Option<u8> {
     match EITHER[byte as usize] {
         BAD => None,
@@ -125,7 +118,6 @@ pub const fn nibble(byte: u8) -> Option<u8> {
 /// The value of the lowercase digit `byte`; an uppercase one is no digit here.
 #[inline]
 #[must_use]
-#[expect(blaze::as_cast, reason = "a `const fn`: a byte widened to an index")]
 pub const fn nibble_lower(byte: u8) -> Option<u8> {
     match LOWER_ONLY[byte as usize] {
         BAD => None,
@@ -382,7 +374,6 @@ pub fn is_encoding(text: &str, bytes: &[u8]) -> bool {
 
 /// `text`'s digits into `out`, `table` saying which bytes are digits: the one body of every
 /// decoder. The first bad digit is named; `out` is unspecified on an error.
-#[expect(blaze::as_cast, reason = "a `const fn`: a byte widened to an index")]
 const fn decode_with(table: &[u8; 256], text: &[u8], out: &mut [u8]) -> Result<(), DecodeError> {
     let mut at = 0;
     while at < out.len() {
