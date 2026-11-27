@@ -38,15 +38,12 @@ pub enum Wall {
     /// `{:?}` of a value whose type the text does not pin while some type in the workspace has
     /// a hand-written `Debug`, which `Writes::debug`'s reflection would not use (the count).
     DebugGate(usize),
-    /// A `Debug` builder this has no form for (`debug_list`, `debug_map`, `debug_set`, a
-    /// builder not ended in one expression).
+    /// A `Debug` builder body this has no form for (a builder not ended in one expression, a
+    /// map's `key`/`value` halves, a name not a literal).
     DebugBuilder(String),
     /// Whether the impl honours a width is not known from its text, and the workspace has
     /// placeholders with a width or precision on values of unpinned type (the count).
     WidthSemantics(usize),
-    /// A `debug_struct`/`debug_tuple` impl while the workspace has `{:#?}` or `dbg!` sites
-    /// (the count): the builders print those pretty, blaze-text has no pretty form.
-    PrettyUsers(usize),
     /// `f.pad(..)` beside other writes: `pad` cut and padded only its argument, the bridge's
     /// `Shown` would do the whole text.
     PadAmongWrites,
@@ -106,7 +103,6 @@ impl Wall {
             Wall::DebugGate(_) => "debug-gate",
             Wall::DebugBuilder(_) => "debug-builder",
             Wall::WidthSemantics(_) => "width-semantics",
-            Wall::PrettyUsers(_) => "pretty-users",
             Wall::PadAmongWrites => "pad-among-writes",
             Wall::SinkUnknown => "sink-unknown",
             Wall::FallibleSink => "fallible-sink",
@@ -146,7 +142,6 @@ impl fmt::Display for Wall {
             Wall::DebugGate(n) => write!(f, "`{{:?}}` of an unpinned type while {n} hand-written `Debug` impls remain in the workspace (run `debug` everywhere first)"),
             Wall::DebugBuilder(what) => write!(f, "`{what}` has no form here"),
             Wall::WidthSemantics(n) => write!(f, "whether the impl honours a width is unknown, and {n} placeholders in the workspace put one on an unpinned value"),
-            Wall::PrettyUsers(n) => write!(f, "a builder impl prints `{{:#?}}` pretty; {n} `{{:#?}}`/`dbg!` sites in the workspace would get the compact form"),
             Wall::PadAmongWrites => f.write_str("`f.pad(..)` beside other writes: `pad` cut and padded its argument only, `Shown` would do the whole text"),
             Wall::SinkUnknown => f.write_str("the destination's type is not pinned as a blaze `Put` by the text"),
             Wall::FallibleSink => f.write_str("a `FixedString` reports a refusal through `fmt::Write`'s error; as a `Put` it keeps it"),

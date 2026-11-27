@@ -393,13 +393,13 @@ fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, 
         }),
         Trait::Pointer => none(),
         Trait::Debug => {
-            // The debug form has no alternate (pretty) layout and no columns: derived `Debug`
-            // hands a width on to every field.
-            if s.alt || width.is_some() || prec.is_some() {
+            // The debug form has no columns: derived `Debug` hands a width on to every field.
+            if width.is_some() || prec.is_some() {
                 return none();
             }
-            // A pinned scalar or string has one debug form whatever reaches it; an owned
-            // string is shown as its `&str` (std's `String` is a `Vec` to reflection).
+            // A pinned scalar or string has one debug form whatever reaches it, `{:#?}`'s too;
+            // an owned string is shown as its `&str` (std's `String` is a `Vec` to reflection).
+            // Anything else in `{:#?}` is `debug_pretty`, `core`'s multi-line form.
             match pin.ty {
                 Ty::Int => Ok(format!(".int({})", e.v())),
                 Ty::Float => Ok(format!(".float_debug({})", e.v())),
@@ -407,6 +407,7 @@ fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, 
                 Ty::Owned => Ok(format!(".debug({}.as_str())", if e.loose && !e.hoisted { format!("({})", e.text) } else { e.text.to_owned() })),
                 Ty::Other if gates.manual_debug > 0 => Err(Wall::DebugGate(gates.manual_debug)),
                 Ty::Other if gates.std_reach => Err(Wall::DebugStd),
+                Ty::Other if s.alt => Ok(format!(".debug_pretty({})", e.r())),
                 Ty::Other => Ok(format!(".debug({})", e.r())),
             }
         }

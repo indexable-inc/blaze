@@ -569,20 +569,15 @@ pub fn rewrite_impl(fx: &FileCx<'_, '_>, imp: &Impl, of: Of, plan: &mut Plan) ->
     let fn_col = src.column_of(src.toks[fn_tok].start);
     let fn_indent = " ".repeat(fn_col);
     let (body, bridge) = match of {
-        Of::Debug if src.has_word(f.body.0, f.body.1, "debug_struct") || src.has_word(f.body.0, f.body.1, "debug_tuple") => {
+        // blaze-text's builders give `core`'s layouts, plain and `{:#?}`'s alike (the bridge
+        // passes the alternate flag on), so only a width stays unknown.
+        Of::Debug if BUILDERS.iter().any(|w| src.has_word(f.body.0, f.body.1, w)) => {
             if fx.work.width_users > 0 {
                 return Err(Wall::WidthSemantics(fx.work.width_users));
-            }
-            if fx.work.pretty_users > 0 {
-                return Err(Wall::PrettyUsers(fx.work.pretty_users));
             }
             let calls = builder(fx, f, &sink)?;
             let text = format!("{{\n{fn_indent}    {out}{calls};\n{fn_indent}}}");
             (Body { text, delegates: true, ..Body::default() }, Bridge::Pads)
-        }
-        Of::Debug if ["debug_list", "debug_set", "debug_map", "finish_non_exhaustive"].iter().any(|w| src.has_word(f.body.0, f.body.1, w)) => {
-            let what = ["debug_list", "debug_set", "debug_map", "finish_non_exhaustive"].into_iter().find(|w| src.has_word(f.body.0, f.body.1, w)).unwrap_or("");
-            return Err(Wall::DebugBuilder(what.to_owned()));
         }
         _ => {
             let body = translate_body(fx, f, &sink, method_trait(scan))?;
@@ -633,7 +628,14 @@ pub fn rewrite_impl(fx: &FileCx<'_, '_>, imp: &Impl, of: Of, plan: &mut Plan) ->
     Ok(edit)
 }
 
-/// A `debug_struct`/`debug_tuple` body, the whole body one expression: its chain.
+/// The `Formatter` builders a `Debug` body may be written with.
+const BUILDERS: [&str; 5] = ["debug_struct", "debug_tuple", "debug_list", "debug_set", "debug_map"];
+
+/// A builder body (`f.debug_struct("P").field("a", &self.a).finish()`, a tuple's, a list's, a
+/// set's, a map's; `finish` or `finish_non_exhaustive`), the whole body one expression: its
+/// blaze-text builder, `.debug_struct("P", |d| d.field("a", &self.a))`, which writes `core`'s
+/// layout plain and pretty. `entries` takes references (`.entries(self.iter())`); an iterator
+/// of values does not build, and says so at the call.
 fn builder(fx: &FileCx<'_, '_>, f: &Func, sink: &str) -> Result<String, Wall> {
     let src = &fx.scan.src;
     let (open, close) = f.body;
@@ -642,60 +644,68 @@ fn builder(fx: &FileCx<'_, '_>, f: &Func, sink: &str) -> Result<String, Wall> {
     if !(src.word(i, sink) && src.is(i + 1, TokenKind::Dot)) {
         return Err(bad("a builder not on the formatter"));
     }
-    let tuple = match src.s(i + 2) {
-        "debug_struct" => false,
-        "debug_tuple" => true,
-        _ => return Err(bad("a builder not first in the body")),
-    };
+    let kind = src.s(i + 2);
+    if !BUILDERS.contains(&kind) {
+        return Err(bad("a builder not first in the body"));
+    }
     i += 3;
     let lit = |t: usize| src.kind(t).and_then(crate::toks::str_kind).and_then(|_| cook(src.s(t)));
-    if !(src.is(i, TokenKind::OpenParen) && src.is(i + 2, TokenKind::CloseParen)) {
-        return Err(bad("a builder's name not a literal"));
-    }
-    let name = lit(i + 1).ok_or_else(|| bad("a builder's name not a literal"))?;
-    i += 3;
-    let mut fields: Vec<(Option<String>, String)> = Vec::new();
-    // Bounded: each turn takes one `.field(..)`.
-    while src.is(i, TokenKind::Dot) && src.word(i + 1, "field") && src.is(i + 2, TokenKind::OpenParen) && src.pair[i + 2] != NONE {
-        let fclose = src.pair[i + 2];
-        let parts = src.split_commas(i + 3, fclose);
-        let (key, (va, vb)) = match (tuple, parts.as_slice()) {
-            (false, [(ka, kb), v]) if *kb == ka + 1 => (Some(lit(*ka).ok_or_else(|| bad("a field's name not a literal"))?), *v),
-            (true, [v]) => (None, *v),
-            _ => return Err(bad("a field of another shape")),
-        };
-        if (va..vb).any(|t| src.is(t, TokenKind::Bang)) {
-            return Err(bad("a field made by a macro"));
+    let name = match kind {
+        "debug_struct" | "debug_tuple" => {
+            if !(src.is(i, TokenKind::OpenParen) && src.is(i + 2, TokenKind::CloseParen)) {
+                return Err(bad("a builder's name not a literal"));
+            }
+            let name = lit(i + 1).ok_or_else(|| bad("a builder's name not a literal"))?;
+            i += 3;
+            Some(name)
         }
-        debug_value(fx, va, vb)?;
-        fields.push((key, src.span(va, vb).to_owned()));
+        _ => {
+            if !(src.is(i, TokenKind::OpenParen) && src.is(i + 1, TokenKind::CloseParen)) {
+                return Err(bad("a builder given arguments"));
+            }
+            i += 2;
+            None
+        }
+    };
+    // The closure's name: one no value in the body names.
+    let d = ["d", "dbg", "builder", "toshow_builder"].into_iter().find(|n| !src.has_word(open, close, n)).ok_or_else(|| bad("no free name for the builder"))?;
+    let mut calls = String::new();
+    // Bounded: each turn takes one call.
+    while src.is(i, TokenKind::Dot) && src.is(i + 2, TokenKind::OpenParen) && src.pair[i + 2] != NONE && !matches!(src.s(i + 1), "finish" | "finish_non_exhaustive") {
+        let (method, fclose) = (src.s(i + 1), src.pair[i + 2]);
+        let parts = src.split_commas(i + 3, fclose);
+        let key = |t: (usize, usize)| match t.1 == t.0 + 1 {
+            true => lit(t.0).map(|k| escape(&k)).ok_or_else(|| bad("a field's name not a literal")),
+            false => Err(bad("a field's name not a literal")),
+        };
+        let (head, values) = match (kind, method, parts.as_slice()) {
+            ("debug_struct", "field", [k, v]) => (Some(key(*k)?), vec![*v]),
+            ("debug_tuple", "field", [v]) | ("debug_list" | "debug_set", "entry", [v]) => (None, vec![*v]),
+            ("debug_list" | "debug_set" | "debug_map", "entries", [v]) => (None, vec![*v]),
+            ("debug_map", "entry", [k, v]) => (None, vec![*k, *v]),
+            _ => return Err(bad(&format!("`.{method}(..)` on `{kind}`"))),
+        };
+        let mut args: Vec<String> = head.into_iter().collect();
+        for (va, vb) in values {
+            if (va..vb).any(|t| src.is(t, TokenKind::Bang)) {
+                return Err(bad("a field made by a macro"));
+            }
+            // An `entries` iterator is no field: the workspace's gates decide it.
+            debug_value(fx, va, vb)?;
+            args.push(src.span(va, vb).to_owned());
+        }
+        calls.push_str(&format!(".{method}({})", args.join(", ")));
         i = fclose + 1;
     }
-    if !(src.is(i, TokenKind::Dot) && src.word(i + 1, "finish") && src.is(i + 2, TokenKind::OpenParen) && src.is(i + 3, TokenKind::CloseParen) && i + 4 == close) {
+    let end = src.s(i + 1);
+    if !(src.is(i, TokenKind::Dot) && matches!(end, "finish" | "finish_non_exhaustive") && src.is(i + 2, TokenKind::OpenParen) && src.is(i + 3, TokenKind::CloseParen) && i + 4 == close) {
         return Err(bad("a builder not ended by `.finish()` as the body's one expression"));
     }
-    // Derived `Debug`'s compact layout: `Name { a: 1, b: 2 }`, `Name(1, 2)`, `Name`.
-    let mut calls = String::new();
-    let mut text = name;
-    for (n, (key, value)) in fields.iter().enumerate() {
-        match (tuple, n, key) {
-            (false, 0, Some(k)) => text.push_str(&format!(" {{ {k}: ")),
-            (false, _, Some(k)) => text.push_str(&format!(", {k}: ")),
-            (true, 0, _) => text.push('('),
-            _ => text.push_str(", "),
-        }
-        calls.push_str(&format!(".str({}).debug({value})", escape(&text)));
-        text.clear();
+    if end == "finish_non_exhaustive" {
+        calls.push_str(".non_exhaustive()");
     }
-    match (tuple, fields.is_empty()) {
-        (_, true) => {}
-        (false, false) => text.push_str(" }"),
-        (true, false) => text.push(')'),
-    }
-    if !text.is_empty() {
-        calls.push_str(&format!(".str({})", escape(&text)));
-    }
-    Ok(calls)
+    let name = name.map(|n| format!("{}, ", escape(&n))).unwrap_or_default();
+    Ok(format!(".{kind}({name}|{d}| {d}{calls})"))
 }
 
 /// Each `#[derive(.., Debug, ..)]` of the file: removed, or the reason it stays.

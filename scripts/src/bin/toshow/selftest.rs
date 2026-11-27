@@ -120,7 +120,13 @@ fn units() {
     expect(c("{:^5}", &[arg("x", Ty::Other, false, true)]) == Err(Wall::WidthOnUnknown), "`{:^5}` of an unpinned value");
     expect(c("{:p}", &[arg("p", Ty::Other, false, true)]) == Ok(".pointer(p)".to_owned()), "`{:p}`");
     expect(c("{:p}", &[arg("&x", Ty::Other, false, true)]) == Ok(".pointer(&x)".to_owned()), "`{:p}` of a reference");
-    for spec in ["{:e}", "{:E}", "{:+5}", "{:+e}", "{:#p}", "{:#?}", "{:5?}", "{:x?}"] {
+    // `{:#?}`: `core`'s pretty form; a scalar's and a string's are their plain ones.
+    expect(c("{:#?}", &[arg("x", Ty::Other, false, true)]) == Ok(".debug_pretty(&x)".to_owned()), "`{:#?}`: the pretty form");
+    expect(c("{:#?}", &[arg("n", Ty::Int, false, true)]) == Ok(".int(n)".to_owned()), "`{:#?}` of an integer");
+    expect(c("{:#?}", &[arg("s", Ty::Str, false, true)]) == Ok(".debug(&s)".to_owned()), "`{:#?}` of a string");
+    let gated = tr("{:#?}", &[arg("x", Ty::Other, false, true)], false, Ctx::Sink, Gates { manual_debug: 3, std_reach: false });
+    expect(matches!(gated, Err(Wall::DebugGate(3))), &format!("`{{:#?}}` keeps `{{:?}}`'s gate: {gated:?}"));
+    for spec in ["{:e}", "{:E}", "{:+5}", "{:+e}", "{:#p}", "{:#5?}", "{:5?}", "{:x?}"] {
         let got = c(spec, &[arg("7", Ty::Int, true, true)]);
         expect(got == Err(Wall::NoEquivalent(spec.to_owned())), &format!("`{spec}` has no writer: {got:?}"));
     }
@@ -362,7 +368,7 @@ struct Many(u8);
 
 impl fmt::Debug for Many {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entry(&self.0).finish()
+        f.debug_list().entry(&self.0).finish_non_exhaustive()
     }
 }
 "#;
@@ -384,7 +390,7 @@ struct Pair {
 
 impl DebugForm for Pair {
     fn debug_form(&self, out: &mut dyn Put) {
-        out.str("Pair { a: ").debug(&self.a).str(", b: ").debug(&self.b).str(" }");
+        out.debug_struct("Pair", |d| d.field("a", &self.a).field("b", &self.b));
     }
 }
 
@@ -397,9 +403,16 @@ impl fmt::Debug for Pair {
 
 struct Many(u8);
 
+impl DebugForm for Many {
+    fn debug_form(&self, out: &mut dyn Put) {
+        out.debug_list(|d| d.entry(&self.0).non_exhaustive());
+    }
+}
+
+/// The bridge for `{:?}` users: the text is [`DebugForm`]'s.
 impl fmt::Debug for Many {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entry(&self.0).finish()
+        fmt::Debug::fmt(&Shown(Dbg(self)), f)
     }
 }
 "#;
@@ -569,7 +582,7 @@ pub fn run() {
     lay(&a, &Fixture { files: &[("src/lib.rs", A_LIB), ("src/dbg.rs", A_DBG)] });
     let a_lib = a_lib_display();
     run_twice(&a, Mode::Display, 4, &[("generic-bound", 1), ("fails", 1)], &[("src/lib.rs", a_lib.as_str()), ("src/dbg.rs", A_DBG)]);
-    run_twice(&a, Mode::Debug, 3, &[("debug-builder", 1)], &[("src/lib.rs", a_lib.as_str()), ("src/dbg.rs", A_DBG_DEBUG)]);
+    run_twice(&a, Mode::Debug, 4, &[], &[("src/lib.rs", a_lib.as_str()), ("src/dbg.rs", A_DBG_DEBUG)]);
     // B: two placeholders put a width on unpinned values, so a writing impl's bridge does not
     // pad, while one that `pad`s its whole text does; then `format`.
     let b = tmp.path().join("b");
