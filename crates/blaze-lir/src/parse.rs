@@ -262,21 +262,12 @@ impl<'t, 'a> Line<'t, 'a> {
     fn hex_id(&mut self) -> Result<ContentId> {
         let at = self.at;
         let word = self.word("a content ID in hex")?;
-        let mut id = [0u8; 32];
-        let bad = word.len() != 64
-            || (0..32).any(|i| match u8::from_str_radix(&word[2 * i..2 * i + 2], 16) {
-                Ok(byte) => {
-                    id[i] = byte;
-                    false
-                }
-                Err(_) => true,
-            });
-        match bad || !word.is_ascii() {
-            true => {
+        match blaze_hex::decode_array::<32>(word.as_bytes()) {
+            Ok(id) => Ok(ContentId(id)),
+            Err(_) => {
                 self.at = at;
                 Err(self.err("a content ID in hex"))
             }
-            false => Ok(ContentId(id)),
         }
     }
 
@@ -292,11 +283,11 @@ impl<'t, 'a> Line<'t, 'a> {
         // alloc: a constant's words, parse being a test and tool path
         let mut out = Vec::with_capacity(words as usize);
         for i in (0..words as usize).rev() {
-            let word = u32::from_str_radix(&digits[8 * i..8 * i + 8], 16).map_err(|_| {
+            let word = blaze_hex::decode_array::<4>(&digits.as_bytes()[8 * i..8 * i + 8]).map_err(|_| {
                 self.at = at;
                 self.err("a constant in hex")
             })?;
-            out.push(word);
+            out.push(u32::from_be_bytes(word));
         }
         Ok(out)
     }
@@ -557,8 +548,8 @@ fn table(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Res
                 line.at -= 1;
                 return Err(line.err("bytes in hex"));
             }
-            for i in 0..hex.len() / 2 {
-                let byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| {
+            for pair in hex.as_bytes().chunks_exact(2) {
+                let [byte] = blaze_hex::decode_array::<1>(pair).map_err(|_| {
                     line.at -= 1;
                     line.err("bytes in hex")
                 })?;

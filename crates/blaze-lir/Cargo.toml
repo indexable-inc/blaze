@@ -18,7 +18,7 @@ doctest = false
 blaze-format.workspace = true
 # The interning tables of the builder, in the builder's allocator.
 blaze-hash.workspace = true
-# A data's bytes in the printed text (`print`); the parser reads them back by its own token rule.
+# The text form's hex: a data's bytes, a content ID and a constant's words, printed and parsed.
 blaze-hex.workspace = true
 # `ContentId`: a variable's type and a span's anchor, by content.
 blaze-ids.workspace = true
