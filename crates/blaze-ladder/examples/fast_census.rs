@@ -255,6 +255,10 @@ fn fast_class(error: &TierError) -> String {
         }
         TierError::TooLarge { what, .. } => format!("too large: {what}"),
         TierError::Machine { .. } | TierError::Record { .. } => numbers_out(&error.to_string()),
+        // A pass that fails or breaks verify is a bug of blaze, not a form the tier refuses:
+        // the class says so and names the pass.
+        TierError::Pass { pass, error, .. } => numbers_out(&format!("BUG: pass `{pass}` failed: {error}")),
+        TierError::PassBrokeVerify { pass, why, .. } => format!("BUG: pass `{pass}` made a function that is not LIR: {}", why.rule),
     }
 }
 

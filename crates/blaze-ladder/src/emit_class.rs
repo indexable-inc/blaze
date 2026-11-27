@@ -29,8 +29,72 @@ pub(crate) fn emit_class(error: &EmitError) -> Box<str> {
             blaze_lir::legalize::LegalizeError::Full { table } => format!("emit: Legalize: the output's {table} is full"),
             blaze_lir::legalize::LegalizeError::Verify(_) => "emit: Legalize: its output is not LIR".to_owned(),
         },
+        // A mid-end pass that fails or breaks verify is a bug in blaze, not a form the emitter
+        // does not take: its own class, by the pass and the cause, never counted as unsupported.
+        EmitError::Pass { pass, error } => format!("{BUG}: pass `{}` failed: {}", pass.as_str(), simplify_class(error)),
+        EmitError::PassBrokeVerify { pass, why } => {
+            format!("{BUG}: pass `{}` made a function that is not LIR: {}", pass.as_str(), why.rule)
+        }
+        // The selector's code not converting into a code record is a bug of that selector.
+        EmitError::SelectorRecord { selector, why } => {
+            format!("{BUG}: selector `{}` made code that is not a code record: {}", selector.as_str(), record_fault_class(why))
+        }
+        // The chosen selector refused the function: by the selector, the op where known, and the
+        // selector's own reason (a pass inside it failing is still a bug, [`tier_class`]).
+        EmitError::Selector { selector, inst: _, op, error } => match op {
+            Some(op) => format!("emit: Selector `{}`: `{}`: {}", selector.as_str(), op.name(), tier_class(error)),
+            None => format!("emit: Selector `{}`: {}", selector.as_str(), tier_class(error)),
+        },
     }
     .into_boxed_str()
+}
+
+/// The head of a class for a failure that is a bug in blaze, not a refusal of a form.
+const BUG: &str = "emit: BUG";
+
+/// A simplify pass's failure as a class: the cause, without the instruction number.
+fn simplify_class(error: blaze_lir::simplify::SimplifyError) -> String {
+    match error {
+        blaze_lir::simplify::SimplifyError::Build(build) => format!("its builder refused: {}", variant(&build)),
+        blaze_lir::simplify::SimplifyError::Verify(why) => format!("its output is not LIR: {}", why.rule),
+        blaze_lir::simplify::SimplifyError::Refused { inst: _, what } => what.to_owned(),
+    }
+}
+
+/// A selector's refusal as a class: the reason, without the instruction, row or place number.
+fn tier_class(error: blaze_tier::TierError) -> String {
+    match error {
+        blaze_tier::TierError::Refused { tier: _, inst: _, what } => what.to_owned(),
+        blaze_tier::TierError::NoName { tier: _, of } => format!("no name for a reference of kind {}", variant(&of)),
+        blaze_tier::TierError::Machine { tier: _, machine } => {
+            format!("does not compile for {:?} on {:?}", machine.arch, machine.os)
+        }
+        blaze_tier::TierError::Table { tier: _, error } => format!("its table: {}", variant(&error)),
+        blaze_tier::TierError::TooLarge { tier: _, what } => format!("too large: {what}"),
+        blaze_tier::TierError::Record { tier: _, error } => format!("its record: {}", variant(&error)),
+        blaze_tier::TierError::Pass { tier: _, pass, error } => format!("BUG: pass `{pass}` failed: {}", simplify_class(error)),
+        blaze_tier::TierError::PassBrokeVerify { tier: _, pass, why } => {
+            format!("BUG: pass `{pass}` made a function that is not LIR: {}", why.rule)
+        }
+    }
+}
+
+/// A code-record fault as a class: the part, without the offset or target number.
+fn record_fault_class(why: blaze_emit::RecordFault) -> String {
+    match why {
+        blaze_emit::RecordFault::Frame => "its frame word does not decode".to_owned(),
+        blaze_emit::RecordFault::Length { what } => format!("its {what} column is past a record's u32 count"),
+        blaze_emit::RecordFault::OutsideName { target: _ } => "an outside target has no name".to_owned(),
+        blaze_emit::RecordFault::WordTarget { at: _, target: _ } => "a word names a target past the targets".to_owned(),
+        blaze_emit::RecordFault::Reloc { at: _ } => "a relocation is not a pair a record site takes".to_owned(),
+    }
+}
+
+/// The variant's name of `value` (its `Debug` text up to its first field), so a class holds no
+/// block, row or offset number.
+fn variant(value: &dyn core::fmt::Debug) -> String {
+    let shown = format!("{value:?}");
+    shown[..shown.find(['(', ' ', '{']).unwrap_or(shown.len())].to_owned()
 }
 
 #[cfg(test)]
@@ -63,5 +127,21 @@ mod tests {
         assert_eq!(&*emit_class(&EmitError::Record { why: "z" }), "emit: Record: z");
         assert_eq!(&*emit_class(&EmitError::TooLarge { what: "the frame" }), "emit: TooLarge: the frame");
         assert_eq!(&*emit_class(&EmitError::NoVia { place: 5 }), "emit: NoVia");
+    }
+
+    /// A mid-end pass failing is a bug in blaze: its class starts `emit: BUG`, names the pass and
+    /// the cause, and holds no instruction number, so it is never read as an unsupported form.
+    ///
+    /// Expected: `test emit_class::tests::pass_failure_is_a_bug_class ... ok`.
+    #[test]
+    fn pass_failure_is_a_bug_class() {
+        let at = |inst| {
+            emit_class(&EmitError::Pass {
+                pass: blaze_emit::MidendPass::ScalarReplace,
+                error: blaze_lir::simplify::SimplifyError::Refused { inst, what: "an unmapped operand" },
+            })
+        };
+        assert_eq!(&*at(3), "emit: BUG: pass `scalar_replace` failed: an unmapped operand");
+        assert_eq!(at(3), at(8));
     }
 }
