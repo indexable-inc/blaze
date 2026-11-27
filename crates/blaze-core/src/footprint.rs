@@ -78,13 +78,23 @@ impl Watch {
         Watch { id, pid }
     }
 
-    /// Called once the process exited and before it is reaped: stops the thread and says
-    /// the most it saw (ri_lifetime_max_phys_footprint where it could read it).
-    pub(crate) fn stop(self) -> u64 {
+    /// Called once the process exited and before it is reaped (a zombie, so its pid is still
+    /// its own): stops the thread and says the most it held, ri_lifetime_max_phys_footprint.
+    /// Where that cannot be read the error names the pid: the last sample, up to [`INTERVAL`]
+    /// old, is not the peak and is never given as one.
+    pub(crate) fn stop(self) -> io::Result<u64> {
         let seen = self.remove();
         match footprint(self.pid) {
-            Ok(usage) => seen.max(usage.now).max(usage.most),
-            Err(_) => seen,
+            Ok(usage) => Ok(seen.max(usage.now).max(usage.most)),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                // alloc: an error's message, made as it fails.
+                format!(
+                    "reading the lifetime peak footprint of process {} at its exit \
+                     (proc_pid_rusage RUSAGE_INFO_V4): {error}; the most sampled was {seen} bytes",
+                    self.pid
+                ),
+            )),
         }
     }
 
@@ -166,9 +176,22 @@ mod tests {
     /// Waits for it to exit, stops the watch, then reaps it, as a driver does.
     fn end(pid: pid_t, watch: Watch) -> (core::ffi::c_int, u64) {
         crate::process::wait_exited(pid).unwrap();
-        let peak = watch.stop();
+        let peak = watch.stop().unwrap();
         let (status, _) = crate::process::reap(pid).unwrap();
         (status, peak)
+    }
+
+    /// A peak that cannot be read (here: the process reaped before its watch stops, so its pid
+    /// names nothing) is an error naming the pid, never the last sample given as the peak.
+    /// Fails with `stop`'s `Err` arm turned back into `Ok(seen)`.
+    #[test]
+    fn a_peak_that_cannot_be_read_is_an_error() {
+        let child = spawn("exit 0");
+        let watch = Watch::start(child, 1 << 30);
+        crate::process::wait_exited(child).unwrap();
+        crate::process::reap(child).unwrap();
+        let error = watch.stop().expect_err("a reaped process has no footprint to read");
+        assert!(error.to_string().contains(&format!("process {child}")), "{error}");
     }
 
     #[test]
