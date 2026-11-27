@@ -39,15 +39,16 @@
 //!
 //! # `no_std`
 //!
-//! The code names only `core` and blaze-own. `std` is linked for one reason: blaze-format's
-//! `record!` writes `::std::vec::Vec` into each record's impl, and a builder's output is that
-//! type ([`RecordBytes`]). Both go when blaze-format moves to blaze-own.
+//! The code names only `core` and blaze-own. `std` is linked for one reason: a builder's output
+//! is `std`'s vector ([`RecordBytes`], what `Writer<Alloc>` hands back). It goes when
+//! `RecordBytes` is `blaze_own::Vec<u8, Alloc>` (each builder on `Writer<Own<Alloc>>`), one port
+//! with the crates that hold it (blaze-ladder, blaze-scope, blaze-expand, blaze-file-items).
 
 #![cfg_attr(not(test), no_std)]
 #![feature(allocator_api, register_tool)]
 #![register_tool(blaze)]
 
-// `record!` names `::std`; see the crate docs.
+// `RecordBytes` names `std`'s vector; see the crate docs.
 #[cfg(not(test))]
 extern crate std;
 
