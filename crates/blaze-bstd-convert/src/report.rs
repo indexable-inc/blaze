@@ -293,6 +293,22 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
             );
         }
     }
+
+    // Every file whose functions were not lifted, with the refusal that named why: none is
+    // dropped from the report (each is a function left as it was written).
+    let refused: Vec<_> = res
+        .crate_summaries
+        .iter()
+        .flat_map(|s| s.refused_lifts.iter().map(move |r| (s.crate_name.as_str(), r)))
+        .collect();
+    if !refused.is_empty() {
+        let _ = writeln!(out, "\n## Refused Lifts ({})\n", refused.len());
+        let _ = writeln!(out, "| Crate | File | Refusal |");
+        let _ = writeln!(out, "|---|---|---|");
+        for (crate_name, r) in refused {
+            let _ = writeln!(out, "| `{crate_name}` | `{}` | {} |", r.file, r.refusal);
+        }
+    }
     out
 }
 

@@ -25,7 +25,7 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
 }
 "#;
 
-    let machines = compile_file_functions(src, None);
+    let machines = compile_file_functions(src, None).expect("load_and_write lifts");
     assert_eq!(machines.len(), 1, "expected 1 compiled state machine");
     let sm = &machines[0];
     assert_eq!(sm.fn_name, "load_and_write");
@@ -86,7 +86,7 @@ pub fn sync_files(paths: Vec<String>, write_out: bool) -> Result<usize, String> 
     Ok(count)
 }
 "#;
-    let machines = compile_file_functions(src, None);
+    let machines = compile_file_functions(src, None).expect("sync_files lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
     assert!(sm.sans_io_code.contains("enum SyncFilesEffect"));
@@ -287,7 +287,7 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
     Ok(rendered)
 }
 "#;
-    let machines = compile_file_functions(src, None);
+    let machines = compile_file_functions(src, None).expect("load_and_write lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
 
@@ -395,7 +395,8 @@ pub fn sync_item(key: &str) -> Result<String, String> {
         None,
         None,
         crate::SmAllocMode::BstdExplicitAlloc,
-    );
+    )
+    .expect("the bstd-alloc reader lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
     assert!(sm.sans_io_code.contains("alloc: bstd::mem::Alloc<'a>"), "machine holds explicit Alloc:\n{}", sm.sans_io_code);
@@ -431,7 +432,7 @@ pub fn count_lines(paths: Vec<String>) -> Result<usize, String> {
     Ok(total)
 }
 "#;
-    let machines = compile_file_functions(src, None);
+    let machines = compile_file_functions(src, None).expect("count_lines lifts");
     assert_eq!(machines.len(), 1);
     let sm = &machines[0];
     assert!(!sm.sans_io_code.contains("unreachable!(\"bounded CFG"), "no depth limit fallback:\n{}", sm.sans_io_code);

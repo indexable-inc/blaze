@@ -112,7 +112,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 SmAllocMode::BstdExplicitAlloc
             };
             let src = fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
-            let machines = compile_file_functions_opts(&src, only_fn, None, mode);
+            let machines =
+                compile_file_functions_opts(&src, only_fn, None, mode).map_err(|refusal| format!("lift {file}: {refusal}"))?;
             if machines.is_empty() {
                 return Err(format!("no effectful / IO functions found in {file}"));
             }
