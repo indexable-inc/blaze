@@ -95,8 +95,9 @@ use core::{fmt, net::SocketAddr, time::Duration};
 use blaze_own::{SharedAlloc, String};
 
 pub use config::{
-    ALPN, ClientConfig, Identity, MOST_TICKET_SERVERS, MOST_TICKETS_PER_SERVER, MOST_VALID,
-    ServerConfig, Ticket, Transport, Trust, check_pinned, server_tls,
+    ALPN, ClientConfig, DerPart, DerWhy, Identity, MOST_PINS, MOST_TICKET_SERVERS,
+    MOST_TICKETS_PER_SERVER, MOST_VALID, PinRefused, ServerConfig, Ticket, Transport, Trust,
+    check_pinned, server_tls,
 };
 pub use endpoint::{
     Closed, ConnId, Direction, Endpoint, Event, LINGER, MOST_HELD, SETTINGS_WAIT, SessionId,
