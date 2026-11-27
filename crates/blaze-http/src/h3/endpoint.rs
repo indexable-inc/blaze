@@ -18,7 +18,9 @@ mod requests;
 #[cfg(test)]
 pub(crate) use requests::Plant;
 
-use core::{fmt, net::SocketAddr, time::Duration};
+use core::{fmt, time::Duration};
+// Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::` as a bare (std's) head.
+use core::net::SocketAddr;
 // Third-party boundary: quinn-proto's clock.
 use std::time::Instant;
 

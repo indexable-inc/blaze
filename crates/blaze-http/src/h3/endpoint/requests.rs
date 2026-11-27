@@ -7,7 +7,9 @@
 
 #![blaze::sans_io]
 
-use core::{fmt, net::SocketAddr, time::Duration};
+use core::{fmt, time::Duration};
+// Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::` as a bare (std's) head.
+use core::net::SocketAddr;
 
 use blaze_own::{BTreeMap, SharedAlloc, String, Vec, format_in};
 use quinn_proto::{ConnectionError, Dir, Side, StreamId, TransportErrorCode};
