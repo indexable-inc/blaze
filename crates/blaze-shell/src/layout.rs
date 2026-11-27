@@ -1912,7 +1912,7 @@ fn layout_block(
 
     let running_pid: Option<u32> = match &block.body {
         BlockBody::Running { pid, .. } => {
-            let p = pid.load(std::sync::atomic::Ordering::Relaxed);
+            let p = pid.load(core::sync::atomic::Ordering::Relaxed);
             if p > 0 { Some(p) } else { None }
         }
         BlockBody::Terminal { pid, running: true, .. } => *pid,
@@ -2125,7 +2125,7 @@ fn layout_block(
             ),
             BlockBody::Running { label, pid } => {
                 scene.over_circle(x0 + 5.0, cur_y + m.ch * 0.5, 3.0, theme::FIRE, clip_id);
-                let p = pid.load(std::sync::atomic::Ordering::Relaxed);
+                let p = pid.load(core::sync::atomic::Ordering::Relaxed);
                 let base = if label.is_empty() { "running…" } else { label.as_str() };
                 let txt = if p > 0 { format!("pid {p} · {base}") } else { base.to_owned() };
                 scene.text(x0 + 15.0, cur_y, txt, theme::INK_3, false, false, clip_id);
@@ -2419,7 +2419,7 @@ fn with_cached_open_preview<R>(
     bytes: &[u8],
     f: impl FnOnce(&blaze_preview::PreviewDoc<'static>) -> R,
 ) -> R {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::collections::HashMap;
 
     thread_local! {
@@ -2548,7 +2548,7 @@ fn cached_ls_git_statuses(
     block: &Block,
     entries: &[(String, bool)],
 ) -> Option<Vec<GitFileStatus>> {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
@@ -5032,7 +5032,7 @@ fn with_cached_help_doc<R>(
     lines: &[&str],
     f: impl FnOnce(Option<&crate::help_view::HelpDoc<'static>>) -> R,
 ) -> R {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::collections::HashMap;
 
     thread_local! {
@@ -5682,7 +5682,7 @@ fn push_exact_date_hover(
     if diff_secs >= 0 {
         let _ = blaze_sh::format_exact_elapsed(diff_secs as u64, &mut elapsed);
     } else {
-        let _ = std::fmt::Write::write_fmt(&mut elapsed, format_args!("in {}s", diff_secs.unsigned_abs()));
+        let _ = core::fmt::Write::write_fmt(&mut elapsed, format_args!("in {}s", diff_secs.unsigned_abs()));
     }
     let subtitle = if is_recursive_folder {
         format!("{elapsed} · latest edit inside folder")
