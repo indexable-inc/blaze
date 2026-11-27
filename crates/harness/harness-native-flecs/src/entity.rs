@@ -252,20 +252,31 @@ impl<'a> EntityView<'a> {
     /// `#123` for an unnamed one), for errors that name the thing.
     #[must_use]
     pub fn path(self) -> String {
+        // The old form: std `String` for its callers, over the process heap (counted by the ratchet) until they write into
+        // their own `Put` with `path_into`.
+        let mut out = blaze_own::String::new_in(blaze_own::Heap::process().alloc());
+        self.path_into(&mut out);
+        out.as_str().into()
+    }
+
+    /// [`path`](Self::path), written into `out` (no allocation of its own but flecs's, freed before it returns).
+    pub fn path_into<P: blaze_text::Put + ?Sized>(self, out: &mut P) {
+        use blaze_text::Writes;
         if !self.is_alive() {
-            return format!("#{} (not alive)", self.id);
+            out.str("#").int(self.id).str(" (not alive)");
+            return;
         }
         // SAFETY: live world and entity; flecs returns a string it allocated with its OS API, freed here with the same.
         unsafe {
             let p = sys::ecs_get_path_w_sep(self.w.as_ptr(), 0, self.id, c".".as_ptr(), core::ptr::null());
             if p.is_null() {
-                return format!("#{}", self.id);
+                out.str("#").int(self.id);
+                return;
             }
-            let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+            out.show(blaze_own::OsStr::from_bytes(core::ffi::CStr::from_ptr(p).to_bytes()));
             if let Some(free) = sys::ecs_os_api.free_ {
                 free(p.cast());
             }
-            s
         }
     }
 
@@ -273,7 +284,7 @@ impl<'a> EntityView<'a> {
     /// Inside a system the name lands at the end of the system, as other writes do.
     pub fn set_name(self, name: &str) -> Self {
         assert!(self.is_alive(), "set_name on entity {} that is not alive", self.id);
-        let n = std::ffi::CString::new(name).expect("an entity name without NUL");
+        let n = crate::string::CText::new(name, crate::world::NAME).expect("an entity name without NUL");
         // SAFETY: live world and entity; flecs copies the name.
         unsafe { sys::ecs_set_name(self.w.as_ptr(), self.id, n.as_ptr()) };
         self
@@ -285,7 +296,7 @@ impl<'a> EntityView<'a> {
         if !self.is_alive() {
             return None;
         }
-        let n = std::ffi::CString::new(name).ok()?;
+        let n = crate::string::CText::new(name, crate::world::NAME).ok()?;
         // SAFETY: live world and entity; the name outlives the call.
         let c = unsafe { sys::ecs_lookup_child(self.w.as_ptr(), self.id, n.as_ptr()) };
         (c != 0).then(|| EntityView::new(self.w, c))
