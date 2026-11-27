@@ -59,6 +59,7 @@ use core::fmt;
 use blaze_fetch::PackView;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
+use blaze_own::found::{Found, Unread};
 use blaze_own::{AString, AVec, Alloc, Bump};
 use blaze_scope::crate_env::{CrateEnv, MemberDirError};
 use blaze_scope::graph::Sysroot;
@@ -79,8 +80,23 @@ pub use toolchain::{Needs, Toolchain, ToolchainCrate};
 /// A tree of files a crate is read from: a path is `/`-separated, relative to the tree's root,
 /// without `.` or `..`.
 pub trait Tree {
-    /// The bytes of the file at `path`, or `None` when the tree has none.
-    fn file(&self, path: &str) -> Option<&[u8]>;
+    /// A TABLE's bytes of the file at `path`, or `None` when the table has none: the form for a
+    /// tree that cannot fail to read (a test's table, an empty tree), reached through
+    /// [`Tree::source`]'s default as [`Found::of_table`]. A tree that reads a disk or a store
+    /// gives [`Tree::source`] itself, with its failures as [`Found::Unknown`], as
+    /// [`SourceTexts::source`] does one level up.
+    fn file(&self, path: &str) -> Option<&[u8]> {
+        let _ = path;
+        None
+    }
+
+    /// The bytes of the file at `path`: [`Found::Known`], [`Found::Absent`] when the tree has
+    /// none, or [`Found::Unknown`] when it could not be read (a permission, the driver): the
+    /// asker fails naming the file, never reads it as absent. By default the table's
+    /// [`Tree::file`].
+    fn source(&self, path: &str) -> Found<&[u8], Unread<'_>> {
+        Found::of_table(self.file(path))
+    }
 }
 
 /// Whether a checkout path package is a workspace member or an external path package (from
@@ -366,19 +382,88 @@ impl<'w> Texts<'w> {
     }
 }
 
-impl<'w> SourceTexts<'w> for Texts<'w> {
-    fn read(&self, _krate: usize, path: &str) -> Option<&'w str> {
-        let rest = path.strip_prefix('/')?;
-        let (tree, inner) = rest.split_once('/')?;
-        let tree: usize = tree.parse().ok()?;
-        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| *t as usize == tree && *p == inner) {
-            return Some(text);
-        }
-        let bytes = match tree {
-            0 => self.checkout.file(inner)?,
-            n => self.packs.get(n - 1)?.read_slice(inner, self.bump).ok()??,
+impl<'w> Texts<'w> {
+    /// The bytes at `path` (`/<tree>/<path in it>`), read corrected (D58) where a correction
+    /// was made: `Absent` for a path in no tree or a file no tree holds; `Unknown` when the
+    /// checkout's read failed for another reason than absence, or a pack refused the read (a
+    /// submodule's path, a compressed file that does not inflate). Each cause is held in the
+    /// world's arena (`self.bump`, `'w`), as the seam's lifetime asks.
+    fn bytes(&self, path: &str) -> Found<&'w [u8], Unread<'w>> {
+        let Some((tree, inner)) = path.strip_prefix('/').and_then(|rest| rest.split_once('/')) else {
+            return Found::Absent;
         };
-        core::str::from_utf8(bytes).ok()
+        let Ok(tree) = tree.parse::<usize>() else { return Found::Absent };
+        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| *t as usize == tree && *p == inner) {
+            return Found::Known(text.as_bytes());
+        }
+        match tree {
+            0 => self.checkout.source(inner),
+            n => {
+                let Some(pack) = self.packs.get(n - 1) else { return Found::Absent };
+                match pack.read_slice(inner, self.bump) {
+                    Ok(Some(bytes)) => Found::Known(bytes),
+                    Ok(None) => Found::Absent,
+                    Err(refused) => {
+                        let why: &'w PackReadRefused = self.bump.alloc_val(PackReadRefused(refused));
+                        Found::Unknown(Unread { path: self.bump.alloc_str(path), why })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A pack's refusal of a read, as the seam's `Display` (`blaze_fetch::PackRefused` is a `Show`,
+/// and this crate does not name blaze-text: its `Debug` names the variant and its fields).
+struct PackReadRefused(blaze_fetch::PackRefused);
+
+impl fmt::Display for PackReadRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the pack refused the read: {:?}", self.0)
+    }
+}
+
+/// A file's bytes that are not UTF-8, as the seam's `Display`.
+struct NotUtf8(core::str::Utf8Error);
+
+impl fmt::Display for NotUtf8 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "not UTF-8 ({})", self.0)
+    }
+}
+
+impl<'w> SourceTexts<'w> for Texts<'w> {
+    /// The table form, for the readers blaze-scope has not yet moved to
+    /// [`SourceTexts::source`] (its `PORT IN PROGRESS` note: the include read, `file_at`,
+    /// lib_features.rs, the front2 wrappers): what they cannot express, an unknown read, they
+    /// see as `None`. Every read this crate can answer truly goes through
+    /// [`SourceTexts::source`] / [`SourceTexts::source_data`] below; this goes with the trait
+    /// method once those callers are ported.
+    fn read(&self, krate: usize, path: &str) -> Option<&'w str> {
+        match self.source(krate, path) {
+            Found::Known(text) => Some(text),
+            Found::Absent | Found::Unknown(_) => None,
+        }
+    }
+
+    fn source(&self, _krate: usize, path: &str) -> Found<&'w str, Unread<'w>> {
+        match self.bytes(path) {
+            Found::Known(bytes) => match core::str::from_utf8(bytes) {
+                Ok(text) => Found::Known(text),
+                Err(error) => {
+                    let why: &'w NotUtf8 = self.bump.alloc_val(NotUtf8(error));
+                    Found::Unknown(Unread { path: self.bump.alloc_str(path), why })
+                }
+            },
+            Found::Absent => Found::Absent,
+            Found::Unknown(why) => Found::Unknown(why),
+        }
+    }
+
+    /// Data (`include_bytes!`, `include_str!`) is bytes: a file that is not UTF-8 is read as it
+    /// is, never absent (the table default read it through [`SourceTexts::read`]'s UTF-8 check).
+    fn source_data(&self, _krate: usize, _from: &str, path: &str) -> Found<&'w [u8], Unread<'w>> {
+        self.bytes(path)
     }
 
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'w>> {

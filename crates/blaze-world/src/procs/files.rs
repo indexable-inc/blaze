@@ -44,9 +44,13 @@ pub enum PackageAt<'a> {
 ///
 /// The rule this function is the home of: a macro called in crate C sees C's own package
 /// directory and manifest, as the stable `/package` path, whoever C is.
-pub fn sandbox_files(at: PackageAt<'_>) -> Files {
+///
+/// A file of the package's record that cannot be read from it fails the listing, naming the
+/// file ([`SandboxFilesError`]); it is never left out of what the macro is shown (a macro
+/// reading it would see it absent).
+pub fn sandbox_files(at: PackageAt<'_>) -> Result<Files, SandboxFilesError> {
     match at {
-        PackageAt::Disk(dir) => Files::Folder(dir.to_path_buf()),
+        PackageAt::Disk(dir) => Ok(Files::Folder(dir.to_path_buf())),
         PackageAt::Pack { view, dir, alloc } => {
             let dir = dir.trim_matches('/');
             let mut prefix = String::with_capacity(dir.len() + 1);
@@ -54,24 +58,50 @@ pub fn sandbox_files(at: PackageAt<'_>) -> Files {
                 prefix.push_str(dir);
                 prefix.push('/');
             }
-            let listed: Vec<(String, ListedBytes)> = view
-                .entries()
-                .filter_map(|entry| {
-                    let rel = entry.path.strip_prefix(prefix.as_str())?;
-                    let bytes = if entry.mode == blaze_fetch::Mode::Submodule {
-                        ListedBytes::Submodule(entry.submodule_commit()?)
-                    } else {
-                        match entry.read_in(alloc).ok()? {
-                            FileBytes::Borrowed(s) => ListedBytes::Static(s),
-                            FileBytes::Owned(v) => ListedBytes::Owned(v),
-                        }
-                    };
-                    Some((rel.to_string(), bytes))
-                })
-                .collect();
-            Files::Listed(Arc::from(listed))
+            let mut listed: Vec<(String, ListedBytes)> = Vec::new();
+            for entry in view.entries() {
+                let Some(rel) = entry.path.strip_prefix(prefix.as_str()) else { continue };
+                let bytes = if entry.mode == blaze_fetch::Mode::Submodule {
+                    match entry.submodule_commit() {
+                        Some(commit) => ListedBytes::Submodule(commit),
+                        None => return Err(SandboxFilesError::SubmoduleCommit { path: entry.path.to_string() }),
+                    }
+                } else {
+                    match entry.read_in(alloc) {
+                        Ok(FileBytes::Borrowed(s)) => ListedBytes::Static(s),
+                        Ok(FileBytes::Owned(v)) => ListedBytes::Owned(v),
+                        Err(why) => return Err(SandboxFilesError::Unread { path: entry.path.to_string(), why }),
+                    }
+                };
+                listed.push((rel.to_string(), bytes));
+            }
+            Ok(Files::Listed(Arc::from(listed)))
         }
-        PackageAt::Toolchain => Files::Listed(Arc::from(Vec::new())),
+        PackageAt::Toolchain => Ok(Files::Listed(Arc::from(Vec::new()))),
+    }
+}
+
+/// Why a fetched package's sandbox files could not be listed: each names the file by its path
+/// in the package's fetch record.
+#[derive(Debug)]
+pub enum SandboxFilesError {
+    /// The file's bytes could not be read from the record (a compressed file that does not
+    /// inflate, the allocator refused): `why` is the pack's refusal.
+    Unread { path: String, why: blaze_fetch::PackRefused },
+    /// A submodule entry whose stored commit is not 20 bytes: the record's writer's bug.
+    SubmoduleCommit { path: String },
+}
+
+impl core::fmt::Display for SandboxFilesError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SandboxFilesError::Unread { path, why } => {
+                write!(f, "the package file `{path}` could not be read from its fetch record ({why:?}), so the macro's files cannot be listed")
+            }
+            SandboxFilesError::SubmoduleCommit { path } => {
+                write!(f, "the submodule `{path}` in the package's fetch record holds no 20-byte commit")
+            }
+        }
     }
 }
 
@@ -183,14 +213,14 @@ mod tests {
             ("registry dependency", PackageAt::Pack { view: registry, dir: "", alloc }, Want::Manifest(DEP_MANIFEST)),
         ];
         for (what, at, want) in &cases {
-            own_package(&sandbox_files(*at), want).unwrap_or_else(|why| panic!("{what}: {why}"));
+            own_package(&sandbox_files(*at).expect("a listing"), want).unwrap_or_else(|why| panic!("{what}: {why}"));
         }
         // The git dependency's listing is its own files, by path from its folder, in order.
-        let Files::Listed(listed) = sandbox_files(cases[1].1) else { panic!("a git dependency is not a listing") };
+        let Ok(Files::Listed(listed)) = sandbox_files(cases[1].1) else { panic!("a git dependency is not a listing") };
         let paths: Vec<&str> = listed.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, ["Cargo.toml", "src/core.rs", "src/lib.rs"]);
         // A toolchain crate is shown nothing.
-        let Files::Listed(none) = sandbox_files(PackageAt::Toolchain) else { panic!("a toolchain crate is not a listing") };
+        let Ok(Files::Listed(none)) = sandbox_files(PackageAt::Toolchain) else { panic!("a toolchain crate is not a listing") };
         assert!(none.is_empty(), "a toolchain crate is shown {} files", none.len());
 
         // The planted bug: every crate that is not a member shown the workspace's root. The
