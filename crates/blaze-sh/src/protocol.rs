@@ -180,6 +180,46 @@ pub struct ExternalResult<'a> {
     pub interactive: bool,
 }
 
+/// How an external command's run ended: the one statement a block makes about it.
+///
+/// The host decides it once, when the run ends; [`ExternalOutcome::exit_code`] is the shell's
+/// `$env.LAST_EXIT` reading of it (the conventions of `sh` and `timeout(1)`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExternalOutcome {
+    /// The program exited by itself with this code.
+    Exited(i32),
+    /// The program was ended by this signal, which the shell did not send.
+    Signaled(i32),
+    /// The user cancelled it; `signal` is the last one the shell sent its process group
+    /// (`SIGINT`, then `SIGTERM`, then `SIGKILL` after a grace each).
+    Cancelled { signal: i32 },
+    /// A deadline (a run nobody watches) passed: stopped `after` the run began, `limit` the bound.
+    DeadlinePassed { after: Nanos, limit: Nanos },
+    /// The program could not be started; `errno` is the OS error (0 when the OS gave none).
+    SpawnFailed { errno: i32 },
+    /// Handed to a PTY terminal block, which reports the program's own exit when it comes.
+    AttachedToTerminal,
+}
+
+impl ExternalOutcome {
+    /// `SIGINT`: the first signal a cancel sends.
+    pub const SIGINT: i32 = 2;
+
+    /// The exit code the shell records: the code itself, `128 + signal` for a signal (sent by
+    /// the shell or not), 124 for a passed deadline (`timeout(1)`), 127 for a failed spawn.
+    pub const fn exit_code(self) -> i32 {
+        match self {
+            ExternalOutcome::Exited(code) => code,
+            ExternalOutcome::Signaled(signal) | ExternalOutcome::Cancelled { signal } => {
+                128 + signal
+            }
+            ExternalOutcome::DeadlinePassed { .. } => 124,
+            ExternalOutcome::SpawnFailed { .. } => 127,
+            ExternalOutcome::AttachedToTerminal => 0,
+        }
+    }
+}
+
 /// Result of compiling and running a `rust { ... }` cell via blaze.
 #[derive(Clone, Debug)]
 pub struct RustEvalResult<'a> {
