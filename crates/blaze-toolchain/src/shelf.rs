@@ -37,8 +37,10 @@ pub trait Shelf {
 /// The most bytes of a crate's name or version an error keeps; past it the text is cut, and
 /// the message says so.
 pub const NAME_MOST: usize = 64;
-/// The most bytes of the folder an error names, and of what the driver said.
+/// The most bytes of the folder an error names (a path at the usual `PATH_MAX`).
 pub const PLACE_MOST: usize = 1024;
+/// The most bytes of what the driver said when a read failed.
+pub const SAID_MOST: usize = 256;
 
 /// `text` held inline in an error, cut where it stops fitting ([`FixedString::is_refused`]).
 fn kept<const N: usize>(text: impl fmt::Display) -> FixedString<N> {
@@ -108,7 +110,7 @@ pub enum Why {
     /// The pack's form.
     Pack(PackRefused),
     /// The driver could not read it: what it said.
-    Read(FixedString<PLACE_MOST>),
+    Read(FixedString<SAID_MOST>),
 }
 
 impl fmt::Display for ToolchainError {
