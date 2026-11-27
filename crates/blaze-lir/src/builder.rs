@@ -104,6 +104,9 @@ pub enum BuildError {
     Operand { op: Op, rule: &'static str },
     /// A table past what its index can name: `table` names it.
     Full { table: &'static str },
+    /// The target's pointers are `ptr_bits` wide and LIR has no integer type of that width
+    /// (so `ptr_addr` and `usize` have no type): a target description bug.
+    PtrWidth { ptr_bits: u32 },
     /// The function made breaks a rule of the verifier: a lowering bug.
     Verify(VerifyError),
 }
@@ -127,6 +130,9 @@ impl core::fmt::Display for BuildError {
             BuildError::NoSignature => f.write_str("a function with no signature set"),
             BuildError::Operand { op, rule } => write!(f, "a `{}` of {rule}", op.name()),
             BuildError::Full { table } => write!(f, "more {table} than LIR can index"),
+            BuildError::PtrWidth { ptr_bits } => {
+                write!(f, "a target with {ptr_bits}-bit pointers, which no LIR integer type is as wide as")
+            }
             BuildError::Verify(error) => write!(f, "the function made is not valid LIR: {error}"),
         }
     }
@@ -273,6 +279,9 @@ pub struct Builder<A: Allocator + Clone, S: Sink> {
     loc: u32,
     signature: Option<SigId>,
     error: Option<BuildError>,
+    /// The integer of the pointer's width, decided once in [`Builder::new_in`]. `Ty::NONE` only
+    /// when `new_in` recorded [`BuildError::PtrWidth`], so no finished function carries it.
+    usize_ty: Ty,
     compound_rows: Map<u64, u32, FixedState, A>,
     sig_rows: Map<u64, u32, FixedState, A>,
     fact_rows: Map<ParamFactsRec, u32, FixedState, A>,
@@ -319,6 +328,12 @@ impl<A: Allocator + Clone, S: Sink> Builder<A, S> {
     /// A builder for a function of a target whose pointers are `ptr_bits` wide.
     pub fn new_in(ptr_bits: u32, alloc: A) -> Builder<A, S> {
         let head = Head { ptr_bits, sig: 0, attrs: 0 };
+        // A pointer width with no integer type is refused here, once: the first error is sticky
+        // and `finish` returns it, so the `Ty::NONE` stand-in never reaches a function.
+        let (usize_ty, error) = match Ty::int(ptr_bits) {
+            Some(ty) => (ty, None),
+            None => (Ty::NONE, Some(BuildError::PtrWidth { ptr_bits })),
+        };
         Builder {
             func: Func::new_in(head, alloc.clone()),
             sink: PhantomData,
@@ -332,7 +347,8 @@ impl<A: Allocator + Clone, S: Sink> Builder<A, S> {
             fixups: Vec::new_in(alloc.clone()),
             loc: 0,
             signature: None,
-            error: None,
+            error,
+            usize_ty,
             compound_rows: Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: None }),
             sig_rows: Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: None }),
             fact_rows: Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: None }),
@@ -386,7 +402,7 @@ impl<A: Allocator + Clone, S: Sink> Builder<A, S> {
 
     /// The integer of the pointer's width: `ptr_addr`'s result.
     pub fn usize_ty(&self) -> Ty {
-        Ty::int(self.ptr_bits()).unwrap_or(Ty::I64)
+        self.usize_ty
     }
 
     /// The type of `value`.
@@ -407,25 +423,29 @@ impl<A: Allocator + Clone, S: Sink> Builder<A, S> {
     pub fn compound(&mut self, members: &[Ty]) -> Ty {
         let hash = FixedState.hash_one(members);
         let func = &self.func;
+        // A row whose hash was interned but never pushed (refused as `Full` below) is not `same`.
         let same = |row: u32| {
-            let rec = func.compounds[row as usize];
+            let Some(rec) = func.compounds.get(row as usize) else { return false };
             let have = &func.compound_tys[rec.first as usize..][..rec.len as usize];
             have.len() == members.len() && have.iter().zip(members).all(|(&a, b)| a == b.0)
         };
         let rows = self.func.compounds.len() as u32;
-        match intern(&mut self.compound_rows, hash, rows, same) {
-            Ok(row) => Ty::compound(row).unwrap_or(Ty::NONE),
-            Err(row) => {
-                let Some(ty) = Ty::compound(row) else {
-                    self.fail(BuildError::Full { table: "compound types" });
-                    return Ty::NONE;
-                };
-                let first = self.func.compound_tys.len() as u32;
-                self.func.compound_tys.extend(members.iter().map(|it| it.0));
-                self.func.compounds.push(CompoundRec { first, len: members.len() as u32 });
-                ty
-            }
+        let (row, new) = match intern(&mut self.compound_rows, hash, rows, same) {
+            Ok(row) => (row, false),
+            Err(row) => (row, true),
+        };
+        // One route for a found and a new row: a row past what `Ty` can name is `Full`, and
+        // the sticky error makes `finish` fail, so the `Ty::NONE` returned never reaches a function.
+        let Some(ty) = Ty::compound(row) else {
+            self.fail(BuildError::Full { table: "compound types" });
+            return Ty::NONE;
+        };
+        if new {
+            let first = self.func.compound_tys.len() as u32;
+            self.func.compound_tys.extend(members.iter().map(|it| it.0));
+            self.func.compounds.push(CompoundRec { first, len: members.len() as u32 });
         }
+        ty
     }
 
     /// The range field (1 + its row) of `range`, 0 for none.
@@ -1510,5 +1530,39 @@ impl<A: Allocator> Words<'_, A> {
     fn values(&mut self, values: &[Value]) {
         self.extra.push(values.len() as u32);
         self.extra.extend(values.iter().map(|it| it.0));
+    }
+}
+
+#[cfg(test)]
+mod ptr_width_tests {
+    use super::{BuildError, Builder, Full, Variadic};
+    use crate::{
+        func::{BlockKind, Conv},
+        ty::Ty,
+    };
+
+    /// A pointer width with no LIR integer type is refused by `finish`, naming the width.
+    /// Removing the `BuildError::PtrWidth` arm in `Builder::new_in` (the old route typed
+    /// `usize` as `Ty::I64`) makes the function finish and the assertion fail.
+    #[test]
+    fn a_pointer_width_with_no_int_type_is_refused() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(48, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.ret(&[]);
+        assert_eq!(b.usize_ty(), Ty::NONE);
+        assert_eq!(b.finish().map(|_| ()), Err(BuildError::PtrWidth { ptr_bits: 48 }));
+
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        assert_eq!(b.usize_ty(), Ty::I64);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.ret(&[]);
+        assert!(b.finish().is_ok());
     }
 }
