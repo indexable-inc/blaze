@@ -60,8 +60,8 @@
 //! committed. In a debug build (every test) a root dropped with a block still live panics naming
 //! the count: a leak is a test's failure.
 
+use core::alloc::{AllocError, Allocator, Layout};
 use core::{
-    alloc::{AllocError, Allocator, Layout},
     cell::Cell,
     fmt, hint,
     ptr::{self, NonNull},

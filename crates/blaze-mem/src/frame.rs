@@ -40,8 +40,8 @@
 //! allocation happens in place, so a `Vec<T, &Frame>` pushed in a loop never copies while
 //! nothing else is allocated after it and it stays in its block (in a span, always).
 
+use core::alloc::{AllocError, Allocator, Layout};
 use core::{
-    alloc::{AllocError, Allocator, Layout},
     cell::Cell,
     mem::{self, ManuallyDrop, MaybeUninit},
     num::NonZeroUsize,

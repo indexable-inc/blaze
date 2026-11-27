@@ -14,8 +14,8 @@
 //! Cost: a small allocation is a bump in the local block (about 2 ns); a block refill is one
 //! compare-and-swap on the arena; a chunk refill is one pop from the cache.
 
+use core::alloc::{AllocError, Allocator, Layout};
 use core::{
-    alloc::{AllocError, Allocator, Layout},
     cell::Cell,
     mem::{ManuallyDrop, MaybeUninit},
     ptr::{self, NonNull},
