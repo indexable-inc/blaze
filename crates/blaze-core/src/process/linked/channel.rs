@@ -38,9 +38,12 @@ pub const PREFIX: usize = 4;
 /// The most bytes one read asks for.
 const READ_MOST: usize = 64 << 10;
 
-/// Target kernel send/receive buffer size for the Unix stream socket pair (256 KiB, with a 64 KiB
-/// fallback): avoids macOS's tiny 8 KiB default `AF_UNIX` buffer while remaining bounded.
-const SOCKET_BUF_TRY: [c_int; 2] = [256 << 10, 64 << 10];
+/// The kernel send/receive buffer size asked for each end of the Unix stream socket pair
+/// (256 KiB): past macOS's tiny 8 KiB default `AF_UNIX` buffer while bounded. Asked once; a
+/// refusal is [`ChannelOp::Buffers`]'s error, never a smaller size tried in its place. (Linux
+/// takes it clamped to `net.core.wmem_max`/`rmem_max` without refusing; macOS refuses only
+/// past `kern.ipc.maxsockbuf`, 8 MiB by default.)
+const SOCKET_BUF: c_int = 256 << 10;
 
 /// What a channel step was, for its error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,6 +52,8 @@ pub enum ChannelOp {
     Pair,
     /// Setting close-on-exec, non-blocking or `SO_NOSIGPIPE` on an end.
     Flags,
+    /// Setting an end's `SO_SNDBUF` or `SO_RCVBUF` to [`SOCKET_BUF`].
+    Buffers,
     /// Waiting for an end to be readable or writable (`poll`).
     Wait,
     Read,
@@ -206,32 +211,26 @@ pub fn pair() -> Result<(Channel, ChildEnd), ChannelError> {
             return Err(os(ChannelOp::Flags));
         }
     }
-    tune_socket_buf(parent.as_raw_fd());
-    tune_socket_buf(child.as_raw_fd());
+    set_socket_buf(parent.as_raw_fd())?;
+    set_socket_buf(child.as_raw_fd())?;
     let end = DeadlineFd::new(parent, "the run child's channel").map_err(|error| io_os(ChannelOp::Flags, &error))?;
     Ok((Channel { end }, ChildEnd(child)))
 }
 
-/// Best-effort raise of `SO_SNDBUF` and `SO_RCVBUF` on a Unix stream socket. Never fails: a
-/// kernel that caps buffer sizes simply keeps its current limit.
-fn tune_socket_buf(fd: c_int) {
+/// `SO_SNDBUF` and `SO_RCVBUF` of the Unix stream socket `fd` set to [`SOCKET_BUF`], once
+/// each: a refusal is the error ([`ChannelOp::Buffers`]), not a smaller size tried after.
+fn set_socket_buf(fd: c_int) -> Result<(), ChannelError> {
+    let size = SOCKET_BUF;
     for opt in [SO_SNDBUF, SO_RCVBUF] {
-        for &size in &SOCKET_BUF_TRY {
-            // SAFETY: valid open socket descriptor and a live `c_int` of its exact size.
-            let rc = unsafe {
-                setsockopt(
-                    fd,
-                    SOL_SOCKET,
-                    opt,
-                    (&raw const size).cast(),
-                    size_of::<c_int>() as socklen_t,
-                )
-            };
-            if rc == 0 {
-                break;
-            }
+        // SAFETY: valid open socket descriptor and a live `c_int` of its exact size.
+        let rc = unsafe {
+            setsockopt(fd, SOL_SOCKET, opt, (&raw const size).cast(), size_of::<c_int>() as socklen_t)
+        };
+        if rc != 0 {
+            return Err(os(ChannelOp::Buffers));
         }
     }
+    Ok(())
 }
 
 impl DeadlineFd {
@@ -492,6 +491,24 @@ mod tests {
         // SAFETY: the child's end, a blocking socket; `bytes` live for its length.
         let put = unsafe { libc::write(end.0.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
         assert_eq!(put, bytes.len() as isize, "the test's write went whole");
+    }
+
+    /// A buffer size refused is [`ChannelOp::Buffers`]'s error naming the errno, not a smaller
+    /// size tried or the refusal ignored: planted with a pipe, which takes no `SO_SNDBUF`
+    /// (`ENOTSOCK`). Fails with `set_socket_buf`'s `rc != 0` arm removed.
+    #[test]
+    fn a_refused_buffer_size_is_named() {
+        let mut ends = [0; 2];
+        // SAFETY: two descriptors written by the call into a live local array.
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0, "a pipe");
+        // SAFETY: the call made both; each is owned once from here.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        assert_eq!(
+            set_socket_buf(read.as_raw_fd()),
+            Err(ChannelError::Os { op: ChannelOp::Buffers, os: libc::ENOTSOCK })
+        );
+        drop(write);
+        pair().expect("a socket pair takes its buffer size");
     }
 
     /// Prints "channel: split frame joined, deadline kept the half, torn named, hangup named".
