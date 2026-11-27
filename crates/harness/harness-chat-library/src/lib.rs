@@ -1,7 +1,7 @@
 //! Local conversations, discovered without starting or taking over their agents.
 //! Parsing is bytes in, chat events out; filesystem access is confined to `source`'s drivers.
 
-#![feature(custom_inner_attributes, register_tool)]
+#![feature(allocator_api, custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
 
 mod index;
