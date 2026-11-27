@@ -379,7 +379,9 @@ impl Default for Parker {
 
 /// A future's waker that unparks the one thread parked on this [`Parker`]: what
 /// [`block_on`] polls with, and any other thread that polls futures parked on its own.
-impl core::task::Wake for Parker {
+// `std::task`, not `core::task`: `Wake` is alloc's (it takes `self: Arc<Self>`), re-exported by
+// std only; core has `Waker` and `RawWaker` but no `Wake`.
+impl std::task::Wake for Parker {
     fn wake(self: std::sync::Arc<Self>) {
         self.unpark();
     }
