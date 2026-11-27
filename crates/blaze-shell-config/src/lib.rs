@@ -17,9 +17,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_data::Value as DataValue;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 

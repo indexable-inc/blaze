@@ -18,9 +18,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
