@@ -407,10 +407,6 @@ aho-corasick.opt-level = 3
 memchr.opt-level = 3
 serde_json.opt-level = 3
 indexmap.opt-level = 3
-toml.opt-level = 3
-toml_parser.opt-level = 3
-toml_datetime.opt-level = 3
-winnow.opt-level = 3
 # The names pipeline (lex, outline, expand, resolve) runs inside every front-end test before its own work: a
 # test of the new front end resolves core, alloc, std and bstd first. Unoptimized that was about two minutes a
 # run, each run under the one build lock (2026-11-16); these crates are run by those tests, not developed by
@@ -555,10 +551,6 @@ incremental = false
 [patch.'crates-io']
 # The unwind instructions hir-ty-codegen makes `.eh_frame` rows from (vendor/cranelift-codegen/SOURCE.md).
 cranelift-codegen = { path = "vendor/cranelift-codegen" }
-# A skipped string's `\u` takes four hex digits, as serde_json's (vendor/sonic-rs/SOURCE.md).
-sonic-rs = { path = "vendor/sonic-rs" }
-# The integer widths of `#![blaze::arbitrary_ints]` (vendor/rustc_ast_ir/SOURCE.md).
-ra-ap-rustc_ast_ir = { path = "vendor/rustc_ast_ir" }
 # The one zstd API: C zstd 1.5.7 on native targets; on wasm, where the seed has no C,
 # libzstd-rs-sys, zstd's dev branch after 1.5.7 in Rust, whose bytes match C's as the fixtures
 # pin (vendor/zstd-sys/SOURCE.md).
@@ -574,7 +566,6 @@ corosensei = { path = "vendor/corosensei" }
 # wtransport are out of the graph: blaze-http's h3 core drives quinn-proto itself
 # (docs/v2/plan/design/http3-sans-io.md).
 quinn-proto = { path = "vendor/quinn-proto" }
-ra-ap-rustc_pattern_analysis = { path = "vendor/ra-ap-rustc_pattern_analysis" }
 # 0.23.46 plus a TLS 1.3 client ticket as bytes, so a process resumes (and sends 0-RTT) with a
 # ticket an earlier one got: the remote cache's HTTP/3 reads (vendor/rustls/SOURCE.md).
 rustls = { path = "vendor/rustls" }
@@ -886,8 +877,6 @@ rustc_lexer = { path = "crates/rustc_lexer" }
 rustc_parse_format = { path = "vendor/rustc_parse_format", version = "0.0.0" }
 # rustc's layout code, from the tag of the stable in `pins/toolchain`.
 rustc_abi = { path = "crates/rustc_abi", version = "0.0.0", default-features = false }
-ra-ap-rustc_pattern_analysis = { version = "0.179", default-features = false }
-ra-ap-rustc_ast_ir = { version = "0.179", default-features = false }
 rustc_apfloat = "0.2.3"
 # The trait solver, with fixes of rustc's backported.
 rustc_type_ir = { path = "vendor/rustc_type_ir", version = "0.0.0", default-features = false }
@@ -913,7 +902,6 @@ crossbeam-deque = "0.8.8"
 base64 = "0.23"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
 # QUIC under blaze-http's h3 core: quinn-proto's sans-IO endpoint, on rustls with ring, the crypto rustls already uses here; no `log`, no
 # `bloom` (no 0-RTT or Retry tokens to remember).
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"] }
@@ -923,30 +911,16 @@ bytes = "1.11.1"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 # `zdict_builder` trains the store's dictionary per kind; `zstdmt` lets long cold values use workers.
 zstd = { version = "0.14.3", default-features = false, features = ["zdict_builder", "zstdmt"] }
-# `tt`'s proc-macro wire views its columns as bytes with no unsafe code of its own.
-zerocopy = { version = "0.8.63", default-features = false, features = ["derive"] }
 # `safe-decode`: a rotted pack decodes to an error, never to an out-of-bounds read.
 # rustc renders its diagnostics with exactly this version; another lays some snippets out differently.
 annotate-snippets = "=0.12.16"
 # hir-ty's MIR provider table, which hir-ty-mir registers into.
 inventory = "0.3.25"
 libc = "0.2.191"
-memchr = "2.8.3"
-postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 syntax-tree = { path = "crates/syntax-tree", version = "0.0.0" }
-semver = "1.0.28"
 serde = { version = "1.0.229" }
 serde_json = "1.0.154"
-# blaze-ci's webhook payload decode, validating at SIMD speed (docs/v2/plan.md).
-sonic-rs = { version = "0.5", default-features = false }
-rustc-literal-escaper = "0.0.8"
-toml = "1.1.8"
-hashbrown = { version = "0.17.1", features = [
-    "inline-more",
-    "nightly",
-    "serde",
-], default-features = false }
 
 # Dependencies of one member, moved to the root (dedup, 2026-10-30).
 cargo-util-schemas = "=0.14.3"
