@@ -99,48 +99,41 @@ pub(crate) fn open_beneath_readonly(root_dir: &RootDir, root: &Path, rel: &FileN
 
 #[cfg(target_os = "linux")]
 fn try_openat2_beneath(base_fd: BorrowedFd<'_>, rel: &FileName) -> Option<io::Result<File>> {
-    // Linux openat2(2) `struct open_how` (u64 flags, u64 mode, u64 resolve).
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    const RESOLVE_BENEATH: u64 = 0x08;
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-
-    let how = OpenHow {
-        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64,
-        mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    use blaze_sys::{
+        Errno,
+        linux::{OpenFlags, OpenHow, Resolve},
     };
+    let how = OpenHow::new(
+        OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK,
+        0,
+        Resolve::BENEATH | Resolve::NO_SYMLINKS,
+    );
     let res = super::with_c_path(Path::new(rel.as_str()), |cpath| {
         let mut interrupted = 0;
         loop {
-            #[expect(unsafe_code, reason = "Linux openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS) kernel-enforced confinement")]
-            let raw = unsafe {
-                libc::syscall(
-                    libc::SYS_openat2,
-                    base_fd.as_raw_fd(),
-                    cpath.as_ptr(),
-                    (&raw const how).cast::<libc::c_void>(),
-                    core::mem::size_of::<OpenHow>(),
-                )
-            };
-            if raw >= 0 {
-                #[expect(unsafe_code, reason = "raw >= 0 is a freshly opened kernel file descriptor")]
-                return Ok(unsafe { File::from_raw_fd(raw as libc::c_int) });
+            let opened = blaze_sys::linux::openat2(
+                blaze_sys::Fd::new(base_fd.as_raw_fd()),
+                blaze_sys::Path::new(cpath),
+                &how,
+            );
+            match opened {
+                #[expect(unsafe_code, reason = "a freshly opened kernel file descriptor, handed from blaze-sys's owner")]
+                // SAFETY: the call opened it for this caller alone; owned once from here.
+                Ok(fd) => return Ok(unsafe { File::from_raw_fd(fd.into_raw()) }),
+                Err(Errno::Intr) if interrupted < INTERRUPTS_MOST => {
+                    interrupted += 1;
+                }
+                Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
             }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) && interrupted < INTERRUPTS_MOST {
-                interrupted += 1;
-                continue;
-            }
-            return Err(err);
         }
     });
     match res {
-        Err(ref e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
+        Err(ref e)
+            if e.raw_os_error() == Some(i32::from(Errno::NoSys.raw()))
+                || e.raw_os_error() == Some(i32::from(Errno::Perm.raw())) =>
+        {
+            None
+        }
         other => Some(other),
     }
 }
