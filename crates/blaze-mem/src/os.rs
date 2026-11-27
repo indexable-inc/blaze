@@ -47,28 +47,70 @@ pub(crate) const RESERVE_ALIGN: usize = 64 << 10;
 
 static PAGE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
+/// Why the page size could not be read: on Unix the process's facts' error
+/// (`blaze_sys::facts::AuxError`, naming the source: `prctl(PR_GET_AUXV)`, `/proc/self/auxv`
+/// or `sysconf`); elsewhere it is a constant and cannot fail.
+#[cfg(unix)]
+pub(crate) type PageSizeError = blaze_sys::facts::AuxError;
+#[cfg(not(unix))]
+pub(crate) type PageSizeError = core::convert::Infallible;
+
+/// The base page size, read once and kept. A page size that cannot be read stops here with
+/// the reason (rule no-fallback: a guessed 4096 is wrong on Apple silicon's 16 KiB pages and
+/// on 16 or 64 KiB arm64 Linux kernels, and every region would commit and purge in it).
+/// [`try_page_size`] is the form that returns the error.
 pub(crate) fn page_size() -> usize {
-    let page = PAGE.load(atomic::Ordering::Relaxed);
-    if page != 0 {
-        return page;
+    match try_page_size() {
+        Ok(page) => page,
+        Err(why) => panic!("blaze-mem (os.rs page_size): the page size could not be read: {why}"),
     }
-    let page = query_page_size();
-    PAGE.store(page, atomic::Ordering::Relaxed);
-    page
 }
 
-#[cfg(unix)]
-fn query_page_size() -> usize {
-    // SAFETY: `sysconf` reads a constant of the system; it has no memory preconditions.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(page).ok().filter(|page| page.is_power_of_two()).unwrap_or(4096)
+/// The base page size, read once and kept, or why it could not be read. Nothing is kept on a
+/// failure, and nothing else is tried.
+pub(crate) fn try_page_size() -> Result<usize, PageSizeError> {
+    let page = PAGE.load(atomic::Ordering::Relaxed);
+    if page != 0 {
+        return Ok(page);
+    }
+    let page = query_page_size()?;
+    PAGE.store(page, atomic::Ordering::Relaxed);
+    Ok(page)
+}
+
+/// Linux: `AT_PAGESZ` of the process's auxiliary vector (`blaze_sys::facts::Aux`, checked a
+/// power of two), from the source the kernel's own answer selects, as
+/// `Aux::for_top_level(KernelFacts::get_auxv)` does: one zero-length `prctl(PR_GET_AUXV)` (the
+/// probe `KernelFacts::get_auxv` makes) answers a size on 6.4 and later, and the vector is
+/// then copied by `Aux::from_prctl`; `EINVAL` (a kernel before 6.4: the option is unknown)
+/// selects `Aux::from_proc`; any other refusal is the error. A selection by the kernel's
+/// fact before any read, not a second try after a failed one.
+///
+/// to remove: the end state is the driver's `Aux` handed to blaze-mem at its entry (facts.rs:
+/// "no function looks any of them up"); blaze-mem has no entry that takes one yet.
+#[cfg(target_os = "linux")]
+fn query_page_size() -> Result<usize, PageSizeError> {
+    use blaze_sys::facts::{Aux, AuxError};
+    let aux = match blaze_sys::linux::auxv::prctl_get_auxv(&mut []) {
+        Ok(_) => Aux::from_prctl(),
+        Err(blaze_sys::Errno::Inval) => Aux::from_proc(),
+        Err(errno) => Err(AuxError::Prctl(errno)),
+    }?;
+    Ok(aux.page_size())
+}
+
+/// macOS: `sysconf(_SC_PAGESIZE)` through `blaze_sys::facts::Aux::from_system` (libSystem,
+/// checked a power of two).
+#[cfg(target_os = "macos")]
+fn query_page_size() -> Result<usize, PageSizeError> {
+    blaze_sys::facts::Aux::from_system().map(|aux| aux.page_size())
 }
 
 /// Windows' page is 4 KB on every architecture it runs blaze on (x86-64, arm64); without
 /// virtual memory (wasm32) it is only the unit regions commit in.
 #[cfg(all(not(unix), not(target_arch = "wasm64")))]
-fn query_page_size() -> usize {
-    4096
+fn query_page_size() -> Result<usize, PageSizeError> {
+    Ok(4096)
 }
 
 /// On wasm64 a page is the wasm page, 64 KiB: what regions purge and decommit in, through the
@@ -76,8 +118,8 @@ fn query_page_size() -> usize {
 /// so a purge never reaches the runner as part of a host page, which it would have to zero by
 /// writing it, making it resident.
 #[cfg(all(not(any(unix, windows)), target_arch = "wasm64"))]
-fn query_page_size() -> usize {
-    64 << 10
+fn query_page_size() -> Result<usize, PageSizeError> {
+    Ok(64 << 10)
 }
 
 /// A kernel reservation returned by [`reserve`], [`reserve_sparse`] or [`reserve_on`].
