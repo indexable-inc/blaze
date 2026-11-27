@@ -20,9 +20,10 @@
 
 #![blaze::sans_io]
 
-use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
+
+use blaze_own::Vec;
 
 use super::{Colour, Packet};
 
