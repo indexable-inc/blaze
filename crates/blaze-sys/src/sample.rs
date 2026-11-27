@@ -60,7 +60,8 @@ impl Stack {
 pub enum Stop {
     /// A zero frame pointer or return address: the chain's own end.
     Ended,
-    /// [`FRAMES`] taken: the sample is truncated, its deepest callers dropped.
+    /// The room taken ([`FRAMES`] for a sample, the slice's length for
+    /// `crate::backtrace::capture`): truncated, its deepest callers dropped.
     Depth,
     /// The next record is not wholly inside the stack.
     Bounds,
@@ -113,15 +114,40 @@ pub struct Walked {
 #[inline]
 #[blaze::noalloc]
 #[blaze::nopanic]
-pub fn walk(fp: u64, stack: Stack, mut read: impl FnMut(u64) -> u64, plant: SamplePlant) -> Walked {
+pub fn walk(fp: u64, stack: Stack, read: impl FnMut(u64) -> u64, plant: SamplePlant) -> Walked {
     let mut frames = [0u64; FRAMES];
+    let (depth, stop) = walk_with(fp, stack, read, plant, FRAMES, |at, ret| {
+        if let Some(slot) = frames.get_mut(at) {
+            *slot = ret;
+        }
+    });
+    Walked { frames, depth: depth as u8, stop }
+}
+
+/// [`walk`] into a room of `room` frames the caller holds: `put(index, return_address)` for
+/// each frame, nearest caller first, `index` below `room`; the frames put and why the walk
+/// stopped ([`Stop::Depth`] once `room` are taken). The one walk: [`walk`] is this into
+/// [`FRAMES`], and `crate::backtrace::capture` is this into the caller's slice. The same
+/// contract on `read`: it is asked only for `at` and `at + 8` of a record with
+/// [`Stack::holds_record`] (unless `plant` is [`SamplePlant::WalkUnbounded`]).
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn walk_with(
+    fp: u64,
+    stack: Stack,
+    mut read: impl FnMut(u64) -> u64,
+    plant: SamplePlant,
+    room: usize,
+    mut put: impl FnMut(usize, u64),
+) -> (usize, Stop) {
     let mut depth = 0usize;
     let mut at = fp;
     let stop = loop {
         if at == 0 {
             break Stop::Ended;
         }
-        if depth >= FRAMES {
+        if depth >= room {
             break Stop::Depth;
         }
         // Bounds before alignment: a pointer outside the stack is never read, whatever its
@@ -137,14 +163,14 @@ pub fn walk(fp: u64, stack: Stack, mut read: impl FnMut(u64) -> u64, plant: Samp
         if ret == 0 {
             break Stop::Ended;
         }
-        frames[depth] = ret;
+        put(depth, ret);
         depth += 1;
         if next != 0 && next <= at {
             break Stop::NotAbove;
         }
         at = next;
     };
-    Walked { frames, depth: depth as u8, stop }
+    (depth, stop)
 }
 
 /// The bugs a control plants in [`take`] and [`walk`] (bstd's `SamplerPlant` maps onto it).

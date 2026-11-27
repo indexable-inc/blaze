@@ -127,6 +127,11 @@ pub mod seatbelt;
 /// bstd's sampler's memory and frame-pointer walk (D178): every `unsafe` of the sampler.
 pub mod sample;
 
+/// The calling thread's return addresses by its frame-pointer chain, the sampler's walk into
+/// the caller's slice: no allocation, no system call.
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub mod backtrace;
+
 /// The Mach thread calls of bstd's sampler (D178).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod macos_sample;
