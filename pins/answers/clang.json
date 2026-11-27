@@ -877,7 +877,11 @@
       "files": {
         "$IN0.c": "65d2fad425e300ae19bd229a513aa7564086a7f0feb9405f806c70b2366ad59a"
       },
-      "answer": "PENDING"
+      "answer": {
+        "code": 0,
+        "stdout": "",
+        "stderr": ""
+      }
     },
     {
       "clang": "5d3179db39adeca5b17a34d82708fe976bc60e055b05fe557878fb3fb64d39ef",
@@ -904,7 +908,11 @@
       "files": {
         "$IN0.c": "65d2fad425e300ae19bd229a513aa7564086a7f0feb9405f806c70b2366ad59a"
       },
-      "answer": "PENDING"
+      "answer": {
+        "code": 0,
+        "stdout": "",
+        "stderr": ""
+      }
     },
     {
       "clang": "9b27cf263d711aa6ebfd4045ab241d947bd09b3cd19ffa5728f48a80c9eb3a91",
