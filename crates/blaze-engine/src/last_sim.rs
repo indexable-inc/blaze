@@ -745,7 +745,10 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
             }
             let stored = DagPage { content, readers: readers_page, headers };
             for (&name, &cause) in memory.causes.iter() {
-                let saved = stored.content.as_ref().and_then(|page| page.cause(name));
+                let saved = match stored.content.as_ref().map(|page| page.cause(name)).transpose() {
+                    Ok(saved) => saved.flatten(),
+                    Err(e) => return Err(Broke::Oracle(format!("before DAG step {step}: {name:?}'s cause did not read from the page: {e}"))),
+                };
                 oracle(saved == Some(cause), || format!("before DAG step {step}: {name:?} expected {cause:?}, page {saved:?}"))?;
             }
             let view = dag_request(Answer::from_pages(&stored, root.serial, alloc()), &files, outline, scope, &values, &readers)
