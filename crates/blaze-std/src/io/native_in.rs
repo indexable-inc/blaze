@@ -24,15 +24,6 @@ impl Io {
         open_native_in(os, world, None, until_switched())
     }
 
-    /// [`Io::native_in`] over pre-built `workers` (registered with telemetry or slots): constructs
-    /// the native world directly on `workers` without allocating a throwaway bare
-    /// [`Workers`](crate::workers::Workers) reservation first. The old form, as
-    /// [`Io::native_in`]: [`Io::native_in_on_heap`] replaces it.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
-    pub fn native_in_on(os: &blaze_core::Os, world: NativeWorld<'_>, workers: crate::workers::Workers) -> Result<Io, OpenError> {
-        open_native_in(os, world, Some(workers), until_switched())
-    }
-
     /// [`Io::native_in`] with the heap its long-lived shared state is made in (the pinned root
     /// directory, its lock runtime and each lock's worker slots) handed by the caller: the
     /// process's heap from the program's entry (D120), or a test's root.
@@ -41,7 +32,9 @@ impl Io {
         open_native_in(os, world, None, heap.shared())
     }
 
-    /// [`Io::native_in_on`] with the heap handed by the caller, as [`Io::native_in_heap`].
+    /// [`Io::native_in_heap`] over pre-built `workers` (registered with telemetry or slots):
+    /// constructs the native world directly on `workers` without allocating a throwaway bare
+    /// [`Workers`](crate::workers::Workers) reservation first.
     #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
     pub fn native_in_on_heap(
         os: &blaze_core::Os,
@@ -53,8 +46,8 @@ impl Io {
     }
 }
 
-/// The heap of the old forms ([`Io::native_in`], [`Io::native_in_on`]): AMBIENT, the one such
-/// call left in this file; it goes with them (tools/switches.txt).
+/// The heap of the old form [`Io::native_in`] (its one caller: blaze-launcher's `main`):
+/// AMBIENT, the one such call left in this file; it goes with it (tools/switches.txt).
 #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
 fn until_switched() -> blaze_own::SharedAlloc<'static> {
     blaze_own::SharedAlloc::global()
@@ -89,7 +82,7 @@ fn open_native_in(
         Some(workers) => workers,
         None => {
             // The world's workers (D171): bstd's own cells, no slots; a program that registers
-            // slots or telemetry hands its own `Workers` (`Io::native_in_on`, `rt::run_with_workers`,
+            // slots or telemetry hands its own `Workers` (`Io::native_in_on_heap`, `rt::run_with_workers`,
             // `rt::run_with_heap_at`). One sparse reservation, nothing backed until a task uses its
             // cell; no seed, as the start draws no randomness.
             let setup = crate::workers::WorkersSetup { limits: crate::workers::Limits::BARE, seed: world.seed, models: 0 };
