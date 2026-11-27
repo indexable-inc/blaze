@@ -47,6 +47,11 @@ fn records_at(store: &Path) -> DirStore {
     DirStore::expansions(io.spawner(), io.boot().ok(), &root)
 }
 
+/// A hook over `runtime` and `records`, the comptime patch as `comptime_patch` says.
+fn hook<'r>(runtime: &'r Runtime, records: &'r DirStore, limits: Limits, comptime_patch: crate::hook::ComptimePatch) -> crate::hook::ProcMacros<'r> {
+    crate::hook::ProcMacros::new(crate::hook::ProcMacrosOpts { runtime, store: records, limits, comptime_patch })
+}
+
 /// A fresh folder under the system's temporary one, by this process and a count.
 fn folder(name: &str) -> PathBuf {
     // One count for the process: tests run on several threads at once.
@@ -306,7 +311,6 @@ fn module_in(dir: &Path, wasm: impl AsRef<[u8]>, macros: u32) -> ModuleRecord {
         decls: "decls".to_owned(),
         dir: dir.to_owned(),
         compiled: dir.join("compiled"),
-        native_dylib: None,
     }
 }
 
@@ -839,7 +843,7 @@ fn a_module_that_traps_fails_its_call_with_a_typed_error() {
     let store_dir = folder("trap-hook");
     let records = records_at(&store_dir);
     let key = crate::hook::crate_key(&setup.module.key);
-    let mut procs = crate::hook::ProcMacros::new(&setup.runtime, &records, Limits::STANDARD);
+    let mut procs = hook(&setup.runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
     procs.add_crate(key, "test-macros", "0.0.0", Ok(module(wasm(&[op::UNREACHABLE]), 1)));
     let def = proc_def(key, "m0");
     let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), Alloc::global()).err().expect("refused");
@@ -975,7 +979,7 @@ fn a_missing_module_is_one_finding_per_crate() {
     let store_dir = folder("missing");
     let records = records_at(&store_dir);
     let key = crate::hook::crate_key("absent");
-    let mut procs = crate::hook::ProcMacros::new(&runtime, &records, Limits::STANDARD);
+    let mut procs = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
     let missing = crate::module::ModuleError::Missing { name: "gone-macros".to_owned(), version: "1.2.3".to_owned(), key: "absent".to_owned() };
     procs.add_crate(key, "gone-macros", "1.2.3", Err(missing));
     let input = lex("x", EDITION, Alloc::global()).expect("the input lexes");
@@ -992,24 +996,99 @@ fn a_missing_module_is_one_finding_per_crate() {
     );
 }
 
+/// The route table of one proc-macro call ([`crate::hook::ProcMacros::run`]): each kind of
+/// input takes its one route or its typed refusal. There is no host route (rules 1 and 9): a
+/// record folder holding what the deleted native route ran (a native library, its digest, its
+/// macros, and no wasm) is a missing module, refused by name, and nothing of it is loaded or
+/// run. Without the deletion (module.rs reading `native.dylib`, hook.rs's native branch) the
+/// host row would be `Ok` from a spawned server, or a `Call` finding from it.
+#[test]
+fn each_call_kind_takes_its_one_route_and_a_crate_without_wasm_is_refused() {
+    use crate::hook::{ComptimePatch, Finding};
+    use blaze_expand::HostWhy;
+
+    let setup = reader();
+    let store_dir = folder("route-table");
+    let records = records_at(&store_dir);
+    let mut procs = hook(&setup.runtime, &records, Limits::STANDARD, ComptimePatch::On);
+
+    // The folder the deleted host route read, under the key a crate asks for.
+    let modules = folder("route-table-modules");
+    let host_key = "0".repeat(64);
+    let host_dir = modules.join("proc-macro/modules").join(&host_key);
+    std::fs::create_dir_all(&host_dir).expect("the record's folder");
+    for (name, body) in [("native.dylib", "not wasm"), ("dylib-sha256", "ab\n"), ("macros", "0 bang m0\n"), ("decls", "")] {
+        std::fs::write(host_dir.join(name), body).expect(name);
+    }
+    let read = crate::module::read_module_by_key(&modules, host_key.clone(), "host-macros", "1.0.0");
+    assert!(matches!(&read, Err(crate::module::ModuleError::Missing { key, .. }) if *key == host_key), "{read:?}");
+    let host = crate::hook::crate_key("host-macros");
+    procs.add_crate_from_store(&modules, host, "host-macros", "1.0.0", read);
+
+    let wasm_crate = crate::hook::crate_key(&setup.module.key);
+    procs.add_crate(wasm_crate, "test-macros", "0.0.0", Ok(reader_in(&setup.module.dir)));
+    let paste = crate::hook::crate_key("paste-absent");
+    let missing = crate::module::ModuleError::Missing { name: "paste".to_owned(), version: "1.0.15".to_owned(), key: "paste-absent".to_owned() };
+    procs.add_crate(paste, "paste", "1.0.15", Err(missing));
+    let unknown = crate::hook::crate_key("never-registered");
+
+    let root = folder("route-table-package");
+    std::fs::write(root.join("a.txt"), "alpha").expect("a file");
+    let pkg = package(&root, &[("FOO", "1")]);
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let run = |procs: &crate::hook::ProcMacros<'_>, krate, name: &str, text: &str| {
+        let input = lex(text, EDITION, alloc).expect("the input lexes");
+        let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
+        procs.run(&proc_def(krate, name), &call, EDITION, &pkg, alloc).map(|_| ()).map_err(|host| host.why)
+    };
+    let before = procs.module_loads();
+
+    // An unregistered crate: refused, `UnknownCrate`.
+    assert_eq!(run(&procs, unknown, "m0", "struct A;"), Err(HostWhy::Refused));
+    assert!(matches!(&procs.take_findings()[..], [Finding::UnknownCrate { .. }]));
+
+    // The host route's folder: refused as a missing module naming the crate; nothing loaded.
+    assert_eq!(run(&procs, host, "m0", "struct A;"), Err(HostWhy::Refused));
+    let findings = procs.take_findings();
+    assert!(matches!(&findings[..], [Finding::MissingModule { name, version, .. }] if name == "host-macros" && version == "1.0.0"), "{findings:?}");
+    assert!(matches!(procs.refusal_of(&proc_def(host, "m0")), Some(Finding::MissingModule { .. })));
+    let after = procs.module_loads();
+    assert_eq!((after.loaded, after.compiled), (before.loaded, before.compiled), "a crate with no wasm loads nothing");
+
+    // A patched macro the predicate accepts: the patch's expansion, with no module.
+    assert_eq!(run(&procs, paste, "paste", "fn [<compute_ Answer:snake>]() -> u32 { 42 }"), Ok(()));
+    assert_eq!(procs.comptime_patch_stats().hits, 1);
+    // One it declines (`crate::`, hygiene-sensitive): the real macro's, which has no module.
+    assert_eq!(run(&procs, paste, "paste", "fn [<a b>]() { crate::x() }"), Err(HostWhy::Refused));
+    assert_eq!(procs.comptime_patch_stats().declined, 1);
+    assert!(matches!(&procs.take_findings()[..], [Finding::MissingModule { name, .. }] if name == "paste"));
+
+    // A wasm module without the macro asked: `NoSuchMacro`. With it: its wasm, in Wasmtime.
+    assert_eq!(run(&procs, wasm_crate, "m9", "struct A;"), Err(HostWhy::Refused));
+    assert!(matches!(&procs.take_findings()[..], [Finding::NoSuchMacro { name, .. }] if name == "m9"));
+    assert_eq!(run(&procs, wasm_crate, "m0", "struct A;"), Ok(()));
+    assert_eq!(procs.comptime_patch_stats().bugs, 0);
+}
+
 /// Default built-in comptime patch library: `serde_derive` expands `Serialize` and `Deserialize`
 /// in-process by default even with NO compiled proc-macro module; an input its predicate
-/// declines is the real macro's alone (counted as declined, never a patch attempt), and the
-/// patch can be disabled via `set_comptime_patch(false)`.
+/// declines is the real macro's alone (counted as declined, never a patch attempt), and a hook
+/// made with `ComptimePatch::Off` refuses the same call as a missing module.
 #[test]
-fn comptime_patch_expands_serde_by_default_without_module_and_counts_declined() {
+fn comptime_patch_expands_serde_without_module_and_counts_declined() {
     let runtime = Runtime::new(blaze_own::testing::heap()).expect("the runtime");
     let store_dir = folder("comptime-patch-serde");
     let records = records_at(&store_dir);
     let key = crate::hook::crate_key("serde-derive-absent");
-    let mut procs = crate::hook::ProcMacros::new(&runtime, &records, Limits::STANDARD);
-    assert!(procs.comptime_patch_enabled(), "comptime patch must be enabled by default");
-    let missing = crate::module::ModuleError::Missing {
+    let missing = || crate::module::ModuleError::Missing {
         name: "serde_derive".to_owned(),
         version: "1.0.219".to_owned(),
         key: "serde-derive-absent".to_owned(),
     };
-    procs.add_crate(key, "serde_derive", "1.0.219", Err(missing));
+    let mut procs = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
+    assert_eq!(procs.comptime_patch(), crate::hook::ComptimePatch::On);
+    procs.add_crate(key, "serde_derive", "1.0.219", Err(missing()));
 
     let at = blaze_expand::DefAt {
         site: blaze_expand::DefSite { krate: key, module: None },
@@ -1068,10 +1147,13 @@ fn comptime_patch_expands_serde_by_default_without_module_and_counts_declined() 
         "the declined call went to the real macro's route"
     );
 
-    // Disabling comptime patch restores normal MissingModule refusal.
-    procs.set_comptime_patch(false);
-    assert!(procs.refusal_of(&ser_def).is_some());
-    assert!(procs.run(&ser_def, &call, EDITION, &pkg, Alloc::global()).is_err());
+    // A hook made with the patch off: the same call is the real macro's, refused as a missing
+    // module, and the patch is never asked.
+    let mut off = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::Off);
+    off.add_crate(key, "serde_derive", "1.0.219", Err(missing()));
+    assert!(matches!(off.refusal_of(&ser_def), Some(crate::hook::Finding::MissingModule { .. })));
+    assert!(off.run(&ser_def, &call, EDITION, &pkg, Alloc::global()).is_err());
+    assert_eq!(off.comptime_patch_stats().hits + off.comptime_patch_stats().declined, 0);
 }
 
 /// A module whose output is not the bridge's (ten bytes of a path where a stream's encoding
@@ -1093,7 +1175,7 @@ fn a_malformed_output_is_refused() {
 fn hook_command(setup: &Setup, store_dir: &Path, packages: &[Arc<Package>; 2], order: &[(usize, u32)], limits: Limits) -> (Vec<Option<Vec<u8>>>, crate::hook::KeptAll) {
     let records = records_at(store_dir);
     let key = crate::hook::crate_key(&setup.module.key);
-    let mut procs = crate::hook::ProcMacros::new(&setup.runtime, &records, limits);
+    let mut procs = hook(&setup.runtime, &records, limits, crate::hook::ComptimePatch::On);
     procs.add_crate(key, "test-macros", "0.0.0", Ok(reader_in(&setup.module.dir)));
     let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
     let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN) };

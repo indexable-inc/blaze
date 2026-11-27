@@ -71,9 +71,11 @@ below still finds is the list after it.
 `scripts/src/bin/rustcsites.rs` (the gate's `rustc sites` row) counts, per file under `crates/`,
 the places that start rustc, rustdoc, cargo or rustup or read which one to start, and holds them
 to the counts in `harness/norustc/sites.json`: one more in a file fails, and a place that goes
-lowers the count (`--record`). It holds eight places in six files: `crates/blaze-bstd-convert/src/tests.rs`
-2, `crates/blaze-proc-macro/src/` `comptime_patch.rs` 1, `native_bridge.rs` 2 and
-`native_script.rs` 1, `crates/blaze-std/build.rs` 1 and `crates/blaze-std/tests/refusals.rs` 1.
+lowers the count (`--record`). It holds four places in three files: `crates/blaze-bstd-convert/src/tests.rs`
+2, `crates/blaze-std/build.rs` 1 and `crates/blaze-std/tests/refusals.rs` 1. `crates/blaze-proc-macro`
+holds none: its host proc-macro route (`native_bridge.rs`, the toolchain's
+`rust-analyzer-proc-macro-srv` found by `rustc --print sysroot`) is deleted, a native build script
+is granted no rustc, and a proc-macro crate with no wasm64 module is refused by name (step J).
 
 Outside `crates/`, which the counter does not read, cargo or rustc still run in:
 

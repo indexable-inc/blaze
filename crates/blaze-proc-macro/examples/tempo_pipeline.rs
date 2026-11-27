@@ -671,7 +671,12 @@ fn main() {
     let heap = blaze_own::Heap::process();
     let runtime = Runtime::new(heap).expect("the runtime");
     let records = expansion_records(&out);
-    let mut procs = ProcMacros::new(&runtime, &records, Limits::STANDARD);
+    let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
+        runtime: &runtime,
+        store: &records,
+        limits: Limits::STANDARD,
+        comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+    });
     // The module keys' closures walk the lock blaze-manifest's one reader read (rule 30); the
     // example's own `read_lock` above is the interim builder's copy, for its distances only.
     let parsed = blaze_manifest::lock::Lock::read(lock_text.as_bytes(), heap.alloc()).unwrap_or_else(|e| panic!("the checkout's Cargo.lock: {e}"));

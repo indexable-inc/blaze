@@ -715,33 +715,6 @@ impl RootFiles for OutDir<'_> {
     }
 }
 
-/// Resolves and caches the pinned nightly toolchain's canonical `(sysroot, rustc_bin)` once so
-/// native build scripts (`serde_core`, `serde_json`, `thiserror`, `libc`, `autocfg`, etc.) can
-/// invoke the pinned `rustc` inside `bstd::procs::hermetic` read-only confinement with zero ambient paths.
-fn pinned_rustc_paths() -> Option<&'static (std::string::String, std::string::String)> {
-    static CACHE: std::sync::OnceLock<Option<(std::string::String, std::string::String)>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            for args in [
-                &[format!("+{}", blaze_pins::TOOLCHAIN), "--print".to_owned(), "sysroot".to_owned()][..],
-                &["--print".to_owned(), "sysroot".to_owned()][..],
-            ] {
-                if let Ok(out) = std::process::Command::new("rustc").args(args).output() {
-                    if out.status.success() {
-                        let raw = std::string::String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                        let Ok(sysroot) = std::fs::canonicalize(&raw) else { continue };
-                        let Ok(rustc_bin) = std::fs::canonicalize(sysroot.join("bin/rustc")) else { continue };
-                        if let (Some(sr), Some(rb)) = (sysroot.to_str(), rustc_bin.to_str()) {
-                            return Some((sr.to_owned(), rb.to_owned()));
-                        }
-                    }
-                }
-            }
-            None
-        })
-        .as_ref()
-}
-
 /// Resolves and caches the real macOS `dsymutil` binary (never the `/usr/bin/dsymutil` xcrun shim)
 /// so `configure` scripts that compile+link `conftest.c` with `-g` succeed under hermetic confinement.
 fn pinned_dsymutil_paths() -> Option<&'static (std::string::String, std::string::String)> {
@@ -791,14 +764,14 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         _ => blaze_build_script::Jobs::One,
     };
     let run_env = script.env.for_run(jobs, alloc);
-    let pinned_rustc = pinned_rustc_paths();
     let mut vars: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
     for (name, value) in run_env.vars.iter() {
+        // `RUSTC` is the keyed environment's (`rustc`, found by no search: `PATH` names no
+        // folder holding it): no rustc is granted to a native script (rule 1).
         let value = match name.as_str() {
             "OUT_DIR" => c.out_dir,
             "CARGO_MANIFEST_DIR" => c.package,
             "CARGO_MANIFEST_PATH" => manifest.as_str(),
-            "RUSTC" => pinned_rustc.map(|(_, rb)| rb.as_str()).unwrap_or(value.as_str()),
             _ => value.as_str(),
         };
         vars.push((name.as_str(), value));
@@ -899,11 +872,6 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         for path in exec.iter() {
             out.push(path.as_str());
         }
-        // Pinned nightly `rustc` binary so native Rust build scripts (`autocfg`, `serde_core`,
-        // `thiserror`, `libc`, etc.) can probe the pinned compiler hermetically.
-        if let Some((_, rustc_bin)) = pinned_rustc {
-            out.push(rustc_bin.as_str());
-        }
         if let Some((_, dsym_bin)) = dsymutil {
             out.push(dsym_bin.as_str());
         }
@@ -927,9 +895,6 @@ pub fn run_script<'a>(script: &NativeScript<'_>, alloc: Alloc<'a>) -> Result<Nat
         reads.push(c.package);
     }
     reads.extend_from_slice(&[c.shelf.dir, c.sysroot]);
-    if let Some((sysroot_dir, _)) = pinned_rustc {
-        reads.push(sysroot_dir.as_str());
-    }
     if let Some((dsym_dir, _)) = dsymutil {
         reads.push(dsym_dir.as_str());
     }

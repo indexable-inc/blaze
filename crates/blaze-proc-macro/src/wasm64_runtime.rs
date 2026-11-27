@@ -2162,7 +2162,6 @@ mod tests {
             decls: "__rustc_proc_macro_decls_wasm64__".to_owned(),
             dir: dir.clone(),
             compiled: dir.join("compiled"),
-            native_dylib: None,
         };
 
         let rt = Runtime::new(blaze_own::testing::heap()).expect("Runtime initializes");

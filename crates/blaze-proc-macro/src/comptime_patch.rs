@@ -1,10 +1,10 @@
 //! Default built-in comptime "fake patch" library for popular Rust proc-macro crates.
 //!
-//! Enabled **by default** in [`crate::hook::ProcMacros`] (opt out with
-//! `BLAZE_NO_COMPTIME_PATCH=1` or [`crate::hook::ProcMacros::set_comptime_patch`]).
+//! Consulted by a [`crate::hook::ProcMacros`] made with [`crate::hook::ComptimePatch::On`]
+//! (the caller's choice, [`crate::hook::ProcMacrosOpts::comptime_patch`]).
 //!
-//! Instead of compiling `syn`/`quote`/`proc-macro2` and spawning a `.dylib` or Wasmtime
-//! proc-macro sandbox on every common derive, Blaze intercepts well-known proc macros at
+//! Instead of compiling `syn`/`quote`/`proc-macro2` and running a Wasmtime proc-macro
+//! sandbox on every common derive, Blaze intercepts well-known proc macros at
 //! comptime and expands them in-process directly over [`blaze_expand::TokenStream`] in
 //! microseconds.
 //!
@@ -4176,8 +4176,13 @@ mod tests {
         }
     }
 
+    /// The patch's expansions, written into one program with the items they derive for and a
+    /// `main` that uses them, parse as Rust items with no syntax error (blaze's own outline,
+    /// every body parsed). That they also type-check and run as `main` asserts is proved where
+    /// blaze's front end can check them, not here: this crate cannot depend on it (the program
+    /// and its asserts are the fixture; no rustc runs, rule 1).
     #[test]
-    fn generated_expansions_typecheck_and_run_with_rustc() {
+    fn generated_expansions_parse_as_items() {
         let alloc = heap().alloc();
         let expand_raw = |krate: &str, kind: ProcKind, mac: &str, src: &str| -> String {
             let stream = lex(src, Edition::E2021, alloc).unwrap();
@@ -4469,26 +4474,10 @@ fn main() {{
 "#
         );
 
-        let dir = std::env::temp_dir().join(format!("blaze-comptime-patch-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let rs = dir.join("main.rs");
-        let bin = dir.join("main_bin");
-        std::fs::write(&rs, &program).unwrap();
-
-        let compile = std::process::Command::new("rustc")
-            .arg("--edition=2021")
-            .arg(&rs)
-            .arg("-o")
-            .arg(&bin)
-            .output()
-            .expect("rustc available in test env");
-        assert!(
-            compile.status.success(),
-            "generated code failed rustc:\n{}\n--- SOURCE ---\n{program}",
-            String::from_utf8_lossy(&compile.stderr)
-        );
-        let run = std::process::Command::new(&bin).output().expect("run compiled test");
-        assert!(run.status.success(), "compiled test panicked: {}", String::from_utf8_lossy(&run.stderr));
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut scratch = blaze_file_items::OutlineScratch::new_in(alloc);
+        let outline = scratch.outline_with(&program, blaze_surface::Edition::E2021, blaze_file_items::Bodies::Parsed, alloc);
+        let errors: Vec<&str> = outline.errors().iter().map(|error| outline.message(error)).collect();
+        assert!(errors.is_empty(), "the patch's expansions do not parse: {errors:?}\n--- SOURCE ---\n{program}");
+        assert!(program.contains("fn compute_answer"), "paste's expansion is in the program:\n{program}");
     }
 }
