@@ -1084,7 +1084,9 @@ pub enum BuildError {
 /// Why a `become` (RFC 3407 explicit tail call) is not built as a real tail call: the walk's
 /// [`BuildError::Become`] and blaze-body-build's, one list so both builders name a refusal
 /// the same way. The shapes are the walk's (`eval_become`; blaze-body-lower refuses its own
-/// before a body is made); the ABI reasons are both builders' eligibility checks.
+/// before a body is made); the ABI reasons are both builders' eligibility checks. None is of
+/// the target machine: the LIR both make is target-neutral, and whether the arguments fit the
+/// target's argument registers is refused by the emitter of that target.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BecomeRefusal {
     /// The operand is no call, after its parentheses.
@@ -1111,9 +1113,6 @@ pub enum BecomeRefusal {
     MemoryArg,
     /// A parameter of the callee's signature is `byval`.
     Byval,
-    /// The arguments need more registers than the target passes in (`gpr` general, `fpr`
-    /// floating point), so some would go on the caller's stack.
-    Registers { gpr: u32, fpr: u32 },
     /// The callee returns its value another way than the caller does.
     ReturnDiffers,
     /// One of the caller and the callee returns through a hidden result pointer and the other
@@ -1139,9 +1138,6 @@ impl fmt::Display for BecomeRefusal {
             BecomeRefusal::CVariadic => f.write_str("its callee is C-variadic"),
             BecomeRefusal::MemoryArg => f.write_str("an argument is passed in memory on the stack"),
             BecomeRefusal::Byval => f.write_str("a parameter of its callee is `byval`"),
-            BecomeRefusal::Registers { gpr, fpr } => {
-                write!(f, "its arguments need {gpr} general and {fpr} floating-point registers, more than the target passes in")
-            }
             BecomeRefusal::ReturnDiffers => f.write_str("its callee returns its value another way than the caller"),
             BecomeRefusal::SretDiffers => f.write_str("only one of the caller and its callee returns through a hidden result pointer"),
             BecomeRefusal::RefArgUnmatched => f.write_str("an argument passed by reference has no caller parameter buffer to carry it"),

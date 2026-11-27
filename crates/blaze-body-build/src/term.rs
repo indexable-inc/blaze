@@ -777,9 +777,10 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
     /// `Op::TailCall` / `Op::TailCallIndirect` (reusing incoming caller-owned `Pass::Ref`
     /// parameter buffers), or refuses by name as [`BuildError::Become`] when the callee cannot
     /// reuse the caller's frame, for the ABI reasons blaze-build's walk/tail_call.rs refuses:
-    /// a C-variadic callee, an argument in stack memory, a `byval` parameter, more arguments
-    /// than registers, another return lowering or hidden result pointer, a by-reference argument
-    /// with no caller buffer; and a coroutine body. Never a call and a return instead: that
+    /// a C-variadic callee, an argument in stack memory, a `byval` parameter, another return
+    /// lowering or hidden result pointer, a by-reference argument with no caller buffer; and a
+    /// coroutine body. More arguments than the target's registers is the emitter's refusal, for
+    /// the target it emits for. Never a call and a return instead: that
     /// keeps the caller's frame, so a recursive `become` grows the stack. An intrinsic callee is
     /// built in place and returned (it has no frame); the walk refuses it.
     fn tail_call(&mut self, callee: CalleeId, args: Ops) -> Result<(), BuildError> {
@@ -947,33 +948,12 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         if need_sret != have_sret {
             return refuse(BecomeRefusal::SretDiffers);
         }
-        let max_gpr = if cfg!(target_arch = "x86_64") { 6u32 } else { 8u32 };
-        let mut gpr = 0u32;
-        let mut fpr = 0u32;
-        for p in params.iter() {
-            if p.kind == ParamKind::Byval {
-                return refuse(BecomeRefusal::Byval);
-            }
-            if p.kind == ParamKind::Sret {
-                if cfg!(target_arch = "x86_64") {
-                    gpr += 1;
-                }
-                continue;
-            }
-            if p.ty.is_float() {
-                fpr += 1;
-            } else if p.ty == Ty::I128 {
-                if !cfg!(target_arch = "x86_64") {
-                    gpr = (gpr + 1) & !1;
-                }
-                gpr += 2;
-            } else {
-                gpr += 1;
-            }
+        if params.iter().any(|p| p.kind == ParamKind::Byval) {
+            return refuse(BecomeRefusal::Byval);
         }
-        if gpr > max_gpr || fpr > 8 {
-            return refuse(BecomeRefusal::Registers { gpr, fpr });
-        }
+        // Whether the arguments fit the target's argument registers is the emitter's check, for
+        // the target it emits for (blaze-emit pass.rs `tail_call`; sota/x86_64.rs
+        // `check_x64_sig`): this LIR is target-neutral, so no host `cfg!` decides it here.
         let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(arg_vals.len(), self.alloc);
         let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);
         used.resize(self.ref_params.len(), false);

@@ -54,26 +54,76 @@ fn a_become_of_no_call_is_refused_by_shape() {
     }
 }
 
-/// `fn f9(i32 x 9) -> i32;` `fn main() -> i32 { become f9(1, .., 9) }`: nine integer
-/// arguments, more than either target passes in registers (8 on aarch64, 6 on x86_64), so the
-/// callee could not reuse the caller's frame: refused with `BecomeRefusal::Registers` naming
-/// the count. Removing the `gpr > max_gpr` refusal of `emit_tail_call` makes this emit a tail
-/// call with stacked arguments; restoring the old call + return path makes it build and fail.
-#[test]
-fn a_become_past_the_argument_registers_is_refused_by_abi() {
+/// `fn main() -> i32 { become fN(1, .., N) }` with `fN(i32 x N) -> i32`, built by the walk.
+fn become_with_int_args<const N: usize>() -> Built<Global> {
     let mut w = TestWorld::new();
     w.func(1, "main", &[], I32);
-    w.func(9, "f9", &[I32; 9], I32);
+    w.func(9, "f", &[I32; N], I32);
     let mut b = BodyBuf::new();
-    let mut args = [ExprId(0); 9];
+    let mut args = [ExprId(0); N];
     for (a, v) in args.iter_mut().zip(1u128..) {
         *a = b.int(v, None);
     }
-    let call = b.call("f9", &args);
+    let call = b.call("f", &args);
     let root = b.e(Expr::Become { value: call });
-    match built_or_refused(&w, &b, root) {
-        Err(BuildError::Become { expr, why: BecomeRefusal::Registers { gpr: 9, fpr: 0 } }) => assert_eq!(expr, call),
-        Err(other) => panic!("refused, but not by its argument registers: {other}"),
-        Ok(built) => panic!("built a `become` past the argument registers:\n{}", blaze_lir::print(built.func.view())),
+    let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("become f(1..={N}) is built: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    assert!(text.contains("tail_call "), "become f(1..={N}) must be a real tail call:\n{text}");
+    built
+}
+
+/// The aarch64 baseline emitter's answer for `built` (AAPCS64: eight `x` argument registers).
+fn emit_aarch64(built: &Built<Global>) -> Result<(), blaze_emit::EmitError> {
+    let mut vias = std::vec::Vec::new_in(Global);
+    vias.resize(built.refs.len(), blaze_emit::Via::Address);
+    let mut code = blaze_emit::Code::new_in(Global);
+    let isa = blaze_emit::Isa { lse: true, os: blaze_emit::Os::Linux };
+    blaze_emit::emit(built.func.verified(), &vias, isa, &mut code)
+}
+
+/// The x86-64 tier's answer for `built` (System V: six general argument registers). It is
+/// given no names, so a function it accepts is refused only at its callee's name.
+fn emit_x86_64(built: &Built<Global>) -> Result<(), blaze_tier::TierError> {
+    use blaze_tier::Tier;
+    struct NoNames;
+    impl blaze_emit::Names for NoNames {
+        fn name(&self, _of: blaze_emit::Outside) -> Option<blaze_emit::Named<'_>> {
+            None
+        }
+        fn routines(&self) -> blaze_emit::RoutinePlaces {
+            blaze_emit::RoutinePlaces::NONE
+        }
+    }
+    let machine = blaze_emit::Machine { arch: blaze_tier::Arch::X86_64, os: blaze_tier::Os::Linux, features: 0 };
+    let alloc = blaze_own::testing::heap().alloc();
+    blaze_emit::Sota::fast().emit(built.func.verified(), &NoNames, machine, alloc).map(|_| ())
+}
+
+/// The same `become` with seven integer arguments, built once on whatever host runs the test,
+/// is one target-neutral `tail_call` (no `cfg!(target_arch)` of the host decides it), and each
+/// target's emitter answers with its own argument registers: aarch64 (eight) emits it, x86-64
+/// (six) refuses it as stacked, and a six-argument control passes x86-64's register check
+/// (refused only at the callee it has no name for). Nine arguments are past aarch64's eight.
+/// Restoring the host-chosen `gpr > max_gpr` refusal in `emit_tail_call` makes the seven-
+/// argument build fail on an x86-64 host and the nine-argument one fail on every host.
+#[test]
+fn a_become_takes_each_targets_own_register_limit() {
+    let seven = become_with_int_args::<7>();
+    if let Err(e) = emit_aarch64(&seven) {
+        panic!("aarch64 passes seven integer arguments in registers, but refused: {e}");
+    }
+    match emit_x86_64(&seven) {
+        Err(blaze_tier::TierError::Refused { what, .. }) => assert!(what.contains("stacked x86-64 params"), "x86-64 refused seven arguments, but not as stacked: {what}"),
+        other => panic!("x86-64 passes six integer arguments in registers, but answered {other:?} for seven"),
+    }
+    let six = become_with_int_args::<6>();
+    match emit_x86_64(&six) {
+        Err(blaze_tier::TierError::NoName { .. }) => {}
+        other => panic!("x86-64 takes six integer arguments in registers (refused only at the unnamed callee), but answered {other:?}"),
+    }
+    let nine = become_with_int_args::<9>();
+    match emit_aarch64(&nine) {
+        Err(blaze_emit::EmitError::Unsupported { why, .. }) => assert_eq!(why, "a stacked tail-call argument"),
+        other => panic!("aarch64 passes eight integer arguments in registers, but answered {other:?} for nine"),
     }
 }

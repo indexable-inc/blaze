@@ -3,7 +3,6 @@
 //! `BuildError::Become`, never built as a call and a return.
 
 use super::*;
-use blaze_build::BecomeRefusal;
 
 /// `become k7(x)` with one `i64` argument and the caller's own `i64` result.
 const ONE_ARG: &str = "\
@@ -27,14 +26,14 @@ fn an_eligible_tail_call_is_a_tail_call() {
     let text = printed(&b);
     assert!(text.contains("tail_call "), "a one-register `become` must be a real tail call:\n{text}");}
 
-/// Nine integer arguments are more than either target passes in registers (8 on aarch64, 6
-/// on x86_64): refused at row 0 with `BecomeRefusal::Registers` naming the count. Restoring the
-/// old call + return path (or dropping the `gpr > max_gpr` refusal) makes this build.
+/// Nine integer arguments are past aarch64's eight argument registers and x86-64's six, but
+/// that is the target's emitter's refusal, made for the target it emits for (blaze-build
+/// tests/become_refusals.rs `a_become_takes_each_targets_own_register_limit` emits one LIR for
+/// both): the builder makes the same target-neutral `tail_call` on every host. Restoring the
+/// host-chosen `gpr > max_gpr` refusal in `tail_call` makes this fail on every host.
 #[test]
-fn a_tail_call_past_the_argument_registers_is_refused() {
-    match built(NINE_ARGS, Panic::Abort) {
-        Err(BuildError::Become { stmt, why: BecomeRefusal::Registers { gpr: 9, fpr: 0 } }) => assert_eq!(stmt.0, 0),
-        Err(other) => panic!("refused, but not by its argument registers: {other}"),
-        Ok(b) => panic!("built a `become` past the argument registers:\n{}", printed(&b)),
-    }
+fn a_tail_call_is_built_the_same_whatever_the_host() {
+    let b = built(NINE_ARGS, Panic::Abort).unwrap_or_else(|e| panic!("{e}"));
+    let text = printed(&b);
+    assert!(text.contains("tail_call "), "a nine-argument `become` must be a real tail call:\n{text}");
 }
