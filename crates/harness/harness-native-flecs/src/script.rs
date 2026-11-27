@@ -70,7 +70,7 @@ impl<'a> ScriptBuilder<'a> {
 }
 
 /// A value for one prop of a script template (`prop name: string`), set from the host by the prop's name.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Prop<'s> {
     Str(&'s str),
     Int(i64),
@@ -268,7 +268,7 @@ impl<'a> WorldRef<'a> {
 }
 
 /// A script entity.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct ScriptEntityView<'a>(EntityView<'a>);
 
 impl<'a> core::ops::Deref for ScriptEntityView<'a> {

@@ -209,7 +209,7 @@ pub mod flecs {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub enum Builtin {
     Wildcard,
     OrderedChildren,
