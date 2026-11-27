@@ -163,7 +163,7 @@ impl fmt::Display for DriveError {
             DriveError::Loop(error) => write!(f, "blaze test: {error}"),
             DriveError::Run(error) => write!(f, "blaze test: {error}"),
             DriveError::One(error) => write!(f, "blaze test: {error}"),
-            DriveError::OneStopped => f.write_str("blaze test: the suite stopped: a test's own process could not be run (the line above names the test and why)"),
+            DriveError::OneStopped => f.write_str("blaze test: the suite stopped: blaze could not go on serving the tests' processes (the `could not be run` line above the summary names the test and why; a failure that is one test's is its NOT RUN instead)"),
             DriveError::Missing(missing) => write!(f, "blaze test: {missing}"),
             DriveError::NoHead { effect } => write!(f, "blaze test: the loop asked {effect}, but no suite has a head yet (test_drive.rs opens every suite without one)"),
             DriveError::NoSuite { suite } => write!(f, "blaze test: suite {} is outside the selected inventory", suite.0),
@@ -296,6 +296,38 @@ pub(crate) struct InstanceRefusal {
 enum RefusalCause {
     Build(ParentError),
     Unresolved,
+}
+
+/// Why blaze could not finish a test it started: that test's NOT RUN (rule 20), never a pass
+/// and never the suite's stop. Its process was stopped and reaped before this is heard.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NotRunCause<'e> {
+    /// A first call whose instance blaze could not make.
+    Code(&'e InstanceRefusal),
+    /// A workspace binary (`CARGO_BIN_EXE_*`) the test started that blaze could not serve
+    /// ([`crate::test_bins::BinServeError::is_tests`]): the first test that needed it carries the
+    /// whole cause, each later one [`crate::test_bins::BinServeWhy::Unservable`].
+    Bin(&'e crate::test_bins::BinServeError),
+}
+
+impl NotRunCause<'_> {
+    /// The cause's class, as the closing lines group the tests not run (test_loop.rs
+    /// `TestLoop::groups`): one group for code not built, one per binary not served.
+    pub(crate) fn group(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        match self {
+            NotRunCause::Code(_) => out.write_str("its code could not be built"),
+            NotRunCause::Bin(why) => write!(out, "its helper binary `{}/{}` could not be served", why.package, why.bin),
+        }
+    }
+}
+
+impl fmt::Display for NotRunCause<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotRunCause::Code(refusal) => fmt::Display::fmt(refusal, f),
+            NotRunCause::Bin(why) => write!(f, "its helper {why}"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -835,9 +867,11 @@ pub(crate) trait RunOne {
     async fn run(&self, row: u32, budget: Nanos, output: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError>;
 
     /// Non-blocking pump for workspace binary launcher stubs (`CARGO_BIN_EXE_*`). Returns `Ok(true)`
-    /// when any binary connection was accepted or made progress, or `Err(OneError)` on host-side
-    /// binary serving failure.
-    fn pump_bins(&self) -> Result<bool, OneError> {
+    /// when any binary connection was accepted or made progress, or `Err(OneError)` on a host-side
+    /// binary serving failure that stops the suite. A failure that is one test's
+    /// ([`crate::test_bins::BinServeError::is_tests`]) is handed to `not_served` with the flat row
+    /// of the test that spawned the binary, and the pump goes on.
+    fn pump_bins(&self, _not_served: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
         Ok(false)
     }
 
@@ -1014,6 +1048,8 @@ enum Item {
     Ready,
     Ended { row: u32, test: TestId, micros: u64, how: How, keep: Result<(), NotKept>, text: AString<'static>, entered: AVec<'static, FnName>, output: Output<'static> },
     CannotBuild { row: u32, test: TestId, why: InstanceRefusal },
+    /// A workspace binary the test started could not be served; the test's process is stopped.
+    NotServed { row: u32, test: TestId, why: crate::test_bins::BinServeError },
     Closed,
     Exited(ZygoteExit),
 }
@@ -1057,6 +1093,9 @@ pub(crate) struct OneEach<'b, R: RunOne, C: Fn() -> Nanos> {
     /// An unattached host-side failure (e.g. a pre-handshake workspace binary server error)
     /// that does not belong to any single test row.
     pub failed_unowned: Option<OneError>,
+    /// One pump's failures that are one test's each (flat row, cause), turned into that test's
+    /// NOT RUN by [`OneEach::bin_not_run`] before anything else of the wait.
+    not_served: AVec<'b, (u32, crate::test_bins::BinServeError)>,
     /// The longest turn any child's poll took ([`Turn`]): printed by [`run_suites`] when the
     /// runner stops, so a zygote "silent" past an allowance says what held the thread.
     pub longest: Option<Turn>,
@@ -1071,7 +1110,36 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
         Ok(OneEach {
             runs, signals, now, heap, suite: SuiteId(0), width: 0,
             pending: Vec::new_in(alloc), batch: Vec::new_in(alloc), running, failed: None, failed_unowned: None, longest: None,
+            not_served: Vec::new_in(alloc),
         })
+    }
+
+    /// Row `row` spawned a workspace binary blaze could not serve (`why`): that test's NOT RUN,
+    /// never its pass, its failure or the suite's stop (rule 20). A test still running is stopped
+    /// (dropping its run kills and reaps its process); an end of it heard but not yet handed on
+    /// is replaced, as that end came of a binary that was not served. An outcome already handed
+    /// on cannot be taken back: the command stops naming the test (rule 3), never keeps it.
+    fn bin_not_run(&mut self, row: u32, why: crate::test_bins::BinServeError) -> Result<(), RunError> {
+        if let Some(at) = self.running.iter().position(|running| running.row == row) {
+            let Running { test, .. } = self.running.swap_remove(at);
+            self.batch.push(Item::NotServed { row, test, why });
+            return Ok(());
+        }
+        let ended = |item: &Item| matches!(item, Item::Ended { row: of, .. } if *of == row);
+        let heard = match (self.batch.iter().position(ended), self.pending.iter().position(ended)) {
+            (Some(at), _) => self.batch.get_mut(at),
+            (None, Some(at)) => self.pending.get_mut(at),
+            (None, None) => None,
+        };
+        if let Some(item) = heard
+            && let Item::Ended { test, .. } = item
+        {
+            let test = *test;
+            *item = Item::NotServed { row, test, why };
+            return Ok(());
+        }
+        self.failed = Some((row, OneError::BinServe(why)));
+        Err(RunError::Seam { call: "serving a workspace binary to a test whose outcome was already given", errno: 0, suite: Some(self.suite) })
     }
 
     fn sweep(&mut self, context: &mut Context<'_>) -> Result<(), RunError> {
@@ -1151,6 +1219,7 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
                     output,
                 },
                 Err(OneError::CannotBuild(why)) => Item::CannotBuild { row, test, why },
+                Err(OneError::BinServe(why)) if why.is_tests() => Item::NotServed { row, test, why },
                 Err(error) => {
                     self.failed = Some((row, error));
                     return Err(RunError::Seam { call: "serving a test process", errno: 0, suite: Some(self.suite) });
@@ -1225,7 +1294,17 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
             self.signals.wait.set(interval.min(left));
             self.signals.progress.set(false);
             let bin_before = (self.now)();
-            let bin_progress = match self.runs.pump_bins() {
+            let runs = self.runs;
+            let not_served = &mut self.not_served;
+            let pumped = runs.pump_bins(&mut |row, why| not_served.push((row, why)));
+            // Each test a binary was not served to gets its own NOT RUN first; the others go on.
+            let alloc = *self.not_served.allocator();
+            let mut refused = core::mem::replace(&mut self.not_served, Vec::new_in(alloc));
+            for (row, why) in refused.drain(..) {
+                self.bin_not_run(row, why)?;
+            }
+            self.not_served = refused;
+            let bin_progress = match pumped {
                 Ok(prog) => prog,
                 Err(error) => {
                     let owner_row = match &error {
@@ -1300,7 +1379,8 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
                 reads: &[],
                 output: output.captured(),
             }),
-            Item::CannotBuild { row, test, why } => Heard::CannotBuild { row: *row, test: *test, why },
+            Item::CannotBuild { row, test, why } => Heard::NotRun { row: *row, test: *test, why: NotRunCause::Code(why) },
+            Item::NotServed { row, test, why } => Heard::NotRun { row: *row, test: *test, why: NotRunCause::Bin(why) },
             Item::Closed => Heard::Closed,
             Item::Exited(status) => Heard::Exited(*status),
         })
@@ -1401,7 +1481,7 @@ mod pool_tests {
                 })
             }
 
-            fn pump_bins(&self) -> Result<bool, OneError> {
+            fn pump_bins(&self, _: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
                 if self.pumped.replace(true) {
                     return Ok(false);
                 }
@@ -1445,6 +1525,110 @@ mod pool_tests {
         assert!(pool.wait(Nanos(100)).is_err());
         assert!(pool.failed.is_none());
         assert!(matches!(pool.failed_unowned, Some(OneError::BinServe(_))));
+    }
+
+    /// Tests whose helper binary (`CARGO_BIN_EXE_*`) blaze cannot serve: each such row waits on
+    /// its helper until blaze stops it, every other row returns. The pump reports each bad row
+    /// once it has started, the first with the whole cause, each later one `Unservable`, as
+    /// test_bins.rs `BinProtocol` does (its own test: `a_binary_whose_code_cannot_be_made_is_diagnosed_once`).
+    struct Unserved {
+        bad: &'static [u32],
+        /// Rows whose run was polled, and rows already reported (bit per row).
+        started: Cell<u32>,
+        told: Cell<u32>,
+    }
+
+    impl RunOne for Unserved {
+        async fn run(&self, row: u32, _: Nanos, _: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError> {
+            signals.started.set(true);
+            signals.begin(Doing::Relaying);
+            self.started.set(self.started.get() | 1 << row);
+            if self.bad.contains(&row) {
+                // Waits on its helper binary: only blaze's stop ends it.
+                loop {
+                    next_turn().await;
+                }
+            }
+            next_turn().await;
+            let heap = blaze_own::testing::heap().alloc();
+            Ok(RunOutcome { how: How::Reported(Said::Returned), keep: Err(NotKept::Untraced), panic_text: String::new_in(heap), entered: Vec::new_in(heap) })
+        }
+
+        fn pump_bins(&self, not_served: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
+            let heap = blaze_own::testing::heap().alloc();
+            let mut any = false;
+            for &row in self.bad {
+                let bit = 1 << row;
+                if self.started.get() & bit == 0 || self.told.get() & bit != 0 {
+                    continue;
+                }
+                let why = if self.told.get() == 0 {
+                    crate::test_bins::BinServeWhy::Parent(crate::run_parent::ParentError::NoPersonality { function: None, path: None, symbol: [7; 32] })
+                } else {
+                    crate::test_bins::BinServeWhy::Unservable
+                };
+                self.told.set(self.told.get() | bit);
+                not_served(row, crate::test_bins::BinServeError {
+                    owner: Some((0, row)),
+                    package: String::from_str_in("bgit", heap),
+                    bin: String::from_str_in("bgit", heap),
+                    why,
+                });
+                any = true;
+            }
+            Ok(any)
+        }
+
+        fn flat_of(&self, _: u32, row: u32) -> Option<u32> {
+            Some(row)
+        }
+    }
+
+    /// Brief test (a): the first test's helper binary cannot be served; the second still runs.
+    /// 1 passed, 1 not run, and the status is not a pass (`blaze test` exits 1). Removing the
+    /// `self.bin_not_run(row, why)?` loop in `OneEach::wait` leaves row 0 running forever and
+    /// this test panics at the step bound (before 2026-11-27 the real pump's `Err` stopped the
+    /// suite instead: CI run 46051980331, exit 125).
+    #[test]
+    fn an_unservable_helper_binary_is_its_tests_not_run_and_the_rest_runs() {
+        let heap = blaze_own::testing::heap().alloc();
+        let signals = Signals::default();
+        let tick = Cell::new(0u64);
+        let clock = || {
+            tick.set(tick.get() + 1);
+            Nanos(tick.get())
+        };
+        let children = Unserved { bad: &[0], started: Cell::new(0), told: Cell::new(0) };
+        let pool = OneEach::new(&children, &signals, clock, heap, heap).expect("process heap");
+        let (status, text) = drive_one_each(pool, 2, Nanos(1_000_000_000), 2).expect("the suite goes on");
+        assert_eq!((status.passed, status.failed, status.not_run), (1, 0, 1), "{text}");
+        assert!(!status.passed(), "a test not run is not a pass: {text}");
+        assert!(text.contains("NOT RUN m::sibling: its helper binary `bgit/bgit` code serving failed"), "{text}");
+        assert!(text.contains("1 not run (helper binary not served)"), "{text}");
+        assert!(text.contains("NOT RUN by cause: 1 tests, 1 causes"), "{text}");
+        assert!(text.contains("  1 its helper binary `bgit/bgit` could not be served: m::sibling\n"), "{text}");
+    }
+
+    /// Brief test (b), the pool half: two tests need the same unservable binary, a third does
+    /// not. Both are not run, the whole cause is printed once (for the first), the other's line
+    /// points at it, and the third passes.
+    #[test]
+    fn two_tests_of_one_unservable_binary_are_both_not_run_with_one_diagnosis() {
+        let heap = blaze_own::testing::heap().alloc();
+        let signals = Signals::default();
+        let tick = Cell::new(0u64);
+        let clock = || {
+            tick.set(tick.get() + 1);
+            Nanos(tick.get())
+        };
+        let children = Unserved { bad: &[0, 1], started: Cell::new(0), told: Cell::new(0) };
+        let pool = OneEach::new(&children, &signals, clock, heap, heap).expect("process heap");
+        let (status, text) = drive_one_each(pool, 3, Nanos(1_000_000_000), 3).expect("the suite goes on");
+        assert_eq!((status.passed, status.failed, status.not_run), (1, 0, 2), "{text}");
+        assert_eq!(text.matches("code serving failed").count(), 1, "one diagnosis: {text}");
+        assert_eq!(text.matches("could not be served: its code could not be made for an earlier test").count(), 1, "{text}");
+        assert!(text.contains("2 not run (helper binary not served)"), "{text}");
+        assert!(text.contains("  2 its helper binary `bgit/bgit` could not be served: m::sibling, m::staller\n"), "{text}");
     }
 
     /// A child whose first turn makes its roots' code for a long time (the clock moved 5000 in
@@ -4533,7 +4717,7 @@ pub(crate) fn list(cx: &Cx, suites: &[(Found<'_>, TestUnit<'_>)], config: LoopCo
         Format::Text => out.line(cx, format_args!("{tests} tests, {benches} benchmarks")),
         Format::Json => out.line(cx, format_args!("{{\"event\":\"listed_summary\",\"tests\":{tests},\"benches\":{benches}}}")),
     }.map_err(|_| DriveError::Print)?;
-    Ok(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0 })
+    Ok(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false })
 }
 
 pub(crate) struct Suite<'s, 'h> {
@@ -4654,12 +4838,20 @@ impl RunOne for Selected<'_, Option<Launched<'_, '_, '_>>> {
         launched.run(loc.row, budget, output, signals).await
     }
 
-    fn pump_bins(&self) -> Result<bool, OneError> {
+    fn pump_bins(&self, not_served: &mut dyn FnMut(u32, crate::test_bins::BinServeError)) -> Result<bool, OneError> {
         let Some(first) = self.suites.iter().find_map(|s| s.as_ref()) else { return Ok(false) };
         let Some(bins) = first.bins else { return Ok(false) };
-        bins.borrow_mut()
-            .pump(first.cx, first.ids, first.lent, first.watch)
-            .map_err(OneError::BinServe)
+        let mut bins = bins.borrow_mut();
+        let pumped = bins.pump(first.cx, first.ids, first.lent, first.watch);
+        for why in bins.not_served() {
+            // A test's own failure names its spawning test; one naming no row of this run is
+            // blaze's own fault and stops the command.
+            match why.owner.and_then(|(suite, row)| self.flat_of(suite, row)) {
+                Some(row) => not_served(row, why),
+                None => return Err(OneError::BinServe(why)),
+            }
+        }
+        pumped.map_err(OneError::BinServe)
     }
 
     fn flat_of(&self, suite: u32, row: u32) -> Option<u32> {
@@ -5324,6 +5516,15 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
             "blaze test: the command thread, which serves every test's process, was held {}.{} s in one turn of `{}/{}/{path}` (row {}): {}; while a turn runs no test is answered (test_drive.rs `OneEach`)",
             turn.nanos / 1_000_000_000, turn.nanos % 1_000_000_000 / 100_000_000, unit.package, unit.target, turn.row, turn.doing,
         )).map_err(|_| DriveError::Print)?;
+    }
+    // A stop still ends in a summary: the outcomes so far, counted and grouped, just above
+    // the command's own error line.
+    if status.is_err() {
+        // The stop's own error stays the command's; a summary that cannot be written is said.
+        match machine.stopped_summary() {
+            Ok(text) => print(text.as_slice())?,
+            Err(why) => err.line(cx, format_args!("blaze test: the summary of the outcomes so far could not be written: {why}")).map_err(|_| DriveError::Print)?,
+        }
     }
     // Persist verified binary stub pairs (`BZTV`) before dropping `bin_server` so even a failed
     // first run warms subsequent spawns of the same workspace binary under today's certificate.
@@ -6066,7 +6267,7 @@ mod zero_spawn_tests {
         let prepared2 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), &[], &lent2, &clock, &mut warm_print, blaze_own::testing::bump());
         match prepared2 {
             Ok(PreparedSuites::Done(status)) => {
-                assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0 });
+                assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false });
                 assert!(warm_out.contains("test result: ok. ran 0:"), "missing ran 0 summary: {warm_out}");
                 assert!(warm_out.contains("2 reused from kept results"), "missing reused count: {warm_out}");
             }

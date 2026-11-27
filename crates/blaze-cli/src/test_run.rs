@@ -178,8 +178,10 @@ pub(crate) enum Heard<'e> {
     /// The suite is placed; it forks from now on.
     Ready,
     Ended(ChildEnd<'e>),
-    /// The child was reaped after a first call whose instance the parent could not build.
-    CannotBuild { row: u32, test: TestId, why: &'e crate::test_drive::InstanceRefusal },
+    /// blaze could not finish the child's run (its process was stopped and reaped): a first call
+    /// whose instance the parent could not build, or a workspace binary it started that blaze
+    /// could not serve. The test's own NOT RUN (rule 20), never a pass, never the suite's stop.
+    NotRun { row: u32, test: TestId, why: crate::test_drive::NotRunCause<'e> },
     /// The zygote's channel reached its end.
     Closed,
     /// The zygote process was reaped.
@@ -761,7 +763,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                     }
                     _ => (1, 0, end.row),
                 },
-                Heard::CannotBuild { row, .. } => (1, 0, row),
+                Heard::NotRun { row, .. } => (1, 0, row),
                 Heard::Closed => (3, 0, 0),
                 Heard::Exited(_) => (4, 0, 0),
             };
@@ -797,9 +799,9 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                     ended(&end, &mut self.flights, &mut self.asks, &mut self.digests, suite, machine, answers, out, now, self.alloc)?;
                     self.answered += 1;
                 }
-                Heard::CannotBuild { row, test, why } => {
+                Heard::NotRun { row, test, why } => {
                     take_flight(&mut self.flights, suite, row, test)?;
-                    machine.step(Event::CannotBuild { suite, test, why }, now, out)?;
+                    machine.step(Event::NotRun { suite, test, why }, now, out)?;
                     self.answered += 1;
                 }
                 Heard::Closed => {
@@ -917,7 +919,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                     Some(Heard::Closed) => self.closed = true,
                     Some(Heard::Exited(status)) => self.exited = Some((status, now)),
                     Some(Heard::Ended(end)) => heard_end = Some(RunError::Unasked { suite, row: end.row }),
-                    Some(Heard::CannotBuild { row, .. }) => heard_end = Some(RunError::Unasked { suite, row }),
+                    Some(Heard::NotRun { row, .. }) => heard_end = Some(RunError::Unasked { suite, row }),
                     None => heard_end = Some(RunError::HeardPast { at }),
                 }
             }
