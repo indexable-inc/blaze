@@ -9,6 +9,7 @@
 
 mod cli;
 mod disk;
+mod error;
 mod fsmonitor;
 mod index_io;
 mod net_driver;
@@ -975,7 +976,7 @@ fn dispatch<'a>(
                 let root = find_repo_root(cwd).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "not a git or bgit repository")
                 })?;
-                let cfg = index_io::GitConfig::load_merged(&root);
+                let cfg = index_io::GitConfig::load_merged(&root)?;
                 cfg.get(&format!("remote.{raw}.url"))
                     .ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, format!("no such remote '{raw}'"))
@@ -1081,7 +1082,7 @@ fn cmd_push<'a>(
     let url = if looks_like_remote_url(remote) {
         remote.to_owned()
     } else {
-        let cfg = index_io::GitConfig::load_merged(&root);
+        let cfg = index_io::GitConfig::load_merged(&root)?;
         cfg.get(&format!("remote.{remote}.url"))
             .ok_or_else(|| {
                 io::Error::new(
@@ -1237,7 +1238,7 @@ fn cmd_merge<'a>(
         let commit_oid = if result.status == MergeStatus::FastForward {
             theirs
         } else {
-            let (name, email, ts) = index_io::resolve_identity(&dir);
+            let (name, email, ts) = index_io::resolve_identity(&dir)?;
             let sig = index_io::make_signature(&name, &email, ts);
             let mut commit_buf = OwnVec::new_in(alloc);
             let msg = format!("Merge {theirs_rev} into {ours_rev}\n");
@@ -1274,22 +1275,20 @@ fn cmd_merge<'a>(
         }
 
         if let Some(ref sym) = target_ref {
-            let _ = store
-                .apply_ref_updates(
-                    &[RefUpdate {
-                        name: OwnString::from_str_in(sym.as_str(), alloc),
-                        old: None,
-                        new: commit_oid,
-                    }],
-                    false,
-                    alloc,
-                )
-                .map_err(|e| io::Error::other(format!("{e}")))?;
+            disk::apply_ref_updates_all(
+                &mut store,
+                &[RefUpdate {
+                    name: OwnString::from_str_in(sym.as_str(), alloc),
+                    old: None,
+                    new: commit_oid,
+                }],
+                alloc,
+            )?;
         }
-        disk::mirror_overlay_objects_to_git(&store, &dir, alloc);
+        disk::mirror_overlay_objects_to_git(&store, &dir, alloc)?;
         store.flush()?;
         if let Some(ref sym) = target_ref {
-            disk::mirror_ref_to_git(&dir, sym, commit_oid);
+            disk::mirror_ref_to_git(&dir, sym, commit_oid)?;
         }
         writeln!(io.out, "commit={commit_oid}")?;
 

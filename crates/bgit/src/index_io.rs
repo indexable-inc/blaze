@@ -22,7 +22,10 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid, sha1::sha1, store::Commit};
 use blaze_own::{AVec, Alloc, Vec as OwnVec, planted::NoPlant};
 
-use crate::disk::{BgitDiskStore, locate_git_dir, write_file_atomic};
+use crate::{
+    disk::{BgitDiskStore, locate_git_dir, write_file_atomic},
+    error::{BgitError, FsOp, fs_err},
+};
 
 /// One entry in a Git v2 `DIRC` index file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,9 +239,11 @@ fn flatten_tree_rec<'a, S: ObjectStore<'a> + ?Sized>(
         .next_entry()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?
     {
-        let Ok(name) = core::str::from_utf8(entry.name) else {
-            continue;
-        };
+        // A non-UTF-8 name cannot be a `String` index path: dropping it would check out a tree
+        // with a file silently missing, so it is an error naming the tree and the raw name.
+        let name = core::str::from_utf8(entry.name).map_err(|_| {
+            io::Error::from(BgitError::NonUtf8TreeEntry { tree: tree_oid, name: entry.name.to_vec() })
+        })?;
         let path = if prefix.is_empty() {
             name.to_owned()
         } else {
@@ -649,15 +654,23 @@ impl GitConfig {
         cfg
     }
 
-    pub(crate) fn load_file(path: &Path) -> Self {
-        fs::read_to_string(path).map(|s| Self::parse(&s)).unwrap_or_default()
+    /// Reads and parses the config at `path`. An absent file is an empty config (git's own
+    /// answer); a file that exists but cannot be read, or is not UTF-8, is an error naming it.
+    pub(crate) fn load_file(path: &Path) -> io::Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(s) => Ok(Self::parse(&s)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(fs_err(FsOp::ReadConfig, path)(e)),
+        }
     }
 
-    pub(crate) fn config_path_for(repo_root: &Path) -> PathBuf {
-        if let Ok(git_dir) = locate_git_dir(repo_root) {
-            git_dir.join("config")
-        } else {
-            repo_root.join(".bgit/config")
+    /// `.git/config` when the repository has a git dir, `.bgit/config` when it has none; a git
+    /// dir that exists but cannot be resolved (an unreadable `.git` file) is an error.
+    pub(crate) fn config_path_for(repo_root: &Path) -> io::Result<PathBuf> {
+        match locate_git_dir(repo_root) {
+            Ok(git_dir) => Ok(git_dir.join("config")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(repo_root.join(".bgit/config")),
+            Err(e) => Err(e),
         }
     }
 
@@ -666,13 +679,15 @@ impl GitConfig {
     }
 
     /// Loads merged config (global `~/.gitconfig` overridden by repo-local config).
-    pub(crate) fn load_merged(repo_root: &Path) -> Self {
-        let mut merged = Self::global_config_path()
-            .map(|p| Self::load_file(&p))
-            .unwrap_or_default();
-        let local = Self::load_file(&Self::config_path_for(repo_root));
+    pub(crate) fn load_merged(repo_root: &Path) -> io::Result<Self> {
+        // No `HOME` means no global config to merge (there is no file to read), not an error.
+        let mut merged = match Self::global_config_path() {
+            Some(p) => Self::load_file(&p)?,
+            None => Self::default(),
+        };
+        let local = Self::load_file(&Self::config_path_for(repo_root)?)?;
         merged.entries.extend(local.entries);
-        merged
+        Ok(merged)
     }
 
     /// Looks up a dotted key like `user.name` or `remote.origin.url` (last match wins).
@@ -828,8 +843,8 @@ fn strip_inline_comment(v: &str) -> String {
 }
 
 /// Resolves author/committer name, email, and current Unix timestamp from env / config.
-pub(crate) fn resolve_identity(repo_root: &Path) -> (String, String, i64) {
-    let cfg = GitConfig::load_merged(repo_root);
+pub(crate) fn resolve_identity(repo_root: &Path) -> io::Result<(String, String, i64)> {
+    let cfg = GitConfig::load_merged(repo_root)?;
     let name = std::env::var("GIT_AUTHOR_NAME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -845,7 +860,7 @@ pub(crate) fn resolve_identity(repo_root: &Path) -> (String, String, i64) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    (name, email, ts)
+    Ok((name, email, ts))
 }
 
 /// Helper building a borrowed `Signature` from resolved identity fields.

@@ -29,6 +29,7 @@ use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::{AVec, Alloc, String as OwnString, Vec as OwnVec};
 
 use crate::{
+    error::{BgitError, GitOp, git_err},
     disk::{BgitDiskStore, materialize_tree, open_or_infect},
     remote_transport::{RemoteUrl, SmartHttpSession, SshSession, parse_remote_url},
 };
@@ -457,9 +458,7 @@ pub(crate) fn remote_clone<'a>(
             });
         }
     }
-    let _ = store
-        .apply_ref_updates(&updates, false, alloc)
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
     if let Some(sym) = head_sym {
         store
             .write_head(&RefTarget::Symbolic(OwnString::from_str_in(&sym, alloc)))
@@ -476,25 +475,26 @@ pub(crate) fn remote_clone<'a>(
     let is_blobless = params.filter.is_some_and(|f| f.contains("blob:none"));
     if checkout && !is_blobless && let Some(tip) = head_oid {
         let mut buf = OwnVec::new_in(alloc);
-        if store
+        let kind = store
             .read_object(&tip, &mut buf)
-            .map_err(|e| io::Error::other(format!("{e}")))?
-            == Some(ObjectKind::Commit)
-            && let Ok(c) = Commit::parse(&buf)
-        {
-            checked_out = materialize_tree(&store, c.tree, dest_dir, alloc)?;
-            if let Ok(flat) = crate::index_io::flatten_tree(&store, c.tree, alloc) {
-                let idx = crate::index_io::index_from_flat_tree(dest_dir, &flat);
-                let _ = crate::index_io::write_index(dest_dir, &idx);
-            }
+            .map_err(git_err(GitOp::ReadObject(tip)))?;
+        // HEAD of a fresh clone names a commit: anything else is a broken remote, not "no checkout".
+        if kind != Some(ObjectKind::Commit) {
+            return Err(BgitError::WrongObject { oid: tip, want: ObjectKind::Commit, got: kind }.into());
         }
+        let c = Commit::parse(&buf)
+            .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: tip, at, why }))?;
+        checked_out = materialize_tree(&store, c.tree, dest_dir, alloc)?;
+        let flat = crate::index_io::flatten_tree(&store, c.tree, alloc)?;
+        let idx = crate::index_io::index_from_flat_tree(dest_dir, &flat);
+        crate::index_io::write_index(dest_dir, &idx)?;
     }
 
     // Record `origin` URL in `.bgit/config` so `bgit fetch` / `bgit pull` / `bgit push` work immediately.
-    let cfg_path = crate::index_io::GitConfig::config_path_for(dest_dir);
-    let mut cfg = crate::index_io::GitConfig::load_file(&cfg_path);
-    let _ = cfg.set("remote.origin.url", url);
-    let _ = cfg.save_file(&cfg_path);
+    let cfg_path = crate::index_io::GitConfig::config_path_for(dest_dir)?;
+    let mut cfg = crate::index_io::GitConfig::load_file(&cfg_path)?;
+    cfg.set("remote.origin.url", url)?;
+    cfg.save_file(&cfg_path)?;
 
     writeln!(
         out,
@@ -571,14 +571,12 @@ pub(crate) fn remote_fetch<'a>(
         });
         mirrored.push((local_ref, oid));
     }
-    let _ = store
-        .apply_ref_updates(&updates, false, alloc)
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
 
-    crate::disk::mirror_overlay_objects_to_git(&store, repo_root, alloc);
+    crate::disk::mirror_overlay_objects_to_git(&store, repo_root, alloc)?;
     store.flush()?;
     for (ref_name, oid) in &mirrored {
-        crate::disk::mirror_ref_to_git(repo_root, ref_name, *oid);
+        crate::disk::mirror_ref_to_git(repo_root, ref_name, *oid)?;
     }
 
     writeln!(

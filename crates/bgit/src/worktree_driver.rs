@@ -37,9 +37,10 @@ use bstd::cli::Matches;
 use crate::{
     IoStreams, WorktreeInfo,
     disk::{
-        BgitDiskStore, infect_repo_on_disk, mirror_overlay_objects_to_git, mirror_ref_to_git,
-        open_or_infect, resolve_common_git_dir,
+        BgitDiskStore, apply_ref_updates_all, infect_repo_on_disk, mirror_overlay_objects_to_git,
+        mirror_ref_to_git, open_or_infect, resolve_common_git_dir,
     },
+    error::{BgitError, FsOp, fs_err, remove_file_if_present},
     print_help, resolve_bgit_binary, resolve_path,
     vfs_driver::{cmd_unmount_path, spawn_background_mount},
 };
@@ -179,10 +180,10 @@ fn cmd_wt_add<'a>(
         .resolve_ref(&branch_ref)
         .map_err(|e| io::Error::other(format!("{e}")))?
     {
+        // A tracked branch that does not exist yet bases the worktree on the branch itself.
         let base = store
             .resolve_ref(&track_ref)
-            .ok()
-            .flatten()
+            .map_err(|e| io::Error::other(format!("resolve tracked ref `{track_ref}`: {e}")))?
             .unwrap_or(existing);
         (existing, base)
     } else {
@@ -193,19 +194,17 @@ fn cmd_wt_add<'a>(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("base rev not found: {base_rev}"))
             })?;
-        let _ = store
-            .apply_ref_updates(
-                &[RefUpdate {
-                    name: OwnString::from_str_in(&branch_ref, alloc),
-                    old: None,
-                    new: base_oid,
-                }],
-                false,
-                alloc,
-            )
-            .map_err(|e| io::Error::other(format!("{e}")))?;
+        apply_ref_updates_all(
+            &mut store,
+            &[RefUpdate {
+                name: OwnString::from_str_in(&branch_ref, alloc),
+                old: None,
+                new: base_oid,
+            }],
+            alloc,
+        )?;
         store.flush()?;
-        mirror_ref_to_git(&canon_repo, &branch_ref, base_oid);
+        mirror_ref_to_git(&canon_repo, &branch_ref, base_oid)?;
         (base_oid, base_oid)
     };
 
@@ -277,7 +276,7 @@ fn cmd_wt_add<'a>(
     // Install lightweight `.git/hooks/reference-transaction` hook so plain `git merge` / `git pull`
     // / `git commit` automatically updates tracking worktrees and deletes merged worktrees with
     // zero daemon and zero manual `sync`!
-    let _ = install_git_worktree_hooks(&canon_repo);
+    install_git_worktree_hooks(&canon_repo)?;
     Ok(())
 }
 
@@ -352,19 +351,21 @@ fn cmd_wt_watch<'a>(
         canon_repo.display(),
         interval_ms
     )?;
-    let _ = io.out.flush();
+    io.out.flush()?;
 
     let mut last_fp = ref_tree_fingerprint(&canon_repo);
-    // Run an initial sync immediately on startup.
-    let _ = sync_all_worktrees(&canon_repo, None, false, false, false, alloc, io);
+    // Run an initial sync immediately on startup: a failure here stops the watch before it runs.
+    sync_all_worktrees(&canon_repo, None, false, false, false, alloc, io)?;
     loop {
         thread::sleep(Duration::from_millis(interval_ms));
         let fp = ref_tree_fingerprint(&canon_repo);
         if fp != last_fp {
+            // A long-running watch reports each failed round on stderr and keeps watching: the
+            // next ref change retries that round with the new state, nothing is skipped silently.
             if let Err(e) = sync_all_worktrees(&canon_repo, None, false, false, true, alloc, io) {
-                let _ = writeln!(io.err, "worktree watch sync error: {e}");
+                writeln!(io.err, "worktree watch sync error: {e}")?;
             }
-            let _ = io.out.flush();
+            io.out.flush()?;
             last_fp = ref_tree_fingerprint(&canon_repo);
         }
     }
@@ -591,15 +592,19 @@ pub(crate) fn sync_all_worktrees<'a>(
             }
             WorktreeSyncDecision::FastForward { old_commit, new_commit, old_tree, new_tree } => {
                 let wt_dir = Path::new(rec.path.as_str());
+                let mut read_err = None;
                 let plan = plan_worktree_fs_update(
                     &store,
                     old_tree,
                     new_tree,
-                    |rel| read_disk_file(wt_dir, rel, alloc),
+                    |rel| read_disk_file_into(wt_dir, rel, alloc, &mut read_err),
                     MergeOpts::DEFAULT,
                     alloc,
                 )
                 .map_err(|e| io::Error::other(format!("{e}")))?;
+                if let Some(e) = read_err {
+                    return Err(e);
+                }
 
                 if !plan.is_clean() {
                     let _ = writeln!(
@@ -631,18 +636,16 @@ pub(crate) fn sync_all_worktrees<'a>(
                 }
 
                 apply_fs_actions(wt_dir, &plan.actions)?;
-                let _ = store
-                    .apply_ref_updates(
-                        &[RefUpdate {
-                            name: OwnString::from_str_in(rec.branch.as_str(), alloc),
-                            old: None,
-                            new: new_commit,
-                        }],
-                        false,
-                        alloc,
-                    )
-                    .map_err(|e| io::Error::other(format!("{e}")))?;
-                mirror_ref_to_git(repo_dir, rec.branch.as_str(), new_commit);
+                apply_ref_updates_all(
+                    &mut store,
+                    &[RefUpdate {
+                        name: OwnString::from_str_in(rec.branch.as_str(), alloc),
+                        old: None,
+                        new: new_commit,
+                    }],
+                    alloc,
+                )?;
+                mirror_ref_to_git(repo_dir, rec.branch.as_str(), new_commit)?;
                 store_dirty = true;
                 if rec.head_commit == rec.base_commit {
                     rec.base_commit = new_commit;
@@ -686,15 +689,19 @@ pub(crate) fn sync_all_worktrees<'a>(
                 }
 
                 let wt_dir = Path::new(rec.path.as_str());
+                let mut read_err = None;
                 let plan = plan_worktree_fs_update(
                     &store,
                     old_tree,
                     merged_tree,
-                    |rel| read_disk_file(wt_dir, rel, alloc),
+                    |rel| read_disk_file_into(wt_dir, rel, alloc, &mut read_err),
                     MergeOpts::DEFAULT,
                     alloc,
                 )
                 .map_err(|e| io::Error::other(format!("{e}")))?;
+                if let Some(e) = read_err {
+                    return Err(e);
+                }
 
                 if !plan.is_clean() {
                     let _ = writeln!(
@@ -747,20 +754,18 @@ pub(crate) fn sync_all_worktrees<'a>(
                 let merge_oid = store
                     .write_object(ObjectKind::Commit, &commit_buf)
                     .map_err(|e| io::Error::other(format!("{e}")))?;
-                let _ = store
-                    .apply_ref_updates(
-                        &[RefUpdate {
-                            name: OwnString::from_str_in(rec.branch.as_str(), alloc),
-                            old: None,
-                            new: merge_oid,
-                        }],
-                        false,
-                        alloc,
-                    )
-                    .map_err(|e| io::Error::other(format!("{e}")))?;
+                apply_ref_updates_all(
+                    &mut store,
+                    &[RefUpdate {
+                        name: OwnString::from_str_in(rec.branch.as_str(), alloc),
+                        old: None,
+                        new: merge_oid,
+                    }],
+                    alloc,
+                )?;
                 apply_fs_actions(wt_dir, &plan.actions)?;
-                mirror_overlay_objects_to_git(&store, repo_dir, alloc);
-                mirror_ref_to_git(repo_dir, rec.branch.as_str(), merge_oid);
+                mirror_overlay_objects_to_git(&store, repo_dir, alloc)?;
+                mirror_ref_to_git(repo_dir, rec.branch.as_str(), merge_oid)?;
                 store_dirty = true;
                 rec.head_commit = merge_oid;
                 rec.head_tree = merged_tree;
@@ -809,7 +814,9 @@ fn remove_worktree_folder<'a>(
         }
     }
     if rec.is_vfs {
-        let _ = cmd_unmount_path(wt_path, force, out);
+        // Removing the folder under a live NFS mount would delete through the overlay: an
+        // unmount that fails stops the removal.
+        cmd_unmount_path(wt_path, force, out)?;
     }
     if wt_path.exists() {
         fs::remove_dir_all(wt_path)?;
@@ -817,25 +824,49 @@ fn remove_worktree_folder<'a>(
     Ok(())
 }
 
-fn read_disk_file<'a>(wt_dir: &Path, rel: &str, alloc: Alloc<'a>) -> Option<DiskFile<'a>> {
+/// Reads one working-tree file for the sync planner. `Ok(None)` is "not a file on disk" (absent,
+/// or a directory); a file that exists but cannot be read is an error, never "absent" (the
+/// planner would otherwise overwrite or delete what it could not see).
+fn read_disk_file<'a>(wt_dir: &Path, rel: &str, alloc: Alloc<'a>) -> io::Result<Option<DiskFile<'a>>> {
     let full = wt_dir.join(rel);
-    let meta = fs::symlink_metadata(&full).ok()?;
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fs_err(FsOp::ReadWorktreeFile, &full)(e)),
+    };
     let mode = meta.mode();
     let bytes = if meta.file_type().is_symlink() {
-        let target = fs::read_link(&full).ok()?;
+        let target = fs::read_link(&full).map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
         let raw = target.as_os_str().as_encoded_bytes();
         let mut v = OwnVec::with_capacity_in(raw.len(), alloc);
         v.extend_from_slice(raw);
         v
     } else if meta.is_file() {
-        let raw = fs::read(&full).ok()?;
+        let raw = fs::read(&full).map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
         let mut v = OwnVec::with_capacity_in(raw.len(), alloc);
         v.extend_from_slice(&raw);
         v
     } else {
-        return None;
+        return Ok(None);
     };
-    Some(DiskFile { mode, bytes })
+    Ok(Some(DiskFile { mode, bytes }))
+}
+
+/// Adapter for `plan_worktree_fs_update`, whose reader returns `Option`: the first read error is
+/// kept in `err` (and the plan discarded by the caller), never turned into "absent".
+fn read_disk_file_into<'a>(
+    wt_dir: &Path,
+    rel: &str,
+    alloc: Alloc<'a>,
+    err: &mut Option<io::Error>,
+) -> Option<DiskFile<'a>> {
+    match read_disk_file(wt_dir, rel, alloc) {
+        Ok(file) => file,
+        Err(e) => {
+            err.get_or_insert(e);
+            None
+        }
+    }
 }
 
 fn apply_fs_actions(wt_dir: &Path, actions: &[FsAction<'_>]) -> io::Result<()> {
@@ -846,33 +877,39 @@ fn apply_fs_actions(wt_dir: &Path, actions: &[FsAction<'_>]) -> io::Result<()> {
                 if let Some(parent) = full.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&full, bytes.as_slice())?;
+                fs::write(&full, bytes.as_slice()).map_err(fs_err(FsOp::WriteWorktreeFile, &full))?;
                 let perms = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                let _ = fs::set_permissions(&full, fs::Permissions::from_mode(perms));
+                fs::set_permissions(&full, fs::Permissions::from_mode(perms))
+                    .map_err(fs_err(FsOp::SetPermissions, &full))?;
             }
             FsAction::WriteSymlink { path, target } => {
                 let full = wt_dir.join(path.as_str());
                 if let Some(parent) = full.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let _ = fs::remove_file(&full);
-                if let Ok(t) = core::str::from_utf8(target.as_slice()) {
-                    symlink(t, &full)?;
-                }
+                let t = symlink_target_str(target.as_slice(), &full)?;
+                remove_file_if_present(&full, FsOp::RemoveFile)?;
+                symlink(t, &full).map_err(fs_err(FsOp::CreateSymlink, &full))?;
             }
             FsAction::DeleteFile { path } => {
                 let full = wt_dir.join(path.as_str());
-                if full.exists() || fs::symlink_metadata(&full).is_ok() {
-                    let _ = fs::remove_file(&full);
-                }
-                // Prune empty parent directories inside `wt_dir`.
+                remove_file_if_present(&full, FsOp::RemoveFile)?;
+                // Prune empty parent directories inside `wt_dir`: stop at the first that still
+                // holds entries (or is already gone); any other failure is an error.
                 let mut cur = full.parent();
                 while let Some(dir) = cur {
                     if dir == wt_dir {
                         break;
                     }
-                    if fs::remove_dir(dir).is_err() {
-                        break;
+                    match fs::remove_dir(dir) {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.kind() == io::ErrorKind::DirectoryNotEmpty
+                                || e.kind() == io::ErrorKind::NotFound =>
+                        {
+                            break;
+                        }
+                        Err(e) => return Err(fs_err(FsOp::RemoveFile, dir)(e)),
                     }
                     cur = dir.parent();
                 }
@@ -882,6 +919,13 @@ fn apply_fs_actions(wt_dir: &Path, actions: &[FsAction<'_>]) -> io::Result<()> {
     Ok(())
 }
 
+/// A symlink blob's target as a path string; a non-UTF-8 target is an error naming the link
+/// (it was previously skipped, leaving the link missing from the checkout).
+fn symlink_target_str<'b>(target: &'b [u8], link: &Path) -> io::Result<&'b str> {
+    core::str::from_utf8(target)
+        .map_err(|_| io::Error::from(BgitError::NonUtf8SymlinkTarget { path: link.to_path_buf() }))
+}
+
 fn checkout_tree_to_dir<'a>(
     store: &BgitDiskStore<'a>,
     tree_oid: Oid,
@@ -889,42 +933,49 @@ fn checkout_tree_to_dir<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<u32> {
     let mut raw = OwnVec::new_in(alloc);
-    if store
+    let kind = store
         .read_object(&tree_oid, &mut raw)
-        .map_err(|e| io::Error::other(format!("{e}")))?
-        != Some(ObjectKind::Tree)
-    {
-        return Ok(0);
+        .map_err(|e| io::Error::other(format!("{e}")))?;
+    if kind != Some(ObjectKind::Tree) {
+        return Err(BgitError::WrongObject { oid: tree_oid, want: ObjectKind::Tree, got: kind }.into());
     }
     fs::create_dir_all(dir)?;
     let mut count = 0u32;
     let mut iter = TreeIter::new(tree_oid, &raw);
     while let Some(te) = iter.next_entry().map_err(|e| io::Error::other(format!("{e}")))? {
-        let Ok(name) = core::str::from_utf8(te.name) else {
-            continue;
-        };
+        let name = core::str::from_utf8(te.name).map_err(|_| {
+            io::Error::from(BgitError::NonUtf8TreeEntry { tree: tree_oid, name: te.name.to_vec() })
+        })?;
+        // A name that would escape `dir` is refused by name, not skipped.
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            continue;
+            return Err(BgitError::UnsafeTreeEntry { tree: tree_oid, name: name.to_owned() }.into());
         }
         let target = dir.join(name);
         if te.is_dir() {
             count += checkout_tree_to_dir(store, te.oid, &target, alloc)?;
+        } else if (te.mode & 0o170000) == 0o160000 {
+            // A gitlink (submodule) names a commit of another repository: git checks it out as
+            // an empty directory and so does this.
+            fs::create_dir_all(&target).map_err(fs_err(FsOp::CreateDir, &target))?;
         } else {
             let mut blob = OwnVec::new_in(alloc);
-            if store
+            let kind = store
                 .read_object(&te.oid, &mut blob)
-                .map_err(|e| io::Error::other(format!("{e}")))?
-                == Some(ObjectKind::Blob)
+                .map_err(|e| io::Error::other(format!("{e}")))?;
+            if kind != Some(ObjectKind::Blob) {
+                return Err(BgitError::WrongObject { oid: te.oid, want: ObjectKind::Blob, got: kind }.into());
+            }
             {
                 if (te.mode & 0o170000) == 0o120000 {
-                    let _ = fs::remove_file(&target);
-                    if let Ok(s) = core::str::from_utf8(blob.as_slice()) {
-                        let _ = symlink(s, &target);
-                    }
+                    let s = symlink_target_str(blob.as_slice(), &target)?;
+                    remove_file_if_present(&target, FsOp::RemoveFile)?;
+                    symlink(s, &target).map_err(fs_err(FsOp::CreateSymlink, &target))?;
                 } else {
-                    fs::write(&target, blob.as_slice())?;
+                    fs::write(&target, blob.as_slice())
+                        .map_err(fs_err(FsOp::WriteWorktreeFile, &target))?;
                     let perms = if te.mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(perms));
+                    fs::set_permissions(&target, fs::Permissions::from_mode(perms))
+                        .map_err(fs_err(FsOp::SetPermissions, &target))?;
                 }
                 count += 1;
             }
@@ -1026,23 +1077,28 @@ fn collect_tree_blobs<'a>(
 /// `git pull`, `git commit`, `git fetch`, and `git reset` automatically update tracking worktrees
 /// and auto-delete merged worktree folders with zero daemon and zero manual `sync`.
 pub(crate) fn install_git_worktree_hooks(repo_root: &Path) -> io::Result<()> {
-    let git_dir = resolve_common_git_dir(repo_root);
-    let Some(git_dir) = git_dir else {
+    let Some(git_dir) = resolve_common_git_dir(repo_root)? else {
         return Ok(());
     };
     let hooks_dir = git_dir.join("hooks");
-    fs::create_dir_all(&hooks_dir)?;
+    fs::create_dir_all(&hooks_dir).map_err(fs_err(FsOp::CreateDir, &hooks_dir))?;
     let hook_path = hooks_dir.join("reference-transaction");
     const MARKER: &str = "# bgit-worktree-hook";
 
-    let existing = fs::read_to_string(&hook_path).unwrap_or_default();
+    // No hook yet is the normal case; a hook that exists but cannot be read (or is not UTF-8)
+    // must not be overwritten as if it were empty.
+    let existing = match fs::read_to_string(&hook_path) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(fs_err(FsOp::ReadHook, &hook_path)(e)),
+    };
     if existing.contains(MARKER) {
         return Ok(());
     }
 
     let exe_str = resolve_bgit_binary().to_string_lossy().into_owned();
     let escaped_exe = exe_str.replace('\'', "'\\''");
-    let canon_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_root = fs::canonicalize(repo_root).map_err(fs_err(FsOp::Canonicalize, repo_root))?;
     let escaped_root = canon_root.to_string_lossy().replace('\'', "'\\''");
     let snippet = format!(
         "{MARKER}\n\
@@ -1077,9 +1133,10 @@ pub(crate) fn install_git_worktree_hooks(repo_root: &Path) -> io::Result<()> {
     content.push_str(&snippet);
 
     let tmp = hooks_dir.join("reference-transaction.bgit.tmp");
-    fs::write(&tmp, content)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-    fs::rename(tmp, &hook_path)
+    fs::write(&tmp, content).map_err(fs_err(FsOp::WriteHook, &tmp))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+        .map_err(fs_err(FsOp::SetPermissions, &tmp))?;
+    fs::rename(&tmp, &hook_path).map_err(fs_err(FsOp::WriteHook, &hook_path))
 }
 
 /// If a sibling `.git` directory has refs modified more recently than `.bgit/refs.bgref`
@@ -1089,7 +1146,7 @@ pub(crate) fn refresh_bgit_if_git_refs_newer<'a>(
     force_refresh: bool,
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
-    let Some(common_git) = resolve_common_git_dir(repo_dir) else {
+    let Some(common_git) = resolve_common_git_dir(repo_dir)? else {
         return Ok(());
     };
     let should_refresh = if force_refresh {
