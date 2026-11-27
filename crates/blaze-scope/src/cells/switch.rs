@@ -39,8 +39,8 @@ pub enum Unwritten {
     Decide(super::DecideError),
     /// The crate's groups were not found (groups.rs).
     Groups(super::GroupsError),
-    /// A one-group solve could not solve its members alone (edit.rs): the caller solves the
-    /// crate whole, a planned path.
+    /// A one-group solve could not solve its members alone (edit.rs sorts the reason: a
+    /// construct not solved incrementally yet, or a failure; it never solves whole itself).
     Member(super::MemberRefusal),
 }
 

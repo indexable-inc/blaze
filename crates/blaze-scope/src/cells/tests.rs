@@ -2216,3 +2216,95 @@ fn macro2_at_dep_root_is_excluded_from_macro_use_prelude() {
     assert_eq!(called(call_explicit), Some(std_assert_matches), "explicit std_like::assert_matches! must still resolve: {:?}", c.call_outcome(call_explicit));
     assert_eq!(called(call_imported), Some(std_assert_matches), "use std_like::assert_matches; must still resolve: {:?}", c.call_outcome(call_imported));
 }
+
+/// The edit driver's refusals (edit.rs, rule 3): a construct the one-group solve does not
+/// solve from records yet comes back as `EditError::NotIncremental` naming it and its module;
+/// a record that did not read, a bound passed, or a refusal with no member reason comes back
+/// as `EditError::Solve`. Neither is a whole solve: the driver asks the solver once and stops
+/// (the solver counts its calls). The control: the same edit with a solver that answers is no
+/// error, so the refusal is what made each error.
+#[test]
+fn an_edit_refusal_is_named_never_solved_whole() {
+    use super::{Edit, EditError, GroupRecords, GroupSolver, MemberRefusal, MemberRefusalOf, NameGroup, NotIncremental, OneGroupRefusal, re_solve};
+    use blaze_id::ContentId;
+    use blaze_own::AVec;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Fake {
+        Member(MemberRefusal),
+        Widened,
+        Broken,
+    }
+    struct Refusing {
+        refusal: Option<Fake>,
+        asked: usize,
+    }
+    impl MemberRefusalOf for Fake {
+        fn member_refusal(&self) -> Option<MemberRefusal> {
+            match self {
+                Fake::Member(r) => Some(*r),
+                Fake::Widened | Fake::Broken => None,
+            }
+        }
+    }
+    impl GroupSolver<'static> for Refusing {
+        type Refusal = OneGroupRefusal<Fake>;
+        fn solve(&mut self, _: &[ItemKey], _: &dyn GroupRecords) -> Result<AVec<'static, NameGroup<'static>>, Self::Refusal> {
+            self.asked += 1;
+            match self.refusal {
+                Some(Fake::Widened) => Err(OneGroupRefusal::Widened { most: super::edit::MOST_WIDENINGS }),
+                Some(r) => Err(OneGroupRefusal::Crate(r)),
+                None => Ok(AVec::new_in(blaze_own::testing::heap().alloc())),
+            }
+        }
+    }
+
+    let m = ItemKey(ContentId([1; 32]));
+    let src = ItemKey(ContentId([2; 32]));
+    // A module in no group (a `mod` line added): the driver asks it alone, once.
+    let own = [(m, ContentId([3; 32]))];
+    let edit = Edit { old: &[], own: &own, moved: &[] };
+    let run = |refusal: Option<Fake>| {
+        let mut solver = Refusing { refusal, asked: 0 };
+        let got = re_solve(edit, &mut solver, blaze_own::testing::heap().alloc());
+        (got, solver.asked)
+    };
+
+    let limits = [
+        (MemberRefusal::Textual { module: m }, NotIncremental::TextualOutside { module: m }),
+        (MemberRefusal::NoRecord { module: m }, NotIncremental::NoRecord { module: m }),
+        (MemberRefusal::MacroExports { module: m }, NotIncremental::MacroExports { module: m }),
+        (MemberRefusal::Ambiguous { module: m }, NotIncremental::Ambiguous { module: m }),
+        (MemberRefusal::GlobSource { module: m, source: src }, NotIncremental::GlobSource { module: m, source: src }),
+    ];
+    for (refusal, want) in limits {
+        let (got, asked) = run(Some(Fake::Member(refusal)));
+        match got {
+            Err(EditError::NotIncremental { members, why }) => {
+                assert_eq!(why, want, "{refusal:?} names its construct");
+                assert_eq!(&members[..], &[m], "and the members asked");
+            }
+            other => panic!("{refusal:?}: want NotIncremental, got {other:?}"),
+        }
+        assert_eq!(asked, 1, "{refusal:?}: asked once, nothing solved whole or again");
+    }
+
+    let failures = [
+        Fake::Member(MemberRefusal::Scope { module: m }),
+        Fake::Member(MemberRefusal::NoGlobsCell { module: m }),
+        Fake::Member(MemberRefusal::DecideCheck),
+        Fake::Member(MemberRefusal::TreeCrateRoot),
+        Fake::Widened,
+        Fake::Broken,
+    ];
+    for refusal in failures {
+        let (got, asked) = run(Some(refusal));
+        assert!(matches!(got, Err(EditError::Solve { .. })), "{refusal:?}: want Solve, got {got:?}");
+        assert_eq!(asked, 1, "{refusal:?}: asked once");
+    }
+
+    // The control: a solver that answers, but leaves out the module asked (no group here),
+    // is the driver's own `Lost`, not either refusal.
+    let (got, _) = run(None);
+    assert!(matches!(got, Err(EditError::Lost { member }) if member == m), "the control: {got:?}");
+}

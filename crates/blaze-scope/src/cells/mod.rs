@@ -63,8 +63,8 @@ pub use decide::{DecideCheck, DecideError, Difference};
 pub use groups::{ABSENT as GROUP_ABSENT, GroupRead, GroupSeen, GroupShape, GroupsError, NameGroup, NodeAt, OwnError as GroupOwnError, RecordError as GroupRecordError, write_groups};
 use groups::OwnError;
 pub use lazy_deps::{LazyDep, MOST_ROUNDS as MOST_WANT_ROUNDS, OnDemand, OnDemandError, Refused as OnDemandRefused, Want, names_on_demand};
-pub use lazy::{DemandError, Demanded, DemandedOpts, MOST_DEPTH as MOST_DEMAND_DEPTH, MOST_SOLVES as MOST_DEMAND_SOLVES, NoRecordOf, demand};
-pub use edit::{Edit, EditError, Edited, GroupRecords, GroupRef, GroupSolver, MemberRefusal, Members, OneGroup, OneGroupRefusal, Solved, most_entries, re_solve};
+pub use lazy::{DemandError, Demanded, DemandedOpts, MOST_DEPTH as MOST_DEMAND_DEPTH, MOST_SOLVES as MOST_DEMAND_SOLVES, demand};
+pub use edit::{Edit, EditError, Edited, GroupRecords, GroupRef, GroupSolver, MemberRefusal, MemberRefusalOf, Members, NotIncremental, OneGroup, OneGroupRefusal, Solved, most_entries, re_solve};
 #[cfg(test)]
 pub(crate) use edit::{EditPlant, re_solve_planted};
 pub use groups::{globs_cell, own_digest, textual_cell};
@@ -934,7 +934,8 @@ pub(crate) struct Cells<'a, N> {
     /// A one-group solve's records of the modules outside its members ([`Answered::Pending`]).
     outside: Option<&'a dyn Outside<N>>,
     /// A one-group solve met what it cannot answer from the members' texts and the records
-    /// (the first met): the caller solves the crate whole (edit.rs).
+    /// (the first met): the solve is refused with it, and edit.rs sorts it into a construct
+    /// not solved incrementally yet or a failure ([`edit::MemberRefusal::not_incremental`]).
     pub(crate) member_refusal: Option<edit::MemberRefusal>,
     /// A body solve's (body.rs) outermost block modules, each with the length of its body's
     /// module's textual sequence at the body's place: a `macro_rules!` walk out of the block
