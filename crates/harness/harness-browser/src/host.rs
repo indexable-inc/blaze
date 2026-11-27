@@ -12,13 +12,15 @@
 //! on the UI thread reaches the host only through it. Nothing else is static: the configuration, the command channel
 //! and the stopping flag are the host's fields and the [`Poster`]'s.
 //!
-//! PORT STATE: this file is ported from its top through `teardown` (configuration, queue, state, sending, start). From
-//! `handle` down it still speaks the old API (`String` errors, `format!`, serde_json, `Vec<ViewInfo>`, `post`,
-//! `config()`); the report lists it as undone.
+//! Errors are typed ([`HostError`], [`PaintError`]); their text is made once, at the wire (an `Error` message, a CDP
+//! error reply, a close reason), in the host's allocator.
+use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use blaze_data::{Map, Value};
+use blaze_json::{Duplicates, Limits, WriteOptions};
 use blaze_own::{Arc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use cef::*;
@@ -27,17 +29,18 @@ use harness_proto::browser::{AppDown, KernelDown, KernelUp, ViewInfo};
 use harness_proto::cbor;
 use objc2_metal::MTLTexture;
 
-use crate::cdp_ids::{Asker, CdpIds, HostAsk, Incoming};
+use crate::cdp_ids::{Asker, CdpIds, ClientId, HostAsk, HostRequestError, Incoming, OutgoingError};
+use crate::disk::StdDisk;
 use crate::extensions::Lossy;
 use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, SLOTS};
-use crate::slots::After;
+use crate::slots::{After, LatchError};
 use crate::ui::Origin;
 use crate::{handlers, kernel, manage};
 
 /// The host's allocator: shared, because frames and commands cross from the socket threads to the UI thread. `main`
 /// hands it from its `Heap` grant (`heap.shared()`); pass `.local()` where an `Alloc` is asked for.
 pub type Al = SharedAlloc<'static>;
-/// Text the host owns: an error, a url, a reason.
+/// Text the host owns: a url, a reason, an error's words at the wire.
 pub type Text = blaze_own::String<Al>;
 
 /// A view's size when the opener names none, in points.
@@ -50,6 +53,9 @@ pub const FPS_IDLE: i32 = 10;
 pub const FPS_WATCHED: i32 = 60;
 /// How long views get to close on quit before the loop stops anyway.
 pub const QUIT_GRACE_MS: i64 = 5_000;
+
+/// DevTools JSON as serde_json read it: a repeated key keeps its last value.
+const JSON: Limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
 
 // ---------------------------------------------------------------- configuration
 
@@ -138,15 +144,43 @@ pub fn poster() -> Option<Poster> {
     with("taking the host's poster", |h| h.poster.clone())
 }
 
+/// The host's allocator, for a CEF callback that makes text before it hands it over. None when the host is not
+/// running.
+pub fn alloc() -> Option<Al> {
+    with("taking the host's allocator", |h| h.alloc)
+}
+
 // ---------------------------------------------------------------- errors
 
-/// What a host step refused, naming the view or connection.
+/// What a host step refused, naming the view, the url or the connection.
 pub enum HostError {
     NotRunning { view: u64 },
     NoView { view: u64 },
     NoBrowser { view: u64 },
     NoBrowserHost { view: u64 },
     UiView { conn: u64, act: &'static str, view: u64, url: Text },
+    EmptySize { w: u32, h: u32, url: Text },
+    /// A UI view's url has no origin it can be held to (ui.rs's words; its error borrows the url).
+    UiUrl { shown: Text },
+    Quitting { why: Text, url: Text },
+    OpenNotRunning { url: Text },
+    CreateRefused { view: u64, url: Text },
+    NewNoHost { view: u64, url: Text },
+    ObserverRefused { view: u64, url: Text },
+    ClosedWhileOpening { view: u64, url: Text },
+    HostRequest(HostRequestError),
+    SendRefused { method: &'static str, view: u64, url: Text },
+    HelloTwice { conn: u64 },
+    AttachNone { conn: u64, view: u64 },
+    CloseNone { conn: u64, view: u64 },
+    CdpNone { conn: u64, view: u64 },
+    NotAttached { conn: u64, view: u64 },
+    Outgoing(OutgoingError),
+    EmptyResize { view: u64, w: u32, h: u32, scale: f32 },
+    Latch { view: u64, error: LatchError },
+    NotUi { view: u64, url: Text },
+    PostNotJson { view: u64, url: Text, error: blaze_json::Error },
+    NoMainFrame { view: u64, url: Text },
 }
 
 impl Show for HostError {
@@ -166,6 +200,31 @@ impl Show for HostError {
                 .str(" (")
                 .str(url)
                 .str("): it is a UI view, the app's own page"),
+            Self::EmptySize { w, h, url } => out.str("a view ").int(*w).str("x").int(*h).str(" points at ").str(url).str(" is empty"),
+            Self::UiUrl { shown } => out.str(shown),
+            Self::Quitting { why, url } => out.str("the host is quitting (").str(why).str("): no view opens for ").str(url),
+            Self::OpenNotRunning { url } => out.str("opening ").str(url).str(": the host is not running"),
+            Self::CreateRefused { view, url } => out.str("CEF refused to create view ").int(*view).str("'s browser at ").str(url).str(" (cef.log says why)"),
+            Self::NewNoHost { view, url } => out.str("view ").int(*view).str("'s new browser at ").str(url).str(" has no host"),
+            Self::ObserverRefused { view, url } => out.str("CEF refused a DevTools observer on view ").int(*view).str(" (").str(url).str(")"),
+            Self::ClosedWhileOpening { view, url } => out.str("view ").int(*view).str(" (").str(url).str(") closed while it was being opened"),
+            Self::HostRequest(e) => out.show(e),
+            Self::SendRefused { method, view, url } => out.str("CEF refused to send ").str(method).str(" to view ").int(*view).str(" (").str(url).str(")"),
+            Self::HelloTwice { conn } => out.str("connection ").int(*conn).str(" sent hello twice"),
+            Self::AttachNone { conn, view } => out.str("connection ").int(*conn).str(" cannot attach to view ").int(*view).str(": there is no such view"),
+            Self::CloseNone { conn, view } => out.str("connection ").int(*conn).str(" closed view ").int(*view).str(", which does not exist"),
+            Self::CdpNone { conn, view } => out.str("connection ").int(*conn).str(" sent a CDP message to view ").int(*view).str(", which does not exist"),
+            Self::NotAttached { conn, view } => out.str("connection ").int(*conn).str(" is not attached to view ").int(*view).str(" (send attach first)"),
+            Self::Outgoing(e) => out.show(e),
+            Self::EmptyResize { view, w, h, scale } => {
+                out.str("the app resized view ").int(*view).str(" to ").int(*w).str("x").int(*h).str(" points at scale ").float(*scale).str(": empty")
+            }
+            Self::Latch { view, error } => out.str("view ").int(*view).str(": ").show(error),
+            Self::NotUi { view, url } => out.str("the app posted to view ").int(*view).str(" (").str(url).str("), which is not a UI view"),
+            Self::PostNotJson { view, url, error } => {
+                out.str("the app posted text that is not JSON to UI view ").int(*view).str(" (").str(url).str("): ").put_display(error)
+            }
+            Self::NoMainFrame { view, url } => out.str("UI view ").int(*view).str(" (").str(url).str(") has no main frame"),
         };
     }
 }
@@ -181,6 +240,54 @@ impl Show for ToAppError {
         match self {
             Self::NoApp => out.str("no app is linked"),
             Self::Send(e) => out.show(e),
+        };
+    }
+}
+
+/// Why a paint did not reach the app.
+pub enum PaintError {
+    Format { view: u64, format: Text },
+    NoSurface { view: u64 },
+    Gpu { view: u64, doing: &'static str, error: GpuError },
+    Port { view: u64, error: harness_mach::Error },
+    Ring { view: u64, generation: u32, w: u32, h: u32, error: ToAppError },
+    Frame { view: u64, seq: u64, error: ToAppError },
+}
+
+impl Show for PaintError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::Format { view, format } => out.str("view ").int(*view).str(" painted in ").str(format).str("; the ring takes only BGRA_8888"),
+            Self::NoSurface { view } => out.str("view ").int(*view).str("'s paint carried no IOSurface"),
+            Self::Gpu { view, doing, error } => out.str("view ").int(*view).str("'s ").str(doing).str(": ").show(error),
+            Self::Port { view, error } => out.str("view ").int(*view).str("'s ring surfaces as ports: ").show(error),
+            Self::Ring { view, generation, w, h, error } => out
+                .str("sending view ")
+                .int(*view)
+                .str("'s ring ")
+                .int(*generation)
+                .str(" (")
+                .int(*w)
+                .str("x")
+                .int(*h)
+                .str("): ")
+                .show(error),
+            Self::Frame { view, seq, error } => out.str("sending view ").int(*view).str("'s frame ").int(*seq).str(": ").show(error),
+        };
+    }
+}
+
+/// What is wrong with a UI view's binding call.
+enum BindingError {
+    NotJson(blaze_json::Error),
+    NoPayload { params: Text },
+}
+
+impl Show for BindingError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::NotJson(e) => out.str("a DevTools event that is not JSON: ").put_display(e),
+            Self::NoPayload { params } => out.str("its ").str(BINDING).str(" call carried no string payload: ").str(params),
         };
     }
 }
@@ -299,9 +406,27 @@ pub fn answer(conn: u64, msg: &KernelDown<Al>) {
     with("an answer to a connection", |h| h.to_conn(conn, msg));
 }
 
-/// A DevTools error reply to the client's `id` (its JSON text as the client sent it), keys in sorted order.
-fn cdp_error(id: &str, message: &str, alloc: Al) -> Text {
-    blaze_text::text_in(alloc, |out| out.str(r#"{"error":{"code":-32000,"message":"#).json_str(message).str(r#"},"id":"#).str(id).str("}"))
+/// A DevTools error reply to the client's `id`, keys in sorted order (serde_json's bytes).
+fn cdp_error(id: ClientId, message: &str, alloc: Al) -> Text {
+    blaze_text::text_in(alloc, |out| out.str(r#"{"error":{"code":-32000,"message":"#).json_str(message).str(r#"},"id":"#).show(&id).str("}"))
+}
+
+/// The client's own id in a CDP message it sent, when it has a numeric one (so a refusal can be CDP-shaped).
+fn client_id(message: &str, alloc: Al) -> Option<ClientId> {
+    match blaze_json::read_in(message.as_bytes(), JSON, alloc).ok()?.get("id")? {
+        Value::Int(n) => Some(ClientId::Int(*n)),
+        Value::Float(f) => Some(ClientId::Float(*f)),
+        _ => None,
+    }
+}
+
+/// `v` as compact JSON text, for an error's words.
+fn json_text(v: &Value<Al>, alloc: Al) -> Text {
+    match blaze_json::to_string_in(v, WriteOptions::COMPACT, alloc) {
+        Ok(t) => t,
+        // A value read from JSON always writes back; this names the one that did not instead of hiding it.
+        Err(_) => Text::from_str_in("(a value JSON cannot carry)", alloc),
+    }
 }
 
 /// Send to the app. A dead port clears it (and posts [`Cmd::AppGone`] for the watches it had).
@@ -324,6 +449,11 @@ impl Host {
     /// The host's poster (a clone goes to a thread that will post back).
     pub fn poster(&self) -> Poster {
         self.poster.clone()
+    }
+
+    /// `e`'s words in the host's allocator, for the wire.
+    pub fn shown(&self, e: &impl Show) -> Text {
+        blaze_text::text_in(self.alloc, |out| out.show(e))
     }
 
     pub(crate) fn to_conn(&self, conn: u64, msg: &KernelDown<Al>) {
@@ -401,6 +531,13 @@ impl Host {
     fn browser(&self, view: u64) -> Result<Browser, HostError> {
         let p = self.pages.get(&view).ok_or(HostError::NoView { view })?;
         p.browser.clone().ok_or(HostError::NoBrowser { view })
+    }
+
+    /// The browser hosts of `views` (those that have one).
+    fn hosts_of(&self, views: &[u64]) -> Vec<BrowserHost, Al> {
+        let mut out = Vec::with_capacity_in(views.len(), self.alloc);
+        out.extend(views.iter().filter_map(|v| self.browser_host(*v).ok()));
+        out
     }
 }
 
@@ -486,21 +623,19 @@ fn try_start(config: Config) -> Result<(), StartError> {
 pub fn teardown() {
     let Some(host) = HOST.with(|h| h.borrow_mut().take()) else { return };
     if !host.pages.is_empty() {
-        let open = blaze_text::text_in(host.alloc, |out| {
-            host.pages.keys().fold(out, |out, v| out.str(" ").int(*v))
-        });
+        let open = blaze_text::text_in(host.alloc, |out| host.pages.keys().fold(out, |out, v| out.str(" ").int(*v)));
         eprintln!("harness-browser: {} view(s) still open at teardown:{}", host.pages.len(), open.as_str());
     }
     let mut sock = host.config.dir.clone_in(host.alloc);
     sock.extend_from_slice(b"/");
     sock.extend_from_slice(harness_proto::browser::SOCK.as_bytes());
-    let Host { config, .. } = host;
+    // The views, the Mach source and the connections go first; the socket file after.
+    drop(host);
     if let Err(e) = std::fs::remove_file(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&sock))
         && e.kind() != std::io::ErrorKind::NotFound
     {
         eprintln!("harness-browser: removing {}: {e}", blaze_text::Shown(&Lossy(&sock)));
     }
-    drop(config);
 }
 
 // ---------------------------------------------------------------- commands
@@ -513,7 +648,7 @@ fn handle(cmd: Cmd) {
             });
         }
         Cmd::Kernel { conn, msg } => kernel_msg(conn, msg),
-        Cmd::Dropped { conn, why } => dropped(conn, &why),
+        Cmd::Dropped { conn, why } => dropped(conn, why.as_str()),
         Cmd::OpenPopup { opener, url } => open_popup(opener, url),
         Cmd::AppGone => app_gone(),
         Cmd::LocationWaited { conn, req } => crate::location::waited(conn, req),
@@ -523,12 +658,12 @@ fn handle(cmd: Cmd) {
 
 /// What opens a view.
 pub struct OpenSpec {
-    pub url: String,
-    pub owner: Option<String>,
+    pub url: Text,
+    pub owner: Option<Text>,
     pub size: [u32; 2],
     pub opener: Option<u64>,
     pub keep: bool,
-    pub attached: BTreeSet<u64>,
+    pub attached: BTreeSet<u64, Al>,
     pub waiter: Option<WaiterSpec>,
     /// A UI view (the app's `AppUp::Open { ui: true }`).
     pub ui: bool,
@@ -538,6 +673,11 @@ pub struct OpenSpec {
 pub enum WaiterSpec {
     Kernel { conn: u64, req: u64 },
     App { req: u64 },
+}
+
+/// `{}` as a DevTools params object.
+fn no_params(alloc: Al) -> Value<Al> {
+    Value::Map(Map::new_in(alloc))
 }
 
 /// Open a view: the page goes in the table first (CEF asks for its rect while it creates the browser), then the
@@ -551,23 +691,31 @@ pub enum WaiterSpec {
 /// # Errors
 /// CEF refused the browser or the observer, naming the view and the url; a UI view at a url that is not `file://`,
 /// `http://` or `https://`. The waiter is not answered (the caller answers the error).
-pub fn open(spec: OpenSpec) -> Result<u64, String> {
+pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
+    let Some(alloc) = alloc() else { return Err(HostError::OpenNotRunning { url: spec.url }) };
     if spec.size[0] == 0 || spec.size[1] == 0 {
-        return Err(format!("a view {}x{} points at {} is empty", spec.size[0], spec.size[1], spec.url));
+        return Err(HostError::EmptySize { w: spec.size[0], h: spec.size[1], url: spec.url });
     }
-    let ui = if spec.ui { Some(UiPage { url: spec.url.clone(), origin: Origin::of(&spec.url)?, loaded: false }) } else { None };
-    let url = spec.url.clone();
+    let ui = if spec.ui {
+        let origin = Origin::of(spec.url.as_str(), alloc).map_err(|e| HostError::UiUrl { shown: blaze_text::text_in(alloc, |out| out.show(&e)) })?;
+        Some(UiPage { url: spec.url.clone_in(alloc), origin, loaded: false })
+    } else {
+        None
+    };
+    let url = spec.url.clone_in(alloc);
+    let is_ui = spec.ui;
     let view = with("opening a view", |h| {
         if let Some(why) = &h.quitting {
-            return Err(format!("the host is quitting ({why}): no view opens for {url}"));
+            return Err(HostError::Quitting { why: why.clone_in(alloc), url: spec.url.clone_in(alloc) });
         }
         let view = h.next_view;
         h.next_view += 1;
-        let waiters = match spec.waiter {
-            Some(WaiterSpec::Kernel { conn, req }) => vec![Waiter::Kernel { conn, req }], // alloc: per view
-            Some(WaiterSpec::App { req }) => vec![Waiter::App { req }],                   // alloc: per view
-            None => Vec::new(),
-        };
+        let mut waiters = Vec::with_capacity_in(1, alloc);
+        match spec.waiter {
+            Some(WaiterSpec::Kernel { conn, req }) => waiters.push(Waiter::Kernel { conn, req }),
+            Some(WaiterSpec::App { req }) => waiters.push(Waiter::App { req }),
+            None => {}
+        }
         h.pages.insert(
             view,
             Page {
@@ -575,13 +723,16 @@ pub fn open(spec: OpenSpec) -> Result<u64, String> {
                 _observer: None,
                 info: ViewInfo {
                     view,
-                    url: spec.url.clone(),
-                    owner: spec.owner.clone(),
+                    target: Text::new_in(alloc),
+                    url: spec.url,
+                    title: Text::new_in(alloc),
+                    loading: true,
+                    can_back: false,
+                    can_forward: false,
+                    owner: spec.owner,
                     size: spec.size,
                     scale: DEFAULT_SCALE,
-                    loading: true,
                     ui: ui.is_some(),
-                    ..Default::default()
                 },
                 opener: spec.opener,
                 keep: spec.keep,
@@ -595,58 +746,63 @@ pub fn open(spec: OpenSpec) -> Result<u64, String> {
         );
         Ok(view)
     })
-    .unwrap_or_else(|| Err(format!("opening {url}: the host is not running")))?;
+    .unwrap_or_else(|| Err(HostError::OpenNotRunning { url: url.clone_in(alloc) }))?;
     // A UI view starts at its page too: a browser made with no url has no renderer to answer the Runtime domain, and
     // one made on about:blank turns the load of a file:// page into a new window. Its binding comes with the reload
     // once the binding is in (the function's doc); the page draws nothing until it has the binding.
-    let first = url.as_str();
-
-    let fail = |e: String| {
-        with("a view that failed to open", |h| h.pages.remove(&view));
+    let fail = |e: HostError| {
+        let gone = with("a view that failed to open", |h| h.pages.remove(&view));
+        drop(gone);
         Err(e)
     };
     let info = WindowInfo { windowless_rendering_enabled: 1, shared_texture_enabled: 1, runtime_style: RuntimeStyle::ALLOY, ..Default::default() };
     let settings = BrowserSettings { windowless_frame_rate: FPS_IDLE, ..Default::default() };
     let mut client = handlers::view_client(view);
-    let Some(browser) = browser_host_create_browser_sync(Some(&info), Some(&mut client), Some(&CefString::from(first)), Some(&settings), None, None) else {
-        return fail(format!("CEF refused to create view {view}'s browser at {url} (cef.log says why)"));
+    let Some(browser) = browser_host_create_browser_sync(Some(&info), Some(&mut client), Some(&CefString::from(url.as_str())), Some(&settings), None, None) else {
+        return fail(HostError::CreateRefused { view, url });
     };
     let Some(bhost) = browser.host() else {
-        return fail(format!("view {view}'s new browser at {url} has no host"));
+        return fail(HostError::NewNoHost { view, url });
     };
     let mut observer = handlers::devtools_observer(view);
     let Some(reg) = bhost.add_dev_tools_message_observer(Some(&mut observer)) else {
         bhost.close_browser(1);
-        return fail(format!("CEF refused a DevTools observer on view {view} ({url})"));
+        return fail(HostError::ObserverRefused { view, url });
     };
     // The host's own requests, in the order the session runs them: a UI view's Runtime.enable (bindingCalled is a
     // Runtime event) and its binding first, then the target id every view's opener waits for.
     let asks = with("a new view's own DevTools requests", |h| {
         let page = h.pages.get_mut(&view)?;
+        // A CEF reference: `clone` takes one more.
         page.browser = Some(browser.clone());
         page._observer = Some(reg);
-        let mut asks = Vec::with_capacity(3); // alloc: per view, at most three
-        if spec.ui {
-            asks.push(("Runtime.enable", h.cdp.host_request(view, HostAsk::RuntimeEnable, "Runtime.enable", serde_json::json!({}))));
-            asks.push(("Runtime.addBinding", h.cdp.host_request(view, HostAsk::AddBinding, "Runtime.addBinding", serde_json::json!({ "name": BINDING }))));
+        let mut asks = Vec::with_capacity_in(3, alloc);
+        if is_ui {
+            let mut binding = Map::new_in(alloc);
+            binding.insert(Text::from_str_in("name", alloc), Value::Text(Text::from_str_in(BINDING, alloc)));
+            asks.push(("Runtime.enable", h.cdp.host_request(view, HostAsk::RuntimeEnable, "Runtime.enable", no_params(alloc))));
+            asks.push(("Runtime.addBinding", h.cdp.host_request(view, HostAsk::AddBinding, "Runtime.addBinding", Value::Map(binding))));
         }
-        asks.push(("Target.getTargetInfo", h.cdp.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", serde_json::json!({}))));
+        asks.push(("Target.getTargetInfo", h.cdp.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", no_params(alloc))));
         Some(asks)
     })
     .flatten();
     // Closed while it was being made (its OnBeforeClose already took the page).
-    let Some(asks) = asks else { return Err(format!("view {view} ({url}) closed while it was being opened")) };
+    let Some(asks) = asks else { return Err(HostError::ClosedWhileOpening { view, url }) };
     for (method, ask) in asks {
         let ask = match ask {
             Ok(ask) => ask,
             Err(e) => {
-                close(view, e.clone());
-                return Err(e);
+                close(view, blaze_text::text_in(alloc, |out| out.show(&e)));
+                return Err(HostError::HostRequest(e));
             }
         };
         if bhost.send_dev_tools_message(Some(ask.as_bytes())) != 1 {
-            close(view, format!("CEF refused the host's {method} for view {view} ({url})"));
-            return Err(format!("CEF refused to send {method} to view {view} ({url})"));
+            close(
+                view,
+                blaze_text::text_in(alloc, |out| out.str("CEF refused the host's ").str(method).str(" for view ").int(view).str(" (").str(url.as_str()).str(")")),
+            );
+            return Err(HostError::SendRefused { method, view, url });
         }
     }
     with("a new view", |h| h.views_changed());
@@ -654,7 +810,7 @@ pub fn open(spec: OpenSpec) -> Result<u64, String> {
 }
 
 /// Close `view` (its `OnBeforeClose` takes it out of the table and tells everyone, with `why`).
-pub fn close(view: u64, why: String) {
+pub fn close(view: u64, why: Text) {
     let b = with("closing a view", |h| {
         let page = h.pages.get_mut(&view)?;
         page.closing.get_or_insert(why);
@@ -667,34 +823,37 @@ pub fn close(view: u64, why: String) {
     }
 }
 
-fn kernel_msg(conn: u64, msg: KernelUp) {
+fn kernel_msg(conn: u64, msg: KernelUp<Al>) {
+    let refuse = |h: &Host, req: Option<u64>, e: &HostError| h.to_conn(conn, &KernelDown::Error { req, error: h.shown(e) });
     match msg {
-        KernelUp::Hello { .. } => with("a second hello", |h| {
-            h.to_conn(conn, &KernelDown::Error { req: None, error: format!("connection {conn} sent hello twice") });
-        })
-        .unwrap_or(()),
+        KernelUp::Hello { .. } => {
+            with("a second hello", |h| refuse(h, None, &HostError::HelloTwice { conn }));
+        }
         KernelUp::Open { req, url, owner, size, keep } => {
+            let Some(alloc) = alloc() else { return };
+            let mut attached = BTreeSet::new_in(alloc);
+            attached.insert(conn);
             let spec = OpenSpec {
                 url,
                 owner,
                 size: size.unwrap_or(DEFAULT_SIZE),
                 opener: Some(conn),
                 keep,
-                attached: BTreeSet::from([conn]),
+                attached,
                 waiter: Some(WaiterSpec::Kernel { conn, req }),
                 ui: false,
             };
-            if let Err(error) = open(spec) {
-                with("an open refused", |h| h.to_conn(conn, &KernelDown::Error { req: Some(req), error }));
+            if let Err(e) = open(spec) {
+                with("an open refused", |h| refuse(h, Some(req), &e));
             }
         }
         KernelUp::Attach { req, view } => {
             with("attach", |h| {
-                if let Some(error) = h.kernel_refused(conn, "attach to", view) {
-                    return h.to_conn(conn, &KernelDown::Error { req: Some(req), error });
+                if let Some(e) = h.kernel_refused(conn, "attach to", view) {
+                    return refuse(h, Some(req), &e);
                 }
                 let Some(p) = h.pages.get_mut(&view) else {
-                    return h.to_conn(conn, &KernelDown::Error { req: Some(req), error: format!("connection {conn} cannot attach to view {view}: there is no such view") });
+                    return refuse(h, Some(req), &HostError::AttachNone { conn, view });
                 };
                 p.attached.insert(conn);
                 if p.info.target.is_empty() {
@@ -705,20 +864,21 @@ fn kernel_msg(conn: u64, msg: KernelUp) {
                 }
             });
         }
-        KernelUp::Cdp { view, message } => cdp(conn, view, &message),
+        KernelUp::Cdp { view, message } => cdp(conn, view, message.as_str()),
         KernelUp::Close { view } => {
             let refused = with("close", |h| {
-                let error = match h.kernel_refused(conn, "close", view) {
+                let e = match h.kernel_refused(conn, "close", view) {
                     Some(e) => e,
-                    None if h.pages.contains_key(&view) => return false,
-                    None => format!("connection {conn} closed view {view}, which does not exist"),
+                    None if h.pages.contains_key(&view) => return None,
+                    None => HostError::CloseNone { conn, view },
                 };
-                h.to_conn(conn, &KernelDown::Error { req: None, error });
-                true
-            })
-            .unwrap_or(true);
-            if !refused {
-                close(view, format!("connection {conn} closed it"));
+                refuse(h, None, &e);
+                Some(())
+            });
+            if let Some(None) = refused
+                && let Some(alloc) = alloc()
+            {
+                close(view, blaze_text::text_in(alloc, |out| out.str("connection ").int(conn).str(" closed it")));
             }
         }
         KernelUp::Views { req } => {
@@ -728,44 +888,48 @@ fn kernel_msg(conn: u64, msg: KernelUp) {
             });
         }
         KernelUp::Extensions { req } => {
-            let r = crate::extensions::list(&config().dir);
-            with("extensions", |h| match r {
+            with("extensions", |h| match crate::extensions::list(&mut StdDisk, &h.config.dir, h.alloc) {
                 Ok(extensions) => h.to_conn(conn, &KernelDown::Extensions { req, extensions }),
-                Err(error) => h.to_conn(conn, &KernelDown::Error { req: Some(req), error }),
+                Err(e) => h.to_conn(conn, &KernelDown::Error { req: Some(req), error: h.shown(&e) }),
             });
         }
         KernelUp::Location { req } => crate::location::request(conn, req),
-        KernelUp::Places { req, query, latitude, longitude, radius_m, limit } => crate::places::request(conn, req, &query, latitude, longitude, radius_m, limit),
+        KernelUp::Places { req, query, latitude, longitude, radius_m, limit } => {
+            crate::places::request(conn, req, query.as_str(), latitude, longitude, radius_m, limit);
+        }
         KernelUp::Manage { req, url } => {
-            let r = manage::open(url.as_deref());
+            let r = manage::open(url.as_ref().map(|u| u.as_str()));
             with("manage", |h| match r {
                 Ok(()) => h.to_conn(conn, &KernelDown::Done { req }),
-                Err(error) => h.to_conn(conn, &KernelDown::Error { req: Some(req), error }),
+                Err(e) => h.to_conn(conn, &KernelDown::Error { req: Some(req), error: h.shown(&e) }),
             });
         }
     }
 }
 
 fn cdp(conn: u64, view: u64, message: &str) {
-    let refuse = |h: &mut Host, error: String| {
+    let refuse = |h: &mut Host, e: &HostError| {
         // CDP-shaped when the client's id can be read, so its client fails that one call.
-        match serde_json::from_str::<Value>(message).ok().and_then(|v| v.get("id").cloned()) {
-            Some(id) => h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(&id, &error) }),
+        let error = h.shown(e);
+        match client_id(message, h.alloc) {
+            Some(id) => h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(id, error.as_str(), h.alloc) }),
             None => h.to_conn(conn, &KernelDown::Error { req: None, error }),
         }
     };
     let out = with("a CDP message", |h| {
         let attached = match (h.pages.get(&view), h.kernel_refused(conn, "send CDP messages to", view)) {
-            (None, _) => Err(format!("connection {conn} sent a CDP message to view {view}, which does not exist")),
+            (None, _) => Err(HostError::CdpNone { conn, view }),
             (Some(_), Some(e)) => Err(e),
-            (Some(p), None) if !p.attached.contains(&conn) => Err(format!("connection {conn} is not attached to view {view} (send attach first)")),
+            (Some(p), None) if !p.attached.contains(&conn) => Err(HostError::NotAttached { conn, view }),
             (Some(_), None) => Ok(()),
         };
-        let r = attached.and_then(|()| h.browser_host(view)).and_then(|bh| h.cdp.outgoing(view, conn, message).map(|(id, text)| (bh, id, text)));
+        let r = attached
+            .and_then(|()| h.browser_host(view))
+            .and_then(|bh| h.cdp.outgoing(view, conn, message).map(|(id, text)| (bh, id, text)).map_err(HostError::Outgoing));
         match r {
             Ok(x) => Some(x),
             Err(e) => {
-                refuse(h, e);
+                refuse(h, &e);
                 None
             }
         }
@@ -775,42 +939,44 @@ fn cdp(conn: u64, view: u64, message: &str) {
     if bh.send_dev_tools_message(Some(text.as_bytes())) != 1 {
         with("a CDP message CEF refused", |h| {
             if let Some(Asker::Conn { id: client, .. }) = h.cdp.cancel(id) {
-                h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(&client, &format!("view {view}'s browser refused the DevTools message")) });
+                let why = blaze_text::text_in(h.alloc, |out| out.str("view ").int(view).str("'s browser refused the DevTools message"));
+                h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(client, why.as_str(), h.alloc) });
             }
         });
     }
 }
 
 fn dropped(conn: u64, why: &str) {
-    let close_these = with("a dropped connection", |h| {
+    let Some((close_these, alloc)) = with("a dropped connection", |h| {
         h.conns.remove(&conn);
         h.cdp.forget_conn(conn);
-        let mut theirs = Vec::new(); // alloc: per dropped connection
-        for (v, p) in &mut h.pages {
+        let mut theirs = Vec::new_in(h.alloc);
+        for (v, p) in h.pages.iter_mut() {
             p.attached.remove(&conn);
             p.waiters.retain(|w| !matches!(w, Waiter::Kernel { conn: c, .. } if *c == conn));
             if p.opener == Some(conn) && !p.keep {
                 theirs.push(*v);
             }
         }
-        theirs
-    })
-    .unwrap_or_default();
+        (theirs, h.alloc)
+    }) else {
+        return;
+    };
     for v in close_these {
-        close(v, format!("connection {conn}, which opened it, dropped ({why})"));
+        close(v, blaze_text::text_in(alloc, |out| out.str("connection ").int(conn).str(", which opened it, dropped (").str(why).str(")")));
     }
 }
 
-fn open_popup(opener: u64, url: String) {
+fn open_popup(opener: u64, url: Text) {
     let spec = with("a page's popup", |h| {
         let p = h.pages.get(&opener)?;
         Some(OpenSpec {
-            url: url.clone(),
-            owner: Some(format!("popup:{opener}")),
+            url: url.clone_in(h.alloc),
+            owner: Some(blaze_text::text_in(h.alloc, |out| out.str("popup:").int(opener))),
             size: p.info.size,
             opener: p.opener,
             keep: p.keep,
-            attached: p.attached.clone(),
+            attached: p.attached.clone_in(h.alloc),
             waiter: None,
             // A UI view's popups never open (popup_requested sends them to the app as links).
             ui: false,
@@ -818,12 +984,15 @@ fn open_popup(opener: u64, url: String) {
     })
     .flatten();
     let Some(spec) = spec else {
-        eprintln!("harness-browser: view {opener} opened {url} as a popup, but view {opener} is gone");
+        eprintln!("harness-browser: view {opener} opened {} as a popup, but view {opener} is gone", url.as_str());
         return;
     };
     if let Err(e) = open(spec) {
-        eprintln!("harness-browser: view {opener}'s popup {url}: {e}");
-        with("a popup refused", |h| h.app_error(None, format!("view {opener}'s popup {url}: {e}")));
+        with("a popup refused", |h| {
+            let error = blaze_text::text_in(h.alloc, |out| out.str("view ").int(opener).str("'s popup ").str(url.as_str()).str(": ").show(&e));
+            // app_error logs it too.
+            h.app_error(None, error);
+        });
     }
 }
 
@@ -831,39 +1000,42 @@ fn app_gone() {
     let hosts = with("the app's port died", |h| {
         eprintln!("harness-browser: the app's Mach port died; its watches are dropped");
         h.app = None;
-        let mut hs = Vec::new(); // alloc: once per app exit
-        for (v, p) in &mut h.pages {
+        let mut idle = Vec::new_in(h.alloc);
+        for (v, p) in h.pages.iter_mut() {
             if p.watched {
                 p.watched = false;
                 p.frames.ring = None;
-                hs.push(*v);
+                idle.push(*v);
             }
         }
-        hs.into_iter().filter_map(|v| h.browser_host(v).ok()).collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    for bh in hosts {
+        h.hosts_of(&idle)
+    });
+    for bh in hosts.into_iter().flatten() {
         bh.set_windowless_frame_rate(FPS_IDLE);
     }
 }
 
 /// Quit: close every view, and stop the loop once they are gone or [`QUIT_GRACE_MS`] passed.
-pub fn quit(why: String) {
+pub fn quit(why: Text) {
     let browsers = with("quit", |h| {
         if h.quitting.is_some() {
             return None;
         }
-        h.quitting = Some(why.clone());
-        Some(h.pages.iter_mut().filter_map(|(_, p)| {
-            p.closing.get_or_insert_with(|| format!("the host is stopping: {why}"));
-            p.browser.clone()
-        }).collect::<Vec<_>>()) // alloc: once
+        let alloc = h.alloc;
+        h.quitting = Some(why.clone_in(alloc));
+        let mut browsers = Vec::new_in(alloc);
+        for p in h.pages.values_mut() {
+            p.closing.get_or_insert_with(|| blaze_text::text_in(alloc, |out| out.str("the host is stopping: ").str(why.as_str())));
+            // CEF references.
+            browsers.extend(p.browser.clone());
+        }
+        Some((browsers, h.poster.clone(), alloc))
     })
     .flatten();
-    let Some(browsers) = browsers else { return };
+    let Some((browsers, poster, alloc)) = browsers else { return };
     manage::close();
     if browsers.is_empty() {
-        return stop_loop(&why);
+        return poster.stop_loop(why.as_str());
     }
     for b in browsers {
         if let Some(h) = b.host() {
@@ -872,14 +1044,21 @@ pub fn quit(why: String) {
     }
     let mut t = handlers::force_quit_task();
     if post_delayed_task(ThreadId::UI, Some(&mut t), QUIT_GRACE_MS) != 1 {
-        stop_loop(&format!("{why} (the grace timer could not be posted)"));
+        poster.stop_loop(blaze_text::text_in(alloc, |out| out.str(why.as_str()).str(" (the grace timer could not be posted)")).as_str());
     }
 }
 
 /// The grace period ran out.
 pub fn force_quit() {
-    let open = with("force quit", |h| h.pages.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
-    stop_loop(&format!("views {open:?} did not close within {QUIT_GRACE_MS} ms of quitting"));
+    let Some((why, poster)) = with("force quit", |h| {
+        let why = blaze_text::text_in(h.alloc, |out| {
+            h.pages.keys().fold(out.str("views"), |out, v| out.str(" ").int(*v)).str(" did not close within ").int(QUIT_GRACE_MS).str(" ms of quitting")
+        });
+        (why, h.poster.clone())
+    }) else {
+        return;
+    };
+    poster.stop_loop(why.as_str());
 }
 
 // ---------------------------------------------------------------- CEF's callbacks, per view
@@ -889,36 +1068,42 @@ pub fn force_quit() {
 pub fn devtools(view: u64, message: &[u8]) {
     /// What the message leaves to do once the host has let go.
     enum Then {
-        Close(String),
+        Close(Text),
         /// A UI view's binding is in: load its page.
-        Load(Browser, String),
+        Load(Browser, Text),
     }
     let then = with("a DevTools message", |h| {
+        let alloc = h.alloc;
         let r = h.cdp.incoming(view, message);
         match r {
             Err(e) => {
-                eprintln!("harness-browser: {e}");
+                eprintln!("harness-browser: {}", blaze_text::Shown(&e));
                 None
             }
             Ok(Incoming::Orphan { .. }) => None,
             Ok(Incoming::Event) => {
+                let p = h.pages.get(&view)?;
                 // A UI view has no connection to hear its events (none can attach); its one event of use is a call of
                 // its binding, which goes to the app.
-                if h.pages.get(&view)?.ui.is_some() {
-                    match binding_call(message) {
+                if let Some(u) = &p.ui {
+                    match binding_call(message, alloc) {
                         Ok(Some(msg)) => h.to_app(&AppDown::Message { view, msg }),
                         Ok(None) => {}
                         Err(e) => {
-                            let url = h.pages.get(&view).and_then(|p| p.ui.as_ref()).map(|u| u.url.clone()).unwrap_or_default();
-                            h.app_error(None, format!("UI view {view} ({url}): {e}"));
+                            let error = blaze_text::text_in(alloc, |out| out.str("UI view ").int(view).str(" (").str(u.url.as_str()).str("): ").show(&e));
+                            h.app_error(None, error);
                         }
                     }
                     return None;
                 }
-                let Some(p) = h.pages.get(&view) else { return None };
-                let text = String::from_utf8_lossy(message).into_owned();
-                for c in &p.attached {
-                    h.to_conn(*c, &KernelDown::Cdp { view, message: text.clone() });
+                // `incoming` read it as JSON, so it is UTF-8.
+                let Ok(text) = core::str::from_utf8(message) else {
+                    eprintln!("harness-browser: view {view} sent a DevTools event that is not UTF-8; it was not handed on");
+                    return None;
+                };
+                let msg = KernelDown::Cdp { view, message: Text::from_str_in(text, alloc) };
+                for c in p.attached.iter() {
+                    h.to_conn(*c, &msg);
                 }
                 None
             }
@@ -928,11 +1113,14 @@ pub fn devtools(view: u64, message: &[u8]) {
             }
             Ok(Incoming::Answer { asker: Asker::Host(ask @ (HostAsk::RuntimeEnable | HostAsk::AddBinding)), value, .. }) => {
                 let p = h.pages.get(&view)?;
-                let url = p.ui.as_ref().map_or_else(|| p.info.url.clone(), |u| u.url.clone());
+                let url = p.ui.as_ref().map_or_else(|| p.info.url.clone_in(alloc), |u| u.url.clone_in(alloc));
                 let method = if ask == HostAsk::AddBinding { "Runtime.addBinding" } else { "Runtime.enable" };
                 if let Some(err) = value.get("error") {
                     // Without its binding a UI view cannot talk to the app: it closes, saying why.
-                    return Some(Then::Close(format!("UI view {view} ({url}): the host's {method} failed: {err}")));
+                    let err = json_text(err, alloc);
+                    return Some(Then::Close(blaze_text::text_in(alloc, |out| {
+                        out.str("UI view ").int(view).str(" (").str(url.as_str()).str("): the host's ").str(method).str(" failed: ").str(err.as_str())
+                    })));
                 }
                 if ask != HostAsk::AddBinding {
                     return None;
@@ -944,9 +1132,9 @@ pub fn devtools(view: u64, message: &[u8]) {
                 Some(Then::Load(b, url))
             }
             Ok(Incoming::Answer { asker: Asker::Host(HostAsk::TargetInfo), value, .. }) => {
-                let target = value.get("result").and_then(|r| r.get("targetInfo")).and_then(|t| t.get("targetId")).and_then(Value::as_str).map(str::to_owned);
-                let Some(p) = h.pages.get_mut(&view) else { return None };
-                let waiters = std::mem::take(&mut p.waiters);
+                let target = value.get("result").and_then(|r| r.get("targetInfo")).and_then(|t| t.get("targetId")).and_then(Value::as_str).map(|t| Text::from_str_in(t, alloc));
+                let p = h.pages.get_mut(&view)?;
+                let waiters = core::mem::replace(&mut p.waiters, Vec::new_in(alloc));
                 match target {
                     Some(t) => {
                         p.info.target = t;
@@ -958,9 +1146,10 @@ pub fn devtools(view: u64, message: &[u8]) {
                         None
                     }
                     None => {
-                        let why = format!("view {view}'s Target.getTargetInfo gave no targetId: {}", Value::Object(value));
+                        let got = json_text(&value, alloc);
+                        let why = blaze_text::text_in(alloc, |out| out.str("view ").int(view).str("'s Target.getTargetInfo gave no targetId: ").str(got.as_str()));
                         for w in waiters {
-                            h.answer(w, Err(why.clone()));
+                            h.answer(w, Err(why.clone_in(alloc)));
                         }
                         Some(Then::Close(why))
                     }
@@ -974,7 +1163,11 @@ pub fn devtools(view: u64, message: &[u8]) {
         Some(Then::Close(why)) => close(view, why),
         Some(Then::Load(b, url)) => match b.main_frame() {
             Some(f) => f.load_url(Some(&CefString::from(url.as_str()))),
-            None => close(view, format!("UI view {view} has no main frame to load {url} in")),
+            None => {
+                let Some(alloc) = alloc() else { return };
+                let why = blaze_text::text_in(alloc, |out| out.str("UI view ").int(view).str(" has no main frame to load ").str(url.as_str()).str(" in"));
+                close(view, why);
+            }
         },
     }
 }
@@ -984,69 +1177,72 @@ pub fn devtools(view: u64, message: &[u8]) {
 ///
 /// # Errors
 /// A `Runtime.bindingCalled` for the binding with no string payload.
-fn binding_call(message: &[u8]) -> Result<Option<String>, String> {
-    #[derive(serde::Deserialize)]
-    struct Event {
-        #[serde(default)]
-        method: String,
-        #[serde(default)]
-        params: Value,
-    }
-    let e: Event = serde_json::from_slice(message).map_err(|e| format!("a DevTools event that is not JSON: {e}"))?;
-    if e.method != "Runtime.bindingCalled" || e.params.get("name").and_then(Value::as_str) != Some(BINDING) {
+fn binding_call(message: &[u8], alloc: Al) -> Result<Option<Text>, BindingError> {
+    let e = blaze_json::read_in(message, JSON, alloc).map_err(BindingError::NotJson)?;
+    let params = e.get("params");
+    let named = params.and_then(|p| p.get("name")).and_then(Value::as_str);
+    if e.get("method").and_then(Value::as_str) != Some("Runtime.bindingCalled") || named != Some(BINDING) {
         return Ok(None);
     }
-    match e.params.get("payload").and_then(Value::as_str) {
-        Some(p) => Ok(Some(p.to_owned())),
-        None => Err(format!("its {BINDING} call carried no string payload: {}", e.params)),
+    match params.and_then(|p| p.get("payload")).and_then(Value::as_str) {
+        Some(p) => Ok(Some(Text::from_str_in(p, alloc))),
+        None => Err(BindingError::NoPayload { params: params.map_or_else(|| Text::from_str_in("null", alloc), |p| json_text(p, alloc)) }),
     }
 }
 
 /// `OnBeforeClose`: the view is gone. Everyone hears why; its pending requests and waiters are answered.
 pub fn closed(view: u64) {
     let after = with("a view closing", |h| {
-        let page = h.pages.remove(&view)?;
-        let why = page.closing.clone().unwrap_or_else(|| "the page closed itself".to_owned());
+        let alloc = h.alloc;
+        let mut page = h.pages.remove(&view)?;
+        let why = page.closing.take().unwrap_or_else(|| Text::from_str_in("the page closed itself", alloc));
         for a in h.cdp.forget_view(view) {
             if let Asker::Conn { conn, id } = a {
-                h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(&id, &format!("view {view} closed before answering: {why}")) });
+                let words = blaze_text::text_in(alloc, |out| out.str("view ").int(view).str(" closed before answering: ").str(why.as_str()));
+                h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(id, words.as_str(), alloc) });
             }
         }
         for w in page.waiters.iter().copied() {
-            h.answer(w, Err(format!("view {view} closed before it opened: {why}")));
+            h.answer(w, Err(blaze_text::text_in(alloc, |out| out.str("view ").int(view).str(" closed before it opened: ").str(why.as_str()))));
         }
         // Socket clients never saw a UI view.
         if page.ui.is_none() {
-            h.to_all(&KernelDown::Closed { view, why: why.clone() });
+            h.to_all(&KernelDown::Closed { view, why: why.clone_in(alloc) });
         }
         h.to_app(&AppDown::Closed { view, why });
         h.views_changed();
-        let quit = h.quitting.clone().filter(|_| h.pages.is_empty());
-        Some((page, quit))
+        let quit = h.quitting.as_ref().filter(|_| h.pages.is_empty()).map(|q| q.clone_in(alloc));
+        Some((page, quit, h.poster.clone()))
     })
     .flatten();
-    if let Some((page, quit)) = after {
+    if let Some((page, quit, poster)) = after {
         // The browser and the observer's registration are released here, outside the borrow.
         drop(page);
         if let Some(why) = quit {
-            stop_loop(&why);
+            poster.stop_loop(why.as_str());
         }
     }
 }
 
 /// The renderer of `view` ended: the view is closed, saying so.
-pub fn renderer_gone(view: u64, why: String) {
-    eprintln!("harness-browser: view {view}: {why}");
+pub fn renderer_gone(view: u64, status: TerminationStatus, code: c_int, words: &str) {
+    let Some(alloc) = alloc() else { return };
+    let why = blaze_text::text_in(alloc, |out| {
+        let out = out.str("its renderer ended (").put_display(&format_args!("{status:?}")).str(", code ").int(code);
+        if words.is_empty() { out.str(")") } else { out.str(": ").str(words).str(")") }
+    });
+    eprintln!("harness-browser: view {view}: {}", why.as_str());
     close(view, why);
 }
 
 /// A page asked for a new window: it opens as a view of its own (posted, so it is made outside CEF's callback). A UI
 /// view's never opens: it goes to the app as a link ([`ui_link`]).
-pub fn popup_requested(opener: u64, url: String) {
+pub fn popup_requested(opener: u64, url: &str) {
+    let Some((alloc, poster)) = with("a popup request", |h| (h.alloc, h.poster.clone())) else { return };
     if is_ui(opener) {
-        return ui_link(opener, url);
+        return ui_link(opener, Text::from_str_in(url, alloc));
     }
-    if !post(Cmd::OpenPopup { opener, url: url.clone() }) {
+    if !poster.post(Cmd::OpenPopup { opener, url: Text::from_str_in(url, alloc) }) {
         eprintln!("harness-browser: view {opener}'s popup {url} is not opened: the host is stopping");
     }
 }
@@ -1064,11 +1260,12 @@ pub fn screen(view: u64) -> Option<(f32, Rect)> {
     .flatten()
 }
 
-/// Url, title or loading changed.
-pub fn info_changed(view: u64, f: impl FnOnce(&mut ViewInfo)) {
+/// Url, title or loading changed: `f` is handed the view's info and the host's allocator (for new text).
+pub fn info_changed(view: u64, f: impl FnOnce(&mut ViewInfo<Al>, Al)) {
     with("a view's url, title or loading state", |h| {
+        let alloc = h.alloc;
         if let Some(p) = h.pages.get_mut(&view) {
-            f(&mut p.info);
+            f(&mut p.info, alloc);
             h.views_changed();
         }
     });
@@ -1077,7 +1274,8 @@ pub fn info_changed(view: u64, f: impl FnOnce(&mut ViewInfo)) {
 pub fn cursor(view: u64, shape: &str) {
     with("a cursor change", |h| {
         if h.pages.get(&view).is_some_and(|p| p.watched) {
-            h.to_app(&AppDown::Cursor { view, shape: shape.to_owned() });
+            let shape = Text::from_str_in(shape, h.alloc);
+            h.to_app(&AppDown::Cursor { view, shape });
         }
     });
 }
@@ -1132,19 +1330,21 @@ pub fn popup_size(view: u64, r: &Rect) {
 /// returns (ring.rs's module doc).
 pub fn paint(view: u64, popup: bool, surface: *mut c_void, format: ColorType) {
     let after = with("a paint", |h| {
-        let Host { pages, gpu, app, .. } = h;
+        let Host { pages, gpu, app, poster, alloc, .. } = h;
+        let alloc = *alloc;
         let Some(p) = pages.get_mut(&view) else { return After::Nothing };
         if !p.watched || app.is_none() {
             return After::Nothing;
         }
         let r = if format != ColorType::BGRA_8888 {
-            Err(format!("view {view} painted in {format:?}; the ring takes only BGRA_8888"))
+            Err(PaintError::Format { view, format: blaze_text::text_in(alloc, |out| out.put_display(&format_args!("{format:?}"))) })
         } else if surface.is_null() {
-            Err(format!("view {view}'s paint carried no IOSurface"))
+            Err(PaintError::NoSurface { view })
         } else {
             // SAFETY: CEF's live IOSurface for this call.
             let (w, hh) = unsafe { crate::ring::surface_size(surface) };
-            if popup { paint_popup(gpu, app, view, &mut p.frames, surface, w, hh) } else { paint_view(gpu, app, view, &mut p.frames, surface, w, hh) }
+            let mut link = Link { app: &mut *app, poster: &*poster, alloc };
+            if popup { paint_popup(gpu, &mut link, view, &mut p.frames, surface, w, hh) } else { paint_view(gpu, &mut link, view, &mut p.frames, surface, w, hh) }
         };
         match r {
             Ok(after) => {
@@ -1153,9 +1353,11 @@ pub fn paint(view: u64, popup: bool, surface: *mut c_void, format: ColorType) {
             }
             Err(e) if !p.frames.reported => {
                 p.frames.reported = true;
-                eprintln!("harness-browser: {e}");
+                let error = blaze_text::text_in(alloc, |out| out.show(&e));
+                eprintln!("harness-browser: {}", error.as_str());
                 if app.is_some() {
-                    let _ = send_app(app, &AppDown::Error { req: None, error: e }, &[]);
+                    // The app is told once; a failed send of the error itself leaves the log line above.
+                    let _ = send_app(app, poster, &AppDown::Error { req: None, error }, &[], alloc);
                 }
             }
             Err(_) => {}
@@ -1167,57 +1369,75 @@ pub fn paint(view: u64, popup: bool, surface: *mut c_void, format: ColorType) {
     }
 }
 
+/// What a paint sends through: the app's port, the poster its death is posted to, and the host's allocator.
+struct Link<'h> {
+    app: &'h mut Option<SendRight>,
+    poster: &'h Poster,
+    alloc: Al,
+}
+
+impl Link<'_> {
+    fn send(&mut self, msg: &AppDown<Al>, ports: &[&SendRight]) -> Result<(), ToAppError> {
+        send_app(self.app, self.poster, msg, ports, self.alloc)
+    }
+}
+
 /// How long a view waits to paint again after the app's queue was full.
 const FULL_RETRY_MS: i64 = 16;
 
 /// Send slot `slot`'s new picture, the `f.seq`th, and record it in the ring's core: what to do next.
-fn send_frame(app: &mut Option<SendRight>, view: u64, f: &mut Frames, slot: u8) -> Result<After, String> {
+fn send_frame(link: &mut Link<'_>, view: u64, f: &mut Frames, slot: u8) -> Result<After, PaintError> {
     let seq = f.seq;
     let ring = f.ring.as_mut().expect("a frame is sent only with a ring");
     let generation = ring.state.generation();
-    match send_app(app, &AppDown::Frame { view, generation, slot, seq }, &[]) {
+    match link.send(&AppDown::Frame { view, generation, slot, seq }, &[]) {
         Ok(()) => Ok(ring.state.sent(slot, seq, true)),
         // The app is not draining: this picture is skipped, and the view paints again shortly.
-        Err(SendError::Full) => Ok(ring.state.sent(slot, seq, false)),
-        Err(e) => Err(format!("sending view {view}'s frame {seq}: {e}")),
+        Err(ToAppError::Send(SendError::Full)) => Ok(ring.state.sent(slot, seq, false)),
+        Err(error) => Err(PaintError::Frame { view, seq, error }),
     }
 }
 
-fn paint_view(gpu: &Gpu, app: &mut Option<SendRight>, view: u64, f: &mut Frames, surface: *mut c_void, w: u32, h: u32) -> Result<After, String> {
+fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, surface: *mut c_void, w: u32, h: u32) -> Result<After, PaintError> {
+    let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
     if f.ring.as_ref().is_none_or(|r| (r.w, r.h) != (w, h)) {
         f.ring = None;
         let generation = f.next_generation;
         f.next_generation = f.next_generation.wrapping_add(1);
-        let ring = Ring::new(gpu, generation, w, h).map_err(|e| format!("view {view}'s ring {w}x{h}: {e}"))?;
-        let ports = ring.slots.iter().map(|s| s.surface.to_port()).collect::<Result<Vec<_>, _>>().map_err(|e| format!("view {view}'s ring surfaces as ports: {e}"))?; // alloc: once per ring
-        let refs: Vec<&SendRight> = ports.iter().collect(); // alloc: once per ring
-        send_app(app, &AppDown::Ring { view, generation, w, h, slots: SLOTS as u8 }, &refs).map_err(|e| format!("sending view {view}'s ring {generation} ({w}x{h}): {e}"))?;
+        let ring = Ring::new(gpu, generation, w, h).map_err(gpu_err("new ring"))?;
+        // SLOTS is three (ring.rs asserts it): the ports are inline, as the slots are.
+        let port = |i: usize| ring.slots[i].surface.to_port().map_err(|error| PaintError::Port { view, error });
+        let ports = [port(0)?, port(1)?, port(2)?];
+        let refs = [&ports[0], &ports[1], &ports[2]];
+        link.send(&AppDown::Ring { view, generation, w, h, slots: SLOTS as u8 }, &refs).map_err(|error| PaintError::Ring { view, generation, w, h, error })?;
         f.ring = Some(ring);
     }
     // No slot the app cannot sample: this paint is dropped, and the latch that frees one asks for it again.
     let Some(slot) = f.ring.as_mut().expect("made above").state.claim() else { return Ok(After::Nothing) };
     // SAFETY: CEF's surface, live for this call; `src` is dropped at the end of this function, after the blit completed.
-    let src = unsafe { gpu.wrap(surface, w, h) }.map_err(|e| format!("view {view}'s paint: {e}"))?;
+    let src = unsafe { gpu.wrap(surface, w, h) }.map_err(gpu_err("paint"))?;
     let ring = f.ring.as_ref().expect("made above");
     let dst = &ring.slots[slot as usize].tex;
-    let mut copies = Vec::with_capacity(2); // alloc: per frame, two entries
-    copies.push(Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) });
-    copies.extend(f.popup_copy(dst));
-    gpu.blit(&copies).map_err(|e| format!("view {view}: {e}"))?;
-    drop(copies);
+    let main = Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) };
+    match f.popup_copy(dst) {
+        Some(popup) => gpu.blit(&[main, popup]),
+        None => gpu.blit(&[main]),
+    }
+    .map_err(gpu_err("blit"))?;
     f.seq += 1;
-    send_frame(app, view, f, slot)
+    send_frame(link, view, f, slot)
 }
 
-fn paint_popup(gpu: &Gpu, app: &mut Option<SendRight>, view: u64, f: &mut Frames, surface: *mut c_void, w: u32, h: u32) -> Result<After, String> {
+fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, surface: *mut c_void, w: u32, h: u32) -> Result<After, PaintError> {
+    let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
     if f.popup.tex.as_ref().is_none_or(|t| (t.width() as u32, t.height() as u32) != (w, h)) {
-        f.popup.tex = Some(gpu.private(w, h).map_err(|e| format!("view {view}'s popup: {e}"))?);
+        f.popup.tex = Some(gpu.private(w, h).map_err(gpu_err("popup texture"))?);
     }
     {
         // SAFETY: CEF's surface, live for this call; `src` is dropped at the end of this block, after the blit completed.
-        let src = unsafe { gpu.wrap(surface, w, h) }.map_err(|e| format!("view {view}'s popup paint: {e}"))?;
+        let src = unsafe { gpu.wrap(surface, w, h) }.map_err(gpu_err("popup paint"))?;
         let dst = f.popup.tex.as_ref().expect("made above");
-        gpu.blit(&[Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) }]).map_err(|e| format!("view {view}'s popup: {e}"))?;
+        gpu.blit(&[Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) }]).map_err(gpu_err("popup blit"))?;
     }
     // Put it over the newest picture, into a writable slot (never the newest: slots.rs); with no picture yet, the
     // next view paint carries it.
@@ -1226,13 +1446,14 @@ fn paint_popup(gpu: &Gpu, app: &mut Option<SendRight>, view: u64, f: &mut Frames
     let Some(slot) = ring.state.claim() else { return Ok(After::Nothing) };
     let ring = f.ring.as_ref().expect("checked above");
     let dst = &ring.slots[slot as usize].tex;
-    let mut copies = Vec::with_capacity(2); // alloc: per popup frame, two entries
-    copies.push(Blit { src: &ring.slots[newest as usize].tex, from: (0, 0), size: (ring.w, ring.h), dst, to: (0, 0) });
-    copies.extend(f.popup_copy(dst));
-    gpu.blit(&copies).map_err(|e| format!("view {view}: {e}"))?;
-    drop(copies);
+    let under = Blit { src: &ring.slots[newest as usize].tex, from: (0, 0), size: (ring.w, ring.h), dst, to: (0, 0) };
+    match f.popup_copy(dst) {
+        Some(popup) => gpu.blit(&[under, popup]),
+        None => gpu.blit(&[under]),
+    }
+    .map_err(gpu_err("popup over the newest picture"))?;
     f.seq += 1;
-    send_frame(app, view, f, slot)
+    send_frame(link, view, f, slot)
 }
 
 /// Do what the ring's core asked for view `view` (outside the host's borrow).
@@ -1258,45 +1479,45 @@ pub fn repaint(view: u64) {
 
 // ---------------------------------------------------------------- the app's view state (app_link.rs)
 
-/// The app said hello with its port: it replaces any earlier one, and every watch starts over.
-pub fn app_hello(port: SendRight) -> Vec<BrowserHost> {
+/// The app said hello with its port: it replaces any earlier one, and every watch starts over. None when the host is
+/// not running.
+pub fn app_hello(port: SendRight) -> Option<Vec<BrowserHost, Al>> {
     with("the app's hello", |h| {
         h.app = Some(port);
-        let mut idle = Vec::new(); // alloc: once per app hello
-        for (v, p) in &mut h.pages {
+        let mut idle = Vec::new_in(h.alloc);
+        for (v, p) in h.pages.iter_mut() {
             if p.watched {
                 p.watched = false;
                 p.frames.ring = None;
                 idle.push(*v);
             }
         }
-        let hosts: Vec<BrowserHost> = idle.into_iter().filter_map(|v| h.browser_host(v).ok()).collect(); // alloc: once per app hello
+        let hosts = h.hosts_of(&idle);
         h.to_app(&AppDown::Hello { schema: harness_proto::SCHEMA, pid: std::process::id() });
         h.views_changed();
         hosts
     })
-    .unwrap_or_default()
 }
 
 /// Watch on or off: a new ring at the next paint.
-pub fn watch(view: u64, on: bool) -> Result<BrowserHost, String> {
+pub fn watch(view: u64, on: bool) -> Result<BrowserHost, HostError> {
     with("a watch", |h| {
-        let p = h.pages.get_mut(&view).ok_or_else(|| format!("the app watched view {view}, which does not exist"))?;
+        let p = h.pages.get_mut(&view).ok_or(HostError::NoView { view })?;
         p.watched = on;
         p.frames.ring = None;
         p.frames.reported = false;
         h.browser_host(view)
     })
-    .unwrap_or_else(|| Err(format!("watching view {view}: the host is not running")))
+    .unwrap_or(Err(HostError::NotRunning { view }))
 }
 
 /// Resize: the new size in points and scale. Answers the host and whether the scale changed.
-pub fn resize(view: u64, w: u32, hh: u32, scale: f32) -> Result<(BrowserHost, bool), String> {
+pub fn resize(view: u64, w: u32, hh: u32, scale: f32) -> Result<(BrowserHost, bool), HostError> {
     if w == 0 || hh == 0 || !(scale > 0.0) {
-        return Err(format!("the app resized view {view} to {w}x{hh} points at scale {scale}: empty"));
+        return Err(HostError::EmptyResize { view, w, h: hh, scale });
     }
     with("a resize", |h| {
-        let p = h.pages.get_mut(&view).ok_or_else(|| format!("the app resized view {view}, which does not exist"))?;
+        let p = h.pages.get_mut(&view).ok_or(HostError::NoView { view })?;
         let scaled = p.info.scale != scale;
         p.info.size = [w, hh];
         p.info.scale = scale;
@@ -1304,24 +1525,24 @@ pub fn resize(view: u64, w: u32, hh: u32, scale: f32) -> Result<(BrowserHost, bo
         h.views_changed();
         Ok((bh, scaled))
     })
-    .unwrap_or_else(|| Err(format!("resizing view {view}: the host is not running")))
+    .unwrap_or(Err(HostError::NotRunning { view }))
 }
 
 /// The app latched a slot.
-pub fn latched(view: u64, generation: u32, slot: u8) -> Result<(), String> {
+pub fn latched(view: u64, generation: u32, slot: u8) -> Result<(), HostError> {
     let after = with("a latch", |h| {
-        let p = h.pages.get_mut(&view).ok_or_else(|| format!("the app latched a slot of view {view}, which does not exist"))?;
+        let p = h.pages.get_mut(&view).ok_or(HostError::NoView { view })?;
         // With no ring (unwatched, or a new one not yet painted) the latch is about surfaces already dropped here.
         let Some(r) = p.frames.ring.as_mut() else { return Ok(After::Nothing) };
-        r.state.latched(generation, slot).map_err(|e| format!("view {view}: {e}"))
+        r.state.latched(generation, slot).map_err(|error| HostError::Latch { view, error })
     })
-    .unwrap_or_else(|| Err(format!("latching view {view}: the host is not running")))?;
+    .unwrap_or(Err(HostError::NotRunning { view }))?;
     follow(view, after);
     Ok(())
 }
 
 /// Send an error (or anything else) to the app from outside the borrow.
-pub fn tell_app(msg: AppDown) {
+pub fn tell_app(msg: AppDown<Al>) {
     with("a message to the app", |h| {
         if let AppDown::Error { req, error } = msg {
             h.app_error(req, error);
@@ -1336,6 +1557,14 @@ pub fn exists(view: u64) -> bool {
     with("a view lookup", |h| h.pages.contains_key(&view)).unwrap_or(false)
 }
 
+/// The installed extensions, read from the profile (the app's `Extensions` and `Action`).
+///
+/// # Errors
+/// The profile's extension directories or manifests could not be read, naming the path; the host is not running.
+pub fn extensions() -> Option<Result<Vec<harness_proto::browser::Extension<Al>, Al>, crate::extensions::ListError<Al, crate::disk::DiskError>>> {
+    with("listing the extensions", |h| crate::extensions::list(&mut StdDisk, &h.config.dir, h.alloc))
+}
+
 // ---------------------------------------------------------------- UI views (README.md, "UI views")
 
 /// Whether `view` is a UI view.
@@ -1344,8 +1573,8 @@ pub fn is_ui(view: u64) -> bool {
 }
 
 /// UI view `view` tried to go to `url`, which it may not: the app hears it as a link to open where it opens links.
-pub fn ui_link(view: u64, url: String) {
-    eprintln!("harness-browser: UI view {view} stays on its page; {url} goes to the app as a link");
+pub fn ui_link(view: u64, url: Text) {
+    eprintln!("harness-browser: UI view {view} stays on its page; {} goes to the app as a link", url.as_str());
     with("a UI view's link", |h| h.to_app(&AppDown::Link { view, url }));
 }
 
@@ -1356,14 +1585,14 @@ pub fn navigation_refused(view: u64, url: &str) -> bool {
     /// Why a UI view's navigation is cancelled.
     enum No {
         Early,
-        Outside,
+        Outside(Al),
     }
     let no = with("a navigation", |h| {
         let u = h.pages.get(&view)?.ui.as_ref()?;
         if !u.loaded {
             (!u.origin.admits(url)).then_some(No::Early)
         } else if !u.origin.admits(url) {
-            Some(No::Outside)
+            Some(No::Outside(h.alloc))
         } else {
             None
         }
@@ -1375,8 +1604,8 @@ pub fn navigation_refused(view: u64, url: &str) -> bool {
             eprintln!("harness-browser: UI view {view} was navigated to {url} before the host loaded its page; cancelled");
             true
         }
-        Some(No::Outside) => {
-            ui_link(view, url.to_owned());
+        Some(No::Outside(alloc)) => {
+            ui_link(view, Text::from_str_in(url, alloc));
             true
         }
     }
@@ -1386,20 +1615,20 @@ pub fn navigation_refused(view: u64, url: &str) -> bool {
 ///
 /// # Errors
 /// No such view, a view that is not a UI view, text that is not JSON, or no main frame, naming the view (and its url).
-pub fn ui_post(view: u64, msg: &str) -> Result<(Frame, String), String> {
-    let b = with("a post to a UI view", |h| {
-        let p = h.pages.get(&view).ok_or_else(|| format!("the app posted to view {view}, which does not exist"))?;
-        let ui = p.ui.as_ref().ok_or_else(|| format!("the app posted to view {view} ({}), which is not a UI view", p.info.url))?;
-        if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(msg) {
-            return Err(format!("the app posted text that is not JSON to UI view {view} ({}): {e}", ui.url));
+pub fn ui_post(view: u64, msg: &str) -> Result<(Frame, Text), HostError> {
+    let (b, url, alloc) = with("a post to a UI view", |h| {
+        let alloc = h.alloc;
+        let p = h.pages.get(&view).ok_or(HostError::NoView { view })?;
+        let ui = p.ui.as_ref().ok_or_else(|| HostError::NotUi { view, url: p.info.url.clone_in(alloc) })?;
+        if let Err(error) = blaze_json::read_in(msg.as_bytes(), JSON, alloc) {
+            return Err(HostError::PostNotJson { view, url: ui.url.clone_in(alloc), error });
         }
-        let b = p.browser.clone().ok_or_else(|| format!("UI view {view} ({}) has no browser yet", ui.url))?;
-        Ok((b, ui.url.clone()))
+        let b = p.browser.clone().ok_or(HostError::NoBrowser { view })?;
+        Ok((b, ui.url.clone_in(alloc), alloc))
     })
-    .unwrap_or_else(|| Err(format!("posting to view {view}: the host is not running")))?;
-    let (b, url) = b;
-    let f = b.main_frame().ok_or_else(|| format!("UI view {view} ({url}) has no main frame to post to"))?;
+    .unwrap_or(Err(HostError::NotRunning { view }))?;
+    let f = b.main_frame().ok_or(HostError::NoMainFrame { view, url })?;
     // JSON text is a JavaScript expression; a page with no harnessRecv yet (still loading) gets nothing, and says
     // `ready` once it has one.
-    Ok((f, format!("window.harnessRecv && window.harnessRecv({msg});")))
+    Ok((f, blaze_text::text_in(alloc, |out| out.str("window.harnessRecv && window.harnessRecv(").str(msg).str(");"))))
 }
