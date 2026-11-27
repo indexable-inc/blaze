@@ -266,21 +266,23 @@ pub fn lower(cores: &Cores) -> Result<(), PriorityError> {
 
 #[cfg(unix)]
 fn nice_at_least(nice: i32) -> Result<(), PriorityError> {
+    use blaze_sys::posix::proc;
+    // A refused read is taken as below `nice` (as libc's -1 was), so the set below decides,
+    // and its own error is the one reported.
+    #[cfg(target_os = "linux")]
+    let now = proc::getpriority(proc::PriorityOf::Process, 0).unwrap_or(-1);
     // getpriority returns -1 both for nice -1 and on error; either way the value is below
     // `nice`, so the set below decides, and its own error is the one reported.
     // SAFETY: one system call on the calling process, no memory passed.
-    let now = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    #[cfg(target_os = "macos")]
+    let now = unsafe { proc::getpriority(proc::PRIO_PROCESS, 0) };
     if now >= nice {
         return Ok(());
     }
-    // SAFETY: one system call on the calling process, no memory passed.
-    match unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } {
-        0 => Ok(()),
-        _ => Err(PriorityError {
-            call: "setpriority(PRIO_PROCESS, 0, 10)",
-            why: std::io::Error::last_os_error(),
-        }),
-    }
+    proc::set_nice(nice).map_err(|errno| PriorityError {
+        call: "setpriority(PRIO_PROCESS, 0, 10)",
+        why: std::io::Error::from_raw_os_error(i32::from(errno.raw())),
+    })
 }
 
 #[cfg(not(unix))]

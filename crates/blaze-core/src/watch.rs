@@ -1346,8 +1346,8 @@ mod tests {
     #[test]
     fn a_directory_that_cannot_be_listed_is_an_error() {
         use std::os::unix::fs::PermissionsExt as _;
-        // SAFETY: no arguments; reads the caller's effective user.
-        if unsafe { libc::geteuid() } == 0 {
+        // The caller's effective user.
+        if blaze_sys::posix::thread::geteuid() == 0 {
             eprintln!("skipped: root opens a directory of mode 000");
             return;
         }

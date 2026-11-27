@@ -415,7 +415,7 @@ fn wait_empty(events: &Path, deadline: Deadline, clock: &crate::wait::Monotonic)
         // failed wait reads them again, as a timeout does.
         let next = Deadline::after(clock.now(), Duration::from_millis(100)).min(deadline);
         let what = "a cgroup to be empty (cgroup.events)";
-        if crate::wait::pollable(what, file.as_raw_fd(), libc::POLLPRI, Some(next), clock).is_err()
+        if crate::wait::pollable(what, file.as_raw_fd(), blaze_sys::linux::PollEvents::PRI.bits(), Some(next), clock).is_err()
             && deadline.passed(clock.now())
         {
             return;
@@ -571,7 +571,7 @@ fn ready(own: &Path) -> io::Result<()> {
         write(&leaf.join("cgroup.procs"), std::process::id().to_string().as_bytes())?;
     }
     write(&subtree, b"+memory").map_err(|error| match error.raw_os_error() {
-        Some(libc::EBUSY) => {
+        Some(code) if code == i32::from(blaze_sys::Errno::Busy.raw()) => {
             let others = read(&own.join("cgroup.procs")).unwrap_or_default();
             io::Error::new(
                 io::ErrorKind::ResourceBusy,
@@ -881,7 +881,7 @@ mod tests {
         assert!(within.peak_memory > 0);
 
         let past = run(sh("x=$(head -c 200000000 /dev/zero | tr '\\0' a); echo ${#x}", 32 << 20));
-        assert_eq!(past.signal, Some(libc::SIGKILL), "{past:?}");
+        assert_eq!(past.signal, Some(blaze_sys::posix::signal::SIGKILL), "{past:?}");
         assert!(past.stdout.is_empty(), "{past:?}");
     }
 }

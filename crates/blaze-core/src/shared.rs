@@ -172,21 +172,20 @@ fn create(path: &Path, initial: &[u64], len: usize) -> io::Result<()> {
 fn map(file: &File, len: usize) -> io::Result<NonNull<AtomicU64>> {
     use std::os::fd::AsRawFd as _;
     // SAFETY: a new shared mapping of the whole file, readable and writable; the kernel picks
-    // the address. The descriptor may close after: the mapping holds the file.
+    // the address (no `FIXED`, so nothing is replaced). The descriptor may close after: the
+    // mapping holds the file.
     let at = unsafe {
-        libc::mmap(
-            core::ptr::null_mut(),
+        blaze_sys::posix::io::mmap(
+            None,
             len * WORD,
-            (Prot::READ | Prot::WRITE).bits() as core::ffi::c_int,
-            MapFlags::SHARED.bits() as core::ffi::c_int,
-            file.as_raw_fd(),
+            Prot::READ | Prot::WRITE,
+            MapFlags::SHARED,
+            Some(blaze_sys::Fd::new(file.as_raw_fd())),
             0,
         )
-    };
-    if at == libc::MAP_FAILED {
-        return Err(io::Error::last_os_error());
     }
-    NonNull::new(at.cast()).ok_or_else(|| io::Error::other("mmap returned the null address"))
+    .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    Ok(at.cast())
 }
 
 // --- Errors ----------------------------------------------------------------------------------

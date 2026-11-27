@@ -66,25 +66,20 @@ pub(crate) fn parse_uuid(source: &'static str, text: &[u8]) -> Result<Boot, NoBo
 
 /// The running machine's boot, read once by a native driver as it is made.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "one sysctlbyname call into a buffer of its stated length")]
 pub(crate) fn system() -> Result<Boot, NoBoot> {
+    use blaze_sys::{Errno, posix::thread::sysctl_bytes};
     const SOURCE: &str = "sysctl kern.bootsessionuuid";
-    let mut buf = [0u8; 64];
-    let mut len = buf.len();
-    // SAFETY: the name is NUL-terminated; `buf` is writable for `len` bytes, and the kernel
-    // writes at most `len` and sets `len` to what it wrote; no new value is given.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.bootsessionuuid".as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            core::ptr::null_mut(),
-            0,
-        )
+    let refused = |errno: Errno| NoBoot {
+        source: SOURCE,
+        why: std::io::Error::from_raw_os_error(i32::from(errno.raw())).to_string(),
     };
-    if rc != 0 {
-        return Err(NoBoot { source: SOURCE, why: std::io::Error::last_os_error().to_string() });
-    }
+    let mut buf = [0u8; 64];
+    let len = match sysctl_bytes(c"kern.bootsessionuuid", &mut buf) {
+        Ok(Some(len)) => len,
+        // No such name on this macOS: the `ENOENT` the call answered.
+        Ok(None) => return Err(refused(Errno::NoEnt)),
+        Err(errno) => return Err(refused(errno)),
+    };
     parse_uuid(SOURCE, &buf[..len.min(buf.len())])
 }
 
