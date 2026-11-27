@@ -1,5 +1,6 @@
 //! [`Writes`]: the chainable writers, on every [`Put`].
 
+use crate::debug::{DebugList, DebugMap, DebugStruct, DebugTuple};
 use crate::float::Float;
 use crate::int::{Digits, Integer, decimal, nibbles, radix_pow2_into, table};
 use crate::put::{Count, Put};
@@ -194,6 +195,67 @@ pub trait Writes: Put {
     fn debug<T: ?Sized>(&mut self, x: &T) -> &mut Self {
         let mut sink: &mut Self = self;
         crate::debug::debug(x, &mut sink);
+        self
+    }
+
+    /// `x` in `{:#?}`'s layout: [`Writes::debug`]'s form with each field, entry and element
+    /// on its own line, indented four spaces a level and ended by `,`, and an address with
+    /// every hex digit; byte for byte `core`'s pretty form (the shapes are listed in the crate's
+    /// tests, each against `format!("{:#?}")`).
+    #[inline]
+    fn debug_pretty<T: ?Sized>(&mut self, x: &T) -> &mut Self {
+        let mut sink: &mut Self = self;
+        crate::debug::debug(x, &mut crate::debug::Pretty { inner: &mut sink });
+        self
+    }
+
+    /// `Name { a: 1, b: 2 }` (pretty in a pretty sink), the fields from `build`:
+    /// `out.debug_struct("Pair", |s| s.field("a", &self.a).field("b", &self.b))`, in place of
+    /// `f.debug_struct(..)..finish()`; `.non_exhaustive()` for `finish_non_exhaustive`.
+    #[inline]
+    fn debug_struct(
+        &mut self,
+        name: &str,
+        build: impl for<'b, 'o> FnOnce(&'b mut DebugStruct<'o>) -> &'b mut DebugStruct<'o>,
+    ) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugStruct::new(&mut sink, name)).finish();
+        self
+    }
+
+    /// `Name(1, 2)`, the fields from `build`: `out.debug_tuple("Id", |t| t.field(&self.0))`.
+    #[inline]
+    fn debug_tuple(
+        &mut self,
+        name: &str,
+        build: impl for<'b, 'o> FnOnce(&'b mut DebugTuple<'o>) -> &'b mut DebugTuple<'o>,
+    ) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugTuple::new(&mut sink, name)).finish();
+        self
+    }
+
+    /// `[a, b]`, the entries from `build`: `out.debug_list(|l| l.entries(self.iter()))`.
+    #[inline]
+    fn debug_list(&mut self, build: impl for<'b, 'o> FnOnce(&'b mut DebugList<'o>) -> &'b mut DebugList<'o>) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugList::new(&mut sink, b'[', b']')).finish();
+        self
+    }
+
+    /// `{a, b}`, the entries from `build`: `out.debug_set(|s| s.entry(&a).entry(&b))`.
+    #[inline]
+    fn debug_set(&mut self, build: impl for<'b, 'o> FnOnce(&'b mut DebugList<'o>) -> &'b mut DebugList<'o>) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugList::new(&mut sink, b'{', b'}')).finish();
+        self
+    }
+
+    /// `{k: v, k: v}`, the entries from `build`: `out.debug_map(|m| m.entries(self.iter()))`.
+    #[inline]
+    fn debug_map(&mut self, build: impl for<'b, 'o> FnOnce(&'b mut DebugMap<'o>) -> &'b mut DebugMap<'o>) -> &mut Self {
+        let mut sink: &mut Self = self;
+        build(&mut DebugMap::new(&mut sink)).finish();
         self
     }
 

@@ -673,16 +673,17 @@ enum Shape {
 }
 
 /// An enum's own form, as every enum but `Option` and `Result` needs one (the debug module
-/// says why); its fields go through the reflected walk.
+/// says why), written with the builders, so it is plain or pretty as the sink is; its fields go
+/// through the reflected walk.
 impl crate::DebugForm for Shape {
     fn debug_form(&self, out: &mut dyn Put) {
         match self {
             Shape::Empty => _ = out.str("Empty"),
-            Shape::Dot(p) => _ = out.str("Dot(").debug(p).byte(b')'),
+            Shape::Dot(p) => _ = out.debug_tuple("Dot", |t| t.field(p)),
             Shape::Line { from, to, label } => {
-                _ = out.str("Line { from: ").debug(from).str(", to: ").debug(to).str(", label: ").debug(label).str(" }");
+                _ = out.debug_struct("Line", |s| s.field("from", from).field("to", to).field("label", label));
             }
-            Shape::Many(a, b, c) => _ = out.str("Many(").debug(a).str(", ").debug(b).str(", ").debug(c).byte(b')'),
+            Shape::Many(a, b, c) => _ = out.debug_tuple("Many", |t| t.field(a).field(b).field(c)),
         }
     }
 }
@@ -741,10 +742,16 @@ fn debug_oracle<T: core::fmt::Debug>(x: &T) -> Result<(), Broken<TextBroken>> {
     debug_oracle_planted(x, NoPlant)
 }
 
-/// The debug form against `{:?}`; the walk takes `plant` ([`NoPlant`] for the clean run).
-fn debug_oracle_planted<T: core::fmt::Debug>(x: &T, plant: impl Planted<TextPlant>) -> Result<(), Broken<TextBroken>> {
+/// The debug form against `{:?}`, and the pretty form against `{:#?}`; the walk takes `plant`
+/// ([`NoPlant`] for the clean run).
+fn debug_oracle_planted<T: core::fmt::Debug>(x: &T, plant: impl Planted<TextPlant> + Copy) -> Result<(), Broken<TextBroken>> {
     let ours = text(|o| crate::debug::debug_planted(x, o, plant));
     let core = format!("{x:?}");
+    if ours != core {
+        return Err(Broken::Oracle(TextBroken::Debug { ours, core }));
+    }
+    let ours = text(|o| crate::debug::debug_planted(x, &mut crate::debug::Pretty { inner: o }, plant));
+    let core = format!("{x:#?}");
     match ours == core {
         true => Ok(()),
         false => Err(Broken::Oracle(TextBroken::Debug { ours, core })),
@@ -876,6 +883,123 @@ fn debug_form_takes_a_types_own_and_owned_collections() {
     assert_eq!(text(|o| _ = o.debug("str")), "\"str\"");
     assert_eq!(text(|o| _ = o.debug(&[1u8, 2][..])), "[1, 2]");
     assert_eq!(text(|o| _ = o.show(&crate::Dbg(&Some(1.0f64)))), "Some(1.0)");
+    // The owned collections' pretty forms, against the same values in std's.
+    let std_v = [Reading { at: 1 }, Reading { at: 2 }];
+    assert_eq!(text(|o| _ = o.debug_pretty(&v)), format!("{std_v:#?}"));
+    assert_eq!(text(|o| _ = o.debug_pretty(&Some(Celsius(-1.0)))), "Some(\n    -1 °C,\n)");
+}
+
+/// One case per layout, written by `core`'s builders (`fmt::Debug`) and by blaze-text's
+/// ([`crate::DebugForm`]), so the oracle compares the two, plain and pretty.
+struct Built(u8);
+
+/// How many cases [`Built`] has.
+const BUILT: u8 = 19;
+
+impl fmt::Debug for Built {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let p = Point { x: 1, y: -2.5 };
+        match self.0 {
+            0 => f.debug_struct("S").finish(),
+            1 => f.debug_struct("S").finish_non_exhaustive(),
+            2 => f.debug_struct("S").field("a", &1u8).finish(),
+            3 => f.debug_struct("S").field("a", &1u8).field("p", &p).finish_non_exhaustive(),
+            4 => f.debug_tuple("T").finish(),
+            5 => f.debug_tuple("T").finish_non_exhaustive(),
+            6 => f.debug_tuple("").field(&p).finish(),
+            7 => f.debug_tuple("T").field(&1u8).field(&"x").finish_non_exhaustive(),
+            8 => f.debug_list().finish(),
+            9 => f.debug_list().finish_non_exhaustive(),
+            10 => f.debug_list().entries([p, p].iter()).finish(),
+            11 => f.debug_list().entry(&1u8).finish_non_exhaustive(),
+            12 => f.debug_set().finish_non_exhaustive(),
+            13 => f.debug_set().entries([1u8, 2].iter()).finish(),
+            14 => f.debug_map().finish(),
+            15 => f.debug_map().entry(&p, &[p]).entry(&"k", &None::<u8>).finish(),
+            16 => f.debug_map().entry(&1u8, &2u8).finish_non_exhaustive(),
+            17 => f.debug_map().finish_non_exhaustive(),
+            _ => f.debug_struct("Nest").field("map", &Built(15)).field("list", &Built(10)).field("etc", &Built(3)).finish(),
+        }
+    }
+}
+
+impl crate::DebugForm for Built {
+    fn debug_form(&self, out: &mut dyn Put) {
+        let p = Point { x: 1, y: -2.5 };
+        match self.0 {
+            0 => _ = out.debug_struct("S", |s| s),
+            1 => _ = out.debug_struct("S", |s| s.non_exhaustive()),
+            2 => _ = out.debug_struct("S", |s| s.field("a", &1u8)),
+            3 => _ = out.debug_struct("S", |s| s.field("a", &1u8).field("p", &p).non_exhaustive()),
+            4 => _ = out.debug_tuple("T", |t| t),
+            5 => _ = out.debug_tuple("T", |t| t.non_exhaustive()),
+            6 => _ = out.debug_tuple("", |t| t.field(&p)),
+            7 => _ = out.debug_tuple("T", |t| t.field(&1u8).field("x").non_exhaustive()),
+            8 => _ = out.debug_list(|l| l),
+            9 => _ = out.debug_list(|l| l.non_exhaustive()),
+            10 => _ = out.debug_list(|l| l.entries([p, p].iter())),
+            11 => _ = out.debug_list(|l| l.entry(&1u8).non_exhaustive()),
+            12 => _ = out.debug_set(|s| s.non_exhaustive()),
+            13 => _ = out.debug_set(|s| s.entries([1u8, 2].iter())),
+            14 => _ = out.debug_map(|m| m),
+            15 => _ = out.debug_map(|m| m.entry(&p, &[p]).entry("k", &None::<u8>)),
+            16 => _ = out.debug_map(|m| m.entry(&1u8, &2u8).non_exhaustive()),
+            17 => _ = out.debug_map(|m| m.non_exhaustive()),
+            _ => _ = out.debug_struct("Nest", |s| s.field("map", &Built(15)).field("list", &Built(10)).field("etc", &Built(3))),
+        }
+    }
+}
+
+#[test]
+fn builders_match_core_builders_plain_and_pretty() {
+    for case in 0..BUILT {
+        debug_oracle(&Built(case)).unwrap_or_else(|broke| panic!("case {case}: {broke:?}"));
+    }
+    // Inside a tuple, an option, a list: the builders' forms nest and indent as `core`'s.
+    debug_oracle(&(Built(18), Some(Built(3)), [Built(7), Built(12)])).unwrap_or_else(|broke| panic!("{broke:?}"));
+}
+
+#[test]
+fn pretty_debug_matches_core_on_every_shape() {
+    // Structs, tuple structs, a unit struct, tuples (one field, several, `()`), `Option` and
+    // `Result`, enums by their own form through the builders, arrays and slices (empty too),
+    // strings and characters, nested: `debug_oracle` holds `{:?}` and `{:#?}` for each.
+    for shape in &SHAPES {
+        debug_oracle(shape).unwrap_or_else(|broke| panic!("{broke:?}"));
+    }
+    debug_oracle(&Generic { inner: (Pair(1, "x"), Unit, [Some(-1i8), None]) }).unwrap_or_else(|broke| panic!("{broke:?}"));
+    // Addresses: `{:#?}` writes every hex digit, as `{:#p}` does.
+    let v = 7u32;
+    debug_oracle(&core::ptr::from_ref(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&core::ptr::null::<u8>()).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&core::ptr::NonNull::from_ref(&v)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&(3..7, 1u8..=2)).unwrap_or_else(|broke| panic!("{broke:?}"));
+    // `{:#?}` of a `Debug` bridged through `Shown`: the forms inside are pretty, and a width
+    // still pads the whole.
+    let p = Point { x: 4, y: 0.25 };
+    let bridged = Shown(crate::show_with(|o| _ = o.debug(&p)));
+    assert_eq!(format!("{bridged:#?}"), format!("{p:#?}"));
+    assert_eq!(format!("{bridged:?}"), format!("{p:?}"));
+    assert_eq!(format!("{bridged:>40?}"), format!("{:>40}", format!("{p:?}")));
+}
+
+/// A type borrowing from a local: reflection asks no `'static` of what it reads.
+#[derive(Debug)]
+struct Borrowed<'a> {
+    name: &'a str,
+    count: &'a u32,
+    parts: &'a [&'a str],
+}
+
+#[test]
+fn debug_reads_a_type_that_borrows_from_a_local() {
+    let name = StdString::from("local \"name\"");
+    let count = 3u32;
+    let second = StdString::from("b\n");
+    let parts = ["a", second.as_str()];
+    let b = Borrowed { name: name.as_str(), count: &count, parts: &parts };
+    debug_oracle(&b).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&Some(&b)).unwrap_or_else(|broke| panic!("{broke:?}"));
 }
 
 // One expression per format site: `text_in`, `text_exact_in`, `show_with`.

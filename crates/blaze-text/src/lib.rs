@@ -17,7 +17,7 @@
 //! | [`Show`] | a type's human form, in place of `Display` for blaze's own types; [`Fixed`], [`Hex`], [`HexUpper`], [`Bin`], [`Oct`], [`Nanos`], [`Bytes`], [`Quoted`] make a writer's form a value, for columns |
 //! | [`Parse<'a>`] | a value and the rest of the text, the value free to borrow from it; combinators in [`parse`] |
 //! | [`adapt`] | the one module that names `core::fmt`: [`Shown`] makes a `Show` a `Display`; [`PutDisplay::put_display`] writes a foreign `Display` through `fmt`, named so its cost shows |
-//! | [`Writes::debug`], [`Dbg`], [`DebugForm`] | `{:?}` for any type, read by compile-time reflection, with no derive and no bound; a type supplies its own form by `DebugForm` |
+//! | [`Writes::debug`], [`Dbg`], [`DebugForm`] | `{:?}` for any type, read by compile-time reflection, with no derive and no bound; a type supplies its own form by `DebugForm`, written with [`DebugStruct`], [`DebugTuple`], [`DebugList`], [`DebugMap`]; [`Writes::debug_pretty`] is `{:#?}` |
 //! | [`show_with`] | a `Show` from a writing closure, for what was `format_args!` |
 //! | [`text_in`], [`text_exact_in`] | a string in an allocator from one chain; the exact form counts first and allocates once |
 //!
@@ -37,6 +37,12 @@
 //! | `{x:^8}` | `.center(&x, 8)` (an odd space after) |
 //! | `{x:8x}`, `{x:8X}`, `{x:<8b}`, `{x:^8o}` | `.right(&Hex(x), 8)`, `.right(&HexUpper(x), 8)`, `.left(&Bin(x), 8)`, `.center(&Oct(x), 8)` |
 //! | `{p:p}` of a thin pointer or a reference | `.pointer(p)` |
+//! | `{x:#?}` | `.debug_pretty(&x)`: `core`'s multi-line form, byte for byte |
+//! | `f.debug_struct("P").field("a", &a).finish()` | `out.debug_struct("P", \|s\| s.field("a", &a))`; `.finish_non_exhaustive()` is `.non_exhaustive()` in the closure |
+//! | `f.debug_tuple("P").field(&a).finish()` | `out.debug_tuple("P", \|t\| t.field(&a))` |
+//! | `f.debug_list().entries(it).finish()`, `debug_set` | `out.debug_list(\|l\| l.entries(it))`, `out.debug_set(..)` |
+//! | `f.debug_map().entries(it).finish()` | `out.debug_map(\|m\| m.entries(it))` |
+//! | `{:?}` of a type borrowing (`struct S<'a> { name: &'a str }`) | `.debug(&s)`: reflection asks no `'static` |
 //! | `println!(..)` | bstd's `out.line_with(cx, \|o\| o.str(..))?` |
 //!
 //! # An error type: `impl Show`, and `Shown` at the border
@@ -191,7 +197,7 @@ mod tests;
 
 pub use adapt::{PutDisplay, Shown};
 pub use plant::TextPlant;
-pub use debug::DebugForm;
+pub use debug::{DebugForm, DebugList, DebugMap, DebugStruct, DebugTuple};
 pub use float::Float;
 pub use int::Integer;
 pub use parse::{IntSyntax, Parse, ParseError, Unquoted, parse_all, parse_int, parse_quoted_in};

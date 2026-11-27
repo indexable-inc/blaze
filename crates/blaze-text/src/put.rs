@@ -33,9 +33,23 @@ pub trait Put {
     fn reserve(&mut self, additional: usize) {
         let _ = additional;
     }
+
+    /// Whether debug forms written here take `{:#?}`'s multi-line layout: false for a plain
+    /// sink, true inside [`crate::Writes::debug_pretty`] and a `{:#?}` bridge, and inside each
+    /// field of a pretty form (where the sink also indents). As `Formatter::alternate` reaches
+    /// every nested `Debug`, this reaches every nested [`crate::Writes::debug`].
+    #[inline]
+    fn pretty(&self) -> bool {
+        false
+    }
 }
 
 impl<P: Put + ?Sized> Put for &mut P {
+    #[inline]
+    fn pretty(&self) -> bool {
+        (**self).pretty()
+    }
+
     #[inline]
     fn put_str(&mut self, text: &str) {
         (**self).put_str(text);
