@@ -976,11 +976,14 @@ fn run_git_status<'a>(
             bgit_dir.as_deref(),
             opts,
             alloc,
-        )
+        )?
     {
         return Ok((cached, StatusTiming::default()));
     }
-    let scan_start_gen = worktree.as_deref().and_then(crate::fsmonitor::begin_full_scan);
+    let scan_start_gen = match worktree.as_deref() {
+        Some(wt) => crate::fsmonitor::begin_full_scan(wt)?,
+        None => None,
+    };
 
     let worktree_io = match &worktree {
         Some(wt) => Some(blaze_core::native(wt, default_io_threads())?),
@@ -1022,7 +1025,7 @@ fn run_git_status<'a>(
                         opts,
                         &status,
                         scan_start_gen,
-                    );
+                    )?;
                 }
                 return Ok((status, timing));
             }

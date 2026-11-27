@@ -113,12 +113,15 @@ pub struct DiffStatEntry {
 
 /// Starts or refreshes an in-process FSEvents / kernel journal dirty-path monitor for the repo
 /// containing `cwd`. Safe to call repeatedly (O(1) once started); accelerates subsequent in-process
-/// `bgit status` and `bgit diff` calls to O(dirty).
-pub fn ensure_fsmonitor_watching(cwd: &Path) -> bool {
+/// `bgit status` and `bgit diff` calls to O(dirty). `Ok(false)` when `cwd` is in no repository;
+/// a monitor that cannot be started is an error.
+#[must_use = "a monitor that failed to start is an error the caller must report"]
+pub fn ensure_fsmonitor_watching(cwd: &Path) -> io::Result<bool> {
     let Some(root) = find_repo_root(cwd) else {
-        return false;
+        return Ok(false);
     };
-    fsmonitor::ensure_watching(&root)
+    fsmonitor::ensure_watching(&root)?;
+    Ok(true)
 }
 
 /// Explicit output writers so `libbgit` never hardcodes process-global stdout/stderr.
@@ -397,7 +400,7 @@ pub fn query_status<'a>(
     opts: blaze_git::StatusOpts,
     alloc: Alloc<'a>,
 ) -> io::Result<blaze_git::PromptStatus<'a>> {
-    ensure_fsmonitor_watching(cwd);
+    ensure_fsmonitor_watching(cwd)?;
     status_driver::run_status(cwd, opts, alloc).map(|(status, _timing)| status)
 }
 

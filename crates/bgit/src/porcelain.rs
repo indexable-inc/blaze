@@ -1054,7 +1054,7 @@ pub(crate) fn cmd_diff<'a>(
     // (0 index parsing when clean!); otherwise runs parallel stat-cache check across cores.
     if revs.is_empty() && !staged {
         let dirty: Vec<(WritableIndexEntry, Option<Vec<u8>>)> =
-            match crate::fsmonitor::try_diff_candidates(&repo_root, alloc) {
+            match crate::fsmonitor::try_diff_candidates(&repo_root, alloc)? {
                 Some(crate::fsmonitor::DiffFastPath::Clean) => Vec::new(),
                 Some(crate::fsmonitor::DiffFastPath::Candidates(cands)) => {
                     let mut all_dirty_paths = BTreeSet::new();
@@ -1067,17 +1067,17 @@ pub(crate) fn cmd_diff<'a>(
                             }
                         }
                     }
-                    crate::fsmonitor::update_diff_known_dirty(&repo_root, all_dirty_paths);
+                    crate::fsmonitor::update_diff_known_dirty(&repo_root, all_dirty_paths)?;
                     out
                 }
                 None => {
-                    let scan_gen = crate::fsmonitor::begin_full_scan(&repo_root);
+                    let scan_gen = crate::fsmonitor::begin_full_scan(&repo_root)?;
                     let idx = load_index(&repo_root, alloc)?;
-                    let all_dirty = if filters.is_empty() || crate::fsmonitor::is_watching(&repo_root) {
+                    let all_dirty = if filters.is_empty() || crate::fsmonitor::is_watching(&repo_root)? {
                         let d = collect_dirty_worktree_entries(&repo_root, &idx, &[]);
                         let dirty_names: BTreeSet<String> =
                             d.iter().map(|(e, _)| e.path.clone()).collect();
-                        crate::fsmonitor::record_diff_baseline(&repo_root, dirty_names, scan_gen);
+                        crate::fsmonitor::record_diff_baseline(&repo_root, dirty_names, scan_gen)?;
                         d.into_iter()
                             .filter(|(e, _)| path_matches_filters(&e.path, &filters))
                             .map(|(e, b)| (e.clone(), b))
@@ -2766,7 +2766,7 @@ pub(crate) fn query_diff_stat_in_repo<'a>(
     let mut rows = Vec::new();
     if !staged {
         let dirty: Vec<(WritableIndexEntry, Option<Vec<u8>>)> =
-            match crate::fsmonitor::try_diff_candidates(repo_root, alloc) {
+            match crate::fsmonitor::try_diff_candidates(repo_root, alloc)? {
                 Some(crate::fsmonitor::DiffFastPath::Clean) => Vec::new(),
                 Some(crate::fsmonitor::DiffFastPath::Candidates(cands)) => {
                     let mut all_dirty_paths = BTreeSet::new();
@@ -2777,16 +2777,16 @@ pub(crate) fn query_diff_stat_in_repo<'a>(
                             out.push((e, d));
                         }
                     }
-                    crate::fsmonitor::update_diff_known_dirty(repo_root, all_dirty_paths);
+                    crate::fsmonitor::update_diff_known_dirty(repo_root, all_dirty_paths)?;
                     out
                 }
                 None => {
-                    let scan_gen = crate::fsmonitor::begin_full_scan(repo_root);
+                    let scan_gen = crate::fsmonitor::begin_full_scan(repo_root)?;
                     let idx = load_index(repo_root, alloc)?;
                     let d = collect_dirty_worktree_entries(repo_root, &idx, &[]);
                     let dirty_names: BTreeSet<String> =
                         d.iter().map(|(e, _)| e.path.clone()).collect();
-                    crate::fsmonitor::record_diff_baseline(repo_root, dirty_names, scan_gen);
+                    crate::fsmonitor::record_diff_baseline(repo_root, dirty_names, scan_gen)?;
                     d.into_iter().map(|(e, b)| (e.clone(), b)).collect()
                 }
             };
