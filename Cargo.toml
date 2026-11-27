@@ -188,7 +188,6 @@ std-allow-rust = [
     "blaze-record",
     "blaze-remote",
     "blaze-report",
-    "blaze-resolve",
     "blaze-rng",
     "blaze-roots",
     "blaze-run",
@@ -207,7 +206,6 @@ std-allow-rust = [
     "blaze-sniff",
     "blaze-solve",
     "blaze-sort",
-    "blaze-source",
     "blaze-spawn",
     "blaze-spin",
     "blaze-sql",
@@ -549,8 +547,6 @@ blaze-pbr = { path = "crates/blaze-pbr" }
 blaze-pins = { path = "crates/blaze-pins" }
 blaze-new = { path = "crates/blaze-new" }
 blaze-producers = { path = "crates/blaze-producers" }
-blaze-resolve = { path = "crates/blaze-resolve" }
-blaze-source = { path = "crates/blaze-source" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" } # Features and cfgs per crate by cargo's rules, sans-IO: the unit graph of the new layer.
 blaze-units = { path = "crates/blaze-units" }
 blaze-facts = { path = "crates/blaze-facts" }
@@ -830,7 +826,6 @@ serde_json = "1.0.154"
 sonic-rs = { version = "0.5", default-features = false }
 rustc-literal-escaper = "0.0.8"
 toml = "1.1.8"
-url = "2.5.8"
 hashbrown = { version = "0.17.1", features = [
     "inline-more",
     "nightly",
@@ -864,8 +859,6 @@ fst = { version = "0.4.7", default-features = false }
 http = "1.5.0"
 # blaze-http's parsing of an answer's head.
 httparse = "1.10.1"
-# The persistent maps of blaze-resolve: im-rc's maintained fork (im-rc has had no release since 2021).
-imbl = "7.0.2"
 inkwell = { version = "0.11.0", default-features = false }
 # The assembler of a blaze without LLVM (the seed): hir-ty-codegen's `asm/rsasm.rs`.
 rsasm = { version = "=0.1.3", default-features = false, features = ["x86", "aarch64"] }
