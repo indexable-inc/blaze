@@ -288,6 +288,10 @@ pub enum Held {
     /// where it is in the root, not by the path the call wrote; a proc macro's read is its
     /// sandbox's): the expansion is not known unchanged, and is not kept ([`Reads::askable`]).
     NotAskable { read: usize, kind: ReadKind },
+    /// The read at `read` holds a subject that does not read back (a cfg predicate's text
+    /// that does not lex): the reads are broken, which is not the world having moved and not
+    /// a read that cannot be asked; its holder reports it (rule 3).
+    Unreadable { read: usize },
 }
 
 impl Reads<'_> {
@@ -313,7 +317,7 @@ impl Reads<'_> {
                 ReadKind::Env => ReadAnswer::of_env(cx.env(subject)?),
                 ReadKind::Cfg => match lex(subject, edition, alloc) {
                     Ok(predicate) => ReadAnswer::Bool(cx.cfg(&predicate)?),
-                    Err(_) => return Ok(Held::NotAskable { read, kind: it.kind }),
+                    Err(_) => return Ok(Held::Unreadable { read }),
                 },
                 ReadKind::Line => place(PlaceOf::Line)?,
                 ReadKind::Column => place(PlaceOf::Column)?,
@@ -690,3 +694,26 @@ unsafe impl Portable for Diagnostic {}
 // SAFETY: every field is `Portable`: a token stream, columns of the types above, UTF-8
 // bytes and an index. No span, interned symbol or arena pointer is in it.
 unsafe impl Portable for Expansion<'_> {}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::{Held, ReadAnswer, ReadKind, Reads};
+    use crate::Edition;
+    use crate::extent_tests::NoCx;
+
+    /// A cfg read whose recorded predicate does not lex is `Unreadable` (the reads are broken),
+    /// never `NotAskable` (a read that cannot be asked, which a holder answers by expanding
+    /// again). The control: the same read with a predicate that lexes is asked (NoCx answers
+    /// `false`, so the `true` it recorded has moved).
+    #[test]
+    fn a_cfg_read_that_does_not_lex_is_unreadable_not_unaskable() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let held = |predicate: &str| {
+            let mut reads = Reads::new_in(alloc);
+            reads.push(ReadKind::Cfg, predicate, ReadAnswer::Bool(true)).expect("fits");
+            reads.hold(&NoCx, Edition::E2021, alloc).expect("the host answers")
+        };
+        assert_eq!(held("\"unterminated"), Held::Unreadable { read: 0 });
+        assert_eq!(held("unix"), Held::Moved { read: 0 });
+    }
+}
