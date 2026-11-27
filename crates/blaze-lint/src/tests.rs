@@ -834,6 +834,50 @@ fn sans_io_core() {
     assert_ne!(CORE.key(), FILE.key());
 }
 
+/// An entry of a `use` group takes the whole tree's head (engine.rs `Pass::use_group_root`, the
+/// one resolver `ambient` uses too): `core::{.., net::X}` is `core::net`, never std's.
+/// Expected: "test tests::sans_io_use_groups ... ok".
+#[test]
+fn sans_io_use_groups() {
+    let only = RuleSet::only(&[Rule::SansIoCore]);
+    let core = |text| found(&only, text, CORE);
+    let none = StdVec::<(&str, &str)>::new();
+    // Rooted in `core`, at any depth: no finding.
+    assert_eq!(core("use core::{fmt, net::IpAddr};"), none);
+    assert_eq!(core("use core::{alloc::Layout, net::{IpAddr, SocketAddr}};"), none);
+    assert_eq!(core("use ::core::{fmt, net::SocketAddr};"), none);
+    // blaze-http's three shapes before f06d85a56f and 7cc34f9169, in a `#![blaze::sans_io]` file.
+    assert_eq!(core("#![no_std]\n#![blaze::sans_io]\nuse core::{fmt, net::IpAddr};\n"), none);
+    assert_eq!(core("use core::{fmt, net::SocketAddr, time::Duration};"), none);
+    assert_eq!(core("use core::{\n    fmt::{self, Write as _},\n    net::SocketAddr,\n    time::Duration,\n};"), none);
+    // Rooted in `std`: each IO module entry is std's, with or without a path after it.
+    assert_eq!(core("use std::{fs, net::TcpStream};"), [("io", "fs"), ("io", "net"), ("io", "TcpStream")]);
+    assert_eq!(core("use ::std::{fmt, io::Read};"), [("io", "io")]);
+    assert_eq!(core("use std::{self, io::{self, Read}};"), [("io", "io")]);
+    assert_eq!(core("use std::{fmt::{self, Write}, os::{fd::RawFd}};"), [("io", "os")]);
+    // An unprefixed group's entry is a root itself: `std::net` there is still std's.
+    assert_eq!(core("use {core::fmt, std::net::UdpSocket};"), [("io", "net"), ("io", "UdpSocket")]);
+    // A bare head after `,` or `{` outside a `use` is still a head.
+    assert_eq!(core("fn f() { g(a, net::connect(b)); }"), [("io", "net")]);
+    assert_eq!(core("fn f() { net::connect(b) }"), [("io", "net")]);
+}
+
+/// A bare head whose `use` roots it in `core` or `alloc` is that crate's module, not std's IO:
+/// the engine has no import table, so this reads the file fact `OwnHeads::read` (marks.rs).
+/// Expected: "test tests::sans_io_core_rooted_bare_heads ... ok".
+#[test]
+fn sans_io_core_rooted_bare_heads() {
+    let only = RuleSet::only(&[Rule::SansIoCore]);
+    let in_file = |text: &'static str| found(&only, text, CORE.with_file_facts(OwnHeads::read(text), 0));
+    let none = StdVec::<(&str, &str)>::new();
+    assert_eq!(in_file("use core::net;\nfn f() { let a = net::IpAddr::V4(x); }"), none);
+    assert_eq!(in_file("use core::{fmt, net};\nfn f() { let a = net::Ipv4Addr::LOCALHOST; }"), none);
+    // From std, by a group too: reported at the import and at the head.
+    assert_eq!(in_file("use std::net;\nfn f() { net::lookup(a); }"), [("io", "net"), ("io", "net")]);
+    assert_eq!(in_file("use std::{fmt, net};\nfn f() { net::lookup(a); }"), [("io", "net"), ("io", "net")]);
+    assert_eq!(OwnHeads::read("use core::net;\nuse ::core::{fmt, io};\nuse std::fs;\n").0, 0b1010);
+}
+
 #[test]
 fn root_marks_and_lint_names() {
     let text = "//! A core.\n#![no_std]\n#![blaze::sans_io]\n// a comment between\n#![deny(blaze::std_use, blaze::process_static, unused, reason = \"C7\")]\n#![forbid(blaze::implicit_allocator)]\n\nuse a::b;\n#![blaze::driver]\n";

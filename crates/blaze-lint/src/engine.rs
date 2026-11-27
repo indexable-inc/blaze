@@ -2331,14 +2331,35 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             )
     }
 
-    /// True when token `i` sits at the start of an entry inside a grouped `use` tree whose
-    /// enclosing `{` follows `<segment>::` (e.g. `use core::{alloc::Allocator, fmt};` or
-    /// `use core::{fmt::{self, Display}, alloc::{Allocator, Layout}};`), so `i` is a nested path
-    /// segment rather than a root crate. `use {alloc::vec::Vec};` and `use ::{alloc::vec::Vec};`
-    /// have no path segment before `{` and return `false`.
-    fn in_prefixed_use_group(&self, i: usize) -> bool {
-        if !matches!(self.back(i, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b',')) {
-            return false;
+    /// The one resolver of a grouped `use` tree's head, for every lint that asks (`ambient`'s
+    /// `std`/`alloc` heads, `sans-io-core`'s IO modules): when token `i` starts an entry of a
+    /// braced group whose `{` follows `<segment>::`, the token of the whole tree's first segment,
+    /// at any depth. `net` in `use core::{fmt, net::IpAddr};` and `alloc` in
+    /// `use core::{fmt::{self, Display}, alloc::{Allocator, Layout}};` give `core`; `io` in
+    /// `use ::std::{self, io::{self, Read}};` gives `std`; `alloc` in
+    /// `use {core::{alloc::Allocator}, alloc::vec::Vec};` gives `core` for the first and `None`
+    /// for the second. `None` when `i` starts no group entry or is a root itself
+    /// (`use {alloc::vec::Vec};`, `use ::{alloc::vec::Vec};`, `f(a, net::x)`, `{ net::x }`).
+    fn use_group_root(&self, i: usize) -> Option<usize> {
+        let mut entry = i;
+        let mut root = None;
+        // Bounded: each turn moves `entry` to the first segment of an enclosing group's prefix,
+        // strictly before it, so toward token 0.
+        while let Some(head) = self.use_group_prefix(entry) {
+            root = Some(head);
+            entry = head;
+        }
+        root
+    }
+
+    /// One level of [`Pass::use_group_root`]: when token `i` starts an entry of a braced group
+    /// (after its `{` or a `,`), the first segment of the path before the nearest enclosing
+    /// prefixed `{` (`core` for `net` in `core::{fmt, net::IpAddr}`; `a` in `a::b::{..}`).
+    /// Unprefixed braces in between (`use core::{{alloc::X}}`) are passed through.
+    fn use_group_prefix(&self, i: usize) -> Option<usize> {
+        let entry_start = |at: usize| matches!(self.back(at, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b','));
+        if !entry_start(i) {
+            return None;
         }
         let mut depth = 0usize;
         let mut j = i;
@@ -2353,26 +2374,31 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         depth -= 1;
                     } else {
                         if self.prefixed_by_segment(j) {
-                            return true;
+                            let mut head = j - 3;
+                            // Bounded: each turn moves `head` back by one segment.
+                            while self.prefixed_by_segment(head) {
+                                head -= 3;
+                            }
+                            return Some(head);
                         }
-                        if !matches!(self.back(j, 1), Some(p) if p.k == K::P(b'{') || p.k == K::P(b',')) {
-                            return false;
+                        if !entry_start(j) {
+                            return None;
                         }
                     }
                 }
                 K::Ident | K::Raw | K::P(b':' | b',' | b'*') => {}
                 _ if depth > 0 => {}
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
     }
 
     /// ambient.rs: `std` or `alloc` as a path's first segment, followed by `::` or after the
     /// word `use` or `crate`.
     fn ambient_head(&mut self, i: usize, t: Tok, word_id: u8) {
         let field = self.method(i);
-        let segment_before = self.prefixed_by_segment(i) || self.in_prefixed_use_group(i);
+        let segment_before = self.prefixed_by_segment(i) || self.use_group_root(i).is_some();
         if field || segment_before {
             return;
         }
@@ -2484,7 +2510,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// In a sans-IO core, a word of [`SANS_IO_WORDS`]: a path through an IO module of std
-    /// (`std::fs`, or `fs::` as a path's head), an IO type or system-call crate, `File::open`
+    /// (`std::fs`, `fs::` as a path's head, or an entry of a `use` group whose tree is rooted in
+    /// `std`, by [`Pass::use_group_root`]: `use core::{fmt, net::IpAddr}` is not reported, `fs` in
+    /// `use std::{fs, io}` is), an IO type or system-call crate, `File::open`
     /// and its kin, a blocking call (`.recv()`, `.join()`, `.lock()` with no argument, `.wait(`,
     /// `block_on(`), the wall clock (`Instant::now`, `SystemTime::now`), a print macro. A bare head
     /// `io::` is not reported in a file that declares or imports `io` as its own module
@@ -2498,11 +2526,20 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             let w = self.str_of(t);
             let after_std = self.colons_before(i) && matches!(self.back(i, 3), Some(p) if p.word == W_STD);
-            // A bare head is std's only when the file does not make that name its own
-            // (`mod io;`, `use crate::io;`: the scope's `own_heads`, read by `OwnHeads::read`).
-            let own = IO_MODULES.iter().position(|m| *m == w).is_some_and(|at| self.scope.own_heads.0 & (1 << at) != 0);
-            let head = !self.colons_before(i) && self.colons_at(i + 1) && !own;
-            if !after_std && !head {
+            // An entry of a `use` group takes the whole tree's head (`use core::{fmt, net::IpAddr}`
+            // is `core::net`; `use std::{fs, net::TcpStream}` is `std::fs` and `std::net`).
+            let reported = match self.use_group_root(i) {
+                Some(root) => self.toks[root].word == W_STD,
+                None => {
+                    // A bare head is std's only when the file does not make that name its own
+                    // (`mod io;`, `use crate::io;`: the scope's `own_heads`, read by `OwnHeads::read`).
+                    let own =
+                        IO_MODULES.iter().position(|m| *m == w).is_some_and(|at| self.scope.own_heads.0 & (1 << at) != 0);
+                    let head = !self.colons_before(i) && self.colons_at(i + 1) && !own;
+                    after_std || head
+                }
+            };
+            if !reported {
                 return;
             }
             (Template::SansIoPath, t.end)
