@@ -3166,7 +3166,12 @@ fn cmd_main(args: Args) {
                 base: args.base.as_deref(),
                 summary: &summary,
             };
-            ratchet::write_or_check(&run, &hits, |h| format!("{}:{} ({})", h.path, h.line, h.what));
+            // The base's count: the same scan of a checkout at `at`, with that checkout's
+            // dismissals, so a file moved whole between crates is credited (`ratchet::Moves`).
+            ratchet::write_or_check(&run, &hits, |h| format!("{}:{} ({})", h.path, h.line, h.what), |at| {
+                let (items, _, _, groups, _, _) = run_pipeline(&args, at);
+                per_crate_counts(&items, &groups)
+            });
         }
         other => fail(SCRIPT, &format!("unexpected command {other:?}")),
     }

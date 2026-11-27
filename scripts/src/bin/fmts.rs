@@ -91,7 +91,7 @@ use std::{
 use blaze_script::{
     TempDir, fail, git,
     input::{self, Fields, Input, InputError},
-    ratchet::{self, CrateScope, Hit, Policy, Tests, comment_end, ident_len, quote_end, string_end, word_end},
+    ratchet::{self, CrateScope, Hit, MovedCount, Moves, Policy, Tests, comment_end, ident_len, quote_end, string_end, word_end},
     read_text,
 };
 
@@ -586,9 +586,9 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
     Ok(rows)
 }
 
-/// What `base` says: its rows (none when it has no list, before the ratchet began), and the lines
-/// added since it under crates/.
-fn at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, Row>>, BTreeMap<String, BTreeSet<usize>>), BaseError> {
+/// What `base` says: its rows (none when it has no list, before the ratchet began), and what
+/// changed since it under crates/ (the lines added, the files renamed).
+fn at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, Row>>, ratchet::Since), BaseError> {
     let root_arg = root.to_string_lossy();
     let dir = root_arg.as_ref();
     let commit = format!("{base}^{{commit}}");
@@ -603,9 +603,7 @@ fn at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, Row>>, BT
         let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
         Some(parse_rows(&text).map_err(|error| BaseError::List { base: base.to_owned(), error })?)
     };
-    let diff = git(root, &["-C", dir, "diff", "--no-color", "--no-ext-diff", "--no-renames", "--unified=0", base, "--", "crates"])
-        .map_err(failed("diff the tree"))?;
-    Ok((rows, ratchet::added_lines(&diff).map_err(BaseError::Ratchet)?))
+    Ok((rows, ratchet::since(root, base).map_err(BaseError::Ratchet)?))
 }
 
 fn named(it: &Site) -> String {
@@ -619,12 +617,15 @@ fn column_rows(rows: &BTreeMap<String, Row>, kind: Kind) -> BTreeMap<String, usi
 
 /// What is wrong, column by column, each column compared by `ratchet::problems` (the one home of
 /// "only falls"): `counts` the tree's sites by crate, `rows` the list's, `base_rows` the base's
-/// list (when it had one), `added` the lines added since the base (when one was given).
+/// list (when it had one), `added` the lines added since the base (when one was given), `moves`
+/// the files moved whole between crates since it (`ratchet::Moves`), each column's share passed
+/// to its comparison.
 fn problems(
     counts: &BTreeMap<String, Vec<Site>>,
     rows: &BTreeMap<String, Row>,
     base_rows: Option<&BTreeMap<String, Row>>,
     added: Option<&BTreeMap<String, BTreeSet<usize>>>,
+    moves: &Moves<5>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for kind in KINDS {
@@ -636,7 +637,16 @@ fn problems(
             .filter(|(_, sites)| !sites.is_empty())
             .collect();
         let base = base_rows.map(|it| column_rows(it, kind));
-        out.extend(ratchet::problems(&policy, &sites, &column_rows(rows, kind), base.as_ref(), added, named));
+        let c = kind.column();
+        let column_moves = Moves {
+            files: moves
+                .files
+                .iter()
+                .map(|it| MovedCount { moved: it.moved.clone(), then: [it.then[c]], now: [it.now[c]] })
+                .filter(|it| it.then != [0] || it.now != [0])
+                .collect(),
+        };
+        out.extend(ratchet::problems(&policy, &sites, &column_rows(rows, kind), base.as_ref(), added, &column_moves, named));
     }
     out
 }
@@ -682,17 +692,24 @@ fn main_with(tests: &Tests, it: &Args) {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let (base_rows, added) = match &it.base {
+    let (base_rows, since, moves) = match &it.base {
         Some(base) => {
-            let (rows, added) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-            if rows.is_none() {
-                println!("{SCRIPT}: {base} has no {LIST}: the list begins with this change, so no row is compared with the base");
-            }
-            (rows, Some(added))
+            let (rows, since) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let moves = match rows {
+                Some(_) => ratchet::moves_since(&root, base, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
+                    ratchet::by_file(&count(tests, at), |it| it.column())
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                None => {
+                    println!("{SCRIPT}: {base} has no {LIST}: the list begins with this change, so no row is compared with the base");
+                    Moves::none()
+                }
+            };
+            (rows, Some(since), moves)
         }
-        None => (None, None),
+        None => (None, None, Moves::none()),
     };
-    let mut wrong = problems(&counts, &rows, base_rows.as_ref(), added.as_ref());
+    let mut wrong = problems(&counts, &rows, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
     if wrong.is_empty() && listed != text {
         wrong.push(format!(
             "{LIST} is not as command `write` writes it (its header, then a sorted `<crate><TAB><display><TAB><debug_impl><TAB><debug_derive><TAB><macros><TAB><fmt_paths>` row per crate with a site): run it"
@@ -834,13 +851,14 @@ fn selftest(tests: &Tests) {
     // The ratchet. As recorded, nothing is wrong, and the list reads back as it was written.
     let rows = parse_rows(&render(&counts)).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
     expect(rows == BTreeMap::from([("a".to_owned(), [1, 1, 2, 4, 7]), ("blaze-text".to_owned(), [0, 0, 0, 2, 0])]), &format!("the rows: {rows:?}"));
-    expect(problems(&counts, &rows, Some(&rows), None).is_empty(), "the tree as recorded is right");
+    let none = Moves::none();
+    expect(problems(&counts, &rows, Some(&rows), None, &none).is_empty(), "the tree as recorded is right");
     // Planted: one macro added. Named by its crate, its column, its place (given the base's
     // diff), what to write instead and the rule.
     let mut fewer = rows.clone();
     fewer.insert("a".to_owned(), [1, 1, 2, 3, 7]);
     let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), BTreeSet::from([14]))]);
-    let said = problems(&counts, &fewer, None, Some(&added));
+    let said = problems(&counts, &fewer, None, Some(&added), &none);
     expect(
         said.len() == 1
             && said[0].contains("`a` has 4 `core::fmt` macros")
@@ -853,13 +871,13 @@ fn selftest(tests: &Tests) {
     // Planted: one impl removed. Its column must come down.
     let mut more = rows.clone();
     more.insert("a".to_owned(), [2, 1, 2, 4, 7]);
-    let said = problems(&counts, &more, None, None);
+    let said = problems(&counts, &more, None, None, &none);
     expect(said.len() == 1 && said[0].contains("(column `display`)") && said[0].contains("lower it to 1"), &format!("one impl removed: {said:?}"));
     // Planted: a crate with no row is held to 0 in every column; a row raised above the base's
     // is caught even where the tree matches it.
-    let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [1, 1, 2, 4, 7])]), None, None);
+    let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [1, 1, 2, 4, 7])]), None, None, &none);
     expect(said.len() == 1 && said[0].contains("`blaze-text` has 2") && said[0].contains("held"), &format!("a new crate starts at 0: {said:?}"));
-    let said = problems(&counts, &rows, Some(&fewer), None);
+    let said = problems(&counts, &rows, Some(&fewer), None, &none);
     expect(said.len() == 1 && said[0].contains("the row `a` is 4 and was 3 at the base"), &format!("a row raised: {said:?}"));
     expect(
         parse_rows("a\t1\t2\t3\t4\n").is_err_and(|e| e == ListError::NotARow { line: 1, text: "a\t1\t2\t3\t4".to_owned() })
