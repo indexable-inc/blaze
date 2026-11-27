@@ -165,11 +165,11 @@ fn replace_hook() {
     blaze::std_use,
     reason = "the hook is process-wide and finds the search it serves through the panicking thread's depth"
 )]
-#[expect(
-    blaze::dropped_error,
-    reason = "the hook can run while a thread is torn down, when its thread-locals are gone and so is any search on it: no depth to read is depth 0"
-)]
 fn on_panic(before: &(dyn Fn(&PanicHookInfo<'_>) + Sync + Send), info: &PanicHookInfo<'_>) {
+    // The `AccessError` is dropped on purpose: the hook can run while a thread is torn down,
+    // when its thread-locals are gone and so is any search on it: no depth to read is depth 0.
+    // (`blaze::discarded_error` does not see `try_with(..).unwrap_or(..)`: an `Option` has
+    // `unwrap_or` too.)
     let inside = DEPTH.try_with(Cell::get).unwrap_or(0) > 0;
     if inside {
         keep(info);

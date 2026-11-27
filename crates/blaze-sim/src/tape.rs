@@ -292,7 +292,7 @@ impl State {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 #[expect(
-    blaze::dropped_error,
+    blaze::discarded_error,
     reason = "the only failure is a length past `u32::MAX`, which saturates: the bound on a case's choices, a `u32`, is met long before"
 )]
 fn count(len: usize) -> u32 {
@@ -558,7 +558,7 @@ impl Tape {
 
     /// The high half of a draw: `SplitMix64::next_u32`.
     #[expect(
-        blaze::dropped_error,
+        blaze::discarded_error,
         reason = "the high half of a `u64` always fits a `u32`: there is no error to drop"
     )]
     pub fn next_u32(&self, label: &'static str) -> u32 {

@@ -92,6 +92,9 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::dependency_unsafe",
             "blaze::trust_grant_unused",
             "blaze::dependency_capability_unreached",
+            // blaze-lint's module rules that give advice by default.
+            "blaze::core_assert_eq",
+            "blaze::thread_bound_cache",
         ],
     ),
     (
@@ -152,7 +155,6 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::error_debug",
             "blaze::wall_clock",
             "blaze::untyped_error",
-            "blaze::dropped_error",
             "blaze::hash_order_output",
             "blaze::held_across_wait",
             "blaze::thread_local_in_waiting_fn",
@@ -311,6 +313,13 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::raw_sync",
             "blaze::anon_tuple_return",
             "blaze::parallel_vecs",
+            // blaze-lint's module rules a crate turns on (`#![deny(blaze::<lint>)]`).
+            "blaze::discarded_error",
+            "blaze::path_by_spelling",
+            "blaze::host_target_fact",
+            "blaze::capability_shadowed",
+            "blaze::query_option",
+            "blaze::freestanding_bound",
         ],
     ),
     // The cross-configuration reachability lints (docs/v2/plan/design/conditions.md), also in
