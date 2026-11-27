@@ -64,9 +64,11 @@
 
 use core::{
     fmt::{self, Write as _},
-    net::SocketAddr,
     time::Duration,
 };
+// Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::`
+// as a bare (std's) head.
+use core::net::SocketAddr;
 
 use blaze_own::{FixedString, SharedAlloc, String};
 

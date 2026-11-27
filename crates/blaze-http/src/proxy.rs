@@ -40,7 +40,10 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::{fmt, net::IpAddr};
+use core::fmt;
+// Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::`
+// as a bare (std's) head.
+use core::net::IpAddr;
 
 use blaze_own::{SharedAlloc, String, Vec, format_in};
 use blaze_url::{HostPort, HostPortWhy};

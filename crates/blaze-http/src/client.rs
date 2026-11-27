@@ -43,7 +43,10 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::{fmt, net::IpAddr, time::Duration};
+use core::{fmt, time::Duration};
+// Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::`
+// as a bare (std's) head.
+use core::net::IpAddr;
 
 use blaze_h1::{HeaderFault, Limits, Out, Range};
 use blaze_own::{AllocFailure, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque, format_in};
