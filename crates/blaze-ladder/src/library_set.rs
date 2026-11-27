@@ -6,8 +6,8 @@
 //! unstable `no_core` attribute, which the Reference leaves out as unstable, takes `core` away
 //! too: the crate's root links no crate it does not name). blaze-scope's graph.rs follows it for
 //! names (`attrs.no_core` drops every implicit extern); this module makes the LIBRARY SET follow
-//! it as well: before it, `run::run_program` opened and verified every pack of bstd's closure
-//! for a program that can name none of them (the `3-hello` rung past 60 s).
+//! it as well: before it, the run's build (now `run::build_new`) opened and verified every pack
+//! of bstd's closure for a program that can name none of them (the `3-hello` rung past 60 s).
 //!
 //! A `no_core` crate may still write `extern crate core;` (graph.rs offers `core`, `alloc` and
 //! `std` to `extern crate`): when its root file does, the toolchain is opened as before. An
@@ -94,8 +94,8 @@ mod tests {
     }
 
     /// A `#![no_core]` root that names no toolchain crate is given none, even with a shelf
-    /// (the `3-hello` rung): expected `Library::None`. Without this module, `run_program`
-    /// opened the shelf whenever one was given, which this would answer `Library::Shelf`.
+    /// (the `3-hello` rung): expected `Library::None`. Without this module, the run's build
+    /// (`run::build_new`) opened the shelf whenever one was given, which this would answer `Library::Shelf`.
     /// A plain root, a `no_core` root that writes `extern crate core;`, and a root whose
     /// `cfg_attr` turns `no_core` on are the controls.
     #[test]

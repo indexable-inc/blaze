@@ -3,10 +3,10 @@
 //! half (consts, statics, the instance loop, the code builder's [`blaze_build::Adts`], the
 //! entry's shape) asks of a front end; [`crate::run::build_with`] is generic over it.
 //!
-//! Two implementations: the old front end ([`Front`], front.rs: the nine rungs' product today)
-//! and the new one ([`crate::front2::program::Front2Program`]). Which one runs is the runner's
-//! [`crate::run::FrontChoice`], one explicit input; the old one is the default. A question the
-//! new front end cannot answer yet is a typed refusal naming it, never a hand-off to the old one.
+//! The front end that answers is front2: the whole program read at once
+//! ([`crate::front2::program::Front2Program`]) or read item by item as the back half asks
+//! ([`crate::front2::program::lazy::LazyProgram`]). A question front2 cannot answer yet is a
+//! typed refusal naming it.
 
 use std::alloc::Global;
 use std::vec::Vec;
@@ -16,12 +16,9 @@ use blaze_build::{Abi, Intrinsic, PanicConst, StaticItem};
 use blaze_ids::ContentId;
 use blaze_lower::typeck::TypeckBody;
 use blaze_own::Alloc;
-use blaze_typeck::{
-    Adt, Checked, ExprId, FnSig, InferCtx, ItemKey, LangItem, List, Needs, Outcome, PTy, PTys, PatId, PortableTys, ResolveError,
-    resolve_instance,
-};
+use blaze_typeck::{Adt, Checked, ExprId, FnSig, ItemKey, LangItem, List, PTy, PTys, PatId, PortableTys, ResolveError};
 
-use crate::front::{At, FnKind, FnLang, Front, LitTexts};
+use crate::front_words::{At, FnKind, FnLang, LitTexts};
 use crate::run::{Named, RunError};
 
 /// The seam's types that name the ambient heap today, each under ONE name (rule 30), so a
@@ -548,157 +545,5 @@ pub trait FrontEnd {
     /// concrete generic type parameters and must remain concrete under polymorphization).
     fn has_inline_for(&self, _i: usize) -> bool {
         false
-    }
-}
-
-/// The old front end: every answer is the inherent one of the same name, unchanged.
-impl FrontEnd for Front<'_> {
-    fn fn_count(&self) -> usize {
-        self.fns.len()
-    }
-
-    fn function(&self, i: usize) -> FnFacts<'_> {
-        let f = &self.fns[i];
-        FnFacts {
-            key: f.key,
-            path: &f.path,
-            at: f.at,
-            text: f.text,
-            kind: f.kind,
-            abi: f.abi,
-            symbol: &f.symbol,
-            export: f.export.as_deref(),
-            body: f.body.as_ref().map(|b| (&b.body, &b.lits)),
-            const_fn: f.const_fn,
-            condition: f.condition.is_some(),
-        }
-    }
-
-    fn entry(&self) -> Option<usize> {
-        self.entry
-    }
-
-    fn types(&self) -> PTys<'_> {
-        self.tys.view()
-    }
-
-    fn resolve(&self, i: usize, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError> {
-        let r = resolve_instance(&Front::world(self, i), item, args, ground, self.alloc)?;
-        Ok((r.item, r.args))
-    }
-
-    fn holds(&self, i: usize, trait_: ItemKey, ty: PTy, ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
-        blaze_typeck::holds(&Front::world(self, i), trait_, &[ty], ground, self.alloc)
-    }
-
-    fn adt_drop_impl(&self, i: usize, drop_trait: ItemKey, adt: ItemKey, alloc: Alloc<'_>) -> Result<Option<ItemKey>, ResolveError> {
-        blaze_typeck::adt_drop_impl(&Front::world(self, i), drop_trait, adt, alloc)
-    }
-
-    fn sig(&self, i: usize) -> FnSig<'_> {
-        Front::sig(self, i)
-    }
-
-    fn fn_index(&self, key: ItemKey) -> Option<usize> {
-        Front::fn_index(self, key)
-    }
-
-    /// The old front's checks keep their lists (its `check_all` does not file them out).
-    fn body_reads(&self, _i: usize, checked: &Checked<'static>) -> Option<crate::front2::body_reads::ReadsDigest> {
-        Some(crate::front2::body_reads::ReadsDigest::of(&checked.reads, self.alloc))
-    }
-
-    /// Every body checked once, generically, in its own world.
-    fn check_all(&mut self) -> Result<Vec<Option<Checked<'static>>, Global>, RunError> {
-        let types = self.tys.view();
-        let mut checked = Vec::with_capacity_in(self.fns.len(), Global);
-        for (i, function) in self.fns.iter().enumerate() {
-            let Some(body) = function.body.as_ref() else {
-                checked.push(None);
-                continue;
-            };
-            let name = || Named { path: function.path.clone(), at: function.at };
-            let view = body.body.view(types);
-            let world = Front::world(self, i);
-            let mut cx = InferCtx::new_in(self.alloc);
-            let done = match blaze_typeck::check(&view, &world, &mut cx, &Needs::new_in(self.alloc), self.alloc) {
-                Ok(Outcome::Done(done)) => done,
-                Ok(Outcome::Need(_)) => return Err(RunError::Need { function: name() }),
-                Err(error) => return Err(RunError::Check { function: name(), error }),
-            };
-            if let Some(first) = done.diags.first() {
-                return Err(RunError::Types { function: name(), first: first.code, count: done.diags.len() as u32 });
-            }
-            checked.push(Some(done));
-        }
-        Ok(checked)
-    }
-
-    fn fn_lang(&self, l: FnLang) -> Option<ItemKey> {
-        Front::fn_lang(self, l)
-    }
-
-    fn drop_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
-        Front::drop_trait(self)
-    }
-
-    fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, LangRefusal> {
-        Ok(Front::lang_item(self, item))
-    }
-
-    /// The old front end makes no trait-object tables: a vtable is the builder's `NoTrait`.
-    fn object_trait(&self, _: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> {
-        None
-    }
-
-    fn lang_trait_fn(&self, trait_: LangItem, name: &str) -> Option<ItemKey> {
-        Front::lang_trait_fn(self, trait_, name)
-    }
-
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        Front::adt(self, key)
-    }
-
-    /// The old front end names no item by key alone.
-    fn item_named(&self, _: ItemKey) -> Option<Box<str>> {
-        None
-    }
-
-    fn int_lit(&self, owner: ItemKey, e: ExprId) -> Option<u128> {
-        Front::int_lit(self, owner, e)
-    }
-
-    fn int_pat(&self, owner: ItemKey, p: PatId) -> Option<u128> {
-        Front::int_pat(self, owner, p)
-    }
-
-    fn string(&self, owner: ItemKey, e: ExprId) -> Option<&[u8]> {
-        Front::string(self, owner, e)
-    }
-
-    /// The old front end reads every head before a build: always answered.
-    fn repr(&self, key: ItemKey) -> Result<ReprAttrs, blaze_build::layout::Missing> {
-        Ok(Front::repr(self, key))
-    }
-
-    /// The old front end never read the attribute: the whole scalar.
-    fn valid_range(&self, _: ItemKey) -> Result<blaze_build::layout::ValidRange, blaze_build::layout::Missing> {
-        Ok(blaze_build::layout::ValidRange::default())
-    }
-
-    fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic> {
-        Front::intrinsic(self, item)
-    }
-
-    fn static_item(&self, key: ItemKey) -> Option<StaticItem> {
-        Front::static_item(self, key)
-    }
-
-    fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)> {
-        Front::ctor_of(self, key)
-    }
-
-    fn code_of(&self, i: usize) -> ContentId {
-        Front::code_of(self, i)
     }
 }

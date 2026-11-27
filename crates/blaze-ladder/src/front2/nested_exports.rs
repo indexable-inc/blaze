@@ -67,7 +67,7 @@ use super::keys::checker_of;
 use super::locals::LocalKind;
 use super::program::Front2Refusal;
 use super::source::NamesSource;
-use crate::front::HOSTED_START;
+use crate::front_words::HOSTED_START;
 
 /// The `n`th hex digit of `k`, most significant first.
 fn hex_digit(k: u128, n: usize) -> u8 {

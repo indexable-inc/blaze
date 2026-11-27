@@ -1153,7 +1153,7 @@ pub(crate) fn valid_range_of(path: &str, args: &str, kind: tc::AdtKind, out: &mu
     if inner.starts_with('-') || inner.contains(',') {
         return Err("a `rustc_layout_scalar_valid_range_*` bound that is not one non-negative integer literal");
     }
-    let value = crate::front::int_value(inner).ok_or("a `rustc_layout_scalar_valid_range_*` bound that is not one integer literal")?;
+    let value = crate::front_words::int_value(inner).ok_or("a `rustc_layout_scalar_valid_range_*` bound that is not one integer literal")?;
     let slot = match which {
         Some("start") => &mut out.start,
         Some("end") => &mut out.end,
@@ -4483,7 +4483,7 @@ impl<'n> Store<'n> {
                     ItemDetail::Mod { .. } => "a module",
                     ItemDetail::Use { .. } => "a `use`",
                     ItemDetail::ExternBlock { .. } => "an `extern` block",
-                    d => crate::front::detail_name(d),
+                    d => crate::front_words::detail_name(d),
                     },
                 };
                 return Err(HeadError::NotAHead(key, what));
@@ -5249,7 +5249,7 @@ impl<'n> Store<'n> {
                         DynMember::Type
                     }
                     ItemDetail::Const { .. } => DynMember::Const,
-                    d => return Err(Why::Unsupported(crate::front::detail_name(d), whole)),
+                    d => return Err(Why::Unsupported(crate::front_words::detail_name(d), whole)),
                 };
                 let shape = super::dyn_ty::member(&b.resolver, module, self.sized, &self.pointers, b.marks, self.work_alloc(), kind, mv)?;
                 members.push(tc::dyn_compat::MemberFacts { name: Name::of(m.name), shape });
@@ -6026,12 +6026,12 @@ impl<'n> Store<'n> {
             let path = v.text_at(a.path)?.trim();
             if path == "repr" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
-                crate::front::repr_parts(v.text_at(a.args)?, &mut repr).map_err(|what| Why::Unsupported(what, r))?;
+                crate::front_words::repr_parts(v.text_at(a.args)?, &mut repr).map_err(|what| Why::Unsupported(what, r))?;
             }
             // `UnsafeCell` and `UnsafePinned` hide their field's niche (core/src/cell.rs: "the
             // niche of `T` is not visible", `UnsafeCell<NonZero<u8>>` has none) and are not
             // `Freeze`: what layout and a static's place read (layout.rs `interior_mut`).
-            if path == "lang" && matches!(crate::front::unquote(v.text_at(a.args)?), "unsafe_cell" | "unsafe_pinned") {
+            if path == "lang" && matches!(crate::front_words::unquote(v.text_at(a.args)?), "unsafe_cell" | "unsafe_pinned") {
                 repr.hide_niche = true;
             }
             if path.starts_with("rustc_layout_scalar_valid_range") {
@@ -6330,7 +6330,7 @@ impl<'n> Store<'n> {
                         let mk = keys.member(ck, MemberKind::Const, m.name).map_err(|c| Why::Program(format!("{c}").into_boxed_str(), whole))?;
                         const_texts.push((Name::of(m.name), mk, m.text, m.written_by));
                     }
-                    d => return Err(Why::Unsupported(crate::front::detail_name(d), whole)),
+                    d => return Err(Why::Unsupported(crate::front_words::detail_name(d), whole)),
                 }
                 Ok(())
             })
@@ -8354,7 +8354,7 @@ pub fn use_named<'a>(a: NamedActor<'a>) -> &'a str { a.name }
     #[test]
     fn record_spread_defaults_and_nested_elision_end_to_end() {
         use crate::refusal::SourceFile;
-        use crate::run::{FrontChoice, NewFront, run_with};
+        use crate::run::{NewFront, run};
 
         const NEW: NewFront<'static> = NewFront {
             package: "ladder",
@@ -8385,7 +8385,7 @@ impl Copy for bool {}
             text.push_str(HEAD);
             text.push_str(body);
             let files = [SourceFile { path: "src/main.rs", text: text.as_str() }];
-            run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).map_err(|e| {
+            run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| {
                 let mut msg = blaze_own::String::new_in(alloc);
                 let _ = core::fmt::Write::write_fmt(&mut msg, format_args!("{e}"));
                 msg

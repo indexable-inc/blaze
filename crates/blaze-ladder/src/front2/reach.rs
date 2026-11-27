@@ -29,7 +29,7 @@ use blaze_typeck as tc;
 use super::types::Why;
 use crate::class_chain::class_chain;
 use super::spell::Spelling;
-use crate::front::FnLang;
+use crate::front_words::FnLang;
 use super::back_needs::BackNeeds;
 
 mod initializers;

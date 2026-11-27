@@ -307,9 +307,10 @@ and the real bstd (`blaze-std`) as a path dependency. Between 7c and that:
    blaze-scope and the item layer's records: a module's items, `mod` files, `use` with `{..}`
    groups and `as`, `crate`/`self`/`super`; no globs, no visibility, no prelude, no `cfg`. Item
    keys are hashes of module path, kind and name. Signatures and bodies are blaze-lower's.
-   The old lowering (`lower.rs`, `world.rs`) is deleted (2026-11-16): blaze-cli main.rs's
-   findings path calls `blaze_ladder::run::refusals`, the runner's own stages up to placing,
-   so the findings and the run cannot disagree (tests/findings.rs).
+   The old lowering (`lower.rs`, `world.rs`) is deleted (2026-11-16). That old front end and
+   its findings path (`run::refusals`, tests/findings.rs) were deleted 2026-11-27: names are
+   blaze-scope's and the front end is front2 (`run::build_new`; `RunError::refusals` turns
+   its error into findings).
 3. ~~The toy type context~~: deleted 2026-11-16; every body is checked by blaze-typeck's
    `InferCtx`. What is left: an item's predicates hold its bounds and `Self: Trait`, not the
    implied `Sized` of each parameter; the traits in scope at a body are its module's own (the
@@ -975,12 +976,13 @@ Sixteenth port lane (2026-11-16; handing on): THE SEAM, and rung 1 through front
   `drop_trait`, `lang_item`, `lang_trait_fn`, `adt`, `int_lit`/`int_pat`/`string`, `repr`,
   `intrinsic`, `static_item`, `ctor_of`, `code_of`. `run::build_with<P: FrontEnd>` is the
   back half (consts, statics, instance loop, build, emit); `FrontAdts`/`FrontConsts` are
-  generic over it. Old front = `impl FrontEnd for Front` (each answer the inherent one; the
-  check loop moved verbatim into `check_all`). New = `front2::program::Front2Program`.
-- The choice: `run::run_with(files, root, host, FrontChoice)`, `FrontChoice::{Old (default),
-  New(NewFront { package, edition, shelf: Option<&str> })}`; `shelf: None` = `Toolchain::none()`
-  (crates.rs: no toolchain crate, for `#![no_core]`). `run` = `run_with(.., Old)`. NOT wired:
-  blaze-cli's hidden flag (program.rs calls `run`); next lane: add `--front2` there.
+  generic over it. Its implementors are front2's: `front2::program::Front2Program` (whole
+  program) and `front2::program::lazy::LazyProgram` (item by item). The old front
+  (`impl FrontEnd for Front`) was deleted 2026-11-27.
+- The entry: `run::run(files, root, host, NewFront { package, edition, shelf: Option<&str>,
+  overflow }, alloc)`; `shelf: None` = `Toolchain::none()` (crates.rs: no toolchain crate, for
+  `#![no_core]`). The 2026-11-16 choice `run_with(.., FrontChoice::{Old, New})` was deleted
+  with the old front on 2026-11-27.
 - Old front after the seam: `lanecheck.sh blaze-ladder test "--test ladder"` (9 rungs + 5
   support programs, byte-compared) printed `test blaze-ladder: exit 0; 1 passed, 0 failed`
   after step 1 and again at the end (no run of the untouched tree was made this lane).
@@ -1854,7 +1856,8 @@ The next piece, in order:
 Held by the outgoing lane, not written elsewhere:
 - **Front has a second caller:** crates/blaze-real/examples/check.rs (census-and-split lane
   a5db87ee38951480a) runs the ladder front, `to_typeck` and the check (`check <crate dirs>`;). The port changes `Front::new`'s
-  inputs, so port that caller in the same batch (rule 24).
+  inputs, so port that caller in the same batch (rule 24). 2026-11-27: the old front and
+  examples/check.rs are deleted; examples/tempo_front.rs is front2's census of heads and bodies.
 - **The `Cx` case** (sent to the names lane 03:20): `mixcheck.sh blaze-ladder run names
   /Volumes/Projects/tmp/hello-world`, tree 1577bc4b5f: crate 0 `Implicit{std:
   Bstd(Blaze2026_11), prelude: Blaze(..)}`, deps []; `Sysroot{core: 3, alloc: 1, std: None,
@@ -1914,7 +1917,8 @@ the new front end. Next, in order:
    front keeps the mark. Statics and thread-locals: done 02:40 (Log); s2 to s5 run in-process.
 2. ~~Delete lower.rs and world.rs~~: done 2026-11-16; the findings path is
    `blaze_ladder::run::refusals` over every stage up to placing (tests/findings.rs proves a
-   running rung has none and a refused one has the runner's refusal). A build-stage
+   running rung has none and a refused one has the runner's refusal; both deleted with the old
+   front 2026-11-27). A build-stage
    `Unsupported` gives the same named finding as the front end's, at the expression.
 3. ~~The body range type~~: ported by the lower lane (a0ac97cbffdc16b38) 2026-11-16.
 4. Build support's seams (lane aeb3133e4518f922b, pieces 3-5 in crates/blaze-build), to hook

@@ -114,7 +114,7 @@ pub enum Unhosted {
     Direct,
 }
 
-/// A blaze-edition program crate exports no hosted entry ([`crate::front::HOSTED_START`]):
+/// A blaze-edition program crate exports no hosted entry ([`crate::front_words::HOSTED_START`]):
 /// D104's `bstd::main` expansion of its root's `fn main` should have made it. The one refusal
 /// both fronts give: the record walk as [`EntryRefusal::NoHostedStart`], the solved front as
 /// `Front2Refusal::NoHostedStart`; never a start at `main` directly (that would skip the
@@ -124,7 +124,7 @@ pub struct HostedStartMissing;
 
 impl core::fmt::Display for HostedStartMissing {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "a blaze-edition program exports no `{}` (D104: its root's `fn main` is expanded by `bstd::main`, which exports it)", crate::front::HOSTED_START)
+        write!(f, "a blaze-edition program exports no `{}` (D104: its root's `fn main` is expanded by `bstd::main`, which exports it)", crate::front_words::HOSTED_START)
     }
 }
 

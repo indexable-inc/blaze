@@ -21,7 +21,7 @@ use core::fmt::{Arguments, Write as _};
 use blaze_build::layout::{ReprAttrs, ValidRange};
 use blaze_build::{Abi, CallerSite, FmtPiece, Instance, InstanceKey, Intrinsic, StaticItem};
 use blaze_ids::ContentId;
-use blaze_ladder::front::FnLang;
+use blaze_ladder::front_words::FnLang;
 use blaze_ladder::front2::body_reads::ReadsDigest;
 use blaze_ladder::front2::builtins_shim::Builtins;
 use blaze_ladder::front2::const_at::{ConstAtWhy, ConstNeed};

@@ -490,7 +490,7 @@ pub(crate) mod refusal_tests {
     fn a_store_or_wire_error_is_never_a_test_refusal() {
         let symbol = [17; 32];
         let item = ItemKey(3);
-        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front::At { file: 0, place: 80 } };
+        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let store = || StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) };
         assert_eq!(instance_site(&ParentError::Walk { symbol, why: WalkError::Store(store()) }), None);
@@ -509,7 +509,7 @@ pub(crate) mod refusal_tests {
     fn a_refusal_of_the_tests_code_is_its_own_and_a_carried_fault_is_not() {
         let symbol = [17; 32];
         let item = ItemKey(3);
-        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front::At { file: 0, place: 80 } };
+        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let range = blaze_typeck::Range { start: 15, end: 22 };
         assert_eq!(instance_site(&make(RunError::UnwindRaised { function: named() })), Some((symbol, Some((item, 0)))));
@@ -569,7 +569,7 @@ pub(crate) mod refusal_tests {
         use blaze_ladder::front2::program::{Front2Refusal, lazy::LazyRefusal};
         let symbol = [17; 32];
         let item = ItemKey(3);
-        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front::At { file: 0, place: 80 } };
+        let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let not_found = || LazyRefusal::NotFound { key: item, krate: "crate 91".into(), searched: "its item, module and variant rows".into() };
         assert_eq!(instance_site(&make(RunError::Front2(Front2Refusal::Lazy(not_found())))), Some((symbol, Some((item, 0)))));

@@ -29,7 +29,7 @@
 use blaze_id::ItemKey as LibKey;
 
 use crate::code_records::PanicStrategy;
-use crate::front::FnLang;
+use crate::front_words::FnLang;
 use crate::front2::index::LangTwice;
 use crate::front2::source::NamesSource;
 

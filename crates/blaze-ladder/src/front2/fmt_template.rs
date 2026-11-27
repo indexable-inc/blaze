@@ -27,7 +27,7 @@ use blaze_lower::{Expr as LExpr, FmtPiece as LPiece, View};
 use blaze_typeck::ExprId;
 
 use super::body::Body;
-use crate::front::string_bytes;
+use crate::front_words::string_bytes;
 
 /// One template: its pieces, whose texts point into `text`.
 pub(crate) struct Template {

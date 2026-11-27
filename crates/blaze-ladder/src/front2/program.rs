@@ -38,7 +38,7 @@ use super::test_entry::{EntryShape, TestEntryRefusal};
 use super::spell::Spelling;
 use super::types::Why;
 use super::world_items::BodyWorld;
-use crate::front::{At, FnKind, FnLang, HOSTED_START, LitTexts, int_value, string_bytes};
+use crate::front_words::{At, FnKind, FnLang, HOSTED_START, LitTexts, int_value, string_bytes};
 use blaze_hash::HashMap;
 use blaze_lower::head;
 use std::boxed::Box;
@@ -786,7 +786,7 @@ impl<'n> Front2Program<'n> {
     /// Of a program made by [`Front2Program::survey`]: the left-out fn or item of the
     /// program's OWN crate (index 0 of the names) with the smallest key, named, and its cause;
     /// `None` when every left-out key is a library's. A run refuses such a program before it
-    /// starts ([`crate::run::run_program`]): a finding in the program's own text is its
+    /// starts ([`crate::run::build_stubbed`]): a finding in the program's own text is its
     /// writer's to fix, while a library fn blaze cannot check yet stops only the program that
     /// calls it. A member's crate is its container's (an impl's or a trait's).
     pub fn own_left_out(&self) -> Option<(Box<str>, Box<str>)> {

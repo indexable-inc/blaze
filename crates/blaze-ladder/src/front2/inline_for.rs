@@ -3239,7 +3239,7 @@ pub fn specialize_generic_inline_fors<'n>(
 mod tests {
     use super::*;
     use crate::refusal::SourceFile;
-    use crate::run::{FrontChoice, NewFront, RunError, run_with};
+    use crate::run::{NewFront, RunError, run};
     use blaze_lower::typeck::{Refused, Types, no_const_arg, to_typeck};
     use blaze_lower::{
         Cfg, CfgAnswer, ConstIdx, Edition, ExprId, NoModule, TypeId, View, lower_body,
@@ -3314,7 +3314,7 @@ impl Copy for bool {}
         src.push_str(ZIP_HEAD);
         src.push_str(body);
         let files = [SourceFile { path: "src/main.rs", text: src.as_str() }];
-        run_with(&files, "src/main.rs", None, FrontChoice::New(NEW_FRONT), heap.shared())
+        run(&files, "src/main.rs", None, NEW_FRONT, heap.shared())
     }
 
     #[test]

@@ -5148,7 +5148,7 @@ mod ask_progress_tests {
     #[test]
     fn missing_record_asks_again_and_tracks_adt_ask_key() {
         let item = ItemKey(0xDEAD_BEEF);
-        let named = || Named { path: "test::f".into(), at: crate::front::At { file: 0, place: 0 } };
+        let named = || Named { path: "test::f".into(), at: crate::front_words::At { file: 0, place: 0 } };
         let missing = BuildError::MissingRecord { item };
         assert!(build_error_asks_again(&missing));
         assert_eq!(build_error_ask_key(&missing), Some(AskKey::Adt(item)));

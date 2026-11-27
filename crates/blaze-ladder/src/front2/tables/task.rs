@@ -2619,7 +2619,7 @@ pub fn keep_checked<'a, F: blaze_flow_lower::Facts>(
 }
 
 /// D119 Wave 4: `blaze_flow_lower::Facts` + `blaze_body_lower::BodyFacts` answered directly
-/// over any [`crate::seam::FrontEnd`] (`Front` or `Front2Program`) for fn row `fn_index` and
+/// over any [`crate::seam::FrontEnd`] (`Front2Program` or `LazyProgram`) for fn row `fn_index` and
 /// its clean [`blaze_typeck::Checked`] record.
 pub struct FrontEndKeepFacts<'a, P> {
     pub program: &'a P,
@@ -2727,7 +2727,7 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
         None
     }
     fn constant_initializer(&self) -> bool {
-        matches!(self.program.function(self.fn_index).kind, crate::front::FnKind::Const | crate::front::FnKind::Static)
+        matches!(self.program.function(self.fn_index).kind, crate::front_words::FnKind::Const | crate::front_words::FnKind::Static)
     }
     fn fn_binders(&self) -> bool {
         true
@@ -2849,7 +2849,7 @@ impl<P: crate::seam::FrontEnd> blaze_body_lower::BodyFacts for FrontEndKeepFacts
 
     fn trait_item(&self, item: blaze_typeck::ItemKey) -> Option<bool> {
         if let Some(i) = self.program.fn_index(item) {
-            return Some(matches!(self.program.function(i).kind, crate::front::FnKind::Trait(_)));
+            return Some(matches!(self.program.function(i).kind, crate::front_words::FnKind::Trait(_)));
         }
         None
     }
@@ -3870,7 +3870,7 @@ mod kept_body_tests {
             self.program.lang_trait_fn(lang, name)
         }
         fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-            self.program.fn_lang(crate::front::FnLang::named(name)?)
+            self.program.fn_lang(crate::front_words::FnLang::named(name)?)
         }
         fn drop_impl(&self, ty: blaze_typeck::PTy, ground: &mut blaze_typeck::PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> {
             let Some((trait_, f)) = self.program.drop_trait() else { return Ok(None) };
@@ -4025,7 +4025,7 @@ mod kept_body_tests {
         alloc: Alloc<'static>,
         out_alloc: Alloc<'a>,
     ) -> Result<(EvalProgram<'a>, u32), AString<'a>> {
-        use crate::front::{FnKind, FnLang};
+        use crate::front_words::{FnKind, FnLang};
         let Some(entry_row) = program.entry() else {
             let mut s = AString::new_in(out_alloc);
             let _ = write!(s, "no entry");
@@ -4703,7 +4703,7 @@ mod kept_body_tests {
             let Some(i) = self.program.fn_index(item) else { return blaze_consteval::FnKind::NotConst };
             let function = self.program.function(i);
             match function.kind {
-                crate::front::FnKind::Ctor => self.program.ctor_of(item).map_or(blaze_consteval::FnKind::NotConst, |(adt, variant)| blaze_consteval::FnKind::Ctor { adt, variant }),
+                crate::front_words::FnKind::Ctor => self.program.ctor_of(item).map_or(blaze_consteval::FnKind::NotConst, |(adt, variant)| blaze_consteval::FnKind::Ctor { adt, variant }),
                 _ if function.const_fn => blaze_consteval::FnKind::Const,
                 _ => blaze_consteval::FnKind::NotConst,
             }
@@ -4842,19 +4842,8 @@ pub extern "C" fn main() -> i32 {
         let mut diffs = AString::new_in(alloc);
 
         let check_files = |label: &str, files: &[(&str, &str)], compared: &mut u32, diffs: &mut AString<'_>| {
-            let mut views = AVec::with_capacity_in(files.len(), alloc);
-            for &(path, text) in files {
-                views.push(crate::refusal::SourceFile { path, text });
-            }
-            let mut attrs = crate::front::BlazeAttrs::default();
-            let Ok(mut program) = crate::front::Front::new(&views, "src/main.rs", &mut attrs, alloc) else {
-                return;
-            };
-            let Ok(checked) = crate::seam::FrontEnd::check_all(&mut program) else {
-                return;
-            };
-            let program = &program;
-            let checked = &checked;
+            with_front2(files, alloc, |program, checked| {
+            let program: &crate::front2::program::Front2Program<'_> = program;
             let n = crate::seam::FrontEnd::fn_count(program);
             let mut raw_kept: AVec<'_, Option<AVec<'_, u8>>> = AVec::with_capacity_in(n, alloc);
             for i in 0..n {
@@ -4879,7 +4868,7 @@ pub extern "C" fn main() -> i32 {
 
             for i in 0..n {
                 let function = crate::seam::FrontEnd::function(program, i);
-                if !matches!(function.kind, crate::front::FnKind::Const | crate::front::FnKind::Static)
+                if !matches!(function.kind, crate::front_words::FnKind::Const | crate::front_words::FnKind::Static)
                     || function.body.is_none()
                     || function.condition
                 {
@@ -4952,6 +4941,7 @@ pub extern "C" fn main() -> i32 {
                     }
                 }
             }
+            });
         };
 
         check_files("const_oracle_src", &[("src/main.rs", CONST_ORACLE_SRC)], &mut compared, &mut diffs);

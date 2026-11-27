@@ -26,7 +26,7 @@ mod clone_shim;
 mod fn_item_resolve;
 pub mod crates;
 mod fn_shim;
-pub mod front;
+pub mod front_words;
 pub mod front2;
 pub mod library_set;
 mod natives;

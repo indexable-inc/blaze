@@ -31,7 +31,7 @@ use blaze_typeck::{
     ResolveError,
 };
 
-use crate::front::{At, FnKind, FnLang, HOSTED_START};
+use crate::front_words::{At, FnKind, FnLang, HOSTED_START};
 use crate::crates::{CratesError, Inputs};
 use crate::program_texts::ProgramTexts;
 use crate::front2::program::{Front2Program, Front2Refusal};

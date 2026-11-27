@@ -269,7 +269,7 @@ mod tests {
         assert_eq!(suite().scope(), Scope::Suite, "control: the hosted start is the suite's");
         assert_eq!(row(suite()).scope(), Scope::Suite, "control: through a row's refusal");
         assert_eq!(carried(RunError::Front2(row(suite()))).scope(), Scope::Suite, "control: carried by `NotBuilt`");
-        let record = |error| RunError::CodeRecord { function: crate::run::Named { path: "lib::callee".into(), at: crate::front::At { file: 0, place: 80 } }, error };
+        let record = |error| RunError::CodeRecord { function: crate::run::Named { path: "lib::callee".into(), at: crate::front_words::At { file: 0, place: 80 } }, error };
         assert_eq!(record(CodeRecordError::NoTabledFn { tabled: item }).scope(), Scope::One, "a record with no tabled fn is the instance's");
         let store = CodeRecordError::Store(StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) });
         assert_eq!(carried(record(store)).scope(), Scope::Suite, "control: a carried store fault stops the suite");

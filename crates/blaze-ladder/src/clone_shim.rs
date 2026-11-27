@@ -446,7 +446,7 @@ impl Clones {
 #[cfg(test)]
 mod auto_copy_pub_tests {
     use crate::refusal::SourceFile;
-    use crate::run::{FrontChoice, NewFront, run_with};
+    use crate::run::{NewFront, run};
 
     const BLAZE: NewFront<'static> = NewFront {
         package: "ladder",
@@ -502,7 +502,7 @@ impl Clone for u32 {
         text.push_str(PRELUDE);
         text.push_str(body);
         let files = [SourceFile { path: "src/main.rs", text: text.as_str() }];
-        run_with(&files, "src/main.rs", None, FrontChoice::New(front), blaze_own::testing::heap().shared()).map_err(|e| {
+        run(&files, "src/main.rs", None, front, blaze_own::testing::heap().shared()).map_err(|e| {
             use core::fmt::Write as _;
             let mut s = blaze_own::String::new_in(alloc);
             let _ = write!(s, "{e}");

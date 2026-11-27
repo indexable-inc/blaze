@@ -243,9 +243,9 @@ impl<'n> Index<'n> {
     }
 
     /// The fn the back half calls on its own account as `l`, under any of the names a library
-    /// declares it by ([`crate::front::FnLang::declared_as`], the pinned core's first). Two
+    /// declares it by ([`crate::front_words::FnLang::declared_as`], the pinned core's first). Two
     /// different items under two of its names is no answer: [`Index::fn_lang_clash`] names it.
-    pub fn fn_lang(&self, l: crate::front::FnLang) -> Option<LibKey> {
+    pub fn fn_lang(&self, l: crate::front_words::FnLang) -> Option<LibKey> {
         if self.fn_lang_clash(l).is_some() {
             return None;
         }
@@ -253,7 +253,7 @@ impl<'n> Index<'n> {
     }
 
     /// Two different items declaring fn lang `l` under two of its names: the two.
-    pub fn fn_lang_clash(&self, l: crate::front::FnLang) -> Option<(LibKey, LibKey)> {
+    pub fn fn_lang_clash(&self, l: crate::front_words::FnLang) -> Option<(LibKey, LibKey)> {
         let mut found = l.declared_as().iter().filter_map(|n| self.lang(n));
         let first = found.next()?;
         found.find(|k| *k != first).map(|second| (first, second))
