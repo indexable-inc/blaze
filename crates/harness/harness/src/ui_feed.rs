@@ -146,8 +146,8 @@ mod tests {
         let mut made: Vec<(usize, u64, Rc<RefCell<Conn>>)> = Vec::new();
         let mut newest: [Option<usize>; 3] = [None; 3];
         let mut sent = 0u32;
-        for &(kind, a, b) in ops {
-            let r = usize::from(a) % repls.len();
+        for &(kind, pick, b) in ops {
+            let r = usize::from(pick) % repls.len();
             match kind % 4 {
                 // A kernel connects.
                 0 => {

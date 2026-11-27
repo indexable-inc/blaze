@@ -610,8 +610,8 @@ pub fn text_of_frames<'f>(frames: impl IntoIterator<Item = &'f [u8]>, a: H) -> S
 
 /// The `tool_detail` event of tool call `block` from a REPL cell's post (`repl_task`), in `a`.
 #[must_use]
-pub fn tool_detail(block: &str, task: &serde_json::Value, a: H) -> Body {
-    Body::ToolDetail(Detail::of_task(block, &proto::from_json(task, a), a))
+pub fn tool_detail(block: &str, task: &proto::Map, a: H) -> Body {
+    Body::ToolDetail(Detail::of_task(block, task, a))
 }
 
 /// One event as plain text (empty for partials and what a reader skips); `a` holds the main argument a tool call's
