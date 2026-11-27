@@ -15,6 +15,7 @@ use std::alloc::Global;
 
 use blaze_format::rows;
 use blaze_ids::{ContentId, crc32c};
+use blaze_int::Int;
 use blaze_keyed::{
     exec::RecordRef,
     kind::{Namespace, Tag},
@@ -127,8 +128,8 @@ impl PlaceName {
             if digits == 0 || digits > 10 || (digits > 1 && after[0] == b'0') {
                 return None;
             }
-            let number: u64 = after[..digits].iter().fold(0u64, |n, d| n * 10 + u64::from(d - b'0'));
-            slot.1 = u32::try_from(number).ok()?;
+            // A number past u32 is no store's folder: checked in u32 as it is read, no Result.
+            slot.1 = after[..digits].iter().try_fold(0u32, |n, d| n.checked_mul(10)?.checked_add(u32::from(d - b'0')))?;
             rest = &after[digits..];
         }
         rest.is_empty().then_some(out)
@@ -545,14 +546,14 @@ pub(crate) fn seal_entries<'p>(
     index_at: u64,
     payloads: impl IntoIterator<Item = (&'p [u8], u8)>,
 ) -> Sealed {
-    let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    let count = entries.len().saturate::<u32>();
     let lowest = entries.first().map_or(ContentId([0; 32]), |it| it.key);
     let highest = entries.last().map_or(ContentId([0; 32]), |it| it.key);
     let header = header_of(namespace, count, lowest, highest, index_at);
     let foot = footer_head(count, index_at);
     let mut hasher = BufferedHasher::new(SEGMENT_DIGEST);
     hasher.update(&header);
-    let mut at = u64::try_from(HEADER).unwrap_or(0);
+    let mut at = HEADER.widen_to::<u64>();
     for (bytes, pad_len) in payloads {
         hasher.update(bytes);
         let pad = usize::from(pad_len);
@@ -561,7 +562,7 @@ pub(crate) fn seal_entries<'p>(
         {
             hasher.update(z);
         }
-        at = at.saturating_add(u64::try_from(bytes.len()).unwrap_or(0)).saturating_add(u64::from(pad_len));
+        at = at.saturating_add(bytes.len().widen_to::<u64>()).saturating_add(u64::from(pad_len));
     }
     debug_assert_eq!(at, index_at, "the index follows the payloads");
     for entry in entries {
@@ -572,8 +573,8 @@ pub(crate) fn seal_entries<'p>(
     let mut footer = [0u8; FOOTER];
     footer[..16].copy_from_slice(&foot);
     footer[16..].copy_from_slice(&digest.0);
-    let entry_bytes = u64::from(count).saturating_mul(u64::try_from(ENTRY).unwrap_or(48));
-    let len = index_at.saturating_add(entry_bytes).saturating_add(u64::try_from(FOOTER).unwrap_or(48));
+    let entry_bytes = u64::from(count).saturating_mul(ENTRY.widen_to::<u64>());
+    let len = index_at.saturating_add(entry_bytes).saturating_add(FOOTER.widen_to::<u64>());
     Sealed { header, footer, described: Described { namespace, count, index_at, digest }, len }
 }
 
@@ -589,9 +590,9 @@ const MAX_STRIPE_CHUNKS: u64 = 4096;
 /// Chooses a power-of-two stripe width in BLAKE3 chunks (`>= 64 KiB`, `<= 4 MiB`) guaranteed to
 /// split `digest_len` (`>= PAR_HASH_THRESHOLD`) into at least two subtrees for `finalize_subtrees`.
 fn choose_stripe_chunks(digest_len: u64, workers: usize) -> u64 {
-    let chunk_u64 = u64::try_from(blaze_ids::b3::CHUNK_LEN).unwrap_or(1024);
+    let chunk_u64 = blaze_ids::b3::CHUNK_LEN.widen_to::<u64>();
     let total_chunks = digest_len.div_ceil(chunk_u64);
-    let target_stripes = u64::try_from(workers.saturating_mul(4).max(2)).unwrap_or(8);
+    let target_stripes = workers.saturating_mul(4).max(2).widen_to::<u64>();
     let raw = total_chunks / target_stripes;
     let mut stripe = if raw <= MIN_STRIPE_CHUNKS {
         MIN_STRIPE_CHUNKS
@@ -684,10 +685,10 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
     par: &P,
     alloc: A,
 ) -> Sealed {
-    let header_u64 = u64::try_from(HEADER).unwrap_or(128);
-    let entry_u64 = u64::try_from(ENTRY).unwrap_or(48);
-    let footer_u64 = u64::try_from(FOOTER).unwrap_or(48);
-    let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    let header_u64 = HEADER.widen_to::<u64>();
+    let entry_u64 = ENTRY.widen_to::<u64>();
+    let footer_u64 = FOOTER.widen_to::<u64>();
+    let count = entries.len().saturate::<u32>();
     let entry_bytes = u64::from(count).saturating_mul(entry_u64);
     let foot_at = index_at.saturating_add(entry_bytes);
     let digest_len = foot_at.saturating_add(16);
@@ -703,14 +704,15 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
     let highest = entries.last().map_or(ContentId([0; 32]), |it| it.key);
     let header = header_of(namespace, count, lowest, highest, index_at);
     let foot = footer_head(count, index_at);
-    let chunk_u64 = u64::try_from(blaze_ids::b3::CHUNK_LEN).unwrap_or(1024);
+    let chunk_u64 = blaze_ids::b3::CHUNK_LEN.widen_to::<u64>();
     let stripe_chunks = choose_stripe_chunks(digest_len, par.workers());
     let stripe_bytes_u64 = stripe_chunks.saturating_mul(chunk_u64);
-    let stripe_count = usize::try_from(digest_len.div_ceil(stripe_bytes_u64)).unwrap_or(0);
+    // fits: one stripe per 64 KiB or more of the segment's bytes, payloads held in memory.
+    let stripe_count = digest_len.div_ceil(stripe_bytes_u64).narrow_or_stop::<usize>();
     let ctx_key = blaze_ids::b3::context_key(SEGMENT_DIGEST);
 
     let cvs = par.map_range(stripe_count, 1, alloc, |stripe_idx, _hi| {
-        let idx_u64 = u64::try_from(stripe_idx).unwrap_or(0);
+        let idx_u64 = stripe_idx.widen_to::<u64>();
         let lo = idx_u64.saturating_mul(stripe_bytes_u64);
         let hi = lo.saturating_add(stripe_bytes_u64).min(digest_len);
         let mut hasher = BufferedSubtreeHasher::new_from_context_key(&ctx_key, idx_u64.saturating_mul(stripe_chunks));
@@ -718,11 +720,12 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
 
         // 1. Header [0 .. HEADER)
         if pos < header_u64 {
-            let seg_lo = usize::try_from(pos).unwrap_or(0);
-            let seg_hi = usize::try_from(hi.min(header_u64)).unwrap_or(HEADER);
+            // fits: both are at most HEADER (128).
+            let seg_lo = pos.narrow_or_stop::<usize>();
+            let seg_hi = hi.min(header_u64).narrow_or_stop::<usize>();
             if let Some(slice) = header.get(seg_lo..seg_hi) {
                 hasher.update(slice);
-                pos = pos.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+                pos = pos.saturating_add(slice.len().widen_to::<u64>());
             }
         }
 
@@ -736,21 +739,23 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
                 };
                 let (bytes, pad_len) = payload_at(idx);
                 let entry_start = entry.at;
-                let data_end = entry_start.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
+                let data_end = entry_start.saturating_add(bytes.len().widen_to::<u64>());
                 let pad_end = data_end.saturating_add(u64::from(pad_len));
                 if pos < data_end {
-                    let slice_lo = usize::try_from(pos.saturating_sub(entry_start)).unwrap_or(0);
-                    let slice_hi = usize::try_from(pay_hi.min(data_end).saturating_sub(entry_start)).unwrap_or(bytes.len());
+                    // fits: both are at most `data_end - entry_start`, the usize `bytes.len()`.
+                    let slice_lo = pos.saturating_sub(entry_start).narrow_or_stop::<usize>();
+                    let slice_hi = pay_hi.min(data_end).saturating_sub(entry_start).narrow_or_stop::<usize>();
                     if let Some(slice) = bytes.get(slice_lo..slice_hi) {
                         hasher.update(slice);
-                        pos = pos.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+                        pos = pos.saturating_add(slice.len().widen_to::<u64>());
                     }
                 }
                 if pos < pay_hi && pos < pad_end {
-                    let pad_take = usize::try_from(pay_hi.min(pad_end).saturating_sub(pos)).unwrap_or(0);
+                    // fits: `pos` is past the payload here, so this is at most the entry's u8 pad.
+                    let pad_take = pay_hi.min(pad_end).saturating_sub(pos).narrow_or_stop::<usize>();
                     if let Some(z) = ZEROS.get(..pad_take) {
                         hasher.update(z);
-                        pos = pos.saturating_add(u64::try_from(z.len()).unwrap_or(0));
+                        pos = pos.saturating_add(z.len().widen_to::<u64>());
                     }
                 }
                 idx = idx.saturating_add(1);
@@ -761,19 +766,19 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
         if pos < hi && pos < foot_at {
             let idx_hi = hi.min(foot_at);
             let rel = pos.saturating_sub(index_at);
-            let mut entry_idx = usize::try_from(rel / entry_u64).unwrap_or(0);
-            let mut in_entry = usize::try_from(rel % entry_u64).unwrap_or(0);
+            // fits: `rel` is below `count * ENTRY`, so the index is below the u32 `count`.
+            let mut entry_idx = (rel / entry_u64).narrow_or_stop::<usize>();
+            let mut in_entry = (rel % entry_u64).truncate_to::<usize>();
             while pos < idx_hi {
                 let Some(entry) = entries.get(entry_idx) else {
                     break;
                 };
                 let encoded = entry.encode_array();
-                let take = usize::try_from(idx_hi.saturating_sub(pos))
-                    .unwrap_or(0)
-                    .min(ENTRY.saturating_sub(in_entry));
+                // fits: within one stripe, at most MAX_STRIPE_CHUNKS * CHUNK_LEN (4 MiB).
+                let take = idx_hi.saturating_sub(pos).narrow_or_stop::<usize>().min(ENTRY.saturating_sub(in_entry));
                 if let Some(slice) = encoded.get(in_entry..in_entry.saturating_add(take)) {
                     hasher.update(slice);
-                    pos = pos.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+                    pos = pos.saturating_add(slice.len().widen_to::<u64>());
                 }
                 in_entry = 0;
                 entry_idx = entry_idx.saturating_add(1);
@@ -782,8 +787,9 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
 
         // 4. Footer head [foot_at .. digest_len)
         if pos < hi && pos < digest_len {
-            let foot_lo = usize::try_from(pos.saturating_sub(foot_at)).unwrap_or(0);
-            let foot_hi = usize::try_from(hi.min(digest_len).saturating_sub(foot_at)).unwrap_or(16);
+            // fits: both are at most the footer head's 16 bytes.
+            let foot_lo = pos.saturating_sub(foot_at).narrow_or_stop::<usize>();
+            let foot_hi = hi.min(digest_len).saturating_sub(foot_at).narrow_or_stop::<usize>();
             if let Some(slice) = foot.get(foot_lo..foot_hi) {
                 hasher.update(slice);
             }
@@ -974,14 +980,13 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
     alloc: A,
 ) -> Result<Described, StoreError> {
     let len = bytes.len();
-    let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+    let len_u64 = len.widen_to::<u64>();
     let digest_len = len_u64.saturating_sub(32);
     if par.workers() <= 1 || digest_len < PAR_HASH_THRESHOLD {
         return check_segment(bytes);
     }
     let claimed_id = bytes
-        .get(len.saturating_sub(32)..)
-        .and_then(|s| <[u8; 32]>::try_from(s).ok())
+        .get(len.saturating_sub(32)..).and_then(|s| s.first_chunk::<32>().copied())
         .map_or(ContentId([0; 32]), ContentId);
     let claimed = SegmentId(claimed_id);
     let layout = |what: &'static str, at: u64| StoreError::Layout { segment: claimed, what, at };
@@ -992,26 +997,25 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
         return Err(layout("its header does not start with `BLPS`: not a plain segment", 0));
     }
     let found_format = bytes
-        .get(4..8)
-        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .get(4..8).and_then(|s| s.first_chunk::<4>().copied())
         .map_or(0, u32::from_le_bytes);
     if found_format != SEGMENT_FORMAT {
         return Err(StoreError::Format { what: "a plain store's segment", found: found_format, wanted: SEGMENT_FORMAT });
     }
     let foot_start = len.saturating_sub(FOOTER);
     let Some(foot) = bytes.get(foot_start..) else {
-        return Err(layout("its footer does not say what its header says: it is cut short or torn", u64::try_from(foot_start).unwrap_or(0)));
+        return Err(layout("its footer does not say what its header says: it is cut short or torn", foot_start.widen_to::<u64>()));
     };
-    let count = bytes.get(16..20).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, u32::from_le_bytes);
-    let index_at = bytes.get(24..32).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
-    let foot_count = foot.get(4..8).and_then(|s| <[u8; 4]>::try_from(s).ok()).map_or(0, u32::from_le_bytes);
-    let foot_index_at = foot.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+    let count = bytes.get(16..20).and_then(|s| s.first_chunk::<4>().copied()).map_or(0, u32::from_le_bytes);
+    let index_at = bytes.get(24..32).and_then(|s| s.first_chunk::<8>().copied()).map_or(0, u64::from_le_bytes);
+    let foot_count = foot.get(4..8).and_then(|s| s.first_chunk::<4>().copied()).map_or(0, u32::from_le_bytes);
+    let foot_index_at = foot.get(8..16).and_then(|s| s.first_chunk::<8>().copied()).map_or(0, u64::from_le_bytes);
     if foot.get(0..4) != Some(&FOOTER_MAGIC[..]) || foot_count != count || foot_index_at != index_at {
-        return Err(layout("its footer does not say what its header says: it is cut short or torn", u64::try_from(foot_start).unwrap_or(0)));
+        return Err(layout("its footer does not say what its header says: it is cut short or torn", foot_start.widen_to::<u64>()));
     }
-    let header_u64 = u64::try_from(HEADER).unwrap_or(128);
-    let entry_u64 = u64::try_from(ENTRY).unwrap_or(48);
-    let footer_u64 = u64::try_from(FOOTER).unwrap_or(48);
+    let header_u64 = HEADER.widen_to::<u64>();
+    let entry_u64 = ENTRY.widen_to::<u64>();
+    let footer_u64 = FOOTER.widen_to::<u64>();
     let end = index_at
         .checked_add(u64::from(count).saturating_mul(entry_u64))
         .and_then(|it| it.checked_add(footer_u64));
@@ -1021,16 +1025,17 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
 
     // Parallel BLAKE3 Merkle digest over `bytes[..len - 32]`.
     let hashed_bytes = bytes.get(..len.saturating_sub(32)).unwrap_or(&[]);
-    let chunk_u64 = u64::try_from(blaze_ids::b3::CHUNK_LEN).unwrap_or(1024);
+    let chunk_u64 = blaze_ids::b3::CHUNK_LEN.widen_to::<u64>();
     let stripe_chunks = choose_stripe_chunks(digest_len, par.workers());
-    let stripe_bytes = usize::try_from(stripe_chunks.saturating_mul(chunk_u64)).unwrap_or(65_536);
+    // fits: at most MAX_STRIPE_CHUNKS * CHUNK_LEN (4 MiB).
+    let stripe_bytes = stripe_chunks.saturating_mul(chunk_u64).narrow_or_stop::<usize>();
     let stripe_count = hashed_bytes.len().div_ceil(stripe_bytes);
     let ctx_key = blaze_ids::b3::context_key(SEGMENT_DIGEST);
     let cvs = par.map_range(stripe_count, 1, alloc, |stripe_idx, _hi| {
         let byte_lo = stripe_idx.saturating_mul(stripe_bytes);
         let byte_hi = byte_lo.saturating_add(stripe_bytes).min(hashed_bytes.len());
         let slice = hashed_bytes.get(byte_lo..byte_hi).unwrap_or(&[]);
-        let start_chunk = u64::try_from(stripe_idx).unwrap_or(0).saturating_mul(stripe_chunks);
+        let start_chunk = stripe_idx.widen_to::<u64>().saturating_mul(stripe_chunks);
         let mut hasher = blaze_ids::b3::SubtreeHasher::new_from_context_key(&ctx_key, start_chunk);
         hasher.update(slice);
         hasher.finalize_non_root()
@@ -1053,8 +1058,9 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
         return Err(layout("its bytes are not the ones its digest names: torn, cut short or forged", 0));
     }
 
-    let count_usize = usize::try_from(count).unwrap_or(0);
-    let index_usize = usize::try_from(index_at).unwrap_or(0);
+    let count_usize = count.widen_to::<usize>();
+    // fits: `index_at + count * ENTRY + FOOTER` was checked equal to `len`, a usize.
+    let index_usize = index_at.narrow_or_stop::<usize>();
     let run_len = count_usize.saturating_mul(ENTRY);
     let Some(run) = bytes.get(index_usize..index_usize.saturating_add(run_len)) else {
         return Err(layout("its index does not start aligned after the header and end at the footer", index_at));
@@ -1062,7 +1068,7 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
 
     let check_entry_range = |lo: usize, hi: usize| -> Option<StoreError> {
         for i in lo..hi {
-            let at = index_at.saturating_add(u64::try_from(i.saturating_mul(ENTRY)).unwrap_or(0));
+            let at = index_at.saturating_add(i.saturating_mul(ENTRY).widen_to::<u64>());
             let Some(row_bytes) = run.get(i.saturating_mul(ENTRY)..i.saturating_add(1).saturating_mul(ENTRY)) else {
                 return Some(layout("an entry places its payload outside the payloads", at));
             };
@@ -1101,7 +1107,7 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
             return Err(layout("its header's lowest or highest key is not its index's", 32));
         }
     }
-    let ns_raw = bytes.get(8..16).and_then(|s| <[u8; 8]>::try_from(s).ok()).map_or(0, u64::from_le_bytes);
+    let ns_raw = bytes.get(8..16).and_then(|s| s.first_chunk::<8>().copied()).map_or(0, u64::from_le_bytes);
     Ok(Described { namespace: Namespace(ns_raw), count, index_at, digest: claimed.0 })
 }
 
@@ -1725,7 +1731,9 @@ pub(crate) fn find(run: &[u8], key: &ContentId) -> Option<usize> {
 /// [`find`] over `n` entries whose `i`th key `key_of` reads: the entries a lookup touches are
 /// the `i` it asks for, which a test counts as pages.
 pub(crate) fn find_by<'a>(n: usize, key: &ContentId, key_of: impl FnMut(usize) -> &'a [u8]) -> Option<usize> {
-    rows::seek_from(0, n, 0, &key.0, key_of).ok()
+    // `Err` is where the key would go (a binary search's insertion point), not an error.
+    let Ok(at) = rows::seek_from(0, n, 0, &key.0, key_of) else { return None };
+    Some(at)
 }
 
 /// The positions of `keys` in a run of `n` entries whose `i`th key `key_of` reads, in the
@@ -1753,7 +1761,8 @@ pub fn find_many<'a>(n: usize, keys: &[ContentId], mut key_of: impl FnMut(usize)
             found[at] = answer;
             continue;
         }
-        let answer = seeker.seek(n, &key.0, &mut key_of).ok();
+        // `Err` is where the key would go (a binary search's insertion point), not an error.
+        let answer = if let Ok(at) = seeker.seek(n, &key.0, &mut key_of) { Some(at) } else { None };
         found[at] = answer;
         last = Some((key, answer));
     }
