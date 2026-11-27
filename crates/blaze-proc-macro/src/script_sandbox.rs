@@ -29,7 +29,7 @@ use blaze_build_script::key::{CMode, RunLimits};
 use blaze_build_script::git::{self, GitFiles};
 use blaze_build_script::probe::{self, Row, Table};
 use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
-use blaze_expand::seen::{MemberDirError, SeenRoot};
+use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_wasi::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
@@ -43,38 +43,174 @@ pub const READS_CAP: usize = 1 << 16;
 pub mod dep_mount;
 use dep_mount::DepViews;
 
-/// What a script sees as its package's root (decision D96), owned for [`Script`]: a
-/// dependency's package is the tree, served at `/package`; a member's workspace is the tree,
-/// served at `/workspace`, the member at its dir in it. Read only through [`ScriptRoot::seen`],
-/// so the mount points keep one home (`blaze_expand::seen`, rule 30) and a dependency is never
-/// mistaken for a workspace's root package (both had the folder `""`; rule 76).
+/// What a script sees as its package's root (decisions D96, D230), owned for [`Script`]: a
+/// registry dependency's package is the tree, served at `/package`; a git dependency's
+/// repository is the tree, served at `/repo`, the package at its dir in it; a member's
+/// workspace is the tree, served at `/workspace`, the member at its dir in it. Read only
+/// through [`ScriptRoot::seen`], so the mount points keep one home (`blaze_expand::seen`, rule
+/// 30) and a dependency is never mistaken for a workspace's root package (both had the folder
+/// `""`; rule 76).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptRoot {
-    /// `None`: a dependency; `Some(dir)`: a member at `dir`, checked by `SeenRoot::member`.
-    member: Option<Arc<str>>,
+    at: RootAt,
+}
+
+/// Where [`ScriptRoot`]'s tree is: each dir checked by `SeenRoot::git` or `SeenRoot::member`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RootAt {
+    Package,
+    Git(Arc<str>),
+    Member(Arc<str>),
 }
 
 impl blaze_own::Share for ScriptRoot {}
 
 impl ScriptRoot {
-    /// A dependency's (registry, git, toolchain) script: it sees `/package`.
+    /// A registry or toolchain dependency's script: it sees `/package`.
     pub const fn package() -> ScriptRoot {
-        ScriptRoot { member: None }
+        ScriptRoot { at: RootAt::Package }
+    }
+
+    /// A git dependency's script, its package at `dir` in its repository (`""`: at its root):
+    /// it sees `/repo/<dir>` with the repository at `/repo` (D230); a `dir` that is not a
+    /// plain path under it is refused by name.
+    pub fn git(dir: &str) -> Result<ScriptRoot, RepoDirError<'_>> {
+        SeenRoot::git(dir)?;
+        Ok(ScriptRoot { at: RootAt::Git(Arc::from(dir)) })
     }
 
     /// A workspace member's script at `dir` under the workspace (`""`: its root package); a
     /// `dir` that is not a plain path under it is refused by name.
     pub fn member(dir: &str) -> Result<ScriptRoot, MemberDirError<'_>> {
         SeenRoot::member(dir)?;
-        Ok(ScriptRoot { member: Some(Arc::from(dir)) })
+        Ok(ScriptRoot { at: RootAt::Member(Arc::from(dir)) })
     }
 
     pub fn seen(&self) -> SeenRoot<'_> {
-        match &self.member {
-            None => SeenRoot::Package,
-            Some(dir) => SeenRoot::Member { dir },
+        match &self.at {
+            RootAt::Package => SeenRoot::Package,
+            RootAt::Git(dir) => SeenRoot::Git { dir },
+            RootAt::Member(dir) => SeenRoot::Member { dir },
         }
     }
+}
+
+/// Why a fetched package's record gives its script no tree ([`fetched_tree`]).
+#[derive(Debug)]
+pub enum FetchedTreeError {
+    /// The package's dir in its repository is not a plain path (`SeenRoot::git`).
+    RepoDir { dir: String },
+    /// A row of the record would not decode.
+    Decode { path: String, why: blaze_fetch::PackRefused },
+    /// A submodule row (`0o160000`) of the record holds no 20-byte commit.
+    SubmoduleRow { path: String },
+    /// A populated submodule's record is not a git commit's, or not the commit its gitlink
+    /// names: the record handed for `path` is another tree's.
+    SubmoduleCommit { path: String, gitlink: [u8; 20] },
+    /// A populated submodule was handed for `path`, where no gitlink of the trees above it is.
+    SubmoduleUnlinked { path: String },
+}
+
+impl std::fmt::Display for FetchedTreeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RepoDir { dir } => write!(f, "{}", RepoDirError { dir: dir.as_str() }),
+            Self::Decode { path, why } => write!(f, "`{path}` of the fetched record does not decode: {why:?}"),
+            Self::SubmoduleRow { path } => write!(f, "the submodule row `{path}` of the fetched record holds no 20-byte commit"),
+            Self::SubmoduleCommit { path, gitlink } => {
+                write!(f, "the record handed for submodule `{path}` is not the git commit its gitlink names (")?;
+                for byte in gitlink {
+                    write!(f, "{byte:02x}")?;
+                }
+                f.write_str(")")
+            }
+            Self::SubmoduleUnlinked { path } => write!(f, "a submodule record was handed for `{path}`, which no gitlink of the repository names"),
+        }
+    }
+}
+
+impl std::error::Error for FetchedTreeError {}
+
+/// A submodule's record, opened by its commit ([`blaze_fetch::PackView::open_source`] of
+/// `SourceId::Git { commit }`, which checked it is that commit's), at its full path in the
+/// superproject's tree (a nested submodule's path runs through its parents').
+#[derive(Clone, Copy)]
+pub struct Populated<'v> {
+    pub path: &'v str,
+    pub view: blaze_fetch::PackView<'v>,
+}
+
+/// The tree a fetched package's build script is served and the root it sees it at: the ONE
+/// home of a fetched script's mount plan (D230; both callers, blaze-cli scripts.rs `tree_of`
+/// and wasm64_compile.rs, take it).
+///
+/// - `git` `Some(commit)`: `view` is that commit's record, the whole repository; it is served
+///   whole at `/repo` and the package at `dir` in it (`/repo/<dir>`), as Cargo's checkout of
+///   the repository gives a git dependency. Each gitlink of the tree is filled from the
+///   `populated` record handed for its path (whose commit must be the gitlink's), recursively
+///   through the populated records' own gitlinks; a gitlink with none handed stays an
+///   unpopulated submodule, whose reads are refused by name ([`TreeFault::Submodule`]).
+/// - `git` `None`: a registry crate's record (`dir` `""`): its package at `/package`.
+///
+/// A row is decoded in `alloc`, then copied into the tree.
+pub fn fetched_tree<A: core::alloc::Allocator + Copy>(
+    view: &blaze_fetch::PackView<'_>,
+    dir: &str,
+    git: Option<git::Oid>,
+    populated: &[Populated<'_>],
+    alloc: A,
+) -> Result<(Tree, ScriptRoot), FetchedTreeError> {
+    let Some(commit) = git else {
+        let (files, submodules) = record_rows(view, "", alloc)?;
+        let tree = mem_tree_with_submodules(files.iter().map(|(p, b)| (p.as_str(), b.as_slice())), submodules.iter().map(|(p, c)| (p.as_str(), *c)), dir, None);
+        return Ok((tree, ScriptRoot::package()));
+    };
+    let root = ScriptRoot::git(dir).map_err(|error| FetchedTreeError::RepoDir { dir: error.dir.to_owned() })?;
+    let (mut files, mut unfilled) = record_rows(view, "", alloc)?;
+    let mut used = vec![false; populated.len()];
+    // Each round fills the gitlinks a record handed for their path covers; a filled record's
+    // own gitlinks join `unfilled` for the next round. Bounded: each record is used once.
+    let mut submodules: Vec<(String, [u8; 20])> = Vec::new();
+    while let Some((path, gitlink)) = unfilled.pop() {
+        let Some(at) = populated.iter().position(|it| it.path == path) else {
+            submodules.push((path, gitlink));
+            continue;
+        };
+        let sub = &populated[at].view;
+        if used[at] || sub.kind() != blaze_fetch::pack::Kind::Git || sub.source()[..20] != gitlink || sub.source()[20..] != [0u8; 12] {
+            return Err(FetchedTreeError::SubmoduleCommit { path, gitlink });
+        }
+        used[at] = true;
+        let (sub_files, sub_links) = record_rows(sub, &path, alloc)?;
+        files.extend(sub_files);
+        unfilled.extend(sub_links);
+    }
+    if let Some(at) = used.iter().position(|used| !used) {
+        return Err(FetchedTreeError::SubmoduleUnlinked { path: populated[at].path.to_owned() });
+    }
+    let tree = mem_tree_with_submodules(files.iter().map(|(p, b)| (p.as_str(), b.as_slice())), submodules.iter().map(|(p, c)| (p.as_str(), *c)), "", Some(commit));
+    Ok((tree, root))
+}
+
+/// The files and the gitlinks of `view`, each path under `prefix` (`""`: as the record has it).
+#[expect(clippy::type_complexity, reason = "the two lists one record gives")]
+fn record_rows<A: core::alloc::Allocator + Copy>(
+    view: &blaze_fetch::PackView<'_>,
+    prefix: &str,
+    alloc: A,
+) -> Result<(Vec<(String, Vec<u8>)>, Vec<(String, [u8; 20])>), FetchedTreeError> {
+    let under = |path: &str| if prefix.is_empty() { path.to_owned() } else { format!("{prefix}/{path}") };
+    let (mut files, mut links) = (Vec::with_capacity(view.len()), Vec::new());
+    for entry in view.entries() {
+        if entry.mode == blaze_fetch::Mode::Submodule {
+            let commit = entry.submodule_commit().ok_or_else(|| FetchedTreeError::SubmoduleRow { path: under(entry.path) })?;
+            links.push((under(entry.path), commit));
+            continue;
+        }
+        let bytes = entry.read_in(alloc).map_err(|why| FetchedTreeError::Decode { path: under(entry.path), why })?;
+        files.push((under(entry.path), bytes.as_slice().to_vec()));
+    }
+    Ok((files, links))
 }
 
 /// How much of standard error is kept.
@@ -521,7 +657,8 @@ impl Script {
 /// Why a script was stopped by the sandbox: each names what it did.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Refusal {
-    /// A path outside `/workspace` and `OUT_DIR`, a write outside `OUT_DIR`, a link out.
+    /// A path outside the served tree's mount (`/package`, `/repo` or `/workspace`) and
+    /// `OUT_DIR`, one that climbs above `/`, a write outside `OUT_DIR`, a link out.
     Path(String),
     /// `OUT_DIR` grew past its bytes or files.
     OutDir(String),
@@ -2119,6 +2256,8 @@ mod side_refusal_tests;
 mod escape_tests;
 #[cfg(all(test, unix))]
 mod served_tests;
+#[cfg(test)]
+mod repo_root_tests;
 
 #[cfg(test)]
 mod submodule_tests {

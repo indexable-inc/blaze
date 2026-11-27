@@ -6,7 +6,8 @@
 //!   its features ([`subject`]), its source that subject over the graph's source (the lock's
 //!   pins, the manifests, the target, the ask and the home's module listings, among them
 //!   [`MODULE_LISTING`]) and the command's [`MODE`]. Nothing of the machine is in it: the roots a
-//!   script sees are `/package` or `/workspace/<dir>` (D96).
+//!   script sees are `/package`, `/repo/<dir>` (a git dependency, D230) or `/workspace/<dir>`
+//!   (D96).
 //! - READS: the `UnitGraph` record (its graph); the `Script` record of each script whose
 //!   `links` metadata it is given (`DEP_<LINKS>_*`: the links graph) AND of every script
 //!   upstream of those (their `links_inputs` closure: a producer may forward an upstream
@@ -56,7 +57,7 @@ use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AVec, Alloc, Erased};
 use blaze_proc_macro::native_unit::{NativeSetting, placed};
 use blaze_proc_macro::script::ScriptRuntime;
-use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
+use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, fetched_tree};
 use blaze_proc_macro::script_unit::{self, Setting, links_closure};
 use blaze_proc_macro::spawn_route::SpawnSetting;
 use blaze_unit_graph::{CfgAtom, Records, StoreSources, Unit, UnitGraph, UnitId, UnitKind};
@@ -798,34 +799,16 @@ fn tree_of(files: &Files<'_>, checkout: crate::engine_script_reads::Served<'_>, 
             }
             (Err(error), _) => Err(failed("a member folder a script cannot see", format_args!("the build script of {package}: its folder '{dir}': {error}"), false)),
         },
+        // The one mount plan of a fetched package (D230): a git dependency's repository whole
+        // at `/repo`, its package at `/repo/<dir>`; a registry crate at `/package`. Submodule
+        // records are not handed yet (git-dep-root.md, piece C2): a gitlink stays unpopulated
+        // and a read in it is refused by name.
         Files::Pack { view, dir, git } => {
             let Ok(frame) = bstd::mem::Frame::new(bstd::mem::Tag::Other) else {
                 return Err(failed("a build script's decode frame failed", format_args!("the build script of {package}: out of memory"), false));
             };
-            let mut decoded: blaze_own::Vec<(&str, blaze_fetch::FileBytes<'_, &bstd::mem::Frame>), &bstd::mem::Frame> =
-                blaze_own::Vec::with_capacity_in(view.len(), &frame);
-            let mut submodules: blaze_own::Vec<(&str, [u8; 20]), &bstd::mem::Frame> = blaze_own::Vec::new_in(&frame);
-            for entry in view.entries() {
-                if entry.mode == blaze_fetch::Mode::Submodule {
-                    if let Some(commit) = entry.submodule_commit() {
-                        submodules.push((entry.path, commit));
-                    }
-                    continue;
-                }
-                let bytes = entry.read_in(&frame).map_err(|why| {
-                    failed("a build script's pack entry failed to decode", format_args!("the build script of {package}: {}: {}", entry.path, blaze_text::Shown(&why)), false)
-                })?;
-                decoded.push((entry.path, bytes));
-            }
-            Ok((
-                mem_tree_with_submodules(
-                    decoded.iter().map(|(p, b)| (*p, b.as_slice())),
-                    submodules.iter().copied(),
-                    dir,
-                    *git,
-                ),
-                ScriptRoot::package(),
-            ))
+            fetched_tree(view, dir, *git, &[], &frame)
+                .map_err(|why| failed("a build script's fetched tree was refused", format_args!("the build script of {package}: {why}"), false))
         }
     }
 }
