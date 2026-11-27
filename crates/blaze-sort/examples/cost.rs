@@ -9,11 +9,15 @@
 // Implementing `RadixKey`, a `#[rustc_specialization_trait]`, asks for the feature.
 #![feature(min_specialization)]
 
-use std::cmp::Ordering;
-use std::fmt::Debug;
-use std::hint::black_box;
+use core::cmp::Ordering;
+use core::fmt::Debug;
+use core::hint::black_box;
+// Std's, the program's edge: bstd's facade depends on blaze-sort (`bstd::sort`), so an example
+// on bstd would link two copies of this crate. Left: the clock and the command line (and the
+// standard library's stable `sort_by`, the column it is measured against).
 use std::time::Instant;
 
+use blaze_own::{Alloc, CollectIn as _, Vec};
 use blaze_rng::SplitMix64 as Rng;
 use blaze_sort::RadixKey;
 
@@ -90,10 +94,10 @@ fn best(mut body: impl FnMut() -> u128) -> f64 {
 }
 
 /// Nanoseconds a key of sorting copies of `src` with `sort`, the copy's own time taken off.
-fn sort_cost<T: Copy>(src: &[T], mut sort: impl FnMut(&mut [T])) -> f64 {
+fn sort_cost<T: Copy>(alloc: Alloc<'static>, src: &[T], mut sort: impl FnMut(&mut [T])) -> f64 {
     let n = src.len();
     let reps = (4_000_000 / n).max(1);
-    let mut work = src.to_vec();
+    let mut work = Vec::from_slice_in(src, alloc);
     let copy = best(|| {
         let start = Instant::now();
         for _ in 0..reps {
@@ -106,7 +110,7 @@ fn sort_cost<T: Copy>(src: &[T], mut sort: impl FnMut(&mut [T])) -> f64 {
         let start = Instant::now();
         for _ in 0..reps {
             work.copy_from_slice(src);
-            sort(black_box(&mut work));
+            sort(black_box(work.as_mut_slice()));
             black_box(&work);
         }
         start.elapsed().as_nanos()
@@ -133,31 +137,31 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
     let alloc = heap.alloc();
     for &n in sizes {
         let mut rng = Rng::new(n as u64 ^ 0x5eed);
-        let src: Vec<T> = (0..n).map(|_| T::make(&mut rng)).collect();
+        let src: Vec<T, _> = (0..n).map(|_| T::make(&mut rng)).collect_in(alloc);
         let name = T::NAME;
 
-        let copy = sort_cost(&src, |_| {});
+        let copy = sort_cost(alloc, &src, |_| {});
         let _ = copy;
-        let core_stable = sort_cost(&src, |v| v.sort_by(T::order));
-        let core_unstable = sort_cost(&src, |v| v.sort_unstable_by(T::order));
-        let ours = sort_cost(&src, |v| blaze_sort::sort(v));
-        let ours_in = sort_cost(&src, |v| blaze_sort::sort_in(alloc, v).unwrap());
+        let core_stable = sort_cost(alloc, &src, |v| v.sort_by(T::order));
+        let core_unstable = sort_cost(alloc, &src, |v| v.sort_unstable_by(T::order));
+        let ours = sort_cost(alloc, &src, |v| blaze_sort::sort(v));
+        let ours_in = sort_cost(alloc, &src, |v| blaze_sort::sort_in(alloc, v).unwrap());
         row("sort", name, n, "key", core_unstable, ours);
         row("sort_in", name, n, "key", core_unstable, ours_in);
         row("sort_in/stable", name, n, "key", core_stable, ours_in);
 
         let mut sorted = src.clone();
         sorted.sort_by(T::order);
-        let already = sort_cost(&sorted, |v| blaze_sort::sort(v));
-        let already_core = sort_cost(&sorted, |v| v.sort_unstable_by(T::order));
+        let already = sort_cost(alloc, &sorted, |v| blaze_sort::sort(v));
+        let already_core = sort_cost(alloc, &sorted, |v| v.sort_unstable_by(T::order));
         row("sort/sorted", name, n, "key", already_core, already);
 
-        let pairs: Vec<(T, u32)> = src.iter().enumerate().map(|(at, &k)| (k, at as u32)).collect();
-        let core_by_key = sort_cost(&pairs, |v| v.sort_by(|a, b| T::order(&a.0, &b.0)));
-        let ours_by_key = sort_cost(&pairs, |v| blaze_sort::sort_by_key_in(alloc, v, |p| p.0).unwrap());
+        let pairs: Vec<(T, u32), _> = src.iter().enumerate().map(|(at, &k)| (k, at as u32)).collect_in(alloc);
+        let core_by_key = sort_cost(alloc, &pairs, |v| v.sort_by(|a, b| T::order(&a.0, &b.0)));
+        let ours_by_key = sort_cost(alloc, &pairs, |v| blaze_sort::sort_by_key_in(alloc, v, |p| p.0).unwrap());
         row("sort_by_key", name, n, "key", core_by_key, ours_by_key);
 
-        let probes: Vec<T> = (0..1024).map(|_| T::make(&mut rng)).collect();
+        let probes: Vec<T, _> = (0..1024).map(|_| T::make(&mut rng)).collect_in(alloc);
         let core_search = call_cost(1 << 16, |at| {
             black_box(sorted.binary_search_by(|x| T::order(x, &probes[at & 1023])).is_ok());
         });
@@ -167,10 +171,10 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
         row("binary_search", name, n, "probe", core_search, ours_search);
 
         // A needle that is not there: the whole slice is read.
-        let absent = probes.iter().copied().find(|p| !src.contains(p)).unwrap_or(probes[0]);
+        let absent = probes.iter().copied().find(|p| !src.as_slice().contains(p)).unwrap_or(probes[0]);
         let reps = (4_000_000 / n).max(1);
         let core_contains = call_cost(reps, |_| {
-            black_box(black_box(&src).contains(black_box(&absent)));
+            black_box(black_box(src.as_slice()).contains(black_box(&absent)));
         }) / n as f64;
         let ours_contains = call_cost(reps, |_| {
             black_box(blaze_sort::contains(black_box(&src), black_box(&absent)));
@@ -202,7 +206,7 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
         }) / n as f64;
         row("min", name, n, "key", core_min, ours_min);
 
-        let core_dedup = sort_cost(&sorted, |v| {
+        let core_dedup = sort_cost(alloc, &sorted, |v| {
             let mut kept = 1;
             for at in 1..v.len() {
                 if !T::order(&v[at], &v[kept - 1]).is_eq() {
@@ -212,7 +216,7 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
             }
             black_box(kept);
         });
-        let ours_dedup = sort_cost(&sorted, |v| {
+        let ours_dedup = sort_cost(alloc, &sorted, |v| {
             black_box(blaze_sort::dedup(v));
         });
         row("dedup", name, n, "key", core_dedup, ours_dedup);
@@ -220,10 +224,11 @@ fn table<T: Bench>(sizes: &[usize], heap: &'static blaze_own::Heap) {
 }
 
 /// `cmp` for the `Ord` keys: two equal slices, read to the end.
-fn cmp_rows<T: Bench + Ord>(sizes: &[usize]) {
+fn cmp_rows<T: Bench + Ord>(sizes: &[usize], heap: &'static blaze_own::Heap) {
+    let alloc = heap.alloc();
     for &n in sizes {
         let mut rng = Rng::new(n as u64);
-        let src: Vec<T> = (0..n).map(|_| T::make(&mut rng)).collect();
+        let src: Vec<T, _> = (0..n).map(|_| T::make(&mut rng)).collect_in(alloc);
         let twin = src.clone();
         let reps = (4_000_000 / n).max(1);
         let core = call_cost(reps, |_| {
@@ -242,12 +247,12 @@ fn threshold<T: Bench>(heap: &'static blaze_own::Heap) {
     println!("{:<10} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10}", "type", "n", "core", "core-img", "insertion", "msd", "lsd");
     for n in [4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 2048, 4096] {
         let mut rng = Rng::new(n as u64);
-        let src: Vec<T> = (0..n).map(|_| T::make(&mut rng)).collect();
-        let core = sort_cost(&src, |v| v.sort_unstable_by(T::order));
-        let core_images = sort_cost(&src, |v| blaze_sort::kernels::core_on_images(v));
-        let insertion = if n <= 128 { sort_cost(&src, |v| blaze_sort::kernels::insertion(v)) } else { f64::NAN };
-        let msd = sort_cost(&src, |v| blaze_sort::kernels::msd(v));
-        let lsd = sort_cost(&src, |v| blaze_sort::kernels::lsd(alloc, v).unwrap());
+        let src: Vec<T, _> = (0..n).map(|_| T::make(&mut rng)).collect_in(alloc);
+        let core = sort_cost(alloc, &src, |v| v.sort_unstable_by(T::order));
+        let core_images = sort_cost(alloc, &src, |v| blaze_sort::kernels::core_on_images(v));
+        let insertion = if n <= 128 { sort_cost(alloc, &src, |v| blaze_sort::kernels::insertion(v)) } else { f64::NAN };
+        let msd = sort_cost(alloc, &src, |v| blaze_sort::kernels::msd(v));
+        let lsd = sort_cost(alloc, &src, |v| blaze_sort::kernels::lsd(alloc, v).unwrap());
         println!("{:<10} {n:>6} {core:>10.2} {core_images:>10.2} {insertion:>10.2} {msd:>10.2} {lsd:>10.2}", T::NAME);
     }
 }
@@ -269,6 +274,6 @@ fn main() {
     table::<(u32, u32)>(sizes, heap);
     table::<f64>(sizes, heap);
     table::<Short>(sizes, heap);
-    cmp_rows::<u32>(sizes);
-    cmp_rows::<u64>(sizes);
+    cmp_rows::<u32>(sizes, heap);
+    cmp_rows::<u64>(sizes, heap);
 }
