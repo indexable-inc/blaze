@@ -53,6 +53,19 @@ fn stop(status: i32, why: &str) -> ! {
     std::process::exit(status)
 }
 
+/// [`stop`] for a run whose program already ran: says `why`, flushes stdio and leaves by
+/// `_exit`, so dyld TLS destructors cannot try JIT stub resolution after the control thread
+/// stopped.
+fn stop_now(status: i32, why: &str) -> ! {
+    // The process ends below whether or not its last words could be written.
+    let _ = writeln!(std::io::stderr().lock(), "blaze: {why}");
+    // SAFETY: flushes every stdio stream and ends the process at once; nothing runs after.
+    unsafe {
+        libc::fflush(core::ptr::null_mut());
+        libc::_exit(status)
+    }
+}
+
 /// What a sidecar says.
 enum Sidecar {
     /// Legacy daemon sidecar: `socket` + `program` (64 hex digits).
@@ -618,21 +631,42 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
-            let _ = std::fs::write(&meta_path, format!("pid={}\npackage={pkg}\nstarted_ms={now_ms}\n", std::process::id()));
+            if let Err(why) =
+                std::fs::write(&meta_path, format!("pid={}\npackage={pkg}\nstarted_ms={now_ms}\n", std::process::id()))
+            {
+                stop(CANNOT_RUN, &format!("{}: the run's meta file {} could not be written: {why}", telemetry::VAR, meta_path.display()));
+            }
             let Ok(cpath) = CString::new(path.into_vec()) else {
                 stop(CANNOT_RUN, &format!("{} holds a NUL byte", telemetry::VAR));
             };
             let mapped = match blaze_launch_rt::telemetry::MappedRing::attach_file(&cpath) {
                 Ok(ring) => ring,
-                Err(_) => match blaze_launch_rt::telemetry::MappedRing::create(
-                    &cpath,
-                    blaze_launch_rt::telemetry::DEFAULT_CAP,
-                ) {
-                    Ok(ring) => ring,
-                    Err(why) => stop(CANNOT_RUN, &format!("{} could not open telemetry ring: {why}", telemetry::VAR)),
-                },
+                // No file there yet: this launcher makes the run's ring. Any other refusal (a
+                // corrupt or foreign file) is kept as it is, for whoever reads it.
+                Err(blaze_launch_rt::telemetry::TelemetryError::Absent) => {
+                    match blaze_launch_rt::telemetry::MappedRing::create(&cpath, blaze_launch_rt::telemetry::DEFAULT_CAP) {
+                        Ok(ring) => ring,
+                        Err(why) => stop(
+                            CANNOT_RUN,
+                            &format!("{}: could not create the telemetry ring {}: {why}", telemetry::VAR, path_buf.display()),
+                        ),
+                    }
+                }
+                Err(why) => stop(
+                    CANNOT_RUN,
+                    &format!(
+                        "{}: {} is there but is not a telemetry ring this launcher can attach ({why}); it was left untouched",
+                        telemetry::VAR,
+                        path_buf.display(),
+                    ),
+                ),
             };
-            let _ = mapped.install_forever();
+            if let Err(why) = mapped.install_forever() {
+                stop(
+                    CANNOT_RUN,
+                    &format!("{}: the telemetry ring {} could not be installed: {why}", telemetry::VAR, path_buf.display()),
+                );
+            }
             if open_explore {
                 if let (Ok(exe), Some(runs_dir)) = (std::env::current_exe(), path_buf.parent()) {
                     let _ = std::process::Command::new(exe)
@@ -691,16 +725,31 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
             Ok(status) => stop(STOPPED, &format!("the run returned status {status} where it ends the process")),
             Err(run_mode::RunModeError::Unwound) => {
                 if let Some(sink) = unwound_sink.as_ref() {
+                    // The marker is how the parent learns the entry unwound: a marker not written
+                    // ends the run with blaze's own status and says where, never a bare 101.
                     match sink {
                         UnwoundSink::File(path) => {
-                            let _ = std::fs::write(path, b"1");
+                            if let Err(why) = std::fs::write(path, b"1") {
+                                stop_now(STOPPED, &format!(
+                                    "the program's entry unwound, and the unwind marker {} could not be written: {why}",
+                                    path.display(),
+                                ));
+                            }
                         }
                         UnwoundSink::Fd(fd) => {
                             use std::os::fd::AsRawFd;
                             let frame: [u8; 5] = [0, 0, 0, 1, b'1'];
                             // SAFETY: `fd` is the open launcher-owned unwind socket; writes a
                             // single 5-byte length-prefixed sentinel frame before exiting 101.
-                            let _ = unsafe { libc::write(fd.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+                            let wrote = unsafe { libc::write(fd.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+                            if usize::try_from(wrote).ok() != Some(frame.len()) {
+                                let why = std::io::Error::last_os_error();
+                                stop_now(STOPPED, &format!(
+                                    "the program's entry unwound, and the unwind marker frame on descriptor {} was not written whole ({wrote} of {} bytes): {why}",
+                                    fd.as_raw_fd(),
+                                    frame.len(),
+                                ));
+                            }
                         }
                     }
                     // SAFETY: flush stdio buffers and exit directly with `_exit(101)` so dyld TLS

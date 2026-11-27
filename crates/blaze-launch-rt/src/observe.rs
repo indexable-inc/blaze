@@ -393,7 +393,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
             let ptr = unsafe { f(a0, a1) };
             if guard.is_some() && crate::telemetry::should_sample_alloc(a0) {
                 let frames = crate::telemetry::capture_caller_frames(2);
-                let _ = crate::telemetry::emit(Event::alloc(
+                crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     kind.alloc_op(),
                     crate::telemetry::now_ns(),
@@ -410,7 +410,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
             unsafe { f(a0 as *mut u8, a1, a2) };
             if guard.is_some() && crate::telemetry::alloc_sample_bytes() == 0 && a0 != 0 {
                 let frames = crate::telemetry::capture_caller_frames(2);
-                let _ = crate::telemetry::emit(Event::alloc(
+                crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     AllocOp::RustDealloc,
                     crate::telemetry::now_ns(),
@@ -428,7 +428,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
             let ptr = unsafe { f(a0 as *mut u8, a1, a2, a3) };
             if guard.is_some() && crate::telemetry::should_sample_alloc(a3) {
                 let frames = crate::telemetry::capture_caller_frames(2);
-                let _ = crate::telemetry::emit(Event::alloc(
+                crate::telemetry::emit_lossy(Event::alloc(
                     crate::telemetry::current_thread_id(),
                     AllocOp::RustRealloc,
                     crate::telemetry::now_ns(),
@@ -524,7 +524,7 @@ extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
     let slot = unsafe { ((stub + 8) as *const u64).read() } as u32;
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
-    let _ = crate::telemetry::emit(crate::telemetry::Event::hook_hit(
+    crate::telemetry::emit_lossy(crate::telemetry::Event::hook_hit(
         tid,
         blaze_launch::Slot(slot),
         ts,
@@ -646,7 +646,7 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
         let mut stack = cell.borrow_mut();
         stack.enter(slot, real_lr as u64, caller_sp as u64, ts, |unwound| {
             crate::telemetry::record_unwound_span();
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_unwound(
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
                 tid,
                 unwound.slot,
                 ts,
@@ -658,7 +658,7 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
     });
     match outcome {
         Ok(blaze_launch::telemetry::EnterOutcome::Hooked { span, parent }) => {
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_enter(
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_enter(
                 tid,
                 slot,
                 ts,
@@ -684,7 +684,7 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
         let mut stack = cell.borrow_mut();
         stack.leave(current_sp as u64, ts, |unwound| {
             crate::telemetry::record_unwound_span();
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_unwound(
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
                 tid,
                 unwound.slot,
                 ts,
@@ -696,7 +696,7 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
     });
     match left {
         Ok(Ok(span)) => {
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_exit(
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_exit(
                 tid,
                 span.slot,
                 ts,
@@ -742,7 +742,7 @@ pub fn restore_unwind_frames() -> usize {
                 drained_len += 1;
             }
             crate::telemetry::record_unwound_span();
-            let _ = crate::telemetry::emit(crate::telemetry::Event::span_unwound(
+            crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
                 tid,
                 u.slot,
                 ts,

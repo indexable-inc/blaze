@@ -24,10 +24,12 @@
 
 #![cfg(target_os = "linux")]
 
+use blaze_sys::Errno;
 use blaze_sys::linux::fdctl::{MemfdFlags, memfd_create};
 use blaze_sys::posix::proc::{Elf64_Addr, Elf64_Phdr, PF_R, PF_X, PT_LOAD};
 use blaze_sys::posix::types::{c_int, c_void, size_t};
 use std::ffi::CString;
+use std::io::Write as _;
 use std::sync::Mutex;
 
 const SYMBOL: usize = 24;
@@ -46,6 +48,8 @@ struct Table {
     bodies: Vec<(u64, u64, Box<str>)>,
     /// The file of the bodies there were when it was made: its descriptor, and how many.
     file: Option<(i32, usize)>,
+    /// Why no symbol file can be made, once one could not: said once, then not tried again.
+    off: Option<SymbolsError>,
 }
 
 /// One table a process: a process has one launcher. Locked for a push or for the making of
@@ -58,7 +62,7 @@ pub fn add(base: usize, mapping: usize, offset: u64, len: u64, name: &str) {
     // A thread that panicked under the lock left the table whole: a push is one call.
     let mut table = TABLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // alloc: the launcher's table of names, for the life of the process
-    let table = table.get_or_insert_with(|| Table { base, len: mapping, bodies: Vec::new(), file: None });
+    let table = table.get_or_insert_with(|| Table { base, len: mapping, bodies: Vec::new(), file: None, off: None });
     table.bodies.push((offset, len, name.into()));
 }
 
@@ -115,18 +119,49 @@ pub fn file(bodies: &[(u64, u64, Box<str>)]) -> Vec<u8> {
     out
 }
 
+/// Why the symbol file of placed code could not be made: the program's frames are then
+/// `<unknown>`, and the launcher says so once (`symbols: off`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SymbolsError {
+    /// `memfd_create` refused the file.
+    Create { errno: Errno },
+    /// `write` to the memfd refused after `done` of `of` bytes.
+    Write { done: usize, of: usize, errno: Errno },
+    /// `write` to the memfd took nothing after `done` of `of` bytes.
+    Stalled { done: usize, of: usize },
+}
+
+impl core::fmt::Display for SymbolsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let at = "(blaze-launch-rt symbols.rs)";
+        match *self {
+            SymbolsError::Create { errno } => write!(f, "memfd_create of the symbol file refused: {errno} {at}"),
+            SymbolsError::Write { done, of, errno } => {
+                write!(f, "writing the symbol file refused after {done} of {of} bytes: {errno} {at}")
+            }
+            SymbolsError::Stalled { done, of } => {
+                write!(f, "writing the symbol file took no bytes after {done} of {of} {at}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for SymbolsError {}
+
 /// A memfd that holds `bytes`: its descriptor, left open for the life of the process.
-fn kept(bytes: &[u8]) -> Option<i32> {
-    let file = memfd_create(blaze_sys::Path::new(c"blaze-launch-symbols"), MemfdFlags::CLOSE_ON_EXEC).ok()?;
+fn kept(bytes: &[u8]) -> Result<i32, SymbolsError> {
+    let file = memfd_create(blaze_sys::Path::new(c"blaze-launch-symbols"), MemfdFlags::CLOSE_ON_EXEC)
+        .map_err(|errno| SymbolsError::Create { errno })?;
     let mut done = 0;
     while done < bytes.len() {
-        let wrote = blaze_sys::linux::write(file.fd(), &bytes[done..]).ok()?;
+        let wrote = blaze_sys::linux::write(file.fd(), &bytes[done..])
+            .map_err(|errno| SymbolsError::Write { done, of: bytes.len(), errno })?;
         if wrote == 0 {
-            return None;
+            return Err(SymbolsError::Stalled { done, of: bytes.len() });
         }
         done += wrote;
     }
-    Some(file.into_raw())
+    Ok(file.into_raw())
 }
 
 /// `dl_iterate_phdr` as the program is bound to it: every image the system reports, then the
@@ -147,13 +182,28 @@ pub unsafe extern "C" fn iterate(
     let (base, len, fd) = {
         let mut table = TABLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(table) = table.as_mut() else { return 0 };
+        // Decided once: after the first refusal the process has no symbol file of placed code,
+        // says so once, and is not asked again (no retry per backtrace).
+        if table.off.is_some() {
+            return 0;
+        }
         let fd = match table.file {
             Some((fd, of)) if of == table.bodies.len() => fd,
-            _ => {
-                let Some(fd) = kept(&file(&table.bodies)) else { return 0 };
-                table.file = Some((fd, table.bodies.len()));
-                fd
-            }
+            _ => match kept(&file(&table.bodies)) {
+                Ok(fd) => {
+                    table.file = Some((fd, table.bodies.len()));
+                    fd
+                }
+                Err(why) => {
+                    table.off = Some(why);
+                    // The process goes on whether or not this line could be written.
+                    drop(writeln!(
+                        std::io::stderr().lock(),
+                        "blaze: symbols: off ({why}): frames in placed code print as <unknown>"
+                    ));
+                    return 0;
+                }
+            },
         };
         (table.base, table.len, fd)
     };

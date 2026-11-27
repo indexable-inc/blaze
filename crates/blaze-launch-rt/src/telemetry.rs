@@ -64,6 +64,9 @@ pub enum TelemetryError {
     BadMask { cap: u32, mask: u64 },
     /// OS call failed while opening, sizing, or mapping the shared file.
     Os { call: &'static str, errno: i32 },
+    /// [`MappedRing::attach_file`] found no file at the path (`ENOENT`): the one refusal a
+    /// caller may answer by creating the ring.
+    Absent,
 }
 
 impl fmt::Display for TelemetryError {
@@ -90,6 +93,7 @@ impl fmt::Display for TelemetryError {
             TelemetryError::Os { call, errno } => {
                 write!(f, "telemetry ring `{call}` failed with errno {errno}")
             }
+            TelemetryError::Absent => f.write_str("no telemetry ring file is there"),
         }
     }
 }
@@ -451,7 +455,10 @@ impl MappedRing {
         // SAFETY: `path` is a live NUL-terminated string.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
         if fd < 0 {
-            return Err(TelemetryError::Os { call: "open(attach)", errno: last_errno() });
+            return Err(match last_errno() {
+                libc::ENOENT => TelemetryError::Absent,
+                errno => TelemetryError::Os { call: "open(attach)", errno },
+            });
         }
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         // SAFETY: `fd` is open and `st` is valid writable memory.
@@ -482,11 +489,12 @@ impl MappedRing {
     }
 
     /// Leaks the mapping for the lifetime of the launcher process and installs it as the
-    /// active global telemetry sink.
-    pub fn install_forever(self) -> &'static Telemetry<'static> {
+    /// active global telemetry sink. Errs (and installs nothing) when the mapping does not
+    /// attach as a ring; the mapping stays leaked either way, as the process is about to stop.
+    pub fn install_forever(self) -> Result<&'static Telemetry<'static>, TelemetryError> {
         let leaked = std::boxed::Box::leak(std::boxed::Box::new(self));
-        let _ = install_global(leaked.base, leaked.bytes);
-        &leaked.ring
+        install_global(leaked.base, leaked.bytes)?;
+        Ok(&leaked.ring)
     }
 }
 
@@ -604,7 +612,10 @@ pub fn current_cpu_and_node() -> (u16, u8) {
 }
 
 /// Emits `event` into the active global telemetry ring, stamping its hardware CPU core + NUMA
-/// node automatically when unset.
+/// node automatically when unset. `false`: no ring is installed, or the ring was full or
+/// contended (counted in its header's `dropped`). Hooks that cannot act on that use
+/// [`emit_lossy`].
+#[must_use = "a dropped event must be decided on; hooks that cannot act on it call `emit_lossy`"]
 #[inline]
 pub fn emit(mut event: Event) -> bool {
     let Some(ring) = active_ring() else {
@@ -616,6 +627,15 @@ pub fn emit(mut event: Event) -> bool {
         event.flags = node;
     }
     ring.try_push(event)
+}
+
+/// The one home for best-effort emits from hooks on the program's hot path (alloc, IO, sync,
+/// spans), which have no caller to hand an error to and must not change what the program does.
+#[inline]
+pub fn emit_lossy(event: Event) {
+    // Lossy by design: a full or contended ring already counted this drop in `Header::dropped`
+    // (shown in `Stats::dropped`), and with no ring installed telemetry is off for this run.
+    let _ = emit(event);
 }
 
 /// Increments the global ring's `shadow_overflows` counter, if installed.
@@ -943,6 +963,28 @@ mod tests {
         drop(reader);
         drop(writer);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The launcher creates a ring only where none is (`Absent`): a file that is there but is
+    /// not a ring is refused by what is wrong with it and left as it was. Fails if
+    /// `attach_file`'s `ENOENT => Absent` arm is removed (the missing file is then `Os`), or if
+    /// a corrupt file maps to `Absent` (the launcher would then truncate the evidence).
+    #[test]
+    fn attach_says_absent_only_for_a_missing_file_and_keeps_a_corrupt_one() {
+        let dir = std::env::temp_dir();
+        let missing = dir.join(format!("blaze-telem-absent-{}.ring", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let missing_c = std::ffi::CString::new(missing.to_str().expect("utf8 path")).expect("cstr");
+        assert_eq!(MappedRing::attach_file(&missing_c).err(), Some(TelemetryError::Absent));
+
+        let corrupt = dir.join(format!("blaze-telem-corrupt-{}.ring", std::process::id()));
+        let junk = [0xa5u8; 4096];
+        std::fs::write(&corrupt, junk).expect("write a corrupt ring");
+        let corrupt_c = std::ffi::CString::new(corrupt.to_str().expect("utf8 path")).expect("cstr");
+        let got = MappedRing::attach_file(&corrupt_c).err();
+        assert!(matches!(got, Some(TelemetryError::BadMagic { .. })), "{got:?}");
+        assert_eq!(std::fs::read(&corrupt).expect("the corrupt ring is still there"), junk);
+        let _ = std::fs::remove_file(&corrupt);
     }
 
     #[test]
