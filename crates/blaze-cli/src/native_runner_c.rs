@@ -563,15 +563,12 @@ fn built_stored_files_present(home: Option<&str>, payload: &[u8], alloc: Alloc<'
 /// every crate it depends on; a `links` producer whose `DEP_<LINKS>_*` a reader's script read is
 /// one of the reader's direct dependencies (the cargo book, "links": the metadata goes to the
 /// dependents' scripts), so it is in `done` when its reader asks. One that is not is refused by
-/// name ([`DepOut::NotYet`]), never laid from its deferred record.
-///
-/// `refused`: the crates whose C step was refused (engine_native.rs `image_for` leaves their C
-/// out of the image): a reader of one's `OUT_DIR` is refused naming it ([`DepOut::Refused`]),
-/// so its C is left out too, never built against a deferred record.
+/// name ([`DepOut::NotYet`]), never laid from its deferred record. A crate whose C step fails
+/// fails the image (engine_native.rs `prepare_crates`, `NativeError::CTasks`), so no reader runs
+/// after it.
 pub(crate) struct Producers<'p> {
     pub(crate) scripts: &'p [(usize, ScriptIn<'p>)],
     pub(crate) done: &'p [(usize, ScriptIn<'p>)],
-    pub(crate) refused: &'p [usize],
     pub(crate) graph: &'p [u8],
 }
 
@@ -602,8 +599,6 @@ pub(crate) enum DepOut {
     /// Crate `r`'s script ran with it, and its C step has not run yet: the order broke
     /// ([`Producers`]), and its deferred record lacks what its C makes.
     NotYet { r: usize },
-    /// Crate `r`'s C step ran and was refused: what its reader needs of it was never made.
-    Refused { r: usize },
     /// The producer's record does not open as a script's outputs.
     Record { r: usize },
 }
@@ -619,9 +614,6 @@ pub(crate) fn dep_out<'p>(producers: &Producers<'p>, guest: &str) -> Result<(Scr
     let Some(&(r, _)) = producers.scripts.iter().find(|(_, script)| out_dir_of(script).is_some_and(|opened| opened.out_dir() == guest)) else {
         return Err(DepOut::NoProducer);
     };
-    if producers.refused.contains(&r) {
-        return Err(DepOut::Refused { r });
-    }
     let Some(&(_, built)) = producers.done.iter().find(|(at, _)| *at == r) else { return Err(DepOut::NotYet { r }) };
     let opened = out_dir_of(&built).ok_or(DepOut::Record { r })?;
     Ok((built, opened.crate_digest().0))
@@ -651,7 +643,6 @@ fn dep_tree<'d, 's, 'a>(
                 "a request names `{guest}`, the OUT_DIR of `{}`, whose C step has not run before its reader's (engine_native.rs `image_for` runs dependencies first)",
                 list.name(r)
             ))),
-            Err(DepOut::Refused { r }) => Err(lay(format_args!("a request names `{guest}`, the OUT_DIR of `{}`, whose own C step was refused (said above)", list.name(r)))),
             Err(DepOut::Record { r }) => Err(lay(format_args!("a request names `{guest}`, and the record `{}` left does not open as a script's outputs", list.name(r)))),
         };
     };
@@ -1261,24 +1252,21 @@ mod dep_out_tests {
         let built = script(2, payload(&[("include/zstd.h", b"zstd"), ("include/zstd_config.h", b"#define ZSTD_MT 1")]));
         let scripts = [(4usize, deferred)];
         let done = [(4usize, built)];
-        let producers = Producers { scripts: &scripts, done: &done, refused: &[], graph: &[] };
+        let producers = Producers { scripts: &scripts, done: &done, graph: &[] };
         let (laid, digest) = dep_out(&producers, OUT).expect("the producer is found");
         assert_eq!(laid.out, built.out, "the reader is not laid the record the producer's C step left");
         let opened = OutputsRef::open(crate::scripts::payload_parts(laid.payload).expect("a run").1).expect("outputs");
         assert!(opened.all_files().any(|(name, _)| name == "include/zstd_config.h"), "the tree's header is not laid");
 
         let again = [(4usize, script(3, payload(&[("include/zstd.h", b"zstd"), ("include/zstd_config.h", b"#define ZSTD_MT 1")])))];
-        let equal = dep_out(&Producers { scripts: &scripts, done: &again, refused: &[], graph: &[] }, OUT).expect("found").1;
+        let equal = dep_out(&Producers { scripts: &scripts, done: &again, graph: &[] }, OUT).expect("found").1;
         assert_eq!(equal, digest, "a producer rebuilt to equal files moved its reader's key");
         let moved = [(4usize, script(5, payload(&[("include/zstd.h", b"zstd"), ("include/zstd_config.h", b"#define ZSTD_MT 0")])))];
-        let other = dep_out(&Producers { scripts: &scripts, done: &moved, refused: &[], graph: &[] }, OUT).expect("found").1;
+        let other = dep_out(&Producers { scripts: &scripts, done: &moved, graph: &[] }, OUT).expect("found").1;
         assert_ne!(other, digest, "a changed generated header did not move its reader's key");
 
-        let early = Producers { scripts: &scripts, done: &[], refused: &[], graph: &[] };
+        let early = Producers { scripts: &scripts, done: &[], graph: &[] };
         assert_eq!(dep_out(&early, OUT).map(|(_, d)| d), Err(DepOut::NotYet { r: 4 }), "a producer whose C has not run was laid");
-        // A producer whose C was refused: its reader is refused naming it, never laid.
-        let failed = Producers { scripts: &scripts, done: &[], refused: &[4], graph: &[] };
-        assert_eq!(dep_out(&failed, OUT).map(|(_, d)| d), Err(DepOut::Refused { r: 4 }));
         assert_eq!(dep_out(&producers, "/target/debug/build/lz4-sys-9/out").map(|(_, d)| d), Err(DepOut::NoProducer));
     }
 }

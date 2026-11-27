@@ -853,7 +853,6 @@ fn prepare_crates<'r, 'm: 's, 's>(
         ran.push((r, ScriptIn { name, out: run.out, payload }));
     }
     let mut done: Vec<(usize, ScriptIn<'s>), &'s Frame> = Vec::with_capacity_in(ran.len(), scratch);
-    let mut refused: Vec<usize, &Frame> = Vec::new_in(scratch);
     let deferred_total: u32 = if c_tasks.is_some() {
         let count = ran
             .iter()
@@ -875,14 +874,6 @@ fn prepare_crates<'r, 'm: 's, 's>(
             Some(c) => {
                 let package = list.name(r);
                 let defers = crate::scripts::payload_parts(script.payload).and_then(|(_, record)| blaze_build_script::outputs::OutputsRef::open(record).ok()).is_some_and(|o| o.c_requests().next().is_some());
-                if defers && let Some(dep) = list.deps(r).find(|d| refused.contains(d)) {
-                    watch.see(blaze_screen::Step::Says);
-                    err.line(cx, format_args!("the C of {package}: not built, as the C of {} it depends on was refused (said above); a call into either stops naming its C name ({RULE} `image_for`)", list.name(dep)))
-                        .map_err(|e| NativeError::Store(CliError::Out(e)))?;
-                    refused.push(r);
-                    deferred_done = deferred_done.saturating_add(1);
-                    continue;
-                }
                 if defers {
                     use core::fmt::Write as _;
                     let mut label = blaze_own::FixedString::<{ blaze_screen::ITEM_LABEL_BYTES }>::new();
@@ -902,7 +893,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
                         groups: &groups,
                     }));
                 }
-                let producers = crate::native_runner_c::Producers { scripts: &ran, done: &done, refused: &refused, graph: sections.graph };
+                let producers = crate::native_runner_c::Producers { scripts: &ran, done: &done, graph: sections.graph };
                 let built = crate::native_runner_c::built_for(cx, c, store, &list, r, package, script, &producers, scratch);
                 if defers {
                     deferred_done = deferred_done.saturating_add(1);
@@ -915,14 +906,12 @@ fn prepare_crates<'r, 'm: 's, 's>(
                         }
                         script
                     }
-                    Err(why) => {
-                        watch.see(blaze_screen::Step::Says);
-                        let refusal = NativeError::CTasks { package: held(package, ask), words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) };
-                        err.line(cx, format_args!("{refusal}; its archives are left out of this image, and only code that calls one of its C names stops, naming it"))
-                            .map_err(|e| NativeError::Store(CliError::Out(e)))?;
-                        refused.push(r);
-                        continue;
-                    }
+                    // A failed C step fails the program's image naming the package (rule 3, no
+                    // fallback): an image without the package's archives was a stopgap of the
+                    // rebuild (c37a1429e4, "not a merge candidate"), never a decided design (D174
+                    // decides only that the C is compiled lazily, here), and it hid the failure
+                    // (CI run 46051980331: psm, ring, corosensei) until a call into its C names.
+                    Err(why) => return Err(NativeError::CTasks { package: held(package, ask), words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) }),
                 }
             }
         };
