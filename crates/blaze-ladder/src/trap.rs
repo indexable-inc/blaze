@@ -155,11 +155,9 @@ impl core::fmt::Display for TrapCode {
     }
 }
 
-/// The `brk` immediate of the AArch64 instruction `word`, when it is a `brk`
-/// (`1101 0100 001 imm16 000 00`: 0xd4200000 with the immediate in bits 5 to 20).
-pub const fn brk_code(word: u32) -> Option<u16> {
-    if word & 0xffe0_001f == 0xd420_0000 { Some(((word >> 5) & 0xffff) as u16) } else { None }
-}
+/// The `brk` immediate of the AArch64 instruction `word`, when it is a `brk`: `blaze_code::a64`'s,
+/// its home.
+pub use blaze_code::a64::brk_code;
 
 /// Addresses `lo..hi`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

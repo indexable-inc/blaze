@@ -696,8 +696,9 @@ mod tests {
     use crate::macho::{Chain, PAGE};
     use crate::native_dylib::FLAT_LOOKUP;
 
+    use blaze_code::a64::RET;
+
     const START: u64 = 0x4000;
-    const RET: u32 = 0xd65f_03c0;
     /// Where the hand-laid program ends (a page): the image's code lands here.
     const PROGRAM_END: u64 = 0x10000;
     const SHIFT: u64 = PROGRAM_END - START;
