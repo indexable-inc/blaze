@@ -340,6 +340,38 @@ fn two_principals_or_two_bindings_are_refused() {
     assert!(fx.t.dynamic(&[r.iter, r.item_u8, r.item_u16]).is_err(), "Item = u8 and Item = u16");
 }
 
+/// CI's crash of `two_principals_or_two_bindings_are_refused` (glibc "corrupted double-linked
+/// list" when `fx` dropped): `dynamic`'s `Err` (a 16-byte-aligned `CheckError`) must not be
+/// written past its result slot into `fx`, whose trailing `Vec`s would then free garbage. The
+/// fields' capacity and length are the same after the `Err` calls as before; the control does
+/// the same around an `Ok` call. A miscompile that writes the error over `fx` fails the first
+/// `assert_eq!` deterministically instead of crashing later in the allocator.
+///
+/// Prints: `test suite::dyn_objects::dynamic_error_leaves_the_world_unwritten ... ok`
+#[test]
+fn dynamic_error_leaves_the_world_unwritten() {
+    let (mut fx, r) = rows();
+    let before = fx.trailing_raw();
+    let e = fx.t.dynamic(&[r.a, r.iter]);
+    assert!(e.is_err(), "dyn A + Iterator");
+    assert_eq!(fx.trailing_raw(), before, "after `dyn A + Iterator`'s Err");
+    let e = fx.t.dynamic(&[r.iter, r.item_u8, r.item_u16]);
+    assert!(e.is_err(), "Item = u8 and Item = u16");
+    assert_eq!(fx.trailing_raw(), before, "after `Item = u8 + Item = u16`'s Err");
+}
+
+/// The control: an `Ok` call leaves the same fields as they were.
+///
+/// Prints: `test suite::dyn_objects::dynamic_ok_leaves_the_world_unwritten ... ok`
+#[test]
+fn dynamic_ok_leaves_the_world_unwritten() {
+    let (mut fx, r) = rows();
+    let before = fx.trailing_raw();
+    let ok = fx.t.dynamic(&[r.a]);
+    assert!(ok.is_ok(), "dyn A");
+    assert_eq!(fx.trailing_raw(), before, "after `dyn A`'s Ok");
+}
+
 /// `fn f(x: &dyn Bad, y: &dyn Bad, z: &dyn Tr, w: &dyn Ok) {}` over `trait Bad { fn new() ->
 /// u8; }`, `trait Tr { const N: u8; }`, `trait Ok { fn m(&self) -> u8; }`: the codes, names
 /// and rules of the body's diagnostics.

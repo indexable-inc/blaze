@@ -216,6 +216,21 @@ impl Fx {
         }
     }
 
+    /// The capacity and length of each trailing `Vec` field, in declaration order:
+    /// `const_params`, `assoc_generics`, `attrs`, `legacy`, `hidden_members`. A write past a
+    /// callee's result slot into a stack copy of `Fx` shows here as a change no call made
+    /// (suite/dyn_objects.rs `dynamic_error_leaves_the_world_unwritten`).
+    #[cfg(test)]
+    pub(crate) fn trailing_raw(&self) -> [(usize, usize); 5] {
+        [
+            (self.const_params.capacity(), self.const_params.len()),
+            (self.assoc_generics.capacity(), self.assoc_generics.len()),
+            (self.attrs.capacity(), self.attrs.len()),
+            (self.legacy.capacity(), self.legacy.len()),
+            (self.hidden_members.capacity(), self.hidden_members.len()),
+        ]
+    }
+
     /// Makes the member `name` of `container` (a struct's field, an inherent impl's fn)
     /// private to a module the checked body is not in: `member_visible` answers `false`.
     pub fn hide_member(&mut self, container: ItemKey, name: &str) {
