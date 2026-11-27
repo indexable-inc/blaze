@@ -145,6 +145,26 @@ pub struct ContextPart<A: Allocator> {
     pub estimate: String<A>,
 }
 
+/// Nothing used of an unknown window, nothing allocated.
+impl<A: Allocator + Clone> DefaultIn<A> for ContextUse<A> {
+    fn try_default_in(alloc: A) -> Result<Self, blaze_own::AllocFailure> {
+        Ok(Self::new_in(0, 0, alloc))
+    }
+}
+
+/// Every field empty, nothing allocated.
+impl<A: Allocator + Clone> DefaultIn<A> for ContextPart<A> {
+    fn try_default_in(alloc: A) -> Result<Self, blaze_own::AllocFailure> {
+        Ok(Self {
+            id: String::new_in(alloc.clone()),
+            name: String::new_in(alloc.clone()),
+            tokens: 0,
+            of: String::new_in(alloc.clone()),
+            estimate: String::new_in(alloc),
+        })
+    }
+}
+
 impl<A: Allocator> ContextPart<A> {
     /// [`ContextPart::estimate`] for a part counted with harness's tokenizer.
     pub const O200K: &str = "o200k_base";
@@ -166,6 +186,13 @@ pub struct PlanWindow<A: Allocator> {
     pub warn: bool,
     /// The agent refuses for it: the window is used up (claude's `rejected`, or all of it used).
     pub limited: bool,
+}
+
+/// An unnamed window, nothing used, nothing allocated.
+impl<A: Allocator + Clone> DefaultIn<A> for PlanWindow<A> {
+    fn try_default_in(alloc: A) -> Result<Self, blaze_own::AllocFailure> {
+        Ok(Self { name: String::new_in(alloc), used: 0.0, resets_at: None, warn: false, limited: false })
+    }
 }
 
 impl<A: Allocator> PlanWindow<A> {
@@ -232,6 +259,24 @@ pub struct Detail<A: Allocator> {
     /// What the cell draws (mcp/src/ui/), or null.
     pub ui: Value<A>,
     pub logs: String<A>,
+}
+
+/// Every field empty (null values), nothing allocated.
+impl<A: Allocator + Clone> DefaultIn<A> for Detail<A> {
+    fn try_default_in(alloc: A) -> Result<Self, blaze_own::AllocFailure> {
+        Ok(Self {
+            block: String::new_in(alloc.clone()),
+            cell: String::new_in(alloc.clone()),
+            status: String::new_in(alloc.clone()),
+            ms: None,
+            code: String::new_in(alloc.clone()),
+            effects: Vec::new_in(alloc.clone()),
+            effects_dropped: 0,
+            value: Value::Null,
+            ui: Value::Null,
+            logs: String::new_in(alloc),
+        })
+    }
 }
 
 /// One step a cell took outside the REPL (mcp/src/effects.ts).
