@@ -7,17 +7,21 @@
 //! [`BecomeRefusal`]), never built as a call and a return: that would drop the caller's locals
 //! after the callee runs and grow the stack on every recursive `become`.
 //!
-//! Taken as tail calls: a direct fn item (not a tuple constructor, not `"rust-call"`, not an
-//! intrinsic, not dispatched through a vtable), a fn pointer not of `"rust-call"`, and a method
-//! resolved to an instance (not `"rust-call"`, not through a vtable), outside a coroutine, with
+//! Taken as tail calls: a direct fn item (not a tuple constructor, not an intrinsic, not
+//! dispatched through a vtable), a fn pointer, and a method resolved to an instance (not
+//! through a vtable), a `"rust-call"` callee with its tuple spread, outside a coroutine, with
 //! no adjustment on the operand or the call, within 16 parentheses; then the ABI must let the
 //! callee reuse the caller's frame (no C-variadic callee, no argument in stack memory, no
 //! `byval` parameter, the same return lowering and hidden result pointer, a caller buffer for
 //! every by-reference argument). Whether every argument fits the target's argument registers
 //! is the emitter's check, made for the target the code is emitted for (`emit_tail_call`).
 //! blaze-body-lower and
-//! blaze-body-build refuse the same shapes and ABI reasons, except that the body path builds an
-//! intrinsic in place, a vtable method and a `"rust-call"` fn item as tail calls.
+//! blaze-body-build refuse the same shapes and ABI reasons, except two the body path takes
+//! (RFC 3407 allows both): an intrinsic, which it builds in place and returns (no frame is
+//! grown), and a method through a vtable, tail-called through the slot's loaded pointer. The
+//! walk keeps [`BecomeRefusal::Intrinsic`] and [`BecomeRefusal::DynMethod`]: its intrinsic and
+//! vtable-call paths (walk.rs `intrinsic`, `dyn_call`) end in a value or an ordinary call, and
+//! taking either would mean a second copy of them; the walk is the old side of the switch.
 
 use core::alloc::Allocator;
 
@@ -58,10 +62,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 let list = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
                 let t = self.adjusted_ty(callee)?;
                 match self.node_at(callee, t)? {
-                    PNode::FnPtr(_, header) => {
-                        if pointer_abi(header.abi) == Some(Abi::RustCall) {
-                            return refuse(BecomeRefusal::RustCall);
-                        }
+                    PNode::FnPtr(..) => {
                         self.work.push(Task::BecomeCall(call_e));
                         for &a in list.iter().rev() {
                             if let Repr::Agg(_) = self.adjusted_repr(a)? {
@@ -75,9 +76,6 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     PNode::FnDef(item, fn_args) => {
                         if matches!(self.expr_def(callee), Some(Def::Ctor { kind: CtorKind::Tuple, .. })) {
                             return refuse(BecomeRefusal::Ctor);
-                        }
-                        if self.adts.abi(item) == Some(Abi::RustCall) {
-                            return refuse(BecomeRefusal::RustCall);
                         }
                         if self.adts.intrinsic(item).is_some() {
                             return refuse(BecomeRefusal::Intrinsic);
@@ -105,9 +103,6 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             Expr::MethodCall { receiver, args, .. } => {
                 let instance = self.method_callee(call_e)?;
-                if self.adts.abi(instance.item) == Some(Abi::RustCall) {
-                    return refuse(BecomeRefusal::RustCall);
-                }
                 if self.dyn_slot(call_e, instance)?.is_some() {
                     return refuse(BecomeRefusal::DynMethod);
                 }
@@ -201,6 +196,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 Some(d) if k >= d => self.unnamed_c_pass(a, g, repr)?,
                 _ => self.pass(g, repr, abi, item_opt)?,
             });
+        }
+        // A "rust-call" callee written with its tuple whole (`become f(a, (b, c))`, a fn item, a
+        // method or a pointer): its fields are the arguments, as on every call (walk.rs
+        // `spread_tuple`, the one home), before a `#[track_caller]` location is appended.
+        if abi == Abi::RustCall {
+            self.spread_tuple(&mut reprs, &mut passes)?;
         }
         let ty = self.expr_ty(e)?;
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;

@@ -37,6 +37,31 @@ fn an_eligible_become_is_a_tail_call() {
     assert!(text.contains("tail_call "), "become f(41) must be a real tail call:\n{text}");
 }
 
+/// `extern "rust-call" fn f(a: u32, t: (u32, u32)) -> u32;` `fn main() -> u32 { become f(1,
+/// (2, 3)) }`: a tail call whose tuple is spread into three arguments, as every call of a
+/// "rust-call" fn is (walk.rs `spread_tuple`) and as the body path builds it (term.rs
+/// `tail_call`, `regular_ops`). RFC 3407 refuses no ABI that the caller's frame can be reused
+/// across. Removing the `spread_tuple` in `become_call` leaves two arguments (the tuple whole)
+/// against the callee's three parameters, and the count below fails.
+#[test]
+fn a_rust_call_become_is_a_tail_call_of_its_spread_tuple() {
+    let mut w = TestWorld::new();
+    let t = w.tuple(&[U32, U32]);
+    w.func(1, "main", &[], U32);
+    w.func(3, "f", &[U32, t], U32);
+    w.rust_call.extend([ItemKey(3)]);
+    let mut b = BodyBuf::new();
+    let n: [ExprId; 3] = core::array::from_fn(|i| b.int(i as u128 + 1, None));
+    let tuple_e = b.tuple(&[n[1], n[2]]);
+    let call = b.call("f", &[n[0], tuple_e]);
+    let root = b.e(Expr::Become { value: call });
+    let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("become f(1, (2, 3)) is built: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    let line = text.lines().find(|l| l.contains("tail_call ")).unwrap_or_else(|| panic!("a real tail call:\n{text}"));
+    let (_, args) = line.rsplit_once('(').unwrap_or_else(|| panic!("a tail call prints its arguments: {line}"));
+    assert_eq!(args.matches(", ").count() + 1, 3, "the tuple's two fields are arguments after `a`: {line}\n{text}");
+}
+
 /// `fn main() -> i32 { become 41 }`: no call, so no tail call: refused with
 /// `BecomeRefusal::NotACall` at the operand. Removing the `_ => refuse(BecomeRefusal::NotACall)`
 /// arm of `eval_become` (back to `Task::Return` + `Task::Eval`) makes this build and fail.

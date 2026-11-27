@@ -1102,11 +1102,11 @@ pub enum BecomeRefusal {
     Ctor,
     /// The callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`).
     CalleeNotFn,
-    /// The callee is of the `"rust-call"` ABI (its tuple is spread, not passed).
-    RustCall,
-    /// The callee is an intrinsic, built in place rather than called.
+    /// The callee is an intrinsic, built in place rather than called. The walk's only: the body
+    /// path builds a table or float intrinsic in place and returns its value.
     Intrinsic,
-    /// The callee is a method called through a trait object's vtable.
+    /// The callee is a method called through a trait object's vtable. The walk's only: the body
+    /// path tail-calls the slot's loaded pointer.
     DynMethod,
     /// The `become` is in a coroutine (`async`) body, whose frame is its state.
     Coroutine,
@@ -1134,7 +1134,6 @@ impl fmt::Display for BecomeRefusal {
             BecomeRefusal::Adjusted => f.write_str("its operand or call has an adjustment on its value"),
             BecomeRefusal::Ctor => f.write_str("its callee is a tuple struct or variant constructor"),
             BecomeRefusal::CalleeNotFn => f.write_str("its callee is no fn item and no fn pointer (a closure, a `dyn Fn`, an `F: Fn`)"),
-            BecomeRefusal::RustCall => f.write_str("its callee is of the \"rust-call\" ABI"),
             BecomeRefusal::Intrinsic => f.write_str("its callee is an intrinsic"),
             BecomeRefusal::DynMethod => f.write_str("its callee is a method called through a vtable"),
             BecomeRefusal::Coroutine => f.write_str("it is in a coroutine (`async`) body"),
