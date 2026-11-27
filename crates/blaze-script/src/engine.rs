@@ -258,22 +258,49 @@ enum Ended {
     TimedOut { stdout: Vec<u8> },
 }
 
-#[cfg(unix)]
-fn status_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    status.code().or_else(|| status.signal().map(|n| -n)).unwrap_or(-1)
+/// The two pipes a command's output is read from, by the index [`run_to_end`] gives them.
+const PIPES: [&str; 2] = ["standard output", "standard error"];
+
+/// What a pipe's reader thread hands over.
+enum Chunk {
+    Bytes(Vec<u8>),
+    /// The pipe reached its end.
+    End,
+    /// Reading the pipe failed: what it had sent before is all there is, so the run is refused.
+    Failed(std::io::Error),
 }
 
-#[cfg(not(unix))]
-fn status_code(status: std::process::ExitStatus) -> i32 {
-    status.code().unwrap_or(-1)
+/// Why [`run_to_end`] has no ending to give.
+#[derive(Debug)]
+enum Unran {
+    /// The program could not be started.
+    Start(std::io::Error),
+    /// It started and `what` failed after: its output would be cut short, or it may still run.
+    After { what: String, error: std::io::Error },
+}
+
+impl Unran {
+    fn after(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> Unran {
+        let what = what.into();
+        move |error| Unran::After { what, error }
+    }
+}
+
+/// Kills a child this run gives up on and reaps it; a kill or a reap that fails is said (the
+/// program may be left running), never dropped.
+fn kill_and_reap(child: &mut std::process::Child, why: &str) -> Result<(), Unran> {
+    child.kill().map_err(Unran::after(format!("killing it {why}")))?;
+    child.wait().map_err(Unran::after(format!("reaping it after killing it {why}")))?;
+    Ok(())
 }
 
 /// Runs `argv` in `cwd` under exactly `env`, no standard input, both outputs read to their end
 /// (as `communicate` does) within `timeout` seconds of the spawn; past it the program is killed.
-fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::Result<Ended> {
+/// A pipe that cannot be read, or a reader that stops without reaching its pipe's end, is
+/// [`Unran::After`]: never an output quietly cut short.
+fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> Result<Ended, Unran> {
     let Some((program, args)) = argv.split_first() else {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no program to run"));
+        return Err(Unran::Start(std::io::Error::new(std::io::ErrorKind::InvalidInput, "no program to run")));
     };
     let began = Instant::now();
     #[allow(clippy::disallowed_methods, reason = "as `crate::run`: a script starts a program here; `cwd` is always given")]
@@ -286,11 +313,12 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(Unran::Start)?;
     // Each pipe is read on a thread of its own and handed over in chunks, so the deadline is
     // kept while a program (or a child it left holding the pipe) writes or is silent.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "blaze-script depends on no crate of crates/ (crossbeam is blaze's)")]
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Vec<u8>>)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Chunk)>();
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [
         child.stdout.take().map(|it| Box::new(it) as Box<dyn Read + Send>),
         child.stderr.take().map(|it| Box::new(it) as Box<dyn Read + Send>),
@@ -301,22 +329,25 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::
             if let Some(mut pipe) = pipe {
                 let mut buffer = vec![0u8; 64 << 10];
                 loop {
-                    match pipe.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tx.send((k, Some(buffer[..n].to_vec()))).is_err() {
-                                return;
-                            }
-                        }
+                    let chunk = match pipe.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => Chunk::Bytes(buffer[..n].to_vec()),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => Chunk::Failed(e),
+                    };
+                    let last = matches!(chunk, Chunk::Failed(_));
+                    // A receiver gone is a run that already returned: nothing is left to tell.
+                    if tx.send((k, chunk)).is_err() || last {
+                        return;
                     }
                 }
             }
-            let _ = tx.send((k, None));
+            // As above: a receiver gone has already returned.
+            let _ = tx.send((k, Chunk::End));
         });
         if let Err(e) = started {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
+            kill_and_reap(&mut child, "after its pipe's reader did not start")?;
+            return Err(Unran::After { what: format!("starting the reader of its {}", PIPES[k]), error: e });
         }
     }
     drop(tx);
@@ -327,7 +358,7 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::
     // Bounded: it ends at the deadline at the latest.
     loop {
         if status.is_none() {
-            status = child.try_wait()?;
+            status = child.try_wait().map_err(Unran::after("waiting for it"))?;
         }
         if let Some(done) = status
             && !open[0]
@@ -335,28 +366,43 @@ fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -> std::io::
         {
             let seconds = began.elapsed().as_secs_f64();
             let [stdout, stderr] = out;
-            return Ok(Ended::Exited { status: status_code(done), stdout, stderr, seconds });
+            return Ok(Ended::Exited { status: crate::exit_code(done), stdout, stderr, seconds });
         }
         let now = Instant::now();
         if now >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            while let Ok((k, Some(bytes))) = rx.try_recv() {
-                out[k].extend_from_slice(&bytes);
+            kill_and_reap(&mut child, "at its deadline")?;
+            while let Ok((k, chunk)) = rx.try_recv() {
+                match chunk {
+                    Chunk::Bytes(bytes) => out[k].extend_from_slice(&bytes),
+                    Chunk::End => {}
+                    Chunk::Failed(error) => return Err(Unran::After { what: format!("reading its {}", PIPES[k]), error }),
+                }
             }
             let [stdout, _] = out;
             return Ok(Ended::TimedOut { stdout });
         }
         let wait = (deadline - now).min(Duration::from_millis(5));
         match rx.recv_timeout(wait) {
-            Ok((k, Some(bytes))) => out[k].extend_from_slice(&bytes),
-            Ok((k, None)) => open[k] = false,
+            Ok((k, Chunk::Bytes(bytes))) => out[k].extend_from_slice(&bytes),
+            Ok((k, Chunk::End)) => open[k] = false,
+            Ok((k, Chunk::Failed(error))) => {
+                kill_and_reap(&mut child, "after its output could not be read")?;
+                return Err(Unran::After { what: format!("reading its {}", PIPES[k]), error });
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                open = [false, false];
-                if status.is_none() {
-                    std::thread::sleep(wait);
+                // Every reader is gone. One that sent no `End` stopped before its pipe's end
+                // (it panicked): what it read is not all the program printed.
+                if let Some(k) = (0..2).find(|&k| open[k]) {
+                    if status.is_none() {
+                        kill_and_reap(&mut child, "after its pipe's reader stopped")?;
+                    }
+                    return Err(Unran::After {
+                        what: format!("reading its {}", PIPES[k]),
+                        error: std::io::Error::other("the pipe's reader thread stopped before the pipe's end (it panicked)"),
+                    });
                 }
+                std::thread::sleep(wait);
             }
         }
     }
@@ -368,9 +414,12 @@ pub fn run(step: &str, argv: &[String], cwd: &Path, env: &Env, timeout: f64, che
     let shown = argv.join(" ");
     let ended = match run_to_end(argv, cwd, env, timeout) {
         Ok(it) => it,
-        Err(e) => {
+        Err(Unran::Start(e)) => {
             let program = argv.first().map_or("", String::as_str);
             return failed(format!("{step}: `{shown}` in {} did not start: {}", cwd.display(), crate::os_error(&e, program)));
+        }
+        Err(Unran::After { what, error }) => {
+            return failed(format!("{step}: `{shown}` in {}: {what} failed: {error}", cwd.display()));
         }
     };
     match ended {
@@ -460,7 +509,7 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
 /// the daemon of `home` starts. A `source` that is no directory is a `Failed` naming it.
 pub fn seed_store(source: Option<&Path>, home: &Path) -> Result<(), Fault> {
     let store = store_of(home);
-    let _ = std::fs::remove_dir_all(&store);
+    remove_tree(&store)?;
     let Some(source) = source else { return Ok(()) };
     if !source.is_dir() {
         return failed(format!("seeding the store of the home {}: no store directory {}", shown(home), shown(source)));
@@ -469,6 +518,23 @@ pub fn seed_store(source: Option<&Path>, home: &Path) -> Result<(), Fault> {
         make_dirs(parent, true).map_err(|e| Fault::os(&e, parent))?;
     }
     copy_tree(source, &store).map_err(|e| Fault::os(&e, source))
+}
+
+/// `path` removed with all it holds. One that is not there is removed already; any other
+/// error is said, never left to be found as a stale store or home by the next step.
+fn remove_tree(path: &Path) -> Result<(), Fault> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Fault::os(&e, path)),
+        _ => Ok(()),
+    }
+}
+
+/// The file `path` removed; one that is not there is removed already, any other error is said.
+fn remove_file_if_there(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// `Path.mkdir(parents=True, exist_ok=exist_ok, mode=0o700)`: the last directory with mode 0700.
@@ -563,8 +629,10 @@ pub fn cannot_clone(directory: &Path) -> Result<Option<String>, std::io::Error> 
         .open(&source)
         .and_then(|mut f| std::io::Write::write_all(&mut f, &vec![0u8; 64 << 10]));
     let said = written.map(|()| clone_file(&source, &target).err());
-    let _ = std::fs::remove_file(&source);
-    let _ = std::fs::remove_file(&target);
+    // The probe's files are removed or the error is said: one left behind keeps a work
+    // directory from being empty, so it is never removed at exit.
+    remove_file_if_there(&source)?;
+    remove_file_if_there(&target)?;
     said
 }
 
@@ -617,7 +685,7 @@ pub fn work_dir(given: &str, prefix: &str) -> Result<PathBuf, Fault> {
             None => {
                 let made = base.join(unique(prefix));
                 std::fs::create_dir(&made).map_err(|e| Fault::os(&e, &made))?;
-                let path = std::fs::canonicalize(&made).unwrap_or(made);
+                let path = std::fs::canonicalize(&made).map_err(|e| Fault::os(&e, &made))?;
                 crate::remove_at_exit_if_empty(&path);
                 return Ok(path);
             }
@@ -635,14 +703,13 @@ pub fn work_dir(given: &str, prefix: &str) -> Result<PathBuf, Fault> {
 pub fn empty_home(home: &Path, keep_store: bool) -> Result<(), Fault> {
     let store = store_of(home);
     if !keep_store || !store.is_dir() {
-        let _ = std::fs::remove_dir_all(home);
-        return Ok(());
+        return remove_tree(home);
     }
     let name = home.file_name().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default();
     let aside = home.with_file_name(format!("{name}.store-kept"));
-    let _ = std::fs::remove_dir_all(&aside);
+    remove_tree(&aside)?;
     std::fs::rename(&store, &aside).map_err(|e| Fault::os(&e, &store))?;
-    let _ = std::fs::remove_dir_all(home);
+    remove_tree(home)?;
     if let Some(parent) = store.parent() {
         make_dirs(parent, false).map_err(|e| Fault::os(&e, parent))?;
     }
@@ -1006,7 +1073,8 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
 pub fn blaze_status(blaze: &str, env: &Env, cwd: &Path, timeout: f64) -> Result<BlazeStatus, (&'static str, String)> {
     let words = vec![blaze.to_owned(), "status".to_owned(), "--json".to_owned()];
     match run_to_end(&words, cwd, env, timeout) {
-        Err(e) => Err((os_error_name(&e), crate::os_error(&e, blaze))),
+        Err(Unran::Start(e)) => Err((os_error_name(&e), crate::os_error(&e, blaze))),
+        Err(Unran::After { what, error }) => Err(("Failed", format!("`{blaze} status --json`: {what} failed: {error}"))),
         Ok(Ended::TimedOut { .. }) => {
             let listed: Vec<String> = words.iter().map(|it| repr_str(it)).collect();
             // The timeout as the caller wrote it: every caller gives a whole number of seconds.
@@ -1187,15 +1255,26 @@ pub struct Engine {
     records: Mutex<Records>,
 }
 
-/// `Path(p).resolve()`: the real path where there is one, else the absolute path made normal.
-fn resolve(path: &str) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(crate::pypath::abspath(path)))
+/// `Path(p).resolve()`: the real path where there is one, else (nothing there) the absolute path
+/// made normal. Any other error reading the path (a permission, a link loop) is said: a lexical
+/// path for a path that is there would name another file than the one the run uses.
+fn resolve(path: &str) -> Result<PathBuf, Fault> {
+    real_or_lexical(Path::new(path))
+}
+
+/// [`resolve`] and [`real_path`]: the real path, or `abspath` of a path that is not there.
+fn real_or_lexical(path: &Path) -> Result<PathBuf, Fault> {
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PathBuf::from(crate::pypath::abspath(&shown(path)))),
+        Err(e) => Err(Fault::os(&e, path)),
+    }
 }
 
 impl Engine {
     /// The engine of `spec`, its assumptions about the binary checked (the preflight).
     pub fn of(spec: &EngineSpec) -> Result<Engine, Fault> {
-        let blaze = resolve(&spec.blaze);
+        let blaze = resolve(&spec.blaze)?;
         if !blaze.is_file() {
             return failed(format!("engine.blaze: no file {}", shown(&blaze)));
         }
@@ -1271,7 +1350,9 @@ impl Engine {
     }
 
     fn preflight_in(&mut self, tmp: &Path) -> Result<(), Fault> {
-        let home = std::fs::canonicalize(tmp).unwrap_or_else(|_| tmp.to_owned()).join("h");
+        // The directory was just made: a real path that cannot be read is said, never the
+        // path as given (the layout check below compares real paths).
+        let home = std::fs::canonicalize(tmp).map_err(|e| Fault::os(&e, tmp))?.join("h");
         let env = self.env(&home, None, &[])?;
         let blaze = shown(&self.blaze);
         let what = format!("preflight of {blaze}");
@@ -1301,7 +1382,7 @@ impl Engine {
         for (name, got, wanted) in
             [("home", &status.home, &want.home), ("state", &status.state, &want.state), ("socket", &status.socket, &want.socket)]
         {
-            if real_path(Path::new(got)) != real_path(wanted) {
+            if real_path(Path::new(got))? != real_path(wanted)? {
                 return failed(format!(
                     "{what} ({version}): with BLAZE_HOME={}, `blaze status --json` says its {name} is {got}, and the harness lays out {} (storelib.layout): the daemon's rule for where it keeps things moved, and the layout has to follow it",
                     shown(&home),
@@ -1480,7 +1561,8 @@ impl Engine {
 
     /// Writes to `to` what the last build of `ws` left in the query database (`blaze trace`).
     pub fn trace(&self, ws: &Path, env: &Env, to: &Path) -> Result<(), Fault> {
-        let _ = std::fs::remove_file(to);
+        // A trace left from before is removed, or said: else the check below finds it.
+        remove_file_if_there(to).map_err(|e| Fault::os(&e, to))?;
         self.command("the trace", "trace", &["--out".to_owned(), shown(to)], ws, env, 600.0)?.checked("the trace")?;
         if !to.is_file() {
             return failed(format!("`blaze trace --out {}` exited 0 and wrote no file", shown(to)));
@@ -1489,9 +1571,10 @@ impl Engine {
     }
 }
 
-/// `os.path.realpath`: the real path where the path is there, else as given.
-fn real_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(crate::pypath::abspath(&shown(path))))
+/// `os.path.realpath`: the real path where the path is there, else (nothing there) as given,
+/// made absolute; any other error is said ([`real_or_lexical`]).
+fn real_path(path: &Path) -> Result<PathBuf, Fault> {
+    real_or_lexical(path)
 }
 
 #[cfg(test)]
@@ -1597,6 +1680,24 @@ mod tests {
         let killed = run("s", &argv(&["sh", "-c", "kill -9 $$"]), here, &env, 10.0, false).unwrap();
         assert_eq!(killed.returncode, -9);
         assert!(run("s", &argv(&["/nonexistent/x"]), here, &env, 10.0, false).unwrap_err().said().ends_with("did not start: [Errno 2] No such file or directory: '/nonexistent/x'"));
+    }
+
+    /// Not there is the one case answered by the lexical path; a path that cannot be read for
+    /// another cause (here through a file: ENOTDIR) is said, naming it. Fails with the old
+    /// `unwrap_or_else(|_| abspath)` in `real_or_lexical`. A home left behind for a cause other
+    /// than not being there is said by `remove_tree` the same way.
+    #[test]
+    fn a_path_that_cannot_be_read_is_said_not_taken_as_written() {
+        let dir = crate::TempDir::new("blaze-script-real-").unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"").unwrap();
+        let gone = dir.path().join("gone/x");
+        assert_eq!(real_path(&gone).unwrap(), PathBuf::from(crate::pypath::abspath(&shown(&gone))));
+        let through = file.join("x");
+        let said = real_path(&through).unwrap_err();
+        assert!(said.said().starts_with("NotADirectoryError: ") && said.said().contains(&shown(&through)), "{}", said.said());
+        assert!(remove_tree(&gone).is_ok(), "a tree that is not there is removed already");
+        assert!(remove_tree(&through).is_err(), "a tree under a file is no tree to remove: said");
     }
 
     #[test]
