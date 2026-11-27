@@ -1339,32 +1339,56 @@ const EVICT_CALL: &str = "giving pages back";
 #[cfg(all(any(unix, windows, target_arch = "wasm64"), not(target_os = "linux")))]
 const EVICT_NEEDS: &str = "the store's pool cannot give its pages back on this system";
 
-/// The kernel's name and release, for an error: `uname`'s `sysname` and `release`.
+/// The kernel's name and release, for an error: `uname`'s `sysname` and `release`, written
+/// where the error's text is made, nothing allocated for them.
 #[cfg(unix)]
 #[cold]
-fn system_release() -> std::string::String {
-    let Ok(name) = blaze_sys::posix::thread::system_name() else {
-        return "a kernel uname does not name".to_owned(); // alloc: an error's text, once
-    };
-    #[cfg(target_os = "linux")]
-    let text = |field: &[u8]| {
-        let bytes = field.iter().take_while(|&&c| c != 0).copied();
-        let bytes: Vec<u8> = bytes.collect(); // alloc: an error's text, once
-        std::string::String::from_utf8_lossy(&bytes).into_owned()
-    };
-    #[cfg(target_os = "macos")]
-    let text = |field: &[core::ffi::c_char]| {
-        let bytes = field.iter().take_while(|&&c| c != 0).map(|&c| c as u8);
-        let bytes: Vec<u8> = bytes.collect(); // alloc: an error's text, once
-        std::string::String::from_utf8_lossy(&bytes).into_owned()
-    };
-    format!("{} {}", text(&name.sysname), text(&name.release)) // alloc: as above
+fn system_release() -> SystemRelease {
+    SystemRelease(blaze_sys::posix::thread::system_name())
+}
+
+/// `uname`'s answer, shown as its `sysname` and `release` ([`system_release`]).
+#[cfg(unix)]
+struct SystemRelease(Result<blaze_sys::posix::thread::utsname, blaze_sys::Errno>);
+
+#[cfg(unix)]
+impl core::fmt::Display for SystemRelease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Ok(name) = &self.0 else { return f.write_str("a kernel uname does not name") };
+        #[cfg(target_os = "linux")]
+        let (sysname, release) = (name.sysname.iter().copied(), name.release.iter().copied());
+        // `c_char` is a byte: each is shown as the byte it is.
+        #[cfg(target_os = "macos")]
+        let (sysname, release) = (name.sysname.iter().map(|&c| c as u8), name.release.iter().map(|&c| c as u8));
+        nul_ended(f, sysname)?;
+        f.write_str(" ")?;
+        nul_ended(f, release)
+    }
+}
+
+/// The bytes of a `uname` field before its first NUL (at most 256, the longest field, macOS's),
+/// as UTF-8 with each sequence that is not shown as U+FFFD.
+#[cfg(unix)]
+fn nul_ended(f: &mut core::fmt::Formatter<'_>, field: impl Iterator<Item = u8>) -> core::fmt::Result {
+    let mut bytes = [0u8; 256];
+    let mut len = 0;
+    for (slot, byte) in bytes.iter_mut().zip(field.take_while(|&byte| byte != 0)) {
+        *slot = byte;
+        len += 1;
+    }
+    for chunk in bytes[..len].utf8_chunks() {
+        f.write_str(chunk.valid())?;
+        if !chunk.invalid().is_empty() {
+            f.write_str("\u{FFFD}")?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(windows, all(not(unix), target_arch = "wasm64")))]
 #[cold]
-fn system_release() -> std::string::String {
-    SYSTEM.to_owned() // alloc: an error's text, once
+fn system_release() -> &'static str {
+    SYSTEM
 }
 
 /// Releases a whole reservation.

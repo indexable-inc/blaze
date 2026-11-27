@@ -4,8 +4,8 @@
 //! alone, the borrowed forms they deref to (a bridge kept until blaze-own has an `OsStr` and a
 //! `Path` of its own).
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     borrow::Borrow,
     cmp::Ordering,
     fmt,
