@@ -1,6 +1,8 @@
 //! The harness daemon and CLI (crates/harness/README.md). macOS only: every item is gated on it, and off macOS the
 //! binary is the stub `main` below, so blaze's workspace check and tests on Linux pass over it (harness-vt, which the
 //! daemon's sessions run on, is Apple only).
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 #[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]

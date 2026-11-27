@@ -13,6 +13,8 @@
 //! place in the history ([`Term::set_scrollback`]: an offset from the live screen, read by [`Term::rows`]), and
 //! whether the program chose the cursor's shape ([`Cursor::explicit`]: blaze-vt reads `CSI 0 q` and `CSI 2 q` as the
 //! same steady block, so a steady block reads as "not chosen" until it keeps the configured default apart).
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 #![blaze::sans_io]
 
 use blaze_own::{Alloc, AllocFailure, SharedAlloc, String, Vec};

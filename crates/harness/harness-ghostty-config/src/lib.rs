@@ -15,6 +15,8 @@
 //! Keys taken: background, foreground, palette (0..=255), cursor-color, cursor-text, selection-background,
 //! selection-foreground, font-family (and -bold, -italic, -bold-italic), font-size, window-padding-x/y,
 //! cursor-style-blink, theme, config-file. Everything else (custom-shader among them) is ignored.
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 
 pub mod config;
 pub mod driver;
