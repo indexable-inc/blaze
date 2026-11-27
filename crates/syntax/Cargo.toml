@@ -29,7 +29,10 @@ stdx.workspace = true
 
 [dev-dependencies]
 blaze-alloc-count.workspace = true
-blaze-graph.workspace = true
+# The tests' parallel loops (`bstd::par` on `Io::with_test_workers`, src/tests.rs `par_map`).
+blaze-std = { workspace = true, features = ["testing"] }
+# The example's busy wait (`blaze_spin::busy_on`, examples/trees.rs).
+blaze-spin.workspace = true
 rustc_apfloat.workspace = true
 
 test-utils.workspace = true

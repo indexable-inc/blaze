@@ -130,7 +130,8 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     drop(parses);
     let mut last = HELD.load(Ordering::Relaxed);
     loop {
-        blaze_graph::spin::busy(Duration::from_millis(300));
+        let waited = Instant::now();
+        blaze_spin::busy_on(Duration::from_millis(300), || waited.elapsed());
         let now = HELD.load(Ordering::Relaxed);
         if now == last {
             break;

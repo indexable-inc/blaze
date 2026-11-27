@@ -188,11 +188,10 @@ mod tests {
     };
 
     use blaze_bytes::Bytes;
-    use blaze_graph::par;
     use test_utils::project_root;
 
     use super::{TREE_VERSION, read, write};
-    use crate::{AstNode, Edition, Extensions, Parse, SourceFile, SyntaxNode, Text};
+    use crate::{AstNode, Edition, Extensions, Parse, SourceFile, SyntaxNode, Text, tests::par_map};
 
     /// The `.rs` files under `dir`, at any depth, sorted.
     fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -240,8 +239,8 @@ mod tests {
     #[test]
     fn a_stored_parse_reads_back_as_a_fresh_parse() {
         let edition = Edition::CURRENT;
-        par::for_each(corpus(), |(name, text)| {
-            let text = Text::from(text);
+        par_map(&corpus(), |(name, text)| {
+            let text = Text::from(text.as_str());
             for outline in [false, true] {
                 let parse = match outline {
                     true => SourceFile::parse_outline(text.clone(), edition),
@@ -365,7 +364,7 @@ mod tests {
     fn the_tree_version_names_the_trees_parsed() {
         let path = project_root().into_std_path_buf().join("crates/syntax/test_data/tree_version");
         let digests: BTreeMap<String, (String, String)> =
-            par::map(corpus(), |(name, text)| (name, (text_digest(&text), digest(&text))))
+            par_map(&corpus(), |(name, text)| (name.clone(), (text_digest(text), digest(text))))
                 .into_iter()
                 .collect();
         let stored = fs::read_to_string(&path).unwrap_or_default();
