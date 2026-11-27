@@ -458,13 +458,7 @@ impl<A: Allocator> fmt::Debug for Value<A> {
             }
             Value::Float(x) => write!(f, "{x:?}"),
             Value::Text(text) => write!(f, "{:?}", text.as_str()),
-            Value::Bytes(bytes) => {
-                f.write_str("h'")?;
-                for b in bytes.iter() {
-                    write!(f, "{b:02x}")?;
-                }
-                f.write_str("'")
-            }
+            Value::Bytes(bytes) => write!(f, "h'{}'", blaze_hex::Hex(bytes.as_slice())),
             Value::List(list) => {
                 f.write_str("[")?;
                 for (i, item) in list.iter().enumerate() {

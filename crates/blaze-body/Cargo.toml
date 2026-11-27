@@ -26,6 +26,8 @@ blaze-format-core.workspace = true
 # `HashMap`, `FixedState`: the builder's interning indexes (places, constants, the type overlay),
 # in the builder's allocator. By path, as blaze-typeck names it (no serde, no shared tables).
 blaze-hash.workspace = true
+# A byte constant's digits in the text form, written and read back.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

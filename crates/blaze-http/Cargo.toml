@@ -20,6 +20,8 @@ blaze-core.workspace = true
 blaze-base64.workspace = true
 # The SHA-256 of a pinned certificate (h3's `serverCertificateHashes` check).
 blaze-sha256.workspace = true
+# A proxy credential's `%XX` escapes read; a refused pin's digest in words.
+blaze-hex.workspace = true
 # quinn-proto's datagram buffers. Under `h3`.
 bytes = { workspace = true, optional = true }
 # Gzip bodies, decoded as they come.

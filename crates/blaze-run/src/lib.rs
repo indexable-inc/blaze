@@ -71,6 +71,7 @@ mod offer_tests;
 #[cfg(test)]
 mod serve_loop_tests;
 
+use blaze_hex::Hex;
 use blaze_own::AVec;
 use core::fmt;
 
@@ -256,9 +257,9 @@ pub enum Why {
 
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "function {} in slot {} has no code: ", Hex(&self.function.0), self.slot.0)?;
+        write!(f, "function {} in slot {} has no code: ", Hex(&self.function.0[..8]), self.slot.0)?;
         match self.why {
-            Why::Refused(findings) => write!(f, "refused; findings {}", Hex(&findings.0)),
+            Why::Refused(findings) => write!(f, "refused; findings {}", Hex(&findings.0[..8])),
             Why::Panicked => write!(f, "its compile panicked (rule 20: this function alone fails)"),
             Why::NotBuilt { what } => write!(f, "not built yet: {what}"),
             Why::Overran { bound } => {
@@ -267,25 +268,13 @@ impl fmt::Display for CompileError {
             Why::Unresolved { symbol } => write!(
                 f,
                 "its record calls symbol {}, which names no function of the program (rule 21: the record and the manifest disagree)",
-                Hex(&symbol.0)
+                Hex(&symbol.0[..8])
             ),
         }
     }
 }
 
 impl core::error::Error for CompileError {}
-
-/// The first eight bytes of a key, in hex: how an error names one.
-struct Hex<'a>(&'a [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in &self.0[..8] {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
 
 /// A safeguard taken out, for a simulation's planted-bug control (rule 43): each must make its
 /// oracle fail. Always `None` outside tests.

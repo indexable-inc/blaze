@@ -140,16 +140,16 @@ impl fmt::Display for HeadError {
                 write!(f, "suite head read {read} is not after the read before it: sorted by name and each once (rule 25)")
             }
             HeadError::TwoRows { test } => {
-                write!(f, "two suite head rows for test {} (rule 21: two values under one key)", Hex(&test.0))
+                write!(f, "two suite head rows for test {} (rule 21: two values under one key)", Hex(&test.0[..8]))
             }
             HeadError::TwoDigests { read } => {
-                write!(f, "two digests for read {} in one suite head (rule 21: two values under one key)", Hex(&read.0))
+                write!(f, "two digests for read {} in one suite head (rule 21: two values under one key)", Hex(&read.0[..8]))
             }
             HeadError::Unanswered { test, read } => write!(
                 f,
                 "test {} asks read {}, which the suite head's reads do not answer",
-                Hex(&test.0),
-                Hex(&read.0)
+                Hex(&test.0[..8]),
+                Hex(&read.0[..8])
             ),
             HeadError::TooMany { what, count } => write!(f, "{count} suite head {what}: more than a u32 counts"),
         }
