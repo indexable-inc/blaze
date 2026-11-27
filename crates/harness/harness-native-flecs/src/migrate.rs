@@ -510,7 +510,7 @@ pub fn convert_all<'a, E: Copy>(
     Ok((out, report))
 }
 
-fn json_kind<A: core::alloc::Allocator + Clone>(v: &Value<A>, r: &Recipe) -> bool {
+fn json_kind(v: &Value<Alloc<'_>>, r: &Recipe) -> bool {
     match r {
         Recipe::Prim { kind: Prim::Bool, .. } => matches!(v, Value::Bool(_)),
         Recipe::Prim { kind: Prim::Str | Prim::Ptr, .. } => matches!(v, Value::Text(_) | Value::Null),
@@ -565,7 +565,7 @@ fn check_obj<'a>(
     Ok(())
 }
 
-fn json_word<A: core::alloc::Allocator + Clone>(v: &Value<A>) -> &'static str {
+fn json_word(v: &Value<Alloc<'_>>) -> &'static str {
     match v {
         Value::Null => "nothing",
         Value::Bool(_) => "a yes/no",
