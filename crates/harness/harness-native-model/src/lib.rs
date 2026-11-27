@@ -369,7 +369,6 @@ pub const SCROLLBACK: usize = 10_000;
 /// What the daemon link sends the world. The record lists are still `serde_json` values: the link (harness-native's
 /// `link.rs`) builds them so, and [`bridge::mail_of`] reads each into a [`Record`] once on arrival. When the link sends
 /// [`Record`]s these variants carry `blaze_own::Vec<Record, Alloc<'static>>` and the bridge goes.
-#[derive(Debug)]
 pub enum Msg {
     Link(LinkState),
     /// The daemon took the connection but the app cannot speak to it: the link is [`Refused`] for this reason.
