@@ -523,7 +523,7 @@ pub(crate) fn remote_clone<'a>(
         url,
         dest_dir.display(),
         proto,
-        reconnects_note(reconnects),
+        ReconnectsNote(reconnects),
         unpacked_count,
         remote_refs.len(),
         checked_out
@@ -605,7 +605,7 @@ pub(crate) fn remote_fetch<'a>(
     writeln!(
         out,
         "From {url} (proto={proto}{})\n * fetched {unpacked_count} object(s), updated {} ref(s)",
-        reconnects_note(reconnects),
+        ReconnectsNote(reconnects),
         mirrored.len()
     )?;
     Ok(unpacked_count)
@@ -613,8 +613,12 @@ pub(crate) fn remote_fetch<'a>(
 
 /// `, reconnects=N` when idempotent requests were replayed on a fresh connection, so a flaky
 /// remote shows in the summary line; empty when none were.
-fn reconnects_note(reconnects: u32) -> String {
-    if reconnects == 0 { String::new() } else { format!(", reconnects={reconnects}") }
+struct ReconnectsNote(u32);
+
+impl core::fmt::Display for ReconnectsNote {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == 0 { Ok(()) } else { write!(f, ", reconnects={}", self.0) }
+    }
 }
 
 /// Pushes a local ref from `repo_root` to a remote over HTTP/2+TLS 1.3, HTTP/1.1, or SSH (`git-receive-pack`).

@@ -6,7 +6,7 @@
 //! underlying `io::ErrorKind`, and names the operation, the path or peer, and the cause, so one
 //! failing run lists exactly which file or ref bgit could not write.
 
-use std::{fmt, io, path::Path, path::PathBuf};
+use std::{error::Error as StdError, fmt, fs, io, path::Path, path::PathBuf};
 
 use blaze_git::{GitError, storage::RefUpdateStatus};
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::CommitWhy};
@@ -85,7 +85,7 @@ pub(crate) enum BgitError {
     WrongObject { oid: Oid, want: ObjectKind, got: Option<ObjectKind> },
     /// A commit object that does not parse (the byte offset and rule from `Commit::parse`).
     CommitParse { oid: Oid, at: u64, why: CommitWhy },
-    /// A tree entry whose name is not UTF-8 (bgit's index paths are `String`s).
+    /// A tree entry whose name is not UTF-8 (bgit's index paths are UTF-8 text).
     NonUtf8TreeEntry { tree: Oid, name: Vec<u8> },
     /// A tree entry named empty, `.`, `..` or with a `/`, which would escape the checkout dir.
     UnsafeTreeEntry { tree: Oid, name: String },
@@ -156,8 +156,8 @@ impl fmt::Display for BgitError {
     }
 }
 
-impl std::error::Error for BgitError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl StdError for BgitError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             BgitError::Fs { source, .. } | BgitError::Socket { source, .. } => Some(source),
             BgitError::RootCertificate { source, .. } => Some(source),
@@ -184,7 +184,7 @@ pub(crate) fn git_err(op: GitOp) -> impl FnOnce(GitError) -> io::Error {
 
 /// Removes `path`, where "already absent" is the normal answer; every other error propagates.
 pub(crate) fn remove_file_if_present(path: &Path, op: FsOp) -> io::Result<()> {
-    match std::fs::remove_file(path) {
+    match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(fs_err(op, path)(e)),

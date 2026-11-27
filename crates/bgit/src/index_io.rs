@@ -239,7 +239,7 @@ fn flatten_tree_rec<'a, S: ObjectStore<'a> + ?Sized>(
         .next_entry()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?
     {
-        // A non-UTF-8 name cannot be a `String` index path: dropping it would check out a tree
+        // A non-UTF-8 name cannot be a UTF-8 index path: dropping it would check out a tree
         // with a file silently missing, so it is an error naming the tree and the raw name.
         let name = core::str::from_utf8(entry.name).map_err(|_| {
             io::Error::from(BgitError::NonUtf8TreeEntry { tree: tree_oid, name: entry.name.to_vec() })
