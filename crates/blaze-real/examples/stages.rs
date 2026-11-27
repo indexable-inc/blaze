@@ -1108,7 +1108,7 @@ fn one_edit(files: &[File], scopes: &[Scope]) {
     let alloc = Alloc::global();
     let before = outline(&file.text, Edition::E2024, alloc);
     let Ok(units) = Units::plan(before.items(), file.text.len(), alloc) else { return };
-    let mut kept: HashSet<(ContentId, u64)> = HashSet::new();
+    let mut kept: HashSet<(ContentId, u128)> = HashSet::new();
     let mut out = Findings::new_in(alloc);
     let mut scratch = blaze_own::AVec::new_in(alloc);
     let mut unit_scopes = vec![scopes[at]; units.list.len()];
