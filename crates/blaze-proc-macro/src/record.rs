@@ -29,7 +29,7 @@ use core::time::Duration;
 use bstd::path::Path as BPath;
 
 use blaze_expand::{
-    Ctx, Delim, Edition, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, Produced, Raw, ReadAnswer, Reads, Spacing, Text,
+    CallPath, Ctx, Delim, Edition, LitKind, ProcCall, ProcDiagnostic, ProcKind, ProcLevel, Produced, Raw, ReadAnswer, Reads, Spacing, Text,
     TokenKind, TokenOrigin, TokenStream, Transparency,
 };
 use blaze_ids::{ContentId, Hasher};
@@ -776,8 +776,10 @@ fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
 /// `CARGO_MANIFEST_DIR` back to virtual mount root in emitted string literals (D60/D96). 5: native
 /// bridge materializes all safe relative files of `Files::Listed` into `$CARGO_MANIFEST_DIR`, not
 /// only `Cargo.toml`. 6: native bridge preserves non-invisible root subtree delimiters
-/// (`Paren`/`Brace`/`Bracket`) in `FlatTree` replies (e.g. `paste::paste! {{ ... }}`).
-pub const HOST_VERSION: u32 = 6;
+/// (`Paren`/`Brace`/`Bracket`) in `FlatTree` replies (e.g. `paste::paste! {{ ... }}`). 7:
+/// `Span::file` of `call_site` / `mixed_site` answered for a written call; the key holds where
+/// each token and the call's path were written.
+pub const HOST_VERSION: u32 = 7;
 
 /// The base of `call`'s record: computed from text, before the run.
 pub fn base_key(module_wasm_sha256: &str, export: &Exported, edition: Edition, call: &ProcCall<'_>) -> ContentId {
@@ -809,7 +811,40 @@ pub(crate) fn base_key_under(host_version: u32, module_wasm_sha256: &str, export
             hasher.update(&[0]);
         }
     }
+    // Where each token and the call's path were written: what `Span::file` answers or
+    // refuses (server.rs `file_of`), so an input of the answer the text above does not name.
+    // The same item text from a written call and from a `macro_rules!`-made one (`$i:item`
+    // under a made `#[derive]`) is two keys.
+    hasher.update(&[match call.call_path {
+        CallPath::Written => 0,
+        CallPath::Made => 1,
+    }]);
+    written_pieces(call.input, |piece| {
+        hasher.update(piece);
+    });
+    if let Some(attr) = call.attr_args {
+        written_pieces(attr, |piece| {
+            hasher.update(piece);
+        });
+    }
     hasher.finish()
+}
+
+/// `stream`'s tokens' written flags (a root context: no expansion made the token), eight to
+/// a byte, after the count.
+fn written_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
+    out(&(stream.len() as u32).to_le_bytes());
+    let mut byte = 0u8;
+    for (at, token) in stream.tokens().iter().enumerate() {
+        byte |= u8::from(token.ctx.root_edition().is_some()) << (at % 8);
+        if at % 8 == 7 {
+            out(&[byte]);
+            byte = 0;
+        }
+    }
+    if stream.len() % 8 != 0 {
+        out(&[byte]);
+    }
 }
 
 fn origin_bytes(out: &mut Vec<u8>, origin: TokenOrigin) {

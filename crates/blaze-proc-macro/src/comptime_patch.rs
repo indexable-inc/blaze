@@ -3594,6 +3594,7 @@ mod tests {
             input: &stream,
             attr_args: None,
             file: Ok("/workspace/src/lib.rs"),
+            call_path: blaze_expand::CallPath::Written,
         };
         // `None`: the predicate declined (the real macro's input). A patch bug fails the test.
         match route(krate, kind, mac, &call, Edition::E2021, alloc) {
@@ -4191,6 +4192,7 @@ mod tests {
                 input: &stream,
                 attr_args: None,
                 file: Ok("/workspace/src/lib.rs"),
+                call_path: blaze_expand::CallPath::Written,
             };
             let Ok(Route::Patch(prod)) = route(krate, kind, mac, &call, Edition::E2021, alloc) else {
                 panic!("expected comptime patch expansion for {krate}::{mac}");

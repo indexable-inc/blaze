@@ -1140,7 +1140,11 @@ fn stopped_by(host: &mut Host, error: &wasmtime::Error, out_of_fuel: bool) -> Re
     if let Some(server_error) = host.server_error.take() {
         return Err(match server_error {
             ServerError::Limit(limit) => CallError::Limit { limit, why: server_error.to_string() },
-            ServerError::Position { .. } | ServerError::FileUnknown { .. } | ServerError::FileOfSite | ServerError::FileOfMadeToken => {
+            ServerError::Position { .. }
+            | ServerError::FileUnknown { .. }
+            | ServerError::FileOfDefSite
+            | ServerError::FileOfMadeCall
+            | ServerError::FileOfMadeToken => {
                 CallError::Refused(server_error.to_string())
             }
             _ => CallError::Failed(format!("its request was not the bridge's: {server_error}")),
