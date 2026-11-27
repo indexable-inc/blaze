@@ -601,12 +601,9 @@ blaze-math = { path = "crates/blaze-math" }
 blaze-native = { path = "crates/blaze-native" }
 blaze-pbr = { path = "crates/blaze-pbr" }
 blaze-pins = { path = "crates/blaze-pins" }
-blaze-new = { path = "crates/blaze-new" }
 blaze-producers = { path = "crates/blaze-producers" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" } # Features and cfgs per crate by cargo's rules, sans-IO: the unit graph of the new layer.
 blaze-units = { path = "crates/blaze-units" }
-blaze-facts = { path = "crates/blaze-facts" }
-blaze-fmt = { path = "crates/blaze-fmt" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-graph = { path = "crates/blaze-graph" }
 blaze-protocol = { path = "crates/blaze-protocol" }
@@ -652,7 +649,6 @@ blaze-ids = { path = "crates/blaze-ids" }
 blaze-id = { path = "crates/blaze-id" }
 blaze-impls = { path = "crates/blaze-impls" } # The impl index, lang items and crate graph records (docs/v2/plan/design/bottom.md).
 blaze-expand = { path = "crates/blaze-expand" }
-blaze-explore-wasm = { path = "site/explore/wasm" } # The explore page's wasm core (site/explore).
 blaze-scope = { path = "crates/blaze-scope" }
 blaze-file-items = { path = "crates/blaze-file-items" } # A file's text to its outline of items, no tree kept (docs/v2/plan/design/bottom.md, `FileItems`).
 blaze-surface = { path = "crates/blaze-surface" }
@@ -661,7 +657,6 @@ blaze-tokens = { path = "crates/blaze-tokens" } # An expansion's token record, r
 blaze-keyed = { path = "crates/blaze-keyed" }
 blaze-run = { path = "crates/blaze-run" } # `blaze run`/`blaze test` as sans-IO machines (docs/v2/plan/design/run.md).
 blaze-drive = { path = "crates/blaze-drive" } # One command's request on the new item layer as a sans-IO machine (docs/v2/plan/design/drive.md).
-blaze-cli = { path = "crates/blaze-cli" } # The `blaze` binary over blaze-drive, reaching the system through bstd (drive.md, "The system side").
 blaze-watch = { path = "crates/blaze-watch" } # The monitor's rings, transport, viewer core and recorder (docs/v2/plan/design/watch.md).
 blaze-lir = { path = "crates/blaze-lir" }
 blaze-build = { path = "crates/blaze-build" } # A type-checked body to LIR (crates/blaze-cli/tests/ladder/README.md).
@@ -671,10 +666,7 @@ blaze-emit = { path = "crates/blaze-emit" } # The baseline tier: LIR to AArch64 
 blaze-tier = { path = "crates/blaze-tier" } # Piece 0 of the tiers (backend-next.md D99): the seam, the record rows, the template table's form, register descriptions, samples, keys.
 blaze-ladder = { path = "crates/blaze-ladder" } # The `blaze run` walking skeleton's straight line.
 blaze-world = { path = "crates/blaze-world" } # One world for run and check: the unit graph made into the names library's inputs.
-blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lint = { path = "crates/blaze-lint" }
-blaze-macro-run = { path = "crates/blaze-macro-run" }
-blaze-real ={ path = "crates/blaze-real" } # blaze's stages on a real checkout (tempo): the harness behind docs/v2/plan/design/tempo.md.
 blaze-radix = { path = "crates/blaze-radix" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
@@ -682,10 +674,6 @@ blaze-remote = { path = "crates/blaze-remote" }
 # The request certificate, its slot and the client's own check, with no compiler in it.
 blaze-rng = { path = "crates/blaze-rng" }
 blaze-sha256 = { path = "crates/blaze-sha256" }
-# The one home of each small codec (tools/homes.txt): SHA-1 and HMAC-SHA-1, hex, LEB128.
-blaze-sha1 = { path = "crates/blaze-sha1" }
-blaze-hex = { path = "crates/blaze-hex" }
-blaze-leb128 = { path = "crates/blaze-leb128" }
 # blaze's own DEFLATE, zlib and gzip, in place of flate2 and miniz_oxide: no_std, sans-IO, bounded.
 blaze-deflate = { path = "crates/blaze-deflate" }
 # blaze's own tar reader (ustar, pax, GNU long names; every escape refused) and deterministic writer.
