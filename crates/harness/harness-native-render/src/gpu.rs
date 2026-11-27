@@ -120,7 +120,9 @@ fn pipeline(dev: &Dev, lib: &Retained<ProtocolObject<dyn MTLLibrary>>, vs: &str,
 }
 
 impl Renderer {
-    pub fn new(dev: Dev) -> Self {
+    /// A renderer on `dev`. The brand marks' outlines (icons.rs) are built in `scratch` and copied into Metal buffers;
+    /// nothing of `scratch` is kept.
+    pub fn new(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Self {
         let queue = dev.newCommandQueue().expect("command queue");
         let data = DispatchData::from_bytes(METALLIB);
         let lib = dev.newLibraryWithData_error(&data).expect("metallib");
@@ -141,7 +143,7 @@ impl Renderer {
         };
         ad.setUsage(MTLTextureUsage::ShaderRead);
         let atlas = dev.newTextureWithDescriptor(&ad).expect("atlas");
-        let marks = crate::icons::marks();
+        let marks = crate::icons::Marks::new(scratch, scratch).unwrap_or_else(|e| panic!("{e}"));
         let fixed = |bytes: &[u8]| {
             let b = dev
                 .newBufferWithLength_options(
@@ -159,8 +161,8 @@ impl Renderer {
             };
             b
         };
-        let curves = fixed(bytemuck::cast_slice(&marks.curves));
-        let bands = fixed(bytemuck::cast_slice(&marks.bands));
+        let curves = fixed(bytemuck::cast_slice(&marks.curves[..]));
+        let bands = fixed(bytemuck::cast_slice(&marks.bands[..]));
         let media = Rc::new(RefCell::new(Media::new(&dev)));
         Self {
             panel: pipeline(&dev, &lib, "panel_vs", "panel_fs"),

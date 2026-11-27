@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use blaze_own::Alloc;
+
 use harness_native_api::{Clock, HoverAmt};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_draw_api::{PaintKind, Painted};
@@ -51,6 +53,13 @@ const LAYOUTS_KEPT: usize = 4096;
 
 /// The host's fonts, glyph atlas and layout cache, and the pictures it has decoded.
 pub struct Painter {
+    /// What the painter's own caches are made in: the host's long-lived allocator ([`PainterOpts::alloc`]).
+    alloc: Alloc<'static>,
+    /// The brand marks a `Mark` node draws (icons.rs): where each is in the renderer's outline buffers, and its optical
+    /// centre.
+    icons: crate::icons::Marks<'static>,
+    /// The file-icon drawings a `ui.Art` or a file chip draws (drawing.rs), read once.
+    drawings: crate::drawing::Drawings<'static>,
     pub fonts: Fonts,
     pub cache: GlyphCache,
     /// Each text shaped once, for any width, by its text and how it is set ([`ShapeKey`]): a width it has not been broken
@@ -308,10 +317,23 @@ pub fn emit_glyphs(
     pen
 }
 
+/// What a [`Painter`] is made with: the proportions it sets type in, and the allocator its caches and decoded pictures
+/// live in (the host's, from the `Heap` grant its `main` received).
+pub struct PainterOpts {
+    pub look: TypeLook,
+    pub alloc: Alloc<'static>,
+}
+
 impl Painter {
+    /// # Panics
+    /// When a vendored brand mark does not load (icons.rs; its test holds that every one does).
     #[must_use]
-    pub fn new(look: TypeLook) -> Self {
+    pub fn new(opts: PainterOpts) -> Self {
+        let PainterOpts { look, alloc } = opts;
         Self {
+            alloc,
+            icons: crate::icons::Marks::new(alloc, alloc).unwrap_or_else(|e| panic!("{e}")),
+            drawings: crate::drawing::Drawings::new(alloc),
             fonts: Fonts::new(look),
             cache: GlyphCache::new(ATLAS_SIZE),
             shaped: HashMap::new(),
@@ -992,13 +1014,13 @@ impl Painter {
                                     crate::inline::ChipIcon::Drawing(name) => {
                                         // A file kind's drawing in its own colours, centred where the glyph would be. The
                                         // path pass is not scaled after (below), so a transition's scale is folded in here.
-                                        let art = crate::drawing::get(name, dark).ok_or_else(|| format!("{}: file icon {name:?} is not one of drawing.rs's", e.path()))?;
+                                        let art = self.drawings.get(name, dark).ok_or_else(|| format!("{}: file icon {name:?} is not one of drawing.rs's", e.path()))?;
                                         let k = if p.scale > 0.0 { p.scale } else { 1.0 };
                                         let s = size * crate::markdown::REF_DRAWING_EM;
                                         let cx = hole[0] + before * 0.5 + icon_style.size * 0.5;
                                         let cy = hole[1] + hole[3] * 0.5;
                                         let rect = [laid.x + (cx - s * 0.5) * k, laid.y + (cy - s * 0.5) * k, s * k, s * k];
-                                        art.emit(d, rect, p.alpha, sc).map_err(|err| format!("{}: file icon {name:?}: {err}", e.path()))?;
+                                        art.emit(d, rect, p.alpha, sc, self.alloc).map_err(|err| format!("{}: file icon {name:?}: {err}", e.path()))?;
                                     }
                                 }
                             }
@@ -1070,7 +1092,7 @@ impl Painter {
             PaintKind::Mark => {
                 // A ui.Icon: its vector mark (icons.rs) drawn from its outline, optically sized in its box.
                 let Some(name) = e.try_cloned::<&Mark>() else { return Ok(at) };
-                let Some(mark) = crate::icons::mark(name.name.as_str()) else {
+                let Some(&mark) = self.icons.mark(name.name.as_str()) else {
                     return Err(format!(
                         "{}: Mark {:?} is not one of the marks icons.rs has",
                         e.path(),
@@ -1079,7 +1101,7 @@ impl Painter {
                 };
                 let side = laid.w.min(laid.h);
                 let (r, uv) = crate::icons::place(
-                    mark,
+                    &mark,
                     laid.x + (laid.w - side) * 0.5,
                     laid.y + (laid.h - side) * 0.5,
                     side,
@@ -1102,14 +1124,14 @@ impl Painter {
                 // path pass is not scaled after (below): a transition's scale is folded into where it goes.
                 // No name yet (a ui.Art the host has not filled) draws nothing, as an empty glyph does.
                 let Some(name) = e.try_cloned::<&Drawing>().filter(|d| !d.name.as_str().is_empty()) else { return Ok(at) };
-                let art = crate::drawing::get(name.name.as_str(), dark).ok_or_else(|| {
+                let art = self.drawings.get(name.name.as_str(), dark).ok_or_else(|| {
                     let names: Vec<&str> = crate::drawing::names().collect(); // alloc: the error's list
                     format!("{}: Drawing {:?} is not one of drawing.rs's ({})", e.path(), name.name.as_str(), names.join(", "))
                 })?;
                 let k = if p.scale > 0.0 { p.scale } else { 1.0 };
                 let side = laid.w.min(laid.h) * k;
                 let (cx, cy) = (laid.x + laid.w * 0.5 * k, laid.y + laid.h * 0.5 * k);
-                art.emit(d, [cx - side * 0.5, cy - side * 0.5, side, side], p.alpha, sc)
+                art.emit(d, [cx - side * 0.5, cy - side * 0.5, side, side], p.alpha, sc, self.alloc)
                     .map_err(|err| format!("{}: Drawing {:?}: {err}", e.path(), name.name.as_str()))?;
             }
             PaintKind::Picture => self.picture(d, e, rect, p.alpha, dark, sc)?,
@@ -1217,9 +1239,9 @@ impl Painter {
         } else if let Some(s) = self.paths.get(v.d.as_str()) {
             Some(s.clone())
         } else {
-            let segs: Rc<[crate::vector::Seg]> = crate::vector::segments(v.d.as_str())
-                .map_err(|err| format!("{}: Vector path data: {err}", e.path()))?
-                .into();
+            let parsed = crate::vector::segments(v.d.as_str(), self.alloc)
+                .map_err(|err| format!("{}: Vector path data: {err}", e.path()))?;
+            let segs: Rc<[crate::vector::Seg]> = Rc::from(&parsed[..]);
             if self.paths.len() > 4096 {
                 self.paths.clear();
             }
@@ -1229,7 +1251,8 @@ impl Painter {
         if let Some(segs) = segs {
             // A quarter of a device pixel off the true curve at most.
             let tol = 0.25 / sc.max(0.1);
-            let (rings, cut) = crate::vector::flatten(&segs, |q| map.at(q), tol, MAX_VECTOR_POINTS);
+            // The rings are this node's for this frame, dropped once drawn.
+            let (rings, cut) = crate::vector::flatten(&segs, |q| map.at(q), tol, MAX_VECTOR_POINTS, self.alloc);
             if cut {
                 return Err(format!(
                     "{}: Vector path flattens to more than {MAX_VECTOR_POINTS} points; draw it with fewer",
@@ -1237,23 +1260,15 @@ impl Painter {
                 ));
             }
             if let Some(ink) = fill.filter(|c| c[3] > 0.0) {
-                // alloc: this node's rings as plain polygons, for one frame
-                let polys: Vec<Vec<[f32; 2]>> = rings.iter().map(|r| r.pts.clone()).collect();
-                if let Some(inst) = PathInst::fill(&polys, v.even_odd, (ink, ink), p.alpha, &mut d.edges) {
+                if let Some(inst) = PathInst::fill(&rings, v.even_odd, (ink, ink), p.alpha, &mut d.edges) {
                     d.path(inst);
                 }
             }
             if let Some(ink) = stroke.filter(|c| c[3] > 0.0) {
                 let w = if v.stroke_w > 0.0 { v.stroke_w } else { 1.0 };
                 let w = if v.stroke_fixed { w * p.scale.max(0.0) } else { w * map.unit };
-                for r in &rings {
-                    let mut pts = r.pts.clone(); // alloc: one ring's stroke points, for one frame
-                    if r.closed && pts.first() != pts.last() {
-                        pts.push(pts[0]);
-                    }
-                    for l in LineInst::stroke(&pts, w, (ink, ink), p.alpha) {
-                        d.line(l);
-                    }
+                for r in rings.iter() {
+                    LineInst::stroke(&r.pts, r.closed, w, (ink, ink), p.alpha, |l| d.line(l));
                 }
             }
         }
