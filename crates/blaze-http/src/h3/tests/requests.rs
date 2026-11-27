@@ -7,22 +7,21 @@
 //! driver runs on its effects yet, so the two endpoints are joined here directly, as the
 //! WebTransport tests above join them. A seed fixes the network, the objects and the workload;
 //! TLS draws its own randomness, so a replayed seed repeats the run's shape, not its bytes.
+//! Everything of the test's own is in the test heap's `SharedAlloc`.
 
-use std::{
-    alloc::Global,
-    collections::BTreeMap,
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+use core::{net::SocketAddr, time::Duration};
+// Third-party boundary: quinn-proto counts from an `Instant`.
+use std::time::Instant;
 
 use blaze_core::sim::Rng;
+use blaze_own::{BTreeMap, String, Vec, format_in};
 
 use super::{
     super::{
         ClientConfig, ConnId, Early, Endpoint, Event, Identity, Length, Range, Request,
-        RequestEnd, RequestId, ServerConfig, Ticket, Transport, Trust, endpoint::Plant, varint,
+        RequestEnd, RequestId, ServerConfig, Ticket, Transport, endpoint::Plant, varint,
     },
-    CLIENT, SERVER, identity,
+    CLIENT, SERVER, Shared, Why, alloc, identity, pinned, why,
 };
 
 /// Seeds the lossy DST runs: each draws its own objects, ranges, cancels and network.
@@ -74,7 +73,7 @@ struct Net {
     duplicate_one_in: u64,
     most_delay_ms: u64,
     /// (lands at, sent order, to, from, bytes).
-    flight: Vec<(Duration, u64, SocketAddr, SocketAddr, Vec<u8>), Global>,
+    flight: Vec<(Duration, u64, SocketAddr, SocketAddr, Vec<u8, Shared>), Shared>,
     sent: u64,
 }
 
@@ -85,19 +84,20 @@ impl Net {
             lose_one_in: if lossy { LOSE_ONE_IN } else { 0 },
             duplicate_one_in: if lossy { DUPLICATE_ONE_IN } else { 0 },
             most_delay_ms: if lossy { MOST_DELAY_MS } else { 0 },
-            flight: Vec::new_in(Global),
+            flight: Vec::new_in(alloc()),
             sent: 0,
         }
     }
 
-    fn send(&mut self, now: Duration, from: SocketAddr, to: SocketAddr, bytes: Vec<u8>) {
+    fn send(&mut self, now: Duration, from: SocketAddr, to: SocketAddr, bytes: &[u8]) {
         if self.lose_one_in > 0 && self.rng.one_in(self.lose_one_in) {
             return;
         }
         let twice = self.duplicate_one_in > 0 && self.rng.one_in(self.duplicate_one_in);
         for _ in 0..if twice { 2 } else { 1 } {
             let delay = Duration::from_millis(self.rng.below(self.most_delay_ms + 1));
-            self.flight.push((now + delay, self.sent, to, from, bytes.clone()));
+            let bytes = Vec::from_slice_in(bytes, alloc());
+            self.flight.push((now + delay, self.sent, to, from, bytes));
             self.sent += 1;
         }
     }
@@ -107,10 +107,14 @@ impl Net {
     }
 
     /// The datagrams landed by `now`, in landing order: (to, from, bytes).
-    fn landed(&mut self, now: Duration) -> Vec<(SocketAddr, SocketAddr, Vec<u8>), Global> {
-        self.flight.sort_by_key(|it| (it.0, it.1));
+    fn landed(
+        &mut self,
+        now: Duration,
+    ) -> Vec<(SocketAddr, SocketAddr, Vec<u8, Shared>), Shared> {
+        // Unstable is exact here: no two datagrams share a sent order.
+        self.flight.sort_unstable_by_key(|it| (it.0, it.1));
         let split = self.flight.partition_point(|it| it.0 <= now);
-        let mut out = Vec::with_capacity_in(split, Global);
+        let mut out = Vec::with_capacity_in(split, alloc());
         out.extend(self.flight.drain(..split).map(|(_, _, to, from, bytes)| (to, from, bytes)));
         out
     }
@@ -139,18 +143,24 @@ struct Key {
 
 /// A request the workload asked, and what it expects.
 struct Asked {
-    object: String,
+    object: String<Shared>,
     range: Option<Range>,
     head: bool,
     deadline: Duration,
 }
 
 /// What the client heard of one request.
-#[derive(Default)]
 struct Heard {
     status: Option<u16>,
-    body: Vec<u8>,
-    ends: Vec<(Duration, RequestEnd)>,
+    body: Vec<u8, Shared>,
+    ends: Vec<(Duration, RequestEnd<'static>), Shared>,
+}
+
+impl Heard {
+    /// Nothing heard yet.
+    fn new() -> Heard {
+        Heard { status: None, body: Vec::new_in(alloc()), ends: Vec::new_in(alloc()) }
+    }
 }
 
 /// The client, the server, the network and the clock.
@@ -159,35 +169,40 @@ struct World {
     identity: Identity,
     pin: [u8; 32],
     now: Duration,
-    client: Endpoint,
-    server: Endpoint,
+    client: Endpoint<'static>,
+    server: Endpoint<'static>,
     net: Net,
     rng: Rng,
-    objects: BTreeMap<String, Vec<u8>>,
+    objects: BTreeMap<String<Shared>, Vec<u8, Shared>, Shared>,
     serving: Serving,
     /// The current client process: 0 for the first, one more for each [`World::new_client`].
     process: u32,
-    asked: BTreeMap<Key, Asked>,
-    heard: BTreeMap<Key, Heard>,
+    asked: BTreeMap<Key, Asked, Shared>,
+    heard: BTreeMap<Key, Heard, Shared>,
     /// Cancels to make, of the current client's requests: when, and of which.
-    cancels: Vec<(Duration, RequestId), Global>,
+    cancels: Vec<(Duration, RequestId), Shared>,
     /// Each request the server was handed: its method and whether it came early.
-    served: Vec<(String, bool), Global>,
-    tickets: Vec<Ticket, Global>,
+    served: Vec<(String<Shared>, bool), Shared>,
+    tickets: Vec<Ticket<'static>, Shared>,
     /// Every datagram the current client sent, and whether a server datagram had reached it
     /// by then.
-    client_sent: Vec<(Vec<u8>, bool), Global>,
+    client_sent: Vec<(Vec<u8, Shared>, bool), Shared>,
     heard_server: bool,
 }
 
-fn client(epoch: Instant, pin: [u8; 32]) -> Endpoint {
-    let config = ClientConfig { trust: Trust::Pinned(vec![pin]), transport: Transport::default() };
-    Endpoint::new(epoch, None, Some(config)).unwrap()
+fn client(epoch: Instant, pin: [u8; 32]) -> Endpoint<'static> {
+    let config = ClientConfig { trust: pinned(pin), transport: Transport::default() };
+    Endpoint::new(epoch, None, Some(config), alloc()).unwrap()
 }
 
-fn server(epoch: Instant, identity: Identity) -> Endpoint {
+fn server(epoch: Instant, identity: Identity) -> Endpoint<'static> {
     let config = ServerConfig { identity, transport: Transport::default(), requests: true };
-    Endpoint::new(epoch, Some(config), None).unwrap()
+    Endpoint::new(epoch, Some(config), None, alloc()).unwrap()
+}
+
+/// `text` in the test heap.
+fn text(text: &str) -> String<Shared> {
+    String::from_str_in(text, alloc())
 }
 
 impl World {
@@ -195,11 +210,11 @@ impl World {
         let epoch = Instant::now();
         let (identity, pin) = identity();
         let mut rng = Rng::new(seed ^ 0x5eed);
-        let mut objects = BTreeMap::new();
+        let mut objects = BTreeMap::new_in(alloc());
         for i in 0..OBJECTS {
             let len = 1 + rng.below(MOST_OBJECT);
-            let bytes: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
-            objects.insert(format!("/o/{i}"), bytes);
+            let bytes = Vec::from_iter_in((0..len).map(|_| rng.next_u64() as u8), alloc());
+            objects.insert(format_in!(alloc(), "/o/{i}"), bytes);
         }
         World {
             epoch,
@@ -213,12 +228,12 @@ impl World {
             objects,
             serving: Serving::Honest,
             process: 0,
-            asked: BTreeMap::new(),
-            heard: BTreeMap::new(),
-            cancels: Vec::new_in(Global),
-            served: Vec::new_in(Global),
-            tickets: Vec::new_in(Global),
-            client_sent: Vec::new_in(Global),
+            asked: BTreeMap::new_in(alloc()),
+            heard: BTreeMap::new_in(alloc()),
+            cancels: Vec::new_in(alloc()),
+            served: Vec::new_in(alloc()),
+            tickets: Vec::new_in(alloc()),
+            client_sent: Vec::new_in(alloc()),
             heard_server: false,
         }
     }
@@ -230,7 +245,7 @@ impl World {
         self.client = client(self.epoch, self.pin);
         self.process += 1;
         self.cancels.clear();
-        for ticket in &self.tickets {
+        for ticket in self.tickets.iter() {
             self.client.add_ticket(ticket).unwrap();
         }
         self.heard_server = false;
@@ -243,11 +258,12 @@ impl World {
     fn exchange(&mut self) {
         while let Some(transmit) = self.client.next_transmit() {
             assert_eq!(transmit.to, SERVER, "the client sends only to its server");
-            self.client_sent.push((transmit.bytes.clone(), self.heard_server));
-            self.net.send(self.now, CLIENT, SERVER, transmit.bytes);
+            let sent = Vec::from_slice_in(&transmit.bytes, alloc());
+            self.client_sent.push((sent, self.heard_server));
+            self.net.send(self.now, CLIENT, SERVER, &transmit.bytes);
         }
         while let Some(transmit) = self.server.next_transmit() {
-            self.net.send(self.now, SERVER, transmit.to, transmit.bytes);
+            self.net.send(self.now, SERVER, transmit.to, &transmit.bytes);
         }
         while let Some(event) = self.server.next_event() {
             if let Event::Request { request, served } = event {
@@ -259,16 +275,16 @@ impl World {
             match event {
                 Event::ResponseHead { request, head } => {
                     let key = self.key(request);
-                    self.heard.entry(key).or_default().status = Some(head.status);
+                    self.heard.entry(key).or_insert_with(Heard::new).status = Some(head.status);
                 }
                 Event::ResponseData { request, bytes } => {
                     self.client.consumed_response(request, bytes.len());
                     let key = self.key(request);
-                    self.heard.entry(key).or_default().body.extend_from_slice(&bytes);
+                    self.heard.entry(key).or_insert_with(Heard::new).body.extend_from_slice(&bytes);
                 }
                 Event::RequestEnded { request, end } => {
                     let key = self.key(request);
-                    self.heard.entry(key).or_default().ends.push((self.now, end));
+                    self.heard.entry(key).or_insert_with(Heard::new).ends.push((self.now, end));
                 }
                 Event::Ticket { ticket } => self.tickets.push(ticket),
                 // Plain requests open no WebTransport stream to be acknowledged.
@@ -288,10 +304,11 @@ impl World {
             _ = self.server.respond(request, 404, &[], &[]);
             return;
         };
-        let etag = format!("\"{}\"", object.len());
+        let etag = format_in!(alloc(), "\"{}\"", object.len());
         if method == "HEAD" {
-            let len = object.len().to_string();
-            _ = self.server.respond(request, 200, &[("content-length", &len), ("etag", &etag)], &[]);
+            let len = format_in!(alloc(), "{}", object.len());
+            let headers = [("content-length", len.as_str()), ("etag", etag.as_str())];
+            _ = self.server.respond(request, 200, &headers, &[]);
             return;
         }
         if method != "GET" {
@@ -303,14 +320,14 @@ impl World {
             Some(range) => (206, range.at as usize, range.len as usize),
             None => (200, 0, object.len()),
         };
-        let mut body = object[at..at + len].to_vec();
+        let mut body = Vec::from_slice_in(&object[at..at + len], alloc());
         if self.serving == Serving::OneByteMore {
             body.push(0xa5);
-            _ = self.server.respond(request, status, &[("etag", &etag)], &body);
+            _ = self.server.respond(request, status, &[("etag", etag.as_str())], &body);
             return;
         }
-        let length = body.len().to_string();
-        let headers = [("content-length", length.as_str()), ("etag", &etag)];
+        let length = format_in!(alloc(), "{}", body.len());
+        let headers = [("content-length", length.as_str()), ("etag", etag.as_str())];
         _ = self.server.respond(request, status, &headers, &body);
     }
 
@@ -327,7 +344,7 @@ impl World {
             }
         }
         let now = self.now;
-        let mut due = Vec::new_in(Global);
+        let mut due = Vec::new_in(alloc());
         due.extend(self.cancels.iter().filter(|it| it.0 <= now).map(|it| it.1));
         self.cancels.retain(|it| it.0 > now);
         for request in due {
@@ -375,7 +392,7 @@ impl World {
         Key { process: self.process, request }
     }
 
-    fn note(&mut self, id: RequestId, object: String, range: Option<Range>, head: bool) {
+    fn note(&mut self, id: RequestId, object: String<Shared>, range: Option<Range>, head: bool) {
         let deadline = self.now + DEADLINE;
         let key = self.key(id);
         let before = self.asked.insert(key, Asked { object, range, head, deadline });
@@ -386,11 +403,11 @@ impl World {
     /// one the server lacks), sometimes the whole object or a HEAD; early when `early`.
     fn ask_one(&mut self, conn: ConnId, early: bool) -> RequestId {
         let object = if self.rng.one_in(MISSING_ONE_IN) {
-            "/o/missing".to_owned()
+            text("/o/missing")
         } else {
-            format!("/o/{}", self.rng.index(OBJECTS))
+            format_in!(alloc(), "/o/{}", self.rng.index(OBJECTS))
         };
-        let size = self.objects.get(&object).map_or(MOST_OBJECT, |it| it.len() as u64);
+        let size = self.objects.get(object.as_str()).map_or(MOST_OBJECT, |it| it.len() as u64);
         let head = self.rng.one_in(HEAD_ONE_IN);
         let range = (!head && !self.rng.one_in(WHOLE_ONE_IN)).then(|| {
             let at = self.rng.below(size);
@@ -399,9 +416,9 @@ impl World {
         let length = Length::Exactly(range.map_or(size, |it| it.len));
         let deadline = self.now + DEADLINE;
         let asked = if head {
-            Early::head(AUTHORITY.to_owned(), object.clone(), deadline)
+            Early::head(text(AUTHORITY), object.clone(), deadline)
         } else {
-            Early::get(AUTHORITY.to_owned(), object.clone(), range, length, deadline)
+            Early::get(text(AUTHORITY), object.clone(), range, length, deadline)
         };
         let id = if early {
             self.client.request_early(conn, asked).unwrap()
@@ -417,26 +434,26 @@ impl World {
     }
 
     /// The invariant, checked over everything the run heard; the first breach found.
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), Why> {
         if let Some((method, _)) =
             self.served.iter().find(|(method, early)| *early && method != "GET" && method != "HEAD")
         {
-            return Err(format!("a {method} came to the server in early data"));
+            return Err(why(format_args!("a {method} came to the server in early data")));
         }
         for (id, asked) in &self.asked {
             let object = &asked.object;
             let heard = self.heard.get(id);
             let ends = heard.map_or(0, |it| it.ends.len());
             if ends != 1 {
-                return Err(format!("request {id:?} of {object} ended {ends} times"));
+                return Err(why(format_args!("request {id:?} of {object} ended {ends} times")));
             }
             let heard = heard.unwrap();
             let (at, end) = &heard.ends[0];
             if *at > asked.deadline {
-                return Err(format!(
+                return Err(why(format_args!(
                     "request {id:?} of {object} ended at {at:?}, past its deadline {:?}",
                     asked.deadline
-                ));
+                )));
             }
             let bytes = self.objects.get(object);
             let expected: &[u8] = match (bytes, asked.range) {
@@ -446,11 +463,11 @@ impl World {
                 (Some(bytes), None) => bytes,
             };
             if heard.body.len() > expected.len() {
-                return Err(format!(
+                return Err(why(format_args!(
                     "request {id:?} of {object} was handed {} bytes, past the {} it asked",
                     heard.body.len(),
                     expected.len()
-                ));
+                )));
             }
             if *end != RequestEnd::Done {
                 continue;
@@ -461,11 +478,11 @@ impl World {
                 Some(_) => status.is_some_and(|it| (200..=299).contains(&it)) && heard.body == expected,
             };
             if !fine {
-                return Err(format!(
+                return Err(why(format_args!(
                     "request {id:?} of {object} ended Done with {status:?} and {} bytes, not the {} asked",
                     heard.body.len(),
                     expected.len()
-                ));
+                )));
             }
         }
         Ok(())
@@ -550,14 +567,14 @@ fn the_oracle_catches_a_non_idempotent_request_sent_early() {
     let conn = world.client.connect_requests(SERVER, NAME).unwrap();
     let post = Request {
         method: crate::Method::Post,
-        authority: AUTHORITY.to_owned(),
-        path: "/o/0".to_owned(),
+        authority: text(AUTHORITY),
+        path: text("/o/0"),
         range: None,
         length: Length::AtMost(0),
         deadline: world.now + DEADLINE,
     };
     let id = world.client.plant_early(conn, post).unwrap();
-    world.note(id, "/o/0".to_owned(), None, true);
+    world.note(id, text("/o/0"), None, true);
     world.run(world.now + DEADLINE + AFTER, World::all_ended);
     let caught = world.check().expect_err("a POST in early data is caught");
     assert!(caught.contains("a POST came to the server in early data"), "{caught}");
@@ -566,8 +583,8 @@ fn the_oracle_catches_a_non_idempotent_request_sent_early() {
 /// The QUIC v1 long-header packet types in a datagram, coalesced packets included: 0 Initial,
 /// 1 0-RTT, 2 Handshake, 3 Retry (RFC 9000, 17.2). A short header ends the datagram, as it
 /// takes the rest of it.
-fn long_types(mut datagram: &[u8]) -> Vec<u8, Global> {
-    let mut out = Vec::new_in(Global);
+fn long_types(mut datagram: &[u8]) -> Vec<u8, Shared> {
+    let mut out = Vec::new_in(alloc());
     while let Some(&first) = datagram.first() {
         if first & 0x80 == 0 {
             break;
@@ -603,9 +620,9 @@ fn a_resumed_connection_sends_its_first_get_as_0rtt_before_hearing_the_server() 
     let conn = world.client.connect_requests(SERVER, NAME).unwrap();
     let range = Some(Range { at: 0, len: 1 });
     let deadline = world.now + DEADLINE;
-    let get = Early::get(AUTHORITY.to_owned(), "/o/0".to_owned(), range, Length::Exactly(1), deadline);
+    let get = Early::get(text(AUTHORITY), text("/o/0"), range, Length::Exactly(1), deadline);
     let id = world.client.request_early(conn, get).unwrap();
-    world.note(id, "/o/0".to_owned(), range, false);
+    world.note(id, text("/o/0"), range, false);
     world.client.advance_clock(world.now);
     world.exchange();
     let first_flight = world.client_sent.iter().filter(|(_, heard)| !heard).count();
@@ -617,7 +634,8 @@ fn a_resumed_connection_sends_its_first_get_as_0rtt_before_hearing_the_server() 
     world.run(world.now + DEADLINE + AFTER, World::all_ended);
     assert_eq!(world.check(), Ok(()));
     assert_eq!(world.heard[&world.key(id)].ends[0].1, RequestEnd::Done);
-    assert_eq!(world.served.as_slice(), &[("GET".to_owned(), true)], "the server took it as early data");
+    let served = Vec::from_iter_in(world.served.iter().map(|(m, early)| (m.as_str(), *early)), alloc());
+    assert_eq!(served.as_slice(), &[("GET", true)], "the server took it as early data");
 }
 
 #[test]
@@ -629,19 +647,19 @@ fn refused_early_data_sends_each_early_request_again_exactly_once() {
     world.server = server(world.epoch, world.identity.clone());
     world.new_client();
     let conn = world.client.connect_requests(SERVER, NAME).unwrap();
-    let mut ids = Vec::new_in(Global);
+    let mut ids = Vec::new_in(alloc());
     for i in 0..3 {
-        let object = format!("/o/{i}");
+        let object = format_in!(alloc(), "/o/{i}");
         let length = Length::Exactly(world.objects[&object].len() as u64);
         let deadline = world.now + DEADLINE;
-        let get = Early::get(AUTHORITY.to_owned(), object.clone(), None, length, deadline);
+        let get = Early::get(text(AUTHORITY), object.clone(), None, length, deadline);
         let id = world.client.request_early(conn, get).unwrap();
         world.note(id, object, None, false);
         ids.push(id);
     }
     world.run(world.now + DEADLINE + AFTER, World::all_ended);
     assert_eq!(world.check(), Ok(()));
-    for id in &ids {
+    for id in ids.iter() {
         assert_eq!(world.heard[&world.key(*id)].ends[0].1, RequestEnd::Done, "{id:?}");
     }
     assert_eq!(

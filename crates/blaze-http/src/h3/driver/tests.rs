@@ -2,21 +2,27 @@
 //! one, each on its own loop (its own tags) on one [`Sim`], their datagrams crossing the
 //! simulation's network, lost, duplicated and delayed by the seed. No socket, thread or real
 //! clock: QUIC's own timers (its handshake, its losses, its idle timeout) run on the virtual
-//! clock, reached only through the loops' armed deadlines.
+//! clock, reached only through the loops' armed deadlines. Everything of the test's own is in
+//! the test heap's `SharedAlloc`.
 
-use std::{
-    collections::BTreeMap,
+use core::{
     net::{Ipv4Addr, SocketAddr},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+// Third-party boundary: quinn-proto counts from an `Instant`.
+use std::time::Instant;
 
 use blaze_core::{
     Driver as _,
     sim::{Datagrams, Faults, Sim},
 };
+use blaze_own::{BTreeMap, Vec, format_in};
 
 use super::{Loop, Plant, TAGS};
-use crate::h3::{ClientConfig, Endpoint, Event, Identity, ServerConfig, SessionId, StreamRef, Transport, Trust};
+use crate::h3::{
+    ClientConfig, Endpoint, Event, ServerConfig, SessionId, StreamRef, Transport,
+    tests::{Shared, Why, alloc, identity, pinned, shown, why},
+};
 
 const URL: &str = "https://localhost:4433/explore/v1?x=1";
 /// The most turns one run takes: far more than the streams need, so a run that is not done by
@@ -37,30 +43,15 @@ fn server_at() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 4433))
 }
 
-/// A P-256 certificate valid from a minute ago for 13 days (rustls checks it against the wall
-/// clock), and its SHA-256.
-fn identity() -> (Identity, [u8; 32]) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-    let epoch = rcgen::date_time_ymd(1970, 1, 1);
-    params.not_before = epoch + (now - Duration::from_secs(60));
-    params.not_after = epoch + (now + Duration::from_secs(13 * 86_400));
-    let cert = params.self_signed(&key).unwrap();
-    let der = cert.der().to_vec();
-    let hash = blaze_sha256::digest(&der);
-    (Identity { cert_der: der, key_der: key.serialize_der() }, hash)
-}
-
 /// The body the server answers stream `i` with: `len` bytes drawn from both.
-fn body(len: usize, i: usize) -> Vec<u8> {
-    (0..len).map(|at| (at.wrapping_mul(31) ^ i ^ len) as u8).collect()
+fn body(len: usize, i: usize) -> Vec<u8, Shared> {
+    Vec::from_iter_in((0..len).map(|at| (at.wrapping_mul(31) ^ i ^ len) as u8), alloc())
 }
 
 /// What one of the client's streams saw.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct Seen {
-    body: Vec<u8>,
+    body: Vec<u8, Shared>,
     /// How many times it ended: finished, reset, or its session closed.
     ends: u32,
     finished: bool,
@@ -70,6 +61,11 @@ struct Seen {
 }
 
 impl Seen {
+    /// Nothing seen yet.
+    fn new() -> Seen {
+        Seen { body: Vec::new_in(alloc()), ends: 0, finished: false, ended_at: None, after_end: false }
+    }
+
     fn end(&mut self, now: Duration, finished: bool) {
         self.ends += 1;
         self.finished |= finished && self.ends == 1;
@@ -78,37 +74,49 @@ impl Seen {
 }
 
 /// The server's side: each stream's request as it comes, answered once it is finished.
-#[derive(Default)]
 struct Served {
-    asked: BTreeMap<StreamRef, Vec<u8>>,
+    asked: BTreeMap<StreamRef, Vec<u8, Shared>, Shared>,
     /// Each stream's index, with the body sent on it.
-    sent: BTreeMap<usize, Vec<u8>>,
+    sent: BTreeMap<usize, Vec<u8, Shared>, Shared>,
 }
 
 impl Served {
-    fn events(&mut self, endpoint: &mut Endpoint) -> Result<(), String> {
+    /// Nothing asked or sent yet.
+    fn new() -> Served {
+        Served { asked: BTreeMap::new_in(alloc()), sent: BTreeMap::new_in(alloc()) }
+    }
+
+    fn events(&mut self, endpoint: &mut Endpoint<'static>) -> Result<(), Why> {
         while let Some(event) = endpoint.next_event() {
             match event {
-                Event::SessionRequest { session, .. } => endpoint.accept(session).map_err(|it| it.to_string())?,
+                Event::SessionRequest { session, .. } => endpoint.accept(session).map_err(shown)?,
                 Event::StreamOpened { stream, .. } => {
-                    self.asked.insert(stream, Vec::new());
+                    self.asked.insert(stream, Vec::new_in(alloc()));
                 }
                 Event::StreamData { stream, bytes } => {
                     endpoint.consumed(stream, bytes.len());
-                    self.asked.entry(stream).or_default().extend_from_slice(&bytes);
+                    match self.asked.get_mut(&stream) {
+                        Some(asked) => asked.extend_from_slice(&bytes),
+                        None => {
+                            self.asked.insert(stream, bytes);
+                        }
+                    }
                 }
                 Event::StreamFinished { stream } => {
-                    let asked = self.asked.remove(&stream).unwrap_or_default();
-                    let asked = String::from_utf8(asked).map_err(|it| it.to_string())?;
-                    let Some((len, i)) = asked.split_once('/') else { return Err(format!("the server was asked {asked:?}")) };
-                    let (len, i): (usize, usize) = (len.parse().map_err(|_| asked.clone())?, i.parse().map_err(|_| asked.clone())?);
+                    let asked = self.asked.remove(&stream).unwrap_or_else(|| Vec::new_in(alloc()));
+                    let asked = core::str::from_utf8(&asked).map_err(shown)?;
+                    let Some((len, i)) = asked.split_once('/') else {
+                        return Err(why(format_args!("the server was asked {asked:?}")));
+                    };
+                    let (len, i): (usize, usize) =
+                        (len.parse().map_err(|_| shown(asked))?, i.parse().map_err(|_| shown(asked))?);
                     let answer = body(len, i);
                     if !answer.is_empty() {
-                        endpoint.send(stream, &answer).map_err(|it| it.to_string())?;
+                        endpoint.send(stream, &answer).map_err(shown)?;
                     }
-                    endpoint.finish(stream).map_err(|it| it.to_string())?;
+                    endpoint.finish(stream).map_err(shown)?;
                     if self.sent.insert(i, answer).is_some() {
-                        return Err(format!("the server was asked for stream {i} twice"));
+                        return Err(why(format_args!("the server was asked for stream {i} twice")));
                     }
                 }
                 _ => {}
@@ -122,22 +130,22 @@ impl Served {
 struct Asker {
     session: SessionId,
     /// Streams still to open, by index.
-    to_open: Vec<usize>,
-    streams: BTreeMap<StreamRef, usize>,
-    seen: BTreeMap<usize, Seen>,
+    to_open: Vec<usize, Shared>,
+    streams: BTreeMap<StreamRef, usize, Shared>,
+    seen: BTreeMap<usize, Seen, Shared>,
 }
 
 impl Asker {
-    fn open(&mut self, endpoint: &mut Endpoint) -> Result<(), String> {
+    fn open(&mut self, endpoint: &mut Endpoint<'static>) -> Result<(), Why> {
         while let Some(&i) = self.to_open.last() {
-            let Some(stream) = endpoint.open(self.session, crate::h3::Direction::Bi).map_err(|it| it.to_string())? else {
+            let Some(stream) = endpoint.open(self.session, crate::h3::Direction::Bi).map_err(shown)? else {
                 return Ok(());
             };
             self.to_open.pop();
             self.streams.insert(stream, i);
-            self.seen.insert(i, Seen::default());
-            endpoint.send(stream, format!("{}/{i}", LENGTHS[i]).as_bytes()).map_err(|it| it.to_string())?;
-            endpoint.finish(stream).map_err(|it| it.to_string())?;
+            self.seen.insert(i, Seen::new());
+            endpoint.send(stream, format_in!(alloc(), "{}/{i}", LENGTHS[i]).as_bytes()).map_err(shown)?;
+            endpoint.finish(stream).map_err(shown)?;
         }
         Ok(())
     }
@@ -151,7 +159,7 @@ impl Asker {
         Some(seen)
     }
 
-    fn events(&mut self, endpoint: &mut Endpoint, now: Duration) -> Result<(), String> {
+    fn events(&mut self, endpoint: &mut Endpoint<'static>, now: Duration) -> Result<(), Why> {
         while let Some(event) = endpoint.next_event() {
             match event {
                 Event::SessionOpened { session } | Event::StreamsAvailable { session } if session == self.session => self.open(endpoint)?,
@@ -177,7 +185,7 @@ impl Asker {
                         seen.end(now, false);
                     }
                     for i in self.to_open.drain(..) {
-                        self.seen.entry(i).or_default().end(now, false);
+                        self.seen.entry(i).or_insert_with(Seen::new).end(now, false);
                     }
                 }
                 // The page's own sends need no acknowledgement for the oracle.
@@ -199,23 +207,30 @@ fn net(lose_one_in: u32, duplicate_one_in: u32) -> Datagrams {
 
 /// One run under `seed`: a session, a stream per length, driven to their ends, then the
 /// oracle.
-fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), String> {
+fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
+    let alloc = alloc();
     let mut sim = Sim::new(seed, Faults { max_latency: Duration::from_millis(1), ..Faults::default() });
     sim.datagrams(net);
     let epoch = Instant::now();
     let (identity, pin) = identity();
     let server_config = ServerConfig { identity, transport: Transport::default(), requests: false };
-    let server = Endpoint::new(epoch, Some(server_config), None).map_err(|it| it.to_string())?;
-    let client_config = ClientConfig { trust: Trust::Pinned(vec![pin]), transport: Transport::default() };
-    let client = Endpoint::new(epoch, None, Some(client_config)).map_err(|it| it.to_string())?;
-    let mut server = Loop::new(server, 0, server_at());
-    let mut client = Loop::new(client, TAGS, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let server = Endpoint::new(epoch, Some(server_config), None, alloc).map_err(shown)?;
+    let client_config = ClientConfig { trust: pinned(pin), transport: Transport::default() };
+    let client = Endpoint::new(epoch, None, Some(client_config), alloc).map_err(shown)?;
+    let mut server = Loop::new(server, 0, server_at(), alloc);
+    let mut client = Loop::new(client, TAGS, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), alloc);
     client.plant(plant);
-    let session = client.endpoint().connect(server_at(), URL, &[]).map_err(|it| it.to_string())?;
-    let mut served = Served::default();
-    let mut asker = Asker { session, to_open: (0..LENGTHS.len()).rev().collect(), streams: BTreeMap::new(), seen: BTreeMap::new() };
-    let mut effects = Vec::new();
-    let mut done = Vec::new();
+    let session = client.endpoint().connect(server_at(), URL, &[]).map_err(shown)?;
+    let mut served = Served::new();
+    let mut asker = Asker {
+        session,
+        to_open: Vec::from_iter_in((0..LENGTHS.len()).rev(), alloc),
+        streams: BTreeMap::new_in(alloc),
+        seen: BTreeMap::new_in(alloc),
+    };
+    // Driver: blaze-core's effects and completions are in std vectors.
+    let mut effects = std::vec::Vec::new();
+    let mut done = std::vec::Vec::new();
     for _ in 0..TURNS_MOST {
         let now = sim.now();
         if now > BOUND {
@@ -241,34 +256,41 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), String> {
             } else if client.owns(completion.tag) {
                 client.complete(completion);
             } else {
-                return Err(format!("seed {seed}: {:?} is no loop's", completion.tag));
+                return Err(why(format_args!("seed {seed}: {:?} is no loop's", completion.tag)));
             }
         }
         if let Some(failed) = server.failed().or(client.failed()) {
-            return Err(format!("seed {seed}: a loop's socket failed: {failed}"));
+            return Err(why(format_args!("seed {seed}: a loop's socket failed: {failed}")));
         }
     }
     for (i, len) in LENGTHS.iter().enumerate() {
-        let Some(seen) = asker.seen.get(&i) else { return Err(format!("seed {seed}: stream {i} was never opened")) };
+        let Some(seen) = asker.seen.get(&i) else {
+            return Err(why(format_args!("seed {seed}: stream {i} was never opened")));
+        };
         if seen.ends != 1 || seen.after_end {
-            return Err(format!("seed {seed}: stream {i} ended {} times (told after its end: {})", seen.ends, seen.after_end));
+            return Err(why(format_args!(
+                "seed {seed}: stream {i} ended {} times (told after its end: {})",
+                seen.ends, seen.after_end
+            )));
         }
         let ended = seen.ended_at.unwrap_or(Duration::MAX);
         if ended > BOUND {
-            return Err(format!("seed {seed}: stream {i} ended at {ended:?}, past {BOUND:?}"));
+            return Err(why(format_args!("seed {seed}: stream {i} ended at {ended:?}, past {BOUND:?}")));
         }
         // QUIC recovers what the network loses: every stream finishes, lossy or not.
         if !seen.finished {
-            return Err(format!("seed {seed}: stream {i} ended without finishing, at {ended:?}"));
+            return Err(why(format_args!(
+                "seed {seed}: stream {i} ended without finishing, at {ended:?}"
+            )));
         }
         match served.sent.get(&i) {
             Some(sent) if *sent == seen.body => {}
             sent => {
-                return Err(format!(
+                return Err(why(format_args!(
                     "seed {seed}: stream {i} ({len} bytes asked) finished with {} bytes; the server sent {:?}",
                     seen.body.len(),
-                    sent.map(Vec::len)
-                ));
+                    sent.map(|it| it.len())
+                )));
             }
         }
     }
