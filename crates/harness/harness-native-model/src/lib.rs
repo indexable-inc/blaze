@@ -26,6 +26,9 @@
 //!
 //! The daemon link (a thread in the app) posts [`Msg`]s to a [`Mailbox`]; the `DaemonInbox` system applies them to the
 //! world each frame.
+//!
+//! Apple only, as harness-vt (its terminals) is: off Apple targets the crate is empty.
+#![cfg(target_vendor = "apple")]
 pub use harness_chat as chat;
 
 use std::cell::RefCell;
