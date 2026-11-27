@@ -744,7 +744,7 @@ fn edge_at<'l, R>(
     // The named origin, opened as `check-old` opens it (main.rs): a miss is read from it.
     // Declared before `shown`: the request's options and what it prints share one lifetime
     // (`checking` takes `&mut Shown<'f>`), so the origin must outlive the printer's state.
-    let origin = crate::store::NamedOrigin::of(cx, fs, net, flags.origin, flags.origin_key)?;
+    let origin = crate::store::NamedOrigin::of(cx, fs, net, flags.origin, flags.origin_key, heap)?;
     // The open checkout's parts, each a phase (rule 17): its 22 ms on tempo (score-c1725wave42)
     // was one phase until 2026-11-20. Its floor is a few opens: one manifest read and the
     // pointer. `locate` reads one manifest where the start folder's has `[workspace]`, else the
@@ -3595,7 +3595,7 @@ fn checking<'f, 's: 'f>(
             false,
         ),
     };
-    crate::store::take::before_first_phase(cx, args, fs, net, &opened, toolchain, phases, err)?;
+    crate::store::take::before_first_phase(cx, args, fs, net, &opened, toolchain, phases, err, heap)?;
     let mut store = crate::store::CommandStore::new(cx, &opened.lent, false, opened.open_ns, origin, phases.clock().clone(), err, erased.handle())?;
     if !store_reused {
         phases.mark_cx(cx, "store open", frame);

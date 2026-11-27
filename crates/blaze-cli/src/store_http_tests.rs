@@ -150,7 +150,7 @@ fn both(lies: bool) -> (StdVec<Option<StdVec<u8>>>, StdVec<Option<StdVec<u8>>>, 
 /// simulated server serving that folder (a liar when `lies`): the bytes each found.
 fn through(cx: &Cx, io: &Io, folder: &Dir<ReadWrite>, signer: &Signer, keys: &[ContentId], lies: bool) -> (StdVec<Option<StdVec<u8>>>, StdVec<Option<StdVec<u8>>>) {
     let net = io.need_net().expect("a network");
-    let check = OneKey { keys: [signer.public()], set: None };
+    let check = OneKey { keys: [signer.public()], set: None, ledger: blaze_remote::trust::Ledger::new(blaze_own::testing::heap().alloc()) };
     let global = Erased::new(Global);
     let clock = io.need_clock().expect("a clock");
     let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
@@ -160,7 +160,7 @@ fn through(cx: &Cx, io: &Io, folder: &Dir<ReadWrite>, signer: &Signer, keys: &[C
     let folder_found = read(&by_folder);
     let addr = Addr::Tcp(HostPort::new(AT.0, AT.1).expect("an address"));
     let mut listener = net.listen(&cx, &addr).expect("a listener");
-    let at = HttpAt::of(&format!("http://{}:{}/o/", AT.0, AT.1), &net).expect("an http origin");
+    let at = HttpAt::of(&format!("http://{}:{}/o/", AT.0, AT.1), &net, blaze_own::testing::heap()).expect("an http origin");
     let mut by_http = Reader::new_in(Namespace::PUBLIC, &check, Limits::DEFAULT, global.handle());
     let mut served = Served { origin: HttpOrigin::new(&cx, &at, &clock), listener: &mut listener, folder, lies, served: 0, failed: None };
     let fetched = fetch(&mut by_http, &mut served, &mut now, keys, global.handle());

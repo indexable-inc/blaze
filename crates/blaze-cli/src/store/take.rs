@@ -61,6 +61,7 @@ use blaze_remote::PublicKey;
 use blaze_remote::published::set::{SetCheck, SetName, SetNameError};
 use blaze_remote::read::form::{HEAD_DOMAIN, HEAD_LEN, HEAD_SIGNED, PREFIX_MOST, decode_prefix};
 use blaze_remote::read::{BatchOutcome, BatchRead, Head, HeadCheck, Namespace, Object, Origin, OriginError, Refused, SignatureWhy, Unfetched};
+use blaze_remote::trust::Ledger;
 #[cfg(test)]
 use blaze_remote::wire_segment::decode_wire_segment;
 use blaze_remote::wire_segment::{VerifiedWireSegment, WireSegmentError, decode_wire_segment_verified};
@@ -483,7 +484,7 @@ impl From<TakeError> for CliError {
 /// The engine's one call (engine_check.rs, before the first phase): with `--origin` named, the
 /// set of this blaze's toolchain and target taken into `opened`'s store as the module says, its
 /// line on `err` when records were taken and in the profile (`phases`) always. With no
-/// `--origin`, nothing.
+/// `--origin`, nothing. The origin's ledger and `https://` client are on `heap`.
 #[expect(clippy::too_many_arguments, reason = "the take's edge: each argument one specific capability or handle")]
 pub(crate) fn before_first_phase(
     cx: &Cx,
@@ -494,6 +495,7 @@ pub(crate) fn before_first_phase(
     toolchain: ToolchainId,
     phases: &mut crate::phases::Phases,
     err: &Out,
+    heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     // A command given no argument list (a test's check called directly) names no origin.
     let Some(args) = args else { return Ok(()) };
@@ -507,7 +509,7 @@ pub(crate) fn before_first_phase(
     let hex = toolchain.hex();
     let set = SetName::new(hex.as_str(), crate::graph::TRIPLE).map_err(TakeError::Set)?;
     let id = set.id();
-    let named = NamedOrigin::published(cx, fs, net, origin, flags.origin_key, set, &opened.lent)?;
+    let named = NamedOrigin::published(cx, fs, net, origin, flags.origin_key, set, &opened.lent, heap)?;
     let clock = phases.clock().clone();
     let lan_peer = match (&named.at, net) {
         (OriginAt::Http(_), Some(net)) if !cx.is_simulated() => Some(LanSegzPeer {
@@ -542,16 +544,20 @@ pub(crate) fn take_with_lan_peer<D: Driver>(
     plant: TakePlant,
 ) -> Result<Taken, TakeError> {
     let keys = named.check.named_keys();
+    // The origin's own ledger: the take's head checks and the store's later ones are one client's.
+    let ledger = &named.check.ledger;
     match &named.at {
-        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, set, lent, toolchain, clock, lan_peer, plant),
-        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, set, lent, toolchain, clock, lan_peer, plant),
+        OriginAt::Folder(folder) => take_from_inner(Some(cx), &mut FolderOrigin { cx, folder }, keys, ledger, set, lent, toolchain, clock, lan_peer, plant),
+        OriginAt::Http(at) => take_from_inner(Some(cx), &mut HttpOrigin::new(cx, at, clock), keys, ledger, set, lent, toolchain, clock, lan_peer, plant),
     }
 }
 
 /// The set `set`, read from `origin` and believed from a key trusted for it (`keys`: those the
-/// command named), taken into `lent` as the module says.
+/// command named), taken into `lent` as the module says. The take is its own client: its checks
+/// are counted in a ledger of its own, in `lent`'s allocator.
 pub(crate) fn take_from<D: Driver, O: Origin + ?Sized>(origin: &mut O, keys: &[PublicKey], set: ContentId, lent: &Lent<D, StoreAlloc>, toolchain: ToolchainId, clock: &Clock, plant: TakePlant) -> Result<Taken, TakeError> {
-    take_from_inner(None, origin, keys, set, lent, toolchain, clock, None, plant)
+    let ledger = Ledger::new(*lent.alloc());
+    take_from_inner(None, origin, keys, &ledger, set, lent, toolchain, clock, None, plant)
 }
 
 #[expect(clippy::too_many_arguments, reason = "the take's internal entry with optional parallel decode and LAN peer context")]
@@ -559,6 +565,7 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     cx: Option<&Cx>,
     origin: &mut O,
     keys: &[PublicKey],
+    ledger: &Ledger<'_>,
     set: ContentId,
     lent: &Lent<D, StoreAlloc>,
     toolchain: ToolchainId,
@@ -577,7 +584,7 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
         return Ok(taken);
     }
     let mut origin = Counted { origin, heads: 0, reads: 0 };
-    let result = take_counted(cx, &mut origin, keys, set, lent, toolchain, clock, lan_peer, plant, (seen.generation, wall, rooted), &mut taken);
+    let result = take_counted(cx, &mut origin, keys, ledger, set, lent, toolchain, clock, lan_peer, plant, (seen.generation, wall, rooted), &mut taken);
     taken.head_reads = origin.heads;
     taken.reads = origin.reads;
     taken.take_ns = now_ns(clock).saturating_sub(began);
@@ -589,6 +596,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     cx: Option<&Cx>,
     origin: &mut Counted<'_, O>,
     keys: &[PublicKey],
+    ledger: &Ledger<'_>,
     set: ContentId,
     lent: &Lent<D, StoreAlloc>,
     toolchain: ToolchainId,
@@ -612,7 +620,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     let (head, checked) = if rooted && floor > 0 {
         let mut head_bytes = [0u8; HEAD_LEN + 1];
         let n = read_at(origin, Object::Head, 0, &mut head_bytes, clock)?;
-        let head = Head::decode(&head_bytes[..n], Namespace::PUBLIC, &SetCheck { set, keys, seen: floor }).map_err(refused)?;
+        let head = Head::decode(&head_bytes[..n], Namespace::PUBLIC, &SetCheck { set, keys, seen: floor, ledger }).map_err(refused)?;
         let mut checked = [0u8; HEAD_LEN];
         checked.copy_from_slice(&head_bytes[..HEAD_LEN]);
         if head.generation == floor {
@@ -630,7 +638,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     } else {
         read_to_end(origin, Object::Prefix, PREFIX_MOST, &mut bytes, clock)?;
         let head_slice = bytes.get(..HEAD_LEN).unwrap_or(bytes.as_slice());
-        let head = Head::decode(head_slice, Namespace::PUBLIC, &SetCheck { set, keys, seen: floor }).map_err(refused)?;
+        let head = Head::decode(head_slice, Namespace::PUBLIC, &SetCheck { set, keys, seen: floor, ledger }).map_err(refused)?;
         let mut checked = [0u8; HEAD_LEN];
         checked.copy_from_slice(head_slice);
         (head, checked)

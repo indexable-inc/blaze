@@ -21,7 +21,7 @@ use blaze_own::Alloc;
 use blaze_remote::published::set::{SetCheck, SetName, SetNameError, is_object_name};
 use blaze_remote::read::form::HEAD_SIGNED;
 use blaze_remote::read::{Answer, Head, HeadCheck, Limits as ReadLimits, Reader, Refused, Report, SignatureWhy, Unfetched, fetch};
-use blaze_remote::trust::{self, Signer};
+use blaze_remote::trust::{self, Ledger, Signer};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_toolchain::ToolchainId;
 use bstd::cx::Cx;
@@ -177,11 +177,13 @@ fn only_the_published_class_leaves_and_a_second_home_reads_each_record_once() {
     let (_home_b, lent_b) = developer_home(&io, &cx, "/b", 6);
     let hex = TOOLCHAIN.hex();
     let set = set_name(&hex);
-    let origin = NamedOrigin::published(&cx, &fs, None, "o", Some(signer.public().to_string().as_str()), set, &lent_b).expect("the published origin");
+    let origin = NamedOrigin::published(&cx, &fs, None, "o", Some(signer.public().to_string().as_str()), set, &lent_b, blaze_own::testing::heap()).expect("the published origin");
     let (clock, err) = (io.need_clock().expect("a clock"), io.need_err().expect("err"));
     let erased_b = blaze_own::Erased::new(cx.frame());
     let mut store = CommandStore::new(&cx, &lent_b, false, 0, Some(&origin), clock, &err, erased_b.handle()).expect("B's store");
-    trust::reset_checks();
+    // The origin's own ledger: every check B's store makes of it is counted there.
+    let ledger = &origin.check.ledger;
+    ledger.reset();
     for (key, bytes) in &records.public {
         let held = store.get(&cx, Key(*key)).expect("a get").expect("a published record found");
         assert_eq!(held.bytes, bytes.as_slice(), "a published record's bytes");
@@ -189,14 +191,14 @@ fn only_the_published_class_leaves_and_a_second_home_reads_each_record_once() {
     for (key, _) in &records.private {
         assert!(store.get(&cx, Key(*key)).expect("a get").is_none(), "a private record reached B");
     }
-    let first = trust::checks();
+    let first = ledger.checks();
     let asked = store.remote.as_ref().expect("the origin").reader.report();
     assert!(first.signatures >= 1 && first.twice == 0, "the head verified, nothing twice: {first:?}");
     for (key, bytes) in &records.public {
         let held = store.get(&cx, Key(*key)).expect("a get").expect("kept");
         assert_eq!(held.bytes, bytes.as_slice(), "a kept record's bytes");
     }
-    assert_eq!(trust::checks(), first, "a second lookup verified again");
+    assert_eq!(ledger.checks(), first, "a second lookup verified again");
     assert_eq!(store.remote.as_ref().expect("the origin").reader.report().keys, asked.keys, "a second lookup asked the origin");
     lent_b.commit().expect("B's commit");
     for (key, _) in &records.public {
@@ -262,7 +264,8 @@ fn set_id() -> ContentId {
 fn a_flipped_byte_and_a_cut_object_are_refused_by_name() {
     let world = published_set(43);
     let (keys, set, seen) = trusted(set_id(), 0);
-    let check = SetCheck { set, keys: &keys, seen };
+    let ledger = Ledger::new(blaze_own::testing::heap().alloc());
+    let check = SetCheck { set, keys: &keys, seen, ledger: &ledger };
     let (name, segment) = world.object("seg-");
     // A byte flipped inside the first record's payload.
     let (key, value) = &world.records.public[0];
@@ -291,18 +294,19 @@ fn a_head_past_the_limit_an_untrusted_key_and_another_sets_head_are_refused_befo
     let world = published_set(47);
     let signer = Signer::from_seed(&SEED);
     let (keys, set, seen) = trusted(set_id(), 0);
+    let ledger = Ledger::new(blaze_own::testing::heap().alloc());
     // A head the trusted key signed for this set, naming a manifest past any limit.
     let forged = Head { namespace: Namespace::PUBLIC, generation: 2, manifest: ContentId([1; 32]), manifest_len: u64::MAX >> 1, signer: signer.public() };
     let forged = forged.encode(|domain, body| {
         let mut message = [0u8; 32 + HEAD_SIGNED];
         message[..32].copy_from_slice(&set.0);
         message[32..].copy_from_slice(body);
-        signer.sign(domain, &message)
+        signer.sign(domain, &message, blaze_own::testing::heap().alloc())
     });
     let (_, prefix) = world.object("prefix");
     world.replace("head", &forged);
     world.replace("prefix", &[&forged[..], &prefix[forged.len()..]].concat());
-    let (got, report) = world.read(&SetCheck { set, keys: &keys, seen }, &world.keys());
+    let (got, report) = world.read(&SetCheck { set, keys: &keys, seen, ledger: &ledger }, &world.keys());
     assert!(matches!(got[0].0, Answer::Unfetched(Unfetched::Refused(Refused::TooLarge { .. }))), "a head past the limit: {:?}", got[0].0);
     assert_eq!(report.payload_asks, 0, "a payload was asked under a refused head");
     // The true set back; a reader that trusts another key, and one reading as another set.
@@ -310,11 +314,11 @@ fn a_head_past_the_limit_an_untrusted_key_and_another_sets_head_are_refused_befo
     world.replace("head", &head);
     world.replace("prefix", &prefix);
     let other = [Signer::from_seed(&OTHER_SEED).public()];
-    let (got, report) = world.read(&SetCheck { set, keys: &other, seen }, &world.keys());
+    let (got, report) = world.read(&SetCheck { set, keys: &other, seen, ledger: &ledger }, &world.keys());
     assert!(matches!(got[0].0, Answer::Unfetched(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. }))), "an untrusted key: {:?}", got[0].0);
     assert_eq!(report.payload_asks, 0);
     let linux = SetName::new(TOOLCHAIN.hex().as_str(), "x86_64-unknown-linux-gnu").expect("a set's name").id();
-    let (got, report) = world.read(&SetCheck { set: linux, keys: &keys, seen }, &world.keys());
+    let (got, report) = world.read(&SetCheck { set: linux, keys: &keys, seen, ledger: &ledger }, &world.keys());
     assert!(matches!(got[0].0, Answer::Unfetched(Unfetched::Refused(Refused::Signature { why: SignatureWhy::Invalid(_), .. }))), "another set's head: {:?}", got[0].0);
     assert_eq!(report.payload_asks, 0);
     // A name that would leave the folder is no set's and no object's.
@@ -340,11 +344,12 @@ fn a_rollback_to_an_older_head_is_refused_after_its_signature_stands() {
         assert_eq!((again.generation, again.unchanged, written), (2, true, 0));
     }
     let (keys, set, _) = trusted(set_id(), 0);
-    let (got, _) = world.read(&SetCheck { set, keys: &keys, seen: 2 }, &world.keys());
+    let ledger = Ledger::new(blaze_own::testing::heap().alloc());
+    let (got, _) = world.read(&SetCheck { set, keys: &keys, seen: 2, ledger: &ledger }, &world.keys());
     assert!(got.iter().all(|(answer, _)| matches!(answer, Answer::Found { .. })), "generation 2 read at floor 2");
     world.replace("head", &old_head);
     world.replace("prefix", &old_prefix);
-    let (got, report) = world.read(&SetCheck { set, keys: &keys, seen: 2 }, &world.keys());
+    let (got, report) = world.read(&SetCheck { set, keys: &keys, seen: 2, ledger: &ledger }, &world.keys());
     assert!(
         matches!(got[0].0, Answer::Unfetched(Unfetched::Refused(Refused::Signature { why: SignatureWhy::Stale { generation: 1, seen: 2 }, .. }))),
         "a rollback: {:?}",
@@ -409,8 +414,9 @@ fn interrupted(tape: &Tape, order: Order) -> Result<(), Broke> {
     let cx = io.cx(BUDGET, TASK_FRAME).map_err(|e| harness("a context after the crash", e))?;
     let dir = io.need_fs().map_err(|e| harness("files", e))?.open_dir(&cx, &path(&set_path("o"))).map_err(|e| harness("the set's folder", e))?;
     let (keys, set, seen) = trusted(set_id(), 0);
+    let ledger = Ledger::new(blaze_own::testing::heap().alloc());
     let ids: std::vec::Vec<ContentId> = new.public.iter().map(|(key, _)| *key).collect();
-    let (got, _) = read(&io, &cx, &dir, &SetCheck { set, keys: &keys, seen }, &ids);
+    let (got, _) = read(&io, &cx, &dir, &SetCheck { set, keys: &keys, seen, ledger: &ledger }, &ids);
     let mut new_found = 0;
     for (i, ((answer, bytes), (_, value))) in got.iter().zip(&new.public).enumerate() {
         let found = matches!(answer, Answer::Found { .. });
