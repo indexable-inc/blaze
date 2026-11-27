@@ -236,20 +236,10 @@ pub struct FileArea<'f> {
     pub folder: &'f str,
 }
 
-fn hex(digest: &[u8; 32]) -> [u8; 64] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (at, byte) in digest.iter().enumerate() {
-        out[2 * at] = HEX[usize::from(byte >> 4)];
-        out[2 * at + 1] = HEX[usize::from(byte & 15)];
-    }
-    out
-}
-
 impl FileArea<'_> {
     fn path<'b>(&self, sha256: &[u8; 32], suffix: &str, buf: &'b mut [u8; PATH_MOST]) -> Result<&'b str, StoreFailed> {
-        let name = hex(sha256);
-        let name = core::str::from_utf8(&name).map_err(|_| StoreFailed)?;
+        let mut digits = [0u8; 64];
+        let name = blaze_hex::encode_into(sha256, &mut digits).map_err(|_| StoreFailed)?;
         join(buf, &[self.folder, "/", name, suffix]).ok_or(StoreFailed)
     }
 }

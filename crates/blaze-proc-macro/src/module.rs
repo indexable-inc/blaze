@@ -223,11 +223,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
             joined.push_str(line.as_str());
         }
         let digest = blaze_sha256::digest(joined.as_bytes());
-        let mut out = blaze_own::String::with_capacity_in(digest.len() * 2, alloc);
-        for byte in digest {
-            let _ = write!(out, "{byte:02x}");
-        }
-        Ok(Ok(out))
+        Ok(Ok(blaze_hex::encode_in(&digest, alloc)))
     }
 }
 
@@ -297,18 +293,9 @@ pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> 
     Ok(out)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use core::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 /// The SHA-256 of `bytes`, as hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&blaze_sha256::digest(bytes))
+    blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
 }
 
 /// Current proc-macro module identity header (`blaze proc-macro module wasm64 9`): target-bearing
@@ -448,11 +435,7 @@ pub fn deps_with_wasm_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         joined.push_str(row.as_str());
     }
     let digest = blaze_sha256::digest(joined.as_str().as_bytes());
-    let mut out = blaze_own::String::with_capacity_in(64, alloc);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    blaze_hex::encode_in(&digest, alloc)
 }
 
 /// The crate's identity as text: what the module key is the digest of.

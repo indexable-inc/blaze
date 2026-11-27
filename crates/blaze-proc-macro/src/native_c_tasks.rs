@@ -247,7 +247,7 @@ pub fn run_tasks<'a, 'b>(
     for job in jobs.iter() {
         wanted[job.state as usize] = true;
     }
-    let record = hex(&outputs.crate_digest().0, alloc);
+    let record = blaze_hex::encode_in(&outputs.crate_digest().0, alloc);
     let mut folders: AVec<'a, AString<'a>> = Vec::with_capacity_in(states, alloc);
     for (state, &wanted) in wanted.iter().enumerate() {
         let mut folder = String::new_in(alloc);
@@ -374,17 +374,6 @@ fn lay_state<'a>(outputs: &OutputsRef<'_>, state: u32, folder: &str, alloc: Allo
         done.map_err(|e| words(&format!("{path}: {e}")))?;
     }
     Ok(())
-}
-
-/// `bytes` in lower-case hex.
-fn hex<'a>(bytes: &[u8], alloc: Alloc<'a>) -> AString<'a> {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity_in(bytes.len() * 2, alloc);
-    for byte in bytes {
-        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(DIGITS[usize::from(byte & 15)]));
-    }
-    out
 }
 
 /// `n` in decimal, written into `buf`.
@@ -826,7 +815,7 @@ impl TreeRunner for ShelfTree<'_> {
         let fail = |parts: &[&str]| refused_words(parts, alloc);
 
         // 1. The tree's folder made anew, the state laid as its `out`, its own `tmp`.
-        let named = hex(&key.0, alloc);
+        let named = blaze_hex::encode_in(&key.0, alloc);
         let folder = joined(&[setting.work, "/trees/", named.as_str()], alloc);
         let out = joined(&[folder.as_str(), "/out"], alloc);
         let tmp = joined(&[folder.as_str(), "/tmp"], alloc);

@@ -118,11 +118,7 @@ impl std::fmt::Display for FetchedTreeError {
             Self::Decode { path, why } => write!(f, "`{path}` of the fetched record does not decode: {why:?}"),
             Self::SubmoduleRow { path } => write!(f, "the submodule row `{path}` of the fetched record holds no 20-byte commit"),
             Self::SubmoduleCommit { path, gitlink } => {
-                write!(f, "the record handed for submodule `{path}` is not the git commit its gitlink names (")?;
-                for byte in gitlink {
-                    write!(f, "{byte:02x}")?;
-                }
-                f.write_str(")")
+                write!(f, "the record handed for submodule `{path}` is not the git commit its gitlink names ({})", blaze_hex::Hex(&gitlink[..]))
             }
             Self::SubmoduleUnlinked { path } => write!(f, "a submodule record was handed for `{path}`, which no gitlink of the repository names"),
         }
@@ -346,11 +342,13 @@ impl std::fmt::Display for TreeFault {
             Self::Outside(path) => write!(f, "`{}` is a link out of the served tree", path.display()),
             Self::Special(path) => write!(f, "`{}` in the served tree is neither a regular file nor a directory", path.display()),
             Self::Submodule { path, submodule, commit } => {
-                write!(f, "`{}` is inside unpopulated git submodule `{}` at commit ", path.display(), submodule.display())?;
-                for byte in commit {
-                    write!(f, "{byte:02x}")?;
-                }
-                Ok(())
+                write!(
+                    f,
+                    "`{}` is inside unpopulated git submodule `{}` at commit {}",
+                    path.display(),
+                    submodule.display(),
+                    blaze_hex::Hex(&commit[..])
+                )
             }
             Self::Io { path, op, error } => write!(f, "cannot {op} `{}` in the served tree: {error}", path.display()),
         }

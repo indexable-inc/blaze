@@ -691,17 +691,11 @@ impl ScriptSandbox {
                         "a `links = \"{links}\"` OUT_DIR stored file `{rel}` was read with no file area configured"
                     ))));
                 };
-                const HEX: &[u8; 16] = b"0123456789abcdef";
                 let mut hex_buf = [0u8; 64];
-                if let Some((_, digest)) = stored.get(i) {
-                    for (&byte, dst) in digest.iter().zip(hex_buf.chunks_exact_mut(2)) {
-                        if let [hi, lo] = dst {
-                            *hi = HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0');
-                            *lo = HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0');
-                        }
-                    }
-                }
-                let hex = core::str::from_utf8(&hex_buf).unwrap_or("");
+                let hex = match stored.get(i).map(|(_, digest)| blaze_hex::encode_into(&digest[..], &mut hex_buf)) {
+                    Some(Ok(hex)) => hex,
+                    Some(Err(_)) | None => "",
+                };
                 let read_err = |msg: &dyn fmt::Display| {
                     let links = &script.deps.mounts[mount].links;
                     Refusal::Path(format!(
@@ -1079,11 +1073,7 @@ mod tests {
 
         let obj_bytes = b"\x7fELF-fake-object";
         let sha = blaze_sha256::digest(obj_bytes);
-        let mut hex = String::with_capacity(64);
-        for b in sha {
-            use core::fmt::Write as _;
-            let _ = write!(hex, "{b:02x}");
-        }
+        let hex = blaze_hex::Hex(&sha).to_string();
         std::fs::write(area.join(&hex), obj_bytes).expect("write stored file");
 
         let producer = DepProducer {

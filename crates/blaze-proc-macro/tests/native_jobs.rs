@@ -134,7 +134,7 @@ fn run_once(name: &str, workers: Option<u32>) -> (std::string::String, Option<(s
     // The file the script left is a stored file of the record: its bytes are in the file area
     // under its digest's lowercase hex.
     let stored = ran.outputs.stored_file("jobs").expect("the script's OUT_DIR/jobs");
-    let name: std::string::String = stored.sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+    let name = blaze_hex::Hex(&stored.sha256);
     let said = std::string::String::from_utf8_lossy(&std::fs::read(format!("{files}/{name}")).expect("the stored file in the area")).into_owned();
     let served = server.map(|server| {
         let fifo = server.fifo().to_owned();

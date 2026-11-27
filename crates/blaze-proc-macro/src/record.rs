@@ -445,12 +445,9 @@ impl DirStore {
     fn named(kind: &[u8], key: &ContentId) -> RecordName {
         let mut name = RecordName { bytes: [0; 72], len: 0 };
         name.bytes[..kind.len()].copy_from_slice(kind);
-        let mut at = kind.len();
-        for byte in key.0 {
-            name.bytes[at] = b"0123456789abcdef"[usize::from(byte >> 4)];
-            name.bytes[at + 1] = b"0123456789abcdef"[usize::from(byte & 15)];
-            at += 2;
-        }
+        let at = kind.len() + 64;
+        let digits: [u8; 64] = blaze_hex::encode_array(&key.0);
+        name.bytes[kind.len()..at].copy_from_slice(&digits);
         name.len = at as u8;
         name
     }

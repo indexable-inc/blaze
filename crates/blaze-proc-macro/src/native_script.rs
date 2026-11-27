@@ -175,9 +175,7 @@ impl std::fmt::Display for NativeScriptError {
                     Exit::Signaled(signal) => write!(f, "was killed by signal {signal} ({})", signal_name(signal))?,
                 }
                 write!(f, " (not retried as wasm, rule 3); it ran confined by ")?;
-                for byte in &confinement.0[..8] {
-                    write!(f, "{byte:02x}")?;
-                }
+                write!(f, "{}", blaze_hex::Hex(&confinement.0[..8]))?;
                 if stderr.is_empty() {
                     write!(f, "; its standard error is empty")?;
                 } else {
@@ -378,17 +376,6 @@ fn common_folder<'p>(a: &'p str, b: &str) -> &'p str {
     best
 }
 
-/// The lowercase hex of a digest: a stored file's name in the area.
-fn hex64(digest: &[u8; 32]) -> std::string::String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = std::string::String::with_capacity(64);
-    for byte in digest {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    out
-}
-
 /// Each file of `listed` (as [`listed_under`] gave them for `out_dir`) taken into `outputs`
 /// as a stored file (name, length, mode, SHA-256), its bytes put in the home's file area
 /// `area` at `<area>/<sha256 hex>` (`blaze_build_script::outputs::FILE_AREA` under the
@@ -441,7 +428,7 @@ pub fn store_out_dir<'a>(out_dir: &str, area: &str, listed: &[Listed], outputs: 
             return Err(named(format!("it was listed with {} bytes and read with {at}: it changed after its script ended", file.len)));
         }
         let sha256 = sha.finish();
-        let to_text = joined(&area_rel, &hex64(&sha256));
+        let to_text = joined(&area_rel, &blaze_hex::Hex(&sha256).to_string());
         let to = bstd::path::Path::new(&to_text).map_err(|_| named(format!("{to_text}: not a relative path")))?;
         match root.stat(&cx, &to).map_err(|e| named(e.to_string()))? {
             Some(meta) if !meta.dir && meta.len == file.len => stored.present += 1,
@@ -513,7 +500,7 @@ mod stored_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut outputs = Outputs::new_in("/target/debug/build/librocksdb-sys-0/out", alloc);
         let stored = store(&out, &files, &mut outputs);
-        let in_area = std::fs::metadata(format!("{files}/{}", hex64(&expected))).map(|m| m.len());
+        let in_area = std::fs::metadata(format!("{files}/{}", blaze_hex::Hex(&expected))).map(|m| m.len());
         let left = std::path::Path::new(&format!("{out}/librocksdb.a")).exists();
         _ = std::fs::remove_dir_all(&root);
         let stored = stored.unwrap_or_else(|e| panic!("{e}"));
@@ -555,7 +542,7 @@ mod stored_tests {
         let (first, bytes) = record(&out);
         let opened = OutputsRef::open(&bytes).expect("the record opens");
         let listed: std::vec::Vec<(std::string::String, u64, FileMode, [u8; 32])> = opened.stored().map(|f| (f.name.to_owned(), f.len, f.mode, *f.sha256)).collect();
-        let area = |sha: &[u8; 32]| std::fs::read(format!("{files}/{}", hex64(sha))).expect("the stored file in the area");
+        let area = |sha: &[u8; 32]| std::fs::read(format!("{files}/{}", blaze_hex::Hex(sha))).expect("the stored file in the area");
         let read_back: std::vec::Vec<std::vec::Vec<u8>> = listed.iter().map(|f| area(&f.3)).collect();
 
         // The same files from a second folder: the same record.
