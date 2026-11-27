@@ -4,6 +4,8 @@
 //!
 //! - [`input`]: a script's one typed input (AGENTS.md rule scripts-take-typed-input), with the
 //!   refusals `tools/typed-input` gave, word for word.
+//! - [`json`]: JSON read and written by blaze-json over blaze-data's value, and the [`json!`]
+//!   macro.
 //! - [`pyjson`]: JSON written as Python's `json.dumps` writes it, so a generated file comes out
 //!   byte for byte as the Python script wrote it.
 //! - [`run`], [`git`], [`run_shown`], [`run_within`]: a program run, its output captured or
@@ -38,6 +40,7 @@ pub mod child;
 pub mod engine;
 pub mod finding;
 pub mod input;
+pub mod json;
 pub mod pyfmt;
 pub mod pyjson;
 pub mod pypath;
@@ -55,7 +58,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use serde_json::{self as json, Map, Value};
+pub use json::{Map, Put, Value};
 
 /// Ends the script as Python's `sys.exit(f"{script}: {message}")` does: the line on standard
 /// error, exit status 1.

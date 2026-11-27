@@ -23,10 +23,9 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
-
 use crate::{
     engine::{EngineSpec, Fault, root},
+    json::{self, Map, Put, Value},
     pyfmt::float_repr,
     pyjson::dumps_indent,
     pypath::pure_path,
@@ -76,11 +75,14 @@ impl Number {
         }
     }
 
+    /// The number as JSON; a NaN or infinite float is null, as it was before blaze-json (see
+    /// [`crate::json`]; report.py wrote `NaN`).
     pub fn to_value(&self) -> Value {
         match self {
-            Number::Int(n) => Value::from(*n),
-            Number::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
-            Number::Str(s) => Value::String(s.clone()),
+            Number::Int(n) => json::of(n),
+            Number::Float(f) if !f.is_finite() => Value::Null,
+            Number::Float(f) => Value::Float(*f),
+            Number::Str(s) => json::text(s),
             Number::Bool(b) => Value::Bool(*b),
             Number::None => Value::Null,
         }
@@ -139,13 +141,8 @@ impl Outcome {
 
     /// `dataclasses.asdict(outcome)`.
     pub fn to_value(&self) -> Value {
-        let mut out = Map::new();
-        out.insert("name".to_owned(), Value::String(self.name.clone()));
-        out.insert("verdict".to_owned(), Value::String(self.verdict.name().to_owned()));
-        out.insert("detail".to_owned(), Value::String(self.detail.clone()));
-        let numbers: Map<String, Value> = self.numbers.iter().map(|(k, v)| (k.clone(), v.to_value())).collect();
-        out.insert("numbers".to_owned(), Value::Object(numbers));
-        Value::Object(out)
+        let numbers = json::object(self.numbers.iter().map(|(k, v)| (k, v.to_value())));
+        crate::json!({"name": self.name, "verdict": self.verdict.name(), "detail": self.detail, "numbers": numbers})
     }
 
     /// The line `Report.add` prints: `PASS       name  k=v  first line of the detail`.
@@ -161,9 +158,7 @@ impl Outcome {
 /// never an empty string, a `null` or a number that reads as a value (rule 61: a measurement
 /// rests on the facts its report states).
 pub fn unreadable(cause: String) -> Value {
-    let mut out = Map::new();
-    out.insert("unreadable".to_owned(), Value::String(cause));
-    Value::Object(out)
+    crate::json!({"unreadable": cause})
 }
 
 /// A fact read, or [`unreadable`] with why.
@@ -265,17 +260,17 @@ fn memory_gib() -> Result<f64, String> {
 
 /// What the run was on. A fact that could not be read is [`unreadable`] with why.
 pub fn host() -> Value {
-    let mut out = Map::new();
-    out.insert("os".to_owned(), fact(uname("-s").map(Value::String)));
-    out.insert("arch".to_owned(), fact(uname("-m").map(Value::String)));
-    out.insert("kernel".to_owned(), fact(uname("-r").map(Value::String)));
-    out.insert("cores".to_owned(), fact(cores().map(Value::from)));
-    out.insert("machine_cores".to_owned(), fact(cpu_count().map(Value::from)));
-    out.insert("memory_gib".to_owned(), fact(memory_gib().map(|f| Number::Float(f).to_value())));
+    let mut out = json::map();
+    out.put("os", fact(uname("-s").map(|it| json::text(&it))));
+    out.put("arch", fact(uname("-m").map(|it| json::text(&it))));
+    out.put("kernel", fact(uname("-r").map(|it| json::text(&it))));
+    out.put("cores", fact(cores().map(|it| json::of(&it))));
+    out.put("machine_cores", fact(cpu_count().map(|it| json::of(&it))));
+    out.put("memory_gib", fact(memory_gib().map(|f| Number::Float(f).to_value())));
     #[allow(clippy::disallowed_methods, reason = "report.py's field, read where it is used as the Python read it")]
     let name = std::env::var("BLAZE_BENCH_MACHINE").ok();
-    out.insert("name".to_owned(), name.map_or(Value::Null, Value::String));
-    Value::Object(out)
+    out.put("name", json::of(&name));
+    Value::Map(out)
 }
 
 /// A run's result, built one outcome at a time.
@@ -286,7 +281,7 @@ pub struct Report {
     pub out: Option<PathBuf>,
     pub started: String,
     pub outcomes: Vec<Outcome>,
-    pub extra: Map<String, Value>,
+    pub extra: Map,
 }
 
 impl Report {
@@ -297,7 +292,7 @@ impl Report {
             out: (!out.is_empty()).then(|| PathBuf::from(pure_path(out))),
             started: crate::utc_now(),
             outcomes: Vec::new(),
-            extra: Map::new(),
+            extra: json::map(),
         }
     }
 
@@ -356,18 +351,17 @@ impl Report {
     /// The result as written, with `host` and `commit` given (a commit that could not be read
     /// is [`unreadable`] with why).
     pub fn result(&self, host: Value, commit: Result<String, String>, ended: &str) -> Value {
-        let mut result = Map::new();
-        result.insert("script".to_owned(), Value::String(self.script.clone()));
-        result.insert("engine".to_owned(), self.engine.to_value());
-        result.insert("host".to_owned(), host);
-        result.insert("commit".to_owned(), fact(commit.map(Value::String)));
-        result.insert("started".to_owned(), Value::String(self.started.clone()));
-        result.insert("ended".to_owned(), Value::String(ended.to_owned()));
-        result.insert("outcomes".to_owned(), Value::Array(self.outcomes.iter().map(Outcome::to_value).collect()));
-        let counts: Map<String, Value> = self.counts().into_iter().map(|(v, n)| (v.name().to_owned(), Value::from(n))).collect();
-        result.insert("counts".to_owned(), Value::Object(counts));
-        result.insert("extra".to_owned(), Value::Object(self.extra.clone()));
-        Value::Object(result)
+        let mut result = json::map();
+        result.put("script", json::text(&self.script));
+        result.put("engine", self.engine.to_value());
+        result.put("host", host);
+        result.put("commit", fact(commit.map(|it| json::text(&it))));
+        result.put("started", json::text(&self.started));
+        result.put("ended", json::text(ended));
+        result.put("outcomes", json::list(self.outcomes.iter().map(Outcome::to_value)));
+        result.put("counts", json::object(self.counts().into_iter().map(|(v, n)| (v.name(), json::of(&n)))));
+        result.put("extra", Value::Map(self.extra.clone()));
+        Value::Map(result)
     }
 
     /// The closing line: `<script>: 1 error, 3 pass; result <out>`.
@@ -426,8 +420,8 @@ mod tests {
         rep.started = "2026-11-11T00:00:00Z".to_owned();
         rep.add("a", Verdict::Error, "d", vec![("x", Number::Float(2.0))]);
         rep.add("b", Verdict::Pass, "", vec![]);
-        rep.extra.insert("work".to_owned(), Value::String("/w".to_owned()));
-        let said = dumps_indent(&rep.result(Value::Object(Map::new()), Err("no checkout".to_owned()), "2026-11-11T00:00:01Z"), 1);
+        rep.extra.put("work", json::text("/w"));
+        let said = dumps_indent(&rep.result(Value::Map(json::map()), Err("no checkout".to_owned()), "2026-11-11T00:00:01Z"), 1);
         // json.dumps(result, indent=1) of report.py's dict, by Python 3.13, but for a commit
         // that could not be read: `{"unreadable": why}` (report.py wrote `null`).
         let want = "{\n \"script\": \"s.py\",\n \"engine\": {\n  \"kind\": \"v2\",\n  \"blaze\": \"b\",\n  \"backend\": \"cranelift\",\n  \"dev_backend\": \"default\"\n },\n \"host\": {},\n \"commit\": {\n  \"unreadable\": \"no checkout\"\n },\n \"started\": \"2026-11-11T00:00:00Z\",\n \"ended\": \"2026-11-11T00:00:01Z\",\n \"outcomes\": [\n  {\n   \"name\": \"a\",\n   \"verdict\": \"error\",\n   \"detail\": \"d\",\n   \"numbers\": {\n    \"x\": 2.0\n   }\n  },\n  {\n   \"name\": \"b\",\n   \"verdict\": \"pass\",\n   \"detail\": \"\",\n   \"numbers\": {}\n  }\n ],\n \"counts\": {\n  \"error\": 1,\n  \"pass\": 1\n },\n \"extra\": {\n  \"work\": \"/w\"\n }\n}";

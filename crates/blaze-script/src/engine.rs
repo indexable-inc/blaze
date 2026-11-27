@@ -29,10 +29,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{Map, Value};
-
 use crate::{
     input::{Fields, Input, InputError},
+    json::{self, Map, Value},
     pyfmt::{repr, repr_str},
     pyjson::dumps,
     pystr,
@@ -186,12 +185,7 @@ impl Input for EngineSpec {
 impl EngineSpec {
     /// `dataclasses.asdict(spec)`.
     pub fn to_value(&self) -> Value {
-        let mut out = Map::new();
-        out.insert("kind".to_owned(), Value::String(self.kind.clone()));
-        out.insert("blaze".to_owned(), Value::String(self.blaze.clone()));
-        out.insert("backend".to_owned(), Value::String(self.backend.clone()));
-        out.insert("dev_backend".to_owned(), Value::String(self.dev_backend.clone()));
-        Value::Object(out)
+        crate::json!({"kind": self.kind, "blaze": self.blaze, "backend": self.backend, "dev_backend": self.dev_backend})
     }
 }
 
@@ -842,16 +836,15 @@ pub fn tree_digest(root: &Path, skip: &[String], proof: &Path) -> Result<String,
     if !proof.is_file() {
         return failed(format!("tree digest of {}: no `blaze-v2-proof` at {}", shown(root), shown(proof)));
     }
-    let mut given = Map::new();
-    given.insert("tree".to_owned(), Value::String(shown(root)));
-    given.insert("skip".to_owned(), Value::Array(skip.iter().cloned().map(Value::String).collect()));
+    let given = crate::json!({"tree": shown(root), "skip": skip});
     let step = format!("tree digest of {}", shown(root));
-    let ran = run(&step, &[shown(proof), dumps(&Value::Object(given))], root, &scrubbed(), 600.0, false)?;
+    let ran = run(&step, &[shown(proof), dumps(&given)], root, &scrubbed(), 600.0, false)?;
     if ran.returncode != 0 {
         return failed(format!("{step}: `blaze-v2-proof` exited {}:\n{}", ran.returncode, ran.said(3000)));
     }
-    match serde_json::from_str::<Value>(&ran.stdout).ok().and_then(|it| it.get("digest").cloned()) {
-        Some(Value::String(digest)) => Ok(digest),
+    let said = json::parse(&ran.stdout);
+    match said.as_ref().ok().and_then(|it| it.get("digest")) {
+        Some(Value::Text(digest)) => Ok(digest.as_str().to_owned()),
         _ => failed(format!("{step}: `blaze-v2-proof` printed no digest:\n{}", ran.said(3000))),
     }
 }
@@ -863,17 +856,16 @@ pub fn first_difference_by(proof: &Path, a: &Path, b: &Path) -> Result<String, F
     if !proof.is_file() {
         return failed(format!("{step}: no `blaze-v2-proof` at {}", shown(proof)));
     }
-    let mut given = Map::new();
-    given.insert("first".to_owned(), Value::String(shown(a)));
-    given.insert("second".to_owned(), Value::String(shown(b)));
+    let given = crate::json!({"first": shown(a), "second": shown(b)});
     let cwd = a.parent().unwrap_or(Path::new("."));
-    let ran = run(&step, &[shown(proof), dumps(&Value::Object(given))], cwd, &scrubbed(), 600.0, false)?;
+    let ran = run(&step, &[shown(proof), dumps(&given)], cwd, &scrubbed(), 600.0, false)?;
     if ran.returncode != 0 && ran.returncode != 1 {
         return failed(format!("{step}: `blaze-v2-proof` exited {}:\n{}", ran.returncode, ran.said(3000)));
     }
-    let at = match serde_json::from_str::<Value>(&ran.stdout).ok().and_then(|it| it.get("differs_at").cloned()) {
+    let said = json::parse(&ran.stdout);
+    let at = match said.as_ref().ok().and_then(|it| it.get("differs_at")) {
         Some(Value::Null) => return Ok("the same".to_owned()),
-        Some(Value::Number(n)) if n.is_u64() => n.as_u64().unwrap_or(0),
+        Some(Value::Int(n)) if n.as_u64().is_some() => n.as_u64().unwrap_or(0),
         _ => return failed(format!("{step}: `blaze-v2-proof` printed no `differs_at`:\n{}", ran.said(3000))),
     };
     let byte_at = |path: &Path| -> Result<Option<u8>, Fault> {
@@ -953,37 +945,33 @@ pub struct BlazeStatus {
 
 pub const STATUS_FORMAT: i64 = 1;
 
-fn is_int(value: &Value) -> bool {
-    matches!(value, Value::Number(n) if n.is_i64() || n.is_u64())
-}
-
 /// storelib's `field_of(message, field, int|str, where)`.
-fn field_of(message: &Map<String, Value>, field: &str, kind: &str, where_: &str) -> Result<Value, Fault> {
+fn field_of(message: &Map, field: &str, kind: &str, where_: &str) -> Result<Value, Fault> {
     let value = message.get(field).cloned().unwrap_or(Value::Null);
     let fits = match kind {
-        "int" => is_int(&value),
-        _ => value.is_string(),
+        "int" => json::is_int(&value),
+        _ => matches!(value, Value::Text(_)),
     };
     if !fits {
         return failed(format!(
             "{where_}'s `{field}` is {}, not {kind}: {}",
             repr(&value),
-            repr(&Value::Object(message.clone()))
+            repr(&Value::Map(message.clone()))
         ));
     }
     Ok(value)
 }
 
-fn int_of(message: &Map<String, Value>, field: &str, where_: &str) -> Result<i64, Fault> {
+fn int_of(message: &Map, field: &str, where_: &str) -> Result<i64, Fault> {
     Ok(field_of(message, field, "int", where_)?.as_i64().unwrap_or(i64::MAX))
 }
 
-fn str_of(message: &Map<String, Value>, field: &str, where_: &str) -> Result<String, Fault> {
+fn str_of(message: &Map, field: &str, where_: &str) -> Result<String, Fault> {
     Ok(field_of(message, field, "str", where_)?.as_str().unwrap_or("").to_owned())
 }
 
-fn only(where_: &str, value: &Map<String, Value>, names: &[&str]) -> Result<(), Fault> {
-    let mut unknown: Vec<&str> = value.keys().map(String::as_str).filter(|k| !names.contains(k)).collect();
+fn only(where_: &str, value: &Map, names: &[&str]) -> Result<(), Fault> {
+    let mut unknown: Vec<&str> = value.iter().map(|(k, _)| k).filter(|k| !names.contains(k)).collect();
     unknown.sort_unstable();
     if !unknown.is_empty() {
         return failed(format!("{where_} has fields this harness does not know: {}", unknown.join(", ")));
@@ -994,13 +982,13 @@ fn only(where_: &str, value: &Map<String, Value>, names: &[&str]) -> Result<(), 
 /// What `blaze status --json` printed, read (storelib's `blaze_status_of`).
 pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
     let where_ = "`blaze status --json`";
-    let parsed: Value = match serde_json::from_str(text) {
+    let parsed: Value = match json::parse(text) {
         Ok(it) => it,
         Err(e) => {
             return failed(format!("{where_} is not JSON ({e}): {}", first_chars(&repr_str(text), 300)));
         }
     };
-    let Value::Object(value) = &parsed else {
+    let Value::Map(value) = &parsed else {
         return failed(format!("{where_} is not a JSON object: {}", repr_cut(&parsed, 200)));
     };
     only(where_, value, &["format", "version", "api_schema", "home", "state", "socket", "daemon"])?;
@@ -1011,7 +999,7 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
     let mut daemon = None;
     if let Some(raw) = value.get("daemon").filter(|it| !it.is_null()) {
         let inner = format!("{where_}'s `daemon`");
-        let Value::Object(it) = raw else {
+        let Value::Map(it) = raw else {
             return failed(format!("{inner} is not a JSON object: {}", repr_cut(raw, 200)));
         };
         only(
@@ -1019,16 +1007,16 @@ pub fn blaze_status_of(text: &str) -> Result<BlazeStatus, Fault> {
             it,
             &["pid", "build", "exe", "uptime_ms", "memory_bytes", "budget_bytes", "bugs", "requests", "views", "history", "settings"],
         )?;
-        let (Some(Value::Array(requests_raw)), Some(Value::Object(settings_raw))) = (it.get("requests"), it.get("settings"))
+        let (Some(Value::List(requests_raw)), Some(Value::Map(settings_raw))) = (it.get("requests"), it.get("settings"))
         else {
             return failed(format!("{inner}'s `requests` is no list or its `settings` no object: {}", repr_cut(raw, 300)));
         };
-        let requests: Vec<i64> = requests_raw.iter().filter(|r| is_int(r)).map(|r| r.as_i64().unwrap_or(i64::MAX)).collect();
+        let requests: Vec<i64> = requests_raw.iter().filter(|r| json::is_int(r)).map(|r| r.as_i64().unwrap_or(i64::MAX)).collect();
         let mut settings: Vec<(String, Option<String>)> = settings_raw
             .iter()
             .filter_map(|(k, v)| match v {
-                Value::Null => Some((k.clone(), None)),
-                Value::String(s) => Some((k.clone(), Some(s.clone()))),
+                Value::Null => Some((k.to_owned(), None)),
+                Value::Text(s) => Some((k.to_owned(), Some(s.as_str().to_owned()))),
                 _ => None,
             })
             .collect();
@@ -1142,19 +1130,17 @@ pub fn dev_backend_args(dev_backend: &str, command: &str, args: &[String]) -> Ve
 /// The JSON a command printed, after checking it exited 0.
 pub fn json_answer(step: &str, ran: Ran) -> Result<Value, Fault> {
     let ran = ran.checked(step)?;
-    serde_json::from_str(&ran.stdout)
+    json::parse(&ran.stdout)
         .or_else(|e| failed(format!("{step}: `{}` printed no JSON ({e}):\n{}", ran.argv.join(" "), ran.said(3000))))
 }
 
 /// The `blaze-work` lines of a command's `--message-format=json` output.
-pub fn worked_lines(stdout: &str) -> Vec<Map<String, Value>> {
+pub fn worked_lines(stdout: &str) -> Vec<Map> {
     pystr::splitlines(stdout)
         .into_iter()
         .filter(|text| text.starts_with('{') && text.contains("\"blaze-work\""))
-        .filter_map(|text| match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(line)) if line.get("reason").and_then(Value::as_str) == Some("blaze-work") => Some(line),
-            _ => None,
-        })
+        .filter_map(|text| json::parse(text).ok().and_then(Value::into_map))
+        .filter(|line| line.get("reason").and_then(Value::as_str) == Some("blaze-work"))
         .collect()
 }
 
@@ -1165,15 +1151,15 @@ pub fn report_lines(stdout: &str) -> Vec<String> {
         .into_iter()
         .filter(|text| text.starts_with('{') && text.contains("\"blaze-report\"") && text.contains("\"why:"))
         .filter(|text| {
-            matches!(serde_json::from_str::<Value>(text),
-                Ok(Value::Object(line)) if line.get("reason").and_then(Value::as_str) == Some("blaze-report"))
+            matches!(json::parse(text),
+                Ok(Value::Map(line)) if line.get("reason").and_then(Value::as_str) == Some("blaze-report"))
         })
         .map(str::to_owned)
         .collect()
 }
 
 /// `line`, checked whole; a request without one is a `Failed` naming it.
-pub fn required<'a>(label: &str, line: Option<&'a Map<String, Value>>) -> Result<&'a Map<String, Value>, Fault> {
+pub fn required<'a>(label: &str, line: Option<&'a Map>) -> Result<&'a Map, Fault> {
     let Some(line) = line else {
         return failed(format!(
             "{label}: no `blaze-work` line, so what it did is not known (it is printed only under `--message-format=json`, and every build, test and run that runs reports it)"
@@ -1183,42 +1169,31 @@ pub fn required<'a>(label: &str, line: Option<&'a Map<String, Value>>) -> Result
         work_count(label, line, field)?;
     }
     let link = line.get("link");
-    if !matches!(link, Some(Value::String(it)) if it == "patched" || it == "placed") {
+    if !matches!(link, Some(Value::Text(it)) if it == "patched" || it == "placed") {
         return failed(format!(
             "{label}: `blaze-work` has link {}, not \"patched\" or \"placed\": {}",
             repr(link.unwrap_or(&Value::Null)),
-            repr(&Value::Object(line.clone()))
+            repr(&Value::Map(line.clone()))
         ));
     }
     Ok(line)
 }
 
 /// The count `field` of a `blaze-work` line: an int, not a bool, not below 0.
-pub fn work_count(label: &str, line: &Map<String, Value>, field: &str) -> Result<u64, Fault> {
+pub fn work_count(label: &str, line: &Map, field: &str) -> Result<u64, Fault> {
     match line.get(field) {
-        Some(Value::Number(n)) if n.is_u64() => Ok(n.as_u64().unwrap_or(0)),
+        Some(Value::Int(n)) if n.as_u64().is_some() => Ok(n.as_u64().unwrap_or(0)),
         value => failed(format!(
             "{label}: `blaze-work` has {field} {}, not a count: {}",
             repr(value.unwrap_or(&Value::Null)),
-            repr(&Value::Object(line.clone()))
+            repr(&Value::Map(line.clone()))
         )),
     }
 }
 
 /// `json.dumps(value, sort_keys=True)`.
 pub fn dumps_sorted(value: &Value) -> String {
-    fn sorted(value: &Value) -> Value {
-        match value {
-            Value::Object(fields) => {
-                let mut keys: Vec<&String> = fields.keys().collect();
-                keys.sort();
-                Value::Object(keys.into_iter().map(|k| (k.clone(), sorted(&fields[k]))).collect())
-            }
-            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
-    }
-    dumps(&sorted(value))
+    crate::pyjson::dumps_sort_keys(value)
 }
 
 pub fn platform_name() -> &'static str {
@@ -1234,7 +1209,7 @@ pub fn platform_name() -> &'static str {
 #[derive(Debug, Default)]
 struct Records {
     /// Its label and its `blaze-work` line, or None where it printed none.
-    worked: BTreeMap<String, Vec<(String, Option<Map<String, Value>>)>>,
+    worked: BTreeMap<String, Vec<(String, Option<Map>)>>,
     /// Beside each of those, the `blaze-report` lines the command printed.
     reported: BTreeMap<String, Vec<Vec<String>>>,
     /// Every command through `build`, in order: its step and its seconds.
@@ -1462,7 +1437,7 @@ impl Engine {
         let key = shown(home);
         let from = mark.sizes.get("requests").copied().unwrap_or(0);
         let records = self.records();
-        let since: Vec<(String, Option<Map<String, Value>>)> =
+        let since: Vec<(String, Option<Map>)> =
             records.worked.get(&key).map(|all| all.iter().skip(from).cloned().collect()).unwrap_or_default();
         let reports: Vec<String> =
             records.reported.get(&key).map(|all| all.iter().skip(from).flatten().cloned().collect()).unwrap_or_default();
@@ -1470,7 +1445,7 @@ impl Engine {
         if since.is_empty() {
             return failed(format!("what the daemon of {key} did: no build, test or run since the mark"));
         }
-        let mut lines: Vec<(&str, &Map<String, Value>)> = Vec::new();
+        let mut lines: Vec<(&str, &Map)> = Vec::new();
         for (label, line) in &since {
             lines.push((label, required(label, line.as_ref())?));
         }
@@ -1484,26 +1459,26 @@ impl Engine {
         if lines.iter().any(|(_, line)| !line.contains_key("links")) {
             return failed(format!("what the daemon of {key} did: a `blaze-work` line without `links`"));
         }
-        let mut links: Vec<(&str, &Map<String, Value>)> = Vec::new();
+        let mut links: Vec<(&str, &Map)> = Vec::new();
         for (label, line) in &lines {
-            for it in line["links"].as_array().into_iter().flatten() {
-                if let Value::Object(it) = it {
+            for it in line.get("links").and_then(Value::as_list).into_iter().flatten() {
+                if let Value::Map(it) = it {
                     links.push((label, it));
                 }
             }
         }
-        let how = |it: &Map<String, Value>| it.get("how").and_then(Value::as_str).map(str::to_owned);
-        let path = |it: &Map<String, Value>| crate::pyfmt::py_str(it.get("path").unwrap_or(&Value::Null));
+        let how = |it: &Map| it.get("how").and_then(Value::as_str).map(str::to_owned);
+        let path = |it: &Map| crate::pyfmt::py_str(it.get("path").unwrap_or(&Value::Null));
         let link = if let Some((label, it)) = links.iter().find(|(_, it)| how(it).as_deref() == Some("full")) {
             let why: Vec<String> =
-                it.get("why").and_then(Value::as_array).into_iter().flatten().map(crate::pyfmt::py_str).collect();
+                it.get("why").and_then(Value::as_list).into_iter().flatten().map(crate::pyfmt::py_str).collect();
             format!("placed whole: {label}: {} ({})", path(it), why.join(", "))
         } else if let Some((label, it)) = links.iter().find(|(_, it)| how(it).as_deref() == Some("first")) {
             format!("first link: {label}: {}", path(it))
         } else {
             "patched in place".to_owned()
         };
-        let mut said: Vec<String> = lines.iter().map(|(_, line)| dumps_sorted(&Value::Object((*line).clone()))).collect();
+        let mut said: Vec<String> = lines.iter().map(|(_, line)| dumps_sorted(&Value::Map((*line).clone()))).collect();
         said.extend(reports.iter().cloned());
         Ok(Work {
             compiled: Some(total("compiled")?),
@@ -1522,12 +1497,18 @@ impl Engine {
     pub fn codegen_inputs(&self, ws: &Path, env: &Env) -> Result<BTreeMap<String, String>, Fault> {
         let ran = self.command("the codegen inputs", "codegen-inputs", &["--format=json".to_owned()], ws, env, 600.0)?;
         let said = ran.said(3000);
-        match json_answer("the codegen inputs", ran)? {
-            Value::Object(inputs) if inputs.values().all(Value::is_string) => {
-                Ok(inputs.into_iter().map(|(k, v)| (k, v.as_str().unwrap_or("").to_owned())).collect())
-            }
-            _ => failed(format!("`blaze codegen-inputs --format=json` printed no object of hex strings:\n{said}")),
+        let answer = json_answer("the codegen inputs", ran)?;
+        let mut out = BTreeMap::new();
+        let Value::Map(inputs) = &answer else {
+            return failed(format!("`blaze codegen-inputs --format=json` printed no object of hex strings:\n{said}"));
+        };
+        for (k, v) in inputs.iter() {
+            let Some(hex) = v.as_str() else {
+                return failed(format!("`blaze codegen-inputs --format=json` printed no object of hex strings:\n{said}"));
+            };
+            out.insert(k.to_owned(), hex.to_owned());
         }
+        Ok(out)
     }
 
     /// The length in seconds of the longest chain of work the last cold build of `ws` waited on.
@@ -1545,16 +1526,17 @@ impl Engine {
     pub fn tables(&self, ws: &Path, env: &Env) -> Result<BTreeMap<String, Table>, Fault> {
         let ran = self.command("the tables", "tables", &["--format=json".to_owned()], ws, env, 600.0)?;
         let said = ran.said(3000);
-        let Value::Object(answer) = json_answer("the tables", ran)? else {
+        let answer = json_answer("the tables", ran)?;
+        let Value::Map(answer) = &answer else {
             return failed(format!("`blaze tables --format=json` printed no object:\n{said}"));
         };
         let mut out = BTreeMap::new();
-        for (name, sizes) in answer {
+        for (name, sizes) in answer.iter() {
             let label = format!("`blaze tables` table {name}");
-            let Value::Object(sizes) = &sizes else {
-                return failed(format!("{label}: {} is not {{\"elements\": N, \"bytes\": N}}", repr(&sizes)));
+            let Value::Map(sizes) = sizes else {
+                return failed(format!("{label}: {} is not {{\"elements\": N, \"bytes\": N}}", repr(sizes)));
             };
-            out.insert(name, Table { elements: work_count(&label, sizes, "elements")?, bytes: work_count(&label, sizes, "bytes")? });
+            out.insert(name.to_owned(), Table { elements: work_count(&label, sizes, "elements")?, bytes: work_count(&label, sizes, "bytes")? });
         }
         Ok(out)
     }
@@ -1579,15 +1561,11 @@ fn real_path(path: &Path) -> Result<PathBuf, Fault> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use crate::{json, json::Put};
 
-    fn obj(value: Value) -> Map<String, Value> {
-        match value {
-            Value::Object(it) => it,
-            _ => Map::new(),
-        }
+    fn obj(value: Value) -> Map {
+        value.into_map().expect("an object")
     }
 
     #[test]
@@ -1625,13 +1603,13 @@ mod tests {
         let said = required("b", None).unwrap_err();
         assert!(said.said().starts_with("b: no `blaze-work` line"));
         let mut bad = good.clone();
-        bad.insert("reran".to_owned(), json!(true));
+        bad.put("reran", json!(true));
         assert_eq!(
             work_count("b", &bad, "reran").unwrap_err().said(),
             "b: `blaze-work` has reran True, not a count: {'reran': True, 'green': 0, 'compiled': 2, 'found': 3, 'critical_path_us': 9, 'link': 'placed'}"
         );
         let mut odd = good;
-        odd.insert("link".to_owned(), json!("full"));
+        odd.put("link", json!("full"));
         assert!(required("b", Some(&odd)).unwrap_err().said().contains("has link 'full', not \"patched\" or \"placed\""));
     }
 

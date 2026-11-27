@@ -2,12 +2,19 @@
 //! non-ASCII as `\uXXXX` unless told otherwise, a float as `repr` gives it. A generated file or
 //! an error that quotes a value is then the bytes the Python script wrote.
 
-use serde_json::Value;
+use crate::json::Value;
 
 /// `json.dumps(value)`.
 pub fn dumps(value: &Value) -> String {
     let mut out = String::new();
-    write(&mut out, value, true);
+    write(&mut out, value, true, false);
+    out
+}
+
+/// `json.dumps(value, sort_keys=True)`: every object's keys in code-point order.
+pub fn dumps_sort_keys(value: &Value) -> String {
+    let mut out = String::new();
+    write(&mut out, value, true, true);
     out
 }
 
@@ -20,12 +27,12 @@ pub fn dumps_indent(value: &Value, indent: usize) -> String {
 }
 
 fn write_indented(out: &mut String, value: &Value, indent: usize, depth: usize) {
-    let items: Vec<(Option<&String>, &Value)> = match value {
-        Value::Array(items) if !items.is_empty() => items.iter().map(|it| (None, it)).collect(),
-        Value::Object(fields) if !fields.is_empty() => fields.iter().map(|(k, v)| (Some(k), v)).collect(),
-        other => return write(out, other, true),
+    let items: Vec<(Option<&str>, &Value)> = match value {
+        Value::List(items) if !items.is_empty() => items.iter().map(|it| (None, it)).collect(),
+        Value::Map(fields) if !fields.is_empty() => fields.iter().map(|(k, v)| (Some(k), v)).collect(),
+        other => return write(out, other, true, false),
     };
-    let (open, close) = if value.is_array() { ('[', ']') } else { ('{', '}') };
+    let (open, close) = if matches!(value, Value::List(_)) { ('[', ']') } else { ('{', '}') };
     let inner = " ".repeat(indent * (depth + 1));
     out.push(open);
     for (i, (key, item)) in items.into_iter().enumerate() {
@@ -45,41 +52,40 @@ fn write_indented(out: &mut String, value: &Value, indent: usize, depth: usize) 
 /// `json.dumps(value, ensure_ascii=False)`.
 pub fn dumps_unicode(value: &Value) -> String {
     let mut out = String::new();
-    write(&mut out, value, false);
+    write(&mut out, value, false, false);
     out
 }
 
-fn write(out: &mut String, value: &Value, ascii: bool) {
+fn write(out: &mut String, value: &Value, ascii: bool, sort_keys: bool) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
-        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
-            (Some(i), _, _) => out.push_str(&i.to_string()),
-            (_, Some(u), _) => out.push_str(&u.to_string()),
-            (_, _, Some(f)) => out.push_str(&float(f)),
-            _ => out.push_str(&n.to_string()),
-        },
-        Value::String(s) => string(out, s, ascii),
-        Value::Array(items) => {
+        Value::Int(n) => out.push_str(&n.to_string()),
+        Value::Float(f) => out.push_str(&float(*f)),
+        Value::Text(s) => string(out, s, ascii),
+        // `json.dumps` of `bytes` raises; no JSON read or built by a script holds them.
+        Value::Bytes(b) => crate::fail("pyjson", &format!("bytes have no JSON form: {}", crate::pyfmt::repr_bytes(b))),
+        Value::List(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write(out, item, ascii);
+                write(out, item, ascii, sort_keys);
             }
             out.push(']');
         }
-        Value::Object(fields) => {
+        Value::Map(fields) => {
+            let entries: Vec<(&str, &Value)> = if sort_keys { fields.sorted().collect() } else { fields.iter().collect() };
             out.push('{');
-            for (i, (key, item)) in fields.iter().enumerate() {
+            for (i, (key, item)) in entries.into_iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
                 string(out, key, ascii);
                 out.push_str(": ");
-                write(out, item, ascii);
+                write(out, item, ascii, sort_keys);
             }
             out.push('}');
         }
@@ -137,9 +143,8 @@ pub fn float(f: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use crate::json;
 
     #[test]
     fn a_value_is_written_as_python_writes_it() {
@@ -158,6 +163,7 @@ mod tests {
             \"elsewhere\": 1,\n \"n\": {\n  \"x\": {},\n  \"y\": [\n   [\n    1,\n    2.5\n   ]\n  ]\n }\n}";
         assert_eq!(dumps_indent(&value, 1), said);
         assert_eq!(dumps_indent(&json!([]), 1), "[]");
+        assert_eq!(dumps_sort_keys(&json!({"b": 1, "a": {"d": 2, "c": [1]}})), r#"{"a": {"c": [1], "d": 2}, "b": 1}"#);
     }
 
     #[test]
