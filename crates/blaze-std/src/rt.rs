@@ -906,7 +906,7 @@ fn fmt_start_err(error: impl core::fmt::Display) -> StartError {
 /// without constructing a throwaway bare [`Workers`](crate::workers::Workers) reservation first.
 fn native_on(os: &blaze_core::Os, workers: crate::workers::Workers, heap: Heap) -> Result<Io, StartError> {
     let block = process_start()?;
-    open_native_on(os, ArgList::process(block), Vars::process(block), start_dir(), u8::MAX, Some(workers), Some(heap))
+    open_native_on(os, ArgList::process(block), Vars::process(block), start_dir(), u8::MAX, Some(workers), heap)
 }
 
 /// The root of a world over the directory the process was started in: `.`, so the start reads
@@ -939,15 +939,9 @@ pub(crate) fn process_start() -> Result<&'static block::Block, String> {
 
 /// The native world over `root` with `args` and `env`: the process's, or a run spec's; it may
 /// read `above` folders above `root` (`u8::MAX`: up to the filesystem's root). Made with the
-/// root of real-OS authority `os`, handed down from the entry.
-///
-/// The old form, until its callers hand the heap ([`open_native_heap`]; tools/switches.txt).
-pub(crate) fn open_native(os: &blaze_core::Os, args: ArgList, env: Vars, root: &RootPath, above: u8) -> Result<Io, String> {
-    open_native_on(os, args, env, root, above, None, None)
-}
-
-/// [`open_native`] with the process's `heap` handed down from the entry (D120): what the
-/// world's long-lived shared state (its pinned root, its lock runtime) is made in.
+/// root of real-OS authority `os` and the process's `heap`, both handed down from the entry
+/// (D120): the heap is what the world's long-lived shared state (its pinned root, its lock
+/// runtime) is made in.
 pub(crate) fn open_native_heap(
     os: &blaze_core::Os,
     args: ArgList,
@@ -956,7 +950,7 @@ pub(crate) fn open_native_heap(
     above: u8,
     heap: Heap,
 ) -> Result<Io, String> {
-    open_native_on(os, args, env, root, above, None, Some(heap))
+    open_native_on(os, args, env, root, above, None, heap)
 }
 
 /// [`open_native_heap`] with optional [`TelemetryOpts`] registered directly on the world's
@@ -979,10 +973,9 @@ pub(crate) fn open_native_with_telemetry(
         }
         None => None,
     };
-    open_native_on(os, args, env, root, above, workers, Some(heap))
+    open_native_on(os, args, env, root, above, workers, heap)
 }
 
-/// `heap` is `None` only from the old [`open_native`], which goes with its callers' switch.
 fn open_native_on(
     os: &blaze_core::Os,
     args: ArgList,
@@ -990,7 +983,7 @@ fn open_native_on(
     root: &RootPath,
     above: u8,
     workers: Option<crate::workers::Workers>,
-    heap: Option<Heap>,
+    heap: Heap,
 ) -> Result<Io, StartError> {
     // Global `Trace` recording is off by default (`Limits::QUIET`, lock-free fast-path) so
     // `Cx::span` / `Cx::event` never contend on the global world lock in production runs; set
@@ -1011,11 +1004,9 @@ fn open_native_on(
         seed: None,
         limits,
     };
-    let opened = match (workers, heap) {
-        (Some(workers), Some(heap)) => Io::native_in_on_heap(os, world, workers, heap),
-        (None, Some(heap)) => Io::native_in_heap(os, world, heap),
-        (Some(workers), None) => Io::native_in_on(os, world, workers),
-        (None, None) => Io::native_in(os, world),
+    let opened = match workers {
+        Some(workers) => Io::native_in_on_heap(os, world, workers, heap),
+        None => Io::native_in_heap(os, world, heap),
     };
     // alloc: an error's message.
     opened.map_err(|error| error.to_string())
