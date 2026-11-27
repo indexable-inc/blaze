@@ -16,8 +16,8 @@ doctest = false
 # The crate's small types (keys, record handles, slots, threads) are its own until the crates
 # that own them are built on the new item layer; lib.rs says which each becomes.
 [dependencies]
-# `events`: a run's event stream as records in columns. Its `record!` names `::std`, the one
-# reason the crate links std. By path: the workspace entry turns on its `serde`.
+# `events`: a run's event stream as records in columns, written into a `blaze_own::Vec`
+# (`Writer<Own<_>>`). By path: the workspace entry turns on its `serde`.
 blaze-format.workspace = true
 # Every collection: `Vec`, `VecDeque`, `SortedMap`, `SortedSet`, `Soa` (no `alloc`).
 blaze-own.workspace = true

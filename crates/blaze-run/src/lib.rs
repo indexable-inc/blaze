@@ -39,12 +39,6 @@
 // Denied, not forbidden: `events` takes blaze-format's `record!`, whose impl is unsafe.
 #![deny(unsafe_code)]
 
-// The one reason this crate links `std`: blaze-format's `record!` (in `events`) names
-// `::std::vec::Vec`. The crate's own code sees only `core` (no std prelude: `#![no_std]`), so
-// nothing else can reach `std`; this goes when the macro names `core` and blaze-own.
-#[cfg(not(test))]
-extern crate std;
-
 pub mod events;
 pub mod first_call;
 pub mod head;
