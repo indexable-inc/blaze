@@ -622,7 +622,7 @@ impl Sink for Records {
     }
 
     fn refused(&mut self, item: &ItemRef<'_>, refusal: blaze_lower::Refusal<'_>) {
-        println!("  refused: {} on {}: {}", refusal.path, item.item_text().lines().next().unwrap_or(""), refusal.bound);
+        println!("  refused: {} on {}: {}", refusal.path, item.item_text().lines().next().unwrap_or(""), refusal.why);
     }
 }
 
@@ -898,6 +898,7 @@ fn main() {
                     Finding::NoSuchMacro { .. } => "no such macro in its module".to_owned(),
                     Finding::Call { error, .. } => format!("call: {:?}", error.error.host_error().why),
                     Finding::Record { .. } => "record".to_owned(),
+                    Finding::PatchBug(_) => "comptime patch bug".to_owned(),
                 };
                 let e = by_cause.entry(cause).or_insert((0, finding.to_string()));
                 e.0 += 1;

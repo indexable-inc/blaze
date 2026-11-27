@@ -284,13 +284,13 @@ pub fn check_filter_assoc(mut f: FilterWrap<U8Iter, Owned>) -> MyOpt<u8> {
 
 /// Blocker C6 (`sqlx-core/src/migrate/source.rs` `ResolveError`) + all `thiserror_impl`
 /// `Option<E>` source/from/transparent/ref/qualified-path/macro/const-generic shapes: runs the
-/// real `blaze_proc_macro::comptime_patch::try_expand` output through Blaze's own front2
+/// real `blaze_proc_macro::comptime_patch::route` expansion through Blaze's own front2
 /// typechecker and borrow checker (no `rustc`), asserting 0 errors and complete checking, plus a
 /// negative control confirming the old `&Option<E> as &(dyn Error + 'static)` triggers E0605.
 #[test]
 fn thiserror_option_source_unwraps_instead_of_casting_option() {
     use blaze_expand::{Delim, Edition, LitKind, ProcCall, ProcKind, Spacing, TokenKind, TokenStream, lex};
-    use blaze_proc_macro::comptime_patch::{PatchResult, try_expand};
+    use blaze_proc_macro::comptime_patch::{Route, route};
 
     fn render_stream(stream: &TokenStream<'_>) -> std::string::String {
         let tokens = stream.tokens();
@@ -384,9 +384,7 @@ fn thiserror_option_source_unwraps_instead_of_casting_option() {
             attr_args: None,
             file: Ok("/workspace/src/lib.rs"),
         };
-        let PatchResult::Expanded(prod) =
-            try_expand("thiserror_impl", ProcKind::Derive, "Error", &call, Edition::E2021, alloc)
-        else {
+        let Ok(Route::Patch(prod)) = route("thiserror_impl", ProcKind::Derive, "Error", &call, Edition::E2021, alloc) else {
             panic!("expected comptime patch expansion for:\n{src}");
         };
         render_stream(&prod.tokens)

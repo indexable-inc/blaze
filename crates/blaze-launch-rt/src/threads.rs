@@ -99,7 +99,7 @@ unsafe extern "C" fn ended(ending: *mut c_void) {
     if let Some(entered) = sampled {
         crate::sample::register::leave(entered);
     }
-    let _ = crate::telemetry::emit(crate::telemetry::Event::thread_lifecycle(
+    crate::telemetry::emit_lossy(crate::telemetry::Event::thread_lifecycle(
         crate::telemetry::current_thread_id(),
         false,
         crate::telemetry::now_ns(),
@@ -124,7 +124,7 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
     // Registered with the sampler (its port or CPU timer, its stack bounds) before a byte of the
     // program runs on this thread.
     let sampled = crate::sample::register::enter(me.thread().0);
-    let _ = crate::telemetry::emit(crate::telemetry::Event::thread_birth(
+    crate::telemetry::emit_lossy(crate::telemetry::Event::thread_birth(
         crate::telemetry::current_thread_id(),
         crate::telemetry::now_ns(),
         parent_tid,
