@@ -56,12 +56,14 @@ builds through a rustc soundness bug.
 blaze's own source uses blaze's extensions (`#[blaze::pure]`, `nopanic`/`noalloc`/`nonblocking`,
 `#[blaze::linear]`, contracts, comptime, sealed traits) wherever they make blaze more correct or
 more incremental, and relies on them being checked when blaze builds blaze (`blaze-builds-blaze`).
-While the gate's workspace check still runs through cargo (a gap), an extension is used in a form
-rustc ignores (an attribute, a tool attribute), and code only blaze accepts waits for that gap to
-close. No `cfg_attr` guard, no rustc-compatible copy, no inert-under-rustc fallback: an extension
-blaze can't check yet is an error to fix in blaze. The one limit is stage 0: an extension blaze's
-source uses must be one the stage-0 blaze (`.github/blaze-version`) already reads, so a new
-extension lands in a release before blaze's source depends on it.
+The merge gate checks and tests the workspace with `blaze check` and `blaze test`
+(`.github/workflows/blaze.yaml`); the `scripts` crate is still built by cargo for `just lint` and
+the smoke (a gap), so code there uses an extension only in a form rustc ignores (an attribute, a
+tool attribute) until that gap closes. No `cfg_attr` guard, no rustc-compatible copy, no
+inert-under-rustc fallback: an extension blaze can't check yet is an error to fix in blaze. The one
+limit is stage 0: an extension blaze's source uses must be one the stage-0 blaze
+(`.github/blaze-version`) already reads, so a new extension lands in a release before blaze's source
+depends on it.
 
 See [docs/future/bootstrap.md](../../../docs/future/bootstrap.md).
 

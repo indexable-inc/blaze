@@ -1762,6 +1762,14 @@
    "recommended": "Each deleted crate is in git at 50dac12595; a doc that cited one says what is true now and points there. Other unreached members are listed for a decision of their own, not deleted.",
    "why": "An audit found these crates built and called by nothing: they cost ratchet rows, docs that called them built, and readers' time, and no command used them.",
    "state": "decided by the owner 2026-11-27"
+  },
+  {
+   "id": "D219",
+   "date": "2026-11-27",
+   "decision": "Rule 30 (one-concept-one-home) is held by four gate checks, not by a new rule: `orphans-check` (a library crate nothing depends on is listed with a reason in tools/ratchets/orphans.txt), `switches-check` (tools/switches.txt: every unfinished old-to-new replacement is a row, added by the change that starts it and removed by the change that deletes the old path), `homes-check` (tools/homes.txt: each concept to the one crate that owns it) and `dups check` (scripts/src/bin/dups.rs, ratchet tools/ratchets/dups.txt). No always-on rule is added; rule 30's line names the checks and its skill text says to look a helper up in tools/homes.txt before writing it.",
+   "recommended": "A lane's brief names the home of every shared helper it needs and the switches row its piece opens or closes (build-and-test skill); rule 62's 'delete what the end state replaces' points at tools/switches.txt.",
+   "why": "A prose rule relies on its reader (type-then-lint-then-rule); duplicate helpers and half-finished replacements kept landing while rule 30 was prose only. The owner, 2026-11-27: \"do all of these and you can admin merge\".",
+   "state": "decided by the owner 2026-11-27"
   }
  ]
 }

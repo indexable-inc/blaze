@@ -12,8 +12,8 @@ hardware-floor execution on 128-core servers and Apple Silicon Macs via one code
   helper; forward wake without an in-memory dep graph; JIT-on-call + persisted PGO (`build`
   default); fetched `std` records off unless chosen; no migrations on home upgrade.
 - **Scope:** Cargo workspaces (`reth`, `tempo`, `blaze`); macOS/Linux arm64 & bare-metal/unikernel
-  VMs; `check`, `build`, `run`, `test`; EVERY internal crate `#![no_std]` on `bstd`/`blaze-own`
-  explicit `Alloc` & sans-IO (`bstd::cli` for CLI binaries). **Not now:** `blaze
+  VMs; `check`, `build`, `run`, `test`; end state (new code now, the rest by `tools/ratchets/`):
+  every crate `#![no_std]` on `bstd`, named `Alloc`, sans-IO. **Not now:** `blaze
   watch`/build-on-save, Windows, Buck/Bazel, remote runs.
 - **Autonomy & craft:** Act autonomously on non-controversial improvements; pause only on genuinely
   controversial tradeoffs or irreversible direction changes. Pursue the longest-term best solution
@@ -81,7 +81,7 @@ point at the rule that took them in. Edit `scripts/src/bin/rules.rs` and run `wr
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs completely, never deprecate; port all callers in one batch so it builds.
-- **30. one-concept-one-home**: One home per concept; on duplicated logic, spawn a subagent to extract a shared crate & sweep.
+- **30. one-concept-one-home**: One home per concept (`tools/homes.txt`); extract duplicates; gate: homes, switches, orphans, dups.
 - **54. guard-the-cause**: Generalize every problem (>=3 similar cases), name the class, fix from first principles & merge.
 - **62. sota-first**: Build the SOTA end state within 10% of the floor directly; build missing pieces; stop on 2nd fix.
 - **72. edit-rust-by-syntax**: Only the edit tools, astlog rules or `ast-grep`; never a heredoc, `sed` or a script.

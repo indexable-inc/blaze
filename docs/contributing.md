@@ -377,7 +377,8 @@ program's own line, then `blaze check` and `blaze test` with one executed passin
 that the binary runs (rule `proof-before-merge`; the `landing` skill has the steps). To make the
 quote, merge origin/main into the branch, build the release `blaze-cli` and `blaze-launcher` of that commit in the same target directory and run
 `cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "<that blaze>", "work": "<an empty directory>"}' > smoke.txt`
-(`scripts/src/bin/smoke.rs`; it exits 0 only for `verdict ok`). The quote, the block in smoke.txt
+(`scripts/src/bin/smoke.rs`; it exits 0 only for `verdict ok`; the smoke and its release build
+still run through cargo, a gap). The quote, the block in smoke.txt
 whose first line is `blaze-smoke 2`, goes in the pull request's body, and `land.py` puts it there
 from the file you give it. `land.py` refuses to open, resume or merge a pull request whose quote
 does not name its head's exact tree, clean, with verdict ok, or whose head no longer contains
