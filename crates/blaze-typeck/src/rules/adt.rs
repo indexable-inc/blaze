@@ -16,8 +16,17 @@
 //! A repeat's operand must be `Copy` unless its length is 0 or 1 or it is a constant: checked
 //! once after the walk and fallback ([`Machine::check_repeat_exprs`], rules/fallback.rs).
 //!
-//! Omitted for now: the `Sized` obligation of the struct, union single-field rules, and
-//! `#[non_exhaustive]` construction from other crates.
+//! Omitted for now:
+//! - the `Sized` obligation of a struct expression's type (rustc's `require_type_is_sized`
+//!   with `StructInitializerSized`: `S::<str> { tail: *s }` is E0277). It is one site of a
+//!   class this checker registers nowhere (a value's type must be `Sized` at a `let`, an
+//!   argument, a return, a field initializer); an unsized value reaching the builder is
+//!   refused by a typed error (blaze-build walk/unsized_tail.rs `UNSIZED_BY_VALUE`), so it is
+//!   a missing E0277, not a miscompile;
+//! - the definition rule that only a struct's last field may be unsized (E0277, rustc's
+//!   wfcheck `check_type_defn`): a rule of the ADT item, not of a body, so no body check here
+//!   reaches it; blaze-build layout.rs refuses such a layout as `Refusal::Malformed`;
+//! - union single-field rules, and `#[non_exhaustive]` construction from other crates.
 
 use blaze_own::Alloc;
 
