@@ -178,7 +178,9 @@ fn signature_error(error: TyErr) -> BuildError {
 
 /// Layout's refusals as type errors (`Layouts` is the one layout: rule 30).
 fn layout_err(error: LayoutError) -> TyErr {
+    let ty = error.ty;
     match error.why {
+        Refusal::UnsizeTailsPast { limit } => TyErr::Other(BuildError::UnsizeTailsPast { ty, limit }),
         Refusal::Unsupported(what) => TyErr::Unsupported(what),
         Refusal::Malformed(what) => TyErr::Malformed(what),
         Refusal::Recursive => TyErr::Malformed("an aggregate that contains itself by value"),

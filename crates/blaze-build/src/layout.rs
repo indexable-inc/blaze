@@ -774,6 +774,11 @@ pub enum Refusal {
     Recursive,
     /// Past `isize::MAX` bytes.
     TooLarge,
+    /// A struct whose last field nests more than `limit` structs by their last fields
+    /// (`MOST_UNSIZE_TAILS`): whether its tail may be unsized in place is not decided past
+    /// that bound (`ty_may_unsize`), so its field order is not either. A bound, not a form
+    /// blaze lacks (rule 18).
+    UnsizeTailsPast { limit: u8 },
     /// The world does not know this ADT.
     NoAdt(ItemKey),
     /// The world does not have closure facts for `(owner, ordinal)` yet (its owner fn has not
@@ -827,6 +832,10 @@ impl fmt::Display for LayoutError {
             Refusal::Malformed(what) => write!(f, "type {t}: a malformed type or definition: {what}"),
             Refusal::Recursive => write!(f, "type {t} holds itself by value (an infinite size)"),
             Refusal::TooLarge => write!(f, "type {t} is larger than `isize::MAX` bytes"),
+            Refusal::UnsizeTailsPast { limit } => write!(
+                f,
+                "type {t}: a struct whose last field nests more than {limit} structs by their last fields: whether its tail may be unsized is not decided past that bound"
+            ),
             Refusal::NoAdt(key) => write!(f, "type {t}: the world does not know ADT {:#x}", key.0),
             Refusal::NoClosure { owner, ordinal } => write!(f, "type {t}: closure #{ordinal} needs owner fn {:#x} checked", owner.0),
             Refusal::NoCoroutine { owner, ordinal } => write!(f, "type {t}: coroutine #{ordinal} needs owner fn {:#x} checked", owner.0),
@@ -890,7 +899,7 @@ fn ty_may_unsize<'a>(mut ty: PTy, mut tys: blaze_typeck::PTys<'a>, facts: &'a dy
     let mut budget = MOST_UNSIZE_TAILS;
     loop {
         if budget == 0 {
-            return Err(Refusal::Unsupported("a struct whose last field nests more than 16 structs by their last fields (unsizing not decided)"));
+            return Err(Refusal::UnsizeTailsPast { limit: MOST_UNSIZE_TAILS });
         }
         budget -= 1;
         let node = tys.node(ty).map_err(|_| Refusal::Malformed("a struct tail's type past its table"))?;

@@ -1079,6 +1079,9 @@ pub enum BuildError {
     /// the caller's frame across the call (its locals dropped after the callee runs, recursion
     /// growing the stack).
     Become { expr: ExprId, why: BecomeRefusal },
+    /// Ground type `ty`'s layout passed a bound: a struct whose last field nests more than
+    /// `limit` structs by their last fields (layout's `Refusal::UnsizeTailsPast`).
+    UnsizeTailsPast { ty: PTy, limit: u8 },
 }
 
 /// Why a `become` (RFC 3407 explicit tail call) is not built as a real tail call: the walk's
@@ -1328,6 +1331,11 @@ impl fmt::Display for BuildError {
             BuildError::Become { expr, why } => {
                 write!(f, "expression {}: `become` is not built as a tail call: {why} (a call and a return would keep the caller's frame)", expr.0)
             }
+            BuildError::UnsizeTailsPast { ty, limit } => write!(
+                f,
+                "the layout of ground type {}: a struct whose last field nests more than {limit} structs by their last fields: whether its tail may be unsized is not decided past that bound (blaze-build layout.rs `ty_may_unsize`)",
+                ty.0
+            ),
         }
     }
 }
