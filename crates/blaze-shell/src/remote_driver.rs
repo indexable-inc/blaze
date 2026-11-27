@@ -74,6 +74,9 @@ pub enum RemotePoll {
     Loading,
     /// Cached or freshly fetched suggestions ready for display.
     Ready(Vec<RemoteSuggestion>),
+    /// The registry answered with a body that is not its JSON (`RemoteParseError`'s words):
+    /// shown as the failure it is, never as "no matches". Kept for the error TTL.
+    Failed { why: String },
 }
 
 #[derive(Clone, Debug)]
@@ -93,15 +96,48 @@ struct CachedQuery {
     candidates: Vec<CachedCandidate>,
 }
 
+/// A query whose answer did not parse: why, kept as long as an error is (`QUERY_ERROR_TTL`).
+struct FailedQuery {
+    failed_at: Instant,
+    why: String,
+}
+
 struct QueryCache {
     entries: HashMap<String, CachedQuery>,
+    /// Queries whose answer did not parse, apart from `entries` so a failure is never read as
+    /// an empty candidate list; bounded by `MAX_QUERY_CACHE_ENTRIES` as `entries` is.
+    failed: HashMap<String, FailedQuery>,
 }
 
 impl QueryCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            failed: HashMap::new(),
         }
+    }
+
+    fn get_failed(&self, key: &str, now: Instant) -> Option<&str> {
+        let entry = self.failed.get(key)?;
+        is_cache_entry_fresh(entry.failed_at, now, QUERY_ERROR_TTL).then_some(entry.why.as_str())
+    }
+
+    fn insert_failed(&mut self, key: String, why: String, now: Instant) {
+        if self.failed.len() >= MAX_QUERY_CACHE_ENTRIES && !self.failed.contains_key(&key) {
+            self.failed
+                .retain(|_, v| is_cache_entry_fresh(v.failed_at, now, QUERY_ERROR_TTL));
+            if self.failed.len() >= MAX_QUERY_CACHE_ENTRIES
+                && let Some(oldest_key) = self
+                    .failed
+                    .iter()
+                    .min_by_key(|(_, v)| v.failed_at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.failed.remove(&oldest_key);
+            }
+        }
+        self.entries.remove(&key);
+        self.failed.insert(key, FailedQuery { failed_at: now, why });
     }
 
     fn get_fresh(&self, key: &str, now: Instant) -> Option<&[CachedCandidate]> {
@@ -133,6 +169,7 @@ impl QueryCache {
                 self.entries.remove(&oldest_key);
             }
         }
+        self.failed.remove(&key);
         self.entries.insert(
             key,
             CachedQuery {
@@ -230,6 +267,13 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
 
     let now = Instant::now();
     let cache = QUERY_CACHE.get_or_init(|| Mutex::new(QueryCache::new()));
+    let cached_failure: Option<String> = cache
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get_failed(&cache_key, now).map(str::to_owned));
+    if let Some(why) = cached_failure {
+        return RemotePoll::Failed { why };
+    }
     let cached_hit: Option<Vec<CachedCandidate>> = cache
         .lock()
         .ok()
@@ -295,7 +339,21 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
 
                 let (candidates, ttl) = match fetch_remote_body(provider.clone(), &url) {
                     Some(body) => {
-                        let parsed = parse_response(provider.clone(), &body, Alloc::global());
+                        let parsed = match parse_response(provider.clone(), &body, Alloc::global()) {
+                            Ok(parsed) => parsed,
+                            Err(error) => {
+                                // Kept as the query's failure (shown by the completion menu),
+                                // never as an empty candidate list.
+                                if let Some(cache) = QUERY_CACHE.get()
+                                    && let Ok(mut map) = cache.lock()
+                                {
+                                    map.insert_failed(key_bg, format!("{error} ({url})"), Instant::now());
+                                }
+                                drop(guard);
+                                REVISION.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            }
+                        };
                         let mut out = Vec::with_capacity(parsed.len());
                         for cand in parsed {
                             out.push(CachedCandidate {

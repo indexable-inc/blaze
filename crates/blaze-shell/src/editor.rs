@@ -3449,6 +3449,23 @@ impl Editor {
                             },
                         ));
                     }
+                    crate::remote_driver::RemotePoll::Failed { why } => {
+                        scored.push((
+                            1000,
+                            CompletionItem {
+                                label: format!("{provider_tag} search for \"{}\" failed", rctx.query.as_str()),
+                                insert: String::new(),
+                                detail: "error".to_owned(),
+                                doc: why,
+                                kind: CompletionKind::Hint,
+                                icon: None,
+                                avatar_path: None,
+                                fs_meta: None,
+                                match_indices: Vec::new(),
+                                preview: None,
+                            },
+                        ));
+                    }
                     crate::remote_driver::RemotePoll::Ready(suggestions) => {
                         if suggestions.is_empty() {
                             scored.push((
