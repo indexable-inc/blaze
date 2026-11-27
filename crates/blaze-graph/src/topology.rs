@@ -89,15 +89,23 @@ impl Topology {
                 (None, None) => online.clone(),
             };
             share.insert(id);
-            let socket = match read_opt(&cpu.join("topology/physical_package_id"))? {
-                Some(text) => text.trim().parse::<i64>().ok().and_then(|it| u32::try_from(it).ok()),
+            let package = cpu.join("topology/physical_package_id");
+            let socket = match read_opt(&package)? {
+                Some(text) => match text.trim().parse::<i64>() {
+                    // The kernel's "no package said" (an Arm VM's firmware gives none).
+                    Ok(-1) => None,
+                    Ok(it) => Some(u32::try_from(it).map_err(|_| not_a(&package, "package id", &text))?),
+                    Err(_) => return Err(not_a(&package, "package id", &text)),
+                },
                 None => None,
             };
-            if let Some(text) = read_opt(&cpu.join("cpu_capacity"))?
-                && let Ok(capacity) = text.trim().parse::<u64>()
-            {
-                capacities.insert(id, capacity);
+            let capacity = cpu.join("cpu_capacity");
+            if let Some(text) = read_opt(&capacity)? {
+                let parsed =
+                    text.trim().parse::<u64>().map_err(|_| not_a(&capacity, "capacity", &text))?;
+                capacities.insert(id, parsed);
             }
+            // A machine that says no package is one socket.
             found.push((id, share, socket.unwrap_or(0), node_of(&cpu)?));
         }
         let node: Map<u32, u32, FixedState, Global> = // alloc: setup, once per pool
@@ -385,6 +393,13 @@ fn read_opt(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// The sysfs file at `path` holds `text`, which is not a `what` (a number of its kind): the
+/// pool is never shaped by a guess in its place.
+fn not_a(path: &Path, what: &str, text: &str) -> io::Error {
+    // alloc: the error's message
+    io::Error::new(io::ErrorKind::InvalidData, format!("{}: {:?} is not a {what}", path.display(), text.trim()))
+}
+
 fn at(path: &Path, why: &io::Error) -> io::Error {
     // alloc: the error's message
     io::Error::new(why.kind(), format!("{}: {why}", path.display()))
@@ -537,6 +552,27 @@ mod tests {
         assert_eq!(topology.steal_order(0), [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(topology.steal_order(5), [5, 4, 6, 7, 3, 2, 1, 0]);
         assert_eq!(topology.steal_order(8), Vec::<u32>::new());
+    }
+
+    /// A package id or capacity sysfs gives that is not a number is an error naming the file,
+    /// never socket 0 or "no capacity"; the kernel's -1 ("no package said") is socket 0. Fails
+    /// with `from_sysfs`'s `not_a` arms turned back into `None`.
+    #[test]
+    fn a_number_sysfs_gives_that_does_not_parse_is_named() {
+        let one = |name: &str, package: &str, capacity: Option<&str>| {
+            let tree = Tree::new(name);
+            tree.file("online", "0");
+            tree.file("cpu0/topology/physical_package_id", package);
+            if let Some(capacity) = capacity {
+                tree.file("cpu0/cpu_capacity", capacity);
+            }
+            Topology::from_sysfs(tree.0.path())
+        };
+        assert_eq!(one("unsaid", "-1", None).unwrap().cpus[0].socket, 0);
+        let package = one("package", "zero", None).expect_err("a package id that is not a number");
+        assert!(package.to_string().contains("physical_package_id"), "{package}");
+        let capacity = one("capacity", "0", Some("big")).expect_err("a capacity that is not a number");
+        assert!(capacity.to_string().contains("cpu_capacity"), "{capacity}");
     }
 
     /// One L3 for the whole chip, clusters of four cores: the cluster is smaller, so it wins.
