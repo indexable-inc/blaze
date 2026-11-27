@@ -49,6 +49,8 @@
 
 #[expect(unsafe_code, reason = "`PublishOnce`'s one slot, written once before it is published, with its SAFETY")]
 mod atomics;
+// `parties` tasks wait for each other, each under its own `Cx`.
+mod barrier;
 pub mod chan;
 pub mod flight;
 pub mod freeze;
@@ -65,6 +67,7 @@ mod once_tests;
 mod published;
 
 pub use atomics::{Counter, Flag, PublishOnce, Seq};
+pub use barrier::{Arrived, Barrier, BarrierError, BarrierOpts};
 pub use chan::{Chan, Closed, RecvError, SendError};
 pub use flight::{Flight, FlightError};
 pub use freeze::{Building, Frozen};
