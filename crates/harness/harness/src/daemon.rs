@@ -1087,9 +1087,9 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
         anyhow::bail!("harnessd already running at {}", sock.display());
     }
     // Old chat logs move to this schema before anyone can attach to one (chat/mod.rs `migrate_logs`).
-    chat::migrate_logs();
+    chat::migrate_logs(heap.shared());
     // The models each agent kind last listed (chat/models.rs): what a chat with none of its own picks from.
-    chat::models::restore();
+    chat::models::restore(heap.shared());
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     // The object index: session ids continue after the last one ever used; sessions the last daemon
@@ -1097,10 +1097,10 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     STARTED_MS.get_or_init(now_ms);
     db::mark_lost_sessions();
     let next = db::max_session_id() + 1;
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         runs::backfill();
         archive::compact_pending();
-        chat::backfill_titles();
+        chat::backfill_titles(heap.shared());
     });
     std::thread::spawn(messages::poll);
     let d = Arc::new(Daemon { heap, sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(next), last: Mutex::new(None) });
