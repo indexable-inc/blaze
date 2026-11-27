@@ -236,7 +236,11 @@ impl Stage {
         if pw.fract() != 0.0 || ph.fract() != 0.0 || pw as u32 % 2 != 0 || ph as u32 % 2 != 0 {
             return Err(VideoError::OddPixels { scene, video, pw, ph });
         }
-        let mut painter = Painter::new(PainterOpts { look: TypeLook { code_scale: 1.0, plain: true, ..TypeLook::default() }, alloc });
+        let mut painter = Painter::new(PainterOpts {
+            look: TypeLook { code_scale: 1.0, plain: true, ..TypeLook::default() },
+            forms: harness_native_render::inline::forms(world.world_ref()),
+            alloc,
+        });
         painter.media = Some(dir.to_path_buf());
         Ok(Self { world, painter, video, root, alloc })
     }
