@@ -174,17 +174,6 @@ impl Show for FirstLine<'_> {
     }
 }
 
-/// [`first_line`] as Rust's `Cow`, kept until its callers (harness-native-ui-view, harness-native-ui-layout,
-/// harness-native-render) take [`FirstLine`]; then deleted.
-#[must_use]
-pub fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
-    let first = first_line(text);
-    match first.as_str() {
-        Some(line) => std::borrow::Cow::Borrowed(line),
-        None => std::borrow::Cow::Owned([first.line, " \u{2026}"].concat()),
-    }
-}
-
 /// The glyph of an `Icon`, by name in den's icon set.
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 pub struct Icon {

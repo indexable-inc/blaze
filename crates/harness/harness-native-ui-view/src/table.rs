@@ -80,7 +80,13 @@ impl Cell {
             Kind::Url => Cow::Borrowed(host(&self.text)),
             Kind::Bool => Cow::Borrowed(if self.text == "true" { "\u{2713}" } else { "\u{2013}" }),
             // One line in its row: a value of several shows its first (`OneLine` never breaks).
-            _ => harness_native_ui_text_api::one_line(&self.text),
+            _ => {
+                let first = harness_native_ui_text_api::first_line(&self.text);
+                match first.as_str() {
+                    Some(line) => Cow::Borrowed(line),
+                    None => Cow::Owned([first.line, " \u{2026}"].concat()),
+                }
+            }
         }
     }
 
