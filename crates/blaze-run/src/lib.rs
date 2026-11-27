@@ -62,11 +62,14 @@ pub mod wire;
 pub mod zygote;
 pub mod offer;
 pub mod promote;
+pub mod serve_loop;
 
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
 mod offer_tests;
+#[cfg(test)]
+mod serve_loop_tests;
 
 use blaze_own::AVec;
 use core::fmt;
