@@ -68,7 +68,7 @@ use blaze_build::coroutine_state::{LaidState, StateName};
 use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, StateNiche, StateShape, StaticItem};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc};
-use blaze_typeck::{Adt, ExprId, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, PTys, PatId, PortableTys};
+use blaze_typeck::{Adt, ExprId, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, PTys, PatId, PortableTys, ResolveError};
 
 use crate::code_records::EntryView;
 use crate::symbols::{SymbolError, decode_instance, encode_instance};
@@ -330,28 +330,36 @@ impl ReadLog {
         buf.asked.push(Asked { kind, item, extra, args_start, args_len, answer });
     }
 
-    /// The instance call `called` runs, as the front end's `resolve` answered it (`None`: it
-    /// refused), its instance names made from `ground`.
-    pub fn ask_resolve(&self, called: Instance, resolved: Option<(ItemKey, List)>, ground: PTys<'_>, scratch: Alloc<'_>) {
+    /// The instance call `called` runs, as the front end's `resolve` answered it, its instance
+    /// names made from `ground`. Each answer has its own digest (rule 21): an instance; "no impl
+    /// holds" (`NoImpl`, an answer the build acts on: the language's `Clone` shims); any other
+    /// refusal ([`refused_answer`]), never digested as "no impl"; and a question the world has
+    /// no answer to yet (`Missing`) is a need ([`ReadsError::Unmade`]), no digest at all.
+    pub fn ask_resolve(&self, called: Instance, resolved: Result<(ItemKey, List), ResolveError>, ground: PTys<'_>, scratch: Alloc<'_>) {
         let kind = ReadKind::Resolve;
         let args = match ground.list(called.args) {
             Ok(it) => it,
             Err(_) => return self.stop(ReadsError::Malformed { kind, item: called.item }),
         };
-        let mut h = Hasher::new(ANSWER_DOMAIN);
-        match resolved {
-            None => {
-                h.part(&[0]);
-            }
-            Some((item, list)) => {
+        let answer = match resolved {
+            Ok((item, list)) => {
                 let mut name: AVec<'_, u8> = blaze_own::Vec::new_in(scratch);
                 if let Err(why) = encode_instance(item, list, ground, scratch, &mut name) {
                     return self.stop(ReadsError::Symbol { kind, item, why });
                 }
+                let mut h = Hasher::new(ANSWER_DOMAIN);
                 h.part(&[1]).part(&name);
+                Ok(h.finish())
             }
-        }
-        self.ask(kind, called.item, 0, args, Ok(h.finish()));
+            Err(ResolveError::NoImpl { .. }) => {
+                let mut h = Hasher::new(ANSWER_DOMAIN);
+                h.part(&[0]);
+                Ok(h.finish())
+            }
+            Err(ResolveError::Missing(_)) => Err(Stop::Unmade(called.item)),
+            Err(ResolveError::Overlap { .. } | ResolveError::NotGround { .. } | ResolveError::Check(_)) => Ok(refused_answer(kind)),
+        };
+        self.ask(kind, called.item, 0, args, answer);
     }
 
     /// Static `item`'s C symbol as the front end answered it (`None`: no `extern` block
@@ -790,6 +798,18 @@ fn small(value: impl Hash) -> ContentId {
     h.finish()
 }
 
+/// The answer of a `kind` question the world REFUSED today (an error that is no need), in
+/// [`ANSWER_DOMAIN`]: its own digest, apart from every value's (rule 21: two inputs, one
+/// digest, was a refused question verifying as `None`). Rows compare within one kind, and for
+/// the kinds that log it no value's first part is 7 bytes (`TrackCaller`'s `small(Option<bool>)`
+/// starts with the 8-byte discriminant, `Resolve`'s answers with a 1-byte tag; every part is
+/// length-prefixed), so it equals no answer of its kind.
+fn refused_answer(kind: ReadKind) -> ContentId {
+    let mut h = Hasher::new(ANSWER_DOMAIN);
+    h.part(b"refused").part(&[kind as u8]);
+    h.finish()
+}
+
 fn symbol_answer(symbol: Option<&str>) -> ContentId {
     let mut h = Hasher::new(ANSWER_DOMAIN);
     match symbol {
@@ -1089,7 +1109,9 @@ impl Adts for Recorded<'_> {
                 let logged = match &answer {
                     Ok(v) => Ok(small(*v)),
                     Err(BuildError::Select(blaze_typeck::ResolveError::Missing(_))) => Err(Stop::Unmade(instance.item)),
-                    Err(_) => Ok(small(None::<bool>)),
+                    // Refused (no need): its own digest, never `None`'s ("the world does not
+                    // say"), so a refusal today never verifies against a row that read `None`.
+                    Err(_) => Ok(refused_answer(ReadKind::TrackCaller)),
                 };
                 self.log.ask(ReadKind::TrackCaller, instance.item, 0, args, logged);
             }
@@ -1137,8 +1159,9 @@ pub enum Verdict {
 /// end as the build asked them: a call's instance (`Resolve`) and the C symbols
 /// (`ForeignStatic`, `ForeignFn`).
 pub trait Beyond {
-    /// The instance a call of `item` at `args` runs; `None` where the front end refuses it.
-    fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Option<(ItemKey, List)>;
+    /// The instance a call of `item` at `args` runs, or the front end's refusal as it gave it
+    /// (logged by [`ReadLog::ask_resolve`], which digests each refusal by its class).
+    fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError>;
     /// Static `item`'s C symbol (`None`: it has a record of its own).
     fn foreign_static(&mut self, item: ItemKey) -> Result<Option<&str>, ReadsError>;
     /// Callee `item`'s C symbol (`None`: it is no `extern` block's fn).
@@ -1434,13 +1457,13 @@ pub fn verify_today(
 pub fn verify(
     entry: &EntryView<'_>,
     world: &dyn Adts,
-    resolve: &mut dyn FnMut(ItemKey, List, &mut PortableTys<'_>) -> Option<(ItemKey, List)>,
+    resolve: &mut dyn FnMut(ItemKey, List, &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError>,
     ground: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<Verdict, ReadsError> {
-    struct Calls<'r>(&'r mut dyn FnMut(ItemKey, List, &mut PortableTys<'_>) -> Option<(ItemKey, List)>);
+    struct Calls<'r>(&'r mut dyn FnMut(ItemKey, List, &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError>);
     impl Beyond for Calls<'_> {
-        fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Option<(ItemKey, List)> {
+        fn resolve(&mut self, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError> {
             (self.0)(item, args, ground)
         }
         fn foreign_static(&mut self, _: ItemKey) -> Result<Option<&str>, ReadsError> {
@@ -1456,4 +1479,40 @@ pub fn verify(
     }
     let mut known = Answers::new_in(scratch);
     verify_today(entry, world, &mut Calls(resolve), &mut known, false, ground, scratch).map(|v| v.verdict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rule 21 on the read answers: a refused resolve never digests as "no impl" (the answer
+    /// the build acts on), a refused `track_caller` never as `None` ("the world does not say"),
+    /// and a question the world cannot answer yet is a need, no digest at all.
+    #[test]
+    fn refused_answers_digest_apart_from_none_and_no_impl() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ground = PortableTys::new_in(alloc);
+        let called = Instance { item: ItemKey(5), args: List::EMPTY };
+        let answer_of = |resolved: Result<(ItemKey, List), ResolveError>| {
+            let log = ReadLog::new(ReadPlant::None);
+            log.ask_resolve(called, resolved, ground.view(), alloc);
+            log.only_answer(ReadKind::Resolve, called.item)
+        };
+        let no_impl = answer_of(Err(ResolveError::NoImpl { trait_: ItemKey(9), item: called.item })).expect("no impl is an answer");
+        let overlap = answer_of(Err(ResolveError::Overlap { trait_: ItemKey(9), first: ItemKey(10), second: ItemKey(11) })).expect("a refusal is logged");
+        let not_ground = answer_of(Err(ResolveError::NotGround { item: called.item })).expect("a refusal is logged");
+        assert_ne!(no_impl, overlap, "an overlap must not verify against a row that read 'no impl'");
+        assert_ne!(no_impl, not_ground, "an undecided resolve must not verify against a row that read 'no impl'");
+        assert_eq!(overlap, refused_answer(ReadKind::Resolve));
+        assert!(matches!(
+            answer_of(Err(ResolveError::Missing(blaze_typeck::Question::Adt(ItemKey(12))))),
+            Err(ReadsError::Unmade { kind: ReadKind::Resolve, .. })
+        ));
+
+        let refused = refused_answer(ReadKind::TrackCaller);
+        assert_ne!(refused, small(None::<bool>), "a refused track_caller must not read as 'no attribute'");
+        assert_ne!(refused, small(Some(false)));
+        assert_ne!(refused, small(Some(true)));
+        assert_ne!(refused, refused_answer(ReadKind::Resolve), "each kind's refusal is its own");
+    }
 }

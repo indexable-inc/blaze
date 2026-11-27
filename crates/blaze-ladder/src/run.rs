@@ -129,6 +129,10 @@ pub enum RunError {
     NoBuiltinCall { function: Named, callee: ItemKey, path: Option<Box<str>>, shape: &'static str, error: ResolveError },
     /// A vtable the function takes the address of could not be made.
     Vtable { function: Named, principal: ItemKey, why: VtableFail },
+    /// The generic-sharing analysis of `function` (run/make_one.rs `compute_poly_summary`, the
+    /// fn whose summary or body was analyzed; `canonicalize_callee`, the caller) refused:
+    /// never read as "this fn shares nothing" (rule 3: an error is no analysis result).
+    Poly { function: Named, error: crate::front2::poly_canon::PolyError },
     Place(PlaceError),
     /// The program has no `main` at its crate root.
     NoMain,
@@ -277,6 +281,7 @@ impl core::fmt::Display for RunError {
                     VtableFail::NoDropGlue => write!(f, "the program has no `drop_in_place` lang item for the drop word"),
                 }
             }
+            RunError::Poly { function, error } => write!(f, "`{function}`: the generic-sharing analysis refused: {error}"),
             RunError::Place(error) => write!(f, "{error}"),
             RunError::NoMain => write!(f, "the crate root has no `main`"),
             RunError::OneBody { key, why } => write!(f, "fn {:#x}: {why} (D106: the record walk makes one instance at a time)", key.0),
@@ -392,6 +397,7 @@ impl RunError {
             | RunError::Resolve { ref function, .. }
             | RunError::NoBuiltinCall { ref function, .. }
             | RunError::Vtable { ref function, .. }
+            | RunError::Poly { ref function, .. }
             | RunError::MainShape { main: ref function, .. }
             | RunError::NoHost { start: ref function }
             | RunError::NoArgs { start: ref function }
@@ -425,6 +431,32 @@ impl RunError {
 /// The build's questions answered from the front end: ADTs, literals, lang fns, `Drop` impls,
 /// ABIs and intrinsics; and each `const` item's evaluated value, by item.
 struct FrontAdts<'a, P>(&'a P, usize, &'a [(ItemKey, DataRecord<Global>)], &'a BackLangs, &'a Bodies<'a>);
+
+/// The fn whose `#[track_caller]` a call of `instance` (asked in fn row `asking`'s world)
+/// takes: a trait method's selected impl item (an impl-only `#[track_caller]`, such as
+/// `Result::from_residual`, matches between caller and callee), or the item itself where it is
+/// no trait method. The one route to the trait's DECLARATION is a call through a trait object
+/// (`Self` is `dyn Trait`, no impl item to select): the attribute on the declaration applies
+/// to every slot (blaze-build walk/track_caller.rs `refuse_tracked_slot`). Every other
+/// refusal is the build's (`BuildError::Select`), a lazy `Missing` among them so `make_asked`
+/// fills it: never the declaration's attribute in its place, which gave caller and callee
+/// two ABIs (one passing the hidden location, one not; rule 3).
+pub(crate) fn track_caller_item<P: FrontEnd>(program: &P, asking: usize, instance: Instance, ground: &mut PortableTys<'_>) -> Result<ItemKey, BuildError> {
+    match program.resolve(asking, instance.item, instance.args, ground) {
+        Ok((resolved, _)) => Ok(resolved),
+        Err(e @ blaze_typeck::ResolveError::NoImpl { .. }) => {
+            const PAST: BuildError = BuildError::Malformed { what: "a callee's arguments past their ground table (run.rs `track_caller_item`)" };
+            let view = ground.view();
+            let args = view.list(instance.args).map_err(|_| PAST)?;
+            let self_is_object = match args.first() {
+                Some(&self_ty) => matches!(view.node(self_ty).map_err(|_| PAST)?, PNode::Dynamic(_)),
+                None => false,
+            };
+            if self_is_object { Ok(instance.item) } else { Err(BuildError::Select(e)) }
+        }
+        Err(e) => Err(BuildError::Select(e)),
+    }
+}
 
 /// What the build reads of the checked bodies beyond each one's own: every record (a float
 /// literal's type) and every closure's facts.
@@ -1045,11 +1077,7 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
     /// A lazy `ResolveError::Missing` is propagated as `BuildError::Select` so `make_asked` fills
     /// the missing impl bucket instead of falling back to the trait method (Rule 3).
     fn track_caller(&self, instance: Instance, ground: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
-        let item = match self.0.resolve(self.1, instance.item, instance.args, ground) {
-            Ok((resolved, _)) => resolved,
-            Err(e @ blaze_typeck::ResolveError::Missing(_)) => return Err(BuildError::Select(e)),
-            Err(_) => instance.item,
-        };
+        let item = track_caller_item(self.0, self.1, instance, ground)?;
         Ok(self.0.track_caller(item))
     }
 
@@ -1765,6 +1793,7 @@ fn filed(sink: &mut Sink<'_>, e: RunError) -> Result<(), RunError> {
             (function, format!("callee: no built-in Fn* call at {shape}: {shown}").into_boxed_str())
         }
         RunError::Vtable { function, why, .. } => (function, format!("vtable: {}", class_of(&format!("{why:?}"))).into_boxed_str()),
+        RunError::Poly { function, error } => (function, format!("generic sharing: {}", class_of(&format!("{error:?}"))).into_boxed_str()),
         _ => return Err(e),
     };
     out.push((format!("{function}").into_boxed_str(), class));
@@ -2054,6 +2083,7 @@ fn stubbed(e: &RunError) -> bool {
             | RunError::Resolve { .. }
             | RunError::NoBuiltinCall { .. }
             | RunError::Vtable { .. }
+            | RunError::Poly { .. }
     )
 }
 
@@ -2621,7 +2651,7 @@ fn build_from<P: FrontEnd>(
             if let Some(bytes) = found {
                 let entry = crate::code_records::EntryView::read(bytes).map_err(|e| fail(CodeRecordError::Entry(e)))?;
                 let world = FrontAdts(program, i, &consts, &langs, &checked_bodies);
-                let mut resolve = |item: ItemKey, args: List, ground: &mut PortableTys<'_>| program.resolve(i, item, args, ground).ok();
+                let mut resolve = |item: ItemKey, args: List, ground: &mut PortableTys<'_>| program.resolve(i, item, args, ground);
                 match verify(&entry, &world, &mut resolve, &mut ground, alloc).map_err(|e| fail(CodeRecordError::Reads(e)))? {
                     // The whole program holds every head it has: a row whose record is not made
                     // reads an item gone today, and the entry is built again.
@@ -2956,7 +2986,8 @@ fn build_from<P: FrontEnd>(
                 | BuildError::UnsupportedType { expr, .. }
                 | BuildError::NoConstBlockValue { expr, .. }
                 | BuildError::NoConstFnInstance { expr, .. }
-                | BuildError::NoConstVtable { expr, .. } => {
+                | BuildError::NoConstVtable { expr, .. }
+                | BuildError::Become { expr, .. } => {
                     body.and_then(|body| ranges(&body.expr_ranges, expr.0))
                 }
                 BuildError::UnsupportedPat { pat, .. } => body.and_then(|body| ranges(&body.pat_ranges, pat.0)),
@@ -3370,7 +3401,7 @@ fn build_from<P: FrontEnd>(
             // The instance each call runs is part of what the entry read: a trait's fn selected
             // to an impl (the front end's `resolve`, asked again when the entry is found).
             for &called in built.refs.iter() {
-                let resolved = program.resolve(i, called.item, called.args, &mut ground).ok();
+                let resolved = program.resolve(i, called.item, called.args, &mut ground);
                 run.reads.ask_resolve(called, resolved, ground.view(), alloc);
             }
             let reads = run.reads.seal(&mut ground, alloc).map_err(|e| fail(CodeRecordError::Reads(e)))?;

@@ -2858,13 +2858,14 @@ const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 1";
 /// Used by `ReadKind::PolyBodyText` (Rule 21 `keys-cover-every-input`) so a caller that emitted a
 /// call to a canonicalized callee verifies in O(|text|) from the callee's head row alone (zero
 /// `check_one` body checks on warm cache hits) and invalidates immediately if the callee's body or
-/// signature changes.
+/// signature changes. A signature type the table does not hold, or one past the walk's cap, is
+/// an error ([`PolyError`]), never a sentinel byte in the digest.
 pub fn poly_body_text_digest(
     text: &str,
     sig: &blaze_typeck::FnSig<'_>,
     abi: blaze_build::Abi,
     scratch: Alloc<'_>,
-) -> ContentId {
+) -> Result<ContentId, PolyError> {
     use parser::{Edition, LexedStr};
 
     let mut h = Hasher::new(POLY_TEXT_DOMAIN);
@@ -2887,7 +2888,7 @@ pub fn poly_body_text_digest(
     sig_tys.extend_from_slice(sig.inputs);
     sig_tys.push(sig.output);
     let mut sig_bytes: AVec<'_, u8> = Vec::new_in(scratch);
-    encode_sig_types_structural(sig_tys.as_slice(), sig.types, scratch, &mut sig_bytes);
+    encode_sig_types_structural(sig_tys.as_slice(), sig.types, scratch, &mut sig_bytes)?;
     h.part(sig_bytes.as_slice());
 
     let lexed = LexedStr::new(Edition::Edition2024, text);
@@ -2899,18 +2900,21 @@ pub fn poly_body_text_digest(
         }
     }
     h.update(&tokens.to_le_bytes());
-    h.finish()
+    Ok(h.finish())
 }
 
 /// Appends a deterministic, table-index-independent structural pre-order encoding of `roots` in
-/// `tys` (including generic `Param`/`ConstParam`/`Alias`/`Opaque` nodes) to `out`.
+/// `tys` (including generic `Param`/`ConstParam`/`Alias`/`Opaque` nodes) to `out`. A walk past
+/// [`MAX_TYPE_WALK_NODES`] or a node or list the table does not hold is an error: never a
+/// truncated or sentinel encoding, which would give two signatures one digest (rule 21).
 fn encode_sig_types_structural(
     roots: &[PTy],
     tys: PTys<'_>,
     scratch: Alloc<'_>,
     out: &mut AVec<'_, u8>,
-) {
-    out.extend_from_slice(&(roots.len() as u32).to_le_bytes());
+) -> Result<(), PolyError> {
+    let roots_len = u32::try_from(roots.len()).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
+    out.extend_from_slice(&roots_len.to_le_bytes());
     let mut stack: AVec<'_, PTy> = Vec::with_capacity_in(roots.len(), scratch);
     for &r in roots.iter().rev() {
         stack.push(r);
@@ -2919,13 +2923,9 @@ fn encode_sig_types_structural(
     while let Some(ty) = stack.pop() {
         visited += 1;
         if visited > MAX_TYPE_WALK_NODES {
-            out.push(0xFF);
-            return;
+            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
         }
-        let Ok(node) = tys.node(ty) else {
-            out.push(0xFE);
-            continue;
-        };
+        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
         match node {
             PNode::Bool => out.push(0),
             PNode::Char => out.push(1),
@@ -2936,7 +2936,7 @@ fn encode_sig_types_structural(
             PNode::Never => out.push(6),
             PNode::Tuple(l) => {
                 out.push(7);
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::Ref(m, inner) => {
                 out.extend_from_slice(&[8, m as u8]);
@@ -2958,12 +2958,12 @@ fn encode_sig_types_structural(
             PNode::Adt(k, l) => {
                 out.push(12);
                 out.extend_from_slice(&k.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::FnDef(k, l) => {
                 out.push(13);
                 out.extend_from_slice(&k.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::ConstValue { ty: cty, bits } => {
                 out.push(14);
@@ -2972,24 +2972,24 @@ fn encode_sig_types_structural(
             }
             PNode::Pat(base, l) => {
                 out.push(15);
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
                 stack.push(base);
             }
             PNode::Dynamic(l) => {
                 out.push(16);
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::ExTrait(k, l) => {
                 out.push(17);
                 out.extend_from_slice(&k.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::ExProj { trait_, name, args, term } => {
                 out.push(18);
                 out.extend_from_slice(&trait_.0.to_le_bytes());
                 out.extend_from_slice(&name.0.to_le_bytes());
                 stack.push(term);
-                push_sig_list(args, tys, &mut stack, out);
+                push_sig_list(args, tys, &mut stack, out)?;
             }
             PNode::ExAuto(k) => {
                 out.push(19);
@@ -2999,11 +2999,11 @@ fn encode_sig_types_structural(
                 out.push(20);
                 out.extend_from_slice(&owner.0.to_le_bytes());
                 out.extend_from_slice(&ordinal.to_le_bytes());
-                push_sig_list(args, tys, &mut stack, out);
+                push_sig_list(args, tys, &mut stack, out)?;
             }
             PNode::FnPtr(l, header) => {
                 out.extend_from_slice(&[21, header.bits()]);
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::Future(expr, a, b) => {
                 out.push(22);
@@ -3015,7 +3015,7 @@ fn encode_sig_types_structural(
                 out.push(23);
                 out.extend_from_slice(&owner.0.to_le_bytes());
                 out.extend_from_slice(&ordinal.to_le_bytes());
-                push_sig_list(args, tys, &mut stack, out);
+                push_sig_list(args, tys, &mut stack, out)?;
             }
             PNode::Foreign(k) => {
                 out.push(24);
@@ -3024,11 +3024,11 @@ fn encode_sig_types_structural(
             PNode::Record(s, l) => {
                 out.push(25);
                 out.extend_from_slice(&s.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::Union(l) => {
                 out.push(26);
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::Param(i) => {
                 out.push(27);
@@ -3042,29 +3042,30 @@ fn encode_sig_types_structural(
                 out.push(29);
                 out.extend_from_slice(&trait_.0.to_le_bytes());
                 out.extend_from_slice(&name.0.to_le_bytes());
-                push_sig_list(args, tys, &mut stack, out);
+                push_sig_list(args, tys, &mut stack, out)?;
             }
             PNode::Opaque(k, l) => {
                 out.push(30);
                 out.extend_from_slice(&k.0.to_le_bytes());
-                push_sig_list(l, tys, &mut stack, out);
+                push_sig_list(l, tys, &mut stack, out)?;
             }
             PNode::Infer => out.push(31),
             PNode::Error => out.push(32),
         }
     }
+    Ok(())
 }
 
-fn push_sig_list(l: List, tys: PTys<'_>, stack: &mut AVec<'_, PTy>, out: &mut AVec<'_, u8>) {
-    match tys.list(l) {
-        Ok(items) => {
-            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-            for &child in items.iter().rev() {
-                stack.push(child);
-            }
-        }
-        Err(_) => out.extend_from_slice(&u32::MAX.to_le_bytes()),
+/// A list unread is an error, never a sentinel length in the key (rule 21: a sentinel made two
+/// different signatures one digest).
+fn push_sig_list(l: List, tys: PTys<'_>, stack: &mut AVec<'_, PTy>, out: &mut AVec<'_, u8>) -> Result<(), PolyError> {
+    let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+    let len = u32::try_from(items.len()).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
+    out.extend_from_slice(&len.to_le_bytes());
+    for &child in items.iter().rev() {
+        stack.push(child);
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5717,16 +5718,22 @@ mod tests {
         };
         let sig_diff = blaze_typeck::FnSig { output: u64_b, ..sig_b };
 
-        let d1 = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_a, blaze_build::Abi::Rust, alloc);
-        let d2 = poly_body_text_digest("fn id<T>(x: T) -> T {\n    // comment!\n    x\n}", &sig_b, blaze_build::Abi::Rust, alloc);
-        let d_body_edit = poly_body_text_digest("fn id<T>(x: T) -> T { let _ = type_name::<T>(); x }", &sig_a, blaze_build::Abi::Rust, alloc);
-        let d_sig_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_diff, blaze_build::Abi::Rust, alloc);
-        let d_abi_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_a, blaze_build::Abi::C, alloc);
+        let d1 = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d2 = poly_body_text_digest("fn id<T>(x: T) -> T {\n    // comment!\n    x\n}", &sig_b, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d_body_edit = poly_body_text_digest("fn id<T>(x: T) -> T { let _ = type_name::<T>(); x }", &sig_a, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d_sig_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_diff, blaze_build::Abi::Rust, alloc).expect("a signature the table holds");
+        let d_abi_edit = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_a, blaze_build::Abi::C, alloc).expect("a signature the table holds");
 
         assert_eq!(d1, d2, "trivia & PTy table order must not change digest");
         assert_ne!(d1, d_body_edit, "body token edit must change digest");
         assert_ne!(d1, d_sig_edit, "signature type edit must change digest");
         assert_ne!(d1, d_abi_edit, "ABI edit must change digest");
+
+        // A signature type its table does not hold is refused, never digested with a sentinel
+        // (the cause: remove the unheld handle and the digest comes back, as `d1` above).
+        let sig_unheld = blaze_typeck::FnSig { inputs: &[p0_b], output: p0_b, ..sig_a };
+        let unheld = poly_body_text_digest("fn id<T>(x: T) -> T { x }", &sig_unheld, blaze_build::Abi::Rust, alloc);
+        assert_eq!(unheld, Err(PolyError::Ty(TyError::NotInRecord(p0_b))), "an unheld signature type must be an error");
     }
 
     #[test]

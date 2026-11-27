@@ -678,7 +678,9 @@ fn build_laid<'a, P: FrontEnd>(
         };
         let built = built.map_err(|error| {
             let range = match error {
-                BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } => body.expr_ranges.get(expr.0 as usize).copied(),
+                BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } | BuildError::Become { expr, .. } => {
+                    body.expr_ranges.get(expr.0 as usize).copied()
+                }
                 BuildError::UnsupportedPat { pat, .. } => body.pat_ranges.get(pat.0 as usize).copied(),
                 _ => None,
             };

@@ -103,6 +103,7 @@ impl RunError {
             | RunError::Resolve { .. }
             | RunError::NoBuiltinCall { .. }
             | RunError::Vtable { .. }
+            | RunError::Poly { .. }
             | RunError::Place(_)
             | RunError::OneBody { .. }
             | RunError::StaticRecord { .. }

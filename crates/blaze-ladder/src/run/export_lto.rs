@@ -139,6 +139,11 @@ pub enum ExportLtoError {
     Record { symbol: [u8; 32], error: CodeRecordError },
     /// A content-addressed LTO cache record failed lossless decode (Rule 3: no silent fallback).
     CorruptCache { what: &'static str, key: [u8; 32] },
+    /// A cached `BuiltLir` record under `key` did not decode, for the cause named.
+    CorruptBuiltLir { key: [u8; 32], error: BuiltLirDecodeError },
+    /// An LTO SCC record (`BLZOLT01`) read as a hit in the first pass was gone when its headers
+    /// were read again under `key`: no row is absorbed from a record that is not there.
+    CacheRecordGone { key: [u8; 32] },
     /// A post-LTO emitted `CodeRecord` or vtable datum failed decode during target verification.
     DecodeRecord { symbol: [u8; 32], what: &'static str },
     /// A post-LTO emitted body or vtable referenced a target neither in `Walk` nor in any LTO
@@ -205,6 +210,14 @@ impl fmt::Display for ExportLtoError {
             ExportLtoError::CorruptCache { what, key } => {
                 write!(f, "export LTO: corrupt cached {what} under key {} (export_lto.rs)", Hex(key))
             }
+            ExportLtoError::CorruptBuiltLir { key, error } => {
+                write!(f, "export LTO: corrupt cached BuiltLir under key {}: {error} (export_lto.rs)", Hex(key))
+            }
+            ExportLtoError::CacheRecordGone { key } => write!(
+                f,
+                "export LTO: the cached BLZOLT01 record under key {} was found, then gone on its second read (export_lto_all.rs)",
+                Hex(key)
+            ),
             ExportLtoError::DecodeRecord { symbol, what } => {
                 write!(f, "export LTO: decoding post-LTO {what} for {} failed (export_lto.rs)", Hex(symbol))
             }
@@ -580,18 +593,50 @@ fn encode_built_lir(
     Some(out)
 }
 
+/// Why a cached `BuiltLir` record is not one: its cause kept, never `None` (rule 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuiltLirDecodeError {
+    /// The first 8 bytes are not [`BUILT_LIR_CACHE_MAGIC`].
+    BadMagic,
+    /// The kept LIR function refused to read (`blaze_lir::persist::read_to_func_in`).
+    Func(blaze_lir::persist::ReadError),
+    /// The framing after the function ended early, held an unknown tag, or left bytes over:
+    /// the reader stopped at byte `at` of `len`.
+    Framing { at: usize, len: usize },
+}
+
+impl fmt::Display for BuiltLirDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuiltLirDecodeError::BadMagic => write!(f, "not a cached BuiltLir record (its magic differs)"),
+            BuiltLirDecodeError::Func(error) => write!(f, "its function: {error}"),
+            BuiltLirDecodeError::Framing { at, len } => write!(f, "its framing stops at byte {at} of {len}"),
+        }
+    }
+}
+
 fn decode_built_lir(
     bytes: &[u8],
     alloc: SharedAlloc<'static>,
-) -> Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)> {
+) -> Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), BuiltLirDecodeError> {
     let mut r = ByteReader::new(bytes);
-    if r.take(8)? != BUILT_LIR_CACHE_MAGIC {
-        return None;
+    let framing = |r: &ByteReader<'_>| BuiltLirDecodeError::Framing { at: r.at, len: bytes.len() };
+    if r.take(8).ok_or(BuiltLirDecodeError::BadMagic)? != BUILT_LIR_CACHE_MAGIC {
+        return Err(BuiltLirDecodeError::BadMagic);
     }
-    let func_len = usize::try_from(r.u64()?).ok()?;
-    let func_bytes = r.take(func_len)?;
-    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).ok()?;
+    let func_len = r.u64().and_then(|len| usize::try_from(len).ok()).ok_or_else(|| framing(&r))?;
+    let func_bytes = r.take(func_len).ok_or_else(|| framing(&r))?;
+    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).map_err(BuiltLirDecodeError::Func)?;
+    decode_built_lir_rest(&mut r, func, alloc).ok_or_else(|| framing(&r))
+}
 
+/// [`decode_built_lir`] after the function: the framed tables, `None` where the framing breaks
+/// (the caller names the byte it stopped at).
+fn decode_built_lir_rest(
+    r: &mut ByteReader<'_>,
+    func: blaze_lir::Func<SharedAlloc<'static>>,
+    alloc: SharedAlloc<'static>,
+) -> Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)> {
     let funcs_len = r.len()?;
     let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::with_capacity_in(funcs_len, alloc);
     for _ in 0..funcs_len {
@@ -2122,10 +2167,19 @@ mod tests {
         assert_eq!(dec_declared[0].0, declared[0].0);
         assert_eq!(dec_declared[0].1.as_slice(), declared[0].1.as_slice());
 
-        // Rule 3: truncated or corrupted payloads must decode to `None`.
-        assert!(decode_built_lir(&encoded[..encoded.len() - 1], shared).is_none());
+        // Rule 3: truncated or corrupted payloads are refused with their cause named.
+        let short = encoded.len() - 1;
+        assert!(matches!(
+            decode_built_lir(&encoded[..short], shared),
+            Err(BuiltLirDecodeError::Framing { at, len }) if len == short && at <= short
+        ));
         let mut bad_magic = encoded.as_slice().to_vec();
         bad_magic[0] ^= 0xFF;
-        assert!(decode_built_lir(&bad_magic, shared).is_none());
+        assert!(matches!(decode_built_lir(&bad_magic, shared), Err(BuiltLirDecodeError::BadMagic)));
+        // The function's own refusal is kept: its record's first header byte flipped reads as
+        // `Func` (blaze-format's `open_as` refuses it), not as framing.
+        let mut bad_func = encoded.as_slice().to_vec();
+        bad_func[16] ^= 0xFF;
+        assert!(matches!(decode_built_lir(&bad_func, shared), Err(BuiltLirDecodeError::Func(_))));
     }
 }

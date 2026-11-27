@@ -1237,6 +1237,7 @@ fn resolve_batch_or_frontier_ref<'b>(
     Err(ParLtoErr::ImportCycle { symbol: start_sym })
 }
 
+#[must_use = "false: the record is not in the cache, and `on_bytes` never ran"]
 fn cache_get_slice_or_copy<C: ExportLtoCache>(
     cache: &C,
     key: [u8; 32],
@@ -1789,7 +1790,7 @@ where
                 times.emit_hits = times.emit_hits.saturating_add(1);
 
                 let mut hit_err: Option<ExportLtoError> = None;
-                let _ = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
+                let still_hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
                     let Some(hdr) = decode_lto_scc_header(bytes) else {
                         hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: lto_key });
                         return;
@@ -1867,6 +1868,11 @@ where
                 if let Some(err) = hit_err {
                     return Err(err);
                 }
+                // Read as a hit in the pass above; gone now (evicted between the reads): an
+                // error naming the key, never a row skipped as if it held nothing.
+                if !still_hit {
+                    return Err(ExportLtoError::CacheRecordGone { key: lto_key });
+                }
             }
         }
 
@@ -1916,8 +1922,7 @@ where
                     let mut dec_res = None;
                     let hit = cache_get_slice_or_copy(cache, key, shared, |bytes| {
                         dec_res = Some(
-                            decode_built_lir(bytes, shared)
-                                .ok_or(ExportLtoError::CorruptCache { what: "BuiltLir", key }),
+                            decode_built_lir(bytes, shared).map_err(|error| ExportLtoError::CorruptBuiltLir { key, error }),
                         );
                     });
                     if hit {
