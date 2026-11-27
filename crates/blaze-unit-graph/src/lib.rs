@@ -121,6 +121,8 @@
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
+// Tests only, for one thing: blaze-sim's `Broke` holds std's `String` (src/tests.rs `oracle`,
+// `harness`). Goes when blaze-sim's test API is on blaze-own.
 #[cfg(test)]
 extern crate std;
 

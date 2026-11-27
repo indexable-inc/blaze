@@ -133,7 +133,7 @@ impl Implicit {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec;
+    use blaze_own::{AVec, CollectIn as _};
 
     use super::*;
 
@@ -145,9 +145,9 @@ mod tests {
         bstd: ToolchainUnit(4),
     };
 
-    fn externs(edition: &str, kind: &UnitKind<'_>) -> Vec<(&'static str, u32)> {
+    fn externs(edition: &str, kind: &UnitKind<'_>) -> AVec<'static, (&'static str, u32)> {
         let edition = PackageEdition::of_manifest(edition).expect("an edition");
-        implicit(edition, kind).externs(&SYSROOT).map(|(name, unit)| (name, unit.0)).collect()
+        implicit(edition, kind).externs(&SYSROOT).map(|(name, unit)| (name, unit.0)).collect_in(blaze_own::testing::heap().alloc())
     }
 
     #[test]
