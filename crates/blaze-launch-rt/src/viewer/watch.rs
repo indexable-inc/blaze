@@ -70,7 +70,7 @@ mod macos {
     use blaze_own::AVec;
     use blaze_sys::{
         Errno, Path, Timespec,
-        posix::io::{CWD, Filter, Kevent, KeventFlags, NoteFlags, OpenFlags, OwnedFd, kevent, kqueue, openat},
+        posix::io::{CWD, Filter, Kevent, KeventFlags, NoteFlags, OpenFlags, OwnedFd, PollEvents, PollFd, kevent, kqueue, openat},
     };
 
     use super::{Exit, Seen, WatchError, pollin, refused};
@@ -176,6 +176,7 @@ mod linux {
     use blaze_sys::{
         Errno, Path,
         linux::{InotifyEvents, InotifyFlags, InotifyMask, OwnedFd, inotify_add_watch, inotify_init1, pidfd_open, read},
+        posix::io::{PollEvents, PollFd},
     };
 
     use super::{Exit, Seen, WatchError, pollin, refused};
