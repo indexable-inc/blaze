@@ -720,15 +720,6 @@ impl Default for Fonts {
     }
 }
 
-fn fnv(s: &str, size: f32) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes().chain(size.to_bits().to_le_bytes()) {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 impl Fonts {
     /// Fonts that set type in the proportions of `look`.
     #[must_use]
@@ -756,9 +747,13 @@ impl Fonts {
         // A variable font's instances share one PostScript name: where each is set on its axes tells them apart.
         let mut axes = f.variations();
         axes.sort_by_key(|a| a.0);
-        let id = axes.into_iter().fold(fnv(&f.post_script_name(), f.size()), |h, (tag, v)| {
-            (h ^ (u64::from(tag) << 32 | u64::from(v.to_bits()))).wrapping_mul(0x0100_0000_01b3)
-        });
+        // FNV-1a over the name, the size's bits, then each axis's tag and value (an in-process id: nothing persists it).
+        let id = axes
+            .into_iter()
+            .fold(blaze_hash::Fnv1a64::new().str(&f.post_script_name()).u32_le(f.size().to_bits()), |h, (tag, v)| {
+                h.u32_le(tag).u32_le(v.to_bits())
+            })
+            .get();
         self.by_id.entry(id).or_insert_with(|| f.clone());
         id
     }
