@@ -5,7 +5,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
+use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
 use blaze_own::{DefaultIn, String, Vec};
 use blaze_text::{Writes, text_in};
 
@@ -327,11 +327,16 @@ impl<A: Allocator + Clone> Event<A> {
 }
 
 /// The NDJSON of before schema 1, read as its reducer read it: a field missing or of another kind is its empty value.
-struct Old<'v, B: Allocator>(&'v Value<B>);
+/// It reads the fields of a map; a value that is no map has none.
+struct Old<'v, B: Allocator>(Option<&'v Map<B>>);
 
 impl<'v, B: Allocator> Old<'v, B> {
+    fn of(v: &'v Value<B>) -> Self {
+        Self(v.as_map())
+    }
+
     fn at(&self, k: &str) -> Option<&'v Value<B>> {
-        self.0.get(k)
+        self.0.and_then(|m| m.get(k))
     }
 
     fn str(&self, k: &str) -> Option<&'v str> {
@@ -368,7 +373,7 @@ impl<A: Allocator + Clone> Event<A> {
     /// kernel's REPL cell posts for [`Detail::of_task`]). The event is built in `alloc`.
     #[must_use]
     pub fn from_json<B: Allocator>(v: &Value<B>, alloc: A) -> Option<Self> {
-        let o = Old(v);
+        let o = Old::of(v);
         let a = || alloc.clone();
         let s = |k: &str| o.text(k, alloc.clone());
         let block = || s("block");
@@ -385,7 +390,7 @@ impl<A: Allocator + Clone> Event<A> {
             "models" => {
                 let mut models = Vec::with_capacity_in(o.list("models").len(), a());
                 for m in o.list("models") {
-                    let m = Old(m);
+                    let m = Old::of(m);
                     let mut efforts = Vec::new_in(a());
                     for e in m.list("efforts").iter().filter_map(Value::as_str) {
                         efforts.push(wire::text(e, a()));
@@ -445,7 +450,7 @@ impl<A: Allocator + Clone> Effect<A> {
     /// A step as the kernel's JSON shapes it (effects.ts), each field its empty value when missing, in `alloc`.
     #[must_use]
     pub fn from_json<B: Allocator>(e: &Value<B>, alloc: A) -> Self {
-        let e = Old(e);
+        let e = Old::of(e);
         let s = |k: &str| e.text(k, alloc.clone());
         Self {
             n: e.u64("n"),
@@ -474,8 +479,8 @@ impl<A: Allocator + Clone> Detail<A> {
     /// The `tool_detail` of tool call `block` from a REPL cell as the kernel posts it (`repl_task`, mcp/src/tasks.ts),
     /// in `alloc`.
     #[must_use]
-    pub fn of_task<B: Allocator>(block: &str, task: &Value<B>, alloc: A) -> Self {
-        let t = Old(task);
+    pub fn of_task<B: Allocator>(block: &str, task: &Map<B>, alloc: A) -> Self {
+        let t = Old(Some(task));
         let s = |k: &str| t.text(k, alloc.clone());
         let repl = t.str("repl").unwrap_or("repl");
         let id = t.str("id").unwrap_or("t?");
