@@ -13,7 +13,7 @@
 //! | [`SparseSet`] | O(1) insert, remove, contains, clear; iteration in insertion order | hand-rolled worklists |
 //! | [`IntervalSet`] | sorted disjoint ranges | rustc's `IntervalSet` |
 //! | [`ChunkedBitSet`] | a bit set in 2,048-bit chunks, uniform chunks one word, mixed chunks shared between copies | rustc's `ChunkedBitSet` |
-//! | [`Heap4`] | a 4-ary min-heap in one vector | `BinaryHeap<Reverse<T>>` |
+//! | [`Heap4`] | a 4-ary min-heap in one vector: `blaze_own::Heap4`, re-exported (its one home, rule 30) | `BinaryHeap<Reverse<T>>` |
 //! | [`TimerWheel`] | a hierarchical timer wheel, O(1) insert and cancel by a generational handle | a heap of deadlines |
 //! | [`codec`], [`Dict`] | zigzag, LEB128 and a delta column on them; a dictionary column builder (bit-packing and Parquet's hybrid live in blaze-parquet) | ad hoc encoders, `IndexSet` interners |
 //! | [`StaticSearch`] | a read-only sorted set laid out as an implicit B-tree of 16 keys a node | `binary_search` |
@@ -34,7 +34,7 @@
 //! # Unsafe code
 //!
 //! [`InlineVec`] (its union of inline slots and a heap block), [`ChunkedBitSet`] (its counted
-//! chunk blocks), [`Heap4`] (the hole in a sift) and [`table::Branded`] (one unchecked read,
+//! chunk blocks) and [`table::Branded`] (one unchecked read,
 //! proven in range by the brand) hold the crate's `unsafe`; each block names the invariant it
 //! relies on. Everything else is safe code over blaze-own's vectors.
 //!
@@ -60,7 +60,7 @@
 #![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
-    reason = "the collections' own memory: `InlineVec`'s union of inline slots and a heap block, `ChunkedBitSet`'s counted chunk blocks, `Heap4`'s sift hole and `Branded`'s read proven in range; each block names the invariant it relies on"
+    reason = "the collections' own memory: `InlineVec`'s union of inline slots and a heap block, `ChunkedBitSet`'s counted chunk blocks and `Branded`'s read proven in range; each block names the invariant it relies on"
 )]
 
 // Tests compare against std's collections and keep the planted bug in a thread-local.
@@ -79,7 +79,6 @@ mod error;
 pub mod chunked;
 pub mod codec;
 pub mod dict;
-pub mod heap4;
 pub mod inline_vec;
 pub mod interval;
 pub mod search;
@@ -96,7 +95,8 @@ mod tests;
 
 pub use chunked::ChunkedBitSet;
 pub use dict::Dict;
-pub use heap4::Heap4;
+// The heap's one home is blaze-own (rule 30); the name stays here for blaze-kit's callers.
+pub use blaze_own::Heap4;
 pub use id::{Id, NonMax};
 pub use inline_vec::InlineVec;
 pub use interval::IntervalSet;

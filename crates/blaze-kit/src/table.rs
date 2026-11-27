@@ -39,8 +39,8 @@
 //! ns per branded read at three sizes: 0.24, 0.57, 3.34, against a checked slice index's 0.39,
 //! 0.65, 3.61 and `Table::at`'s 0.47, 0.70, 4.31.
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     any::type_name,
     fmt,
     marker::PhantomData,

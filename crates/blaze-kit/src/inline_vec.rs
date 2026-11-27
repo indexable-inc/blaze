@@ -31,8 +31,8 @@
 //! with no drop. After (2026-11-15, one run, this machine): 3 values 2.51 against `Vec`'s
 //! 10.88, 8 values 15.92 against 32.82, 64 values 105.76 against 145.42: ahead at every size.
 
+use core::alloc::{Allocator, Layout};
 use core::{
-    alloc::{Allocator, Layout},
     any::type_name,
     fmt,
     hash::{Hash, Hasher},
