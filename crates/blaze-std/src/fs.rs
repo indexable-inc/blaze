@@ -144,6 +144,10 @@ mod dirs;
 mod remove_all;
 pub use remove_all::{RemoveAllOpts, RemovedAll};
 
+// A file's permission bits set (`Dir::set_mode`) and one path looked at itself (`Dir::look`).
+mod mode;
+pub use mode::{FileMode, LookAt, ModeError};
+
 // What changed beneath a folder since a saved place in the system's journal of changes, asked
 // with no process having been alive in between (`Dir::changes_since`).
 mod journal;
@@ -853,6 +857,8 @@ pub enum FsOp {
     Journal,
     /// A folder made the user's alone ([`Dir::make_private`]).
     Private,
+    /// A file's permission bits set ([`Dir::set_mode`]).
+    SetMode,
 }
 
 impl FsOp {
@@ -880,6 +886,7 @@ impl FsOp {
             FsOp::RemoveDir => "remove_dir",
             FsOp::Journal => "changes_since",
             FsOp::Private => "make_private",
+            FsOp::SetMode => "set_mode",
         }
     }
 }
