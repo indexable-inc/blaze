@@ -111,8 +111,9 @@ reflection; until then, impls are written by hand.
    - blaze-build (`InstanceKey`, `IntRepr`),
    - blaze-id.
    Until they exist, code_reads.rs wraps them in `Item`, `NameOf` and `ByHash`.
-4. **The lint:** `crates/blaze-lint/src/raw_key_bytes.rs` (two shapes, test code skipped,
-   key.rs exempt). Registered as a `Rule` row, it is denied when a crate's row reaches 0.
+4. **The lint:** `blaze::raw_key_bytes`, rule 57, a module rule in
+   `crates/blaze-lint/src/rules/raw_key_bytes.rs` (two shapes, test code skipped, key.rs
+   exempt by the ratchet). Warn by default; denied when a crate's row reaches 0.
 
 ## Proof
 

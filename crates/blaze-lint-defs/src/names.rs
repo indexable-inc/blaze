@@ -95,6 +95,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             // blaze-lint's module rules that give advice by default.
             "blaze::core_assert_eq",
             "blaze::thread_bound_cache",
+            "blaze::raw_key_bytes",
         ],
     ),
     (

@@ -345,6 +345,9 @@ pub enum Rule {
     /// A memory or time bound that is no share of a parent's: `blaze::freestanding_bound`,
     /// rules/freestanding_bound.rs.
     FreestandingBound = 56,
+    /// A key digest fed raw bytes or an integer's `MAX` by hand: `blaze::raw_key_bytes`,
+    /// rules/raw_key_bytes.rs.
+    RawKeyBytes = 57,
 }
 
 impl Rule {
@@ -826,6 +829,7 @@ pub enum Template {
     QueryOption = 1054,
     ThreadBoundCache = 1055,
     FreestandingBound = 1056,
+    RawKeyBytes = 1057,
 }
 
 impl Template {

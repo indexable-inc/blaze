@@ -608,4 +608,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::freestanding_bound", Allow, "detects a memory or time bound that stands alone: a root allocator outside the entry, the scheduler and tests, a reservation written as a literal, a bound constant whose doc does not say what it is derived from, a wait bounded by a literal `Duration`")
         .externally_loaded(),
+    l("blaze::raw_key_bytes", Warn, "detects a key digest fed by hand in a function that names a digest type: `.update(..)`/`.part(..)` of `to_le_bytes`, `to_ne_bytes` or `as_bytes`, or a `u32::MAX`/`u64::MAX`/`usize::MAX` sentinel, where `blaze_ids::key::KeyWriter` writes typed, tagged parts")
+        .externally_loaded(),
 ];

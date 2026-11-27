@@ -14,9 +14,9 @@
 //!
 //! 1. `src/rules/<name>.rs` holding `pub(crate) const RULE: Module = Module { .. };` and its
 //!    tests (`#[cfg(test)] mod tests`, using [`tests::found`]).
-//! 2. lib.rs: the next free id after the last row of `enum Rule` (`MyRule = 57,` after
-//!    `FreestandingBound = 56`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
-//!    (`MyRule = 1057,`). Lanes that add rules at once take ids in the order they commit.
+//! 2. lib.rs: the next free id after the last row of `enum Rule` (`MyRule = 58,` after
+//!    `RawKeyBytes = 57`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
+//!    (`MyRule = 1058,`). Lanes that add rules at once take ids in the order they commit.
 //! 3. Here: `mod <name>;` and `&<name>::RULE,` at the end of [`MODULES`] (rows in id order).
 //! 4. blaze-lint-defs `lints.rs`: the tool lint `blaze::<lint>` (so `#![deny(blaze::<lint>)]`
 //!    names a known lint), with its count in that crate's tests.
@@ -35,6 +35,7 @@ pub(crate) mod freestanding_bound;
 pub(crate) mod host_target_fact;
 pub(crate) mod path_by_spelling;
 pub(crate) mod query_option;
+pub(crate) mod raw_key_bytes;
 pub(crate) mod thread_bound_cache;
 
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
@@ -51,6 +52,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &query_option::RULE,
     &thread_bound_cache::RULE,
     &freestanding_bound::RULE,
+    &raw_key_bytes::RULE,
 ];
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
