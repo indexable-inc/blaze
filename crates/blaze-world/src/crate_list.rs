@@ -59,7 +59,9 @@ const MAGIC: &[u8; 4] = b"BZCL";
 /// integration test's `CARGO_BIN_EXE_<name>`); a version-7 list is refused by name and made
 /// again. 9: the header's sysroot array holds `proc_macro` (`[core, alloc, std, proc_macro,
 /// bstd]`, 20 bytes, `HEADER_LEN = 64`); a version-8 list is refused by name and made again.
-pub const VERSION: u16 = 9;
+/// 10: the [`ENV_GIT`] flag (a git dependency sees `/repo/<dir>`, D230), its dir in the
+/// member's dir slot; a version-9 list is refused by name and made again.
+pub const VERSION: u16 = 10;
 /// magic 4, version 2, pad 2, `n` 4, `d` 4, heap 4, sysroot 20, `t` 4, `c` 4, `m` 4, `u` 4,
 /// `q` 4, `p` 4.
 pub const HEADER_LEN: usize = 64;
@@ -130,7 +132,10 @@ const ENV_MEMBER: u8 = 16;
 /// Its package's metadata is known (at [`META_AT`]); without it, the `CARGO_PKG_*` metadata
 /// names are unknown.
 const ENV_META: u8 = 32;
-const ENV_FLAGS: u8 = ENV_PACKAGE | ENV_BIN | ENV_BUILD_SCRIPT | ENV_TEST_OR_BENCH | ENV_MEMBER | ENV_META;
+/// It sees its repository at `/repo` with its package at the dir (at 132; D230
+/// `SeenRoot::Git`); never with [`ENV_MEMBER`] (version 10).
+pub const ENV_GIT: u8 = 64;
+const ENV_FLAGS: u8 = ENV_PACKAGE | ENV_BIN | ENV_BUILD_SCRIPT | ENV_TEST_OR_BENCH | ENV_MEMBER | ENV_META | ENV_GIT;
 /// name 8, row 4.
 pub const DEP: usize = 12;
 /// No row (a sysroot crate the world has not).
@@ -418,6 +423,10 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
         rows.extend_from_slice(&text(env.bin.unwrap_or(""), &mut heap)?);
         let dir = match env.seen {
             SeenRoot::Package => "",
+            SeenRoot::Git { dir } => {
+                env_flags |= ENV_GIT;
+                dir
+            }
             SeenRoot::Member { dir } => {
                 env_flags |= ENV_MEMBER;
                 dir
@@ -713,6 +722,15 @@ impl<'b> CrateList<'b> {
             if row[ENV_AT + 40] & ENV_MEMBER != 0 && SeenRoot::member(list.text(row, ENV_AT + 32)).is_err() {
                 return Err(form("a row's member dir is not a plain path under the workspace", HEADER_LEN + r * ROW + ENV_AT + 32));
             }
+            // A git package's dir likewise; a row is a member's or a git package's, never both.
+            if row[ENV_AT + 40] & ENV_GIT != 0 {
+                if row[ENV_AT + 40] & ENV_MEMBER != 0 {
+                    return Err(form("a row's environment is both a member's and a git package's", HEADER_LEN + r * ROW + ENV_AT + 40));
+                }
+                if SeenRoot::git(list.text(row, ENV_AT + 32)).is_err() {
+                    return Err(form("a row's git package dir is not a plain path under its repository", HEADER_LEN + r * ROW + ENV_AT + 32));
+                }
+            }
             if row[FLAGS_AT] & !FLAGS != 0 {
                 return Err(form("a row's flags name no fact", HEADER_LEN + r * ROW + FLAGS_AT));
             }
@@ -943,8 +961,14 @@ impl<'b> CrateList<'b> {
             crate_name: self.text(row, ENV_AT),
             package: (flags & ENV_PACKAGE != 0).then(|| (self.text(row, ENV_AT + 8), self.text(row, ENV_AT + 16))),
             bin: (flags & ENV_BIN != 0).then(|| self.text(row, ENV_AT + 24)),
-            // A member's dir was checked a plain path at `open`.
-            seen: if flags & ENV_MEMBER != 0 { SeenRoot::Member { dir: self.text(row, ENV_AT + 32) } } else { SeenRoot::Package },
+            // A member's or git package's dir was checked a plain path at `open`, and not both.
+            seen: if flags & ENV_MEMBER != 0 {
+                SeenRoot::Member { dir: self.text(row, ENV_AT + 32) }
+            } else if flags & ENV_GIT != 0 {
+                SeenRoot::Git { dir: self.text(row, ENV_AT + 32) }
+            } else {
+                SeenRoot::Package
+            },
             read_folder: self.shown_from(r),
             build_script: flags & ENV_BUILD_SCRIPT != 0,
             script: None,

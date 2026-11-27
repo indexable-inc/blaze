@@ -406,6 +406,7 @@ impl<'a> CrateEnv<'a> {
         unknown.extend(self.unknown.iter().copied());
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
+            SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
@@ -462,6 +463,7 @@ impl<'a> CrateEnv<'a> {
         unknown.extend(self.unknown.iter().copied().filter(|name| *name != "OUT_DIR"));
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
+            SeenRoot::Git { dir } => SeenRoot::Git { dir: alloc.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));

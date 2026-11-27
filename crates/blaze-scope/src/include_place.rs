@@ -54,15 +54,15 @@ pub struct LeftPackage<'p> {
 
 /// The folder, in the reader's path space, of the tree a crate whose package folder is
 /// `package` (`/0/crates/x/`) is served in when it sees `seen` (D96): a dependency's tree is
-/// its package (`/package`), a member's the workspace (`/workspace`): its package folder less
-/// its dir (`/0`). `None` when the folder does not end in the member's dir (the texts and the
+/// its package (`/package`), a git dependency's its repository (`/repo`, D230) and a member's
+/// the workspace (`/workspace`): its package folder less its dir (`/0`). `None` when the folder does not end in the member's dir (the texts and the
 /// environment disagree: nothing is guessed). A path a sandbox records from its tree's root
 /// (`crates/y/x.json`) is this folder joined with it: the form [`IncludePlace::path`] has.
 pub fn served_tree<'p>(package: &'p str, seen: SeenRoot<'_>) -> Option<&'p str> {
     let package = package.trim_end_matches('/');
     match seen {
-        SeenRoot::Package | SeenRoot::Member { dir: "" } => Some(package),
-        SeenRoot::Member { dir } => package.strip_suffix(dir)?.strip_suffix('/'),
+        SeenRoot::Package | SeenRoot::Git { dir: "" } | SeenRoot::Member { dir: "" } => Some(package),
+        SeenRoot::Git { dir } | SeenRoot::Member { dir } => package.strip_suffix(dir)?.strip_suffix('/'),
     }
 }
 
@@ -84,6 +84,9 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
     // The folder the path is spelled from and the bound it may not leave.
     let (base, dir, origin) = match seen {
         Some(seen @ SeenRoot::Member { dir }) => (served_tree(package, seen)?, dir, SourceOrigin::Workspace),
+        // A git dependency's tree is its fetched repository (D230), as Cargo's checkout is:
+        // `include!` may leave the package and stays in the repository's bound.
+        Some(seen @ SeenRoot::Git { dir }) => (served_tree(package, seen)?, dir, SourceOrigin::GitCheckout),
         Some(SeenRoot::Package) | None => (package, "", SourceOrigin::Package),
     };
     let target = include_target(ReadRoot { origin, package: dir }, folder, written, alloc).ok()?;

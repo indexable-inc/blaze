@@ -716,12 +716,13 @@ fn an_old_crate_list_is_refused_by_name() {
     // Version 7: each tree row carries its pack kind.
     // Version 8: each row carries its package binaries (`CARGO_BIN_EXE_<name>`).
     // Version 9: the header's sysroot array holds `proc_macro` (5 entries, HEADER_LEN = 64).
-    assert_eq!(VERSION, 9);
+    // Version 10: the `ENV_GIT` flag (a git dependency sees `/repo/<dir>`, D230).
+    assert_eq!(VERSION, 10);
     bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
     let refused = CrateList::open(&bytes).err().expect("a version-2 list is refused");
     assert_eq!(refused, ListError::Version { found: 2 });
     let words = std::format!("{refused}");
-    assert!(words.contains("version 2, not 9"), "{words}");
+    assert!(words.contains("version 2, not 10"), "{words}");
     for old in 1..VERSION {
         bytes[4..6].copy_from_slice(&old.to_le_bytes());
         assert_eq!(CrateList::open(&bytes).err(), Some(ListError::Version { found: old }), "a version-{old} list is refused by name");
