@@ -1808,7 +1808,7 @@
    "date": "2026-11-27",
    "decision": "An error in blaze's own code is propagated, matched by variant, turned into None for named variants only (bstd::error::Absent::absent_if) or given to bstd::error::ignored(err, why), the one sink, which records why/file/line on the profile ring; nothing else drops one (docs/v2/plan/design/errors-must-be-handled.md). Held now by the token lint blaze::discarded_error (rule 49) and a per-crate only-falls ratchet (tools/ratchets/discarded-errors.txt); blaze-cas is the first crate at zero and denies it. The typed form is an opt-in #[blaze::must_handle] mark on error enums, checked first by a typed rule in blaze-typeck, then by linear.md's MIR drop check with a variant test and any move consuming the value.",
    "recommended": "A rule on every Result<T, E> lost: binary_search's and compare_exchange's Err is no error, and it could not be rolled out crate by crate.",
-   "why": "Class 1 of the 2026-11-27 cleanup: ~330 silent discards; a failed stat read as mtime 0 let gc delete a live run's files. Rule 3 (no-fallback) said it in prose only.",
+   "why": "Class 1 of the 2026-11-27 cleanup: ~5,100 silent discards in 137 crates (an rg approximation of the lint's shapes); a failed stat read as mtime 0 let gc delete a live run's files. Rule 3 (no-fallback) said it in prose only.",
    "state": "decided by the owner 2026-11-27 (design approved; checker specified, not built)"
   }
  ]

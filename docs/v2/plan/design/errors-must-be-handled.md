@@ -8,11 +8,12 @@ unbuilt: [crates/blaze-typeck/src/rules/must_handle.rs]
 
 ## What and why
 
-Class 1 of the 2026-11-27 cleanup: an error dropped where nothing says so. About 330 sites in
-blaze's own code wrote `.ok()`, `let _ =`, `unwrap_or_default()`, `unwrap_or_else(|_| ..)`,
+Class 1 of the 2026-11-27 cleanup: an error dropped where nothing says so. Blaze's own code
+wrote `.ok()`, `let _ =`, `unwrap_or_default()`, `unwrap_or_else(|_| ..)`,
 `Err(_) =>` or `if let Ok(..)` with no `else`. One of them, a failed `stat` read as mtime 0, let gc
 delete a live run's files. Rule 3 (no-fallback) says the same thing in prose. This makes it a
-check.
+check. An rg approximation of the lint's shapes, outside test code, counts about 5,100 sites
+in 137 crates; the ratchet's first `write` replaces that with the lint's own count.
 
 An error may be:
 

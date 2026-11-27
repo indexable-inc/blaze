@@ -3,7 +3,7 @@
 //! propagated (`?`, returned), matched by variant, turned into `None` for named variants only
 //! (`bstd::error::Absent::absent_if`), or given to the one sink, `bstd::error::ignored(err,
 //! why)`, which counts it on the profile ring by reason. The token shapes below are the forms
-//! that dropped one ~330 times in blaze's own code.
+//! that dropped one about 5,100 times in blaze's own code (tools/ratchets/discarded-errors.txt).
 //!
 //! A token rule has no types, so it cannot know that a call returns a `Result`. It reports only
 //! shapes whose spelling is a `Result`'s and nothing else's, and says what it misses; the
