@@ -2745,33 +2745,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ciborium"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
-dependencies = [
- "ciborium-io",
- "ciborium-ll",
- "serde",
-]
-
-[[package]]
-name = "ciborium-io"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
-
-[[package]]
-name = "ciborium-ll"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
-dependencies = [
- "ciborium-io",
- "half",
-]
-
-[[package]]
 name = "cid"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3067,15 +3040,6 @@ name = "critical-section"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
-
-[[package]]
-name = "crossbeam-channel"
-version = "0.5.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
-dependencies = [
- "crossbeam-utils",
-]
 
 [[package]]
 name = "crossbeam-deque"
@@ -3747,11 +3711,11 @@ dependencies = [
  "blaze-data",
  "blaze-json",
  "blaze-own",
+ "blaze-sha256",
  "blaze-sim",
  "blaze-text",
  "block2",
  "cef",
- "crossbeam-channel",
  "harness-mach",
  "harness-proto",
  "libc",
@@ -3759,8 +3723,6 @@ dependencies = [
  "objc2-foundation",
  "objc2-io-surface",
  "objc2-metal",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -3773,7 +3735,6 @@ dependencies = [
  "blaze-std",
  "blaze-text",
  "harness-proto",
- "serde_json",
 ]
 
 [[package]]
@@ -3790,8 +3751,6 @@ dependencies = [
  "blaze-text",
  "harness-proto",
  "rusqlite",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -3811,8 +3770,6 @@ dependencies = [
  "blaze-json",
  "blaze-own",
  "blaze-text",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -3827,7 +3784,9 @@ dependencies = [
 name = "harness-native"
 version = "0.0.0"
 dependencies = [
+ "blaze-data",
  "blaze-hash",
+ "blaze-json",
  "blaze-own",
  "blaze-std",
  "blaze-text",
@@ -3967,6 +3926,7 @@ dependencies = [
  "blaze-json",
  "blaze-own",
  "blaze-std",
+ "blaze-text",
  "harness-chat",
  "harness-native-api",
  "harness-native-flecs",
@@ -4262,10 +4222,6 @@ dependencies = [
  "blaze-own",
  "blaze-std",
  "blaze-text",
- "ciborium",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4306,7 +4262,6 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "objc2-video-toolbox",
- "png",
 ]
 
 [[package]]
