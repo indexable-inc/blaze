@@ -847,3 +847,21 @@ fn text_in_and_show_with_match_format() {
         Ok(())
     });
 }
+
+/// An OS string's lossy text is std's `from_utf8_lossy`, over random bytes drawn toward the
+/// edges (continuation bytes, cut characters, surrogates' encodings, overlongs).
+#[test]
+fn os_str_shows_as_std_lossy() {
+    blaze_sim::check(Config::cases(500), |tape: &Tape| {
+        let len = tape.below(24, "len");
+        let mut bytes = StdVec::new();
+        for _ in 0..len {
+            let byte = *tape.one_of(&[b'a', 0x80, 0xbf, 0xc0, 0xc2, 0xe2, 0x82, 0xed, 0xa0, 0xf0, 0x9f, 0xf4, 0xff], "byte");
+            bytes.push(byte);
+        }
+        let os = blaze_own::OsStr::from_bytes(&bytes);
+        let got = text(|o| _ = o.show(os));
+        let want = StdString::from_utf8_lossy(&bytes).into_owned();
+        same("OsStr's Show", &format!("{bytes:?}"), got, want)
+    });
+}

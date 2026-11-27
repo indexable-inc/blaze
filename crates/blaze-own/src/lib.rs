@@ -33,6 +33,7 @@
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/v2/plan/design/drop-with.md`) |
 //! | [`FrameVec`], [`UnmanagedVec`], [`LenIdx`] | branded unmanaged vectors (`16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
+//! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`], [`AVec`] and friends | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
 //!
 //! The cargo feature `std` (off by default; blaze-mem turns it on) adds what only this crate
@@ -137,6 +138,9 @@ pub mod heap4;
 pub mod lists;
 pub mod lz77;
 pub mod make;
+// Text and paths as the host spells them, below bstd: `OsStr`, `HostPath`, `RootedPath`,
+// and `EnvView`, an environment handed down as pairs.
+pub mod os_str;
 pub mod packed;
 pub mod paths;
 // The plant seam shipped code takes a planted bug through (D165): `Planted`, `NoPlant`.
@@ -206,6 +210,7 @@ pub use error::AllocFailure;
 pub use fixed::{FixedString, FixedVec, Full, Inline, Overflow};
 pub use heap4::{Heap4, Heap4Plant};
 pub use make::{CloneIn, DefaultIn, FromIn, FromStrIn, IntoIn, LocalShare, ParseIn, Share};
+pub use os_str::{EnvView, HostPath, NotRooted, NotUtf8, OsStr, RootedPath};
 pub use packed::{Pack, Packed};
 pub use pod::{AnyBitPattern, CastError, CheckedBitPattern, NoUninit, Pod, TransparentWrapper, Zeroable};
 pub use pow2_table::{FixedTable, Pow2Array, Pow2Table, SlackSlice, low_u32, top_bits};
