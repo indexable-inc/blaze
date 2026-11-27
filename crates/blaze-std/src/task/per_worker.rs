@@ -25,8 +25,8 @@
 //! Each slot is padded to its own cache line ([`super::threads::LINE`]).
 
 use alloc::alloc::Global;
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     cell::{Cell, UnsafeCell},
     fmt,
     marker::PhantomData,

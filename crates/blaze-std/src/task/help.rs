@@ -60,8 +60,8 @@
 //! Checked by blaze-check under `cfg(blaze_check)` (the `model_help_*` tests below), over the
 //! real [`drive`], [`take`], [`Depth`] and `Claim`.
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     cell::Cell,
     fmt,
     sync::atomic::{AtomicU64, Ordering},

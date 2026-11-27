@@ -42,10 +42,8 @@
 //! function that allocates for the long term says so by taking a `Heap` (or the [`Alloc`] it
 //! gives) from its caller.
 
-use core::{
-    alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator},
-    ptr::NonNull,
-};
+use core::alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator};
+use core::ptr::NonNull;
 
 pub use blaze_own::{
     Alloc, BBox, BString, BVec, Bump, BumpAlloc, CloneIn, DefaultIn, Erased, FromIn, FromStrIn,
