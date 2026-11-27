@@ -1402,7 +1402,7 @@ impl Uring {
     /// fails it here, naming the file: the asker runs without a pressure source.
     pub(super) fn pressure(&mut self, tag: Tag) -> io::Result<()> {
         use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
-        let path = crate::cgroup::pressure_file();
+        let path = crate::cgroup::pressure_file()?;
         let named = |error: io::Error, doing: &str| {
             // alloc: an error path.
             io::Error::new(error.kind(), format!("{doing} {}: {error}", path.display()))
