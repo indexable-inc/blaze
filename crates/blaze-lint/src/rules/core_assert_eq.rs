@@ -10,7 +10,7 @@
 //! reported: a token rule cannot see what a `use` brought in, so the qualified call is the one
 //! form that says which macro it is. Test code IS read (that is where asserts are).
 //!
-//! Advice by default; a crate on bstd falls by the ratchet (tools/ratchets/spelling.txt) and,
+//! Advice by default; a crate on bstd falls by the ratchet (tools/ratchets/core-assert-eq.txt, scripts/src/bin/spelling.rs) and,
 //! at zero, denies it.
 
 use crate::rules::{Kind, Module, Sink, View};
