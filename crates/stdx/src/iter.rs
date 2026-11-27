@@ -42,30 +42,6 @@ pub trait IterExt: Iterator {
         FormatWith { sep, inner: Cell::new(Some((self, with))) }
     }
 
-    /// The items as an array if there are exactly `N` of them.
-    fn collect_array<const N: usize>(mut self) -> Option<[Self::Item; N]>
-    where
-        Self: Sized,
-    {
-        let slots: [Option<Self::Item>; N] = std::array::from_fn(|_| self.next());
-        if self.next().is_some() || slots.iter().any(Option::is_none) {
-            return None;
-        }
-        Some(slots.map(|slot| slot.expect("every slot was checked to hold an item")))
-    }
-
-    /// The only item, or [`NotOne`] if there are none or more than one.
-    fn exactly_one(mut self) -> Result<Self::Item, NotOne>
-    where
-        Self: Sized,
-    {
-        match (self.next(), self.next()) {
-            (Some(item), None) => Ok(item),
-            (None, _) => Err(NotOne::None),
-            (Some(_), Some(_)) => Err(NotOne::Many),
-        }
-    }
-
     /// Pairs of this iterator's and `other`'s items, then the rest of the longer one.
     fn zip_longest<J: IntoIterator>(self, other: J) -> ZipLongest<Self, J::IntoIter>
     where
@@ -105,13 +81,6 @@ pub trait IterExt: Iterator {
 }
 
 impl<I: Iterator + ?Sized> IterExt for I {}
-
-/// Why [`IterExt::exactly_one`] found no single item.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NotOne {
-    None,
-    Many,
-}
 
 /// [`IterExt::format`].
 pub struct Format<'a, I> {
@@ -253,7 +222,7 @@ impl<I: Iterator> Iterator for MultiPeek<I> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EitherOrBoth, IterExt, NotOne, multipeek};
+    use super::{EitherOrBoth, IterExt, multipeek};
 
     #[test]
     fn adaptors() {
@@ -263,11 +232,6 @@ mod tests {
             format!("{}", [1, 2].iter().format_with("|", |x, f| f(&(x * 10)))),
             "10|20"
         );
-        assert_eq!([1, 2].into_iter().collect_array::<2>(), Some([1, 2]));
-        assert_eq!([1, 2, 3].into_iter().collect_array::<2>(), None);
-        assert_eq!([1].into_iter().collect_array::<2>(), None);
-        assert_eq!([7].into_iter().exactly_one(), Ok(7));
-        assert_eq!([7, 8].into_iter().exactly_one(), Err(NotOne::Many));
         assert_eq!(
             [1, 2].into_iter().zip_longest([3]).collect::<Vec<_>>(),
             [EitherOrBoth::Both(1, 3), EitherOrBoth::Left(2)]

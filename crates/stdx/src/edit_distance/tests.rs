@@ -2,8 +2,8 @@ use blaze_sim::{Config, Tape};
 
 use super::*;
 
-/// rustc's `edit_distance` and `find_best_match_for_name_impl` as `rustc_span` writes them:
-/// the reference the shared implementation is checked against.
+/// rustc's `edit_distance` as `rustc_span` writes it: the reference the shared implementation is
+/// checked against.
 mod rustc {
     use std::{cmp, mem};
 
@@ -55,89 +55,6 @@ mod rustc {
         let distance = prev[b.len()];
         (distance <= limit).then_some(distance)
     }
-
-    pub(super) fn edit_distance_with_substrings(a: &str, b: &str, limit: usize) -> Option<usize> {
-        let n = a.chars().count();
-        let m = b.chars().count();
-        let big_len_diff = (n * 2) < m || (m * 2) < n;
-        let len_diff = m.abs_diff(n);
-        let distance = edit_distance(a, b, limit + len_diff)?;
-        let score = distance - len_diff;
-        let score = if score == 0 && len_diff > 0 && !big_len_diff {
-            1
-        } else if !big_len_diff {
-            score + len_diff.div_ceil(2)
-        } else {
-            score + len_diff
-        };
-        (score <= limit).then_some(score)
-    }
-
-    pub(super) fn find_best_match<'a>(
-        use_substring_score: bool,
-        candidates: &[&'a str],
-        lookup: &str,
-        dist: Option<usize>,
-    ) -> Option<&'a str> {
-        let lookup_uppercase = lookup.to_uppercase();
-        if let Some(found) = candidates.iter().find(|it| it.to_uppercase() == lookup_uppercase) {
-            return Some(*found);
-        }
-        let lookup_len = lookup.chars().count();
-        let mut dist = dist.unwrap_or_else(|| cmp::max(lookup_len, 3) / 3);
-        let mut best = None;
-        let mut next_candidates = Vec::new();
-        for candidate in candidates {
-            let distance = match use_substring_score {
-                true => edit_distance_with_substrings(lookup, candidate, dist),
-                false => edit_distance(lookup, candidate, dist),
-            };
-            match distance {
-                Some(0) => return Some(*candidate),
-                Some(d) => {
-                    if use_substring_score {
-                        if d < dist {
-                            dist = d;
-                            next_candidates.clear();
-                        }
-                        next_candidates.push(*candidate);
-                    } else {
-                        dist = d - 1;
-                    }
-                    best = Some(*candidate);
-                }
-                None => {}
-            }
-        }
-        if next_candidates.len() > 1 {
-            best = find_best_match(false, &next_candidates, lookup, Some(lookup.len()));
-        }
-        if best.is_some() {
-            return best;
-        }
-        let sorted = sort_by_words(lookup);
-        candidates
-            .iter()
-            .fold(None, |found, it| if sort_by_words(it) == sorted { Some(*it) } else { found })
-    }
-
-    fn sort_by_words(name: &str) -> Vec<&str> {
-        let mut words: Vec<&str> = name.split('_').collect();
-        words.sort_unstable();
-        words
-    }
-}
-
-fn best<'a>(candidates: &[&'a str], lookup: &str, dist: Option<usize>) -> Option<&'a str> {
-    find_best_match_for_name(candidates, lookup, dist).copied()
-}
-
-fn best_with_substrings<'a>(
-    candidates: &[&'a str],
-    lookup: &str,
-    dist: Option<usize>,
-) -> Option<&'a str> {
-    find_best_match_for_name_with_substrings(candidates, lookup, dist).copied()
 }
 
 // From `blaze-diagnostics/src/lints/edit_distance.rs`.
@@ -158,47 +75,6 @@ fn distances_are_rustcs() {
     assert_eq!(edit_distance("kitten", "sitting", 3), Some(3));
     assert_eq!(edit_distance("kitten", "sitting", 2), None);
     assert_eq!(edit_distance("a", "abcde", 2), None);
-}
-
-// From `blaze-diagnostics/src/lints/edit_distance.rs`.
-#[test]
-fn the_name_rustc_suggests() {
-    let names = ["unused_variables", "unused_imports", "dead_code"];
-    assert_eq!(best(&names, "unused_variable", None), Some("unused_variables"));
-    assert_eq!(best(&names, "DEAD_CODE", None), Some("dead_code"));
-    assert_eq!(best(&names, "code_dead", None), Some("dead_code"));
-    assert_eq!(best(&names, "nothing_like_it", None), None);
-    let labels = ["'outer"];
-    assert_eq!(best(&labels, "'outr", None), Some("'outer"));
-}
-
-// From `hir-ty-matchck/src/distance.rs`, over names given by a function.
-#[test]
-fn best_match_prefers_case_then_distance_then_words() {
-    struct Named(&'static str);
-    let candidates = [Named("MAGIC_TEST"), Named("FOO_BAR")];
-    let pick =
-        |s: &str| find_best_match_for_name_by(&candidates, |it| it.0, s, None).map(|it| it.0);
-    assert_eq!(pick("magic_test"), Some("MAGIC_TEST"));
-    assert_eq!(pick("MAGIC_TES"), Some("MAGIC_TEST"));
-    assert_eq!(pick("BAR_FOO"), Some("FOO_BAR"));
-    assert_eq!(pick("ZZZ"), None);
-}
-
-// From `blaze-diagnostics/src/lints/edit_distance.rs`.
-#[test]
-fn substrings_score_near() {
-    assert_eq!(edit_distance_with_substrings("cap", "capture", usize::MAX), Some(4));
-    let names = ["force_capture", "capture"];
-    assert_eq!(best_with_substrings(&names, "forced_capture", None), Some("force_capture"));
-}
-
-#[test]
-fn owned_candidates() {
-    let names = vec!["alpha".to_owned(), "beta".to_owned()];
-    assert_eq!(find_best_match_for_name(&names, "alpah", None).map(String::as_str), Some("alpha"));
-    let lookups = ["xx::betta", "betta"];
-    assert_eq!(find_best_match_for_names(&names, &lookups, None).map(String::as_str), Some("beta"));
 }
 
 // From cargo's `test_edit_distance` (`blaze-resolve/src/edit_distance.rs`).
@@ -229,8 +105,8 @@ fn cargo_suggestion() {
     assert_eq!(cargo::closest_msg("tokio-full", names.iter(), |n| n, "feature"), "");
 }
 
-/// Names from a small alphabet (so that near-misses, transpositions and `_`-separated word
-/// reorderings are common), with upper case and a non-ASCII letter to reach both paths.
+/// Names from a small alphabet (so that near-misses and transpositions are common), with upper
+/// case and a non-ASCII letter to reach both paths.
 fn name(tape: &Tape) -> String {
     tape.text_from("abAB_éΣ", 0..=9, "name")
 }
@@ -245,35 +121,6 @@ fn distance_is_rustcs() {
             _ => usize::MAX,
         };
         assert_eq!(edit_distance(&a, &b, limit), rustc::edit_distance(&a, &b, limit));
-    });
-}
-
-#[test]
-fn substring_score_is_rustcs() {
-    blaze_sim::check(Config::DEFAULT, |tape| {
-        let a = name(tape);
-        let b = name(tape);
-        let limit = tape.int_in(0..=5usize, "limit");
-        assert_eq!(
-            edit_distance_with_substrings(&a, &b, limit),
-            rustc::edit_distance_with_substrings(&a, &b, limit)
-        );
-    });
-}
-
-#[test]
-fn best_match_is_rustcs() {
-    blaze_sim::check(Config::DEFAULT, |tape| {
-        let candidates = tape.vec(0..=7, "candidates", name);
-        let lookup = name(tape);
-        let dist = tape.option("dist", |tape| tape.int_in(0..=3usize, "dist"));
-        let use_substring_score = tape.bool("use substring score");
-        let candidates: Vec<&str> = candidates.iter().map(String::as_str).collect();
-        let ours = match use_substring_score {
-            true => best_with_substrings(&candidates, &lookup, dist),
-            false => best(&candidates, &lookup, dist),
-        };
-        assert_eq!(ours, rustc::find_best_match(use_substring_score, &candidates, &lookup, dist));
     });
 }
 

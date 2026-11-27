@@ -1,7 +1,11 @@
-//! rustc's edit distance and its choice of a similar name to suggest
-//! (`compiler/rustc_span/src/edit_distance.rs`, MIT or Apache-2.0), and cargo's case-blind
-//! variant ([`cargo`]). Diagnostics must suggest what rustc and cargo suggest, so every rule,
-//! default and tie-break here is theirs.
+//! rustc's edit distance (`compiler/rustc_span/src/edit_distance.rs`, MIT or Apache-2.0) and
+//! cargo's case-blind variant and suggestion ([`cargo`]). Diagnostics must suggest what cargo
+//! suggests, so every rule, default and tie-break here is theirs.
+//!
+//! Its only callers are the old layer's cargo reader (blaze-manifest's `cargo` feature) and
+//! blaze-resolve, which leave the workspace together (D172), so it goes with them, unconverted.
+//! rustc's own suggestion (`find_best_match_for_name` and the substring score) had no caller and
+//! is deleted.
 
 use std::cmp;
 
@@ -67,149 +71,6 @@ fn distance<T: PartialEq>(a: &[T], b: &[T], limit: usize) -> Option<usize> {
     }
     let distance = rows[prev + b.len()];
     (distance <= limit).then_some(distance)
-}
-
-/// rustc's `edit_distance_with_substrings`: [`edit_distance`] scoring a substring as near, so
-/// that `foo` is closer to `foobar` than to `bar`. `limit + len_diff` saturates where rustc's
-/// would overflow (only for a `limit` near `usize::MAX`, which rustc never passes).
-pub fn edit_distance_with_substrings(a: &str, b: &str, limit: usize) -> Option<usize> {
-    let n = a.chars().count();
-    let m = b.chars().count();
-    let big_len_diff = (n * 2) < m || (m * 2) < n;
-    let len_diff = m.abs_diff(n);
-    let distance = edit_distance(a, b, limit.saturating_add(len_diff))?;
-    let score = distance - len_diff;
-    let score = if score == 0 && len_diff > 0 && !big_len_diff {
-        1
-    } else if !big_len_diff {
-        score + len_diff.div_ceil(2)
-    } else {
-        score + len_diff
-    };
-    (score <= limit).then_some(score)
-}
-
-/// rustc's `find_best_match_for_name`: the candidate equal to `lookup` but for case, else the
-/// nearest within `dist` (a third of `lookup`'s length, at least one, by default; the first of
-/// equally near ones), else one with the same `_`-separated words in another order (the last
-/// such).
-pub fn find_best_match_for_name<'c, S: AsRef<str>>(
-    candidates: &'c [S],
-    lookup: &str,
-    dist: Option<usize>,
-) -> Option<&'c S> {
-    find_best_match_for_name_by(candidates, as_str::<S>, lookup, dist)
-}
-
-/// [`find_best_match_for_name`] over candidates whose name `name` gives.
-pub fn find_best_match_for_name_by<'c, T>(
-    candidates: &'c [T],
-    name: impl Fn(&T) -> &str,
-    lookup: &str,
-    dist: Option<usize>,
-) -> Option<&'c T> {
-    // alloc: the candidates as references, on a suggestion's (error) path.
-    let candidates: Vec<&T> = candidates.iter().collect();
-    find_best_match(false, &candidates, &name, lookup, dist)
-}
-
-/// rustc's `find_best_match_for_name_with_substrings`: [`find_best_match_for_name`] scoring
-/// by [`edit_distance_with_substrings`], the nearest ones then compared by [`edit_distance`].
-pub fn find_best_match_for_name_with_substrings<'c, S: AsRef<str>>(
-    candidates: &'c [S],
-    lookup: &str,
-    dist: Option<usize>,
-) -> Option<&'c S> {
-    // alloc: as in `find_best_match_for_name_by`.
-    let candidates: Vec<&S> = candidates.iter().collect();
-    find_best_match(true, &candidates, &as_str::<S>, lookup, dist)
-}
-
-/// rustc's `find_best_match_for_names`: the best match of any of `lookups`, the one nearest its
-/// lookup (the first of equally near ones).
-pub fn find_best_match_for_names<'c, S: AsRef<str>>(
-    candidates: &'c [S],
-    lookups: &[&str],
-    dist: Option<usize>,
-) -> Option<&'c S> {
-    // alloc: as in `find_best_match_for_name_by`.
-    let candidates: Vec<&S> = candidates.iter().collect();
-    lookups
-        .iter()
-        .filter_map(|&lookup| {
-            Some((lookup, find_best_match(false, &candidates, &as_str::<S>, lookup, dist)?))
-        })
-        .min_by_key(|&(lookup, found)| edit_distance(lookup, as_str(found), usize::MAX))
-        .map(|(_, found)| found)
-}
-
-fn find_best_match<'c, T: ?Sized, F: Fn(&T) -> &str>(
-    use_substring_score: bool,
-    candidates: &[&'c T],
-    name: &F,
-    lookup: &str,
-    dist: Option<usize>,
-) -> Option<&'c T> {
-    if let Some(&found) = candidates.iter().find(|&&it| eq_uppercase(name(it), lookup)) {
-        return Some(found);
-    }
-    let lookup_len = lookup.chars().count();
-    let mut dist = dist.unwrap_or_else(|| cmp::max(lookup_len, 3) / 3);
-    let mut best = None;
-    // alloc: rustc's tie set for the substring score, on a suggestion's (error) path.
-    let mut next_candidates: Vec<&'c T> = Vec::new();
-    for &candidate in candidates {
-        let found = match use_substring_score {
-            true => edit_distance_with_substrings(lookup, name(candidate), dist),
-            false => edit_distance(lookup, name(candidate), dist),
-        };
-        match found {
-            Some(0) => return Some(candidate),
-            Some(d) => {
-                if use_substring_score {
-                    if d < dist {
-                        dist = d;
-                        next_candidates.clear();
-                    }
-                    next_candidates.push(candidate);
-                } else {
-                    dist = d - 1;
-                }
-                best = Some(candidate);
-            }
-            None => {}
-        }
-    }
-    if next_candidates.len() > 1 {
-        best = find_best_match(false, &next_candidates, name, lookup, Some(lookup.len()));
-    }
-    if best.is_some() {
-        return best;
-    }
-    let lookup_words = sort_by_words(lookup);
-    candidates.iter().fold(None, |found, &candidate| {
-        if sort_by_words(name(candidate)) == lookup_words { Some(candidate) } else { found }
-    })
-}
-
-/// `a.to_uppercase() == b.to_uppercase()` without the two strings: `str::to_uppercase` maps each
-/// code point on its own, so comparing the mapped code points is the same test.
-fn eq_uppercase(a: &str, b: &str) -> bool {
-    if a.is_ascii() && b.is_ascii() {
-        return a.eq_ignore_ascii_case(b);
-    }
-    a.chars().flat_map(char::to_uppercase).eq(b.chars().flat_map(char::to_uppercase))
-}
-
-fn as_str<S: AsRef<str>>(it: &S) -> &str {
-    it.as_ref()
-}
-
-fn sort_by_words(name: &str) -> Vec<&str> {
-    // alloc: rustc's word sort, on a suggestion's (error) path.
-    let mut words: Vec<&str> = name.split('_').collect();
-    words.sort_unstable();
-    words
 }
 
 /// cargo's "a ... with a similar name exists" suggestions (`src/util/edit_distance.rs` of cargo
