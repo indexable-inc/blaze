@@ -81,30 +81,38 @@ pub struct NativeExport {
 }
 
 /// Locates `rust-analyzer-proc-macro-srv` in the pinned nightly sysroot (or `rustc --print sysroot`).
+/// The server is chosen once, from one stated fact (rule 3): `BLAZE_PROC_MACRO_SRV` when it is
+/// set (it must name a file), else the pinned toolchain's sysroot. Never another toolchain's
+/// server, and never the sysroot when the variable named a missing file.
 pub fn find_proc_macro_srv() -> Result<PathBuf, NativeBridgeError> {
-    if let Ok(explicit) = std::env::var("BLAZE_PROC_MACRO_SRV") {
+    const PINNED: &str = "+nightly-2026-10-27";
+    if let Some(explicit) = std::env::var_os("BLAZE_PROC_MACRO_SRV") {
         let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Ok(p);
+        return match p.is_file() {
+            true => Ok(p),
+            false => Err(NativeBridgeError::ServerNotFound(format!("BLAZE_PROC_MACRO_SRV names `{}`, which is not a file", p.display()))),
+        };
+    }
+    // FIXME(rule 1): this asks rustc for the pinned sysroot; blaze should know its own pin's path.
+    let out = Command::new("rustc")
+        .args([PINNED, "--print", "sysroot"])
+        .output()
+        .map_err(|e| NativeBridgeError::ServerNotFound(format!("`rustc {PINNED} --print sysroot` did not run: {e}")))?;
+    if !out.status.success() {
+        return Err(NativeBridgeError::ServerNotFound(format!("`rustc {PINNED} --print sysroot` exited with {}", out.status)));
+    }
+    let sysroot = core::str::from_utf8(&out.stdout)
+        .map_err(|_| NativeBridgeError::ServerNotFound(format!("`rustc {PINNED} --print sysroot` printed a path that is not UTF-8")))?
+        .trim();
+    for sub in ["libexec/rust-analyzer-proc-macro-srv", "bin/rust-analyzer-proc-macro-srv"] {
+        let cand = Path::new(sysroot).join(sub);
+        if cand.is_file() {
+            return Ok(cand);
         }
     }
-    // Try pinned toolchain first, then active rustc.
-    for args in [&["+nightly-2026-10-27", "--print", "sysroot"][..], &["--print", "sysroot"][..]] {
-        if let Ok(out) = Command::new("rustc").args(args).output() {
-            if out.status.success() {
-                let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                for sub in ["libexec/rust-analyzer-proc-macro-srv", "bin/rust-analyzer-proc-macro-srv"] {
-                    let cand = Path::new(&sysroot).join(sub);
-                    if cand.is_file() {
-                        return Ok(cand);
-                    }
-                }
-            }
-        }
-    }
-    Err(NativeBridgeError::ServerNotFound(
-        "checked BLAZE_PROC_MACRO_SRV and rustc --print sysroot libexec/rust-analyzer-proc-macro-srv".to_owned(),
-    ))
+    Err(NativeBridgeError::ServerNotFound(format!(
+        "the pinned sysroot `{sysroot}` has no libexec/ or bin/rust-analyzer-proc-macro-srv"
+    )))
 }
 
 /// Escapes a Rust `&str` as a JSON string literal (without surrounding quotes).
@@ -270,7 +278,8 @@ impl NativeServerPool {
     }
 
     /// Borrows a warm server (or spawns one lazily), runs `expand_macro`, and returns it to the pool.
-    /// Automatically respawns once if a server process died unexpectedly.
+    /// A server that failed on I/O or the protocol is dropped and the call's error returned: the
+    /// call is not run a second time on a fresh server (rule 3; the macro may be what killed it).
     #[expect(clippy::too_many_arguments, reason = "mirrors ProcMacros::run_why parameters")]
     pub fn expand_macro<'a>(
         &self,
@@ -299,18 +308,10 @@ impl NativeServerPool {
                 }
                 Ok(produced)
             }
-            Err(NativeBridgeError::Io(_)) | Err(NativeBridgeError::Protocol(_)) => {
-                // Worker may have crashed on a hostile macro; drop dead worker and retry once fresh.
+            Err(e @ (NativeBridgeError::Io(_) | NativeBridgeError::Protocol(_))) => {
+                // The worker may have died on this macro: it is not reused, and the call fails.
                 drop(worker);
-                let mut fresh = NativeProcMacroServer::spawn()?;
-                let res = fresh.expand_macro(dylib_path, macro_name, call, edition, env, current_dir, path_remap, alloc);
-                if res.is_ok() {
-                    let mut guard = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.len() < 32 {
-                        guard.push(fresh);
-                    }
-                }
-                res
+                Err(e)
             }
             Err(e) => {
                 let mut guard = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -652,9 +653,27 @@ fn decode_flat_tree_json_with_origins<'a>(
 
     let mut stream = TokenStream::new_in(alloc);
     let mut origins = OVec::with_capacity_in(token_tree.len(), alloc);
+    // Every reply has its root subtree; a tree without one is malformed, not empty.
     if subtrees.len() < 5 {
-        return Ok((stream, origins));
+        return Err(NativeBridgeError::Protocol(format!("flat tree has no root subtree ({} subtree words)", subtrees.len())));
     }
+    let protocol = |what: &str| NativeBridgeError::Protocol(format!("flat tree: {what}"));
+    // A subtree's delimiter: `0` invisible, `1` paren, `2` brace, `3` bracket.
+    let delim_of = |code: u32| match code {
+        0 => Ok(Delim::Invisible),
+        1 => Ok(Delim::Paren),
+        2 => Ok(Delim::Brace),
+        3 => Ok(Delim::Bracket),
+        other => Err(NativeBridgeError::Protocol(format!("flat tree: subtree delimiter {other} is none of 0..=3"))),
+    };
+    // A subtree's children `start..end` must lie in the token-tree array.
+    let children = |start: u32, end: u32| {
+        let (start, end) = (start as usize, end as usize);
+        match start <= end && end <= token_tree.len() {
+            true => Ok(start..end),
+            false => Err(NativeBridgeError::Protocol(format!("flat tree: children {start}..{end} outside {} token trees", token_tree.len()))),
+        }
+    };
 
     enum Step {
         Tree(usize),
@@ -671,20 +690,14 @@ fn decode_flat_tree_json_with_origins<'a>(
     let mut stack: Vec<Step> = Vec::new();
     let root_open_span = subtrees[0];
     let root_close_span = subtrees[1];
-    let root_delim = match subtrees[2] {
-        1 => Some(Delim::Paren),
-        2 => Some(Delim::Brace),
-        3 => Some(Delim::Bracket),
-        _ => None,
-    };
-    let root_start = subtrees[3] as usize;
-    let root_end = subtrees[4] as usize;
-    if let Some(delim) = root_delim {
-        stream.open(delim, ctx).map_err(|e| stream_err("open", e))?;
+    // The root's invisible delimiter is implicit (not written); any other is a group.
+    let root_delim = delim_of(subtrees[2])?;
+    if !matches!(root_delim, Delim::Invisible) {
+        stream.open(root_delim, ctx).map_err(|e| stream_err("open", e))?;
         origins.push(origin_of_span(root_open_span, input_len, attr_len));
-        stack.push(Step::Close(delim, root_close_span));
+        stack.push(Step::Close(root_delim, root_close_span));
     }
-    for idx in (root_start..root_end.min(token_tree.len())).rev() {
+    for idx in children(subtrees[3], subtrees[4])?.rev() {
         stack.push(Step::Tree(idx));
     }
 
@@ -704,20 +717,14 @@ fn decode_flat_tree_json_with_origins<'a>(
                         if base + 5 > subtrees.len() {
                             return Err(NativeBridgeError::Protocol("subtree index out of range".to_owned()));
                         }
-                        let open_span = subtrees.get(base).copied().unwrap_or(0);
-                        let close_span = subtrees.get(base + 1).copied().unwrap_or(0);
-                        let delim = match subtrees[base + 2] {
-                            1 => Delim::Paren,
-                            2 => Delim::Brace,
-                            3 => Delim::Bracket,
-                            _ => Delim::Invisible,
-                        };
-                        let start = subtrees[base + 3] as usize;
-                        let end = subtrees[base + 4] as usize;
+                        let open_span = subtrees[base];
+                        let close_span = subtrees[base + 1];
+                        let delim = delim_of(subtrees[base + 2])?;
+                        let kids = children(subtrees[base + 3], subtrees[base + 4])?;
                         stream.open(delim, ctx).map_err(|e| stream_err("open", e))?;
                         origins.push(origin_of_span(open_span, input_len, attr_len));
                         stack.push(Step::Close(delim, close_span));
-                        for c in (start..end.min(token_tree.len())).rev() {
+                        for c in kids.rev() {
                             stack.push(Step::Tree(c));
                         }
                     }
@@ -726,20 +733,23 @@ fn decode_flat_tree_json_with_origins<'a>(
                         if base + 4 > literals.len() {
                             return Err(NativeBridgeError::Protocol("literal index out of range".to_owned()));
                         }
-                        let span = literals.get(base).copied().unwrap_or(0);
+                        let span = literals[base];
                         let text_idx = literals[base + 1] as usize;
                         let kind_raw = literals[base + 2];
                         let suffix_idx = literals[base + 3];
                         let body = texts
                             .get(text_idx)
                             .ok_or_else(|| NativeBridgeError::Protocol("literal text out of range".to_owned()))?;
+                        // `u32::MAX`: no suffix. Any other index must name a text.
                         let suffix = if suffix_idx == u32::MAX {
                             ""
                         } else {
-                            texts.get(suffix_idx as usize).map(String::as_str).unwrap_or("")
+                            texts.get(suffix_idx as usize).map(String::as_str).ok_or_else(|| protocol("literal suffix text out of range"))?
                         };
                         let hashes = ((kind_raw >> 8) & 0xff) as u8;
                         let kind = match kind_raw & 0xff {
+                            // rust-analyzer's `LitKind::Err` (a literal the macro made that does not lex).
+                            0 => LitKind::Err,
                             1 => LitKind::Byte,
                             2 => LitKind::Char,
                             3 => LitKind::Integer,
@@ -750,7 +760,7 @@ fn decode_flat_tree_json_with_origins<'a>(
                             8 => LitKind::ByteStrRaw(hashes),
                             9 => LitKind::CStr,
                             10 => LitKind::CStrRaw(hashes),
-                            _ => LitKind::Err,
+                            other => return Err(NativeBridgeError::Protocol(format!("flat tree: literal kind {other} is none of 0..=10"))),
                         };
                         let mut combined = String::with_capacity(body.len() + suffix.len());
                         if matches!(kind, LitKind::Str | LitKind::StrRaw(_))
@@ -782,8 +792,8 @@ fn decode_flat_tree_json_with_origins<'a>(
                         if base + 3 > puncts.len() {
                             return Err(NativeBridgeError::Protocol("punct index out of range".to_owned()));
                         }
-                        let span = puncts.get(base).copied().unwrap_or(0);
-                        let ch = char::from_u32(puncts[base + 1]).unwrap_or('?');
+                        let span = puncts[base];
+                        let ch = char::from_u32(puncts[base + 1]).ok_or_else(|| protocol("punct is not a char"))?;
                         let spacing = if puncts[base + 2] == 1 { Spacing::Joint } else { Spacing::Alone };
                         stream
                             .push(TokenKind::Punct { char: ch, spacing }, "", ctx)
@@ -795,7 +805,7 @@ fn decode_flat_tree_json_with_origins<'a>(
                         if base + 3 > idents.len() {
                             return Err(NativeBridgeError::Protocol("ident index out of range".to_owned()));
                         }
-                        let span = idents.get(base).copied().unwrap_or(0);
+                        let span = idents[base];
                         let text_idx = idents[base + 1] as usize;
                         let is_raw = idents[base + 2] != 0;
                         let name = texts
@@ -831,13 +841,14 @@ fn parse_expand_macro_reply<'a>(
 ) -> Result<Produced<'a>, NativeBridgeError> {
     if let Some(err_pos) = reply.find(r#""Err":"#) {
         let rest = &reply[err_pos + 6..];
-        let msg = if let Some(q) = rest.find('"') {
-            unescape_json_str(rest.as_bytes(), q + 1)
-                .map(|(s, _)| s)
-                .unwrap_or_else(|_| rest.to_owned())
-        } else {
-            rest.to_owned()
-        };
+        // The macro's panic message, as the server wrote it: a reply whose message does not
+        // read is malformed (never the raw reply text in its place).
+        let q = rest
+            .find('"')
+            .ok_or_else(|| NativeBridgeError::Protocol(format!("ExpandMacro error reply has no message: {reply}")))?;
+        let msg = unescape_json_str(rest.as_bytes(), q + 1)
+            .map(|(s, _)| s)
+            .map_err(|_| NativeBridgeError::Protocol(format!("ExpandMacro error reply's message does not read: {reply}")))?;
         let mut text = OVec::new_in(alloc);
         let at = text.len() as u32;
         text.extend_from_slice(msg.as_bytes());
@@ -864,70 +875,6 @@ fn parse_expand_macro_reply<'a>(
         diagnostics: OVec::new_in(alloc),
         text: OVec::new_in(alloc),
     })
-}
-
-/// Scans `.rs` source files under `src_dir` for `#[proc_macro_derive(Name, attributes(a, b, ...))]`
-/// declarations so native `.dylib` proc-macro records carry exact derive helper attribute lists.
-pub fn extract_derive_helpers_from_src(src_dir: &Path) -> HashMap<String, Vec<String>> {
-    let mut helpers: HashMap<String, Vec<String>> = HashMap::new();
-    let mut stack = vec![src_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                let Ok(text) = std::fs::read_to_string(&p) else { continue };
-                let mut at = 0;
-                while let Some(pos) = text[at..].find("proc_macro_derive") {
-                    let abs = at + pos + "proc_macro_derive".len();
-                    let rest = text[abs..].trim_start();
-                    if let Some(after_open) = rest.strip_prefix('(') {
-                        let mut depth = 1usize;
-                        let mut end = 0usize;
-                        for (i, ch) in after_open.char_indices() {
-                            match ch {
-                                '(' => depth += 1,
-                                ')' => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        end = i;
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if end > 0 {
-                            let inner = &after_open[..end];
-                            let mut split = inner.splitn(2, ',');
-                            let derive_name = split.next().unwrap_or("").trim();
-                            if !derive_name.is_empty() {
-                                if let Some(rest_args) = split.next() {
-                                    if let Some(attr_pos) = rest_args.find("attributes") {
-                                        let a_rest = rest_args[attr_pos + "attributes".len()..].trim_start();
-                                        if let Some(a_inner) = a_rest.strip_prefix('(').and_then(|s| s.split(')').next()) {
-                                            let list: Vec<String> = a_inner
-                                                .split(',')
-                                                .map(|s| s.trim().to_owned())
-                                                .filter(|s| !s.is_empty())
-                                                .collect();
-                                            if !list.is_empty() {
-                                                helpers.insert(derive_name.to_owned(), list);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    at = abs;
-                }
-            }
-        }
-    }
-    helpers
 }
 
 impl Drop for NativeProcMacroServer {
@@ -989,7 +936,10 @@ fn parse_list_macros(reply: &str) -> Result<Vec<NativeExport>, NativeBridgeError
                 let kind = match kind_str {
                     "CustomDerive" => ProcKind::Derive,
                     "Attr" => ProcKind::Attr,
-                    _ => ProcKind::FnLike,
+                    "Bang" => ProcKind::FnLike,
+                    other => {
+                        return Err(NativeBridgeError::Protocol(format!("ListMacros: macro `{name}` has kind `{other}`, none of CustomDerive, Attr, Bang")));
+                    }
                 };
                 exports.push(NativeExport { name, kind });
             }
@@ -1200,6 +1150,16 @@ pub struct NativeHostArtifacts {
     pub build_script_bins: Vec<PathBuf>,
 }
 
+/// A directory's entries, or `None` when it does not exist; any other failure (and any entry
+/// that does not read) is the error, never a directory quietly skipped.
+fn entries_if_present(dir: &Path) -> std::io::Result<Option<Vec<std::fs::DirEntry>>> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>().map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn discover_native_artifacts(target_profile_dir: &Path) -> std::io::Result<NativeHostArtifacts> {
     let mut out = NativeHostArtifacts::default();
     let dylib_ext = if cfg!(target_os = "macos") {
@@ -1211,8 +1171,8 @@ pub fn discover_native_artifacts(target_profile_dir: &Path) -> std::io::Result<N
     };
 
     let deps = target_profile_dir.join("deps");
-    if let Ok(entries) = std::fs::read_dir(&deps) {
-        for entry in entries.flatten() {
+    if let Some(entries) = entries_if_present(&deps)? {
+        for entry in entries {
             let p = entry.path();
             if p.extension().and_then(|e| e.to_str()) == Some(dylib_ext) && p.is_file() {
                 out.proc_macro_dylibs.push(p);
@@ -1221,8 +1181,8 @@ pub fn discover_native_artifacts(target_profile_dir: &Path) -> std::io::Result<N
     }
 
     let build = target_profile_dir.join("build");
-    if let Ok(entries) = std::fs::read_dir(&build) {
-        for entry in entries.flatten() {
+    if let Some(entries) = entries_if_present(&build)? {
+        for entry in entries {
             let p = entry.path();
             // Classic Cargo layout: `build/<pkg>-<hash>/build-script-build`
             let classic_bin = p.join("build-script-build");
@@ -1231,11 +1191,15 @@ pub fn discover_native_artifacts(target_profile_dir: &Path) -> std::io::Result<N
             }
             // Nightly 2026 Cargo build-dir layout: `build/<pkg>/<hash>/out/{*.dylib,build_script_build}`
             if p.is_dir() {
-                if let Ok(hashes) = std::fs::read_dir(&p) {
-                    for hash_entry in hashes.flatten() {
+                if let Some(hashes) = entries_if_present(&p)? {
+                    for hash_entry in hashes {
+                        // A file here (classic layout's `build-script-build`) holds no `out`.
+                        if !hash_entry.path().is_dir() {
+                            continue;
+                        }
                         let out_dir = hash_entry.path().join("out");
-                        if let Ok(files) = std::fs::read_dir(&out_dir) {
-                            for file in files.flatten() {
+                        if let Some(files) = entries_if_present(&out_dir)? {
+                            for file in files {
                                 let fp = file.path();
                                 if !fp.is_file() {
                                     continue;
@@ -1481,5 +1445,31 @@ fn main() {
                 }
             }
         }
+    }
+
+    /// A reply the decoder cannot read exactly is a protocol error naming what, never a
+    /// default put in its place (an empty stream, an invisible group, a clamped child range,
+    /// no suffix, `LitKind::Err`, a `?` punct). The control: the same tree with the defect
+    /// removed decodes.
+    #[test]
+    fn a_malformed_flat_tree_is_refused_never_defaulted() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let decode = |json: &str| decode_flat_tree_json(json, Edition::E2024, alloc).map(|s| s.len());
+        let good = r#"{"subtree":[0,0,0,0,1],"literal":[0,0,3,4294967295],"punct":[],"ident":[],"token_tree":[1],"text":["1"]}"#;
+        assert_eq!(decode(good).expect("the control decodes"), 1);
+        for (json, what) in [
+            (r#"{"subtree":[],"literal":[],"punct":[],"ident":[],"token_tree":[],"text":[]}"#, "no root subtree"),
+            (r#"{"subtree":[0,0,7,0,0],"literal":[],"punct":[],"ident":[],"token_tree":[],"text":[]}"#, "delimiter 7"),
+            (r#"{"subtree":[0,0,0,0,2],"literal":[0,0,3,4294967295],"punct":[],"ident":[],"token_tree":[1],"text":["1"]}"#, "children past the array"),
+            (r#"{"subtree":[0,0,0,0,1],"literal":[0,0,3,9],"punct":[],"ident":[],"token_tree":[1],"text":["1"]}"#, "suffix text 9"),
+            (r#"{"subtree":[0,0,0,0,1],"literal":[0,0,77,4294967295],"punct":[],"ident":[],"token_tree":[1],"text":["1"]}"#, "literal kind 77"),
+            (r#"{"subtree":[0,0,0,0,1],"literal":[],"punct":[0,55296,0],"ident":[],"token_tree":[2],"text":[]}"#, "a surrogate punct"),
+        ] {
+            assert!(matches!(decode(json), Err(NativeBridgeError::Protocol(_))), "{what}: {:?}", decode(json));
+        }
+        assert!(matches!(
+            parse_list_macros(r#"{"ListMacros":{"Ok":[["m","Wizard"]]}}"#),
+            Err(NativeBridgeError::Protocol(_))
+        ));
     }
 }

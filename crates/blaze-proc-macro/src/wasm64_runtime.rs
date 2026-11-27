@@ -558,7 +558,9 @@ impl Wasm64Instance {
 
     /// Remaining fuel units in this store.
     pub fn fuel_remaining(&self) -> u64 {
-        self.store.get_fuel().unwrap_or(0)
+        // `get_fuel` fails only on an engine without fuel metering; `Wasm64Engine::new` always
+        // sets `consume_fuel(true)`, so a failure is a bug here, never "no fuel left".
+        self.store.get_fuel().expect("Wasm64Engine meters fuel (consume_fuel(true))")
     }
 
     /// Fuel units consumed so far by this instance.
