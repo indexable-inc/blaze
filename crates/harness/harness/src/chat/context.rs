@@ -14,8 +14,10 @@
 //!   harness with o200k_base ([`note_parts`]): neither agent splits its system prompt. o200k_base is OpenAI's tokenizer
 //!   (GPT-5's); Claude's is not public, so for claude its counts are labelled estimates.
 //!
-//! Pure functions of what the adapters read; no IO.
-use harness_proto::event::{Body, ContextCall, ContextPart, Kind};
+//! Pure functions of what the adapters read; no IO. Every part is built in the allocator handed in.
+use super::ContextPart;
+use crate::proto::{self, Body, H, List};
+use harness_proto::event::{ContextCall, Kind};
 use serde_json::Value;
 
 const O200K: &str = ContextPart::O200K;
@@ -27,23 +29,31 @@ pub fn count(text: &str) -> u64 {
     tiktoken_rs::o200k_base_singleton().encode_ordinary(text).len() as u64
 }
 
-/// The harness note's topics, each a split of the part `of` (claude's `system_prompt`, codex's `note`).
+/// The harness note's topics, each a split of the part `of` (claude's `system_prompt`, codex's `note`), in `a`.
 #[must_use]
-pub fn note_parts(of: &str) -> Vec<ContextPart> {
-    crate::profiles::SYSTEM_NOTE_PARTS
-        .iter()
-        .map(|(topic, text)| ContextPart {
-            id: format!("note.{topic}"),
-            name: format!("{topic}.md"),
+pub fn note_parts(of: &str, a: H) -> List<ContextPart> {
+    let topics = crate::profiles::SYSTEM_NOTE_PARTS;
+    let mut out = List::with_capacity_in(topics.len(), a);
+    for (topic, text) in topics.iter() {
+        out.push(ContextPart {
+            id: proto::text(&format!("note.{topic}"), a),
+            name: proto::text(&format!("{topic}.md"), a),
             tokens: count(text.trim()),
-            of: of.to_owned(),
-            estimate: O200K.to_owned(),
-        })
-        .collect() // alloc: five rows once a turn
+            of: proto::text(of, a),
+            estimate: proto::text(O200K, a),
+        });
+    }
+    out
 }
 
-fn part(id: &str, name: &str, tokens: u64, of: &str, estimate: &str) -> ContextPart {
-    ContextPart { id: id.to_owned(), name: name.to_owned(), tokens, of: of.to_owned(), estimate: estimate.to_owned() }
+fn part(id: &str, name: &str, tokens: u64, of: &str, estimate: &str, a: H) -> ContextPart {
+    ContextPart {
+        id: proto::text(id, a),
+        name: proto::text(name, a),
+        tokens,
+        of: proto::text(of, a),
+        estimate: proto::text(estimate, a),
+    }
 }
 
 /// The parts of claude's `get_context_usage` answer (`detail: "full"`): its used categories in its order, the harness
@@ -55,22 +65,23 @@ fn part(id: &str, name: &str, tokens: u64, of: &str, estimate: &str) -> ContextP
 /// deferred-tool listings that the categories already count among them, so it can pass the messages it is said to be a
 /// part of (a popover read "Reminders 9.2k" under "Messages 1.1k" of a 7.3k context). It is never shown. What the
 /// messages hold past the split's user, assistant, tool call and tool result counts (the reminders a turn carries: the
-/// date, a listing that changed) is the messages less those, `messages.other`, so the rows under it add up to it.
+/// date, a listing that changed) is the messages less those, `messages.other`, so the rows under it add up to it. The
+/// parts are in `a`.
 #[must_use]
-pub fn claude_parts(a: &Value) -> Vec<ContextPart> {
-    let mut out = Vec::new(); // alloc: the popover's rows once a turn
+pub fn claude_parts(answer: &Value, a: H) -> List<ContextPart> {
+    let mut out = List::new_in(a);
     let mut messages = None;
-    for c in a["categories"].as_array().into_iter().flatten().filter(|c| c["kind"] == "used") {
+    for c in answer["categories"].as_array().into_iter().flatten().filter(|c| c["kind"] == "used") {
         let (Some(id), Some(tokens)) = (c["id"].as_str(), c["tokens"].as_u64()) else { continue };
-        out.push(part(id, c["name"].as_str().unwrap_or(id), tokens, "", ""));
+        out.push(part(id, c["name"].as_str().unwrap_or(id), tokens, "", "", a));
         if id == "system_prompt" {
-            out.extend(note_parts("system_prompt"));
+            out.extend(note_parts("system_prompt", a));
         }
         if id == "messages" {
             messages = Some(tokens);
         }
     }
-    let b = &a["messageBreakdown"];
+    let b = &answer["messageBreakdown"];
     let n = |k: &str| b[k].as_u64().unwrap_or(0);
     let split = [
         ("messages.user", "User", n("userMessageTokens")),
@@ -80,13 +91,13 @@ pub fn claude_parts(a: &Value) -> Vec<ContextPart> {
     ];
     let said: u64 = split.iter().map(|s| s.2).sum();
     if messages.is_none() && said > 0 {
-        out.push(part("messages", "Messages", said, "", ""));
+        out.push(part("messages", "Messages", said, "", "", a));
     }
     if messages.is_some() || said > 0 {
-        out.extend(split.iter().filter(|s| s.2 > 0).map(|&(id, name, t)| part(id, name, t, "messages", "")));
+        out.extend(split.iter().filter(|s| s.2 > 0).map(|&(id, name, t)| part(id, name, t, "messages", "", a)));
     }
     if let Some(other) = messages.map(|m| m.saturating_sub(said)).filter(|o| *o > 0) {
-        out.push(part("messages.other", "Reminders and other", other, "messages", ""));
+        out.push(part("messages.other", "Reminders and other", other, "messages", "", a));
     }
     out
 }
@@ -141,7 +152,8 @@ impl Ledger {
         match b {
             Body::Block { kind: Kind::Text, text, .. } => self.assistant += count(text),
             Body::Block { kind: Kind::Thinking, text, .. } => self.thinking += count(text),
-            Body::ToolCall { name, input, .. } => self.calls += count(name) + count(&input.to_string()),
+            // The input's compact JSON text, as the agent sent it (serde_json's, as before the input was blaze-data's).
+            Body::ToolCall { name, input, .. } => self.calls += count(name) + count(&proto::to_json(input).to_string()),
             Body::ToolResult { text, .. } => self.results += count(text),
             _ => {}
         }
@@ -153,10 +165,10 @@ impl Ledger {
     }
 
     /// The parts of a context of `used` tokens (the agent's exact total): the harness note and its topics, the messages
-    /// and their split, then the rest, `rest` naming what it is.
+    /// and their split, then the rest, `rest` naming what it is; in `a`.
     #[must_use]
-    pub fn parts(&self, used: u64, rest: &str) -> Vec<ContextPart> {
-        let topics = note_parts("note");
+    pub fn parts(&self, used: u64, rest: &str, a: H) -> List<ContextPart> {
+        let topics = note_parts("note", a);
         let note: u64 = topics.iter().map(|p| p.tokens).sum();
         let split = [
             ("messages.user", "User", self.user),
@@ -166,14 +178,14 @@ impl Ledger {
             ("messages.tool_results", "Tool results", self.results),
         ];
         let messages: u64 = split.iter().map(|s| s.2).sum();
-        let mut out = Vec::with_capacity(topics.len() + split.len() + 3); // alloc: the popover's rows once a turn
-        out.push(part("note", "Harness note", note, "", O200K));
+        let mut out = List::with_capacity_in(topics.len() + split.len() + 3, a);
+        out.push(part("note", "Harness note", note, "", O200K, a));
         out.extend(topics);
         if messages > 0 {
-            out.push(part("messages", "Messages", messages, "", O200K));
-            out.extend(split.iter().filter(|s| s.2 > 0).map(|&(id, name, t)| part(id, name, t, "messages", O200K)));
+            out.push(part("messages", "Messages", messages, "", O200K, a));
+            out.extend(split.iter().filter(|s| s.2 > 0).map(|&(id, name, t)| part(id, name, t, "messages", O200K, a)));
         }
-        out.push(part("rest", rest, used.saturating_sub(note + messages), "", REST));
+        out.push(part("rest", rest, used.saturating_sub(note + messages), "", REST, a));
         out
     }
 }
@@ -182,6 +194,10 @@ impl Ledger {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn h() -> H {
+        blaze_own::testing::heap().shared()
+    }
 
     /// Claude's answer as 2.1.319 gives it after a turn: no messages category, the split stands for it, the note's topics
     /// under the system prompt, nothing of claude's labelled an estimate.
@@ -197,7 +213,7 @@ mod tests {
             "messageBreakdown": {"toolCallTokens": 0, "toolResultTokens": 0, "attachmentTokens": 33240,
                 "assistantMessageTokens": 11, "userMessageTokens": 11},
         });
-        let p = claude_parts(&a);
+        let p = claude_parts(&a, h());
         let ids: Vec<&str> = p.iter().map(|p| p.id.as_str()).collect();
         let topics = crate::profiles::SYSTEM_NOTE_PARTS.len();
         assert_eq!(ids[0], "system_prompt");
@@ -222,7 +238,7 @@ mod tests {
             "messageBreakdown": {"toolCallTokens": 120, "toolResultTokens": 80, "attachmentTokens": 9200,
                 "assistantMessageTokens": 300, "userMessageTokens": 400},
         });
-        let p = claude_parts(&a);
+        let p = claude_parts(&a, h());
         let under: Vec<(&str, u64)> = p.iter().filter(|p| p.of == "messages").map(|p| (p.id.as_str(), p.tokens)).collect();
         assert_eq!(
             under,
@@ -243,15 +259,16 @@ mod tests {
     fn codex_parts_add_up() {
         let mut l = Ledger::default();
         l.user("count the files in src");
-        l.see(&Body::ToolCall { block: "c".into(), name: "ts".into(), input: json!({"code": "await glob('src/*')"}) });
-        l.see(&Body::ToolResult { block: "c".into(), text: "a.rs\nb.rs\nc.rs".into(), error: false });
-        l.see(&Body::Block { block: "m".into(), kind: Kind::Text, text: "3 files.".into() });
+        let (a, t) = (h(), |s: &str| proto::text(s, h()));
+        l.see(&Body::ToolCall { block: t("c"), name: t("ts"), input: proto::from_json(&json!({"code": "await glob('src/*')"}), a) });
+        l.see(&Body::ToolResult { block: t("c"), text: t("a.rs\nb.rs\nc.rs"), error: false });
+        l.see(&Body::Block { block: t("m"), kind: Kind::Text, text: t("3 files.") });
         let used = 20_000;
-        let p = l.parts(used, "Codex's prompt and tools");
+        let p = l.parts(used, "Codex's prompt and tools", a);
         let whole: u64 = p.iter().filter(|p| p.of.is_empty()).map(|p| p.tokens).sum();
         assert_eq!(whole, used);
         assert_eq!(p.last().map(|p| p.estimate.as_str()), Some(REST));
         l.compacted();
-        assert!(l.parts(used, "rest").iter().all(|p| !p.id.starts_with("messages")));
+        assert!(l.parts(used, "rest", a).iter().all(|p| !p.id.starts_with("messages")));
     }
 }

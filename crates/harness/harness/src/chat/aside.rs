@@ -2,9 +2,10 @@
 //! outside it. The daemon (daemon.rs `aside`) runs the fork as a one-shot agent process through the chat's own adapter
 //! (claude.rs, codex.rs: their events are the conversation's, so nothing about either agent is known here) and folds the
 //! events it reads into the answer with a [`Turn`]; the fork's events go nowhere else, so the chat's log never sees them.
-use harness_proto::event::Body;
+use crate::proto::{self, Body};
 
-/// What an aside's turn came to: the fork's last words (markdown), or why there are none.
+/// What an aside's turn came to: the fork's last words (markdown), or why there are none (std text: what the daemon
+/// replies with).
 pub type Answer = Result<String, String>;
 
 /// The events of an aside's fork, read until its one turn ends: an error it reported on the way is kept, to name why the
@@ -20,10 +21,10 @@ impl Turn {
     pub fn see(&mut self, b: Body) -> Option<Answer> {
         match b {
             Body::Error { text } => {
-                self.error = Some(text);
+                self.error = Some(proto::owned(&text));
                 None
             }
-            Body::TurnEnd { ok: true, text, .. } if !text.trim().is_empty() => Some(Ok(text)),
+            Body::TurnEnd { ok: true, text, .. } if !text.trim().is_empty() => Some(Ok(proto::owned(&text))),
             Body::TurnEnd { ok: true, stop, .. } => Some(Err(format!("its turn ended ({stop}) without a word"))),
             Body::TurnEnd { stop, .. } => Some(Err(self.error.take().unwrap_or_else(|| format!("its turn ended {stop}, saying no more")))),
             _ => None,
@@ -42,7 +43,12 @@ mod tests {
     use super::*;
     use crate::chat::Adapter;
     use crate::chat::codex::Codex;
+    use crate::proto::H;
     use serde_json::{Value, json};
+
+    fn h() -> H {
+        blaze_own::testing::heap().shared()
+    }
 
     /// The lines an adapter wrote, as JSON.
     fn sent(lines: &[String]) -> Vec<Value> {
@@ -63,7 +69,7 @@ mod tests {
         assert_eq!(init[0]["method"], "initialize");
         let mut feed = |a: &mut Codex, line: Value| -> (Vec<Value>, Option<Answer>) {
             let mut got = None;
-            for b in a.events(&line.to_string()) {
+            for b in a.events(&line.to_string(), h()) {
                 got = got.or(turn.see(b));
             }
             (sent(&a.replies()), got)
@@ -92,9 +98,16 @@ mod tests {
     /// word says so rather than answering nothing.
     #[test]
     fn a_failed_or_silent_turn_says_why() {
-        let end = |ok: bool, stop: &str, text: &str| Body::TurnEnd { ok, stop: stop.into(), duration_ms: None, cost_usd: None, usage: Value::Null, text: text.into() };
+        let end = |ok: bool, stop: &str, text: &str| Body::TurnEnd {
+            ok,
+            stop: proto::text(stop, h()),
+            duration_ms: None,
+            cost_usd: None,
+            usage: proto::Value::Null,
+            text: proto::text(text, h()),
+        };
         let mut t = Turn::default();
-        assert_eq!(t.see(Body::Error { text: "rate limited".into() }), None);
+        assert_eq!(t.see(crate::chat::error("rate limited", h())), None);
         assert_eq!(t.see(end(false, "error", "")), Some(Err("rate limited".to_owned())));
         let mut t = Turn::default();
         assert!(t.see(end(false, "interrupted", "")).is_some_and(|a| a.is_err_and(|e| e.contains("interrupted"))));

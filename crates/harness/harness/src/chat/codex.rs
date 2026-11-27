@@ -28,8 +28,9 @@
 //! Codex asks the client too (server requests, each answered at once so a turn never hangs): approvals are approved
 //! (the profile already runs with approval policy never and no sandbox, the TUI's yolo), questions for the user get no
 //! answers, MCP elicitations are declined, and everything else is refused with a JSON-RPC error naming the method.
-use super::context;
-use harness_proto::event::{Body, ContextCall, ContextUse, Kind, ModelChoice, PlanWindow};
+use super::{ContextUse, PlanWindow, context, error, note};
+use crate::proto::{self, Body, H, List, ModelChoice};
+use harness_proto::event::{ContextCall, Kind};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -69,7 +70,7 @@ enum Pending {
     TurnStart,
     Interrupt,
     /// A page of `model/list`, after the models of the pages before it.
-    ModelList(Vec<ModelChoice>),
+    ModelList(List<ModelChoice>),
 }
 
 /// How many pages of `model/list` a session reads before it calls the list whole.
@@ -235,19 +236,19 @@ impl Codex {
         }
     }
 
-    fn answer(&mut self, id: u64, v: &Value) -> Vec<Body> {
+    fn answer(&mut self, id: u64, v: &Value, a: H) -> Vec<Body> {
         let Some(what) = self.pending.remove(&id) else { return vec![] };
         let err = v.get("error").map(|e| e["message"].as_str().map_or_else(|| e.to_string(), str::to_owned));
         match what {
             Pending::Initialize => {
                 if let Some(e) = err {
                     self.dead = true;
-                    return self.refuse_waiting(&format!("codex app-server refused initialize: {e}"));
+                    return self.refuse_waiting(&format!("codex app-server refused initialize: {e}"), a);
                 }
                 self.out.push(json!({"method": "initialized"}).to_string());
                 // A fork answers one question and goes: the chat it forks keeps the models event, so it lists none.
                 if !matches!(self.begin, Begin::Fork(_)) {
-                    let list = self.request("model/list", json!({"includeHidden": false}), Pending::ModelList(Vec::new()));
+                    let list = self.request("model/list", json!({"includeHidden": false}), Pending::ModelList(List::new_in(a)));
                     self.out.push(list);
                 }
                 let mut params = json!({"cwd": self.cwd, "approvalPolicy": "never", "sandbox": "danger-full-access"});
@@ -288,7 +289,7 @@ impl Codex {
                         Begin::Fork(t) => format!("thread/fork of thread {t}"),
                         Begin::New => "thread/start".to_owned(),
                     };
-                    return self.refuse_waiting(&format!("codex app-server refused {what}: {e}"));
+                    return self.refuse_waiting(&format!("codex app-server refused {what}: {e}"), a);
                 }
                 let r = &v["result"];
                 self.thread = r["thread"]["id"].as_str().map(str::to_owned);
@@ -297,18 +298,18 @@ impl Codex {
                 // The v2 ThreadStartResponse, ThreadResumeResponse and ThreadForkResponse all carry `reasoningEffort` (a string, or null
                 // when the model has none): the effort the thread runs with.
                 let effort = r["reasoningEffort"].as_str().filter(|e| !e.is_empty()).map(str::to_owned);
-                self.runs = (model.to_owned(), effort.clone());
+                self.runs = (model.to_owned(), effort);
                 vec![Body::Session {
-                    agent: "codex".to_owned(),
-                    model: model.to_owned(),
-                    session_id: self.thread.clone().filter(|t| !t.is_empty()),
-                    effort,
+                    agent: proto::text("codex", a),
+                    model: proto::text(model, a),
+                    session_id: proto::opt_text(self.thread.as_deref().filter(|t| !t.is_empty()), a),
+                    effort: proto::opt_text(self.runs.1.as_deref(), a),
                 }]
             }
             Pending::TurnStart => {
                 if let Some(e) = err {
-                    let why = vec![Body::Error { text: format!("codex app-server refused turn/start: {e}") }];
-                    return self.turn_over(false, "error", None, why);
+                    let why = vec![error(&format!("codex app-server refused turn/start: {e}"), a)];
+                    return self.turn_over(false, "error", None, why, a);
                 }
                 // The answer names the turn, but Codex refuses to interrupt it ("no active turn") until `turn/started`.
                 // Codex sends no settings update for a turn's own model and effort: that it took the turn with them is
@@ -322,28 +323,28 @@ impl Codex {
                 if self.effort.is_some() {
                     self.runs.1.clone_from(&self.effort);
                 }
-                vec![Body::Session { agent: "codex".to_owned(), model: self.runs.0.clone(), session_id: None, effort: self.runs.1.clone() }]
+                vec![self.session(a)]
             }
             Pending::ModelList(mut got) => {
                 if let Some(e) = err {
-                    return vec![Body::Error { text: format!("codex app-server refused model/list, so its picker offers the models the last codex listed: {e}") }];
+                    return vec![error(&format!("codex app-server refused model/list, so its picker offers the models the last codex listed: {e}"), a)];
                 }
                 let r = &v["result"];
                 got.extend(r["data"].as_array().into_iter().flatten().filter(|m| m["hidden"] != true).map(|m| {
-                    let id = m["model"].as_str().or_else(|| m["id"].as_str()).unwrap_or("").to_owned();
+                    let id = m["model"].as_str().or_else(|| m["id"].as_str()).unwrap_or("");
+                    let efforts: Vec<&str> = m["supportedReasoningEfforts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e["reasoningEffort"].as_str())
+                        .collect();
                     ModelChoice {
-                        model: id.clone(),
-                        id,
-                        name: m["displayName"].as_str().unwrap_or("").to_owned(),
-                        about: m["description"].as_str().unwrap_or("").to_owned(),
-                        efforts: m["supportedReasoningEfforts"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|e| e["reasoningEffort"].as_str())
-                            .map(str::to_owned)
-                            .collect(),
-                        effort: m["defaultReasoningEffort"].as_str().map(str::to_owned),
+                        model: proto::text(id, a),
+                        id: proto::text(id, a),
+                        name: proto::text(m["displayName"].as_str().unwrap_or(""), a),
+                        about: proto::text(m["description"].as_str().unwrap_or(""), a),
+                        efforts: proto::texts(&efforts, a),
+                        effort: proto::opt_text(m["defaultReasoningEffort"].as_str(), a),
                     }
                 }));
                 match r["nextCursor"].as_str() {
@@ -353,22 +354,32 @@ impl Codex {
                         self.out.push(line);
                         vec![]
                     }
-                    Some(_) => vec![Body::Error { text: format!("codex's model/list went past {MODEL_PAGES} pages; its models are left unlisted, so its picker offers the models the last codex listed") }],
+                    Some(_) => vec![error(&format!("codex's model/list went past {MODEL_PAGES} pages; its models are left unlisted, so its picker offers the models the last codex listed"), a)],
                     None => vec![Body::Models { models: got }],
                 }
             }
             Pending::Interrupt => match err {
-                Some(e) => vec![Body::Error { text: format!("codex app-server refused turn/interrupt: {e}") }],
+                Some(e) => vec![error(&format!("codex app-server refused turn/interrupt: {e}"), a)],
                 None => vec![],
             },
         }
     }
 
+    /// The `session` event of what the thread runs with now ([`Codex::runs`]), in `a`.
+    fn session(&self, a: H) -> Body {
+        Body::Session {
+            agent: proto::text("codex", a),
+            model: proto::text(&self.runs.0, a),
+            session_id: None,
+            effort: proto::opt_text(self.runs.1.as_deref(), a),
+        }
+    }
+
     /// The session can't start: every waiting message's turn ends in an error.
-    fn refuse_waiting(&mut self, why: &str) -> Vec<Body> {
-        let mut out = vec![Body::Error { text: why.to_owned() }];
+    fn refuse_waiting(&mut self, why: &str, a: H) -> Vec<Body> {
+        let mut out = vec![error(why, a)];
         for _ in std::mem::take(&mut self.queue) {
-            out.push(turn_end(false, "error", None, Value::Null, String::new()));
+            out.push(turn_end(false, "error", None, &Value::Null, "", a));
         }
         out.push(Body::Busy { busy: false });
         out
@@ -376,21 +387,22 @@ impl Codex {
 
     /// The turn in flight is over: unfinished blocks closed as they stand, then `why` (an interrupt's note, an error),
     /// its `turn_end`, then the next waiting turn.
-    fn turn_over(&mut self, ok: bool, stop: &str, duration_ms: Option<u64>, why: Vec<Body>) -> Vec<Body> {
+    fn turn_over(&mut self, ok: bool, stop: &str, duration_ms: Option<u64>, why: Vec<Body>, a: H) -> Vec<Body> {
         let mut out = Vec::new();
         let mut open: Vec<(String, Open)> = self.open.drain().filter(|(_, o)| o.started).collect();
         open.sort_by_key(|(_, o)| o.seq);
         for (block, o) in open {
-            out.push(Body::Block { block, kind: o.kind, text: o.text });
+            out.push(Body::Block { block: proto::text(&block, a), kind: o.kind, text: proto::text(&o.text, a) });
         }
         out.extend(why);
         // Its parts are the ledger's as of this place in the events (Adapter::events fills them).
         if let Some((used, window, last)) = self.context.take() {
-            out.push(Body::Context(ContextUse { used, window, last: Some(last), parts: Vec::new() }));
+            out.push(Body::Context(ContextUse { used, window, last: Some(last), parts: List::new_in(a) }));
         }
         let usage = usage(&self.total_before, &self.total);
         self.total_before = self.total.clone();
-        out.push(turn_end(ok, stop, duration_ms, usage, std::mem::take(&mut self.last_text)));
+        let text = std::mem::take(&mut self.last_text);
+        out.push(turn_end(ok, stop, duration_ms, &usage, &text, a));
         self.in_turn = false;
         self.turn = None;
         self.interrupt_pending = false;
@@ -407,8 +419,8 @@ impl Codex {
         self.open.insert(block.to_owned(), Open { kind, seq: self.seq, started: false, text: String::new() });
     }
 
-    /// A streaming block's next text, its `block_start` first if it had none.
-    fn more(&mut self, block: &str, kind: Kind, text: &str) -> Vec<Body> {
+    /// A streaming block's next text, its `block_start` first if it had none; in `a`.
+    fn more(&mut self, block: &str, kind: Kind, text: &str, a: H) -> Vec<Body> {
         let seq = &mut self.seq;
         let o = self.open.entry(block.to_owned()).or_insert_with(|| {
             *seq += 1;
@@ -417,14 +429,14 @@ impl Codex {
         let mut out = Vec::new();
         if !o.started {
             o.started = true;
-            out.push(Body::BlockStart { block: block.to_owned(), kind: o.kind });
+            out.push(Body::BlockStart { block: proto::text(block, a), kind: o.kind });
         }
         o.text.push_str(text);
-        out.push(Body::Delta { block: block.to_owned(), text: text.to_owned() });
+        out.push(Body::Delta { block: proto::text(block, a), text: proto::text(text, a) });
         out
     }
 
-    fn item_started(&mut self, item: &Value) -> Vec<Body> {
+    fn item_started(&mut self, item: &Value, a: H) -> Vec<Body> {
         let id = item["id"].as_str().unwrap_or("").to_owned();
         match item["type"].as_str().unwrap_or("") {
             "agentMessage" => {
@@ -437,14 +449,14 @@ impl Codex {
             }
             "contextCompaction" => {
                 self.ledger.compacted();
-                vec![Body::Note { text: "Compacting the context".to_owned() }]
+                vec![note("Compacting the context", a)]
             }
-            _ => self.call(item).into_iter().collect(),
+            _ => self.call(item, a).into_iter().collect(),
         }
     }
 
-    /// A tool-like item's `tool_call` (once).
-    fn call(&mut self, item: &Value) -> Option<Body> {
+    /// A tool-like item's `tool_call` (once), in `a`.
+    fn call(&mut self, item: &Value, a: H) -> Option<Body> {
         let id = item["id"].as_str()?.to_owned();
         let (name, input) = match item["type"].as_str()? {
             "mcpToolCall" => (tool_name(item["server"].as_str().unwrap_or(""), item["tool"].as_str().unwrap_or("")), item["arguments"].clone()),
@@ -457,22 +469,23 @@ impl Codex {
             "webSearch" => ("web_search".to_owned(), json!({"query": item["query"]})),
             _ => return None,
         };
-        if !self.called.insert(id.clone()) {
+        let block = proto::text(&id, a);
+        if !self.called.insert(id) {
             return None;
         }
-        Some(Body::ToolCall { block: id, name, input })
+        Some(Body::ToolCall { block, name: proto::text(&name, a), input: proto::from_json(&input, a) })
     }
 
-    fn item_completed(&mut self, item: &Value) -> Vec<Body> {
+    fn item_completed(&mut self, item: &Value, a: H) -> Vec<Body> {
         let id = item["id"].as_str().unwrap_or("").to_owned();
         let open = self.open.remove(&id);
         match item["type"].as_str().unwrap_or("") {
             "agentMessage" => {
-                let text = item["text"].as_str().unwrap_or("").to_owned();
+                let text = item["text"].as_str().unwrap_or("");
                 if !text.trim().is_empty() {
-                    self.last_text.clone_from(&text);
+                    text.clone_into(&mut self.last_text);
                 }
-                vec![Body::Block { block: id, kind: Kind::Text, text }]
+                vec![Body::Block { block: proto::text(&id, a), kind: Kind::Text, text: proto::text(text, a) }]
             }
             "reasoning" => {
                 let join = |k: &str| {
@@ -483,12 +496,12 @@ impl Codex {
                 if text.trim().is_empty() && !open.is_some_and(|o| o.started) {
                     return vec![];
                 }
-                vec![Body::Block { block: id, kind: Kind::Thinking, text }]
+                vec![Body::Block { block: proto::text(&id, a), kind: Kind::Thinking, text: proto::text(&text, a) }]
             }
             "userMessage" | "contextCompaction" | "plan" | "hookPrompt" => vec![],
             _ => {
-                let mut out: Vec<Body> = self.call(item).into_iter().collect();
-                if let Some(r) = tool_result(&id, item) {
+                let mut out: Vec<Body> = self.call(item, a).into_iter().collect();
+                if let Some(r) = tool_result(&id, item, a) {
                     out.push(r);
                 }
                 out
@@ -496,7 +509,7 @@ impl Codex {
         }
     }
 
-    fn notification(&mut self, method: &str, p: &Value) -> Vec<Body> {
+    fn notification(&mut self, method: &str, p: &Value, a: H) -> Vec<Body> {
         match method {
             "turn/started" => {
                 if let Some(t) = p["turn"]["id"].as_str() {
@@ -504,14 +517,14 @@ impl Codex {
                 }
                 vec![Body::Busy { busy: true }]
             }
-            "item/started" => self.item_started(&p["item"]),
-            "item/completed" => self.item_completed(&p["item"]),
-            "item/agentMessage/delta" => self.more(p["itemId"].as_str().unwrap_or(""), Kind::Text, p["delta"].as_str().unwrap_or("")),
+            "item/started" => self.item_started(&p["item"], a),
+            "item/completed" => self.item_completed(&p["item"], a),
+            "item/agentMessage/delta" => self.more(p["itemId"].as_str().unwrap_or(""), Kind::Text, p["delta"].as_str().unwrap_or(""), a),
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                self.more(p["itemId"].as_str().unwrap_or(""), Kind::Thinking, p["delta"].as_str().unwrap_or(""))
+                self.more(p["itemId"].as_str().unwrap_or(""), Kind::Thinking, p["delta"].as_str().unwrap_or(""), a)
             }
             "item/reasoning/summaryPartAdded" if p["summaryIndex"].as_u64().unwrap_or(0) > 0 => {
-                self.more(p["itemId"].as_str().unwrap_or(""), Kind::Thinking, "\n\n")
+                self.more(p["itemId"].as_str().unwrap_or(""), Kind::Thinking, "\n\n", a)
             }
             "thread/tokenUsage/updated" => {
                 let u = &p["tokenUsage"];
@@ -535,42 +548,42 @@ impl Codex {
                 };
                 let mut why = Vec::new();
                 if status == "interrupted" {
-                    why.push(Body::Note { text: "Interrupted".to_owned() });
+                    why.push(note("Interrupted", a));
                 } else if stop == "error" && !self.error_said {
                     let msg = turn["error"]["message"].as_str().unwrap_or("the turn failed");
-                    why.push(Body::Error { text: msg.to_owned() });
+                    why.push(error(msg, a));
                 }
-                self.turn_over(ok, stop, turn["durationMs"].as_u64(), why)
+                self.turn_over(ok, stop, turn["durationMs"].as_u64(), why, a)
             }
             "error" => {
                 let msg = p["error"]["message"].as_str().unwrap_or("codex reported an error");
                 if p["willRetry"].as_bool().unwrap_or(false) {
-                    vec![Body::Note { text: format!("Retrying: {msg}") }]
+                    vec![note(&format!("Retrying: {msg}"), a)]
                 } else {
                     self.error_said = true;
-                    vec![Body::Error { text: msg.to_owned() }]
+                    vec![error(msg, a)]
                 }
             }
             "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" => {
                 let text = ["message", "summary", "details"].iter().find_map(|k| p[*k].as_str()).map_or_else(|| p.to_string(), str::to_owned);
-                vec![Body::Note { text }]
+                vec![note(&text, a)]
             }
             "thread/settings/updated" if self.thread.as_deref().is_some_and(|t| p["threadId"] == t) => {
                 let t = &p["threadSettings"];
                 self.runs = (t["model"].as_str().unwrap_or("").to_owned(), t["effort"].as_str().filter(|e| !e.is_empty()).map(str::to_owned));
-                vec![Body::Session { agent: "codex".to_owned(), model: self.runs.0.clone(), session_id: None, effort: self.runs.1.clone() }]
+                vec![self.session(a)]
             }
-            "account/rateLimits/updated" => plan(p.get("rateLimits").unwrap_or(p)).into_iter().collect(),
+            "account/rateLimits/updated" => plan(p.get("rateLimits").unwrap_or(p), a).into_iter().collect(),
             "model/rerouted" => {
                 let s = |k: &str| p[k].as_str().unwrap_or("?").to_owned();
-                vec![Body::Note { text: format!("Model rerouted from {} to {}", s("fromModel"), s("toModel")) }]
+                vec![note(&format!("Model rerouted from {} to {}", s("fromModel"), s("toModel")), a)]
             }
             _ => vec![],
         }
     }
 
-    /// Answer a request Codex made, at once.
-    fn server_request(&mut self, id: &Value, method: &str) -> Vec<Body> {
+    /// Answer a request Codex made, at once; what it says of that, in `a`.
+    fn server_request(&mut self, id: &Value, method: &str, a: H) -> Vec<Body> {
         let result = match method {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => Some(json!({"decision": "accept"})),
             "execCommandApproval" | "applyPatchApproval" => Some(json!({"decision": "approved"})),
@@ -578,18 +591,18 @@ impl Codex {
             "mcpServer/elicitation/request" => Some(json!({"action": "decline", "content": null, "_meta": null})),
             _ => None,
         };
-        let (line, note) = match result {
+        let (line, said) = match result {
             Some(r) => (json!({"id": id, "result": r}), None),
             None => (
                 json!({"id": id, "error": {"code": -32601, "message": format!("harness does not answer {method}")}}),
-                Some(Body::Note { text: format!("Refused codex's {method} request (harness does not answer it)") }),
+                Some(note(&format!("Refused codex's {method} request (harness does not answer it)"), a)),
             ),
         };
         self.out.push(line.to_string());
         let declined = matches!(method, "item/tool/requestUserInput" | "mcpServer/elicitation/request");
-        match note {
+        match said {
             Some(n) => vec![n],
-            None if declined => vec![Body::Note { text: format!("Declined codex's {method} request") }],
+            None if declined => vec![note(&format!("Declined codex's {method} request"), a)],
             None => vec![],
         }
     }
@@ -599,8 +612,8 @@ impl Codex {
 /// shorter first. Read defensively: the v2 camelCase names, else the snake_case of codex's core protocol
 /// (`used_percent`, `window_minutes`, `resets_at`); unknown fields are ignored and a missing one leaves its part out.
 /// Codex names no warning threshold, so a window warns from [`PlanWindow::WARN`] of it used, and is limited used up.
-/// None when neither window says how much is used.
-fn plan(s: &Value) -> Option<Body> {
+/// None when neither window says how much is used. In `a`.
+fn plan(s: &Value, a: H) -> Option<Body> {
     let field = |w: &Value, names: &[&str]| names.iter().find_map(|n| w.get(*n).filter(|v| !v.is_null()).cloned());
     let mut windows: Vec<(Option<u64>, PlanWindow)> = ["primary", "secondary"]
         .iter()
@@ -610,12 +623,14 @@ fn plan(s: &Value) -> Option<Body> {
             let mins = field(w, &["windowDurationMins", "windowMinutes", "window_minutes"]).and_then(|v| v.as_u64());
             let resets_at = field(w, &["resetsAt", "resets_at"]).and_then(|v| v.as_u64());
             let name = mins.map_or_else(|| (*k).to_owned(), span_name);
+            let name = proto::text(&name, a);
             Some((mins, PlanWindow { name, used, resets_at, warn: used >= PlanWindow::WARN, limited: used >= 1.0 }))
         })
         .collect();
     windows.sort_by_key(|(mins, _)| mins.unwrap_or(u64::MAX));
-    let windows: Vec<PlanWindow> = windows.into_iter().map(|(_, w)| w).collect();
-    (!windows.is_empty()).then_some(Body::Plan { windows })
+    let mut kept = List::with_capacity_in(windows.len(), a);
+    kept.extend(windows.into_iter().map(|(_, w)| w));
+    (!kept.is_empty()).then_some(Body::Plan { windows: kept })
 }
 
 /// A window of `mins` minutes as the status bar names it: `5h`, `day`, `week`, else in days, hours or minutes.
@@ -634,8 +649,8 @@ fn tool_name(server: &str, tool: &str) -> String {
     if server == "harness" || server.is_empty() { tool.to_owned() } else { format!("{server}.{tool}") }
 }
 
-fn tool_result(block: &str, item: &Value) -> Option<Body> {
-    let texts = |a: &Value| a.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+fn tool_result(block: &str, item: &Value, a: H) -> Option<Body> {
+    let texts = |c: &Value| c.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
     let (text, error) = match item["type"].as_str()? {
         "mcpToolCall" => {
             let failed = item["status"] == "failed" || !item["error"].is_null();
@@ -651,7 +666,7 @@ fn tool_result(block: &str, item: &Value) -> Option<Body> {
         "webSearch" => (String::new(), false),
         _ => return None,
     };
-    Some(Body::ToolResult { block: block.to_owned(), text, error })
+    Some(Body::ToolResult { block: proto::text(block, a), text: proto::text(&text, a), error })
 }
 
 /// A turn's usage in Claude's field names (what the app and the messages rows already read), from the thread's token
@@ -670,9 +685,16 @@ fn usage(before: &Value, after: &Value) -> Value {
     })
 }
 
-/// A turn's end; Codex reports no cost.
-fn turn_end(ok: bool, stop: &str, duration_ms: Option<u64>, usage: Value, text: String) -> Body {
-    Body::TurnEnd { ok, stop: stop.to_owned(), duration_ms, cost_usd: None, usage, text }
+/// A turn's end, in `a`; Codex reports no cost.
+fn turn_end(ok: bool, stop: &str, duration_ms: Option<u64>, usage: &Value, text: &str, a: H) -> Body {
+    Body::TurnEnd {
+        ok,
+        stop: proto::text(stop, a),
+        duration_ms,
+        cost_usd: None,
+        usage: proto::from_json(usage, a),
+        text: proto::text(text, a),
+    }
 }
 
 impl super::Adapter for Codex {
@@ -703,15 +725,15 @@ impl super::Adapter for Codex {
         Ok(Vec::new())
     }
 
-    fn events(&mut self, line: &str) -> Vec<Body> {
+    fn events(&mut self, line: &str, a: H) -> Vec<Body> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
-            return vec![Body::Error { text: format!("codex app-server wrote a line that is not JSON: {line}") }];
+            return vec![error(&format!("codex app-server wrote a line that is not JSON: {line}"), a)];
         };
         let mut out = match (v.get("id"), v["method"].as_str()) {
-            (Some(id), Some(method)) => self.server_request(id, method),
-            (None, Some(method)) => self.notification(method, &v["params"]),
+            (Some(id), Some(method)) => self.server_request(id, method, a),
+            (None, Some(method)) => self.notification(method, &v["params"], a),
             (Some(id), None) => match id.as_u64() {
-                Some(id) => self.answer(id, &v),
+                Some(id) => self.answer(id, &v, a),
                 None => vec![],
             },
             (None, None) => vec![],
@@ -719,7 +741,7 @@ impl super::Adapter for Codex {
         // The ledger sees each event in order, so a `context` event's parts are the messages before it.
         for b in &mut out {
             match b {
-                Body::Context(c) => c.parts = self.ledger.parts(c.used, "Codex's prompt and tools"),
+                Body::Context(c) => c.parts = self.ledger.parts(c.used, "Codex's prompt and tools", a),
                 b => self.ledger.see(b),
             }
         }
@@ -763,6 +785,17 @@ mod tests {
     use super::*;
     use crate::chat::Adapter;
 
+    fn h() -> H {
+        blaze_own::testing::heap().shared()
+    }
+
+    /// The windows of the one `plan` event a line came to, field by field (SharedAlloc has no `PartialEq`, so the events
+    /// do not compare).
+    fn windows(out: &[Body]) -> Vec<(String, f64, Option<u64>, bool, bool)> {
+        let [Body::Plan { windows }] = out else { panic!("not one plan event: {}", out.len()) };
+        windows.iter().map(|w| (w.name.as_str().to_owned(), w.used, w.resets_at, w.warn, w.limited)).collect()
+    }
+
     /// `account/rateLimits/updated` (asked for: not opted out) is the `plan` event: the five-hour window then the weekly
     /// one, `usedPercent` as a share, the weekly one warned past [`PlanWindow::WARN`]; the core protocol's snake_case and
     /// a window with nothing used read too, and a snapshot that says no use is none.
@@ -771,21 +804,13 @@ mod tests {
         assert!(!OPT_OUT.contains(&"account/rateLimits/updated"));
         let line = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitName":null,"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1794253800},"secondary":{"usedPercent":81.5,"windowDurationMins":10080,"resetsAt":1794470400},"credits":{"hasCredits":false,"unlimited":false,"balance":null},"planType":"plus","someFutureField":1}}}"#;
         assert_eq!(
-            Codex::new("/tmp").events(line),
-            vec![Body::Plan {
-                windows: vec![
-                    PlanWindow { name: "5h".into(), used: 0.42, resets_at: Some(1_794_253_800), warn: false, limited: false },
-                    PlanWindow { name: "week".into(), used: 0.815, resets_at: Some(1_794_470_400), warn: true, limited: false },
-                ],
-            }]
+            windows(&Codex::new("/tmp").events(line, h())),
+            [("5h".to_owned(), 0.42, Some(1_794_253_800), false, false), ("week".to_owned(), 0.815, Some(1_794_470_400), true, false)]
         );
         let snake = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"used_percent":100.0,"window_minutes":1440,"resets_at":null},"secondary":null}}}"#;
-        assert_eq!(
-            Codex::new("/tmp").events(snake),
-            vec![Body::Plan { windows: vec![PlanWindow { name: "day".into(), used: 1.0, resets_at: None, warn: true, limited: true }] }]
-        );
+        assert_eq!(windows(&Codex::new("/tmp").events(snake, h())), [("day".to_owned(), 1.0, None, true, true)]);
         let none = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":null,"secondary":null,"planType":"free"}}}"#;
-        assert!(Codex::new("/tmp").events(none).is_empty());
+        assert!(Codex::new("/tmp").events(none, h()).is_empty());
         assert_eq!((span_name(300), span_name(10_080), span_name(4_320), span_name(90)), ("5h".into(), "week".into(), "3d".into(), "90m".into()));
     }
 }
