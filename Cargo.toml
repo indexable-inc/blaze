@@ -994,12 +994,8 @@ rustc_hashes = { version = "0.179.0", package = "ra-ap-rustc_hashes" }
 rustc_index = { version = "0.179.0", package = "ra-ap-rustc_index", default-features = false }
 stacker = "0.1.25"
 syn = "2.0.117"
-synstructure = "0.13.2"
 tar = { version = "0.4.46", default-features = false }
-target-lexicon = "0.13.5"
 tempfile = "3.27.0"
-wasm-encoder = { version = "0.263.0", default-features = false }
-zip = { version = "9.1.3", default-features = false }
 
 # astlog, ix's Datalog over tree-sitter trees (tools/astlog/UPSTREAM), and what only it uses. The
 # grammars are the languages blaze lints: Rust, TOML and Python.
@@ -1008,7 +1004,6 @@ astlog-core = { path = "tools/astlog/core" }
 astlog-engine = { path = "tools/astlog/engine" }
 edit-applier = { path = "tools/astlog/edit-applier" }
 error-chain = { path = "tools/astlog/error-chain" }
-similar = "3.2.1"
 tree-sitter = "0.26.13"
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
