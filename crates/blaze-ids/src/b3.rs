@@ -67,7 +67,7 @@ impl crate::many::Leading for Many {
         inputs: &[&[u8]],
         members: &[u32],
         blocks: usize,
-        cvs: &mut Vec<[u32; 8]>,
+        cvs: &mut blaze_own::Vec<[u32; 8], impl core::alloc::Allocator>,
     ) {
         crate::many::leading_lanes(key, inputs, members, blocks, cvs);
     }
