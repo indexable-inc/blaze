@@ -62,6 +62,12 @@ pub const STARTER_CONFIG: &str = r#"# blaze-shell configuration (~/.config/blaze
 #                          # pane that closes when they exit (default); "inline" keeps them in
 #                          # the scrollback where they were started
 
+# External commands nobody is watching (a stage captured into a pipeline or a variable, or a
+# headless run) are stopped after this many seconds; a command you typed at the prompt runs
+# until it ends or you cancel it:
+# [external]
+# capture_deadline_secs = 600
+
 # Custom command-position abbreviations (expanded inline on Space/Enter):
 # [abbreviations]
 # cl = "claude --dangerously-skip-permissions"
@@ -151,7 +157,21 @@ pub struct UserConfig<'a> {
     /// of anything else, or a non-string). The host refuses to place alternate-screen programs
     /// by a value it could not read and names this one instead.
     pub alt_screen_rejected: Option<AString<'a>>,
+    /// The deadline, in seconds, of an external command nobody is watching: a stage captured
+    /// into a pipeline or a variable, or any run of a headless shell (`[external]
+    /// capture_deadline_secs`, default [`EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT`]). A command
+    /// typed at the prompt has none: the user bounds it by cancelling.
+    pub external_capture_deadline_secs: u64,
+    /// The `[external] capture_deadline_secs` value when it was not a whole number of seconds
+    /// above zero. The host names it and keeps the default.
+    pub external_capture_deadline_rejected: Option<AString<'a>>,
 }
+
+/// Default of [`UserConfig::external_capture_deadline_secs`]: what the shell captures itself
+/// (`ps` takes milliseconds; `git` mostly runs in process) is far below it, and a captured build
+/// or test stage (`blaze test … | lines`) takes minutes, so ten minutes is about twice the
+/// longest expected and still ends a stage that hangs.
+pub const EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT: u64 = 600;
 
 impl<'a> UserConfig<'a> {
     /// Empty config in `alloc`.
@@ -167,6 +187,8 @@ impl<'a> UserConfig<'a> {
             auto_popup: false,
             alt_screen: AltScreenPlacement::Pane,
             alt_screen_rejected: None,
+            external_capture_deadline_secs: EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT,
+            external_capture_deadline_rejected: None,
         }
     }
 
@@ -269,6 +291,31 @@ impl<'a> UserConfig<'a> {
                                         cfg.alt_screen_rejected =
                                             Some(String::from_str_in("<not a string>", alloc));
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+                "external" => {
+                    if let DataValue::Map(m) = v {
+                        for (xk, xv) in m.iter() {
+                            if xk != "capture_deadline_secs" {
+                                continue;
+                            }
+                            let secs = match xv {
+                                DataValue::Int(n) => n.as_u64().filter(|s| *s > 0),
+                                _ => None,
+                            };
+                            match (secs, xv) {
+                                (Some(secs), _) => cfg.external_capture_deadline_secs = secs,
+                                (None, DataValue::Text(t)) => {
+                                    cfg.external_capture_deadline_rejected =
+                                        Some(String::from_str_in(t.as_str(), alloc));
+                                }
+                                (None, _) => {
+                                    cfg.external_capture_deadline_rejected = Some(
+                                        String::from_str_in("<not a whole number above 0>", alloc),
+                                    );
                                 }
                             }
                         }
@@ -606,5 +653,27 @@ cl = "claude --dangerously-skip-permissions"
 
         let cfg = UserConfig::parse_in("[terminal]\nalt_screen = \"tab\"\n", alloc);
         assert_eq!(cfg.alt_screen_rejected.as_ref().map(AString::as_str), Some("tab"));
+    }
+
+    #[test]
+    fn external_capture_deadline_defaults_reads_and_names_a_bad_value() {
+        let alloc = test_alloc();
+        let cfg = UserConfig::parse_in("", alloc);
+        assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
+        assert_eq!(cfg.external_capture_deadline_rejected, None);
+
+        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 90\n", alloc);
+        assert_eq!(cfg.external_capture_deadline_secs, 90);
+        assert_eq!(cfg.external_capture_deadline_rejected, None);
+
+        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 0\n", alloc);
+        assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
+        assert!(cfg.external_capture_deadline_rejected.is_some());
+
+        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = \"5m\"\n", alloc);
+        assert_eq!(
+            cfg.external_capture_deadline_rejected.as_ref().map(AString::as_str),
+            Some("5m")
+        );
     }
 }
