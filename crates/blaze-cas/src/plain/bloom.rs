@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use blaze_core::Mapping;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
+use blaze_int::Int;
 use blaze_keyed::store::ENTRY;
 use blaze_mem::{Kept, Tag as MemTag};
 use blaze_own::{Arc, Share, Vec};
@@ -130,7 +131,8 @@ fn key_hashes(key: &[u8; 32]) -> (u64, u64) {
 #[inline]
 fn block_index(hash: u64, blocks: u32) -> usize {
     let prod = u128::from(hash) * u128::from(blocks);
-    usize::try_from(prod >> 64).unwrap_or(0)
+    // fits: `hash * blocks >> 64` is below `blocks`, a u32.
+    (prod >> 64).narrow_or_stop::<usize>()
 }
 
 /// Number of 64-byte blocks sized for `count` keys at `bits_per_key`.
@@ -139,7 +141,7 @@ pub(crate) fn blocks_for_bits(count: u32, bits_per_key: u64) -> u32 {
         return 0;
     }
     let blocks = u64::from(count).saturating_mul(bits_per_key).div_ceil(512).max(1);
-    u32::try_from(blocks).unwrap_or(BLOCKS_MOST).min(BLOCKS_MOST)
+    blocks.saturate::<u32>().min(BLOCKS_MOST)
 }
 
 /// Number of 64-byte blocks sized for `count` keys.
@@ -160,7 +162,7 @@ pub(crate) fn probe_bytes(body: &[u8], blocks: u32, key: &[u8; 32]) -> bool {
     };
     let mut shift = 0u32;
     for _ in 0..PROBES {
-        let bit = usize::try_from((b >> shift) & 511).unwrap_or(0);
+        let bit = ((b >> shift) & 511).truncate_to::<usize>();
         let Some(&byte) = block.get(bit >> 3) else {
             return true;
         };
@@ -205,7 +207,7 @@ impl BloomBuilder {
     /// Allocates a zeroed filter sized for `count` keys at `bits_per_key`.
     pub(crate) fn with_bits_per_key(count: u32, bits_per_key: u64) -> BloomBuilder {
         let blocks = blocks_for_bits(count, bits_per_key);
-        let byte_len = usize::try_from(blocks).unwrap_or(0).saturating_mul(BLOCK_BYTES);
+        let byte_len = blocks.widen_to::<usize>().saturating_mul(BLOCK_BYTES);
         let mut body = Vec::with_capacity_in(byte_len, BLOOM_ALLOC);
         body.resize(byte_len, 0);
         BloomBuilder { blocks, body }
@@ -224,7 +226,7 @@ impl BloomBuilder {
         };
         let mut shift = 0u32;
         for _ in 0..PROBES {
-            let bit = usize::try_from((b >> shift) & 511).unwrap_or(0);
+            let bit = ((b >> shift) & 511).truncate_to::<usize>();
             if let Some(slot) = block.get_mut(bit >> 3) {
                 *slot |= 1u8 << (bit & 7);
             }
@@ -234,12 +236,12 @@ impl BloomBuilder {
 
     /// Builds a complete framed record directly from a segment's sorted `run` of `ENTRY`-byte rows.
     pub(crate) fn from_run(run: &[u8], digest: &ContentId) -> Vec<u8, Kept> {
-        let count = u32::try_from(run.len() / ENTRY).unwrap_or(u32::MAX);
+        let count = (run.len() / ENTRY).saturate::<u32>();
         let mut builder = BloomBuilder::new(count);
         let mut at = 0usize;
         while let Some(chunk) = run.get(at..at.saturating_add(32)) {
-            if let Ok(key) = <[u8; 32]>::try_from(chunk) {
-                builder.insert(&key);
+            if let Some(key) = chunk.first_chunk::<32>() {
+                builder.insert(key);
             }
             at = at.saturating_add(ENTRY);
         }
@@ -282,9 +284,9 @@ impl BloomBuilder {
         par: &P,
         alloc: A,
     ) -> Vec<u8, Kept> {
-        let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+        let count_u32 = count.saturate::<u32>();
         let blocks = blocks_for_bits(count_u32, bits_per_key);
-        let blocks_usize = usize::try_from(blocks).unwrap_or(0);
+        let blocks_usize = blocks.widen_to::<usize>();
         if count < PAR_BLOOM_MIN_KEYS || par.workers() <= 1 || blocks_usize < 4 {
             let mut builder = BloomBuilder::with_bits_per_key(count_u32, bits_per_key);
             for i in 0..count {
@@ -323,7 +325,8 @@ impl BloomBuilder {
                 if let Some(c) = counts.get_mut(part) {
                     *c = c.saturating_add(1);
                 }
-                tmp.push(HashedKey { bits: b, block: u32::try_from(blk).unwrap_or(0) });
+                // fits: `block_index` is below `blocks`, a u32.
+                tmp.push(HashedKey { bits: b, block: blk.narrow_or_stop::<u32>() });
             }
             let mut starts: Vec<u32, Kept> = Vec::with_capacity_in(num_parts.saturating_add(1), BLOOM_ALLOC);
             let mut cursor: Vec<u32, Kept> = Vec::with_capacity_in(num_parts, BLOOM_ALLOC);
@@ -338,9 +341,9 @@ impl BloomBuilder {
             let mut items: Vec<HashedKey, Kept> = Vec::with_capacity_in(n, BLOOM_ALLOC);
             items.resize(n, HashedKey { bits: 0, block: 0 });
             for hk in tmp.into_iter() {
-                let part = usize::try_from(hk.block).unwrap_or(0) / part_blocks;
+                let part = hk.block.widen_to::<usize>() / part_blocks;
                 if let Some(pos_ref) = cursor.get_mut(part) {
-                    let pos = usize::try_from(*pos_ref).unwrap_or(0);
+                    let pos = (*pos_ref).widen_to::<usize>();
                     *pos_ref = pos_ref.saturating_add(1);
                     if let Some(slot) = items.get_mut(pos) {
                         *slot = hk;
@@ -359,18 +362,18 @@ impl BloomBuilder {
             let part_idx = byte_start / part_bytes;
             let block_lo = part_idx.saturating_mul(part_blocks);
             for stripe in stripes_ref.iter() {
-                let lo = stripe.starts.get(part_idx).copied().map_or(0, |v| usize::try_from(v).unwrap_or(0));
-                let hi = stripe.starts.get(part_idx.saturating_add(1)).copied().map_or(0, |v| usize::try_from(v).unwrap_or(0));
+                let lo = stripe.starts.get(part_idx).copied().map_or(0, |v| v.widen_to::<usize>());
+                let hi = stripe.starts.get(part_idx.saturating_add(1)).copied().map_or(0, |v| v.widen_to::<usize>());
                 if let Some(items) = stripe.items.get(lo..hi) {
                     for hk in items.iter() {
-                        let local_blk = usize::try_from(hk.block).unwrap_or(0).saturating_sub(block_lo);
+                        let local_blk = hk.block.widen_to::<usize>().saturating_sub(block_lo);
                         let base = local_blk.saturating_mul(BLOCK_BYTES);
                         let Some(block) = part_slice.get_mut(base..base.saturating_add(BLOCK_BYTES)) else {
                             continue;
                         };
                         let mut shift = 0u32;
                         for _ in 0..PROBES {
-                            let bit = usize::try_from((hk.bits >> shift) & 511).unwrap_or(0);
+                            let bit = ((hk.bits >> shift) & 511).truncate_to::<usize>();
                             if let Some(slot) = block.get_mut(bit >> 3) {
                                 *slot |= 1u8 << (bit & 7);
                             }
@@ -442,21 +445,21 @@ fn parse_header(bytes: &[u8], at: usize) -> Option<ParsedHeader> {
     if head.get(0..4)? != MAGIC {
         return None;
     }
-    let version = u32::from_le_bytes(<[u8; 4]>::try_from(head.get(4..8)?).ok()?);
+    let version = u32::from_le_bytes(*head.get(4..8)?.first_chunk::<4>()?);
     if version != VERSION {
         return None;
     }
-    let blocks = u32::from_le_bytes(<[u8; 4]>::try_from(head.get(40..44)?).ok()?);
+    let blocks = u32::from_le_bytes(*head.get(40..44)?.first_chunk::<4>()?);
     if blocks > BLOCKS_MOST {
         return None;
     }
-    let body_len = usize::try_from(blocks).ok()?.checked_mul(BLOCK_BYTES)?;
+    let body_len = blocks.widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
     let record_len = RECORD_HEADER.checked_add(body_len)?;
     if at.checked_add(record_len)? > bytes.len() {
         return None;
     }
-    let digest = <[u8; 32]>::try_from(head.get(8..40)?).ok()?;
-    let crc = u32::from_le_bytes(<[u8; 4]>::try_from(head.get(44..48)?).ok()?);
+    let digest = *head.get(8..40)?.first_chunk::<32>()?;
+    let crc = u32::from_le_bytes(*head.get(44..48)?.first_chunk::<4>()?);
     Some(ParsedHeader { digest: ContentId(digest), blocks, crc, record_len })
 }
 
@@ -519,7 +522,7 @@ impl BloomRef {
                 let Some(shared) = shared else {
                     return true;
                 };
-                let Some(body_len) = usize::try_from(*blocks).ok().and_then(|b| b.checked_mul(BLOCK_BYTES)) else {
+                let Some(body_len) = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES) else {
                     return true;
                 };
                 let Some(end) = offset.checked_add(RECORD_HEADER).and_then(|it| it.checked_add(body_len)) else {
@@ -528,7 +531,7 @@ impl BloomRef {
                 let Some(record) = shared.map.bytes().get(*offset..end) else {
                     return true;
                 };
-                let Some(slot_state) = usize::try_from(*state_idx).ok().and_then(|i| shared.states.get(i)) else {
+                let Some(slot_state) = shared.states.get((*state_idx).widen_to::<usize>()) else {
                     return true;
                 };
                 let state = slot_state.load(Ordering::Relaxed);
@@ -583,7 +586,7 @@ impl BloomIndex {
 
     /// Attaches a mapped `bloom` file read at open time. Indexing happens in [`Self::index_manifest`].
     pub(crate) fn set_mapping(&mut self, map: Mapping) {
-        self.mapped_bytes = u64::try_from(map.bytes().len()).unwrap_or(u64::MAX);
+        self.mapped_bytes = map.bytes().len().widen_to::<u64>();
         self.mapping = Some(map);
     }
 
@@ -593,7 +596,7 @@ impl BloomIndex {
     pub(crate) fn corrupt(&self) -> u32 {
         let Some(states) = self.states.as_ref() else { return 0 };
         let marked = states.iter().filter(|state| state.load(Ordering::Relaxed) == STATE_CORRUPT).count();
-        u32::try_from(marked).unwrap_or(u32::MAX)
+        marked.saturate::<u32>()
     }
 
     /// Returns a shared handle to the mapped `bloom` file and verification states for `Snapshot`.
@@ -622,7 +625,7 @@ impl BloomIndex {
                 self.entries.reserve(expected);
             }
         }
-        let mut by_seg_id: Option<Map<u64, usize, BuildKeyHasher, Kept>> = if segments.len() > 16 {
+        let by_seg_id: Option<Map<u64, usize, BuildKeyHasher, Kept>> = if segments.len() > 16 {
             let mut m = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: Some(segments.len()) });
             for (i, seg) in segments.iter().enumerate() {
                 m.insert(seg.id, i);
@@ -631,7 +634,7 @@ impl BloomIndex {
         } else {
             None
         };
-        let mut root_digests: Option<Map<u64, ContentId, BuildKeyHasher, Kept>> = if !roots.is_empty() {
+        let root_digests: Option<Map<u64, ContentId, BuildKeyHasher, Kept>> = if !roots.is_empty() {
             let mut m = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: Some(roots.len()) });
             for root in roots {
                 let d = root_bloom_digest(&root.key);
@@ -662,7 +665,7 @@ impl BloomIndex {
             let root_matched = !seg_matched
                 && root_digests.as_ref().is_some_and(|m| m.get(&id).is_some_and(|d| *d == hdr.digest));
             if seg_matched || root_matched {
-                let state_idx = u32::try_from(states.len()).unwrap_or(u32::MAX);
+                let state_idx = states.len().saturate::<u32>();
                 if state_idx != u32::MAX {
                     states.push(AtomicU8::new(STATE_UNVERIFIED));
                     self.entries.insert(
@@ -679,8 +682,8 @@ impl BloomIndex {
             }
             at = at.saturating_add(hdr.record_len);
         }
-        let _ = by_seg_id.take();
-        let _ = root_digests.take();
+        drop(by_seg_id);
+        drop(root_digests);
         self.states = Some(Arc::new_in(states, BLOOM_ALLOC));
     }
 
@@ -743,10 +746,10 @@ impl BloomIndex {
                 let Some(map) = self.mapping.as_ref() else {
                     return true;
                 };
-                let Some(slot_state) = self.states.as_ref().and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i))) else {
+                let Some(slot_state) = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>())) else {
                     return true;
                 };
-                let Some(body_len) = usize::try_from(*blocks).ok().and_then(|b| b.checked_mul(BLOCK_BYTES)) else {
+                let Some(body_len) = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES) else {
                     return true;
                 };
                 let Some(end) = offset.checked_add(RECORD_HEADER).and_then(|it| it.checked_add(body_len)) else {
@@ -796,7 +799,7 @@ impl BloomIndex {
                 if *digest != seg.digest {
                     return None;
                 }
-                let slot_state = self.states.as_ref().and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i)))?;
+                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
                 if !trust_corrupt && slot_state.load(Ordering::Relaxed) == STATE_CORRUPT {
                     return None;
                 }
@@ -828,8 +831,8 @@ impl BloomIndex {
                     return None;
                 }
                 let map = self.mapping.as_ref()?;
-                let slot_state = self.states.as_ref().and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i)))?;
-                let body_len = usize::try_from(*blocks).ok()?.checked_mul(BLOCK_BYTES)?;
+                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
+                let body_len = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
                 let end = offset.checked_add(RECORD_HEADER)?.checked_add(body_len)?;
                 let record = map.bytes().get(*offset..end)?;
                 let state = slot_state.load(Ordering::Relaxed);
@@ -869,8 +872,8 @@ impl BloomIndex {
                     return None;
                 }
                 let map = self.mapping.as_ref()?;
-                let slot_state = self.states.as_ref().and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i)))?;
-                let body_len = usize::try_from(*blocks).ok()?.checked_mul(BLOCK_BYTES)?;
+                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
+                let body_len = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
                 let end = offset.checked_add(RECORD_HEADER)?.checked_add(body_len)?;
                 let record = map.bytes().get(*offset..end)?;
                 let state = slot_state.load(Ordering::Relaxed);
@@ -918,7 +921,7 @@ impl BloomIndex {
                     && self
                         .states
                         .as_ref()
-                        .and_then(|s| usize::try_from(*state_idx).ok().and_then(|i| s.get(i)))
+                        .and_then(|s| s.get((*state_idx).widen_to::<usize>()))
                         .is_some_and(|st| st.load(Ordering::Relaxed) != STATE_CORRUPT)
             }
             BloomSlot::Owned { digest, .. } => digest == want,
