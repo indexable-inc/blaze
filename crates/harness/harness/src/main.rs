@@ -108,7 +108,8 @@ async fn main() -> Result<()> {
             Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => client::run(Some((kind.to_string(), args[2..].to_vec()))).await,
             _ => client::run(None).await,
         },
-        Some("daemon") => daemon::run().await,
+        // The program's entry: the one place that names the process heap.
+        Some("daemon") => daemon::run(blaze_own::Heap::process()).await,
         Some("ls") => {
             let all = args.get(1).is_some_and(|a| a == "--all" || a == "-a");
             let sessions = client::Ctl::connect().await?.list(all, false).await?;

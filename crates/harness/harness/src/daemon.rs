@@ -1,6 +1,7 @@
-//! harnessd: owns every agent PTY, mirrors each into a libghostty terminal (harness-vt) (so a re-attaching client or
+//! harnessd: owns every agent PTY, mirrors each into a blaze-vt terminal (harness-vt) (so a re-attaching client or
 //! the web view can redraw the current screen), records the parent/child tree, and serves the
-//! socket API plus the web UI. Survives client exit like a tmux server.
+//! socket API plus the web UI. Survives client exit like a tmux server. A driver (tokio, portable-pty, std fs and
+//! threads); the terminal and query filter it runs are cores (harness-vt, [`crate::queries`]).
 use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
@@ -30,6 +31,60 @@ pub fn changed() {
 /// A session is busy while its program wrote output in the last this many milliseconds.
 const BUSY_MS: u64 = 1500;
 
+/// Rows of history a PTY session's terminal keeps.
+const SCROLLBACK_ROWS: usize = 10_000;
+
+/// A fresh terminal in `heap` with the builtin theme (a [`Look`] puts the user's on before the first query).
+fn new_term(cols: u16, rows: u16, scrollback: usize, heap: &'static blaze_own::Heap) -> Result<harness_vt::Term> {
+    let theme = harness_ghostty_config::builtin();
+    let opts = harness_vt::TermOpts { cols, rows, scrollback, theme: &theme, dark: true };
+    harness_vt::Term::new(opts, heap.shared()).map_err(|e| anyhow!("{}", blaze_text::Shown(&e)))
+}
+
+/// The user's Ghostty theme and the system appearance, which a session's terminal answers colour queries (OSC
+/// 4/10/11/12, `CSI ? 996 n`) from. One per PTY reader thread, made on it: its `Live` holds a thread-bound `Alloc`.
+/// It re-reads the config files when one changes ([`harness_ghostty_config::Cadence::CONFIG`]) and asks the
+/// appearance at most every [`harness_ghostty_config::Cadence::APPEARANCE`].
+struct Look {
+    live: harness_ghostty_config::Live<'static>,
+    appearance: harness_ghostty_config::Appearance,
+    /// What the terminal was last given.
+    given: Option<(bool, harness_ghostty_config::Theme)>,
+}
+
+impl Look {
+    fn new(heap: &'static blaze_own::Heap) -> Result<Look> {
+        let live = harness_ghostty_config::Live::new(heap.alloc()).map_err(|e| anyhow!("{}", blaze_text::Shown(&e)))?;
+        Ok(Look { live, appearance: harness_ghostty_config::Appearance::from_env(), given: None })
+    }
+
+    /// Gives `term` the current theme and appearance when either changed since the last call. A config or appearance
+    /// that cannot be read is said on stderr, naming why, and the terminal keeps what it was last given.
+    fn apply(&mut self, term: &mut harness_vt::Term, now_ns: u64) {
+        if let Err(e) = self.live.poll(now_ns) {
+            eprintln!("harnessd: re-reading the Ghostty config: {}", blaze_text::Shown(&e));
+        }
+        let dark = match self.appearance.dark(now_ns) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("harnessd: {}", blaze_text::Shown(&e));
+                return;
+            }
+        };
+        let now = (dark, self.live.config().theme(dark));
+        if self.given != Some(now) {
+            term.set_theme(&now.1);
+            term.set_dark(dark);
+            self.given = Some(now);
+        }
+    }
+}
+
+/// Nanoseconds since the Unix epoch: the `now` the cores take.
+fn now_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
 #[derive(Clone, Debug)]
 pub enum Ev {
     /// A terminal session's output.
@@ -53,6 +108,8 @@ pub struct Session {
     /// The agent process (for `signal`); a chat's changes when it is resumed, and is None while its agent is not running.
     pid: Mutex<Option<u32>>,
     pub term: Mutex<harness_vt::Term>,
+    /// The process heap the daemon was handed at its entry: what the terminal's reads are made in.
+    heap: &'static blaze_own::Heap,
     /// The PTY's input, or a chat child's stdin.
     writer: Mutex<Box<dyn Write + Send>>,
     /// None for a chat session (no PTY).
@@ -122,16 +179,17 @@ impl Session {
     fn chat(
         id: u64, kind: &str, name: Option<String>, label: Option<String>, parent: Option<u64>, cwd: String, argv: Vec<String>,
         created_ms: u64, chat: Arc<chat::Chat>, ended: Option<(&'static str, u64)>, exit: Option<i32>,
-    ) -> Self {
+        heap: &'static blaze_own::Heap,
+    ) -> Result<Self> {
         let (tx, _) = broadcast::channel(16384);
-        Self {
+        Ok(Self {
             id, kind: kind.into(), name, label: Mutex::new(label), parent, cwd, argv, created_ms, pid: Mutex::new(None),
-            term: Mutex::new(harness_vt::Term::new(80, 24, 0)),
+            term: Mutex::new(new_term(80, 24, 0, heap)?), heap,
             writer: Mutex::new(Box::new(NoAgent)), master: Mutex::new(None), killer: Mutex::new(Box::new(NoAgent)),
             tx, exit: Mutex::new(exit), ended: Mutex::new(ended), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(chat.busy.load(Ordering::Relaxed)), chat: Some(chat),
             resuming: Mutex::new(()),
-        }
+        })
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -158,17 +216,26 @@ impl Session {
 
     /// Escape codes that redraw the current screen on a fresh terminal, plus a receiver for
     /// everything after it. Taken under the emulator lock so nothing is lost or doubled.
-    pub fn snapshot_and_subscribe(&self) -> (Vec<u8>, broadcast::Receiver<Ev>) {
-        let mut term = self.term.lock();
+    pub fn snapshot_and_subscribe(&self) -> Result<(Vec<u8>, broadcast::Receiver<Ev>)> {
+        let term = self.term.lock();
         let rx = self.tx.subscribe();
-        (term.vt_snapshot(), rx)
+        // The snapshot goes out on the socket as std bytes: the driver's edge (harness-proto's frames are std).
+        let snap = term
+            .vt_snapshot_in(self.heap.alloc())
+            .map_err(|e| anyhow!("session {}: the attach snapshot: {}", self.id, blaze_text::Shown(&e)))?;
+        Ok((snap.as_slice().to_vec(), rx))
     }
 
     pub fn screen_text(&self) -> String {
         if let Some(c) = &self.chat {
             return c.screen();
         }
-        self.term.lock().text()
+        let term = self.term.lock();
+        match term.text_in(self.heap.alloc()) {
+            Ok(t) => t.as_str().to_owned(),
+            // The screen is a reply's field: the reason in its place, so the asker sees why.
+            Err(e) => format!("harnessd: the screen could not be read: {}", blaze_text::Shown(&e)),
+        }
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -179,7 +246,7 @@ impl Session {
         let (cols, rows) = self.size();
         let title = match &self.chat {
             Some(c) => c.title(),
-            None => self.term.lock().title(),
+            None => String::from_utf8_lossy(self.term.lock().title_bytes()).into_owned(),
         };
         let ended = *self.ended.lock();
         SessionInfo {
@@ -285,6 +352,8 @@ impl Session {
 }
 
 pub struct Daemon {
+    /// The process heap, handed down from the program's entry ([`run`]).
+    heap: &'static blaze_own::Heap,
     pub sessions: Mutex<BTreeMap<u64, Arc<Session>>>,
     next: AtomicU64,
     pub last: Mutex<Option<u64>>,
@@ -305,12 +374,12 @@ impl Daemon {
         if row.mode != "chat" {
             anyhow::bail!("no session {id}: it ended before this daemon started, and only a chat can be opened again");
         }
-        let s = Arc::new(Self::restore_chat(id, &row)?);
+        let s = Arc::new(Self::restore_chat(id, &row, self.heap)?);
         Ok(self.sessions.lock().entry(id).or_insert(s).clone())
     }
 
     /// A past chat (`row` its index row) as a session: its conversation folded back from its log.
-    fn restore_chat(id: u64, row: &SessionInfo) -> Result<Session> {
+    fn restore_chat(id: u64, row: &SessionInfo, heap: &'static blaze_own::Heap) -> Result<Session> {
         let oid = format!("s{id}");
         let dir = db::object_dir(&oid);
         let c = chat::Chat::open(&oid, &dir, Box::new(chat::NoAdapter))
@@ -321,10 +390,11 @@ impl Daemon {
             _ => "lost",
         };
         let ended = row.ended_ms.or(row.created_ms).unwrap_or(0);
-        Ok(Session::chat(
+        Session::chat(
             id, &row.kind, row.name.clone(), row.label.clone(), row.parent, row.cwd.clone().unwrap_or_else(|| "/".to_owned()),
             row.argv.clone(), row.created_ms.unwrap_or(0), Arc::new(c), Some((status, ended)), row.exit.map(|c| c as i32),
-        ))
+            heap,
+        )
     }
 
     pub fn list(&self) -> Vec<SessionInfo> {
@@ -423,7 +493,8 @@ impl Daemon {
         });
         let session = Arc::new(Session {
             id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(pid),
-            term: Mutex::new(harness_vt::Term::new(if cols == 0 { 80 } else { cols }, if rows == 0 { 24 } else { rows }, 10_000)),
+            term: Mutex::new(new_term(if cols == 0 { 80 } else { cols }, if rows == 0 { 24 } else { rows }, SCROLLBACK_ROWS, self.heap)?),
+            heap: self.heap,
             writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)), killer: Mutex::new(killer),
             tx, exit: Mutex::new(None), ended: Mutex::new(None), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(false), chat: None, resuming: Mutex::new(()),
@@ -432,7 +503,17 @@ impl Daemon {
         changed();
 
         let s = session.clone();
+        let heap = self.heap;
         std::thread::Builder::new().name(format!("pty-read-{id}")).spawn(move || {
+            // Made here: the `Look` and the chunk allocator are this thread's (an `Alloc` is not `Send`).
+            let alloc = heap.alloc();
+            let mut look = match Look::new(heap) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("session {id}: the Ghostty config: {e:#}; the PTY is not read");
+                    return;
+                }
+            };
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let n = match reader.read(&mut buf) {
@@ -447,12 +528,19 @@ impl Daemon {
                 let osc = buf[..n].windows(2).any(|w| w == b"\x1b]");
                 let (f, retitled) = {
                     let mut term = s.term.lock();
-                    let before = osc.then(|| term.title());
-                    let f = queries::filter(&buf[..n], &mut term);
+                    let before = osc.then(|| term.title_bytes().to_vec());
+                    look.apply(&mut term, now_ns());
+                    let f = match queries::filter(&buf[..n], &mut term, alloc) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            eprintln!("session {id}: the PTY's output could not be held: {e:?}; the PTY is not read further");
+                            break;
+                        }
+                    };
                     if !f.out.is_empty() {
-                        let _ = s.tx.send(Ev::Data(Bytes::from(f.out.clone())));
+                        let _ = s.tx.send(Ev::Data(Bytes::copy_from_slice(&f.out)));
                     }
-                    let retitled = before.is_some_and(|b| b != term.title());
+                    let retitled = before.is_some_and(|b| b.as_slice() != term.title_bytes());
                     (f, retitled)
                 };
                 s.wrote();
@@ -502,7 +590,7 @@ impl Daemon {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "chat",
         });
         let c = Arc::new(chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter))?);
-        let session = Arc::new(Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, c, None, None));
+        let session = Arc::new(Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, c, None, None, self.heap)?);
         if let (Some((model, effort)), Some(c)) = (codex_choice, &session.chat) {
             c.record(Body::Choice { model, effort }, &session.tx);
         }
@@ -965,7 +1053,8 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     }
 }
 
-pub async fn run() -> Result<()> {
+/// The daemon, every buffer the cores fill made in `heap` (the process heap `main` was handed).
+pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     // Every agent's MCP server is the kernel: without it no spawn can work, so say where it was looked for now.
     let kernel = paths::root().context("harnessd refuses to start")?;
     eprintln!("harnessd kernel {}", kernel.display());
@@ -991,7 +1080,7 @@ pub async fn run() -> Result<()> {
         chat::backfill_titles();
     });
     std::thread::spawn(messages::poll);
-    let d = Arc::new(Daemon { sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(next), last: Mutex::new(None) });
+    let d = Arc::new(Daemon { heap, sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(next), last: Mutex::new(None) });
     // What no event marks: a session going quiet (busy after BUSY_MS without output), and a live run's pipeline stages
     // starting and ending (their tee helpers write the stage files, not this process): looked at in memory here, and
     // `watch` clients told only when something did change (stages: while a run is live).
@@ -1216,7 +1305,7 @@ async fn ui_listen(repl: String, mut r: tokio::net::unix::OwnedReadHalf, mut w: 
 
 async fn attach(s: Arc<Session>, mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::OwnedWriteHalf) -> Result<()> {
     s.attached.fetch_add(1, Ordering::Relaxed);
-    let (snap, mut rx) = s.snapshot_and_subscribe();
+    let (snap, mut rx) = s.snapshot_and_subscribe()?;
     let exited = *s.exit.lock();
     let mut out = {
         let s = s.clone();
@@ -1235,7 +1324,7 @@ async fn attach(s: Arc<Session>, mut r: tokio::net::unix::OwnedReadHalf, mut w: 
                         return Ok(());
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let (snap, new_rx) = s.snapshot_and_subscribe();
+                        let (snap, new_rx) = s.snapshot_and_subscribe()?;
                         rx = new_rx;
                         aio::write(&mut w, T_DATA, &snap).await?;
                     }
@@ -1390,7 +1479,12 @@ mod tests {
     /// reply; with std's poisoning locks the second request panicked too and the connection closed.
     #[tokio::test]
     async fn a_panicking_request_fails_only_itself() {
-        let d = Arc::new(Daemon { sessions: Mutex::new(BTreeMap::new()), next: AtomicU64::new(1), last: Mutex::new(None) });
+        let d = Arc::new(Daemon {
+            heap: blaze_own::testing::heap(),
+            sessions: Mutex::new(BTreeMap::new()),
+            next: AtomicU64::new(1),
+            last: Mutex::new(None),
+        });
         let list = || Up::Req(Req::List { all: false, chats: false });
         let open = |d: Arc<Daemon>| async move {
             let (client, server) = UnixStream::pair().expect("socket pair");
