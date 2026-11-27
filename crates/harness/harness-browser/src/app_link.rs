@@ -1,35 +1,47 @@
 //! The app's link: every [`AppUp`] from the Mach service, on the main queue (CEF's UI thread). State changes go through
 //! host.rs; CEF calls are made here, after the host has let go.
-use crate::host::{self, OpenSpec, WaiterSpec};
-use crate::keys;
+//!
+//! PORT STATE: `on_msg`, `hello` and `kind` are on the new proto and harness-mach API; `handle` and below still return
+//! `String` errors built with `format!` (they wait for host.rs's lower two thirds; the report lists it).
+use blaze_text::{Show, Writes};
 use cef::*;
 use harness_mach::{Error, Msg};
 use harness_proto::browser::{AppDown, AppUp, Ime, Nav, Pointer, PointerKind};
 use harness_proto::{SCHEMA, cbor};
 use std::collections::BTreeSet;
 
+use crate::host::{self, Al, OpenSpec, WaiterSpec};
+use crate::keys;
+
 /// The size of an extension's action popup view, in points (Chrome's popups are at most 800 by 600 and size to their
 /// content; an off-screen view has one size, so it opens at this and the app floats it).
 pub const ACTION_POPUP_SIZE: [u32; 2] = [400, 600];
 
 /// The Mach source's handler.
-pub fn on_msg(m: Result<Msg, Error>) {
+pub fn on_msg(m: Result<Msg<'static>, Error>) {
     let m = match m {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("harness-browser: the Mach service's receive port failed: {e}");
+            eprintln!("harness-browser: the Mach service's receive port failed: {}", blaze_text::Shown(&e));
             return;
         }
     };
-    let up = match cbor::decode::<AppUp>(&m.body) {
+    let Some(alloc) = host::with("taking the host's allocator", |h| h.alloc()) else { return };
+    let up = match cbor::decode::<AppUp<Al>, Al>(&m.body, alloc) {
         Ok(u) => u,
-        Err(e) => return host::tell_app(AppDown::Error { req: None, error: format!("the app sent a Mach message that is no AppUp: {e}") }),
+        Err(e) => {
+            let error = blaze_text::text_in(alloc, |out| out.str("the app sent a Mach message that is no AppUp: ").show(&e));
+            return host::tell_app(AppDown::Error { req: None, error });
+        }
     };
     if let AppUp::Hello { schema } = up {
-        return hello(schema, m);
+        return hello(schema, m, alloc);
     }
     if !m.ports.is_empty() {
-        return host::tell_app(AppDown::Error { req: None, error: format!("the app sent {} port(s) with {}; only hello carries a port", m.ports.len(), kind(&up)) });
+        let error = blaze_text::text_in(alloc, |out| {
+            out.str("the app sent ").int(m.ports.len()).str(" port(s) with ").str(kind(&up)).str("; only hello carries a port")
+        });
+        return host::tell_app(AppDown::Error { req: None, error });
     }
     let req = request_of(&up);
     if let Err(error) = handle(up) {
@@ -37,16 +49,19 @@ pub fn on_msg(m: Result<Msg, Error>) {
     }
 }
 
-fn hello(schema: u32, m: Msg) {
+fn hello(schema: u32, m: Msg<'static>, alloc: Al) {
     let mut ports = m.ports.into_iter();
     let (Some(port), None) = (ports.next(), ports.next()) else {
         eprintln!("harness-browser: the app's hello must carry exactly one port (its receive port); it was dropped");
         return;
     };
     if schema != SCHEMA {
-        let error = format!("the app speaks harness schema {schema}; this browser host speaks schema {SCHEMA}: update the older side");
-        eprintln!("harness-browser: {error}");
-        let _ = port.send(&cbor::encode(&AppDown::Error { req: None, error }), &[]);
+        let error = blaze_text::text_in(alloc, |out| {
+            out.str("the app speaks harness schema ").int(schema).str("; this browser host speaks schema ").int(SCHEMA).str(": update the older side")
+        });
+        eprintln!("harness-browser: {}", error.as_str());
+        // The app is told why on its own port; a failed send leaves only the log line above.
+        let _ = port.send(&cbor::encode(&AppDown::Error { req: None, error }, alloc), &[], alloc.local());
         return;
     }
     for bh in host::app_hello(port) {
@@ -54,7 +69,7 @@ fn hello(schema: u32, m: Msg) {
     }
 }
 
-fn kind(up: &AppUp) -> &'static str {
+fn kind(up: &AppUp<Al>) -> &'static str {
     match up {
         AppUp::Hello { .. } => "hello",
         AppUp::Watch { .. } => "watch",
