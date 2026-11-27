@@ -711,6 +711,11 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for Lazy
             }
             _ => {}
         }
+        // A scratch miss (`ensure_in_scratch`'s `Err(())`, a `HeadError` among them) is not an
+        // answer: `Seeded::Lower` makes the caller lower the same cell in the request's own
+        // store (heads.rs `ensure_seeded`), whose `HeadError` is the one filed and reported.
+        // The scratch store only saves that work when it can; nothing it fails to make is
+        // read as made or as absent.
         let res = if ok && self.transfer_one(state, store, keys, need, scratch).is_ok() {
             Seeded::Filed
         } else {

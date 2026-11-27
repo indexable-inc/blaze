@@ -468,6 +468,12 @@ fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name,
                     _ => None,
                 },
                 Ok(_) => None,
+                // Legitimate best-effort (FALLBACK-RULES 6): a self path the names library
+                // cannot read here (NotRead, Refused, ..) files the impl under NO shape, a
+                // candidate of every question of its trait, so no answer loses it; the impl's
+                // head, made when a question selects it (heads.rs `impl_`), resolves the same
+                // path and refuses it there by name. Filing it `Unread` instead would make it a
+                // candidate of every TRAIT's questions as well, losing nothing but costing more.
                 Err(_) => None,
             }
         }

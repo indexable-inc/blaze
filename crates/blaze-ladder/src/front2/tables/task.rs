@@ -3380,6 +3380,24 @@ mod kept_body_tests {
         Enum { discr_ty: blaze_typeck::PTy, variants: AVec<'a, blaze_body_drops::VariantDrop<'a>> },
     }
 
+    /// Why [`FlowDropFacts::build`] made no plan: the flow's bound, or a fact of a dropped place
+    /// that could not be read (never read as "not an enum" or as the default repr).
+    #[derive(Debug)]
+    enum DropFactsError {
+        Bound(blaze_flow::Bound),
+        /// The type of the place dropped by `stmt` is not in the body's type table.
+        PlaceTy { stmt: blaze_body::Stmt, error: blaze_body::TyError },
+        /// The front end could not answer the dropped enum's `#[repr]` or a variant's
+        /// discriminant.
+        Layout { adt: blaze_typeck::ItemKey, error: blaze_build::layout::Missing },
+    }
+
+    impl From<blaze_flow::Bound> for DropFactsError {
+        fn from(b: blaze_flow::Bound) -> Self {
+            DropFactsError::Bound(b)
+        }
+    }
+
     /// DropFacts over `blaze_body_flow::Projected` + `blaze_flow::moves::inits` + `FrontEnd`,
     /// supporting full structural (struct/tuple) and enum-variant partial drops.
     struct FlowDropFacts<'a, P> {
@@ -3399,7 +3417,7 @@ mod kept_body_tests {
             proj: &blaze_body_flow::Projected<Alloc<'a>>,
             alloc: Alloc<'a>,
             arena: &'a blaze_mem::Frame,
-        ) -> Result<Self, blaze_flow::Bound> {
+        ) -> Result<Self, DropFactsError> {
             let st = blaze_flow::moves::inits(&proj.flow, blaze_flow::record::Plant::None, alloc)?;
             let find_node = |want: blaze_typeck::PNode| -> Option<blaze_typeck::PTy> {
                 for (idx, n) in tys.nodes().enumerate() {
@@ -3559,12 +3577,12 @@ mod kept_body_tests {
                     blaze_flow::DropKind::Flag => PreDrop::Maybe,
                     blaze_flow::DropKind::Open => {
                         let place_ty = body.local(body.place(place).local).ty;
-                        let node = body.body().ty(&tys, place_ty).ok();
-                        if let Some(blaze_typeck::PNode::Adt(adt_key, adt_args)) = node
+                        let node = body.body().ty(&tys, place_ty).map_err(|error| DropFactsError::PlaceTy { stmt, error })?;
+                        if let blaze_typeck::PNode::Adt(adt_key, adt_args) = node
                             && let Some(info) = program.adt(adt_key)
                             && matches!(info.kind, blaze_typeck::AdtKind::Enum)
                         {
-                            let repr = program.repr(adt_key).ok().unwrap_or(blaze_build::layout::ReprAttrs::RUST);
+                            let repr = program.repr(adt_key).map_err(|error| DropFactsError::Layout { adt: adt_key, error })?;
                             let (discr_node, width): (blaze_typeck::PNode, u32) = match repr.int {
                                 Some(blaze_build::layout::IntRepr::Signed(it)) => {
                                     let w = match it {
@@ -3593,7 +3611,10 @@ mod kept_body_tests {
                             let mut variants = AVec::new_in(alloc);
                             for (vi, variant) in info.variants.iter().enumerate() {
                                 let v_idx = u32::try_from(vi).unwrap_or(0);
-                                let raw_d = program.discriminant(adt_key, v_idx).ok().flatten().unwrap_or_else(|| i128::from(v_idx));
+                                let raw_d = program
+                                    .discriminant(adt_key, v_idx)
+                                    .map_err(|error| DropFactsError::Layout { adt: adt_key, error })?
+                                    .unwrap_or_else(|| i128::from(v_idx));
                                 let discr = raw_d.cast_unsigned() & mask;
                                 let vfp = child_flow_place(fp, blaze_flow::Proj::Downcast(v_idx));
                                 let vkind = match vfp {
