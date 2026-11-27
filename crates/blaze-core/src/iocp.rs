@@ -2817,7 +2817,7 @@ mod tests {
     struct Recording;
 
     impl Confine for Recording {
-        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, String> {
+        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, crate::ConfineError> {
             let mut line = format!("echo read>record& {}", command.program.display());
             for arg in &command.args {
                 line.push(' ');
@@ -2831,13 +2831,15 @@ mod tests {
             })
         }
 
-        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
             match std::fs::read(scratch.join("record")) {
                 Ok(record) if record.trim_ascii() == b"read" => Ok(Traced {
                     files: vec![(PathBuf::from(r"C:\Windows\win.ini"), None)],
                     ..Traced::default()
                 }),
-                other => Err(format!("no record: {other:?}")),
+                other => Err(crate::ConfineError::NoRecord {
+                    code: other.err().and_then(|error| error.raw_os_error()).map(crate::OsCode),
+                }),
             }
         }
     }
@@ -2887,14 +2889,11 @@ mod tests {
     struct Tiny;
 
     impl Confine for Tiny {
-        fn confine(&self, command: &Command, _: &Path) -> Result<Confined, String> {
-            Err(format!(
-                "{}: confine asked of a sandbox with a warm launcher",
-                command.program.display()
-            ))
+        fn confine(&self, _: &Command, _: &Path) -> Result<Confined, crate::ConfineError> {
+            Err(crate::ConfineError::NoSandbox { what: "confine asked of a sandbox with a warm launcher" })
         }
 
-        fn traced(&self, _: &Command, _: &Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, _: &Path) -> Result<Traced, crate::ConfineError> {
             Ok(Traced::default())
         }
 
@@ -2910,7 +2909,7 @@ mod tests {
             })
         }
 
-        fn hand(&self, command: &Command, _: &Path, handed: &Handed) -> Result<Vec<u8>, String> {
+        fn hand(&self, command: &Command, _: &Path, handed: &Handed) -> Result<Vec<u8>, crate::ConfineError> {
             let arg = |at: usize| {
                 command
                     .args

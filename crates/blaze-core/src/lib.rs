@@ -202,10 +202,10 @@ pub trait Confine: Send + Sync {
     /// program after it. `scratch` is a directory of this run's own, empty, made by the
     /// driver and removed once [`Confine::traced`] has been asked: where the launcher keeps
     /// its record. An error says why no sandbox can be made here; nothing runs then.
-    fn confine(&self, command: &Command, scratch: &std::path::Path) -> Result<Confined, String>;
+    fn confine(&self, command: &Command, scratch: &std::path::Path) -> Result<Confined, ConfineError>;
     /// What the sandbox recorded the process read, once it has exited: asked only of a
     /// sandbox that traces.
-    fn traced(&self, command: &Command, scratch: &std::path::Path) -> Result<Traced, String>;
+    fn traced(&self, command: &Command, scratch: &std::path::Path) -> Result<Traced, ConfineError>;
     /// The warm launcher this sandbox hands its runs to, where it has one: the process a driver
     /// starts once, and again only after it ended, outside any sandbox and in no job of the
     /// driver's. Its standard input is a pipe the driver writes [`Confine::hand`]'s frames to,
@@ -225,12 +225,42 @@ pub trait Confine: Send + Sync {
         command: &Command,
         scratch: &std::path::Path,
         handed: &Handed,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, ConfineError> {
         _ = (command, scratch, handed);
-        // alloc: an error path.
-        Err("this sandbox has no warm launcher to hand a run to".to_owned())
+        Err(ConfineError::NoWarmLauncher)
     }
 }
+
+/// Why a [`Confine`] made no sandbox, handed no run, or read no record. A driver writes it
+/// after the program's name.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub enum ConfineError {
+    /// This machine can make no sandbox of the kind asked: `what` names what it lacks.
+    NoSandbox { what: &'static str },
+    /// The sandbox has no warm launcher to hand a run to ([`Confine::hand`]).
+    NoWarmLauncher,
+    /// A system call making the sandbox, or reading its record, failed: `op` names it.
+    System { op: &'static str, code: OsCode },
+    /// The sandbox left no record of what the process read, or one that does not parse;
+    /// `code` is the system's error where reading it failed.
+    NoRecord { code: Option<OsCode> },
+}
+
+impl fmt::Display for ConfineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfineError::NoSandbox { what } => write!(f, "no sandbox: {what}"),
+            ConfineError::NoWarmLauncher => f.write_str("this sandbox has no warm launcher to hand a run to"),
+            ConfineError::System { op, code: OsCode(code) } => write!(f, "{op} failed with the system's error {code}"),
+            ConfineError::NoRecord { code: Some(OsCode(code)) } => {
+                write!(f, "the sandbox's record would not read: the system's error {code}")
+            }
+            ConfineError::NoRecord { code: None } => f.write_str("the sandbox left no record it can read"),
+        }
+    }
+}
+
+impl core::error::Error for ConfineError {}
 
 /// What a driver passed a warm launcher for one run ([`Confine::hand`]). On Windows each is a
 /// handle the driver duplicated into the launcher's process, the launcher's from then on: the

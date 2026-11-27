@@ -3463,7 +3463,7 @@ mod tests {
     }
 
     impl Confine for Fake {
-        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, String> {
+        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, crate::ConfineError> {
             assert!(scratch.is_dir(), "{}", scratch.display());
             Ok(Confined {
                 program: "/bin/sh".into(),
@@ -3473,7 +3473,7 @@ mod tests {
             })
         }
 
-        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
             assert!(scratch.is_dir(), "{}", scratch.display());
             Ok(fake_trace())
         }

@@ -1405,7 +1405,7 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
             &self,
             command: &Command,
             scratch: &std::path::Path,
-        ) -> Result<Confined, String> {
+        ) -> Result<Confined, crate::ConfineError> {
             assert!(scratch.is_dir());
             let mut args = vec!["-c".into(), "printf confined; \"$0\" \"$@\"".into()];
             args.push(command.program.clone().into_os_string());
@@ -1417,7 +1417,7 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
                 dir: command.dir.clone(),
             })
         }
-        fn traced(&self, _: &Command, scratch: &std::path::Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, scratch: &std::path::Path) -> Result<Traced, crate::ConfineError> {
             assert!(scratch.is_dir());
             let env = vec![("HOME".into(), None)];
             Ok(Traced { env, ..Traced::default() })
@@ -1500,10 +1500,10 @@ fn an_answer_is_its_bytes_and_a_confine_hands_nothing_unless_it_says() {
     assert_eq!(Answer { run: 1, code: 2 }.to_bytes(), [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
     struct Cold;
     impl Confine for Cold {
-        fn confine(&self, _: &Command, _: &std::path::Path) -> Result<Confined, String> {
-            Err("no".into())
+        fn confine(&self, _: &Command, _: &std::path::Path) -> Result<Confined, crate::ConfineError> {
+            Err(crate::ConfineError::NoSandbox { what: "the test's sandbox makes none" })
         }
-        fn traced(&self, _: &Command, _: &std::path::Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, _: &std::path::Path) -> Result<Traced, crate::ConfineError> {
             Ok(Traced::default())
         }
     }

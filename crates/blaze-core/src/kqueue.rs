@@ -2117,7 +2117,7 @@ mod tests {
     struct Recording;
 
     impl Confine for Recording {
-        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, String> {
+        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, crate::ConfineError> {
             let mut args: Vec<OsString> = vec![
                 "-c".into(),
                 r#"printf read > "$0/record"; exec "$@""#.into(),
@@ -2133,13 +2133,15 @@ mod tests {
             })
         }
 
-        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
             match std::fs::read(scratch.join("record")) {
                 Ok(record) if record == b"read" => Ok(Traced {
                     files: vec![(PathBuf::from("/etc/hosts"), None)],
                     ..Traced::default()
                 }),
-                other => Err(format!("no record: {other:?}")),
+                other => Err(crate::ConfineError::NoRecord {
+                    code: other.err().and_then(|error| error.raw_os_error()).map(crate::OsCode),
+                }),
             }
         }
     }
