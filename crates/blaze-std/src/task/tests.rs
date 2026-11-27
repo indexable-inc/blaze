@@ -11,10 +11,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloc::{alloc::Global, sync::Arc};
+use alloc::sync::Arc;
 
 use blaze_core::wait::Deadline;
 use blaze_mem::{Frame, Tag};
+use blaze_own::testing::TestHeap;
 
 use super::{
     Class, NotAWorker, PerWorker, Scope, TaskError, TaskWhy,
@@ -178,7 +179,7 @@ fn must_overlap_runs_a_producer_beside_its_consumer_on_two_workers() {
     let io = native();
     let cx = root_on(&io, running.pool()).until(Deadline::after(io.now(), Duration::from_secs(10)));
     all_parked(running.pool());
-    let jobs = chan::bounded::<u64, _>("test.threads.jobs", NonZeroUsize::new(4).expect("4"), Global);
+    let jobs = chan::bounded::<u64, _>("test.threads.jobs", NonZeroUsize::new(4).expect("4"), TestHeap);
     let scope = cx.scope();
     let producer = scope.must_overlap("produce", TASK_FRAME, |cx| -> Result<(), String> {
         for value in 0..1000u64 {
@@ -336,7 +337,7 @@ fn per_worker_slots_sum_exactly_after_must_overlap_writers() {
     let io = native();
     let cx = root_on(&io, running.pool());
     all_parked(running.pool());
-    let mut slots = PerWorker::new_in(cx.workers(), Global, |_| 0u64);
+    let mut slots = PerWorker::new_in(cx.workers(), TestHeap, |_| 0u64);
     assert_eq!(slots.with(&cx, |slot| *slot += 1), Err(NotAWorker::Outside { span: "main" }), "not on a worker");
     {
         let slots = &slots;
@@ -367,7 +368,7 @@ fn a_second_entry_into_a_slot_on_one_worker_stops() {
     let running = flat(2);
     let io = Io::sim(19);
     let cx = root_on(&io, running.pool());
-    let slots = PerWorker::new_in(cx.workers(), Global, |_| 0u32);
+    let slots = PerWorker::new_in(cx.workers(), TestHeap, |_| 0u32);
     let scope = cx.scope();
     let began = AtomicBool::new(false);
     let task = scope.may_overlap("reenters", TASK_FRAME, |cx| -> Result<(), String> {
@@ -400,7 +401,7 @@ fn torn_folds(plant: FoldPlant, folds: u32) -> u64 {
     let io = Io::sim(23);
     let cx = root_on(&io, running.pool());
     all_parked(running.pool());
-    let slots = PerWorker::new_racy_in(cx.workers(), Global, |_| (AtomicU64::new(0), AtomicU64::new(0))).planted(plant);
+    let slots = PerWorker::new_racy_in(cx.workers(), TestHeap, |_| (AtomicU64::new(0), AtomicU64::new(0))).planted(plant);
     let stop = AtomicBool::new(false);
     let torn = AtomicU64::new(0);
     let next = AtomicU64::new(0);
@@ -700,7 +701,7 @@ fn batch_bytes(workers: u32, reversed: bool, by_arrival: bool) -> (Vec<u8>, supe
     let running = flat(workers);
     let cx = root_on(&io, running.pool());
     let scope = cx.scope();
-    let mut batch = scope.batch::<(u32, u64), Global>(KEYS, Global).expect("room for the batch's ring");
+    let mut batch = scope.batch::<(u32, u64), TestHeap>(KEYS, TestHeap).expect("room for the batch's ring");
     for at in 0..KEYS {
         let key = if reversed { KEYS - 1 - at } else { at };
         let index = batch.may_overlap("square", TASK_FRAME, move |_cx| Ok::<_, String>((key, u64::from(key) * u64::from(key) + 1)));
@@ -747,7 +748,7 @@ fn a_batch_join_merged_by_key_gives_equal_bytes_in_any_schedule() {
 /// The racy form's snapshot reads every slot from any thread, outside the pool too.
 #[test]
 fn a_racy_snapshot_reads_every_slot() {
-    let slots: PerWorker<AtomicUsize, Global, super::Shared> = PerWorker::new_racy_in(3, Global, |_| AtomicUsize::new(1));
+    let slots: PerWorker<AtomicUsize, TestHeap, super::Shared> = PerWorker::new_racy_in(3, TestHeap, |_| AtomicUsize::new(1));
     let mut sum = 0;
     slots.snapshot_racy(|_, it| sum += it.load(Ordering::Relaxed));
     assert_eq!((slots.len(), sum), (3, 3));
