@@ -16,6 +16,8 @@ repository.workspace = true
 blaze-data.workspace = true
 blaze-toml.workspace = true
 blaze-script.workspace = true
+# `discarded`: the per-crate count of blaze-lint's discarded-error findings.
+blaze-lint.workspace = true
 # The workspace's one SHA-256, with no dependencies: `smoke` names the binary it ran by its hash.
 blaze-sha256.workspace = true
 # `proc_macro_modules`: a git source's files, read from the fetch store's verified pack.
