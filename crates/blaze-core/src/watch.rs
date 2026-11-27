@@ -744,8 +744,9 @@ impl Walker {
     /// Visits `rel` under `root`, handing `visit` its path under the root NUL-terminated, `rel`
     /// and whether it is the first, then each directory under one `visit` lists, depth first.
     /// Each other entry of a directory listed goes to `file`, named relative to the root. A
-    /// directory that cannot be listed is passed over, as one gone since it was found is; the
-    /// walk ends at the first error of `visit`'s.
+    /// directory gone (or replaced by a file) since it was found is passed over; one that
+    /// cannot be opened or listed for any other reason ends the walk with an error naming it,
+    /// as the first error of `visit`'s does: a directory unlisted would go unwatched.
     pub(crate) fn walk(
         &mut self,
         root: &[u8],
@@ -777,10 +778,19 @@ impl Walker {
                 Visit::List(Some(fd)) => fd,
                 Visit::List(None) => match open_dir(c) {
                     Ok(fd) => fd,
-                    Err(_) => continue,
+                    // Gone (or replaced by a file) since it was found: its removal is an event
+                    // of its parent's, which is watched.
+                    Err(error) if is_gone(&error) => continue,
+                    Err(error) => {
+                        return Err(io::Error::other(format!(
+                            "listing {} to watch the directories under it: {error}; a \
+                             directory left unlisted would have its later edits missed",
+                            c.to_string_lossy()
+                        )));
+                    }
                 },
             };
-            list(fd.as_raw_fd(), dirents, |name, is_dir| {
+            let listed = list(fd.as_raw_fd(), dirents, |name, is_dir| {
                 child.clear();
                 if !dir.is_empty() {
                     child.push_str(dir.as_str());
@@ -794,9 +804,22 @@ impl Walker {
                     file(child.as_str());
                 }
             });
+            if let Err(error) = listed {
+                return Err(io::Error::other(format!(
+                    "listing {} to watch the directories under it: {error}; a directory \
+                     listed in part would have its later edits missed",
+                    c.to_string_lossy()
+                )));
+            }
         }
         Ok(())
     }
+}
+
+/// Whether opening a directory failed because it is no longer one at that path (removed, or
+/// replaced by a file), which a walk racing edits meets as a normal answer.
+fn is_gone(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if code == i32::from(Errno::NoEnt.raw()) || code == i32::from(Errno::NotDir.raw()))
 }
 
 /// `root` joined with `rel` into `into`, as [`Path::join`] joins them.
@@ -814,9 +837,10 @@ fn open_dir(path: &CStr) -> io::Result<OwnedFd> {
 }
 
 /// Each entry of the directory open as `fd` but `.` and `..`, with whether it is a directory
-/// (a link is not followed), read in batches into `buffer`. Stops at the first error, as the
-/// listing of a directory gone does.
-fn list(fd: RawFd, buffer: &mut [u8], mut each: impl FnMut(&[u8], bool)) {
+/// (a link is not followed), read in batches into `buffer`. A directory removed while it is
+/// listed reads as its end (the kernel gives no more entries); any other refusal of the
+/// listing is the error, so no directory is listed in part unsaid.
+fn list(fd: RawFd, buffer: &mut [u8], mut each: impl FnMut(&[u8], bool)) -> io::Result<()> {
     /// `struct linux_dirent64`: `d_ino`, `d_off`, `d_reclen`, `d_type`, then the name.
     const NAME: usize = 19;
     loop {
@@ -825,15 +849,25 @@ fn list(fd: RawFd, buffer: &mut [u8], mut each: impl FnMut(&[u8], bool)) {
         let got = unsafe {
             libc::syscall(linux::nr::GETDENTS64 as core::ffi::c_long, fd, buffer.as_mut_ptr(), buffer.len())
         };
-        if got <= 0 {
-            return;
+        if got == 0 {
+            return Ok(());
+        }
+        if got < 0 {
+            let error = io::Error::last_os_error();
+            if is_gone(&error) {
+                return Ok(());
+            }
+            return Err(error);
         }
         let got = (got as usize).min(buffer.len());
         let mut at = 0;
         while at + NAME <= got {
             let len = u16::from_ne_bytes([buffer[at + 16], buffer[at + 17]]) as usize;
             if len <= NAME || at + len > got {
-                return;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("getdents64 gave a record of {len} bytes at {at} of {got}: not a linux_dirent64"),
+                ));
             }
             let kind = buffer[at + 18];
             let name = &buffer[at + NAME..at + len];
@@ -844,7 +878,7 @@ fn list(fd: RawFd, buffer: &mut [u8], mut each: impl FnMut(&[u8], bool)) {
             }
             let is_dir = match kind {
                 DT_DIR => true,
-                DT_UNKNOWN => is_dir_at(fd, name),
+                DT_UNKNOWN => is_dir_at(fd, name)?,
                 _ => false,
             };
             each(name, is_dir);
@@ -853,14 +887,18 @@ fn list(fd: RawFd, buffer: &mut [u8], mut each: impl FnMut(&[u8], bool)) {
 }
 
 /// Whether `name` in the directory open as `dir` is a directory, not followed through a link:
-/// for a file system that gives no entry's type.
-fn is_dir_at(dir: RawFd, name: &[u8]) -> bool {
+/// for a file system that gives no entry's type. One gone since it was listed is not (its
+/// removal is an event of the directory's); any other refusal is the error, since a directory
+/// taken for a file would go unwatched.
+fn is_dir_at(dir: RawFd, name: &[u8]) -> io::Result<bool> {
+    // NAME_MAX (255) and its NUL: every name getdents64 gives fits.
     let mut c = [0u8; 256];
-    let Ok(path) = SysPath::in_buffer(name, &mut c) else {
-        return false;
-    };
-    linux::task::fstatat(Fd::new(dir), path, AtFlags::NO_FOLLOW)
-        .is_ok_and(|stat| stat.st_mode & S_IFMT == S_IFDIR)
+    let path = SysPath::in_buffer(name, &mut c).map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    match linux::task::fstatat(Fd::new(dir), path, AtFlags::NO_FOLLOW) {
+        Ok(stat) => Ok(stat.st_mode & S_IFMT == S_IFDIR),
+        Err(Errno::NoEnt) => Ok(false),
+        Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
+    }
 }
 
 struct Inotify {
@@ -1299,6 +1337,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!((visited, found), (4, 5));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A directory the walk cannot open (planted: mode 000) ends it with an error naming the
+    /// directory, so it is never left unwatched unsaid; one gone since it was found is passed
+    /// over. Fails with `walk`'s `Err(error) => return Err(..)` arm back to `continue`.
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: no arguments; reads the caller's effective user.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root opens a directory of mode 000");
+            return;
+        }
+        let root = crate::temp::TempDir::for_test("blaze-walk-shut-");
+        std::fs::create_dir_all(root.join("top/shut")).unwrap();
+        std::fs::create_dir_all(root.join("top/gone")).unwrap();
+        std::fs::set_permissions(root.join("top/shut"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let base = root.as_os_str().as_bytes();
+        let gone = root.join("top/gone");
+        let error = Walker::default()
+            .walk(
+                base,
+                "top",
+                |_, rel, _| {
+                    if rel == "top/gone" {
+                        std::fs::remove_dir(&gone).unwrap();
+                    }
+                    Ok(Visit::List(None))
+                },
+                |_| {},
+            )
+            .expect_err("a directory of mode 000 cannot be listed");
+        assert!(error.to_string().contains("top/shut"), "{error}");
+        std::fs::set_permissions(root.join("top/shut"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
