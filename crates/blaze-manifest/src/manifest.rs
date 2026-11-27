@@ -534,10 +534,12 @@ fn normalize_toml<F: Files>(
             normalize_package_toml(original_package, manifest_file, &inherit, features)?;
         let package_name =
             normalized_package.normalized_name().expect("previously normalized").clone();
-        let edition = normalized_package
-            .normalized_edition()
-            .expect("previously normalized")
-            .map_or(Edition::default(), |e| e.parse().unwrap_or_default());
+        // An edition that does not parse is refused here, as `to_real_manifest` and the
+        // targets' `edition` refuse it, never read as 2015 for the targets' normalization.
+        let edition: Edition = match normalized_package.normalized_edition().expect("previously normalized") {
+            Some(edition) => edition.parse().context(|| During::EditionKey)?,
+            None => Edition::default(),
+        };
         normalized_toml.package = Some(normalized_package);
         normalized_toml.features = original_toml.features.clone();
 
@@ -1550,11 +1552,17 @@ fn patch<F: Files>(
     for (toml_url, deps) in me.patch.iter().flatten() {
         let url = match &toml_url[..] {
             CRATES_IO_REGISTRY => CRATES_IO_INDEX.parse().unwrap(),
-            _ => manifest_ctx
+            // A key that is a registry's name is that registry's index, and every failure to
+            // find it (not configured, an invalid index) is the error; any other key is a URL.
+            // Decided once from the key: cargo tries the registry and parses the key as a URL
+            // on ANY error, which for a registry name only ever fails with the URL's words.
+            name if crate::schema::RegistryName::new(name).is_ok() => manifest_ctx
                 .config
                 .registry_index(toml_url)
                 .map_err(ManifestError::from)
-                .or_else(|_| into_url(toml_url).map_err(ManifestError::from))
+                .context(|| During::PatchEntry { url: toml_url.clone() })?,
+            _ => into_url(toml_url)
+                .map_err(ManifestError::from)
                 .context(|| During::PatchEntry { url: toml_url.clone() })?,
         };
         let deps = deps

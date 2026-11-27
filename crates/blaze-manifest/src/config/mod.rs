@@ -469,12 +469,16 @@ impl<F: Files> Config<F> {
 
     fn aliased_command(&self, command: &str) -> Result<Option<Vec<String>>, ConfigError> {
         let alias_name = format!("alias.{command}");
-        match self.get_string(&alias_name) {
-            Ok(Some(record)) => {
-                Ok(Some(record.val.split_whitespace().map(str::to_owned).collect()))
-            }
-            Ok(None) => Ok(None),
-            Err(_) => self.get::<Option<Vec<String>>>(&alias_name),
+        // An alias is a list of strings or a string split on whitespace: the merged value's
+        // type (the environment's as cargo merges it) picks which reader, once, before either
+        // reads. Cargo tries the string and reads the list on ANY error, so a file that failed
+        // to load was read twice and reported as the list's error; here every error of the
+        // reader picked is the answer.
+        match self.get_cv_with_env(&ConfigKey::parse(&alias_name))? {
+            Some(CV::List(..)) => self.get::<Option<Vec<String>>>(&alias_name),
+            _ => Ok(self
+                .get_string(&alias_name)?
+                .map(|record| record.val.split_whitespace().map(str::to_owned).collect())),
         }
     }
 
