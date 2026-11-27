@@ -7,7 +7,8 @@
 //! [`Failure`] naming the object. The one loop that asks again is the root's compare-and-swap,
 //! when another pusher moved the root, and it is bounded ([`crate::push::ROOT_TRIES`]).
 //!
-//! Everything a machine asks or is answered is in the allocator `'a` its caller names.
+//! Everything a machine asks or is answered is in the allocator `'a` its caller names; object
+//! names are inline ([`ObjectName`]).
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -16,7 +17,7 @@ use core::fmt;
 
 use blaze_own::{Alloc, BTreeMap, String, Vec};
 
-use crate::trust::Refusal;
+use crate::{name::ObjectName, trust::Refusal};
 
 pub mod drive;
 
@@ -38,18 +39,18 @@ pub enum Cond<'a> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Op<'a> {
     /// The object, or `len` bytes of it at `at`. More than `most` bytes is a failure.
-    Get { name: String<Alloc<'a>>, range: Option<(u64, u64)>, most: u64 },
+    Get { name: ObjectName, range: Option<(u64, u64)>, most: u64 },
     /// Whether the object exists, and its length.
-    Head { name: String<Alloc<'a>> },
-    Put { name: String<Alloc<'a>>, bytes: Vec<u8, Alloc<'a>>, cond: Cond<'a> },
+    Head { name: ObjectName },
+    Put { name: ObjectName, bytes: Vec<u8, Alloc<'a>>, cond: Cond<'a> },
     /// Starts a multipart upload.
-    Begin { name: String<Alloc<'a>> },
-    Part { name: String<Alloc<'a>>, upload: String<Alloc<'a>>, number: u32, bytes: Vec<u8, Alloc<'a>> },
-    Finish { name: String<Alloc<'a>>, upload: String<Alloc<'a>>, parts: Vec<(u32, String<Alloc<'a>>), Alloc<'a>>, cond: Cond<'a> },
+    Begin { name: ObjectName },
+    Part { name: ObjectName, upload: String<Alloc<'a>>, number: u32, bytes: Vec<u8, Alloc<'a>> },
+    Finish { name: ObjectName, upload: String<Alloc<'a>>, parts: Vec<(u32, String<Alloc<'a>>), Alloc<'a>>, cond: Cond<'a> },
 }
 
 impl Op<'_> {
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> &ObjectName {
         match self {
             Op::Get { name, .. } | Op::Head { name } | Op::Put { name, .. } | Op::Begin { name } | Op::Part { name, .. } | Op::Finish { name, .. } => name,
         }
@@ -116,17 +117,17 @@ pub fn deadline(now_ms: u64, op: &Op<'_>) -> u64 {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Failure<'a> {
     /// An object was refused.
-    Refused(Refusal<'a>),
+    Refused(Refusal),
     /// The bucket did not answer a request for `object`: why, as the driver said it.
-    Unreachable { object: String<Alloc<'a>>, why: String<Alloc<'a>> },
+    Unreachable { object: ObjectName, why: String<Alloc<'a>> },
     /// No answer for `object` by its deadline.
-    TimedOut { object: String<Alloc<'a>> },
+    TimedOut { object: ObjectName },
     /// An object a signed object names is not in the bucket.
-    Missing { object: String<Alloc<'a>> },
+    Missing { object: ObjectName },
     /// The root moved under each of `tries` attempts.
-    Contended { root: String<Alloc<'a>>, tries: u32 },
+    Contended { root: ObjectName, tries: u32 },
     /// Without compare-and-swap, the root read back is not the one put.
-    LostRace { root: String<Alloc<'a>> },
+    LostRace { root: ObjectName },
     /// What a command needs and is not set: each by its setting's name.
     NotConfigured { missing: Vec<String<Alloc<'a>>, Alloc<'a>> },
     /// A sink refused what was handed to it: why, in the sink's words.
@@ -145,13 +146,13 @@ pub enum Misuse<'a> {
     /// An answer to a ticket that was not asked or was already answered.
     UnknownTicket(Ticket),
     /// An answer of the wrong kind for what was asked of `object`.
-    WrongAnswer { object: String<Alloc<'a>>, kind: &'static str },
+    WrongAnswer { object: ObjectName, kind: &'static str },
     /// Blocks of `object` answered before its head was held.
-    BlocksWithoutHead { object: String<Alloc<'a>> },
+    BlocksWithoutHead { object: ObjectName },
     /// No key list held after reading one.
     NoKeyList,
     /// An answer for the segment `object`, not asked.
-    SegmentNotAsked { object: String<Alloc<'a>> },
+    SegmentNotAsked { object: ObjectName },
     /// A bundle's segment not held after fetching it.
     BundleSegmentNotHeld,
     /// A shard loaded with no merge going on.
@@ -164,8 +165,8 @@ pub enum Misuse<'a> {
     Driver { what: &'static str, why: String<Alloc<'a>> },
 }
 
-impl<'a> From<Refusal<'a>> for Failure<'a> {
-    fn from(refusal: Refusal<'a>) -> Failure<'a> {
+impl<'a> From<Refusal> for Failure<'a> {
+    fn from(refusal: Refusal) -> Failure<'a> {
         Failure::Refused(refusal)
     }
 }
@@ -217,8 +218,7 @@ impl fmt::Display for Misuse<'_> {
 }
 
 /// A failure for a reply that is not a success to what was asked of `object`.
-pub(crate) fn failed<'a>(object: &str, reply: Reply<'a>, alloc: Alloc<'a>) -> Failure<'a> {
-    let object = String::from_str_in(object, alloc);
+pub(crate) fn failed(object: ObjectName, reply: Reply<'_>) -> Failure<'_> {
     match reply {
         Reply::Failed { why } => Failure::Unreachable { object, why },
         Reply::TimedOut => Failure::TimedOut { object },

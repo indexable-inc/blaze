@@ -118,7 +118,7 @@ impl core::error::Error for ExecRefused {}
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Sent<'a> {
     pub made: RecordRef,
-    pub inputs: Bounded<'a, RecordRef, INPUTS_MOST>,
+    pub inputs: Bounded<RecordRef, INPUTS_MOST, Alloc<'a>>,
 }
 
 impl Sent<'_> {
@@ -241,7 +241,7 @@ pub struct Usage {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Status<'a> {
     /// Its records are in these segments.
-    Made(Bounded<'a, SegmentRef, SEGMENTS_MOST>),
+    Made(Bounded<SegmentRef, SEGMENTS_MOST, Alloc<'a>>),
     NotAnInput(NotAnInput),
     Failed,
 }
@@ -251,7 +251,7 @@ pub enum Status<'a> {
 pub struct Outcome<'a> {
     pub action: ContentId,
     pub status: Status<'a>,
-    pub logs: Bounded<'a, u8, LOG_MOST>,
+    pub logs: Bounded<u8, LOG_MOST, Alloc<'a>>,
     pub usage: Usage,
 }
 
@@ -366,6 +366,9 @@ pub type Task<'t, 'a> = &'t dyn Fn(&Inputs<'_, 'a>, Alloc<'a>) -> Result<Vec<u8,
 /// written by the store's own writer. With the segment it answers an outcome per action, the
 /// segment's place left for the caller to fill once it is written. The same code a local run
 /// uses. Why not, as the store's writer says it.
+///
+/// Only under `sign` or a test, as [`crate::segment::make`] it calls.
+#[cfg(any(feature = "sign", test))]
 pub fn run<'a>(batch: &Batch<'_>, records: &Records<'a>, task: Task<'_, 'a>, alloc: Alloc<'a>) -> Result<(Vec<u8, Alloc<'a>>, Vec<Outcome<'a>, Alloc<'a>>), StoreError> {
     let mut made = Vec::with_capacity_in(batch.actions.len(), alloc);
     let mut outcomes = Vec::with_capacity_in(batch.actions.len(), alloc);
@@ -380,6 +383,8 @@ pub fn run<'a>(batch: &Batch<'_>, records: &Records<'a>, task: Task<'_, 'a>, all
         };
         outcomes.push(Outcome { action: sent.made.key, status, logs: Bounded::empty(alloc), usage: Usage::default() });
     }
-    let segment = crate::segment::make(batch.namespace, &made, alloc)?;
-    Ok((segment, outcomes))
+    // blaze-cas's `seal_segment` writes a std vector (see `segment::make`); its bytes are copied
+    // into this crate's vector until it writes a blaze-own one.
+    let sealed = crate::segment::make(batch.namespace, &made, alloc)?;
+    Ok((Vec::from_slice_in(&sealed, alloc), outcomes))
 }

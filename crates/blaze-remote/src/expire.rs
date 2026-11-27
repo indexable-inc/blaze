@@ -19,17 +19,17 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_cas::plain::Namespace;
-use blaze_own::{Alloc, CollectIn, String, Vec};
+use blaze_own::{Alloc, CollectIn, Vec};
 
 use crate::{
-    name::{self, BadName, Toolchain},
+    name::{self, BadName, ObjectName, Toolchain},
     shard::Root,
 };
 
 /// A toolchain seen in a namespace, with its root's `issued`.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Seen<'a> {
-    pub toolchain: Toolchain<'a>,
+pub struct Seen {
+    pub toolchain: Toolchain,
     pub last_push: u64,
 }
 
@@ -48,8 +48,8 @@ pub struct Policy {
 pub const POLICY: Policy = Policy { keep: 7, idle_s: 14 * 86_400, grace: 64 };
 
 /// The prefixes of toolchains to delete, sorted.
-pub fn toolchains<'a>(namespace: Namespace, current: &Toolchain<'_>, seen: &[Seen<'_>], now_s: u64, policy: Policy, alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'a>>, BadName<'a>> {
-    let mut by_use: Vec<&Seen<'_>, Alloc<'a>> = seen.iter().collect_in(alloc);
+pub fn toolchains<'a>(namespace: Namespace, current: &Toolchain, seen: &[Seen], now_s: u64, policy: Policy, alloc: Alloc<'a>) -> Result<Vec<ObjectName, Alloc<'a>>, BadName> {
+    let mut by_use: Vec<&Seen, Alloc<'a>> = seen.iter().collect_in(alloc);
     // A total order (last push, then name), so an unstable sort is exact.
     by_use.sort_unstable_by(|a, b| b.last_push.cmp(&a.last_push).then(a.toolchain.cmp(&b.toolchain)));
     let mut out = Vec::new_in(alloc);
@@ -57,9 +57,9 @@ pub fn toolchains<'a>(namespace: Namespace, current: &Toolchain<'_>, seen: &[See
         if it.toolchain == *current || rank < policy.keep || now_s.saturating_sub(it.last_push) <= policy.idle_s {
             continue;
         }
-        out.push(name::toolchain_prefix(namespace, &it.toolchain, alloc)?);
+        out.push(name::toolchain_prefix(namespace, &it.toolchain)?);
     }
-    out.sort_unstable();
+    out.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
     Ok(out)
 }
 

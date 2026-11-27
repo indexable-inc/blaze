@@ -26,11 +26,11 @@
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Vec, format_in};
+use blaze_own::{Alloc, Vec};
 
 use crate::{
     segment::{SegmentId, SegmentRef},
-    trust::{Check, Ledger, PublicKey, Refusal, Why, verify_sig},
+    trust::{About, Check, Ledger, PublicKey, Refusal, Why, verify_sig},
     wire::{Bounded, id_at, key_at, put_u32, put_u64, sig_at, u32_at, u64_at},
 };
 #[cfg(feature = "sign")]
@@ -74,7 +74,7 @@ pub struct Entry {
 impl Entry {
     /// The entry, or [`Why::OutsideSegment`] when `at..at + len` is not inside `segment`'s
     /// payloads (from its header to its index).
-    pub fn new(key: [u8; 32], value: ContentId, segment: SegmentRef, at: u64, len: u32) -> Result<Entry, Why<'static>> {
+    pub fn new(key: [u8; 32], value: ContentId, segment: SegmentRef, at: u64, len: u32) -> Result<Entry, Why> {
         let fits = at >= blaze_cas::plain::HEADER as u64 && at.checked_add(u64::from(len)).is_some_and(|end| end <= segment.index_at());
         if !fits {
             return Err(Why::OutsideSegment);
@@ -107,7 +107,7 @@ impl Entry {
         put_u32(out, self.segment.count());
     }
 
-    fn decode(bytes: &[u8]) -> Result<Entry, Why<'static>> {
+    fn decode(bytes: &[u8]) -> Result<Entry, Why> {
         let segment = SegmentRef::new(SegmentId(id_at(bytes, 64)), u64_at(bytes, 96), u64_at(bytes, 104), u32_at(bytes, 124)).map_err(Why::Wire)?;
         Entry::new(key_at(bytes, 0), id_at(bytes, 32), segment, u64_at(bytes, 112), u32_at(bytes, 120))
     }
@@ -161,8 +161,8 @@ pub struct Head<'a> {
 }
 
 impl<'a> Head<'a> {
-    pub fn decode(object: &str, bytes: &[u8], shard: &ShardRef, namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Head<'a>, Refusal<'a>> {
-        let refuse = |why| Refusal::new(object, None, why, alloc);
+    pub fn decode(object: &str, bytes: &[u8], shard: &ShardRef, namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Head<'a>, Refusal> {
+        let refuse = |why| Refusal::new(object, None, why);
         let want = head_len(shard.count);
         if bytes.len() != want {
             return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
@@ -202,8 +202,8 @@ impl<'a> Head<'a> {
 
 /// The entries of block `i` of a shard, checked against its digest in the head: sorted, each
 /// inside its segment, the block's first key the head's.
-pub fn decode_block<'a>(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Vec<Entry, Alloc<'a>>, Refusal<'a>> {
-    let refuse = |why| Refusal::new(object, None, why, alloc);
+pub fn decode_block<'a>(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
+    let refuse = |why| Refusal::new(object, None, why);
     let want = head.block_entries(i) * ENTRY;
     if bytes.len() != want {
         return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
@@ -240,10 +240,10 @@ pub fn decode_whole<'a>(
     known: &mut crate::find::Cache<'a>,
     alloc: Alloc<'a>,
     ledger: &Ledger<'_>,
-) -> Result<Vec<Entry, Alloc<'a>>, Refusal<'a>> {
+) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
     let len = shard_len(shard.count);
     if bytes.len() != len {
-        return Err(Refusal::new(object, None, Why::Length { len: bytes.len() as u64, wanted: len as u64 }, alloc));
+        return Err(Refusal::new(object, None, Why::Length { len: bytes.len() as u64, wanted: len as u64 }));
     }
     let hl = head_len(shard.count);
     let head = match known.head(&shard.digest) {
@@ -266,7 +266,7 @@ pub fn decode_whole<'a>(
         known.keep_merged_block(shard.digest, i, entries);
     }
     if out.first().map(|it| it.key) != Some(shard.first) {
-        return Err(Refusal::new(object, None, Why::Malformed("a shard whose first key is not its root's"), alloc));
+        return Err(Refusal::new(object, None, Why::Malformed("a shard whose first key is not its root's")));
     }
     Ok(out)
 }
@@ -284,13 +284,13 @@ pub struct ShardRef {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Run<'a> {
     pub generation: u64,
-    shards: Bounded<'a, ShardRef, SHARDS_MOST>,
+    shards: Bounded<ShardRef, SHARDS_MOST, Alloc<'a>>,
 }
 
 impl<'a> Run<'a> {
     /// The run, or why not: no shards or more than [`SHARDS_MOST`], a shard of no entries or of
     /// more than [`SHARD_MOST`], or shards not sorted by their first keys.
-    pub fn new(generation: u64, shards: Vec<ShardRef, Alloc<'a>>) -> Result<Run<'a>, Why<'a>> {
+    pub fn new(generation: u64, shards: Vec<ShardRef, Alloc<'a>>) -> Result<Run<'a>, Why> {
         if shards.is_empty() {
             return Err(Why::Malformed("a run of no shards"));
         }
@@ -333,7 +333,7 @@ pub struct Root<'a> {
     pub previous: ContentId,
     /// Newest first. At most [`RUNS_MOST`] runs of at most [`SHARDS_MOST`] shards: within
     /// [`ROOT_MOST`] by construction.
-    pub runs: Bounded<'a, Run<'a>, RUNS_MOST>,
+    pub runs: Bounded<Run<'a>, RUNS_MOST, Alloc<'a>>,
 }
 
 impl<'a> Root<'a> {
@@ -361,15 +361,15 @@ impl<'a> Root<'a> {
             }
         }
         out.extend_from_slice(&signer.public().0);
-        let signature = signer.sign(ROOT_DOMAIN, &out);
+        let signature = signer.sign(ROOT_DOMAIN, &out, alloc);
         out.extend_from_slice(&signature);
         out
     }
 
     /// The root in `bytes` and the key that signed it, its signature checked under that key
     /// (whether the key is trusted is the caller's, from the key list the root names).
-    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Root<'a>, PublicKey), Refusal<'a>> {
-        let refuse = |why| Refusal::new(object, None, why, alloc);
+    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Root<'a>, PublicKey), Refusal> {
+        let refuse = |why| Refusal::new(object, None, why);
         if bytes.len() as u64 > ROOT_MOST {
             return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: ROOT_MOST }));
         }
@@ -379,7 +379,7 @@ impl<'a> Root<'a> {
         let body = bytes.len() - 64;
         let signer = PublicKey(key_at(bytes, body - 32));
         if let Err(why) = verify_sig(&signer, ROOT_DOMAIN, &bytes[..body], &sig_at(bytes, body), ledger) {
-            return Err(Refusal::new(object, Some(format_in!(alloc, "{signer}")), Why::Signature(why), alloc));
+            return Err(Refusal::new(object, Some(About::Signer(signer)), Why::Signature(why)));
         }
         if u64_at(bytes, 8) != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));

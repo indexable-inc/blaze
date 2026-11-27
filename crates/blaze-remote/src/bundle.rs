@@ -6,14 +6,15 @@
 //! so far). Then per segment 56 bytes: digest 32, length u64, index offset u64, records u32,
 //! zero u32. Last come the signer's key (32) and signature (64).
 //!
-//! Everything owned is in the allocator `'a` its caller names; the signature check is noted in
-//! the caller's [`Ledger`].
+//! A bundle's id is inline (its parts are name parts, at most [`PART_MOST`] bytes); its segment
+//! list is in the allocator `'a` its caller names; the signature check is noted in the caller's
+//! [`Ledger`].
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
 use blaze_cas::plain::Namespace;
-use blaze_own::{Alloc, String, Vec, format_in};
+use blaze_own::{Alloc, FixedString, Vec};
 
 #[cfg(feature = "sign")]
 use crate::{
@@ -21,9 +22,9 @@ use crate::{
     wire::{put_u32, put_u64},
 };
 use crate::{
-    name::{self, Toolchain},
+    name::{self, BadName, ObjectName, PART_MOST, Toolchain},
     segment::SegmentRef,
-    trust::{Ledger, PublicKey, Refusal, Why, verify_sig},
+    trust::{About, Ledger, PublicKey, Refusal, Why, verify_sig},
     wire::{Bounded, key_at, sig_at, u32_at, u64_at},
 };
 
@@ -37,31 +38,38 @@ pub const MANIFEST_MOST: u64 = (HEADER + SEGMENTS_MOST * ROW + 96) as u64;
 
 /// What a bundle is for.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct BundleId<'a> {
-    pub toolchain: Toolchain<'a>,
-    pub target: String<Alloc<'a>>,
-    pub cfg: String<Alloc<'a>>,
+pub struct BundleId {
+    pub toolchain: Toolchain,
+    pub target: FixedString<PART_MOST>,
+    pub cfg: FixedString<PART_MOST>,
 }
 
-impl<'a> BundleId<'a> {
-    pub fn new(toolchain: &str, target: &str, cfg: &str, alloc: Alloc<'a>) -> Result<BundleId<'a>, name::BadName<'a>> {
-        name::part("target", target, alloc)?;
-        name::part("cfg", cfg, alloc)?;
-        Ok(BundleId { toolchain: Toolchain::new(toolchain, alloc)?, target: String::from_str_in(target, alloc), cfg: String::from_str_in(cfg, alloc) })
+/// A name part already checked by [`name::part`], held inline.
+fn held(part: &str) -> FixedString<PART_MOST> {
+    let mut out = FixedString::new();
+    out.try_push_str(part).expect("a checked name part is at most PART_MOST bytes");
+    out
+}
+
+impl BundleId {
+    pub fn new(toolchain: &str, target: &str, cfg: &str) -> Result<BundleId, BadName> {
+        name::part("target", target)?;
+        name::part("cfg", cfg)?;
+        Ok(BundleId { toolchain: Toolchain::new(toolchain)?, target: held(target), cfg: held(cfg) })
     }
 
-    pub fn object<'o>(&self, namespace: Namespace, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, name::BadName<'o>> {
-        name::bundle(namespace, &self.toolchain, &self.target, &self.cfg, alloc)
+    pub fn object(&self, namespace: Namespace) -> Result<ObjectName, BadName> {
+        name::bundle(namespace, &self.toolchain, self.target.as_str(), self.cfg.as_str())
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Bundle<'a> {
     pub namespace: Namespace,
-    pub id: BundleId<'a>,
+    pub id: BundleId,
     pub issued: u64,
     pub keys_serial: u64,
-    pub segments: Bounded<'a, SegmentRef, SEGMENTS_MOST>,
+    pub segments: Bounded<SegmentRef, SEGMENTS_MOST, Alloc<'a>>,
 }
 
 #[cfg(feature = "sign")]
@@ -88,21 +96,21 @@ impl<'a> Bundle<'a> {
         put_u32(&mut out, self.segments.len() as u32);
         put_u32(&mut out, 0);
         padded(&mut out, self.id.toolchain.as_str());
-        padded(&mut out, &self.id.target);
-        padded(&mut out, &self.id.cfg);
+        padded(&mut out, self.id.target.as_str());
+        padded(&mut out, self.id.cfg.as_str());
         for segment in &self.segments {
             out.extend_from_slice(&segment.encode());
         }
         out.extend_from_slice(&signer.public().0);
-        let signature = signer.sign(DOMAIN, &out);
+        let signature = signer.sign(DOMAIN, &out, alloc);
         out.extend_from_slice(&signature);
         out
     }
 
     /// The manifest in `bytes`, its signature checked under the key it names, and its
     /// coordinates checked to be the ones asked for (an object binds where it lies).
-    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, id: &BundleId<'_>, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Bundle<'a>, PublicKey), Refusal<'a>> {
-        let refuse = |why| Refusal::new(object, None, why, alloc);
+    pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, id: &BundleId, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Bundle<'a>, PublicKey), Refusal> {
+        let refuse = |why| Refusal::new(object, None, why);
         if bytes.len() as u64 > MANIFEST_MOST {
             return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: MANIFEST_MOST }));
         }
@@ -116,7 +124,7 @@ impl<'a> Bundle<'a> {
         let body = bytes.len() - 64;
         let signer = PublicKey(key_at(bytes, body - 32));
         if let Err(why) = verify_sig(&signer, DOMAIN, &bytes[..body], &sig_at(bytes, body), ledger) {
-            return Err(Refusal::new(object, Some(format_in!(alloc, "{signer}")), Why::Signature(why), alloc));
+            return Err(Refusal::new(object, Some(About::Signer(signer)), Why::Signature(why)));
         }
         if u64_at(bytes, 8) != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));
@@ -131,7 +139,6 @@ impl<'a> Bundle<'a> {
             segments.push(SegmentRef::decode(&bytes[at..at + ROW]).map_err(|why| refuse(Why::Wire(why)))?);
         }
         let segments = Bounded::new(segments).map_err(refuse)?;
-        let id = BundleId { toolchain: id.toolchain.clone_in(alloc), target: id.target.clone_in(alloc), cfg: id.cfg.clone_in(alloc) };
-        Ok((Bundle { namespace, id, issued: u64_at(bytes, 16), keys_serial: u64_at(bytes, 24), segments }, signer))
+        Ok((Bundle { namespace, id: id.clone(), issued: u64_at(bytes, 16), keys_serial: u64_at(bytes, 24), segments }, signer))
     }
 }
