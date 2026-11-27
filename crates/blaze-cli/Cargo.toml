@@ -38,6 +38,8 @@ blaze-answer.workspace = true
 blaze-cas.workspace = true
 blaze-keyed.workspace = true
 blaze-hash.workspace = true
+# Hex, its one home: record and root names, digests in findings and errors, the JIT manifest.
+blaze-hex.workspace = true
 # The checkout's journal helper (journal_ask.rs, journal_helper.rs): wire, lifecycle core, and places.
 blaze-watch.workspace = true
 # Safe POSIX syscalls (`openat`, `fchmod`, `stat_at`, `kill`).
@@ -183,6 +185,7 @@ blaze-tar.workspace = true
 blaze-deflate.workspace = true
 blaze-sha256.workspace = true
 blaze-git-fetch.workspace = true
+blaze-sha1.workspace = true
 # The HTTP origin's test publishes a signed origin (`read::publish`, behind `sign`) of segments
 # sealed by blaze-cas.
 blaze-remote = { workspace = true, default-features = false, features = ["sign"] }

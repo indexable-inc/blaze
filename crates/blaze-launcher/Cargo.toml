@@ -24,6 +24,9 @@ blaze-launch.workspace = true
 blaze-launch-rt.workspace = true
 # A hosted entry's host table: `bstd::hosting::Hosting` over a native `Io`, made only for one.
 blaze-std.workspace = true
+# The sidecar's hex fields (`store_hex`, `program`) and the JIT manifest passed as hex. Already
+# below blaze-std.
+blaze-hex.workspace = true
 # The process's wait driver, chosen first in `main` (direct system calls: THREADS.md D6).
 blaze-core.workspace = true
 # The run mode's allocator, named once in `main` and handed down.

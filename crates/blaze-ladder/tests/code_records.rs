@@ -160,7 +160,7 @@ struct Targets {
 
 /// An instance's canonical name (symbols.rs `encode_instance`) as hex, its first 48 bytes.
 fn canonical(name: &[u8]) -> String {
-    let shown: String = name.iter().take(48).map(|b| format!("{b:02x}")).collect();
+    let shown = blaze_hex::Hex(&name[..name.len().min(48)]).to_string();
     match name.len() > 48 {
         true => format!("{shown}.. ({} bytes)", name.len()),
         false => shown,

@@ -854,7 +854,7 @@ impl Line {
             let digit = ((value >> shift) & 0xf) as usize;
             if digit != 0 || started || shift == 0 {
                 started = true;
-                self.put(&[b"0123456789abcdef"[digit]]);
+                self.put(&[blaze_hex::digit(digit as u8)]);
             }
         }
     }
@@ -879,7 +879,7 @@ impl Line {
     /// The first eight bytes of `id` in hex, then `..`.
     fn short(&mut self, id: &[u8; 32]) {
         for &byte in &id[..8] {
-            self.put(&[b"0123456789abcdef"[usize::from(byte >> 4)], b"0123456789abcdef"[usize::from(byte & 0xf)]]);
+            self.put(&blaze_hex::byte(byte));
         }
         self.put(b"..");
     }

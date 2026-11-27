@@ -28,11 +28,19 @@ use std::collections::{HashMap, HashSet};
 /// The content block that gives Claude the picture at `path`: its bytes, base64, under the media type its header names.
 /// A picture that cannot be read by now (the daemon checked it as the message came) is a text block saying so, naming it.
 fn image_block(path: &str) -> Value {
-    use base64::Engine as _;
     match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| super::picture_type(&b).map(|t| (t, b)).ok_or_else(|| "not a PNG, JPEG, GIF or WebP picture".to_owned())) {
-        Ok((media, bytes)) => json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}}),
+        Ok((media, bytes)) => json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": base64(&bytes)}}),
         Err(e) => json!({"type": "text", "text": format!("[the picture at {path} could not be sent: {e}]")}),
     }
+}
+
+/// `bytes` in standard padded base64, what an image block's `data` is.
+fn base64(bytes: &[u8]) -> String {
+    let engine = blaze_base64::STANDARD;
+    let mut text = vec![0u8; engine.encoded_len(bytes.len()).expect("a picture in memory has a base64 length")];
+    let n = engine.encode_into(bytes, &mut text).expect("the buffer is sized by `encoded_len`");
+    text.truncate(n);
+    String::from_utf8(text).expect("base64 symbols are ASCII")
 }
 
 /// What `claude` needs, before the profile's flags, to speak stream-json on stdin and stdout.
@@ -583,8 +591,7 @@ mod tests {
         let content = &v["message"]["content"];
         assert_eq!(content[0]["type"], "image");
         assert_eq!(content[0]["source"]["media_type"], "image/png");
-        use base64::Engine as _;
-        assert_eq!(content[0]["source"]["data"], base64::engine::general_purpose::STANDARD.encode(bytes));
+        assert_eq!(content[0]["source"]["data"], "iVBORw0KGgpyZXN0IG9mIHRoZSBwaWN0dXJl");
         assert_eq!(content[1], json!({"type": "text", "text": "what is this?"}));
         // A picture gone by the time it is sent says so, naming it, rather than vanishing from the message.
         std::fs::remove_file(&png).unwrap();

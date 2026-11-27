@@ -19,6 +19,8 @@ doctest = false
 blaze-data = { workspace = true, features = ["std"] }
 # A report's JSON (`json`, `json_message`).
 blaze-json.workspace = true
+# Hex digits of escapes (`\u00XX`, `\xNN`, `\u{..}`) and percent-encoded links.
+blaze-hex.workspace = true
 blaze-toml.workspace = true
 blaze-unicode.workspace = true
 # The frame's highlighting: blaze's own lexer.

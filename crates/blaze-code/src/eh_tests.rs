@@ -119,29 +119,10 @@ impl Bytes<'_> {
         u64::from_le_bytes(self.b[self.at - 8..self.at].try_into().unwrap())
     }
     fn uleb(&mut self) -> u64 {
-        let (mut v, mut shift) = (0u64, 0);
-        loop {
-            let byte = self.u8();
-            v |= u64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                return v;
-            }
-        }
+        blaze_leb128::read_u64(self.b, &mut self.at).expect("a ULEB128")
     }
     fn sleb(&mut self) -> i64 {
-        let (mut v, mut shift) = (0i64, 0);
-        loop {
-            let byte = self.u8();
-            v |= i64::from(byte & 0x7f) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                if shift < 64 && byte & 0x40 != 0 {
-                    v |= -1i64 << shift;
-                }
-                return v;
-            }
-        }
+        blaze_leb128::read_i64(self.b, &mut self.at).expect("an SLEB128")
     }
 }
 

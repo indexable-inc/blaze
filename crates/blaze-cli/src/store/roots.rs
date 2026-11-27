@@ -152,13 +152,9 @@ impl RootName {
     }
 
     fn of(word: &[u8; 5], id: &[u8; 32]) -> RootName {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut name = [0u8; ROOT_NAME_LEN];
         name[..5].copy_from_slice(word);
-        for (i, byte) in id.iter().enumerate() {
-            name[5 + 2 * i] = HEX[usize::from(byte >> 4)];
-            name[5 + 2 * i + 1] = HEX[usize::from(byte & 15)];
-        }
+        name[5..].copy_from_slice(&blaze_hex::encode_array::<32, 64>(id));
         RootName(name)
     }
 

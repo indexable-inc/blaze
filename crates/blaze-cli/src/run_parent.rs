@@ -57,6 +57,7 @@ use core::fmt;
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_emit::{Isa, Os};
 use blaze_hash::{BuildKeyHasher, ByHash, Set, SetOpts};
+use blaze_hex::Hex;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ladder::body_ids::{self, BodyIds, DeclaredList, Form, How, Make, RowKind, Scratch, Unkeyed, Walk, WalkError};
 use blaze_ladder::code_records::{Builder, CodeKey, CodeRecordError, CodeStore, EntryError, NotEmitting, Settings, StoreError, TierName, content_key};
@@ -114,25 +115,6 @@ pub(crate) const HOW_NO_RECORD: &str = "unkeyed: no BodyCheck record, made and n
 pub(crate) const HOW_STALE: &str = "unkeyed: its BodyCheck record read a fact that moved, made and not put";
 pub(crate) const HOW_SPECIAL: &str = "special: the C entry shim or a thread-local routine";
 
-/// 32 bytes as 64 lowercase hex digits, the form the launcher reads.
-pub(crate) fn hex(bytes: &[u8; 32]) -> [u8; 64] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (index, byte) in bytes.iter().enumerate() {
-        out[index * 2] = DIGITS[usize::from(byte >> 4)];
-        out[index * 2 + 1] = DIGITS[usize::from(byte & 0xf)];
-    }
-    out
-}
-
-/// A symbol's 64 digits in an error.
-struct Hex<'h>(&'h [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
-    }
-}
 
 /// Why `blaze run` could not start the program in a process of its own, or stopped serving it.
 /// Each names the thing.
@@ -1130,7 +1112,8 @@ pub(crate) struct RecordsDir<'r> {
 
 /// A record's file name: its id's 64 hex digits.
 fn file_name(id: &[u8; 32], out: &mut [u8; 64]) -> Result<Path, ParentError> {
-    *out = hex(id);
+    // 64 lowercase hex digits, the form the launcher reads.
+    *out = blaze_hex::encode_array(id);
     // The digits are ASCII: always UTF-8.
     let name = core::str::from_utf8(out).map_err(|_| ParentError::RecordName { record: *id })?;
     Path::new(name).map_err(ParentError::Path)
@@ -1255,11 +1238,7 @@ impl fmt::Display for StartTally {
             Built::Head => f.write_str("yes (the start's head: no list under today's certificate)")?,
             Built::Need { symbol } => {
                 // The symbol's first 12 hex digits.
-                f.write_str("yes (first need: ")?;
-                for byte in &symbol[..6] {
-                    write!(f, "{byte:02x}")?;
-                }
-                f.write_str(")")?;
+                write!(f, "yes (first need: {})", Hex(&symbol[..6]))?;
             }
         }
         match self.held {

@@ -134,23 +134,10 @@ impl Random for Fixed {
 }
 
 /// A key as a page sends it: base64url without padding.
-pub(crate) fn base64url(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    let mut bits = 0u32;
-    let mut held = 0u32;
-    for byte in bytes {
-        bits = (bits << 8) | u32::from(*byte);
-        held += 8;
-        while held >= 6 {
-            held -= 6;
-            out.push(DIGITS[((bits >> held) & 63) as usize] as char);
-        }
-    }
-    if held > 0 {
-        out.push(DIGITS[((bits << (6 - held)) & 63) as usize] as char);
-    }
-    out
+pub(crate) fn base64url(key: &[u8; 32]) -> String {
+    let mut text = [0u8; 43];
+    let n = blaze_base64::URL_SAFE_NO_PAD.encode_into(key, &mut text).expect("32 bytes are 43 symbols");
+    String::from(core::str::from_utf8(&text[..n]).expect("base64 symbols are ASCII"))
 }
 
 /// blaze-run's wire forms as run.md lays them out: the entry's fields at their offsets, and the

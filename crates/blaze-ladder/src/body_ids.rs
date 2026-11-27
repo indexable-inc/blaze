@@ -669,9 +669,7 @@ impl<E: fmt::Display> fmt::Display for WalkError<E> {
             WalkError::NoCrateFact { tabled, item } => write!(f, "an instance of fn {:#x} names item {:#x}, whose crate has no fact (body_ids.rs `BodyIds::crate_fact`): its record's key would miss that crate (rule 21)", tabled.0, item.0),
             WalkError::Name { tabled, why } => write!(f, "an instance of fn {:#x}: {why}", tabled.0),
             WalkError::TwoTabled { symbol, first, second } => {
-                write!(f, "the instance of symbol ")?;
-                symbol.0[..6].iter().try_for_each(|byte| write!(f, "{byte:02x}"))?;
-                write!(f, " is declared as tabled under fn {:#x} and under fn {:#x}: one instance is built from one fn (body_ids.rs `Walk`)", first.0, second.0)
+                write!(f, "the instance of symbol {} is declared as tabled under fn {:#x} and under fn {:#x}: one instance is built from one fn (body_ids.rs `Walk`)", blaze_hex::Hex(&symbol.0[..6]), first.0, second.0)
             }
             WalkError::Store(why) => why.fmt(f),
             WalkError::Entry { tabled, found: true, why } => write!(f, "the stored entry of an instance of fn {:#x}: {why}", tabled.0),

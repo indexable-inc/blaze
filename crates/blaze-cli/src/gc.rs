@@ -880,7 +880,7 @@ pub(crate) fn parse_native_work_pid(name: &str) -> Option<u32> {
     let stem = name.strip_suffix(".lock").unwrap_or(name);
     if let Some(prefix) = stem.get(..64)
         && stem.as_bytes().get(64) == Some(&b'-')
-        && parse_hex_32(prefix).is_some()
+        && blaze_hex::decode_lower_array::<32>(prefix.as_bytes()).is_ok()
         && let Some(rest) = stem.get(65..)
         && let Some((pid_str, seq_str)) = rest.split_once('-')
         && seq_str.parse::<u64>().is_ok()
@@ -2005,28 +2005,6 @@ fn sweep_expired_dirs_shared_cap(
     evict_aux_lru(cx, blaze_dir, &mut kept, total_bytes, cap_bytes, ctx);
 }
 
-/// Pure parser for a 64-lowercase-hex digest filename (`[u8; 32]`).
-pub(crate) fn parse_hex_32(name: &str) -> Option<[u8; 32]> {
-    let bytes = name.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let nibble = |b: u8| -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        }
-    };
-    let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        let hi = nibble(*pair.first()?)?;
-        let lo = nibble(*pair.get(1)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
 /// Sweeps superseded loose 64-hex pack/manifest files under `v2/toolchain/` that are NOT
 /// referenced by `pinned`'s verified manifest and have been untouched past [`CACHE_EXPIRY_NS`].
 /// Never touches `clang/`, any subdirectory, non-64-hex files, or anything when the active
@@ -2112,7 +2090,8 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         if entries.kind(i) != EntryKind::File {
             continue;
         }
-        let Some(digest) = parse_hex_32(entries.name(i)) else {
+        // A 64-lowercase-hex digest file name.
+        let Ok(digest) = blaze_hex::decode_lower_array::<32>(entries.name(i).as_bytes()) else {
             continue;
         };
         if keep.binary_search(&digest).is_ok() {

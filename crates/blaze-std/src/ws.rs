@@ -6,7 +6,7 @@
 //!   `Text`/`Binary` messages, permits interleaved control frames per RFC 6455 §5.4, validates
 //!   UTF-8 on `Text` and `Close` reasons, and enforces [`WsLimits`] before allocating payloads.
 //! - Computes the RFC 6455 §1.3 `Sec-WebSocket-Accept` header via [`accept_key`] using a
-//!   self-contained pure-core SHA-1 and `blaze_base64::STANDARD`.
+//!   `blaze_sha1` and `blaze_base64::STANDARD`.
 //! - Zero `unsafe`, zero integer `as` casts, zero `.clone()`, zero panicking slice indexing.
 
 use core::alloc::Allocator;

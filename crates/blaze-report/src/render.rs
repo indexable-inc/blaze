@@ -358,10 +358,10 @@ fn path(out: &mut String, path: &str, caps: Caps, roots: &Roots<'_>) {
         for byte in target.iter().flat_map(|piece| piece.bytes()) {
             match byte {
                 b'%' | b' ' | 0..=0x1f | 0x7f.. => {
-                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                    let [high, low] = blaze_hex::byte_upper(byte);
                     out.push('%');
-                    out.push(HEX[(byte >> 4) as usize] as char);
-                    out.push(HEX[(byte & 0xf) as usize] as char);
+                    out.push(char::from(high));
+                    out.push(char::from(low));
                 }
                 _ => out.push(byte as char),
             }

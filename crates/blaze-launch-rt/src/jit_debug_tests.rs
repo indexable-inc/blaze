@@ -54,35 +54,6 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(word)
 }
 
-fn uleb_at(b: &[u8], at: &mut usize) -> u64 {
-    let (mut value, mut shift) = (0u64, 0u32);
-    loop {
-        let byte = b[*at];
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return value;
-        }
-    }
-}
-
-fn sleb_at(b: &[u8], at: &mut usize) -> i64 {
-    let (mut value, mut shift) = (0i64, 0u32);
-    loop {
-        let byte = b[*at];
-        *at += 1;
-        value |= i64::from(byte & 0x7f) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            if shift < 64 && byte & 0x40 != 0 {
-                value |= -1i64 << shift;
-            }
-            return value;
-        }
-    }
-}
-
 fn cstr(b: &[u8], at: usize) -> &[u8] {
     let len = b[at..].iter().position(|&c| c == 0).expect("a NUL");
     &b[at..at + len]
@@ -124,7 +95,7 @@ fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut AVec<'_, Read<'o>>) -> us
         files.push(name);
         at += name.len() + 1;
         for _ in 0..3 {
-            uleb_at(line, &mut at);
+            blaze_leb128::read_u64(line, &mut at).unwrap();
         }
     }
     assert_eq!(at + 1, program, "the header length covers the file table");
@@ -135,7 +106,7 @@ fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut AVec<'_, Read<'o>>) -> us
         at += 1;
         match op {
             0 => {
-                let len = uleb_at(line, &mut at) as usize;
+                let len = blaze_leb128::read_u64(line, &mut at).unwrap() as usize;
                 match line[at] {
                     2 => address = u64_at(line, at + 1),
                     1 => out.push((address, b"", 0, 0)),
@@ -144,10 +115,10 @@ fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut AVec<'_, Read<'o>>) -> us
                 at += len;
             }
             1 => out.push((address, files[file as usize - 1], row, column)),
-            2 => address += uleb_at(line, &mut at),
-            3 => row += sleb_at(line, &mut at),
-            4 => file = uleb_at(line, &mut at),
-            5 => column = uleb_at(line, &mut at),
+            2 => address += blaze_leb128::read_u64(line, &mut at).unwrap(),
+            3 => row += blaze_leb128::read_i64(line, &mut at).unwrap(),
+            4 => file = blaze_leb128::read_u64(line, &mut at).unwrap(),
+            5 => column = blaze_leb128::read_u64(line, &mut at).unwrap(),
             other => panic!("opcode {other}"),
         }
     }

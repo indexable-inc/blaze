@@ -64,6 +64,8 @@ blaze-radix.workspace = true
 blaze-reclaim.workspace = true
 blaze-report.workspace = true
 blaze-sha256.workspace = true
+# `ws::accept_key` and `otp`'s HMAC-SHA-1: SHA-1's one home.
+blaze-sha1.workspace = true
 blaze-spin.workspace = true
 # Pure `#![no_std]` leaf battery crates re-exported under `bstd::*` (zero third-party deps):
 # `bstd::base64`, `bstd::toml`, `bstd::semver`, `bstd::tar`, `bstd::search`, `bstd::bitflags`,

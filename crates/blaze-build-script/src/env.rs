@@ -229,12 +229,8 @@ fn config(given: &Given<'_, '_>) -> [u8; 16] {
         hasher.part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|v| v.as_bytes()));
     }
     let id = hasher.finish();
-    let mut out = [0; 16];
-    for (at, byte) in id.0[..8].iter().enumerate() {
-        out[at * 2] = b"0123456789abcdef"[usize::from(byte >> 4)];
-        out[at * 2 + 1] = b"0123456789abcdef"[usize::from(byte & 15)];
-    }
-    out
+    let Some(first) = id.0.first_chunk::<8>() else { unreachable!("a content id is 32 bytes") };
+    blaze_hex::encode_array(first)
 }
 
 /// `major.minor.patch[-pre][+build]` split as Cargo's `CARGO_PKG_VERSION_*` give it.

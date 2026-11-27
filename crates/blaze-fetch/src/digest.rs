@@ -10,7 +10,10 @@
 //! blaze-audit pins sources by these; the fetch of a lock's crates checks its SHA-256 directly
 //! ([`crate::fetch`]).
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::{
+    borrow::ToOwned,
+    string::{String, ToString},
+};
 use core::fmt;
 
 /// An algorithm a pin may be in.
@@ -131,12 +134,13 @@ impl Digest {
             return Err(DigestRefused::NotHex { algo, text: text.to_owned() }); // alloc: error path
         }
         let refused = || DigestRefused::Length { algo, text: text.to_owned(), digits: hex.len() }; // alloc: error path
-        let bytes: Option<Vec<u8>> = match algo.len() {
-            32 => blaze_format::hex::decode::<32>(hex).map(|it| it.to_vec()), // alloc: once per pin read
-            64 => blaze_format::hex::decode::<64>(hex).map(|it| it.to_vec()), // alloc: once per pin read
+        // Every digit was checked above, so a decode refuses only the length: `refused`.
+        let digest = match algo.len() {
+            32 => blaze_hex::decode_array::<32>(hex.as_bytes()).ok().and_then(|it| Digest::new(algo, &it)),
+            64 => blaze_hex::decode_array::<64>(hex.as_bytes()).ok().and_then(|it| Digest::new(algo, &it)),
             _ => None,
         };
-        bytes.and_then(|it| Digest::new(algo, &it)).ok_or_else(refused)
+        digest.ok_or_else(refused)
     }
 
     /// The digest of `bytes` in `algo`, in one pass.
@@ -156,13 +160,13 @@ impl Digest {
 
     /// The hex digits, lower case, without the algo.
     pub fn hex(&self) -> String {
-        blaze_format::hex::encode(self.bytes())
+        blaze_hex::Hex(self.bytes()).to_string()
     }
 }
 
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.algo.name(), self.hex())
+        write!(f, "{}:{}", self.algo.name(), blaze_hex::Hex(self.bytes()))
     }
 }
 
@@ -196,13 +200,13 @@ impl Blake3 {
     }
 
     pub fn hex(&self) -> String {
-        blaze_format::hex::encode(&self.0)
+        blaze_hex::Hex(&self.0).to_string()
     }
 }
 
 impl fmt::Display for Blake3 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blake3:{}", self.hex())
+        write!(f, "blake3:{}", blaze_hex::Hex(&self.0))
     }
 }
 

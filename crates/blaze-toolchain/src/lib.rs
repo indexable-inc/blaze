@@ -145,13 +145,7 @@ pub struct Hex([u8; 64]);
 
 impl Hex {
     pub fn of(bytes: &[u8; 32]) -> Hex {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut out = [0u8; 64];
-        for (at, byte) in bytes.iter().enumerate() {
-            out[at * 2] = DIGITS[usize::from(byte >> 4)];
-            out[at * 2 + 1] = DIGITS[usize::from(byte & 15)];
-        }
-        Hex(out)
+        Hex(blaze_hex::encode_array(bytes))
     }
 
     pub fn as_str(&self) -> &str {
@@ -165,30 +159,15 @@ impl fmt::Display for Hex {
     }
 }
 
-/// 64 hex digits, then an optional line feed, as 32 bytes; `None` for anything else.
+/// 64 lower-case hex digits, then an optional line feed, as 32 bytes; `None` for anything else.
 pub const fn parse_hex(text: &[u8]) -> Option<[u8; 32]> {
-    let len = match text {
-        [.., b'\n'] => text.len() - 1,
-        _ => text.len(),
+    let digits = match text {
+        [digits @ .., b'\n'] => digits,
+        _ => text,
     };
-    if len != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let mut at = 0;
-    while at < 32 {
-        let (Some(high), Some(low)) = (digit(text[at * 2]), digit(text[at * 2 + 1])) else { return None };
-        out[at] = (high << 4) | low;
-        at += 1;
-    }
-    Some(out)
-}
-
-const fn digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
+    match blaze_hex::decode_lower_array::<32>(digits) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
     }
 }
 

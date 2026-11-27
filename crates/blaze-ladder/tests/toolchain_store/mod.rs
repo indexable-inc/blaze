@@ -117,16 +117,7 @@ pub fn store_base() -> Result<PathBuf, TestStoreError> {
 
 /// The store of the world `world`: one directory per key under [`store_base`].
 pub fn store_root(world: ContentId) -> Result<PathBuf, TestStoreError> {
-    Ok(store_base()?.join(hex(&world.0)))
-}
-
-fn hex(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        out.push(char::from_digit(u32::from(byte >> 4), 16).expect("a nibble is a hex digit"));
-        out.push(char::from_digit(u32::from(byte & 0xf), 16).expect("a nibble is a hex digit"));
-    }
-    out
+    Ok(store_base()?.join(blaze_hex::Hex(&world.0).to_string()))
 }
 
 /// Why the toolchain's records or the program over them could not be made, each by name.

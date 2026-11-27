@@ -59,7 +59,7 @@ fn main() {
     for entry in listing {
         let path = entry.expect("a directory entry").path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let Some(key) = blaze_format::hex::decode::<32>(name) else {
+        let Ok(key) = blaze_hex::decode_array::<32>(name.as_bytes()) else {
             panic!("{}: not a record's name (64 hex digits)", path.display())
         };
         records.push((ContentId(key), read_whole(&path, alloc)));
@@ -101,5 +101,5 @@ fn main() {
     }
     let record_bytes: usize = records.iter().map(|(_, b)| b.len()).sum();
     println!("sealed {} records ({record_bytes} bytes) into {} segments, {} objects, {total} bytes", records.len(), segments.len(), objects.len());
-    println!("origin key: {}", blaze_format::hex::encode(&signer.public().0));
+    println!("origin key: {}", blaze_hex::Hex(&signer.public().0));
 }

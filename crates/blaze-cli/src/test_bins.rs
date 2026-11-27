@@ -75,7 +75,7 @@ const OUTBOX_COMPACT_AT: usize = 64 * 1024;
 const HANDSHAKE_LEN: usize = 12;
 
 use crate::launcher_stub::{
-    ReadFileError, STUB_SLOT_SIZE, encode_hex, find_stub_slot, patch_stub_slot, read_file_bytes,
+    ReadFileError, STUB_SLOT_SIZE, find_stub_slot, patch_stub_slot, read_file_bytes,
     resign_macho_after_patch,
 };
 #[cfg(test)]
@@ -1010,7 +1010,7 @@ impl<'a, 'h> BinServer<'a, 'h> {
         let _ = chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables);
 
         let mut store_hex = String::with_capacity_in(store.len().saturating_mul(2), alloc);
-        encode_hex(store.as_bytes(), &mut store_hex);
+        blaze_hex::encode_append(store.as_bytes(), &mut store_hex);
 
         let mut runtimes = Vec::with_capacity_in(bins.len(), alloc);
         #[cfg(target_os = "macos")]

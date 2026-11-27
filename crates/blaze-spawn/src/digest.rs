@@ -70,35 +70,6 @@ where
     Ok(ContentId::of(TREE_DOMAIN, scratch.as_slice()))
 }
 
-/// `digest` as 64 lowercase hex digits.
-pub fn hex(digest: &[u8; 32]) -> [u8; 64] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (i, byte) in digest.iter().enumerate() {
-        out[2 * i] = DIGITS[usize::from(byte >> 4)];
-        out[2 * i + 1] = DIGITS[usize::from(byte & 15)];
-    }
-    out
-}
-
-/// 64 lowercase hex digits back to the 32 bytes, or `None` for anything else (an upper-case
-/// digit too: one digest has one spelling).
-pub fn unhex(text: &[u8]) -> Option<[u8; 32]> {
-    if text.len() != 64 {
-        return None;
-    }
-    let digit = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; 32];
-    for (i, pair) in text.chunks_exact(2).enumerate() {
-        out[i] = (digit(pair[0])? << 4) | digit(pair[1])?;
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -125,15 +96,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unsorted_tree_is_refused_and_hex_round_trips() {
+    fn an_unsorted_tree_is_refused() {
         let alloc = Alloc::global();
         let mut scratch = AVec::new_in(alloc);
         let files: [(&[u8], &[u8]); 2] = [(b"b", b""), (b"a", b"")];
         assert_eq!(tree_digest(files, &mut scratch), Err(TreeError::Unsorted { at: 1 }));
-        let d = file_digest(b"x").0;
-        assert_eq!(unhex(&hex(&d)), Some(d));
-        let mut upper = hex(&d);
-        upper.make_ascii_uppercase();
-        assert!(upper.iter().any(u8::is_ascii_uppercase) == false || unhex(&upper).is_none());
     }
 }

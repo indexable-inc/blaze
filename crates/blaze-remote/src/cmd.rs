@@ -134,18 +134,6 @@ impl<'a> From<Failure<'a>> for CmdError<'a> {
     }
 }
 
-/// A digest as its 64 hex digits.
-struct Hex<'d>(&'d [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
 impl fmt::Display for CmdError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -172,7 +160,7 @@ impl fmt::Display for CmdError<'_> {
             CmdError::NotWritten { namespace, writes, at } => write!(f, "namespace {namespace} is not one this store writes ({}, set in {at}); nothing pushed", Spaces(writes)),
             CmdError::KeyListRead { path, why } => write!(f, "{path}: {why}"),
             CmdError::SegmentNotFound { id } => write!(f, "segment {id}: named by the store's generation and not found in it"),
-            CmdError::SegmentNotMapped { id, digest } => write!(f, "segment {id} ({}): not mapped by this store, so its bytes cannot be pushed", Hex(digest)),
+            CmdError::SegmentNotMapped { id, digest } => write!(f, "segment {id} ({}): not mapped by this store, so its bytes cannot be pushed", blaze_hex::Hex(digest)),
             CmdError::NothingToPush { namespace, other } => write!(f, "the store holds no segment of namespace {namespace} ({other} of other namespaces stay here); nothing pushed"),
             CmdError::NotUtf8 { var } => write!(f, "{var} is not UTF-8"),
             CmdError::Seed(it) => write!(f, "{it}"),

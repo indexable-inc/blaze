@@ -25,8 +25,8 @@ blaze-sha256.workspace = true
 blaze-ed25519.workspace = true
 # Record keys (`Hasher`, `ContentId`) and BLAKE3 of files and listings.
 blaze-ids.workspace = true
-# Hex for pins.
-blaze-format.workspace = true
+# Hex for pins and tree listings: the one home.
+blaze-hex.workspace = true
 # A path's caseless form, so no two files of a record are one on a case-insensitive disk.
 blaze-unicode.workspace = true
 # gzip and tar: a `.crate`, inflated and read under the limits given, every path checked.
@@ -46,6 +46,8 @@ blaze-lex.workspace = true
 [dev-dependencies]
 # The simulation: `check` and `control`.
 blaze-sim.workspace = true
+# The tests' git packs: their trailers and index checksums.
+blaze-sha1.workspace = true
 # `Alloc::global()`, at the example's top and in tests.
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # The examples' entry frame and each test's top frame: memory from the OS, handed down.

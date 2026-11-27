@@ -17,6 +17,8 @@ doctest = false
 # blaze-own's. The deterministic CBOR is blaze-cbor, named here as `cbor` (its one home,
 # rule 30).
 [dependencies]
+# An event's `data:` line (standard, padded) and a page's key (URL-safe, unpadded).
+blaze-base64.workspace = true
 blaze-cbor.workspace = true
 blaze-own.workspace = true
 # The rings (`blaze_trace::ring`, their one home): the emitter is their 64-byte width.

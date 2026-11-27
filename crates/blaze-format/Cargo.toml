@@ -17,8 +17,7 @@ doctest = false
 [features]
 default = ["std"]
 # DEPRECATED, on by default until every caller passes an allocator (D170): the global-heap forms
-# (`Aligned`, `Writer::on_the_global_heap_until_ported`, `hex::encode`, `Put` for `std`'s
-# `Vec<u8>`).
+# (`Aligned`, `Writer::on_the_global_heap_until_ported`, `Put` for `std`'s `Vec<u8>`).
 std = ["blaze-format-core/alloc"]
 
 [dependencies]
@@ -26,6 +25,8 @@ std = ["blaze-format-core/alloc"]
 # bring a third-party package.
 blaze-format-core.workspace = true
 blaze-ids.workspace = true
+# Hex: `hex::decode`, kept for blaze-cas's plain store until it calls blaze-hex itself.
+blaze-hex.workspace = true
 # LEB128 for the cursor's `uleb`/`sleb` reads and `Put` writes: the one home.
 blaze-leb128.workspace = true
 # The own collections the `_in` forms write into (`blaze_own::Vec<u8, A>`, `String<A>`), in the

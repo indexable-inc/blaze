@@ -937,7 +937,7 @@ impl<A: Allocator + Clone> Viewer<A> {
                 w.uint(newest.0);
                 w.at
             };
-            http::base64(b, &hello[..len]);
+            blaze_base64::STANDARD.encode_append_bytes(&hello[..len], b);
             b.extend_from_slice(b"\n\n");
         });
         let page = &mut self.pages[at];

@@ -437,24 +437,6 @@ pub(crate) fn parse_peer_http_request(buf: &[u8]) -> PeerHttpRequest {
     }
 }
 
-fn lower_hex_64(bytes: &[u8; 32]) -> [u8; 64] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (i, &b) in bytes.iter().enumerate() {
-        let hi = usize::from(b >> 4);
-        let lo = usize::from(b & 0x0f);
-        if let (Some(&hc), Some(&lc), Some([dst_h, dst_l])) = (
-            HEX.get(hi),
-            HEX.get(lo),
-            out.get_mut(i * 2..i * 2 + 2),
-        ) {
-            *dst_h = hc;
-            *dst_l = lc;
-        }
-    }
-    out
-}
-
 /// Validates a `segz-<64-lower-hex>` file's 64-byte `BZS1` header: must have magic `BZS1`,
 /// version 1, `Namespace::PUBLIC` (private/LOCAL segments NEVER leave the machine), and header
 /// digest matching `expected`.
@@ -1614,7 +1596,7 @@ impl SegzPeerConn {
         alloc: A,
     ) -> Result<VerifiedWireSegment<'w, A>, SegzFetchError> {
         let conn_cx = cx.until(clock.after(CONN_WAIT));
-        let hex_bytes = lower_hex_64(&expected.0);
+        let hex_bytes = blaze_hex::encode_array::<32, 64>(&expected.0);
         let hex_str = core::str::from_utf8(&hex_bytes).map_err(|_| SegzFetchError::BadResponse("digest hex"))?;
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
         let req = bstd::mem::format_in!(
@@ -2163,7 +2145,7 @@ mod tests {
         assert_eq!(has.mask, 0b10);
         assert_eq!(has.active_transfers, 1);
 
-        let hex = lower_hex_64(&d1.0);
+        let hex = blaze_hex::encode_array::<32, 64>(&d1.0);
         let hex_str = core::str::from_utf8(&hex).expect("hex");
         let alloc = blaze_own::testing::heap().alloc();
         let req = blaze_own::format_in!(alloc, "GET /v1/segz/{hex_str} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
@@ -2237,7 +2219,7 @@ mod tests {
             let sub = bstd::mem::format_in!(cx.frame(), "blaze-peer-segz-{label}-{tag:x}");
             let peer_cargo_abs = bstd::mem::format_in!(cx.frame(), "/tmp/{}/peer-cargo", sub.as_str());
             let cargo_marker_rel = bstd::mem::format_in!(cx.frame(), "{}/peer-cargo/registry/.keep", sub.as_str());
-            let hex = lower_hex_64(&digest.0);
+            let hex = blaze_hex::encode_array::<32, 64>(&digest.0);
             let hex_str = core::str::from_utf8(&hex).expect("hex");
             let segz_rel = bstd::mem::format_in!(cx.frame(), "{}/segs/segz-{hex_str}", sub.as_str());
             let segs_dir_rel = bstd::mem::format_in!(cx.frame(), "{}/segs", sub.as_str());
@@ -2365,7 +2347,7 @@ mod tests {
         let io = Io::simulated(bstd::io::SimWorld::new(91, bstd::io::Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
-        let hex = lower_hex_64(&digest.0);
+        let hex = blaze_hex::encode_array::<32, 64>(&digest.0);
         let hex_str = core::str::from_utf8(&hex).expect("hex");
         let segz_path = bstd::mem::format_in!(cx.frame(), "priv/segz-{hex_str}");
         let raw_path = bstd::mem::format_in!(cx.frame(), "priv/seg-{hex_str}");
@@ -2414,9 +2396,9 @@ mod tests {
             let sub = bstd::mem::format_in!(cx.frame(), "blaze-peer-ka-{tag:x}");
             let peer_cargo_abs = bstd::mem::format_in!(cx.frame(), "/tmp/{}/peer-cargo", sub.as_str());
             let cargo_marker_rel = bstd::mem::format_in!(cx.frame(), "{}/peer-cargo/registry/.keep", sub.as_str());
-            let hex1 = lower_hex_64(&digest1.0);
+            let hex1 = blaze_hex::encode_array::<32, 64>(&digest1.0);
             let hex1_str = core::str::from_utf8(&hex1).expect("hex1");
-            let hex2 = lower_hex_64(&digest2.0);
+            let hex2 = blaze_hex::encode_array::<32, 64>(&digest2.0);
             let hex2_str = core::str::from_utf8(&hex2).expect("hex2");
             // Publish BOTH as raw `seg-` BLPS files to exercise `SegzKind::RawBlps` + `Bzs1Cache`.
             let seg1_rel = bstd::mem::format_in!(cx.frame(), "{}/segs/seg-{hex1_str}", sub.as_str());

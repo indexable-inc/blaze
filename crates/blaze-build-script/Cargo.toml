@@ -33,6 +33,8 @@ blaze-surface.workspace = true
 blaze-pins.workspace = true
 # `c_tasks_probe`: pins/answers/clang.json read with the no_std pull reader (no tree built).
 blaze-json.workspace = true
+# Hex, its one home: probe subjects, pins, `OUT_DIR` names, refusals' digests.
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # `Alloc::global()` in the tests and the census; `testing::heap()`, a test's root allocator (D102).
@@ -44,6 +46,8 @@ blaze-sim.workspace = true
 blaze-manifest = { workspace = true, default-features = false }
 # The census reads sources from the fetch store's records (`PackView`), never cargo's caches.
 blaze-fetch.workspace = true
+# git_tests.rs and its neighbours: the object ids and index trailers of the packs they build.
+blaze-sha1.workspace = true
 
 [lints]
 workspace = true

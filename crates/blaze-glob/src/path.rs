@@ -1,6 +1,8 @@
 //! Path patterns, the dialect of gitignore and of a package's declared files: matched by
-//! segments, so no wildcard ever matches a `/`. The one matcher of it (blaze-roots' `Glob` and
-//! blaze-git's ignore rules call it; `tools/homes.txt`).
+//! segments, so no wildcard ever matches a `/`. The one matcher of it (`tools/homes.txt`):
+//! blaze-roots' `Glob` calls it. git's ignore rules match bytes, not characters, so blaze-git's
+//! `ignore`, blaze-build-script's `git_ignore` and astlog's walk keep their matchers until this
+//! module has a bytewise form.
 //!
 //! In a pattern:
 //!

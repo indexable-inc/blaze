@@ -73,9 +73,7 @@ where
                 message.extend_from_slice(file.path.trim_start_matches("/0/").as_bytes());
                 message.push(0x1F);
                 let chain = crate::work::item_chain(&file.outline, item, text);
-                for shift in (0..16).rev() {
-                    message.push(b"0123456789abcdef"[((chain >> (shift * 4)) & 0xF) as usize]);
-                }
+                message.extend_from_slice(&blaze_hex::encode_u64(chain));
             }
             None => message.push(0x1F),
         }

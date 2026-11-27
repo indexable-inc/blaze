@@ -449,7 +449,7 @@ struct Short<'b>(&'b [u8; 32]);
 
 impl fmt::Display for Short<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0[..6].iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0[..6]), f)
     }
 }
 
@@ -1637,14 +1637,9 @@ impl Start {
         if hex.len() != 64 {
             return Err(EntryRefused { why: "the symbol is not 64 hex digits" });
         }
-        let digit = |it: u8| (it as char).to_digit(16).map(|it| it as u8);
-        let mut symbol = [0u8; 32];
-        for (byte, pair) in symbol.iter_mut().zip(hex.chunks(2)) {
-            match (digit(pair[0]), digit(pair[1])) {
-                (Some(high), Some(low)) => *byte = high << 4 | low,
-                _ => return Err(EntryRefused { why: "the symbol holds a character that is no hex digit" }),
-            }
-        }
+        let Ok(symbol) = blaze_hex::decode_array::<32>(hex) else {
+            return Err(EntryRefused { why: "the symbol holds a character that is no hex digit" });
+        };
         Ok(Start { entry: CodeSymbol(symbol), form })
     }
 }
@@ -2620,14 +2615,9 @@ pub fn parse_record(hex: &[u8]) -> Result<RecordId, EntryRefused> {
     if hex.len() != 64 {
         return Err(EntryRefused { why: "the record is not 64 hex digits" });
     }
-    let digit = |it: u8| (it as char).to_digit(16).map(|it| it as u8);
-    let mut id = [0u8; 32];
-    for (byte, pair) in id.iter_mut().zip(hex.chunks(2)) {
-        match (digit(pair[0]), digit(pair[1])) {
-            (Some(high), Some(low)) => *byte = high << 4 | low,
-            _ => return Err(EntryRefused { why: "the record holds a character that is no hex digit" }),
-        }
-    }
+    let Ok(id) = blaze_hex::decode_array::<32>(hex) else {
+        return Err(EntryRefused { why: "the record holds a character that is no hex digit" });
+    };
     Ok(RecordId(id))
 }
 

@@ -261,10 +261,7 @@ pub enum StoredWhy {
 
 impl core::fmt::Display for StoredError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("the stored file ")?;
-        for byte in self.sha256 {
-            write!(f, "{byte:02x}")?;
-        }
+        write!(f, "the stored file {}", blaze_hex::Hex(&self.sha256))?;
         match self.why {
             StoredWhy::NoArea => write!(f, " was asked of a record opened with no file area ({FILE_AREA}); it is not read in place of one (rule 3)"),
             StoredWhy::NotThere => write!(f, " is not in the file area ({FILE_AREA}): the record that names it was made by a home that kept it"),

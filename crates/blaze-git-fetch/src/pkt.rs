@@ -71,9 +71,10 @@ pub fn delim<B: Allocator>(out: &mut Vec<u8, B>) -> Result<(), PktWhy> {
     out.try_extend_from_slice(b"0001").map_err(PktWhy::Alloc)
 }
 
+/// A line's four-digit length; the callers hold it to [`MOST`] + 4, under `u16::MAX`.
 fn hex4(n: usize) -> [u8; 4] {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    [DIGITS[(n >> 12) & 15], DIGITS[(n >> 8) & 15], DIGITS[(n >> 4) & 15], DIGITS[n & 15]]
+    let Ok(n) = u16::try_from(n) else { unreachable!("a pkt-line's length is at most MOST + 4") };
+    blaze_hex::encode_u16(n)
 }
 
 /// Reads pkt-lines from a whole response.
@@ -99,10 +100,7 @@ impl<'a> Lines<'a> {
             return Ok(None);
         }
         let head = rest.get(..4).ok_or(PktWhy::Truncated)?;
-        let mut len = 0usize;
-        for &b in head {
-            len = len * 16 + (b as char).to_digit(16).ok_or(PktWhy::Length)? as usize;
-        }
+        let len = usize::from(u16::from_be_bytes(blaze_hex::decode_array::<2>(head).map_err(|_| PktWhy::Length)?));
         let pkt = match len {
             0 => Pkt::Flush,
             1 => Pkt::Delim,

@@ -20,6 +20,8 @@ blaze-own.workspace = true
 blaze-fetch.workspace = true
 # A pack's refusal in words (`Show`).
 blaze-text.workspace = true
+# A shelf file's 64-digit name (`Hex`, `parse_hex`, `PINNED` at compile time).
+blaze-hex.workspace = true
 # The sysroot's units as the edition rule takes them (`Sysroot`); the tool's resolution.
 blaze-unit-graph.workspace = true
 

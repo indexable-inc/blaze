@@ -19,6 +19,7 @@ blaze-git-fetch.workspace = true
 blaze-hash.workspace = true
 blaze-memchr.workspace = true
 blaze-own.workspace = true
+blaze-sha1.workspace = true
 blaze-zstd.workspace = true
 
 [dev-dependencies]

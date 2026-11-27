@@ -39,22 +39,10 @@ pub(crate) fn put_u64<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-/// Bytes as lowercase hex, written straight into whatever formats it: no text is made.
-#[derive(Clone, Copy)]
-pub(crate) struct Hex<'b>(pub(crate) &'b [u8]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
-/// A digest's 64 hex digits, as a name or a message shows it.
-pub(crate) fn hex(id: &ContentId) -> Hex<'_> {
-    Hex(&id.0)
+/// A digest's 64 hex digits, as a name or a message shows it: written straight into whatever
+/// formats it, no text made.
+pub(crate) fn hex(id: &ContentId) -> blaze_hex::Hex<'_> {
+    blaze_hex::Hex(&id.0)
 }
 
 /// A list of at most `MOST` items in `A`: the one bound an encoder and its decoder share. A

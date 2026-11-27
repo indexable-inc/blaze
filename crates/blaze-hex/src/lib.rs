@@ -262,6 +262,19 @@ pub fn encode_array<const N: usize, const OUT: usize>(bytes: &[u8; N]) -> [u8; O
     out
 }
 
+/// `bytes` in lowercase hex into the caller's array, as the written `&str`: a fixed digest's
+/// name on the stack with no error to handle (`let mut name = [0u8; 64]; let name =
+/// encode_array_str(&digest, &mut name);`). An array not twice the input is a compile error.
+#[inline]
+pub fn encode_array_str<'o, const N: usize, const OUT: usize>(bytes: &[u8; N], out: &'o mut [u8; OUT]) -> &'o str {
+    const { assert!(OUT == 2 * N, "a hex array holds two digits a byte") };
+    encode_exact(bytes, out, false);
+    match core::str::from_utf8(out) {
+        Ok(text) => text,
+        Err(error) => unreachable!("hex digits are ASCII: {error}"),
+    }
+}
+
 /// Every nibble of `value`, most significant first.
 #[inline]
 #[must_use]
