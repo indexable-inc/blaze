@@ -21,8 +21,7 @@ error: llvm-sys can't find LLVM  [llvm: pin]
   │ `LLVM_SYS_231_PREFIX` is not set
   └ blocks 247 packages, including blaze-engine
 
-  fix   nix develop
-   or   python3 .github/scripts/llvm.py fetch --target aarch64-apple-darwin --dir ~/.blaze/llvm
+  fix   python3 .github/scripts/llvm.py fetch --target aarch64-apple-darwin --dir ~/.blaze/llvm
         export LLVM_SYS_231_PREFIX=~/.blaze/llvm
 
   log   ~/.cache/blaze/workers/67e8ace3/log      more  blaze explain llvm-sys
