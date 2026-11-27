@@ -544,7 +544,7 @@ mod termination {
         }
         let _case = super::Case("Reparser::top_level_item");
         Reparser::top_level_item().parse(input);
-        let _guard = stdx::panic_context::enter("Reparser::trait_item".to_owned());
+        let _case = super::Case("Reparser::trait_item");
         Reparser::trait_item().parse(input);
     }
 

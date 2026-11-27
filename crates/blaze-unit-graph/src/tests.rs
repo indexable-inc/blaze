@@ -1565,11 +1565,7 @@ version = \"0.0.0\"
     let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
     let shell_id = lock.named("shell").next().expect("shell");
     let bgit_id = lock.named("bgit").next().expect("bgit");
-    let pkg = |name: &str, deps: StdVec<Dep<'static>>| -> Package<'static> {
-        let mut d = Vec::new_in(a());
-        for dep in deps {
-            d.push(dep);
-        }
+    let pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
         Package {
             name: t(name),
             edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
@@ -1579,12 +1575,12 @@ version = \"0.0.0\"
             build: None,
             links: None,
             features: Vec::new_in(a()),
-            deps: d,
+            deps,
             meta: crate::PackageMeta::unstated(a()),
             patched_from: Vec::new_in(a()),
         }
     };
-    let line = |key: &str, platform: Option<&str>, source: DepSource<'static>| Dep {
+    let line =|key: &str, platform: Option<&str>, source: DepSource<'static>| Dep {
         key: t(key),
         package: t(key),
         kind: DepKind::Normal,
@@ -1597,7 +1593,7 @@ version = \"0.0.0\"
     let shell = |bgit: DepSource<'static>| {
         pkg(
             "shell",
-            vec![line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
+            vec_t![line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
         )
     };
     let target = mac();
@@ -1626,13 +1622,13 @@ version = \"0.0.0\"
     let asked = ask();
     let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
     res.member(shell_id, shell(DepSource::Path)).expect("member shell");
-    res.package(bgit_id, Some(pkg("bgit", vec![]))).expect("path package bgit");
+    res.package(bgit_id, Some(pkg("bgit", vec_t![]))).expect("path package bgit");
     let graph = match res.pass().expect("pass") {
         Pass::Done(graph) => graph,
         Pass::Need(ids) => panic!("asked for {} package(s) with every reached package answered", ids.len()),
         Pass::Partial(_) => panic!("partial with every reached package answered"),
     };
-    let names: StdVec<&str> = graph.units.iter().map(|u| u.name.as_str()).collect();
+    let names: Vs<&str> = graph.units.iter().map(|u| u.name.as_str()).collect_in(a());
     assert!(names.contains(&"bgit"), "bgit is a unit: {names:?}");
     assert!(!names.contains(&"winonly"), "a cfg(windows) line was reached on macOS: {names:?}");
 }
