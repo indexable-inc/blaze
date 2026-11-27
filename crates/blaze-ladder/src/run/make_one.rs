@@ -4333,6 +4333,10 @@ pub struct Maker<'n, G: Grant = Fixture, T: Typing<RecordsProgram<'n>> = SecondC
     /// Cached `compiler_builtins` soft-float routine bindings usable even before `self.made` is
     /// constructed (e.g. warm export LTO runs with 100% `HomeCodeStore` hits).
     routines: core::cell::OnceCell<crate::front2::builtins_shim::Bound>,
+    /// The command's shared lazy front ([`Maker::share_front`]), attached to the program in the
+    /// make that makes it ([`Maker::construct`]), so that FIRST make reads and fills it too.
+    /// `None`: the program's heads and constants are its own.
+    shared: Option<crate::front2::program::lazy::SharedLazyFrontHandle>,
 }
 
 impl<'n> Maker<'n, Fixture, SecondCheck> {
@@ -4468,6 +4472,22 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             lto_lir_capture: None,
             captured_lir: None,
             routines: core::cell::OnceCell::new(),
+            shared: None,
+        }
+    }
+
+    /// The maker's program reads and fills `shared` (`LazyProgram::attach_shared`) from the make
+    /// that makes it on: what one front over many workers' makers needs (blaze-cli
+    /// test_drive.rs `SuiteFront`). Before, the caller attached the handle after the make that
+    /// made the program, so each maker's first make lowered its heads and evaluated its
+    /// constants privately. A program made already is attached now. The first handle a maker is
+    /// given is its program's for life (`attach_shared` keeps the first).
+    pub fn share_front(&mut self, shared: crate::front2::program::lazy::SharedLazyFrontHandle) {
+        if let Some((program, _)) = self.made.as_ref() {
+            program.attach_shared(&shared);
+        }
+        if self.shared.is_none() {
+            self.shared = Some(shared);
         }
     }
 
@@ -4939,7 +4959,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
     /// item that make is of).
     fn construct(&mut self, tabled: ItemKey) -> Result<(), RunError> {
         if self.made.is_none() {
-            let program = program_of(self.names, self.entry, self.start, self.alloc)?;
+            let program = program_of(self.names, self.entry, self.start, self.shared.as_ref(), self.alloc)?;
             self.checks.constructed += 1;
             // A lazy program holds no checked body when made: 0, counted as the claim reads it.
             self.checks.by_construction += (0..program.fn_count()).filter(|&c| program.function(c).body.is_some()).count();
@@ -4956,9 +4976,20 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
 
 /// The lazy program over `names`, its body sources set and its start decided: the one way a
 /// maker's program is made ([`Maker`]'s first make, and the test double [`FromRecord::rechecked`]).
-fn program_of<'n>(names: NamesRecords<'n>, entry: Option<ItemKey>, start: crate::run::special::MakerStart, alloc: Alloc<'static>) -> Result<RecordsProgram<'n>, RunError> {
+/// `shared`: the command's shared front ([`Maker::share_front`]), attached before the start is
+/// decided, which may lower heads (`rust_start`), so nothing of the program is lowered privately.
+fn program_of<'n>(
+    names: NamesRecords<'n>,
+    entry: Option<ItemKey>,
+    start: crate::run::special::MakerStart,
+    shared: Option<&crate::front2::program::lazy::SharedLazyFrontHandle>,
+    alloc: Alloc<'static>,
+) -> Result<RecordsProgram<'n>, RunError> {
     let NamesRecords { records, frame, lang_crates, body_sources } = names;
     let mut program = RecordsProgram::from_records(records, frame, lang_crates, entry, alloc).map_err(RunError::Front2)?;
+    if let Some(shared) = shared {
+        program.attach_shared(shared);
+    }
     if let Some(sources) = body_sources {
         program.set_body_sources(sources);
     }
@@ -4977,7 +5008,7 @@ impl<'n> FromRecord<RecheckedRecords<'n>> {
     /// a lazy program of its own over `names` (the same records, start and entry as the maker
     /// it serves; [`Maker::new`]'s start rule), handed over as a typed record would hand them.
     pub fn rechecked(names: NamesRecords<'n>, entry: Option<ItemKey>, alloc: Alloc<'static>) -> Result<FromRecord<RecheckedRecords<'n>>, RunError> {
-        let program = program_of(names, entry, crate::run::special::MakerStart::ByRule, alloc)?;
+        let program = program_of(names, entry, crate::run::special::MakerStart::ByRule, None, alloc)?;
         Ok(FromRecord(crate::front2::program::lazy::typed::Rechecked::new(program, alloc)))
     }
 }

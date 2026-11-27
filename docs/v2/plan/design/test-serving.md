@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "How `blaze test` serves its test processes' first calls: what the one CI profile of `blaze test .` on blaze (linux arm64, 48 workers, 1,726 s) says the time went to (16 saturated code workers, not the command thread's 1 ms tick), what each code worker holds privately and why the 16 stays until blaze-ladder's names records are shareable, the floor, and the pieces: code-making width from the pool, the sans-IO serving core `ServeLoop` in blaze-run (built, with its simulation; its driver in test_drive.rs is the next piece), and the record walk moved to the workers."
+summary: "How `blaze test` serves its test processes' first calls: what the one CI profile of `blaze test .` on blaze (linux arm64, 48 workers, 1,726 s) says the time went to (16 saturated code workers, not the command thread's 1 ms tick), what each code worker holds privately and why the 16 stays until blaze-ladder's names records are shareable (each of `Records`' memos classified, the ones that are not pure of their key named) and a make's scratch has a frame of its own, the floor, and the pieces: code-making width from the pool, the sans-IO serving core `ServeLoop` in blaze-run (built, with its simulation; its driver in test_drive.rs is the next piece), and the record walk moved to the workers."
 date: 2026-11-27
 ---
 # Serving test processes
@@ -92,23 +92,56 @@ makers, resets and trims the frame to 16 MiB, and builds them again. Per make it
 | the made entry's bytes (`scratch`) | the worker's heap vector, cleared per make | the entry | (b), per task already |
 | the proc-macro runner (`WorkerProcs`), its trees count (`TreesSeen`) | the worker | a pointer, a count | (c), tiny |
 
-So the two pieces that make a worker large are both blaze-ladder's, and neither can be changed
-from blaze-cli: the names records are not `Sync`, and a make's scratch has no allocator of its
-own. **The cap stays until they change** (the `MAX_CODE_WORKERS` comment names the change):
+So the two pieces that make a worker large are both blaze-ladder's (and blaze-scope's), and
+neither can be changed from blaze-cli: the names records are not `Sync`, and a make's scratch
+has no allocator of its own. **The cap stays until they change** (the `MAX_CODE_WORKERS`
+comment names the change). Built: `Maker::share_front` (make_one.rs) takes the suite's
+`SharedLazyFrontHandle` as the maker is made and `program_of` attaches it before the start is
+decided, so the FIRST make of each maker reads the shared front too (before, `SuiteFront`
+attached it after the make that made the program).
 
-1. `Records` made `Sync` (its memos sharded behind `blaze_core::lock::ReadLock`s as
-   `SharedLazyFront` shards its tables, or filled before the workers start), so `pooled` opens
-   each suite's `NamesRecords` once, in the command's frame, and every worker's maker borrows
-   them. Sound because every memo is a function of the records' bytes (append-only, canonical),
-   as `SharedLazyFront`'s are.
-2. `Maker` (`crates/blaze-ladder/src/run/make_one.rs`) takes a per-make allocator for what one
-   make lowers and checks (a frame the worker resets per entry: skill `memory-and-data`, "a
-   task's frame, reset per item in a long task"), keeping only the session's memo in its own.
-3. `Maker` takes a `SharedLazyFrontHandle` at construction and attaches it where it makes its
-   program, so the FIRST make of each maker reads the shared front too (today `SuiteFront`
-   attaches it after the make that made the program, the same as parallel export does).
+### What blocks sharing the names records (read, 2026-11-27)
 
-With 1 and 2 a worker's footprint is its maker's memo plus one make's scratch; then
+`Records` (front2/source.rs) and what it holds, each piece with what it is and what sharing
+needs. "Pure" means the value is a function of the key over the suite's immutable records, so
+two racing computations agree and compute-outside, insert-if-absent, keep-the-first is sound.
+
+| piece | what it is | pure of its key | what sharing needs |
+|---|---|---|---|
+| `paths.proofs` (`VerifiedNames`, `OnceCell` per crate) | a crate's names record verified once | yes: the loader's bytes of the crate; its one side effect is a `Log` row on failure | `OnceLock` (CLAIMED) |
+| `items.open` (blaze-scope `RecordItems`, `OnceCell` per crate) and its `load: Rc<Loader>` | a crate's items record opened once | yes | `OnceLock`, `Arc`; blaze-scope items_record.rs |
+| blaze-scope `ItemsRecord::seen` (`RefCell<Map<At, Seen>>`), `current` (`RefCell<Map<file, CurrentFile>>`), `atoms` (`OnceCell`), `decoded` (`Cell`) | each text read once, checked against its digest; each file's items "as it is now"; cfg atoms; a statistic | `seen`, `current`: pure only if the loader's text of a file is fixed for the command (the snapshot's, not a fresh read: front_load.rs `StoreLoad::file` reads `texts`; to be confirmed); `decoded`: a statistic | sharded maps of PUBLISHED values; `CurrentFile`s made in a shared allocator; `decoded` atomic |
+| `beginnings` (`RefCell<Map<[u8;16], Option<ItemKey>>>`) | `key_beginning`'s answer | yes: binary searches over immutable rows; a race files `KeysBeginAlike` twice (a log row, not a value) | sharded map, keep first |
+| `marks` (`RefCell<Map<(crate, call), Result<TextMarks>>>`, at most `MOST_MARKED_TEXTS`) | an expansion's origin column opened once | **no, as written**: its computation REMOVES the call's entry of `origin_parts` (below), so a second racing computation finds none, files a gap in the `Log` and answers `NoExpansion`: the two disagree, and the gap voids that worker's make | `text_marks` must peek the parts, not take them (as `call_origin` and `call_text` do), or claim the key (one computation a key, others wait on it) |
+| `origin_parts` (`Rc<RefCell<Map>>`, shared with `Loader`) | a hand-off: a text read leaves its origin parts for its marks, which take them | **no**: take-once state, not a memo | kept as a memo (never removed; bounded by the expansions read) or the text's read and its marks made one claimed computation |
+| `local_starts` (`RefCell<Map<crate, Result<Map>>>`) | a crate's written-local item starts, built once by the caller's `build` | yes if `build` is (local_position.rs `in_source` scans the crate's bodies over these records); `build` runs with no borrow held | sharded map, keep first |
+| `incoherent` (`Cell<Option<(&[usize], ContentId)>>`) | `name_lang_crates`' fact, set once | yes: of the lang crates the suite names (one list a suite) | `OnceLock`; its slice made in a shared allocator, not `self.frame` |
+| `extensions` (`OnceCell` per crate) | a crate root's `#![blaze::...]` flags | yes: file 0's text | `OnceLock` |
+| `origins_opened` (`Cell<u64>`), `HeadLowerings` (heads.rs `Cell<u64>`) | statistics | n/a | atomics |
+| `reread_origins`, `no_impls`, `no_bucket_impl`, `no_item`, `no_lifetimes` (`Cell`s) | planted bugs, set by a test before it asks | n/a: configuration | set at construction (an options field) or atomics |
+| `scratch` (`RefCell<ThroughScratch>`) | the glob walk's working memory, cleared by each walk | not a memo: per-call state | one a worker (handed to the walk) or one a call; never shared |
+| `log` (`Log`: `RefCell<Vec<SourceError>>`, `Cell` dropped) | what the records could not answer; a make over records whose log is not empty is refused (`Maker::void`), and it is never cleared | **no: logic state**. Shared, one worker's records fault would void every worker's later makes of the suite | a log per make (the asking make's), which is the right design anyway: a fault voids the make that met it |
+| every memo's storage (`Alloc<'n>`, `Bump<'n>`: the worker's frame) | where the memos and the lazily made `'n` values (`CurrentFile`, `TextMarks`, the lang crates' slice) live | n/a | a thread-safe allocator (`SharedAlloc`), as `SharedLazyFront` uses: `Frame` is not `Sync` |
+| `load: &dyn Load` (front_load.rs `StoreLoad`: `unserved: RefCell`, by-need crate records, `bump`), `body_sources` and run_names.rs `RunEnvs`, `SharedTrees`/`TreesSeen` | the caller's effect layer | n/a | `Load + Sync` and its implementers made so |
+
+The lock policy (lock-policy.md, D179) names the shape these memos become: CLAIMED, each value
+PUBLISHED (as the engine's head maps), not a lock held across the computation. No lock was
+added: none of this is in this lane's paths, and a `Sync` over the unsynchronised cells above
+would be a data race in the compiler.
+
+### Why a make cannot yet be reset per entry
+
+`Maker` itself puts nothing in the frame: `program_of` hands `NamesRecords::frame` to
+`RecordsProgram::from_records`, and the lazy program keeps its memo there (lazy/mod.rs: its
+`Store`, consts, seed and shared slot; tables/task.rs: "the frame a body's lowering keeps its
+local items and expansions in"), beside the records' memos above. So the per-make scratch and
+the session's memo share one bump; separating them is a change to `LazyProgram`, `Store` and
+`Front2` (front2/program/lazy, front2/tables): the memo in an allocator named by the program's
+options, each make's lowering scratch in a frame the worker resets per entry. The proof then:
+an entry's bytes equal with the frame reset after every make and never reset, with a planted
+memo-in-the-per-entry-frame caught.
+
+With both, a worker's footprint is its maker's memo plus one make's scratch; then
 `MAX_CODE_WORKERS` is deleted and the width is `config.plan.width.min(pending_runs.len())`
 beside the pool's `cx.workers() - 1`, decided once in `DirtySuites::run`.
 
@@ -122,7 +155,8 @@ beside the pool's `cx.workers() - 1`, decided once in `DirtySuites::run`.
    command): `blaze test: a code worker started (...)`, one a worker, its count the width; and
    `blaze test: a code worker's frame reached N` for N in 64 MiB .. 4 GiB, one a worker the first
    time its frame holds that much, so the deepest row with a count is the peak footprint and the
-   counts say how many workers reached it. One `SuiteFront` a suite shares heads and constants.
+   counts say how many workers reached it. One `SuiteFront` a suite shares heads and constants,
+   handed to each maker before its first make (`Maker::share_front`).
 2. **`ServeLoop<H>` in `crates/blaze-run/src/serve_loop.rs`** (sans-IO, allocator handed in,
    typed errors): states Serving, Closed, Ended per child; events in (a frame from child c, a
    pipe chunk, child exit, an entry made by worker w, the clock at a wake); effects out (route

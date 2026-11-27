@@ -2097,13 +2097,19 @@ pub(crate) const CODES: Codes = Codes::Pooled;
 /// it stays until its cause is gone (docs/v2/plan/design/test-serving.md, "What a code worker
 /// holds"): each worker opens its OWN `NamesRecords` per suite (run_names.rs `names_in`, into
 /// its frame of up to [`WORKER_FRAME_HARD_RESET_AT`]) and its own `RecordsProgram` per kept
-/// maker, because blaze-ladder's `front2::source::Records` holds `RefCell`/`Cell` memos and is
-/// one thread's. The change that deletes this line: blaze-ladder's `Records` made `Sync` (its
-/// memos sharded behind `blaze_core::lock::ReadLock`s as `SharedLazyFront` does, or filled
-/// once before the workers start), so `pooled` opens each suite's names records ONCE and every
-/// worker's maker reads them in place; then the width is `config.plan.width.min(pending)`,
-/// decided once in `DirtySuites::run`, and nothing else. What is shared already: the suite's
-/// lowered heads, constants and member indexes ([`SuiteFront`]).
+/// maker, because blaze-ladder's `front2::source::Records` is one thread's. The pieces that
+/// keep it so, each outside this file (test-serving.md, "What blocks sharing the names
+/// records", lists them with their classification): every memo allocates into the worker's
+/// frame (`Frame` is not `Sync`); blaze-scope's `ItemsRecord` memos (`seen`, `current`) and
+/// `RecordItems`' `Rc` loader; the `Log` every make is voided by; the take-once origin parts
+/// `text_marks` removes; the held glob-walk scratch; the caller's `Load` (front_load.rs
+/// `StoreLoad`) and body sources. And a make's lowering cannot be reset per entry: the lazy
+/// program keeps its memo (store, bodies' local items and expansions) in that same frame.
+/// When both change, `pooled` opens each suite's names records ONCE, every worker's maker reads
+/// them in place, and the width is `config.plan.width.min(pending)` beside
+/// `cx.workers() - 1`, decided once in `DirtySuites::run`, and nothing else. What is shared
+/// already: the suite's lowered heads, constants and member indexes ([`SuiteFront`], handed to
+/// each maker before its first make).
 const MAX_CODE_WORKERS: usize = 16;
 
 /// How long one test's ask for its code may wait for a worker's make (rule 18): past it the test
@@ -2932,8 +2938,9 @@ pub(crate) struct SuiteSide<'s> {
 /// mechanism parallel export runs 128 workers on, engine_export.rs `SharedExportTyping`), so
 /// no head is lowered and no constant evaluated twice across workers or worker frame resets.
 /// Per suite, never per command: a type's members are the impls its program's crates hold, so
-/// two suites' heads of one item may differ. It lives while some worker's program holds it
-/// (`LazyProgram::attach_shared` keeps the handle): the slot keeps only a weak one, so a suite
+/// two suites' heads of one item may differ. Each maker is handed it as it is made
+/// (`Maker::share_front`), so its program reads it from its first make on. It lives while some
+/// worker's maker holds it: the slot keeps only a weak one, so a suite
 /// whose makers every worker has dropped frees its front with them (rule 50: nothing kept for
 /// memory's sake, nothing kept past its use).
 pub(crate) struct SuiteFront {
@@ -2960,13 +2967,6 @@ impl SuiteFront {
         }
         *live = Some(std::sync::Arc::downgrade(&made));
         made
-    }
-
-    /// `maker`'s program, once made, reads and fills the suite's front (idempotent).
-    fn share_with(&self, maker: &TestMaker<'_>) {
-        if let Some(program) = maker.program() {
-            program.attach_shared(&self.handle());
-        }
     }
 }
 
@@ -3084,14 +3084,13 @@ impl KeptMakers for SuiteMakers<'_> {
         let before_makers = self.makers.len();
         let maker = self.makers.of(job, || {
             let reader = typed.reader(cx, side.crates.snapshot(), tables);
-            Ok(Maker::of_start(names, job.entry, job.start, ByKind::new(reader), &side.builder, Some(side.make_watch), tables))
+            let mut made = Maker::of_start(names, job.entry, job.start, ByKind::new(reader), &side.builder, Some(side.make_watch), tables);
+            // Before its program exists: the first make lowers through the suite's front too.
+            made.share_front(side.front.handle());
+            Ok(made)
         })?;
         maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
-        // The program is made by the first make (or by `prepare_local`): attached on the make
-        // after its making, and kept attached for its life (`attach_shared` is idempotent).
-        side.front.share_with(maker);
         let out = job.order.make(maker, &job.proof, job.name.as_slice(), entry);
-        side.front.share_with(maker);
         say_frame_levels(self.cx, self.frame, self.reached);
         let cold_resident = self.makers.len() > before_makers && !self.makers.evicted();
         self.makes = self.makes.saturating_add(1);
