@@ -88,13 +88,28 @@ pub(crate) struct LineOpts {
 
 impl LineOpts {
     /// From `env`'s environment variables, whether `err` is a terminal and its size, `--color`,
-    /// which command runs, `--view`, and whether `--status-every` is active.
-    pub(crate) fn from_env(env: Option<&Env>, err: &Out, color: Choice, command: Command, view: View, status_every: bool) -> LineOpts {
-        // A refused read is taken as unset: it chooses only how the status line is drawn (colour,
-        // width, unicode, live redraw), never what is built, checked or kept. Still to port to
-        // main.rs `env_var` (a `Result`), with engine_export.rs's caller in the same piece.
-        let var = |name: &str| -> Option<&str> { env?.get(&bstd::env::VarName::new(name).ok()?).ok().flatten() };
-        Self::new(&|name| var(name).map(String::from), err, color, command, view, status_every)
+    /// which command runs, `--view`, and whether `--status-every` is active. A variable the
+    /// command's `Env` may not read, or a name no variable has, is the error naming it (main.rs
+    /// `env_var`, the first one read), never read as unset (rule 3).
+    pub(crate) fn from_env(env: Option<&Env>, err: &Out, color: Choice, command: Command, view: View, status_every: bool) -> Result<LineOpts, crate::CliError> {
+        // blaze-screen names the variables it reads as it reads them (`var` answers an
+        // `Option`), so a refused read is kept here and returned once the line is made.
+        let refused: core::cell::Cell<Option<crate::CliError>> = core::cell::Cell::new(None);
+        let var = |name: &str| -> Option<String> {
+            match crate::env_var(env, name) {
+                Ok(value) => value.map(String::from),
+                Err(error) => {
+                    let first = refused.take();
+                    refused.set(Some(first.unwrap_or(error)));
+                    None
+                }
+            }
+        };
+        let line = Self::new(&var, err, color, command, view, status_every);
+        match refused.into_inner() {
+            Some(error) => Err(error),
+            None => Ok(line),
+        }
     }
 
     /// From the command's variables (`var`, read through `Env` by the caller), whether
@@ -617,6 +632,30 @@ mod tests {
     use super::*;
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::term::{Size, Tty};
+
+    /// A variable the status line reads that the command's `Env` may not read is the error
+    /// naming it, never read as unset: before, a narrowed `Env` drew the line as if `TERM`,
+    /// `NO_COLOR` and the rest were unset. With `refused.set` removed from `from_env`, the
+    /// narrowed read answers `Ok` and the first assert fails.
+    #[test]
+    fn a_status_line_variable_the_env_may_not_read_is_an_error() {
+        // A terminal, so every variable the line is drawn by is read.
+        let tty = Io::simulated(SimWorld::new(4, Limits::USUAL));
+        tty.script(|host| {
+            host.ttys[1] = Tty::Terminal(Some(Size { cols: 100, rows: 24 }));
+        }).expect("sim host");
+        let err = tty.need_err().expect("err");
+        let vars =bstd::env::Vars::from_pairs_in(&[("TERM", "dumb")], blaze_own::testing::heap().alloc());
+        let whole = Env::from_vars(vars);
+        let home = bstd::env::VarName::new("HOME").expect("a name");
+        let narrowed = whole.only(core::slice::from_ref(&home));
+        match LineOpts::from_env(Some(&narrowed), &err, Choice::Auto, Command::Check, View::Person, false) {
+            Err(crate::CliError::EnvNotAllowed(_)) => {}
+            other => panic!("a narrowed Env must refuse the status line's variables, got {:?}", other.map(|line| line.live)),
+        }
+        assert!(LineOpts::from_env(Some(&whole), &err, Choice::Auto, Command::Check, View::Person, false).is_ok(), "an allowed read");
+        assert!(LineOpts::from_env(None, &err, Choice::Auto, Command::Check, View::Person, false).is_ok(), "no grant reads nothing");
+    }
 
     #[test]
     fn non_tty_and_machine_views_disable_inline_tui() {

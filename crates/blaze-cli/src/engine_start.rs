@@ -258,7 +258,7 @@ pub(crate) fn command(
         Command::Check => blaze_screen::Command::Check,
     };
     let view = flags.view.unwrap_or(blaze_report::frame::plain::View::Person);
-    let line = crate::run_line::LineOpts::from_env(env, err, flags.color, screen_cmd, view, flags.status_every.is_some());
+    let line = crate::run_line::LineOpts::from_env(env, err, flags.color, screen_cmd, view, flags.status_every.is_some())?;
     let status_opts = crate::run_line::StatusOpts::for_run(screen_cmd, view, flags.quiet, line.terminal);
     let line = crate::run_line::LineOpts {
         live: line.live && matches!(command, Command::Run | Command::Test) && !flags.quiet,

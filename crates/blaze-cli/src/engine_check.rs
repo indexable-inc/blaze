@@ -509,7 +509,7 @@ fn serve(
                         blaze_screen::Command::Check,
                         view,
                         flags.status_every.is_some(),
-                    );
+                    )?;
                     let ran = crate::run_line::watched(cx, err, clock, line, |watch, bg| {
                         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
                         let live = line.live.then_some(bg);
