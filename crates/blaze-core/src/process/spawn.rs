@@ -518,9 +518,9 @@ unsafe fn clone_on(stack: *mut u8, plan: &Plan, fds: [RawFd; 3], ask: &ChildAsk<
     };
     let mut pidfd: libc::c_int = -1;
     // SAFETY: all zeros is a valid `sigset_t`; the calls below fill it.
-    let mut all: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut all: libc::sigset_t = unsafe { core::mem::zeroed() };
     // SAFETY: as above.
-    let mut was: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut was: libc::sigset_t = unsafe { core::mem::zeroed() };
     // SAFETY: a `sigset_t` to fill.
     unsafe { libc::sigfillset(&mut all) };
     // Until the child has reset its handlers, a signal would run one of the daemon's on the
@@ -621,7 +621,7 @@ extern "C" fn run(arg: *mut libc::c_void) -> libc::c_int {
     };
     for signal in 1..65 {
         // SAFETY: all zeros is a valid `sigaction`; the call writes it.
-        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut old: libc::sigaction = unsafe { core::mem::zeroed() };
         // SAFETY: a `sigaction` on the stack to write; a signal the C library keeps for itself
         // fails. Async-signal-safe.
         if unsafe { libc::sigaction(signal, ptr::null(), &mut old) } != 0 {
@@ -633,14 +633,14 @@ extern "C" fn run(arg: *mut libc::c_void) -> libc::c_int {
             continue;
         }
         // SAFETY: as above.
-        let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut default: libc::sigaction = unsafe { core::mem::zeroed() };
         default.sa_sigaction = libc::SIG_DFL;
         // SAFETY: a `sigaction` on the stack to read. Async-signal-safe. Signals stay blocked
         // (the parent's mask, inherited) until every handler of the daemon's is reset.
         unsafe { libc::sigaction(signal, &default, ptr::null_mut()) };
     }
     // SAFETY: all zeros is a valid `sigset_t`.
-    let mut none: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut none: libc::sigset_t = unsafe { core::mem::zeroed() };
     // SAFETY: a `sigset_t` on the stack to empty. Async-signal-safe.
     unsafe { libc::sigemptyset(&mut none) };
     // SAFETY: a `sigset_t` to read; every handler is the default now, so an unblocked signal

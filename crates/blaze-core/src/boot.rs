@@ -10,7 +10,7 @@
 //! A host with neither has no boot fact: a typed [`NoBoot`] naming what was read, never a
 //! made-up one (a boot that compared equal across a reboot would trust what a power cut tore).
 
-use std::fmt;
+use core::fmt;
 
 /// 16 bytes naming the boot the process runs in: equal within one boot, different across two.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -30,7 +30,7 @@ impl fmt::Display for NoBoot {
     }
 }
 
-impl std::error::Error for NoBoot {}
+impl core::error::Error for NoBoot {}
 
 /// A UUID's text (`8-4-4-4-12` hex digits, either case, a trailing newline or NUL allowed) as
 /// its 16 bytes.
@@ -78,7 +78,7 @@ pub(crate) fn system() -> Result<Boot, NoBoot> {
             c"kern.bootsessionuuid".as_ptr(),
             buf.as_mut_ptr().cast(),
             &mut len,
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             0,
         )
     };

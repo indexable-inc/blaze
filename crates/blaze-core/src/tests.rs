@@ -574,9 +574,9 @@ fn pack_bytes() -> Vec<u8> {
     let block = crate::DIRECT_ALIGN as usize;
     let mut bytes = Vec::new();
     for fill in [b'a', b'b', b'c'] {
-        bytes.extend(std::iter::repeat_n(fill, block));
+        bytes.extend(core::iter::repeat_n(fill, block));
     }
-    bytes.extend(std::iter::repeat_n(b'd', 100));
+    bytes.extend(core::iter::repeat_n(b'd', 100));
     bytes
 }
 
@@ -2008,13 +2008,13 @@ fn send_rounds(
         let ((), cycle) = blaze_alloc_count::measure(|| {
             effects.push(Effect::Send {
                 conn: client,
-                bytes: std::mem::take(sending),
+                bytes: core::mem::take(sending),
                 tag: Tag(10),
             });
             effects.push(Effect::Recv {
                 conn: server,
                 most: 64,
-                into: std::mem::take(receiving),
+                into: core::mem::take(receiving),
                 tag: Tag(11),
             });
             driver.submit(&mut effects);
@@ -2027,7 +2027,7 @@ fn send_rounds(
                 Completion { done: Done::Sent(sent), .. },
                 Completion { done: Done::Read(read), .. },
             ] if sent.is_empty() && read == b"ping" => {
-                *buffers = [std::mem::take(sent), std::mem::take(read)];
+                *buffers = [core::mem::take(sent), core::mem::take(read)];
             }
             other => panic!("round {round}: {other:?}"),
         }

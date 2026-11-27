@@ -29,7 +29,7 @@
 //! and each test reads only the rows of its own locks. Last, two real threads contend one lock
 //! and record one wait behind the holder.
 
-use std::{
+use core::{
     any::type_name,
     fmt::Write as _,
     mem,

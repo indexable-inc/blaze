@@ -156,8 +156,8 @@ impl fmt::Display for WaitError {
     }
 }
 
-impl std::error::Error for WaitError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for WaitError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.why {
             Why::Io(error) => Some(error),
             Why::Stuck { .. } | Why::Ran { .. } => None,

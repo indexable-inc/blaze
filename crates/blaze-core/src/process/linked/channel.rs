@@ -100,7 +100,7 @@ impl core::fmt::Display for ChannelError {
     }
 }
 
-impl std::error::Error for ChannelError {}
+impl core::error::Error for ChannelError {}
 
 /// How a read by deadline went.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -482,7 +482,7 @@ mod tests {
     //! socket has closed the connection. The EPIPE error is still returned" (Linux), and
     //! SO_NOSIGPIPE on macOS (socket(2): "do not generate SIGPIPE, instead return EPIPE").
 
-    use std::time::Duration;
+    use core::time::Duration;
 
     use super::*;
     use crate::wait::Monotonic;

@@ -163,7 +163,7 @@ pub mod world;
 pub mod listing;
 pub mod os;
 
-use std::{fmt, time::Duration};
+use core::{fmt, time::Duration};
 
 pub use crate::listing::{Kind, Leaf, Listing, ListingBuilder, ListingError};
 
@@ -1702,7 +1702,7 @@ enum Writable {
 impl Drop for Writable {
     fn drop(&mut self) {
         if let Writable::Sim { bytes, back } = self {
-            *back.lock() = Some(std::mem::take(bytes));
+            *back.lock() = Some(core::mem::take(bytes));
         }
     }
 }
@@ -2186,7 +2186,7 @@ impl fmt::Display for Stalled {
     }
 }
 
-impl std::error::Error for Stalled {}
+impl core::error::Error for Stalled {}
 
 impl From<Stalled> for std::io::Error {
     fn from(stalled: Stalled) -> std::io::Error {

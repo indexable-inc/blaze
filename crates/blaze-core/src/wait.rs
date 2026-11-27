@@ -261,7 +261,7 @@ pub(crate) fn word_wake(word: &crate::atomic::AtomicU32, all: bool) {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn wait_shared(
     what: &'static str,
-    word: &std::sync::atomic::AtomicU64,
+    word: &core::sync::atomic::AtomicU64,
     expected: u32,
     deadline: Deadline,
     clock: &impl Clock,
@@ -279,7 +279,7 @@ pub fn wait_shared(
 /// `futex(FUTEX_WAKE)` without `FUTEX_PRIVATE_FLAG` on Linux (from either driver: a wake does
 /// not block), `os_sync_wake_by_address_all` with `OS_SYNC_WAKE_BY_ADDRESS_SHARED` on macOS.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn wake_shared(word: &std::sync::atomic::AtomicU64) {
+pub fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     #[cfg(target_os = "linux")]
     direct::wake_shared(word);
     #[cfg(target_os = "macos")]
@@ -379,7 +379,7 @@ impl Default for Parker {
 
 /// A future's waker that unparks the one thread parked on this [`Parker`]: what
 /// [`block_on`] polls with, and any other thread that polls futures parked on its own.
-impl std::task::Wake for Parker {
+impl core::task::Wake for Parker {
     fn wake(self: std::sync::Arc<Self>) {
         self.unpark();
     }
@@ -398,8 +398,8 @@ pub enum Unfinished {
     Wait(WaitError),
 }
 
-impl std::fmt::Display for Unfinished {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Unfinished::TimedOut { what, within } => {
                 write!(f, "waiting for {what}: not done in {within:?} (rule bounded-progress)")
@@ -409,8 +409,8 @@ impl std::fmt::Display for Unfinished {
     }
 }
 
-impl std::error::Error for Unfinished {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Unfinished {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Unfinished::TimedOut { .. } => None,
             Unfinished::Wait(error) => Some(error),
@@ -423,7 +423,7 @@ impl std::error::Error for Unfinished {
 /// on a [`Monotonic`] clock begun at the call. `None` is for a future whose every wait is
 /// bounded by deadlines of its own (an HTTP request's, which its client ends by its timeout),
 /// and says so in `what`. The tree's one "poll a future on this thread": no runtime under it.
-pub fn block_on<F: std::future::Future>(
+pub fn block_on<F: core::future::Future>(
     what: &'static str,
     within: Option<Duration>,
     future: F,
@@ -436,9 +436,9 @@ pub fn block_on<F: std::future::Future>(
     let clock = Monotonic::new();
     let deadline = within.map(|it| Deadline::after(Clock::now(&clock), it));
     let parker = Arc::new_in(Parker::new(), Global);
-    let waker = std::task::Waker::from(Arc::clone(&parker));
+    let waker = core::task::Waker::from(Arc::clone(&parker));
     let mut cx = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
+    let mut future = core::pin::pin!(future);
     // Bounded by `deadline` (or by the future's own, for `None`): each turn either ends the
     // future, or parks until a wake or the deadline, and the deadline ends the loop.
     loop {
@@ -475,7 +475,7 @@ impl parking::Futex for ThreadPark<'_> {
         clock: &C,
     ) -> Result<Waited<()>, WaitError> {
         until(what, clock, deadline, |left| {
-            if word.load(std::sync::atomic::Ordering::Acquire) != expected {
+            if word.load(core::sync::atomic::Ordering::Acquire) != expected {
                 return Ok(Once::Ready(()));
             }
             match left {

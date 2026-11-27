@@ -91,7 +91,7 @@ impl Shared {
         // alloc: the path the file's errors name, once it is opened
         let shared = Shared { words, len, path: path.to_path_buf() };
         for (word, &want) in initial.iter().enumerate().take(identity) {
-            let found = shared.words()[word].load(std::sync::atomic::Ordering::SeqCst);
+            let found = shared.words()[word].load(core::sync::atomic::Ordering::SeqCst);
             if found != want {
                 return Err(error(SharedWhy::Identity { word, found, want }));
             }
@@ -102,7 +102,7 @@ impl Shared {
     /// The mapped words.
     pub fn words(&self) -> &[AtomicU64] {
         // SAFETY: `len` atomics mapped readable and writable until `Drop`, aligned to a page.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr(), self.len) }
+        unsafe { core::slice::from_raw_parts(self.words.as_ptr(), self.len) }
     }
 
     pub fn path(&self) -> &Path {
@@ -175,7 +175,7 @@ fn map(file: &File, len: usize) -> io::Result<NonNull<AtomicU64>> {
     // the address. The descriptor may close after: the mapping holds the file.
     let at = unsafe {
         libc::mmap(
-            std::ptr::null_mut(),
+            core::ptr::null_mut(),
             len * WORD,
             (Prot::READ | Prot::WRITE).bits() as core::ffi::c_int,
             MapFlags::SHARED.bits() as core::ffi::c_int,
@@ -235,8 +235,8 @@ impl fmt::Display for SharedError {
     }
 }
 
-impl std::error::Error for SharedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for SharedError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.why {
             SharedWhy::Io { source, .. } => Some(source),
             _ => None,

@@ -4,7 +4,7 @@
 #![allow(clippy::print_stdout)]
 #![deny(unsafe_code)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::affinity::pin;
@@ -17,7 +17,7 @@ mod affinity {
         #[cfg(target_os = "linux")]
         {
             // SAFETY: `cpu_set_t` is an array of integers, valid as all-zero bytes.
-            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let mut set: libc::cpu_set_t = unsafe { core::mem::zeroed() };
             // SAFETY: `CPU_SET` indexes `set.bits` with Rust's bounds check, so a `cpu` past
             // `CPU_SETSIZE` panics rather than writing out of bounds.
             unsafe { libc::CPU_SET(cpu, &mut set) };
@@ -46,7 +46,7 @@ fn spun(a: usize, b: usize, rounds: u64) -> Duration {
             pin(b);
             for round in 0..rounds {
                 while line.0.load(Ordering::Acquire) != 2 * round + 1 {
-                    std::hint::spin_loop();
+                    core::hint::spin_loop();
                 }
                 line.0.store(2 * round + 2, Ordering::Release);
             }
@@ -56,7 +56,7 @@ fn spun(a: usize, b: usize, rounds: u64) -> Duration {
         for round in 0..rounds {
             line.0.store(2 * round + 1, Ordering::Release);
             while line.0.load(Ordering::Acquire) != 2 * round + 2 {
-                std::hint::spin_loop();
+                core::hint::spin_loop();
             }
         }
         start.elapsed()

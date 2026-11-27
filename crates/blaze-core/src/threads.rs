@@ -348,7 +348,7 @@ impl<T> Mailbox<T> {
             state.waiting -= 1;
         }
         match into.is_empty() {
-            true => std::mem::swap(&mut state.items, into),
+            true => core::mem::swap(&mut state.items, into),
             false => into.append(&mut state.items),
         }
     }
@@ -405,8 +405,8 @@ struct Shared {
 #[cfg(test)]
 #[derive(Default)]
 struct OffThread {
-    allocations: std::sync::atomic::AtomicU64,
-    payload: std::sync::atomic::AtomicU64,
+    allocations: core::sync::atomic::AtomicU64,
+    payload: core::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -416,7 +416,7 @@ impl Shared {
         #[cfg(test)]
         {
             let (result, used) = blaze_alloc_count::measure(f);
-            self.off.allocations.fetch_add(used.allocations, std::sync::atomic::Ordering::Relaxed);
+            self.off.allocations.fetch_add(used.allocations, core::sync::atomic::Ordering::Relaxed);
             result
         }
         #[cfg(not(test))]
@@ -431,7 +431,7 @@ impl Shared {
         #[cfg(test)]
         {
             let (result, used) = blaze_alloc_count::measure(f);
-            self.off.payload.fetch_add(used.allocations, std::sync::atomic::Ordering::Relaxed);
+            self.off.payload.fetch_add(used.allocations, core::sync::atomic::Ordering::Relaxed);
             result
         }
         #[cfg(not(test))]
@@ -639,7 +639,7 @@ impl Threads {
     /// carry.
     #[cfg(test)]
     pub(crate) fn off_thread(&self) -> (u64, u64) {
-        use std::sync::atomic::Ordering;
+        use core::sync::atomic::Ordering;
         let off = &self.shared.off;
         (off.allocations.swap(0, Ordering::Relaxed), off.payload.swap(0, Ordering::Relaxed))
     }
@@ -873,7 +873,7 @@ impl Threads {
         if self.held.is_empty() {
             return;
         }
-        let mut held = std::mem::take(&mut self.held);
+        let mut held = core::mem::take(&mut self.held);
         // Counted in flight as they were held; `submit` counts each again.
         self.in_flight -= held.len();
         self.submit(&mut held);
@@ -939,7 +939,7 @@ impl Threads {
         self.shared
             .off
             .allocations
-            .fetch_add(watch.take_overhead(), std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(watch.take_overhead(), core::sync::atomic::Ordering::Relaxed);
         self.shared.done.take_all(&mut self.inbox, Duration::ZERO);
         self.take_told();
         while let Some(flush) = self.untold.pop() {
@@ -1886,7 +1886,7 @@ fn run_process(
     let pid = started.pid;
     life.started(pid);
     let crate::process::Started { stdin, stdout, stderr, mut finish, .. } = started;
-    let input = std::mem::take(&mut finish.command.stdin);
+    let input = core::mem::take(&mut finish.command.stdin);
     let communicated = crate::process::communicate(stdin, &input, stdout, stderr);
     if communicated.is_err() {
         crate::process::kill(pid);

@@ -100,13 +100,13 @@ const PARKED: usize = 4 * BUFFER;
 thread_local! {
     /// A test's: this thread's starts take fanotify as refused (`EPERM`), so a privileged run
     /// tests the inotify path too.
-    pub(crate) static FANOTIFY_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FANOTIFY_REFUSED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     /// A test's planted bug: nothing waits for a watch's start ([`looks_under`]'s callers), so
     /// a look asked after a watch may be answered before it is in place.
-    pub(crate) static HOLDS_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static HOLDS_NOTHING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     /// A test's planted bug: a [`Grow`] made on this thread tells none of the files its walk
     /// finds, so a file made in a new directory before its watch is in place is never told.
-    pub(crate) static GROW_DROPS_FOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static GROW_DROPS_FOUND: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// Where a test holds the thread that walks a tree to watch it: each walk waits at the gate
@@ -496,8 +496,8 @@ impl Tree {
     pub(crate) fn grow_here(&mut self, mut each: impl FnMut(Done)) -> io::Result<()> {
         let Kind::Inotify(it) = &mut self.0 else { return Ok(()) };
         while let Some(grow) = it.grow()? {
-            let mut walker = std::mem::take(&mut it.room.walker);
-            let root = std::mem::take(&mut it.room.root);
+            let mut walker = core::mem::take(&mut it.room.walker);
+            let root = core::mem::take(&mut it.room.root);
             let grown = grow.run(&root, &mut walker);
             it.room.root = root;
             it.room.walker = walker;
@@ -591,7 +591,7 @@ impl Strings {
 
     /// The name at `span`, pushed as a `str`.
     pub(crate) fn str(&self, span: Span) -> &str {
-        std::str::from_utf8(self.bytes(span)).expect("pushed as a str")
+        core::str::from_utf8(self.bytes(span)).expect("pushed as a str")
     }
 
     /// `span`'s name is no longer kept.
@@ -773,7 +773,7 @@ impl Walker {
             path.push(0);
             let c = CStr::from_bytes_with_nul(&path[..])
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
-            let fd = match visit(c, dir.as_str(), std::mem::take(&mut first))? {
+            let fd = match visit(c, dir.as_str(), core::mem::take(&mut first))? {
                 Visit::Skip => continue,
                 Visit::List(Some(fd)) => fd,
                 Visit::List(None) => match open_dir(c) {
@@ -963,7 +963,7 @@ impl Inotify {
         room.root.clear();
         room.root.extend_from_slice(root.as_os_str().as_bytes());
         // Taken out for the walk, which writes the tables beside it, and put back after.
-        let top = std::mem::take(&mut room.top);
+        let top = core::mem::take(&mut room.top);
         let mut watch = Inotify { fd, room };
         // The wait of whoever waits for this start is this walk (rule every-wait-says-what):
         // 128 s of one, on the loop thread and in no span, ended a daemon on 2026-11-14.
@@ -1011,7 +1011,7 @@ impl Inotify {
             None => Grown::new(),
         };
         into.clear();
-        std::mem::swap(&mut into.tops, &mut room.fresh);
+        core::mem::swap(&mut into.tops, &mut room.fresh);
         room.growing = true;
         Ok(Some(Grow {
             fd,
@@ -1048,8 +1048,8 @@ impl Inotify {
         // Its buffers, the room of the directories it walked among them, are the next grow's.
         grown.clear();
         self.room.spare = Some(grown);
-        let mut rel = std::mem::take(&mut self.room.rel);
-        let parked = std::mem::take(&mut self.room.parked);
+        let mut rel = core::mem::take(&mut self.room.rel);
+        let parked = core::mem::take(&mut self.room.parked);
         self.events(&parked, &mut rel, &mut lost);
         self.room.parked = parked;
         self.room.parked.clear();
@@ -1112,7 +1112,7 @@ impl Inotify {
     /// What the events in `bytes` say. A directory they say was made is told at once and kept
     /// as fresh, for a [`Grow`]: never walked here, which is the loop's thread on the ring.
     fn take(&mut self, bytes: &[u8]) -> Done {
-        let mut rel = std::mem::take(&mut self.room.rel);
+        let mut rel = core::mem::take(&mut self.room.rel);
         let mut lost = false;
         self.events(bytes, &mut rel, &mut lost);
         if self.room.names.wasteful() {

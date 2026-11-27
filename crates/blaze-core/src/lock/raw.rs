@@ -31,7 +31,7 @@
     reason = "a lock's data is reached through its word: each `unsafe` says what the word orders"
 )]
 
-use std::{
+use core::{
     cell::UnsafeCell,
     fmt,
     ops::{Deref, DerefMut},
@@ -45,7 +45,7 @@ use blaze_spin::SpinWait;
 // and a lock is a real lock there (the scheduler's own baton is one: scheduling its word would
 // recurse). Under `--cfg blaze_check`, the model checker's.
 #[cfg(not(blaze_check))]
-use std::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicU32, Ordering};
@@ -89,7 +89,7 @@ fn kernel_word(word: &AtomicU32) -> &crate::atomic::AtomicU32 {
 fn kernel_word(word: &AtomicU32) -> &crate::atomic::AtomicU32 {
     // SAFETY: `scheduled::AtomicU32` is `#[repr(transparent)]` over `std`'s `AtomicU32`, so the
     // reference is to the same bytes with the same layout, for the same lifetime.
-    unsafe { &*std::ptr::from_ref(word).cast::<crate::atomic::AtomicU32>() }
+    unsafe { &*core::ptr::from_ref(word).cast::<crate::atomic::AtomicU32>() }
 }
 
 /// A word threads sleep on while it holds a value, and the wake of one of them or of all.
@@ -347,7 +347,7 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 pub(crate) struct MutexGuard<'a, T: ?Sized> {
     lock: &'a Mutex<T>,
     /// Not `Send`: the thread that took the lock lets it go.
-    _thread: std::marker::PhantomData<*const ()>,
+    _thread: core::marker::PhantomData<*const ()>,
 }
 
 // SAFETY: a shared guard gives `&T` only.
@@ -365,7 +365,7 @@ impl<T> Mutex<T> {
 
 impl<T: ?Sized> Mutex<T> {
     fn guard(&self) -> MutexGuard<'_, T> {
-        MutexGuard { lock: self, _thread: std::marker::PhantomData }
+        MutexGuard { lock: self, _thread: core::marker::PhantomData }
     }
 
     #[inline]
@@ -787,14 +787,14 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
 #[must_use = "a lock is let go when its guard drops"]
 pub(crate) struct RwLockReadGuard<'a, T: ?Sized> {
     lock: &'a RwLock<T>,
-    _thread: std::marker::PhantomData<*const ()>,
+    _thread: core::marker::PhantomData<*const ()>,
 }
 
 /// The write of a [`RwLock`].
 #[must_use = "a lock is let go when its guard drops"]
 pub(crate) struct RwLockWriteGuard<'a, T: ?Sized> {
     lock: &'a RwLock<T>,
-    _thread: std::marker::PhantomData<*const ()>,
+    _thread: core::marker::PhantomData<*const ()>,
 }
 
 // SAFETY: a shared guard gives `&T` only.
@@ -814,11 +814,11 @@ impl<T> RwLock<T> {
 
 impl<T: ?Sized> RwLock<T> {
     fn reading(&self) -> RwLockReadGuard<'_, T> {
-        RwLockReadGuard { lock: self, _thread: std::marker::PhantomData }
+        RwLockReadGuard { lock: self, _thread: core::marker::PhantomData }
     }
 
     fn writing(&self) -> RwLockWriteGuard<'_, T> {
-        RwLockWriteGuard { lock: self, _thread: std::marker::PhantomData }
+        RwLockWriteGuard { lock: self, _thread: core::marker::PhantomData }
     }
 
     #[inline]

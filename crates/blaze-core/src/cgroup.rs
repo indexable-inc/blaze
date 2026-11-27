@@ -134,7 +134,7 @@ impl Cgroup {
         self.file("memory.peak", |path| {
             let mut bytes = [0u8; 32];
             match read_into(path, &mut bytes) {
-                Ok(text) => std::str::from_utf8(text)
+                Ok(text) => core::str::from_utf8(text)
                     .ok()
                     .and_then(|it| it.trim().parse().ok())
                     .ok_or_else(|| {
@@ -238,8 +238,8 @@ pub(crate) struct CgroupLeft {
     pub(crate) error: io::Error,
 }
 
-impl std::fmt::Display for CgroupLeft {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CgroupLeft {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "the cgroup {} is left behind, {}: {}", self.dir.display(), self.doing, self.error)
     }
 }
@@ -301,7 +301,7 @@ impl Drop for Cgroup {
             let said = left.to_string();
             crate::lock::io_wait("a cgroup its end could not remove", &said, || ());
         }
-        let mut path = std::mem::take(&mut self.path);
+        let mut path = core::mem::take(&mut self.path);
         path.clear();
         // A full queue gives the path back, dropped here: `SPARES` are kept already.
         _ = SPARE.push(path);

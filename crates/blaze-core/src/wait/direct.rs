@@ -263,7 +263,7 @@ impl FutexCalls for Kernel {
 /// absolute `CLOCK_MONOTONIC` time of what is left of `deadline` on `clock` now.
 pub(crate) fn wait_shared(
     what: &'static str,
-    word: &std::sync::atomic::AtomicU64,
+    word: &core::sync::atomic::AtomicU64,
     expected: u32,
     deadline: Deadline,
     clock: &impl Clock,
@@ -304,7 +304,7 @@ pub(crate) fn wait_shared(
 
 /// The wake of [`super::wake_shared`], on either driver: one `futex(FUTEX_WAKE)` without
 /// `FUTEX_PRIVATE_FLAG` of every waiter on `word`'s low half, in any process.
-pub(crate) fn wake_shared(word: &std::sync::atomic::AtomicU64) {
+pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     // A wake of a live aligned word cannot fail; the count woken is not needed.
     // SAFETY: a futex wake of a word of a shared mapping; the kernel reads no memory of it.
     _ = unsafe {
@@ -327,7 +327,7 @@ impl ChildCalls for Kernel {
     fn reap_now(&self, pid: i32) -> io::Result<Option<Self::Reaped>> {
         let mut status = 0;
         // SAFETY: all-zero bytes is a valid `rusage`.
-        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
         // `WNOHANG` never blocks; an interruption is retried a few times, then is the error.
         for _ in 0..4 {
             // SAFETY: live locals the call writes and does not keep.

@@ -24,7 +24,7 @@
 //! Sans-IO (rule 14): the driver tells it marks and reads and takes its decisions; it owns no
 //! handle, thread or clock.
 
-use std::fmt::Write as _;
+use core::fmt::Write as _;
 
 use crate::Tag;
 

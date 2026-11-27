@@ -6,7 +6,7 @@
 //!
 //! Only slow paths touch it: an uncontended lock never registers.
 
-use std::{
+use core::{
     cell::Cell,
     panic::Location,
     ptr,

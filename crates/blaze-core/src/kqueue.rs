@@ -154,16 +154,16 @@ struct Notify {
     /// A [`crate::Waker`] asked the wait to end ([`Driver::waker`]): set before the trigger is
     /// fired, read by the polling thread after it drained and before it waits, so a wake asked
     /// while another hand-back's trigger is pending is not lost with that trigger.
-    asked: std::sync::atomic::AtomicBool,
+    asked: core::sync::atomic::AtomicBool,
     /// What the file threads allocated doing their effects and handing them back.
     #[cfg(test)]
-    file_allocations: std::sync::atomic::AtomicU64,
+    file_allocations: core::sync::atomic::AtomicU64,
     /// Triggers fired.
     #[cfg(test)]
-    triggers: std::sync::atomic::AtomicU64,
+    triggers: core::sync::atomic::AtomicU64,
     /// The class the last file effect ran at, on its thread (`Qos::raw`).
     #[cfg(test)]
-    ran_at: std::sync::atomic::AtomicU32,
+    ran_at: core::sync::atomic::AtomicU32,
 }
 
 impl Notify {
@@ -185,7 +185,7 @@ impl Notify {
                 self.kq.as_raw_fd(),
                 (&raw const event).cast(),
                 1,
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 0,
                 None,
                 &Monotonic::new(),
@@ -200,7 +200,7 @@ impl Notify {
     fn wake(&self) {
         if self.woke.wake() {
             #[cfg(test)]
-            self.triggers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.triggers.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             _ = self.change(TRIGGER as usize, Filter::USER.0, 0, NoteFlags::TRIGGER.bits(), 0, TRIGGER);
         }
     }
@@ -213,7 +213,7 @@ impl Notify {
 /// `asked`.
 impl crate::Wake for Notify {
     fn wake(&self) {
-        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.asked.store(true, core::sync::atomic::Ordering::SeqCst);
         Notify::wake(self);
     }
 }
@@ -516,7 +516,7 @@ pub struct Kqueue<S: Split = lanes::TwoLanes, O: Opening = opening::Kept> {
     /// flight then parks for its wake, to its deadline, rather than returning at once (which
     /// turned a caller's loop into a spin). Read and written by the polling thread alone, so
     /// relaxed; an atomic so the driver's auto traits do not change with it.
-    waker_given: std::sync::atomic::AtomicBool,
+    waker_given: core::sync::atomic::AtomicBool,
     /// What the watches' callbacks allocated beyond their payloads, as each watch stopped.
     #[cfg(test)]
     watch_overhead: u64,
@@ -588,13 +588,13 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             files: files_done,
             watched: watched_done,
             woke: Wake::new(),
-            asked: std::sync::atomic::AtomicBool::new(false),
+            asked: core::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            file_allocations: std::sync::atomic::AtomicU64::new(0),
+            file_allocations: core::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
-            triggers: std::sync::atomic::AtomicU64::new(0),
+            triggers: core::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
-            ran_at: std::sync::atomic::AtomicU32::new(0),
+            ran_at: core::sync::atomic::AtomicU32::new(0),
         });
         notify.change(
             TRIGGER as usize,
@@ -660,7 +660,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             locks: crate::locks::Locks::new(),
             pressure: None,
             in_flight: 0,
-            waker_given: std::sync::atomic::AtomicBool::new(false),
+            waker_given: core::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             watch_overhead: 0,
             descriptors,
@@ -1309,7 +1309,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             let tag = *tag;
             // Straight into the asker's buffer, which keeps its room for the next receive.
             let done = match connection.socket.read_into(into, *most) {
-                Ok(_) => Done::Read(std::mem::take(into)),
+                Ok(_) => Done::Read(core::mem::take(into)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.changes.push(Kevent {
                         ident: connection.socket.fd() as usize,
@@ -1321,7 +1321,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                     });
                     return;
                 }
-                Err(error) => Done::unread(std::mem::take(into), error),
+                Err(error) => Done::unread(core::mem::take(into), error),
             };
             connection.recvs.pop_front();
             self.ready.push(Completion { tag, done });
@@ -1335,11 +1335,11 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
             let done = match *put == bytes.len() {
                 true => {
                     bytes.clear();
-                    Done::Sent(std::mem::take(bytes))
+                    Done::Sent(core::mem::take(bytes))
                 }
                 false => match connection.socket.write(&bytes[*put..]) {
                     Ok(0) => {
-                        Done::unsent(std::mem::take(bytes), "the connection took no more bytes")
+                        Done::unsent(core::mem::take(bytes), "the connection took no more bytes")
                     }
                     Ok(n) => {
                         *put += n;
@@ -1357,7 +1357,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
                         });
                         return;
                     }
-                    Err(error) => Done::unsent(std::mem::take(bytes), error),
+                    Err(error) => Done::unsent(core::mem::take(bytes), error),
                 },
             };
             connection.sends.pop_front();
@@ -1403,8 +1403,8 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
 
     fn wait_events(&mut self, until: Option<Deadline>) {
         let clock = Monotonic::since(self.start);
-        let mut changes = std::mem::take(&mut self.changes);
-        let mut events = std::mem::take(&mut self.events);
+        let mut changes = core::mem::take(&mut self.changes);
+        let mut events = core::mem::take(&mut self.events);
         // Room for a failure of every change besides the events: a failure with no room for it
         // would fail the whole call.
         let room = changes.len() + EVENTS;
@@ -1677,12 +1677,12 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
             self.take(out);
             // A waker's ask ends the poll with what there is, which may be nothing: what it
             // woke the loop for is in a queue of the caller's own.
-            let asked = self.notify.asked.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let asked = self.notify.asked.swap(false, core::sync::atomic::Ordering::SeqCst);
             // Nothing in flight and no waker: nothing can come, so the poll only looks. With a
             // waker handed out it parks for the wake, to its deadline (the rule on
             // `Driver::waker`).
             let nothing_can_come = self.in_flight == 0
-                && !self.waker_given.load(std::sync::atomic::Ordering::Relaxed);
+                && !self.waker_given.load(core::sync::atomic::Ordering::Relaxed);
             if out.len() > before || nothing_can_come || asked {
                 // Changes asked for are made now, not once nothing else is ready.
                 if !self.changes.is_empty() {
@@ -1731,7 +1731,7 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
 
     fn waker(&self) -> Option<crate::Waker> {
         // Only the polling thread reads it, and only after this call on that same thread.
-        self.waker_given.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.waker_given.store(true, core::sync::atomic::Ordering::Relaxed);
         // clone: a handle to the kqueue's notify, once per waker asked for
         Some(crate::Waker::new(Arc::clone(&self.notify) as Arc<dyn crate::Wake>))
     }
@@ -1789,7 +1789,7 @@ fn work_on<O: Opening>(
                     Ok(_lowered) => {
                         #[cfg(test)]
                         if let Ok((now, _)) = qos::this_thread() {
-                            notify.ran_at.store(now.raw(), std::sync::atomic::Ordering::Relaxed);
+                            notify.ran_at.store(now.raw(), core::sync::atomic::Ordering::Relaxed);
                         }
                         opening::run::<O>(root, kept, count, effect)
                             // alloc: an error path.
@@ -1817,7 +1817,7 @@ fn counted<R>(notify: &Notify, f: impl FnOnce() -> R) -> R {
     #[cfg(test)]
     {
         let (result, used) = blaze_alloc_count::measure(f);
-        notify.file_allocations.fetch_add(used.allocations, std::sync::atomic::Ordering::Relaxed);
+        notify.file_allocations.fetch_add(used.allocations, core::sync::atomic::Ordering::Relaxed);
         result
     }
     #[cfg(not(test))]
@@ -2011,7 +2011,7 @@ mod tests {
     /// returned at once, before the wake was sent, and the bound on `waited` fails.
     #[test]
     fn a_wake_ends_a_wait_parked_in_the_kernel() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use core::sync::atomic::{AtomicBool, Ordering};
         const BOUND: Duration = Duration::from_secs(20);
         /// How long the waking thread lets the polling thread get into `kevent`.
         const SETTLE: Duration = Duration::from_millis(100);
@@ -3379,7 +3379,7 @@ mod tests {
             sending.extend_from_slice(b"ping");
             receiving.clear();
             let ((), used) = blaze_alloc_count::measure(|| {
-                let (bytes, into) = (std::mem::take(&mut sending), std::mem::take(&mut receiving));
+                let (bytes, into) = (core::mem::take(&mut sending), core::mem::take(&mut receiving));
                 effects.push(Effect::Send { conn: client, bytes, tag: Tag(10) });
                 effects.push(Effect::Recv { conn: server, most: 64, into, tag: Tag(11) });
                 driver.submit(&mut effects);
@@ -3397,7 +3397,7 @@ mod tests {
                     Completion { done: Done::Sent(sent), .. },
                     Completion { done: Done::Read(read), .. },
                 ] if sent.is_empty() && read == b"ping" => {
-                    (sending, receiving) = (std::mem::take(sent), std::mem::take(read));
+                    (sending, receiving) = (core::mem::take(sent), core::mem::take(read));
                 }
                 other => panic!("{other:?}"),
             }

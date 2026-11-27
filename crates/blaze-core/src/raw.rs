@@ -86,7 +86,7 @@ mod unix {
     pub(crate) fn wait4(pid: pid_t) -> io::Result<(c_int, libc::rusage)> {
         let mut status = 0;
         // SAFETY: `rusage` is a C struct of integers, for which all-zero bytes is a valid value.
-        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
         // SAFETY: `status` and `rusage` are live locals the call writes and does not keep; a
         // pid that is not a child fails with `ECHILD`, touching neither.
         let reaped = unsafe { proc::wait4(pid, &mut status, 0, (&raw mut rusage).cast()) };
@@ -138,7 +138,7 @@ mod unix {
         let clock = Monotonic::new();
         let deadline = u64::try_from(ms)
             .ok()
-            .map(|ms| Deadline::after(clock.now(), std::time::Duration::from_millis(ms)));
+            .map(|ms| Deadline::after(clock.now(), core::time::Duration::from_millis(ms)));
         match wait::readable("the descriptors of a blaze-core poll", fds, deadline, &clock) {
             Ok(Waited::Ready(ready)) => Ok(ready),
             Ok(Waited::Deadline) => Ok(0),
@@ -153,7 +153,7 @@ mod unix {
         // SAFETY: both types are repr(C) pollfd with the same int, short, short fields.
         // The cast keeps the exclusive borrow and length, including room to write revents.
         let fds = unsafe {
-            std::slice::from_raw_parts_mut(fds.as_mut_ptr().cast::<sys_io::PollFd>(), fds.len())
+            core::slice::from_raw_parts_mut(fds.as_mut_ptr().cast::<sys_io::PollFd>(), fds.len())
         };
         sys_io::poll(fds, Some(blaze_sys::Timespec::ZERO))
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
@@ -181,7 +181,7 @@ mod unix {
         // SAFETY: both IoSliceMut types have the Unix iovec ABI. The exclusive borrow covers
         // every descriptor and its writable buffer for this call, which retains neither.
         let slices =
-            unsafe { std::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
+            unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
         blaze_sys::posix::io::preadv(blaze_sys::Fd::new(fd.as_raw_fd()), slices, at)
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
@@ -337,7 +337,7 @@ mod unix {
         // SAFETY: a NUL-terminated path borrowed across the call; a null `times` means now.
         checked(unsafe {
             blaze_sys::posix::proc::utimensat(
-                blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), std::ptr::null(),
+                blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), core::ptr::null(),
                 blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW,
             )
         })

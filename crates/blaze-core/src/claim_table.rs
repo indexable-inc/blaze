@@ -664,7 +664,7 @@ mod tests {
     #[test]
     fn an_unwound_claim_wakes_its_waiters_with_an_error() {
         let t = table(ClaimPlant::None);
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let unwound = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             let Ok(Claimed::Mine(_claim)) = t.claim(K, TaskId(0)) else { panic!("set-up claim") };
             let Ok(Seen::Running { at, .. }) = t.claim(K, TaskId(1)).map(seen_of) else { panic!("the second asker finds it running") };
             assert_eq!(t.wait(at, TaskId(1)), Ok(Waited::Parked));

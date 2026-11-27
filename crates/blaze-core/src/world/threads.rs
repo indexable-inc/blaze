@@ -544,7 +544,7 @@ impl Member {
     /// A wait of `word` while it holds `expected` (`World.step`'s `.wait`), ended also as
     /// `limit` says: each pass is one step; a pass that leaves the thread asleep ends its step
     /// at the same wait. Bounded by the schedule: every pass takes a step or ends the run.
-    fn wait(&self, word: &std::sync::atomic::AtomicU32, expected: u32, limit: Limit) -> Woke {
+    fn wait(&self, word: &core::sync::atomic::AtomicU32, expected: u32, limit: Limit) -> Woke {
         let (who, cell) = (self.who, word.as_ptr().addr());
         let me = (who, cell);
         loop {
@@ -619,7 +619,7 @@ impl Member {
 
     /// A wake of one sleeper of `word` (`World.step`'s `.wake`, not `all`): the one of number
     /// `pick` among the word's sleepers, the first where there is none of that number.
-    fn wake(&self, word: &std::sync::atomic::AtomicU32) -> bool {
+    fn wake(&self, word: &core::sync::atomic::AtomicU32) -> bool {
         let (who, cell) = (self.who, word.as_ptr().addr());
         self.op_with_world(Some(cell), |baton, pick| {
             if let Some(weakly) = baton.weakly.as_mut() {
@@ -1147,17 +1147,17 @@ pub fn wake(word: &crate::atomic::AtomicU32) -> bool {
 /// blaze-core's tests and [`scheduled::AtomicU32`] in them, and [`wait`] and [`wake`] have
 /// one body for both.
 trait Word {
-    fn std(&self) -> &std::sync::atomic::AtomicU32;
+    fn std(&self) -> &core::sync::atomic::AtomicU32;
 }
 
-impl Word for std::sync::atomic::AtomicU32 {
-    fn std(&self) -> &std::sync::atomic::AtomicU32 {
+impl Word for core::sync::atomic::AtomicU32 {
+    fn std(&self) -> &core::sync::atomic::AtomicU32 {
         self
     }
 }
 
 impl Word for scheduled::AtomicU32 {
-    fn std(&self) -> &std::sync::atomic::AtomicU32 {
+    fn std(&self) -> &core::sync::atomic::AtomicU32 {
         &self.0
     }
 }
@@ -1246,7 +1246,7 @@ trait Real {
 macro_rules! real {
     ($($atomic:ident: $int:ty),*) => {
         $(
-            impl Real for std::sync::atomic::$atomic {
+            impl Real for core::sync::atomic::$atomic {
                 fn address(&self) -> usize {
                     self.as_ptr().addr()
                 }
@@ -1293,7 +1293,7 @@ fn stores(order: Ordering) -> bool {
 /// `Debug`, `get_mut` and `into_inner` are std's and never a step: the first reads the word
 /// outside the schedule, and the other two have the word to themselves.
 pub mod scheduled {
-    use std::{fmt, sync::atomic::Ordering};
+    use core::{fmt, sync::atomic::Ordering};
 
     use super::{Access, Value, here, loads, stores};
 
@@ -1301,11 +1301,11 @@ pub mod scheduled {
         ($(#[$doc:meta])* $name:ident, $int:ty) => {
             $(#[$doc])*
             #[repr(transparent)]
-            pub struct $name(pub(super) std::sync::atomic::$name);
+            pub struct $name(pub(super) core::sync::atomic::$name);
 
             impl $name {
                 pub const fn new(value: $int) -> $name {
-                    $name(std::sync::atomic::$name::new(value))
+                    $name(core::sync::atomic::$name::new(value))
                 }
 
                 pub const fn as_ptr(&self) -> *mut $int {
@@ -1497,7 +1497,7 @@ pub mod scheduled {
 
     /// `AtomicBool`, scheduled.
     #[repr(transparent)]
-    pub struct AtomicBool(std::sync::atomic::AtomicBool);
+    pub struct AtomicBool(core::sync::atomic::AtomicBool);
 
     macro_rules! scheduled_bool_fetch {
         ($($op:ident: |$old:ident, $value:ident| $new:expr),*) => {
@@ -1528,7 +1528,7 @@ pub mod scheduled {
 
     impl AtomicBool {
         pub const fn new(value: bool) -> AtomicBool {
-            AtomicBool(std::sync::atomic::AtomicBool::new(value))
+            AtomicBool(core::sync::atomic::AtomicBool::new(value))
         }
 
         pub const fn as_ptr(&self) -> *mut bool {
@@ -1987,13 +1987,13 @@ mod tests {
     /// A thread stopped at the schedule's end unwinds: its closure's destructors run.
     #[test]
     fn a_stopped_thread_is_dropped() {
-        struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+        struct Guard<'a>(&'a core::sync::atomic::AtomicBool);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.0.store(true, core::sync::atomic::Ordering::SeqCst);
             }
         }
-        let dropped = std::sync::atomic::AtomicBool::new(false);
+        let dropped = core::sync::atomic::AtomicBool::new(false);
         let n = AtomicU32::new(0);
         let (x, y) = two(
             &[A],
@@ -2005,7 +2005,7 @@ mod tests {
             || n.load(Ordering::SeqCst),
         );
         assert_eq!((x, y), (Ended::Running, Ended::Running));
-        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst), "the stopped thread's guard did not drop");
+        assert!(dropped.load(core::sync::atomic::Ordering::SeqCst), "the stopped thread's guard did not drop");
         assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 

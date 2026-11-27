@@ -94,7 +94,7 @@ impl fmt::Display for NoHome {
     }
 }
 
-impl std::error::Error for NoHome {}
+impl core::error::Error for NoHome {}
 
 /// The decision, with no IO of its own: the first of [`VARS`] that `var` has set and not
 /// empty, else what `record` answers. `record` is asked only when no variable answers, so a
@@ -181,11 +181,11 @@ mod os {
             let mut entry = thread::passwd::ZERO;
             #[cfg(not(target_os = "macos"))]
             // SAFETY: `passwd` is integers and pointers, for which all zeroes is a value.
-            let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut entry: libc::passwd = unsafe { core::mem::zeroed() };
             #[cfg(target_os = "macos")]
-            let mut found: *mut thread::passwd = std::ptr::null_mut();
+            let mut found: *mut thread::passwd = core::ptr::null_mut();
             #[cfg(not(target_os = "macos"))]
-            let mut found: *mut libc::passwd = std::ptr::null_mut();
+            let mut found: *mut libc::passwd = core::ptr::null_mut();
             #[cfg(target_os = "macos")]
             // SAFETY: the entry, scratch buffer and result pointer are writable throughout the
             // call. The buffer stays live while we read the returned directory.
@@ -256,7 +256,7 @@ mod os {
             let mut len: u32 = 0;
             // SAFETY: a null buffer with a zero length is the documented way to ask for the
             // length: the call fails with ERROR_INSUFFICIENT_BUFFER and writes it to `len`.
-            let asked = unsafe { GetUserProfileDirectoryW(token, std::ptr::null_mut(), &raw mut len) };
+            let asked = unsafe { GetUserProfileDirectoryW(token, core::ptr::null_mut(), &raw mut len) };
             // SAFETY: as in `failed`.
             if asked.is_true() || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || len == 0 {
                 return Err(failed("GetUserProfileDirectoryW"));
@@ -294,7 +294,7 @@ mod os {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use core::cell::Cell;
 
     use super::*;
 

@@ -236,7 +236,7 @@ mod unix {
             clear: bool,
             peer: Option<SocketAddr>,
             error: Option<&io::Error>,
-            why: impl std::fmt::Display,
+            why: impl core::fmt::Display,
         ) -> Done {
             let errno = error.and_then(io::Error::raw_os_error);
             Done::dgram_failed(batch, clear, self.sock, Some(self.local), peer, errno, why)

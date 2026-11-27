@@ -125,14 +125,14 @@ mod tests {
         let program = Program { program: Path::new("/bin/sh"), args: &args, env: &env, dir: Path::new("/") };
         let named = Plan::named(&program, Some(OsStr::new("tempo"))).expect("a plan");
         // SAFETY: argv[0] and argv[1] are NUL-terminated strings the plan keeps.
-        let first = unsafe { std::ffi::CStr::from_ptr(named.argv[0]) };
+        let first = unsafe { core::ffi::CStr::from_ptr(named.argv[0]) };
         // SAFETY: as above.
-        let second = unsafe { std::ffi::CStr::from_ptr(named.argv[1]) };
+        let second = unsafe { core::ffi::CStr::from_ptr(named.argv[1]) };
         assert_eq!(first.to_bytes(), b"tempo");
         assert_eq!(second.to_bytes(), b"one");
         let plain = Plan::named(&program, None).expect("a plan");
         // SAFETY: as above.
-        let first = unsafe { std::ffi::CStr::from_ptr(plain.argv[0]) };
+        let first = unsafe { core::ffi::CStr::from_ptr(plain.argv[0]) };
         assert_eq!(first.to_bytes(), b"/bin/sh");
         assert!(Plan::named(&program, Some(OsStr::new("a\0b"))).is_err(), "a NUL in argv[0] is refused");
         println!("spawn plan: argv[0] is the name asked, the path otherwise");

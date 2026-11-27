@@ -16,7 +16,7 @@
 //! libtest threads) it is given a share of the budget ([`Cores::split`]), so the product stays
 //! near the budget rather than its square.
 
-use std::{fmt, num::NonZero};
+use core::{fmt, num::NonZero};
 
 /// The variable that sets the budget and the priority.
 pub const VAR: &str = "BLAZE_CORES";
@@ -163,7 +163,7 @@ impl fmt::Display for CoresError {
     }
 }
 
-impl std::error::Error for CoresError {}
+impl core::error::Error for CoresError {}
 
 /// The budget `value` (`BLAZE_CORES`'s, `None` unset) gives on a machine of `machine` cores.
 ///
@@ -225,7 +225,7 @@ impl fmt::Display for PriorityError {
     }
 }
 
-impl std::error::Error for PriorityError {}
+impl core::error::Error for PriorityError {}
 
 /// The nice value a lowered process runs at.
 pub const NICE: i32 = 10;

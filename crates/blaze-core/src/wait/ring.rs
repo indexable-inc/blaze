@@ -713,7 +713,7 @@ impl Children for Kids {
     fn reap_now(&mut self, pid: i32) -> io::Result<Option<Self::Reaped>> {
         let mut status = 0;
         // SAFETY: all-zero bytes is a valid `rusage`.
-        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
         // `WNOHANG` never blocks; an interruption is retried a few times, then is the error.
         for _ in 0..4 {
             // SAFETY: live locals the call writes and does not keep.

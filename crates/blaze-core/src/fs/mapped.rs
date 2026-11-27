@@ -251,7 +251,7 @@ impl Mapped {
         // none, at a dangling, aligned `base` with no slack), never written or cut short
         // meanwhile by `MapOptions::map`'s contract; if they were, this slice would see a data
         // race or fault. The slice starts `slack` in, so it shows exactly the range asked.
-        unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(self.slack), self.len) }
+        unsafe { core::slice::from_raw_parts(self.base.as_ptr().add(self.slack), self.len) }
     }
 
     /// The bytes mapped before the first one shown: how far the range's offset was past the
@@ -377,7 +377,7 @@ pub(crate) fn map_write(path: &Path, len: u64) -> io::Result<crate::MappingWrite
             // SAFETY: the kernel chooses a new address for the same exclusive file.
             let at = unsafe {
                 libc::mmap(
-                    std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
+                    core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED, file.as_raw_fd(), 0,
                 )
             };
@@ -454,7 +454,7 @@ mod sys {
             // kernel chooses the address for this page-aligned range inside the open file.
             let at = unsafe {
                 libc::mmap(
-                    std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED | populate,
+                    core::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED | populate,
                     file.as_raw_fd(), offset,
                 )
             };
@@ -559,11 +559,11 @@ mod sys {
         let section = unsafe {
             CreateFileMappingW(
                 Handle::from_raw(file.as_raw_handle()),
-                std::ptr::null(),
+                core::ptr::null(),
                 PAGE_READONLY,
                 (size >> 32) as u32,
                 size as u32,
-                std::ptr::null(),
+                core::ptr::null(),
             )
         };
         if section.is_null() {
@@ -652,7 +652,7 @@ mod sys {
             )
         })?;
         // SAFETY: `len` initialized bytes at `at`, just allocated, this function's alone.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(at.as_ptr(), len) };
+        let bytes = unsafe { core::slice::from_raw_parts_mut(at.as_ptr(), len) };
         match file.read_exact_at(bytes, from) {
             Ok(()) => Ok(at),
             Err(error) => {

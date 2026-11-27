@@ -208,7 +208,7 @@ impl fmt::Display for LinkError {
     }
 }
 
-impl std::error::Error for LinkError {}
+impl core::error::Error for LinkError {}
 
 /// Which bug a test plants in [`LinkedChild::kill_group`]: [`LinkPlant::None`] but in the
 /// test's control.
@@ -358,12 +358,12 @@ impl LinkedChild {
         // wakes: the kernel, at the child's exit (`NOTE_EXIT` on the watch), or the deadline.
         let waited = crate::wait::until("a linked child's exit", clock, deadline.finite(), |left| {
             let timeout = left.map(timespec);
-            let at = timeout.as_ref().map_or(std::ptr::null(), |it| it as *const libc::timespec);
+            let at = timeout.as_ref().map_or(core::ptr::null(), |it| it as *const libc::timespec);
             // SAFETY: all zeros is a valid `kevent`; the call writes it.
-            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let mut event: libc::kevent = unsafe { core::mem::zeroed() };
             // SAFETY: the watch's kqueue; no changes; one event to write into a live local;
             // `at` null or a live `timespec`.
-            let got = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, at) };
+            let got = unsafe { libc::kevent(kq, core::ptr::null(), 0, &mut event, 1, at) };
             match got {
                 n if n > 0 => Ok(crate::wait::Once::Ready(())),
                 0 => Ok(crate::wait::Once::TimedOut),
@@ -451,13 +451,13 @@ fn watch_exit(pid: libc::pid_t) -> io::Result<OwnedFd> {
     let kq = unsafe { OwnedFd::from_raw_fd(kq) };
     crate::net::set_cloexec(kq.as_raw_fd())?;
     // SAFETY: all zeros is a valid `kevent`; its fields are set below.
-    let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+    let mut change: libc::kevent = unsafe { core::mem::zeroed() };
     change.ident = pid as libc::uintptr_t;
     change.filter = libc::EVFILT_PROC;
     change.flags = libc::EV_ADD | libc::EV_ONESHOT;
     change.fflags = libc::NOTE_EXIT;
     // SAFETY: the kqueue made above; one change read from a live local; no events asked.
-    let added = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    let added = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
     if added < 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {

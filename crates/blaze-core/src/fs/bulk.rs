@@ -40,7 +40,7 @@ impl BulkBufGuard {
 
 impl Drop for BulkBufGuard {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.0);
+        let buf = core::mem::take(&mut self.0);
         let _ = BULK_BUF.try_with(|slot| slot.set(buf));
     }
 }
@@ -399,7 +399,7 @@ mod tests {
             let name = FileName::new(&format!("d{n}")).unwrap();
             let listed: DirName = name.clone().into();
             // Interleaved, so the three see one state of the caches and the clock.
-            let most = std::time::Duration::MAX;
+            let most = core::time::Duration::MAX;
             let (mut floor, mut columns, mut old) = (most, most, most);
             for _ in 0..5 {
                 floor = floor.min(best(&mut || each(&dir, |_, _, _| Ok(())).unwrap()));

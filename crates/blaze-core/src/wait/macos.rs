@@ -107,7 +107,7 @@ fn timebase() -> io::Result<(u32, u32)> {
 /// ways: they give the start as wall-clock microseconds, which a wall-clock step moves and
 /// which would have to be set against a second clock read at another instant.
 pub(crate) fn process_age() -> io::Result<Duration> {
-    let mut info = std::mem::MaybeUninit::<thread::rusage_info_v4>::zeroed();
+    let mut info = core::mem::MaybeUninit::<thread::rusage_info_v4>::zeroed();
     // SAFETY: the flavour says the buffer is a `rusage_info_v4`, which `info` is, for the
     // kernel to fill; this process's own id needs no right.
     let got = unsafe {
@@ -326,7 +326,7 @@ pub(crate) unsafe fn kevent(
     let room = c_int::try_from(room).map_err(|_| too_many())?;
     until(what, clock, deadline, |left| {
         let timeout = left.map(Timespec::from_duration);
-        let timeout = timeout.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        let timeout = timeout.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
         // SAFETY: the caller's changes and room, and a timeout that outlives the call.
         let got = unsafe { kevent_once(kq, changes, nchanges, events, room, timeout) };
         nchanges = 0;

@@ -32,7 +32,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::{
+use core::{
     fmt::{self, Write as _},
     hash::Hasher as _,
     time::Duration,
@@ -392,7 +392,7 @@ impl Sim {
     /// simulation that is not armed.
     pub fn cut_due(&mut self) -> bool {
         let Some(armed) = self.armed.as_deref_mut() else { return false };
-        let due = std::mem::take(&mut armed.due);
+        let due = core::mem::take(&mut armed.due);
         armed.cutting |= due;
         due
     }
@@ -672,7 +672,7 @@ impl fmt::Display for Failed {
     }
 }
 
-impl std::error::Error for Failed {}
+impl core::error::Error for Failed {}
 
 /// Where `first` and `second` first differ, as the lines there.
 fn diverged(first: &str, second: &str) -> Replay {

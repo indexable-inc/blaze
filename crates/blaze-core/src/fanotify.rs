@@ -126,7 +126,7 @@ enum Plant {
 
 #[cfg(test)]
 thread_local! {
-    static PLANT: std::cell::Cell<Plant> = const { std::cell::Cell::new(Plant::None) };
+    static PLANT: core::cell::Cell<Plant> = const { core::cell::Cell::new(Plant::None) };
 }
 
 #[cfg(test)]
@@ -254,7 +254,7 @@ impl<V: Copy> Dirs<V> {
     }
 
     fn name_of(&self, entry: &Entry<V>) -> &str {
-        std::str::from_utf8(&self.strings.bytes(entry.span)[entry.key as usize..])
+        core::str::from_utf8(&self.strings.bytes(entry.span)[entry.key as usize..])
             .expect("pushed as a str")
     }
 
@@ -314,7 +314,7 @@ impl<V: Copy> Dirs<V> {
                 (NONE, next) => _ = self.heads.insert(hash, next),
                 (before, next) => self.entries[before as usize].next = next,
             }
-            let span = std::mem::take(&mut self.entries[at as usize].span);
+            let span = core::mem::take(&mut self.entries[at as usize].span);
             self.strings.free(span);
             self.entries[at as usize].next = self.free;
             self.free = at;
@@ -562,7 +562,7 @@ impl Fanotify {
             self.room.seen.clear();
         }
         let (mut events, mut outside) = (0u64, 0u64);
-        let mut rel = std::mem::take(&mut self.room.rel);
+        let mut rel = core::mem::take(&mut self.room.rel);
         parse(bytes, |mask, record| {
             events += 1;
             let kind = match self.place(&record, &mut rel) {
