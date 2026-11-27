@@ -154,7 +154,7 @@ mod http3_tests;
 #[cfg(all(test, feature = "sign"))]
 mod tests;
 
-pub use bucket::{Bucket, Failure, Machine, Step, drive};
+pub use bucket::{Bucket, Failure, Machine, Misuse, Step, drive::drive};
 #[cfg(feature = "sign")]
 pub use trust::Signer;
 pub use trust::{PublicKey, Refusal, Trusted, Why};
