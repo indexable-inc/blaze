@@ -6,7 +6,8 @@
 //! numbers are short.
 //!
 //! - [`next_special`]: the next byte an escape rewrites (`"`, `\`, below 0x20, DEL).
-//! - [`hex16`]: sixteen bytes as 32 hex digits by a table lookup (`swizzle_dyn`).
+//!
+//! Bytes as hex digits (`Writes::hex_bytes`) are blaze-hex's vector encode, its one home.
 
 use core::simd::Simd;
 use core::simd::cmp::{SimdPartialEq, SimdPartialOrd};
@@ -56,29 +57,4 @@ pub(crate) fn next_special(bytes: &[u8], mut from: usize) -> usize {
 #[inline]
 pub(crate) fn next_special_scalar(bytes: &[u8], from: usize) -> usize {
     bytes[from..].iter().position(|&b| is_special(b)).map_or(bytes.len(), |at| from + at)
-}
-
-/// Sixteen bytes as 32 lowercase hex digits, high nibble first.
-#[inline(always)]
-pub(crate) fn hex16(bytes: &[u8]) -> [u8; 32] {
-    let table = V16::from_array(*b"0123456789abcdef");
-    let v = load16(bytes);
-    let high = table.swizzle_dyn(v >> V16::splat(4));
-    let low = table.swizzle_dyn(v & V16::splat(15));
-    let (first, second) = high.interleave(low);
-    let mut out = [0u8; 32];
-    out[..16].copy_from_slice(first.as_array());
-    out[16..].copy_from_slice(second.as_array());
-    out
-}
-
-/// The scalar twin of [`hex16`].
-#[cfg(test)]
-pub(crate) fn hex16_scalar(bytes: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (i, &b) in bytes[..16].iter().enumerate() {
-        out[2 * i] = crate::ascii::LOWER[usize::from(b >> 4)];
-        out[2 * i + 1] = crate::ascii::LOWER[usize::from(b & 15)];
-    }
-    out
 }

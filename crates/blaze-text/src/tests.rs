@@ -42,8 +42,6 @@ enum TextBroken {
     DecimalRead { at: usize, got: Option<u64>, want: Option<u64> },
     /// The vector `next_special` is not its scalar twin.
     NextSpecial { from: usize, at: usize, vector: usize, scalar: usize },
-    /// The vector `hex16` is not its scalar twin.
-    Hex16 { at: usize, vector: StdString, scalar: StdString },
     /// An integer read as another value than core reads.
     IntRead { text: StdString, got: Option<i128>, want: Option<i128> },
     /// The debug form is not `{:?}`'s.
@@ -67,7 +65,6 @@ impl fmt::Display for TextBroken {
             TextBroken::NextSpecial { from, at, vector, scalar } => {
                 write!(f, "next_special from {from} at {at}: vector {vector}, scalar {scalar}")
             }
-            TextBroken::Hex16 { at, vector, scalar } => write!(f, "hex16 at {at}: vector {vector}, scalar {scalar}"),
             TextBroken::IntRead { text, got, want } => write!(f, "{text:?}: blaze-text read {got:?}, core {want:?}"),
             TextBroken::Debug { ours, core } => write!(f, "blaze-text's debug form wrote {ours:?}, `{{:?}}` {core:?}"),
             TextBroken::NotExact { capacity, len } => write!(f, "text_exact_in kept {capacity} bytes for {len}"),
@@ -444,11 +441,6 @@ fn vector_routines_equal_their_scalar_twins() {
                 if v != s {
                     return Err(Broken::Oracle(TextBroken::NextSpecial { from, at, vector: v, scalar: s }));
                 }
-            }
-            let (v, s) = (crate::simd::hex16(window), crate::simd::hex16_scalar(window));
-            if v != s {
-                let (vector, scalar) = (format!("{v:?}"), format!("{s:?}"));
-                return Err(Broken::Oracle(TextBroken::Hex16 { at, vector, scalar }));
             }
         }
         Ok(())
