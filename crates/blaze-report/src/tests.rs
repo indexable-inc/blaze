@@ -323,21 +323,23 @@ fn escapes() {
 
 #[test]
 fn config() {
-    assert_eq!(Config::from_toml("[update]\nchannel = \"main\"\n"), Ok(Config::DEFAULT));
+    let alloc = blaze_own::testing::heap().alloc();
+    assert_eq!(Config::from_toml("[update]\nchannel = \"main\"\n", alloc), Ok(Config::DEFAULT));
     let config = Config::from_toml(
         "[terminal]\ncolor = \"never\"\nnotify = \"off\"\nnotify_after_secs = 30\n",
+        alloc,
     )
     .unwrap();
     assert_eq!(config.color, terminal::Color::Never);
     assert_eq!(config.notify, terminal::Notify::Off);
     assert_eq!(config.notify_after_secs, 30);
     assert!(
-        Config::from_toml("[terminal]\ncolor = \"blue\"\n")
+        Config::from_toml("[terminal]\ncolor = \"blue\"\n", alloc)
             .unwrap_err()
             .to_string()
             .contains("terminal.color` (line 2, column 9) takes")
     );
-    assert!(Config::from_toml("[terminal]\nbeep = true\n").unwrap_err().to_string().contains("`beep`"));
+    assert!(Config::from_toml("[terminal]\nbeep = true\n", alloc).unwrap_err().to_string().contains("`beep`"));
 }
 
 #[test]
