@@ -389,10 +389,7 @@ fn say_waits(f: &mut fmt::Formatter<'_>, waits: &[(JobId, StallWait)]) -> fmt::R
         match wait {
             StallWait::Job(other) => write!(f, "job {}", other.0)?,
             StallWait::Key { key, claimer } => {
-                f.write_str("key ")?;
-                for byte in key.0 {
-                    write!(f, "{byte:02x}")?;
-                }
+                write!(f, "key {}", blaze_hex::Hex(&key.0))?;
                 match claimer {
                     Some(claimer) => write!(f, ", claimed by job {}", claimer.0)?,
                     None => f.write_str(", claimed by no job (an event a thread fires)")?,

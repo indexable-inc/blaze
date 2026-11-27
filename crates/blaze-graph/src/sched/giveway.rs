@@ -146,7 +146,7 @@ impl fmt::Display for NoProgress {
             self.job.0,
             self.give_ways,
             self.named,
-            Hex(&self.asked),
+            blaze_hex::Hex(&self.asked.0[..8]),
             self.to.0,
             self.job.0,
         )
@@ -154,15 +154,6 @@ impl fmt::Display for NoProgress {
 }
 
 impl std::error::Error for NoProgress {}
-
-/// A key's first 8 bytes in hex, as the pump names keys.
-struct Hex<'a>(&'a Key);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.0.iter().take(8).try_for_each(|byte| write!(f, "{byte:02x}"))
-    }
-}
 
 #[cfg(test)]
 mod tests {

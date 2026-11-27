@@ -127,14 +127,14 @@ impl fmt::Debug for ContentId {
 impl fmt::Display for ContentId {
     /// The first 12 hex digits, as git shows a short id.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0[..6].iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0[..6]), f)
     }
 }
 
 impl fmt::LowerHex for ContentId {
     /// All 64 hex digits.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0), f)
     }
 }
 

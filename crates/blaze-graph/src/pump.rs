@@ -175,7 +175,7 @@ impl<V: Clone + Send + Sync + 'static> Flights<V> {
         key: Key,
         run: impl FnOnce() -> Result<V, Cancelled>,
     ) -> Result<V, Cancelled> {
-        self.get_or_run_named(key, |it| it.push_str(&hex(&key)), run)
+        self.get_or_run_named(key, |it| it.push_str(&blaze_hex::Hex(&key.0[..8]).to_string()), run)
     }
 
     /// [`Flights::get_or_run`], a wait's span (see [`WaitSpans`]) naming what it waits for by
@@ -208,7 +208,7 @@ impl<V: Clone + Send + Sync + 'static> Flights<V> {
                 Asked::Itself => {
                     panic!(
                         "key {} is asked by the task that runs it: its value depends on itself",
-                        hex(&key)
+                        blaze_hex::Hex(&key.0[..8])
                     )
                 }
                 Asked::Wait { flight, runner } => (flight, runner),
@@ -245,7 +245,7 @@ impl<V: Clone + Send + Sync + 'static> Flights<V> {
                 Idle::Itself => {
                     panic!(
                         "key {} is asked by the task that runs it: its value depends on itself",
-                        hex(&key)
+                        blaze_hex::Hex(&key.0[..8])
                     )
                 }
             };
@@ -264,7 +264,7 @@ impl<V: Clone + Send + Sync + 'static> Flights<V> {
     ///
     /// [`NotHeld`]: another task runs `key` now, or this task does already.
     pub fn hold(&self, key: Key) -> Result<Held<'_, V>, NotHeld> {
-        self.hold_named(key, |it| it.push_str(&hex(&key)))
+        self.hold_named(key, |it| it.push_str(&blaze_hex::Hex(&key.0[..8]).to_string()))
     }
 
     /// [`Flights::hold`], the hold a span `hold` (see [`WaitSpans::held`]) naming what is held
@@ -522,18 +522,9 @@ fn wait<V>(
     Ok(waiter.ended().unwrap_or_else(|| {
         unreachable!(
             "a wait on the flight {flight:?} of the run of key {} ended before the run wrote its waiters",
-            hex(&key)
+            blaze_hex::Hex(&key.0[..8])
         )
     }))
-}
-
-fn hex(key: &Key) -> String {
-    // alloc: for the panic of a key that asks for itself, once, or a wait's span while profiling
-    key.0.iter().take(8).fold(String::new(), |mut text, it| {
-        use std::fmt::Write as _;
-        write!(text, "{it:02x}").expect("writing to a String cannot fail");
-        text
-    })
 }
 
 #[cfg(all(test, not(blaze_check)))]
