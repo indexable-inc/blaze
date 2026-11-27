@@ -1,16 +1,10 @@
 use std::collections::BTreeMap;
 
-use blaze_hash::{FixedState, Map};
 use blaze_ids::rng::SplitMix64;
-use std::alloc::Global;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::{
-    Message,
-    cbor::{Error, check, from_slice, to_vec},
-    read_frame, receive, send, write_frame,
-};
+use crate::cbor::{Error, check, from_slice, to_vec};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|it| format!("{it:02x}")).collect()
@@ -165,53 +159,47 @@ struct Record {
     newer: Option<u8>,
 }
 
-fn record() -> Message<Record> {
-    Message::new(
-        7,
-        Record {
-            at_ns: 1_250_000_000,
-            said: vec![
-                Said::Started,
-                Said::Crate { name: "anim".into(), done: 3, total: 12 },
-                Said::Line("   Compiling".into()),
-                Said::Pair(255, -128),
-            ],
-            why: None,
-            path: "src/main.rs".into(),
-            newer: None,
-        },
-    )
+fn record() -> Record {
+    Record {
+        at_ns: 1_250_000_000,
+        said: vec![
+            Said::Started,
+            Said::Crate { name: "anim".into(), done: 3, total: 12 },
+            Said::Line("   Compiling".into()),
+            Said::Pair(255, -128),
+        ],
+        why: None,
+        path: "src/main.rs".into(),
+        newer: None,
+    }
 }
 
-/// The encoding of a message is pinned: a change to it is a change of the protocol, and
-/// bumps [`crate::SCHEMA`].
+/// The encoding of a value of every shape serde gives is pinned: a struct, unit, struct,
+/// newtype and tuple variants, `None`, a path and a skipped field.
 #[test]
-fn a_message_is_these_bytes() {
+fn a_value_is_these_bytes() {
     let bytes = to_vec(&record()).unwrap();
     // Keys sort by their encoding: shorter text first, then bytewise.
     let expected = [
-        "a3",                                        // the message, a map of three
-        "626964 07",                                 // "id": 7
-        "64626f6479 a4",                             // "body": a map of four (no `newer`)
-        "63776879 f6",                               //   "why": null
-        "6470617468 6b 7372632f6d61696e2e7273",      //   "path": "src/main.rs"
-        "6473616964 84",                             //   "said": an array of four
-        "67 53746172746564",                         //     "Started"
-        "a1 654372617465 a3",                        //     {"Crate": a map of three
-        "64646f6e65 03",                             //       "done": 3
-        "646e616d65 64616e696d",                     //       "name": "anim"
-        "65746f74616c 0c",                           //       "total": 12}
-        "a1 644c696e65 6c 202020436f6d70696c696e67", //     {"Line": "   Compiling"}
-        "a1 6450616972 82 18ff 387f",                //     {"Pair": [255, -128]}
-        "6561745f6e73 1a4a817c80",                   //   "at_ns": 1250000000
-        "66736368656d61 02",                         // "schema": 2
+        "a4",                                        // a map of four (no `newer`)
+        "63776879 f6",                               // "why": null
+        "6470617468 6b 7372632f6d61696e2e7273",      // "path": "src/main.rs"
+        "6473616964 84",                             // "said": an array of four
+        "67 53746172746564",                         //   "Started"
+        "a1 654372617465 a3",                        //   {"Crate": a map of three
+        "64646f6e65 03",                             //     "done": 3
+        "646e616d65 64616e696d",                     //     "name": "anim"
+        "65746f74616c 0c",                           //     "total": 12}
+        "a1 644c696e65 6c 202020436f6d70696c696e67", //   {"Line": "   Compiling"}
+        "a1 6450616972 82 18ff 387f",                //   {"Pair": [255, -128]}
+        "6561745f6e73 1a4a817c80",                   // "at_ns": 1250000000
     ];
     assert_eq!(hex(&bytes), expected.concat().replace(' ', ""));
-    assert_eq!(from_slice::<Message<Record>>(&bytes).unwrap(), record());
+    assert_eq!(from_slice::<Record>(&bytes).unwrap(), record());
     // An older reader skips a field it does not know; a newer one fills one it is not given.
-    let with_newer = Message { body: Record { newer: Some(1), ..record().body }, ..record() };
+    let with_newer = Record { newer: Some(1), ..record() };
     let newer = to_vec(&with_newer).unwrap();
-    assert_eq!(from_slice::<Message<Record>>(&newer).unwrap().body.newer, Some(1));
+    assert_eq!(from_slice::<Record>(&newer).unwrap().newer, Some(1));
 }
 
 /// A build's record is pinned the same way.
@@ -367,19 +355,16 @@ impl Random {
 fn random_values_round_trip_byte_for_byte() {
     let mut random = Random(SplitMix64::new(0x2545_f491_4f6c_dd1d));
     for _ in 0..2000 {
-        let message = Message::new(
-            random.next(),
-            Record {
-                at_ns: random.next() >> (random.next() % 64),
-                said: (0..random.next() % 6).map(|_| random.said()).collect(),
-                why: (random.next() % 2 == 0).then(|| random.text()),
-                path: random.text().into(),
-                newer: (random.next() % 3 == 0).then(|| random.next() as u8),
-            },
-        );
+        let message = Record {
+            at_ns: random.next() >> (random.next() % 64),
+            said: (0..random.next() % 6).map(|_| random.said()).collect(),
+            why: (random.next() % 2 == 0).then(|| random.text()),
+            path: random.text().into(),
+            newer: (random.next() % 3 == 0).then(|| random.next() as u8),
+        };
         let bytes = to_vec(&message).unwrap();
         check(&bytes).unwrap();
-        let back: Message<Record> = from_slice(&bytes).unwrap();
+        let back: Record = from_slice(&bytes).unwrap();
         assert_eq!(back, message);
         assert_eq!(to_vec(&back).unwrap(), bytes);
         let x = f64::from_bits(random.next());
@@ -406,8 +391,8 @@ fn no_bytes_break_the_reader() {
         Vec::new(),
     ];
     let (mut whole, mut cut) = (0, 0);
-    for bytes in fuzz::inputs(concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/message"), seeds) {
-        let (largest, read) = fuzz::largest_allocation(|| from_slice::<Message<Record>>(&bytes));
+    for bytes in fuzz::inputs(concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/record"), seeds) {
+        let (largest, read) = fuzz::largest_allocation(|| from_slice::<Record>(&bytes));
         assert!(largest <= fuzz::allowed(bytes.len()), "{largest} bytes for {}", bytes.len());
         let checked = check(&bytes);
         match read {
@@ -417,75 +402,12 @@ fn no_bytes_break_the_reader() {
                 // Unknown keys and an explicit null for `newer` are dropped; the value is
                 // what its own encoding reads back as.
                 let again = to_vec(&message).unwrap();
-                assert_eq!(from_slice::<Message<Record>>(&again).unwrap(), message);
+                assert_eq!(from_slice::<Record>(&again).unwrap(), message);
             }
             Err(_) => cut += 1,
         }
     }
     assert!(whole > 0 && cut > 0, "{whole} read, {cut} refused");
-}
-
-#[test]
-fn frames_carry_one_item_each() {
-    let mut stream = Vec::new();
-    send(&mut stream, &record()).unwrap();
-    send(&mut stream, &Message::new(8, Said::Started)).unwrap();
-    let item = to_vec(&record()).unwrap();
-    assert_eq!(stream[..4], (item.len() as u32).to_be_bytes());
-    let mut from = stream.as_slice();
-    assert_eq!(receive::<Message<Record>>(&mut from).unwrap(), Some(record()));
-    assert_eq!(receive::<Message<Said>>(&mut from).unwrap(), Some(Message::new(8, Said::Started)));
-    assert_eq!(receive::<Message<Said>>(&mut from).unwrap(), None);
-    // One cut short is an error, not the end.
-    let mut cut = &stream[..stream.len() - 1];
-    receive::<Message<Record>>(&mut cut).unwrap();
-    assert!(receive::<Message<Said>>(&mut cut).is_err());
-    assert!(read_frame(&mut &[0, 0][..]).is_err());
-    // A length past the limit is refused before anything is read.
-    let mut long = &(crate::LONGEST_FRAME + 1).to_be_bytes()[..];
-    assert_eq!(read_frame(&mut long).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-    // So is an item not in the deterministic encoding.
-    let mut sent = Vec::new();
-    write_frame(&mut sent, &unhex("1817")).unwrap();
-    let refused = receive::<u8>(&mut sent.as_slice()).unwrap_err();
-    assert!(refused.to_string().contains("more bytes than it needs"), "{refused}");
-}
-
-/// `send` and `receive` keep their frame and encoder on the thread: warm, they allocate
-/// nothing for a value that owns nothing, and give the bytes a fresh buffer would. A frame past
-/// what is kept is sent and read whole.
-#[test]
-fn a_warm_send_and_receive_allocate_nothing() {
-    let message = Message::new(9, 1_250_000_000u64);
-    let mut stream = Vec::with_capacity(4096);
-    send(&mut stream, &message).unwrap();
-    let mut fresh = Vec::new();
-    crate::append_frame(&mut crate::cbor::Writer::new(), &mut fresh, &message).unwrap();
-    assert_eq!(stream, fresh);
-    blaze_alloc_count::assert_at_most(0, "a warm send", || {
-        for _ in 0..15 {
-            send(&mut stream, &message).unwrap();
-        }
-    });
-    assert_eq!(stream, fresh.repeat(16));
-    let mut from = stream.as_slice();
-    assert_eq!(receive::<Message<u64>>(&mut from).unwrap(), Some(message.clone()));
-    let read = blaze_alloc_count::assert_at_most(0, "a warm receive", || {
-        let mut read = 0;
-        while let Some(back) = receive::<Message<u64>>(&mut from).unwrap() {
-            assert_eq!(back, message);
-            read += 1;
-        }
-        read
-    });
-    assert_eq!(read, 15);
-    let big = vec![7u8; 2 << 20];
-    let mut sent = Vec::new();
-    send(&mut sent, &serde_bytes(&big)).unwrap();
-    send(&mut sent, &message).unwrap();
-    let mut from = sent.as_slice();
-    assert_eq!(receive::<crate::bytes::Buf>(&mut from).unwrap().map(|it| it.0), Some(big));
-    assert_eq!(receive::<Message<u64>>(&mut from).unwrap(), Some(message));
 }
 
 /// A record of the functions a build put in its program takes their names and some 100 bytes
@@ -510,65 +432,6 @@ fn a_record_of_functions_is_small() {
     check(&bytes).unwrap();
     assert_eq!(from_slice::<Record>(&bytes).unwrap(), record);
     assert!(bytes.len() < names + 1000 * 128, "{} bytes for {names} of names", bytes.len());
-}
-
-/// A writer that takes one byte per write, and counts its writes.
-struct Trickle {
-    bytes: Vec<u8>,
-    writes: usize,
-}
-
-impl std::io::Write for Trickle {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.writes += 1;
-        match bytes.first() {
-            Some(&byte) => {
-                self.bytes.push(byte);
-                Ok(1)
-            }
-            None => Ok(0),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// A frame is its length and its item however few bytes each write takes; into a `Vec` it is
-/// one write; one encoded in place is the frame `send` writes; a kept buffer reads them all.
-#[test]
-fn frames_are_written_in_place_and_read_into_one_buffer() {
-    let item = to_vec(&record()).unwrap();
-    let mut framed = (item.len() as u32).to_be_bytes().to_vec();
-    framed.extend_from_slice(&item);
-    let mut trickle = Trickle { bytes: Vec::new(), writes: 0 };
-    write_frame(&mut trickle, &item).unwrap();
-    assert_eq!(trickle.bytes, framed);
-    assert_eq!(trickle.writes, framed.len());
-    let mut whole = Vec::new();
-    write_frame(&mut whole, &item).unwrap();
-    assert_eq!(whole, framed);
-    let mut sent = Vec::new();
-    send(&mut sent, &record()).unwrap();
-    assert_eq!(sent, framed);
-    let mut writer = crate::cbor::Writer::new();
-    let mut appended = vec![9];
-    crate::append_frame(&mut writer, &mut appended, &record()).unwrap();
-    assert_eq!(appended[1..], framed);
-    // An item with no encoding leaves the buffer as it was.
-    assert!(crate::append_frame(&mut writer, &mut appended, &u128::MAX).is_err());
-    assert_eq!(appended[1..], framed);
-    let mut stream = framed.clone();
-    stream.extend_from_slice(&framed);
-    let mut from = stream.as_slice();
-    let mut buffer = Vec::new();
-    for _ in 0..2 {
-        assert!(crate::read_frame_into(&mut from, &mut buffer).unwrap());
-        assert_eq!(buffer, item);
-    }
-    assert!(!crate::read_frame_into(&mut from, &mut buffer).unwrap());
-    assert!(buffer.is_empty());
 }
 
 #[test]
@@ -889,16 +752,15 @@ fn every_record_is_written_in_its_keys_order() {
     let mut writer = crate::cbor::Writer::new();
     let mut out = Vec::new();
     for record in every_event() {
-        let message = Message::new(3, &record);
         out.clear();
-        writer.append(&mut out, &message).unwrap();
+        writer.append(&mut out, &record).unwrap();
         assert_eq!(writer.permuted(), 0, "{record:?}");
-        assert_eq!(out, crate::cbor::reference::to_vec(&message).unwrap(), "{record:?}");
+        assert_eq!(out, crate::cbor::reference::to_vec(&record).unwrap(), "{record:?}");
         check(&out).unwrap();
-        let read: Message<crate::events::Record> = from_slice(&out).unwrap();
-        assert_eq!(read.body, record);
+        let read: crate::events::Record = from_slice(&out).unwrap();
+        assert_eq!(read, record);
         let entries: serde_json::Value = from_slice(&out).unwrap();
-        assert_eq!(entries, serde_json::to_value(&message).unwrap(), "{record:?}");
+        assert_eq!(entries, serde_json::to_value(&record).unwrap(), "{record:?}");
     }
 }
 
@@ -920,8 +782,8 @@ fn json_keeps_the_declared_order() {
     );
     let began = Event::Began { build: 1, command: "build".into(), root: "/w".into() };
     assert_eq!(
-        serde_json::to_string(&Message::new(4, &began)).unwrap(),
-        r#"{"schema":2,"id":4,"body":{"Began":{"build":1,"command":"build","root":"/w"}}}"#
+        serde_json::to_string(&began).unwrap(),
+        r#"{"Began":{"build":1,"command":"build","root":"/w"}}"#
     );
     assert_eq!(
         serde_json::to_string(&Summary::default()).unwrap(),
