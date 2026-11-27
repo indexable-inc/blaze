@@ -689,7 +689,6 @@ blaze-git-fetch = { path = "crates/blaze-git-fetch" }
 blaze-git = { path = "crates/blaze-git" }
 # What a run may see and what it saw: roots, RelPath, the read list and its one check (no_std, sans-IO).
 blaze-roots = { path = "crates/blaze-roots" }
-blaze-rung-tiers = { path = "crates/blaze-rung-tiers" }
 blaze-rungs = { path = "crates/blaze-rungs" }
 # blaze's own test engine and simulation kit (docs/v2/plan/design/sim.md).
 blaze-sim = { path = "crates/blaze-sim" }
@@ -706,8 +705,6 @@ blaze-flow-lower = { path = "crates/blaze-flow-lower" }
 blaze-borrow = { path = "crates/blaze-borrow" }
 # Typed SQL (docs/v2/plan/design/sql.md): the checker, and its drivers for C SQLite and Postgres.
 blaze-sql = { path = "crates/blaze-sql" }
-blaze-sqlite = { path = "crates/blaze-sqlite" }
-blaze-pg = { path = "crates/blaze-pg" }
 # C SQLite itself, built from the amalgamation; blaze-sqlite is its only user and takes nothing of rusqlite.
 libsqlite3-sys = { version = "0.39.1", features = ["bundled"] }
 # bstd, blaze's own standard library (docs/v2/plan/design/std.md).
@@ -744,13 +741,11 @@ blaze-base64 = { path = "crates/blaze-base64" }
 # Columns, Parquet files and Arrow IPC frames, in place of arrow-* and parquet
 # (docs/v2/plan/third-party.md).
 blaze-parquet = { path = "crates/blaze-parquet" }
-blaze-squeeze = { path = "crates/blaze-squeeze" }
 blaze-arrow-ipc = { path = "crates/blaze-arrow-ipc" }
 # `TextSize` and `TextRange`, in place of text-size.
 blaze-text-size = { path = "crates/blaze-text-size" }
 blaze-cbor = { path = "crates/blaze-cbor" } # Deterministic CBOR (RFC 8949 4.2.1): the one home; blaze-watch takes it from here.
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
-blaze-ctx = { path = "crates/blaze-ctx" } # Hierarchical 3-level repo context engine and hybrid search emitting compact blaze-tab over BLAKE3/CBOR.
 # Compile-time code on blaze's own execution path (D175): grants, the protocol's two machines, the equality harness.
 blaze-comptime = { path = "crates/blaze-comptime" }
 # The C-name table a compile-time child's code is bound to, and its system layer (D175).
@@ -759,16 +754,13 @@ blaze-data = { path = "crates/blaze-data" } # The one format-neutral value (CBOR
 blaze-diag-parse = { path = "crates/blaze-diag-parse" }
 blaze-dust = { path = "crates/blaze-dust" }
 blaze-ecs = { path = "crates/blaze-ecs" } # Pure no_std, zero-unsafe, sans-IO relational ECS + Explorer API & WASM/WebGPU UI engine.
-blaze-ecs-wasm = { path = "crates/blaze-ecs-wasm" } # Zero-import no_std wasm32 C-ABI cdylib over blaze-ecs::ui.
 blaze-git-meta = { path = "crates/blaze-git-meta" }
 blaze-json = { path = "crates/blaze-json" }
 blaze-preview = { path = "crates/blaze-preview" } # Pure no_std, sans-IO syntax highlighting, Markdown, and structured file previews.
 blaze-semver = { path = "crates/blaze-semver" }
 blaze-sh = { path = "crates/blaze-sh" } # bstd::sh: a sans-IO nushell-like structured shell core with O(1) CoW forkable state (docs/v2/plan/design/sh.md).
-blaze-shell = { path = "crates/blaze-shell" } # The native macOS shell app over blaze-sh and blaze-vt (docs/v2/plan/design/sh.md).
 blaze-shell-config = { path = "crates/blaze-shell-config" }
 blaze-site = { path = "crates/blaze-site" } # Pure no_std, zero-unsafe, sans-IO Blaze website engine over blaze-ecs + blaze-ui + den Slug GPU text.
-blaze-site-wasm = { path = "crates/blaze-site-wasm" } # Zero-import no_std wasm32 C-ABI cdylib over blaze-site + generated WebGPU Slug/SDF shaders.
 blaze-sniff = { path = "crates/blaze-sniff" } # Pure no_std, sans-IO file/directory content and metadata sniffer.
 blaze-ssh = { path = "crates/blaze-ssh" } # Pure no_std, sans-IO SSH config, known_hosts, and session protocol parser.
 blaze-sysmon = { path = "crates/blaze-sysmon" }
@@ -777,7 +769,6 @@ blaze-term-api = { path = "crates/blaze-term-api" }
 blaze-tiling = { path = "crates/blaze-tiling" }
 blaze-toml = { path = "crates/blaze-toml" }
 blaze-ui = { path = "crates/blaze-ui" } # Pure no_std, zero-unsafe, sans-IO relational ECS UI library + Rust->WGSL/MSL WebGPU renderer.
-blaze-ui-wasm = { path = "crates/blaze-ui-wasm" } # Zero-import no_std wasm32 C-ABI cdylib over blaze-ui + generated WebGPU shaders.
 blaze-v2-proof = { path = "crates/blaze-v2-proof" }
 blaze-vim = { path = "crates/blaze-vim" } # Pure no_std, sans-IO Vim modal editing engine with pluggable text objects.
 blaze-vt = { path = "crates/blaze-vt" } # bstd::vt: a sans-IO terminal emulator core with ghostty's coverage (docs/v2/plan/design/vt.md).
@@ -790,7 +781,6 @@ parser = { path = "crates/parser", version = "0.0.0" }
 paths = { path = "crates/paths", version = "0.0.0" }
 stdx = { path = "crates/stdx", version = "0.0.0" }
 syntax = { path = "crates/syntax", version = "0.0.0" }
-const-ast = { path = "crates/const-ast", version = "0.0.0" }
 target-features = { path = "crates/target-features", version = "0.0.0" }
 test-utils = { path = "crates/test-utils", version = "0.0.0" }
 edition = { path = "crates/edition", version = "0.0.0" }
