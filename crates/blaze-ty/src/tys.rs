@@ -1049,10 +1049,6 @@ impl<'a> Tys<'a> {
         self.intern_ty(ty::PLACEHOLDER, u.0, var)
     }
 
-    pub(crate) fn canonical_ty(&mut self, var: u32) -> Ty {
-        self.intern_ty(ty::CANONICAL, var, 0)
-    }
-
     pub(crate) fn ty_var(&mut self, v: u32) -> Ty {
         self.intern_ty(ty::TY_VAR, v, 0)
     }
@@ -1103,10 +1099,6 @@ impl<'a> Tys<'a> {
         self.intern_re(re::VAR, v, 0)
     }
 
-    pub(crate) fn re_canonical(&mut self, var: u32) -> Region {
-        self.intern_re(re::CANONICAL, var, 0)
-    }
-
     // ---- consts --------------------------------------------------------------------------
 
     pub fn const_param(&mut self, index: u32) -> Const {
@@ -1134,10 +1126,6 @@ impl<'a> Tys<'a> {
 
     pub(crate) fn const_var(&mut self, v: u32) -> Const {
         self.intern_ct(ct::VAR, v, 0)
-    }
-
-    pub(crate) fn const_canonical(&mut self, var: u32) -> Const {
-        self.intern_ct(ct::CANONICAL, var, 0)
     }
 
     // ---- predicates ----------------------------------------------------------------------

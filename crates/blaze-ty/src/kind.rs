@@ -1,5 +1,5 @@
 //! Kind codes and what each column of a kind holds: one table per class, read by every walk
-//! (fold, relate, generalize, canonicalize, export, print), so a walk is written once over the
+//! (fold, relate, generalize, print), so a walk is written once over the
 //! columns instead of once per kind.
 //!
 //! A row is `(kind: u8, a: u32, b: u32)`. A column's [`Role`] says what it holds: nothing
@@ -312,41 +312,6 @@ pub(crate) fn valid(tag: u32, kind: u8) -> bool {
         crate::ids::TAG_REGION => ix8(kind) < re::COUNT,
         crate::ids::TAG_CONST => ix8(kind) < ct::COUNT,
         _ => false,
-    }
-}
-
-/// The classes a child column of a kind may hold, as a mask of `1 << tag`.
-pub(crate) const fn child_classes(tag: u32, kind: u8, b: bool) -> u8 {
-    use crate::ids::{TAG_CONST, TAG_LIST, TAG_REGION, TAG_TY};
-    const T: u8 = 1 << TAG_TY;
-    const R: u8 = 1 << TAG_REGION;
-    const C: u8 = 1 << TAG_CONST;
-    const L: u8 = 1 << TAG_LIST;
-    const ARG: u8 = T | R | C;
-    if tag == TAG_CONST {
-        return if b { L } else { T };
-    }
-    if tag != TAG_TY {
-        return 0;
-    }
-    match (kind, b) {
-        (ty::ARRAY, false) | (ty::SLICE | ty::PTR | ty::PTR_MUT | ty::REF | ty::REF_MUT, false) => T,
-        (ty::ARRAY, true) => C,
-        (ty::PAT, false) => T,
-        (ty::PAT, true) => L,
-        (ty::REF | ty::REF_MUT | ty::DYNAMIC, true) => R,
-        (ty::FN_PTR | ty::DYNAMIC | ty::TUPLE | ty::RECORD | ty::UNION, false) => L,
-        (ty::P_PROJECTION | ty::P_ALIAS_EQ | ty::P_NORMALIZES_TO, _) => T | C,
-        (ty::P_WELL_FORMED, false) => ARG,
-        (ty::P_REGION_OUTLIVES, _) => R,
-        (ty::P_TYPE_OUTLIVES, false) | (ty::P_SUBTYPE | ty::P_COERCE | ty::P_ALIAS_SUB, _) => T,
-        (ty::P_TYPE_OUTLIVES, true) => R,
-        (ty::P_CONST_HAS_TYPE, false) | (ty::P_CONST_EVALUATABLE, false) | (ty::P_CONST_EQUATE, _) => C,
-        (ty::P_CONST_HAS_TYPE, true) => T,
-        // Items' argument lists: ADTs, fn items, closures, coroutines, aliases, `dyn` and
-        // trait predicates.
-        (_, true) => L,
-        _ => 0,
     }
 }
 

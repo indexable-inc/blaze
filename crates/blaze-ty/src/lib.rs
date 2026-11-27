@@ -60,7 +60,7 @@ mod tys;
 mod tests;
 
 pub use cx::{Outlives, Snapshot, TyCx};
-pub use error::{FoldError, ResponseError, TypeError};
+pub use error::{FoldError, TypeError};
 pub use flags::{Flags, markers};
 pub use infer::{VarId, VarSnapshot, Vars};
 pub use fold::{AllInvariant, BoundTo, VarianceOf};
