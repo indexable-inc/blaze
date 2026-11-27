@@ -198,11 +198,9 @@ impl NeedKey {
 
 impl fmt::Display for Need {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = &self.subject.0.0;
-        write!(f, "{} of {:02x}{:02x}{:02x}{:02x}", self.fact.name(), s[0], s[1], s[2], s[3])?;
+        write!(f, "{} of {}", self.fact.name(), blaze_hex::Hex(&self.subject.0.0[..4]))?;
         if !self.detail.is_whole() {
-            let d = &self.detail.0;
-            write!(f, " at {:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])?;
+            write!(f, " at {}", blaze_hex::Hex(&self.detail.0[..4]))?;
         }
         Ok(())
     }

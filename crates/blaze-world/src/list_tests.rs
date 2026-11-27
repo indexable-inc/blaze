@@ -818,9 +818,7 @@ source = \"git+https://github.com/o/r?rev=abc#0123456789abcdef0123456789abcdef01
 ";
     let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(GIT_LOCK.as_bytes(), a()).expect("lock")));
     let mut commit = [0u8; 32];
-    for (at, byte) in commit[..20].iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&COMMIT[2 * at..2 * at + 2], 16).expect("hex");
-    }
+    commit[..20].copy_from_slice(&blaze_hex::decode_array::<20>(COMMIT.as_bytes()).expect("hex"));
     let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
     let mut builder = Builder::new(Kind::Git, commit, limits, 0, a()).expect("a builder");
     builder.file("crates/flecs/src/lib.rs", blaze_fetch::Mode::File, b"pub struct World;\n").expect("a row");

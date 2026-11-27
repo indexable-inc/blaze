@@ -827,11 +827,7 @@ fn hex(word: &str, out: &mut AVec<'_, u8>, most: u32) -> Result<(), DeclsWhy> {
     if digits.len() % 2 != 0 || digits.len() / 2 > most as usize {
         return Err(DeclsWhy::Token { what: "hex" });
     }
-    let nibble = |b: u8| match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        _ => Err(DeclsWhy::Token { what: "hex" }),
-    };
+    let nibble = |b: u8| blaze_hex::nibble_lower(b).ok_or(DeclsWhy::Token { what: "hex" });
     for pair in digits.chunks_exact(2) {
         out.push(nibble(pair[0])? << 4 | nibble(pair[1])?);
     }
