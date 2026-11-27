@@ -201,7 +201,11 @@ fn collapsed(len: f32, k: f32) -> f32 {
     len * k.clamp(0.0, 1.0)
 }
 
-/// Fold `words` into the running hash `h`.
+/// Fold `words` into the running hash `h`: FNV's prime over whole 64-bit words (xor a word, multiply), NOT FNV-1a over bytes
+/// (`blaze_hash::Fnv1a64`). Kept here because it is hot: every layout pass (more than one a frame) folds some 40 words of
+/// every gathered node of every root, and `Fnv1a64::u64_le` takes eight byte steps a word where this takes one. Its value
+/// is an in-process cache key (same inputs, same places), so it may change freely. It moves to blaze-hash as a word form of
+/// the same family when that exists (the report's gap: `Fnv1a64::word`).
 fn mix(h: u64, words: impl IntoIterator<Item = u64>) -> u64 {
     words.into_iter().fold(h, |h, v| (h ^ v).wrapping_mul(0x0100_0000_01b3))
 }
@@ -223,15 +227,16 @@ fn inputs(items: &[Item], room: [f32; 2], given: Option<Laid>, anchor: Option<(L
         h = mix(h, it.pad.iter().chain(&it.intrinsic).chain(&it.scroll).chain([&it.aspect]).map(|v| u64::from(v.to_bits())));
         h = mix(h, [it.centre.map_or(u64::MAX, |c| u64::from(c.to_bits())), it.children.len() as u64]);
         h = mix(h, it.children.iter().map(|&c| c as u64));
-        h = mix(h, extras(it));
+        h = extras(h, it);
     }
     h
 }
 
-/// The SwiftUI-vocabulary inputs of one item (alignment, priority, grid, lazy, safe area), as words for [`inputs`].
-fn extras(it: &Item) -> Vec<u64> {
+/// The SwiftUI-vocabulary inputs of one item (alignment, priority, grid, lazy, safe area), folded into `h` for [`inputs`]
+/// in the order they were once gathered into a list, with no list: nothing is allocated per item per pass.
+fn extras(h: u64, it: &Item) -> u64 {
     let f = |v: f32| u64::from(v.to_bits());
-    let mut v = vec![
+    let mut h = mix(h, [
         it.align_self.map_or(u64::MAX, |a| a as u64),
         f(it.guide[0]),
         f(it.guide[1]),
@@ -242,17 +247,17 @@ fn extras(it: &Item) -> Vec<u64> {
         f(it.baseline[0]),
         f(it.baseline[1]),
         it.lazy_index.map_or(u64::MAX, u64::from),
-    ];
-    v.extend(it.safe.iter().map(|&s| f(s)));
-    v.extend(it.safe_pad.iter().map(|&b| u64::from(b)));
-    v.extend(it.adaptive.into_iter().flatten().map(f));
-    v.extend(it.limit.into_iter().flat_map(|l| [f(l.share), f(l.keep), f(l.max)]));
-    v.extend(it.lazy.into_iter().flat_map(|l| [u64::from(l.count), f(l.row), u64::from(l.overscan)]));
+    ]);
+    h = mix(h, it.safe.iter().map(|&s| f(s)));
+    h = mix(h, it.safe_pad.iter().map(|&b| u64::from(b)));
+    h = mix(h, it.adaptive.into_iter().flatten().map(f));
+    h = mix(h, it.limit.into_iter().flat_map(|l| [f(l.share), f(l.keep), f(l.max)]));
+    h = mix(h, it.lazy.into_iter().flat_map(|l| [u64::from(l.count), f(l.row), u64::from(l.overscan)]));
     if let Some(g) = &it.grid {
-        v.extend([f(g.hgap), f(g.vgap), g.align as u64, g.valign as u64]);
-        v.extend(g.cols.iter().flat_map(|(a, s)| [*a as u64, s.kind as u64, f(s.value), f(s.min), f(s.max)]));
+        h = mix(h, [f(g.hgap), f(g.vgap), g.align as u64, g.valign as u64]);
+        h = mix(h, g.cols.iter().flat_map(|(a, s)| [*a as u64, s.kind as u64, f(s.value), f(s.min), f(s.max)]));
     }
-    v
+    h
 }
 
 /// Create the layout system in the module scope; deleting that scope removes it before unloading.
