@@ -143,7 +143,7 @@ fn slices<'s, 'a>(segs: &'s [Seg<'_>], alloc: Alloc<'a>) -> Vec<&'s [u8], Alloc<
 }
 
 /// The plan of a push by the world's builder; what it borrows is the caller's.
-fn plan<'a>(w: &'a World, namespace: Namespace, key_list: &'a [u8], segments: &'a [&'a [u8]], bundles: Vec<BundleOut<'a>, Alloc<'a>>, cas: bool, ledger: &'a Ledger<'a>, alloc: Alloc<'a>) -> Plan<'a> {
+fn plan<'p, 'a>(w: &'p World, namespace: Namespace, key_list: &'p [u8], segments: &'p [&'p [u8]], bundles: Vec<BundleOut<'a>, Alloc<'a>>, cas: bool, ledger: &'p Ledger<'a>, alloc: Alloc<'a>) -> Plan<'p, 'a> {
     Plan {
         namespace,
         root_name: "main",
@@ -316,10 +316,10 @@ fn slow_and_failing_requests_never_break_the_bucket() {
 /// A push machine stepped one round trip at a time, as `drive` steps it, counting its checks
 /// in a ledger of its own: two runners on one thread are two clients, each held to checking an
 /// object once.
-struct Runner<'a> {
+struct Runner<'p, 'a> {
     alloc: Alloc<'a>,
-    ledger: &'a Ledger<'a>,
-    machine: Push<'a>,
+    ledger: &'p Ledger<'a>,
+    machine: Push<'p, 'a>,
     bucket: Fake<'a>,
     replies: Replies<'a>,
     done: Option<Result<push::Report, Failure<'a>>>,
@@ -335,14 +335,14 @@ fn held<'a>(w: &World, segs: &'a [Seg<'_>], alloc: Alloc<'a>) -> Held<'a> {
     Held { key_list: w.key_list(Namespace::PUBLIC, alloc), segments: slices(segs, alloc) }
 }
 
-fn runner<'a>(w: &'a World, store: &Shared<'a>, held: &'a Held<'a>, ledger: &'a Ledger<'a>, tape: &Tape, cas: bool) -> Runner<'a> {
+fn runner<'p, 'a>(w: &'p World, store: &Shared<'a>, held: &'p Held<'p>, ledger: &'p Ledger<'a>, tape: &Tape, cas: bool) -> Runner<'p, 'a> {
     let alloc = store.borrow().alloc();
     // `Push::new` checks the plan's segments: those checks are this client's, in its ledger.
     let machine = Push::new(plan(w, Namespace::PUBLIC, &held.key_list, &held.segments, Vec::new_in(alloc), cas, ledger, alloc)).expect("a plan");
     Runner { alloc, ledger, machine, bucket: Fake::new(store, tape, Faults { latency_ms: 40, ..Faults::default() }), replies: Vec::new_in(alloc), done: None }
 }
 
-impl Runner<'_> {
+impl Runner<'_, '_> {
     /// One round trip.
     fn tick(&mut self) {
         if self.done.is_some() {
