@@ -16,9 +16,12 @@
 
 #![feature(allocator_api)]
 
-use std::{hint::black_box, time::Instant};
+use core::hint::black_box;
+// The clock is std's: bstd's facade depends on blaze-swiss (through blaze-hash), so an example
+// on bstd would link two copies of this crate.
+use std::time::Instant;
 
-use blaze_own::{Heap, SharedAlloc};
+use blaze_own::{Alloc, CollectIn as _, Heap, SharedAlloc, Vec};
 use blaze_swiss::{Index, prefetch};
 
 /// splitmix64's step: a fixed stream of well-mixed words.
@@ -42,8 +45,8 @@ fn best_ns(count: usize, mut pass: impl FnMut() -> usize) -> f64 {
 
 /// A dependent chase over `words` u64s (one miss's latency) and independent random loads
 /// with prefetch 16 ahead (one overlapped miss: the floor's unit).
-fn miss_costs(words: usize) -> (f64, f64) {
-    let mut next: Vec<u64> = (0..words as u64).collect();
+fn miss_costs(words: usize, alloc: Alloc<'_>) -> (f64, f64) {
+    let mut next = (0..words as u64).collect_in(alloc);
     let mut state = 0x5eed;
     for at in (1..words).rev() {
         state = splitmix(state);
@@ -57,8 +60,8 @@ fn miss_costs(words: usize) -> (f64, f64) {
         }
         at
     });
-    let picks: Vec<usize> =
-        (0..1u64 << 20).map(|at| (splitmix(at ^ 0xfeed) % words as u64) as usize).collect();
+    let picks: Vec<usize, _> =
+        (0..1u64 << 20).map(|at| (splitmix(at ^ 0xfeed) % words as u64) as usize).collect_in(alloc);
     let gather = best_ns(picks.len(), || {
         let mut sum = 0u64;
         for (at, &pick) in picks.iter().enumerate() {
@@ -77,7 +80,7 @@ fn batched<const B: usize>(index: &Index<SharedAlloc<'static>>, column: &[u64], 
     best_ns(queries.len(), || {
         let mut found = 0;
         for chunk in queries.chunks_exact(B) {
-            let hashes: [u64; B] = std::array::from_fn(|at| splitmix(chunk[at]));
+            let hashes: [u64; B] = core::array::from_fn(|at| splitmix(chunk[at]));
             let answers = index.find_many(
                 hashes,
                 |value| prefetch(column.as_ptr().wrapping_add(value as usize)),
@@ -91,7 +94,8 @@ fn batched<const B: usize>(index: &Index<SharedAlloc<'static>>, column: &[u64], 
 
 fn main() {
     let heap = Heap::process();
-    let (latency, gather) = miss_costs(1 << 25);
+    let alloc = heap.alloc();
+    let (latency, gather) = miss_costs(1 << 25, alloc);
     println!(
         "a miss over 256 MB: {latency:.1} ns alone, {gather:.2} ns overlapped ({:.1} misses \
          out at once); a lookup's floor on an index past the cache: 2 misses, {:.2} ns",
@@ -104,14 +108,14 @@ fn main() {
     );
     for n in [1_000u64, 100_000, 10_000_000] {
         // Held keys are even words of the stream, misses odd ones: the sets never meet.
-        let column: Vec<u64> = (0..n).map(|at| splitmix(2 * at) & !1).collect();
+        let column: Vec<u64, _> = (0..n).map(|at| splitmix(2 * at) & !1).collect_in(alloc);
         let index = Index::new_in(heap.shared());
         for (at, &key) in column.iter().enumerate() {
             index.insert(at, splitmix(key), at as u32, |value| splitmix(column[value as usize]));
         }
-        let hits: Vec<u64> =
-            (0..1u64 << 20).map(|at| column[(splitmix(at ^ 1) % n) as usize]).collect();
-        let misses: Vec<u64> = (0..1u64 << 20).map(|at| splitmix(at ^ 2) | 1).collect();
+        let hits: Vec<u64, _> =
+            (0..1u64 << 20).map(|at| column[(splitmix(at ^ 1) % n) as usize]).collect_in(alloc);
+        let misses: Vec<u64, _> = (0..1u64 << 20).map(|at| splitmix(at ^ 2) | 1).collect_in(alloc);
         for (label, queries) in [("hit", hits), ("miss", misses)] {
             let one = best_ns(queries.len(), || {
                 queries
