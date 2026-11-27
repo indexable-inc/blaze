@@ -1047,6 +1047,11 @@ fn first_fact(a: &[Fact], b: &[Fact]) -> Option<ContentId> {
 }
 
 /// The first difference between a traced record found and the one made again.
+///
+/// Legitimately best-effort: it runs only after the audit has already failed the request
+/// (`Failure::Audit`) because the two records' bytes differ, and only says where. A record
+/// that does not open is still a difference, and `First::Payload` is the honest "somewhere in
+/// the bytes"; no build decision reads it.
 pub fn first_difference(found: &[u8], made: &[u8]) -> First {
     let open = |bytes: &[u8]| -> Option<(Vec<Fact, Global>, Vec<Fact, Global>)> {
         let root = blaze_format::open::<Traced>(bytes).ok()?;
@@ -1067,6 +1072,18 @@ pub fn first_difference(found: &[u8], made: &[u8]) -> First {
             }
         }
         _ => First::Payload,
+    }
+}
+
+/// The record a put work files. Each `Put*` work (and `FilePut`) is pushed only after the
+/// field it reads is set, so `None` is the driver's own bug: filing an empty record at the key
+/// would put wrong bytes in the store silently, so it stops here by name (a panic fails this
+/// request's job alone).
+#[track_caller]
+fn put_bytes<'b>(bytes: Option<&'b [u8]>, what: &'static str) -> &'b [u8] {
+    match bytes {
+        Some(bytes) => bytes,
+        None => panic!("invariant: a put of {what} is queued only once its record is made, and this one holds none"),
     }
 }
 
@@ -1636,7 +1653,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                     Want::PutValue(at) => (at, self.cert_value.as_deref()),
                     _ => return cert_get(Key::from_id(ZERO)),
                 };
-                Effect::Put { ticket, tag: Certificate::TAG, key: at.id(), namespace: self.namespace, bytes: bytes.unwrap_or(&[]) }
+                Effect::Put { ticket, tag: Certificate::TAG, key: at.id(), namespace: self.namespace, bytes: put_bytes(bytes, "a certificate record") }
             }
             Work::Key(unit) => {
                 Effect::Run { ticket, task: Task::Key { unit }, remote: false, universe: &[], made: &[], bytes: &[], plans: &[], bodies: &[] }
@@ -1673,28 +1690,28 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Work::PutRecord(u, s) => {
                 let unit = &self.units[u as usize];
                 let slot = &unit.slots[s as usize];
-                let bytes = slot.bytes.as_deref().unwrap_or(&[]);
+                let bytes = put_bytes(slot.bytes.as_deref(), "a slot's record");
                 Effect::Put { ticket, tag: slot_tag(s), key: slot.address, namespace: unit.namespace, bytes }
             }
             Work::PutNode(u, s) => {
                 let unit = &self.units[u as usize];
                 let slot = &unit.slots[s as usize];
                 let key = slot.node.map_or(ZERO, |node| node.id());
-                Effect::Put { ticket, tag: Shape::TAG, key, namespace: unit.namespace, bytes: slot.node_bytes.as_deref().unwrap_or(&[]) }
+                Effect::Put { ticket, tag: Shape::TAG, key, namespace: unit.namespace, bytes: put_bytes(slot.node_bytes.as_deref(), "a slot's shape") }
             }
             Work::PutChunk(u, f) => {
                 let unit = &self.units[u as usize];
                 let (key, bytes) = &unit.chunk_out[f as usize];
-                Effect::Put { ticket, tag: UnitChunk::TAG, key: key.id(), namespace: unit.namespace, bytes: bytes.as_deref().unwrap_or(&[]) }
+                Effect::Put { ticket, tag: UnitChunk::TAG, key: key.id(), namespace: unit.namespace, bytes: put_bytes(bytes.as_deref(), "a unit chunk") }
             }
             Work::PutManifest(u) => {
                 let unit = &self.units[u as usize];
                 let key = unit.manifest.map_or(ZERO, |key| key.id());
-                Effect::Put { ticket, tag: UnitManifest::TAG, key, namespace: unit.namespace, bytes: unit.manifest_out.as_deref().unwrap_or(&[]) }
+                Effect::Put { ticket, tag: UnitManifest::TAG, key, namespace: unit.namespace, bytes: put_bytes(unit.manifest_out.as_deref(), "a unit manifest") }
             }
             Work::PutMark(u) => {
                 let unit = &self.units[u as usize];
-                Effect::Put { ticket, tag: Mark::TAG, key: unit.mark.id(), namespace: unit.namespace, bytes: unit.mark_out.as_deref().unwrap_or(&[]) }
+                Effect::Put { ticket, tag: Mark::TAG, key: unit.mark.id(), namespace: unit.namespace, bytes: put_bytes(unit.mark_out.as_deref(), "a unit's mark") }
             }
             // Every get was answered above.
             _ => cert_get(Key::from_id(ZERO)),
@@ -4085,4 +4102,22 @@ fn build_manifest<A: Allocator + Copy>(u: u32, unit: &mut Unit<'_, A>, alloc: A)
         makers: &unit.makers,
     };
     Ok(record::write_manifest(&parts))
+}
+
+#[cfg(test)]
+mod put_bytes_tests {
+    use super::put_bytes;
+
+    /// A put with no record held stops by name; before, it filed an empty record at the key.
+    #[test]
+    #[should_panic(expected = "invariant: a put of a unit manifest is queued only once its record is made")]
+    fn a_put_with_no_record_held_stops_not_files_empty_bytes() {
+        let _ = put_bytes(None, "a unit manifest");
+    }
+
+    /// The cause removed: a held record is filed as it is, unchanged.
+    #[test]
+    fn a_put_with_its_record_held_files_those_bytes() {
+        assert_eq!(put_bytes(Some(&[1, 2, 3][..]), "a unit manifest"), &[1, 2, 3]);
+    }
 }
