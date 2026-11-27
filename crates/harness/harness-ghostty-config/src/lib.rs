@@ -38,7 +38,8 @@ mod tests {
 
     impl Files<'_> {
         fn get(&self, path: &HostPath) -> Option<&[u8]> {
-            self.0.iter().find(|(p, _)| p.as_bytes() == path.as_bytes()).map(|(_, text)| text.as_bytes())
+            let want: &[u8] = HostPath::as_bytes(path);
+            self.0.iter().find(|(p, _)| str::as_bytes(p) == want).map(|(_, text)| str::as_bytes(text))
         }
     }
 

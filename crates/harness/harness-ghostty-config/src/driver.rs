@@ -78,7 +78,9 @@ impl EnvPlaces {
 
     #[must_use]
     pub fn places(&self) -> Places<'_> {
-        let b = |v: &std::ffi::OsStr| v.as_encoded_bytes();
+        fn b(v: &std::ffi::OsStr) -> &[u8] {
+            v.as_encoded_bytes()
+        }
         Places {
             home: b(&self.home),
             xdg_config_home: self.xdg_config_home.as_deref().map(b),
