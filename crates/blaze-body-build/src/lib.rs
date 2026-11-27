@@ -112,6 +112,10 @@ pub enum BuildError {
     Lir(blaze_lir::BuildError),
     /// The LIR coroutine split pass refused the coroutine body.
     Coroutine(blaze_lir::coroutine::CoroutineError),
+    /// Row `stmt` is a `become` (`StmtKind::TailCall`) that cannot be a real tail call, named
+    /// by `why` (term.rs `tail_call`). Never built as a call and a return instead: that keeps
+    /// the caller's frame, so a recursive `become` grows the stack.
+    Become { stmt: Stmt, why: blaze_build::BecomeRefusal },
 }
 
 impl fmt::Display for BuildError {
@@ -138,6 +142,9 @@ impl fmt::Display for BuildError {
             BuildError::NoConstVtable { stmt, key } => write!(f, "row {} of the body: no vtable for const reloc {:?}", stmt.0, key.0),
             BuildError::Lir(error) => write!(f, "the LIR function: {error}"),
             BuildError::Coroutine(error) => write!(f, "the coroutine split pass: {error}"),
+            BuildError::Become { stmt, why } => {
+                write!(f, "row {} of the body: `become` is not built as a tail call: {why} (a call and a return would keep the caller's frame)", stmt.0)
+            }
         }
     }
 }
