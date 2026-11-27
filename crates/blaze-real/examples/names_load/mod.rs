@@ -394,7 +394,7 @@ fn procs_of(
             .get(i)
             .ok_or_else(|| LoadError::Procs(format!("crate {} ({i}) has no place: {} places for {} crates", c.name, places.len(), crates.crates.len())))?;
         let files = match (unit, place) {
-            (None, _) => sandbox_files(PackageAt::Toolchain),
+            (None, _) => sandbox_files(PackageAt::Toolchain).map_err(|e| LoadError::Procs(format!("crate {} ({i}): {e}", c.name)))?,
             // A member (D96 (3)): its workspace served at `/workspace`, the member at its dir in
             // it (`load` placed a member at `root.join(<its dir>)`), so a macro's
             // `$CARGO_MANIFEST_DIR/../sibling/x` lands in the workspace (D111), never refused as
@@ -408,7 +408,8 @@ fn procs_of(
                 let member = blaze_proc_macro::script_sandbox::ScriptRoot::member(rel).map_err(|e| LoadError::Procs(format!("crate {}: {e}", c.name)))?;
                 blaze_proc_macro::sandbox::Files::Member { workspace: root.to_path_buf(), root: member }
             }
-            (Some(_), Place::Pack(view, dir)) => sandbox_files(PackageAt::Pack { view: *view, dir: dir.as_str(), alloc: heap.shared() }),
+            (Some(_), Place::Pack(view, dir)) => sandbox_files(PackageAt::Pack { view: *view, dir: dir.as_str(), alloc: heap.shared() })
+                .map_err(|e| LoadError::Procs(format!("crate {} ({i}): its package's files: {e}", c.name)))?,
         };
         let env = unit_env(package, version, c.name, files.seen());
         let unknown: Vec<String> = CARGO_SET.iter().filter(|name| !env.iter().any(|(set, _)| set == *name)).map(|name| (*name).to_string()).collect();
