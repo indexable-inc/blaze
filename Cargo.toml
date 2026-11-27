@@ -574,11 +574,9 @@ rustls = { path = "vendor/rustls" }
 cef-dll-sys = { path = "crates/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
-astlog = { path = "tools/astlog/cli" }
 gpu = { path = "crates/gpu" }
 gpu-macros = { path = "crates/gpu-macros" }
 parking_lot = "0.12.5"
-scripts = { path = "scripts" }
 tracing ={ version = "0.1.44", default-features = false, features = ["std", "release_max_level_debug"] }
 blaze-glob = { path = "crates/blaze-glob" }
 # local crates
@@ -588,22 +586,15 @@ blaze-body-drops = { path = "crates/blaze-body-drops" }
 blaze-body-eval = { path = "crates/blaze-body-eval" }
 blaze-body-flow = { path = "crates/blaze-body-flow" }
 blaze-body-lower = { path = "crates/blaze-body-lower" }
-blaze-bstd-convert = { path = "crates/blaze-bstd-convert" }
 blaze-build-script = { path = "crates/blaze-build-script" }
-blaze-cad = { path = "crates/blaze-cad" }
-blaze-cad-cloth = { path = "crates/blaze-cad-cloth" }
 blaze-cad-field = { path = "crates/blaze-cad-field" }
 blaze-cad-mesh = { path = "crates/blaze-cad-mesh" }
 blaze-cad-out = { path = "crates/blaze-cad-out" }
 blaze-cad-picture = { path = "crates/blaze-cad-picture" }
 blaze-cast = { path = "crates/blaze-cast" }
-blaze-cc = { path = "crates/blaze-cc" }
-blaze-cert = { path = "crates/blaze-cert" }
 blaze-code = { path = "crates/blaze-code" }
-blaze-cunit = { path = "crates/blaze-cunit" }
 blaze-engine = { path = "crates/blaze-engine" }
 blaze-export = { path = "crates/blaze-export" }
-blaze-launcher = { path = "crates/blaze-launcher" }
 blaze-lower = { path = "crates/blaze-lower" }
 blaze-manifest = { path = "crates/blaze-manifest" }
 blaze-math = { path = "crates/blaze-math" }
@@ -637,8 +628,6 @@ blaze-queue = { path = "crates/blaze-queue" }
 # Spans and events, the one home of tracing (crates/blaze-trace; docs/v2/plan/design/end-state.md, D178).
 blaze-trace = { path = "crates/blaze-trace" }
 blaze-sys = { path = "crates/blaze-sys" }
-# `blaze audit`: sources pinned by strong digests, advisories, yanked versions (sans-IO).
-blaze-audit = { path = "crates/blaze-audit" }
 blaze-fetch = { path = "crates/blaze-fetch" }
 blaze-toolchain = { path = "crates/blaze-toolchain" } # The toolchain as records: its manifest, the pinned id, the shelf reader (toolchain.md).
 blaze-format = { path = "crates/blaze-format" }
