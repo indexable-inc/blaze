@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use blaze_rng::SplitMix64;
 
 use crate::tape::{Choice, Int, Note, Plant, Record, Span, Tail, Tape};
-use crate::{Broke, Config};
+use crate::{Broke, Config, Root};
 
 /// One call of a method `Tape` and `SplitMix64` share, with its arguments.
 #[derive(Clone, Copy, Debug)]
@@ -592,13 +592,13 @@ fn reset_clears_the_case_and_keeps_the_new_tails_stream() {
     assert_eq!(
         record,
         Record {
-            choices: vec![
-                Choice { value: a, most: u64::MAX, label: "a" },
-                Choice { value: b, most: u64::MAX, label: "b" },
-            ],
-            spans: vec![],
-            notes: vec![],
-            reached: vec![],
+            choices: blaze_own::Vec::from_array_in(
+                [Choice { value: a, most: u64::MAX, label: "a" }, Choice { value: b, most: u64::MAX, label: "b" }],
+                Root::default()
+            ),
+            spans: blaze_own::Vec::new_in(Root::default()),
+            notes: blaze_own::Vec::new_in(Root::default()),
+            reached: blaze_own::Vec::new_in(Root::default()),
             discarded: false,
             overran: false,
             clamped: 0,
