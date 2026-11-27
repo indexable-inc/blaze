@@ -45,6 +45,9 @@ pub enum Limit {
     /// Whether one impl specializes another asked while answering that question for more than
     /// `infer::MAX_SPEC_DEPTH` pairs at once.
     Specialization,
+    /// The region-carrying conversion of portable type `node` to a solver term (infer/facts.rs
+    /// `ty_regions_iter`) passed `steps` nodes or `depth` nested nodes.
+    RegionWalk { node: PTy, steps: u32, depth: u32 },
 }
 
 /// Input the driver cannot have been given by a correct lowering or world.
@@ -150,6 +153,30 @@ pub enum Malformed {
     /// flow's exact tuple for the block: the two interiors disagree, so no slot of the one the
     /// caller numbers is the value (stalled.rs `LocalWitnesses::flow_slot`).
     WhySlotUnheld { block: ExprId, slot: u32 },
+    /// The region column laid over portable type `root` does not walk with it (infer/facts.rs
+    /// `ty_with_regions`); `why` says how. A column and its type that disagree are never read
+    /// by erasing the regions (which would lose `'static` and `for<'a>`).
+    RegionColumn { root: PTy, why: RegionColumnWhy },
+    /// A record literal (`Expr::Record` with no base) whose canonical schema the body does not
+    /// file (`BodyView::record_expr_schemas`), or whose schema's names are not registered.
+    NoRecordSchema(ExprId),
+    /// A record literal's field `name` that its filed schema does not hold.
+    RecordFieldOutsideSchema { expr: ExprId, name: crate::ids::Name },
+}
+
+/// How a region column did not walk with its type (`Malformed::RegionColumn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionColumnWhy {
+    /// The column's arity facts do not know this node's own region count.
+    NotKnown(crate::regions::NotKnown),
+    /// Node `node` needs slots from `pos` on, past the column's `len`.
+    Short { node: PTy, pos: u32, len: u32 },
+    /// The walk took `walked` slots of a column of `len`.
+    Long { walked: u32, len: u32 },
+    /// A node's own region count does not fit a `usize`, or a list a `u32`.
+    Overflow { node: PTy },
+    /// The rebuild popped a child the walk had not pushed (the walk's own invariant).
+    Unbalanced,
 }
 
 /// How a handle could not be read (`Malformed::Unreadable`).
@@ -179,6 +206,9 @@ pub enum Unreadable {
     NeitherTypeNorPred,
     /// A const, type or predicate kind typeck has no view of.
     NoView,
+    /// Resolving the term's inference variables (blaze-solve `fold::resolve`) failed: a bound
+    /// passed or a malformed binding chain, never read as "still holds a variable".
+    Resolve(blaze_solve::SolveError),
 }
 
 /// What an undecided goal rests on (rule 19). The solver's undecided walk

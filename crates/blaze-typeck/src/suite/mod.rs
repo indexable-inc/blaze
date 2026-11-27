@@ -59,6 +59,8 @@ mod discriminant;
 mod dyn_objects;
 mod expect_inputs;
 mod expect_fudge;
+/// A failure refused by name or passed up as a `Need`, never another route (rule 3).
+mod fallbacks;
 mod fn_ptr;
 mod fn_item_lub;
 mod fn_lub_earlier;

@@ -29,7 +29,7 @@ use blaze_solve::term::{
     Ty as STy, TyKind as K,
 };
 
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, RegionColumnWhy, Stop};
 use crate::hash::{ContentHash, StableHasher};
 use crate::ids::{FloatTy, IntTy, ItemKey, LangItem, Mutbl, Name, UintTy};
 use crate::portable::{PNode, PTy, PTys};
@@ -1289,8 +1289,10 @@ impl<'a> FactCache<'a> {
     }
 
     /// Converts `root` with its pre-order region column `slots`, preserving `'static` and
-    /// `for<'a>` (`Late { binder: 0, var }`) on `Ref` and `Dynamic` nodes. Falls back to
-    /// `self.ty(c, root)` if no solver-relevant region appears or the column cannot be walked.
+    /// `for<'a>` (`Late { binder: 0, var }`) on `Ref` and `Dynamic` nodes. With no
+    /// solver-relevant region in the column it is `self.ty(c, root)`; a column that does not
+    /// walk with `root` is `Malformed::RegionColumn`, a walk past its bound `Limit::RegionWalk`,
+    /// never a conversion with the regions erased.
     fn ty_with_regions(
         &mut self,
         c: Conv<'_>,
@@ -1306,14 +1308,18 @@ impl<'a> FactCache<'a> {
         let mut pos = 0usize;
         let mut budget = MOST_REGION_STEPS;
         let mut local_bound = false;
-        if let Some(s) = self.ty_regions_iter(c, root, slots, &mut pos, arity, binders, &mut budget, &mut local_bound)?
-            && pos == slots.len()
-        {
-            *used_bound |= local_bound;
-            return Ok(s);
+        let s = self.ty_regions_iter(c, root, slots, &mut pos, arity, binders, &mut budget, &mut local_bound)?;
+        if pos != slots.len() {
+            let walked = u32::try_from(pos).unwrap_or(u32::MAX);
+            let len = u32::try_from(slots.len()).unwrap_or(u32::MAX);
+            return Err(CheckError::Malformed(Malformed::RegionColumn { root, why: RegionColumnWhy::Long { walked, len } }).into());
         }
-        self.ty(c, root)
+        *used_bound |= local_bound;
+        Ok(s)
     }
+
+    /// The deepest binder nesting [`Self::ty_regions_iter`] walks (rule 18).
+    const MOST_REGION_DEPTH: u32 = 128;
 
     #[allow(clippy::too_many_arguments)]
     fn ty_regions_iter(
@@ -1326,7 +1332,9 @@ impl<'a> FactCache<'a> {
         binders: u32,
         budget: &mut u32,
         used_bound: &mut bool,
-    ) -> Result<Option<STy>, Stop> {
+    ) -> Result<STy, Stop> {
+        let column = |why: RegionColumnWhy| -> Stop { CheckError::Malformed(Malformed::RegionColumn { root, why }).into() };
+        let unbalanced = || column(RegionColumnWhy::Unbalanced);
         enum RegBuild {
             Ref(STy, Mutbl),
             Dynamic(STy, u32),
@@ -1367,31 +1375,30 @@ impl<'a> FactCache<'a> {
         while let Some(step) = work.pop() {
             match step {
                 RegWork::Visit { t, depth } => {
-                    if *budget == 0 || depth > 128 {
-                        return Ok(None);
+                    if *budget == 0 || depth > Self::MOST_REGION_DEPTH {
+                        return Err(CheckError::Limit(Limit::RegionWalk { node: root, steps: MOST_REGION_STEPS, depth: Self::MOST_REGION_DEPTH }).into());
                     }
                     *budget -= 1;
                     let node = c.t.node(t).map_err(Stop::from)?;
-                    let Ok(own) = region_arity(t, node, arity) else {
-                        return Ok(None);
-                    };
-                    let Ok(own_len) = usize::try_from(own) else {
-                        return Ok(None);
-                    };
-                    let Some(own_slots) = slots.get(*pos..pos.saturating_add(own_len)) else {
-                        return Ok(None);
+                    let own = region_arity(t, node, arity).map_err(|n| column(RegionColumnWhy::NotKnown(n)))?;
+                    let own_len = usize::try_from(own).map_err(|_| column(RegionColumnWhy::Overflow { node: t }))?;
+                    let Some(own_slots) = pos.checked_add(own_len).and_then(|end| slots.get(*pos..end)) else {
+                        let at = u32::try_from(*pos).unwrap_or(u32::MAX);
+                        let len = u32::try_from(slots.len()).unwrap_or(u32::MAX);
+                        return Err(column(RegionColumnWhy::Short { node: t, pos: at, len }));
                     };
                     *pos += own_len;
 
                     match node {
                         PNode::Ref(m, p) => {
-                            let Some(&r) = own_slots.first() else { return Ok(None) };
+                            // `region_arity` counts one slot of a reference's own.
+                            let Some(&r) = own_slots.first() else { return Err(unbalanced()) };
                             let r = self.region_term(r, binders, depth, used_bound);
                             work.push(RegWork::Build(RegBuild::Ref(r, m)));
                             work.push(RegWork::Visit { t: p, depth });
                         }
                         PNode::Dynamic(l) => {
-                            let Some(&r) = own_slots.first() else { return Ok(None) };
+                            let Some(&r) = own_slots.first() else { return Err(unbalanced()) };
                             let r = self.region_term(r, binders, depth, used_bound);
                             work.push(RegWork::Build(RegBuild::Dynamic(r, l.len)));
                             push_list(&mut work, l, depth)?;
@@ -1495,68 +1502,68 @@ impl<'a> FactCache<'a> {
                     };
                     let k = match build {
                         RegBuild::Ref(r, m) => {
-                            let Some(p) = vals.pop() else { return Ok(None) };
+                            let Some(p) = vals.pop() else { return Err(unbalanced()) };
                             K::Ref(r, p, mutbl(m))
                         }
                         RegBuild::Dynamic(r, len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::Dynamic(l, r)
                         }
                         RegBuild::Ptr(m) => {
-                            let Some(p) = vals.pop() else { return Ok(None) };
+                            let Some(p) = vals.pop() else { return Err(unbalanced()) };
                             K::RawPtr(p, mutbl(m))
                         }
                         RegBuild::Slice => {
-                            let Some(e) = vals.pop() else { return Ok(None) };
+                            let Some(e) = vals.pop() else { return Err(unbalanced()) };
                             K::Slice(e)
                         }
                         RegBuild::Array(n) => {
-                            let Some(e) = vals.pop() else { return Ok(None) };
+                            let Some(e) = vals.pop() else { return Err(unbalanced()) };
                             K::Array(e, n)
                         }
                         RegBuild::Pat(l) => {
-                            let Some(b) = vals.pop() else { return Ok(None) };
+                            let Some(b) = vals.pop() else { return Err(unbalanced()) };
                             K::Pat(b, l)
                         }
                         RegBuild::Tuple(len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::Tuple(l)
                         }
                         RegBuild::Record(schema, len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::Record(schema, l)
                         }
                         RegBuild::Union(len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::Union(l)
                         }
                         RegBuild::Adt(d, len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::Adt(d, l)
                         }
                         RegBuild::FnDef(d, len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::FnDef(d, l)
                         }
                         RegBuild::FnPtr(h, len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::FnPtr(l, h)
                         }
                         RegBuild::Alias(d, len) => {
-                            let Some(args) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(args) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::Alias(Rigid::No, SAlias::Projection, d, args)
                         }
                         RegBuild::Opaque(d, len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::Alias(Rigid::No, SAlias::Opaque, d, l)
                         }
                         RegBuild::ExTrait(d, len) => {
-                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(l) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::ExTrait(d, l)
                         }
                         RegBuild::ExProj(d, len) => {
-                            let Some(term) = vals.pop() else { return Ok(None) };
-                            let Some(args) = pop_list(&mut vals, &mut self.lists, len) else { return Ok(None) };
+                            let Some(term) = vals.pop() else { return Err(unbalanced()) };
+                            let Some(args) = pop_list(&mut vals, &mut self.lists, len) else { return Err(unbalanced()) };
                             K::ExProj(d, args, term)
                         }
                     };
@@ -1566,7 +1573,7 @@ impl<'a> FactCache<'a> {
                 }
             }
         }
-        Ok(vals.pop())
+        vals.pop().ok_or_else(unbalanced)
     }
 
     /// Converts impl where-clauses with their optional `HeadRegionRead`, recording higher-ranked

@@ -32,8 +32,8 @@ use blaze_own::Alloc;
 
 use crate::body::{Expr, Segment};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Stop};
-use crate::ids::{ExprId, ItemKey, LangItem, List, Mutbl, Name, PathIdx, RecordSchema};
+use crate::error::{CheckError, Malformed, Stop};
+use crate::ids::{ExprId, ItemKey, LangItem, List, Mutbl, Name, PathIdx};
 use crate::machine::{Expectation, FieldNameSet, Flow, Frame, Lower, Machine, Then};
 use crate::portable::PTy;
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx, Var, VarKind};
@@ -767,51 +767,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.push_expr(init.expr, hint, Then::Nothing)?;
             return Ok(Flow::Wait);
         }
-        let schema = match self.body.record_expr_schema(e) {
-            Some(s) => s,
-            None => self.infer_record_schema(inits)?,
-        };
-        let field_count = self.record_names(schema).map_or(inits.len(), |ns| ns.len());
+        // The lowering files each record literal's canonical schema (`BodyView::
+        // record_expr_schemas`, blaze-lower typeck.rs); a literal without one, a schema whose
+        // names are not registered, or a field outside it is the lowering's bug, refused by
+        // the expression, never a schema guessed from the field names.
+        let schema = self.body.record_expr_schema(e).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?;
+        let field_count = self.record_names(schema).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?.len();
         let mut canonical: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(field_count, self.alloc);
         canonical.resize(field_count, self.common.err);
         for init in inits {
-            if let Some(idx) = self.record_field_index(schema, init.name)
-                && let Some(ix) = usize::try_from(idx).ok()
-                && let Some(slot) = canonical.get_mut(ix)
-                && let Some(&ety) = self.expr_ty.get(init.expr.ix())
-            {
-                *slot = ety;
-            }
+            let outside = CheckError::Malformed(Malformed::RecordFieldOutsideSchema { expr: e, name: init.name });
+            let idx = self.record_field_index(schema, init.name).ok_or(outside)?;
+            let slot = usize::try_from(idx).ok().and_then(|ix| canonical.get_mut(ix)).ok_or(outside)?;
+            // State 4 pushed every init above, so each has its type.
+            let &ety = self.expr_ty.get(init.expr.ix()).ok_or(CheckError::Malformed(Malformed::Expr(init.expr)))?;
+            *slot = ety;
         }
         let list = self.mk_list(&canonical)?;
         Ok(Flow::Done(self.mk(TyView::Record(schema, list))?))
-    }
-
-    /// Fallback canonical schema lookup/creation for hand-built unit-test bodies without
-    /// `BodyView::record_expr_schemas`: reuses any already-registered schema matching the exact
-    /// set of field names, otherwise sorts by `Name` and registers a fresh schema.
-    fn infer_record_schema(&mut self, inits: &[crate::body::FieldInit]) -> Result<RecordSchema, Stop> {
-        if inits.is_empty() {
-            self.register_record_schema(RecordSchema::EMPTY, &[])?;
-            return Ok(RecordSchema::EMPTY);
-        }
-        let init_set = FieldNameSet::new(inits, self.alloc);
-        for &(schema, list) in self.record_schemas.iter() {
-            let Some(names) = self.record_names.get(list.range()) else { continue };
-            if names.len() == inits.len() && names.iter().all(|&nm| init_set.contains(nm)) {
-                return Ok(schema);
-            }
-        }
-        drop(init_set);
-        let mut names: blaze_own::Vec<Name, Alloc<'a>> = blaze_own::Vec::with_capacity_in(inits.len(), self.alloc);
-        for init in inits {
-            names.push(init.name);
-        }
-        names.sort_unstable();
-        names.dedup();
-        let schema = RecordSchema::of_sorted_names(&names);
-        self.register_record_schema(schema, &names)?;
-        Ok(schema)
     }
 
     /// `fru_field_types`: after the base of `S { a: x, ..base }` unified with `S<args>`, one

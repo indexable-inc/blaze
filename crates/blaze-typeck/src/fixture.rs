@@ -84,6 +84,9 @@ pub struct Fx {
     pub t: PortableTys<'static>,
     next: u128,
     names: Vec<(ItemKey, String)>,
+    /// Questions this world answers `Missing` ([`Fx::withhold`]): a planted gap, for a test
+    /// that a `Need` is passed up and never read as "absent".
+    withheld: Vec<crate::world::Question>,
     /// Return-position `impl Trait` occurrences: each one's bounds, `Self` the occurrence's
     /// `Opaque(k, generics in scope)`, as the front end answers `Predicates(k)`.
     opaques: Vec<(ItemKey, Vec<PClause>)>,
@@ -185,6 +188,7 @@ impl Fx {
             t: PortableTys::new_in(Alloc::global()),
             next: 0x5157_0000,
             names: Vec::new(),
+            withheld: Vec::new(),
             opaques: Vec::new(),
             closures: Vec::new(),
             closure_capture: None,
@@ -235,6 +239,12 @@ impl Fx {
     /// private to a module the checked body is not in: `member_visible` answers `false`.
     pub fn hide_member(&mut self, container: ItemKey, name: &str) {
         self.hidden_members.push((container, Name::of(name)));
+    }
+
+    /// Answers `q` with `Missing` (only `Question::Attrs` and `Question::Predicates` read
+    /// this list): the world has not computed it yet, so the checker must ask and come back.
+    pub fn withhold(&mut self, q: crate::world::Question) {
+        self.withheld.push(q);
     }
 
     /// Gives fn `f` `#[rustc_legacy_const_generics(at..)]`: its own const parameters may be
@@ -1002,6 +1012,9 @@ impl World for Fx {
     }
 
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
+        if self.withheld.contains(&crate::world::Question::Predicates(item)) {
+            return Err(Missing);
+        }
         let clauses: &[PClause] = if let Some(f) = self.fn_row(item) {
             &f.clauses
         } else if let Some(i) = self.impl_row(item) {
@@ -1117,6 +1130,9 @@ impl World for Fx {
         self.closure(seal, owner, ordinal).map(|row| row.map(|call| (call, env)))
     }
     fn attrs(&self, _: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
+        if self.withheld.contains(&crate::world::Question::Attrs(item)) {
+            return Err(Missing);
+        }
         if let Some(&(_, a)) = self.attrs.iter().find(|(k, _)| *k == item) {
             return Ok(a);
         }
@@ -1210,6 +1226,8 @@ pub struct Bb {
     pat_editions: Vec<(PatId, Edition)>,
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`), sorted by `ExprId`.
     loop_marks: Vec<(ExprId, crate::body::LoopCost)>,
+    /// `BodyView::record_expr_schemas`, ascending (each pushed as [`Bb::record_lit`] makes it).
+    record_expr_schemas: Vec<(ExprId, crate::ids::RecordSchema)>,
     pub t: PortableTys<'static>,
 }
 
@@ -1244,8 +1262,29 @@ impl Bb {
             pat_marks: Vec::new(),
             pat_editions: Vec::new(),
             loop_marks: Vec::new(),
+            record_expr_schemas: Vec::new(),
             t: PortableTys::new_in(Alloc::global()),
         }
+    }
+
+    /// The anonymous record literal `{ a: x, .. }` (no base). With `file_schema` its canonical
+    /// schema (the names sorted) is registered in the body's table and filed for the literal,
+    /// as blaze-lower typeck.rs does; without, the literal has none (a lowering's bug).
+    pub fn record_lit(&mut self, fields: &[(&str, ExprId)], file_schema: bool) -> ExprId {
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        let e = self.e(Expr::Record { fields: flist, base: crate::body::StructBase::None });
+        if file_schema {
+            let mut names: Vec<Name> = fields.iter().map(|&(n, _)| Name::of(n)).collect();
+            names.sort_unstable();
+            let schema = crate::ids::RecordSchema::of_sorted_names(&names);
+            self.t.register_record_schema(schema, &names).expect("register a record schema");
+            self.record_expr_schemas.push((e, schema));
+        }
+        e
     }
 
     /// Marks loop expression `e` with `cost` (`BodyView::loop_marks`, kept sorted by `ExprId`).
@@ -1656,7 +1695,7 @@ impl Bb {
             unsafe_blocks: &self.unsafe_blocks,
             expr_editions: &self.expr_editions,
             pat_editions: &self.pat_editions,
-            record_expr_schemas: &[],
+            record_expr_schemas: &self.record_expr_schemas,
             closure_param_regions: &[],
             loop_marks: &self.loop_marks,
         }
