@@ -13,7 +13,8 @@
 //! deref, so this is the last step). The inherent candidates of every step (the steps' inherent
 //! impls, and the bound traits of a parameter) are assembled once, before any is tried. At each
 //! step, by value (a reborrow at a reference step; not on the `[T]` step), then `&`, then
-//! `&mut`; at each of those, the inherent candidates before the extension candidates (the
+//! `&mut`, then, at a `*mut T` step, as `*const T` (`pick_const_ptr_method`: a method whose
+//! `self` is `*const T` takes a `*mut T` receiver); at each of those, the inherent candidates before the extension candidates (the
 //! traits in scope). Two applicable candidates
 //! in one group is E0034; none at all is E0599. Confirmation re-instantiates the pick for real,
 //! records the receiver's adjustments (derefs, the autoref with two-phase for `&mut`, the
@@ -30,7 +31,7 @@
 //! method is not asked yet (std's unstable `Iterator::intersperse` beside itertools'
 //! `Itertools::intersperse` would still be E0034 here, where rustc picks itertools').
 //!
-//! Omitted for now: raw-pointer autoref (`pick_const_ptr_method`), the 2021 `into_iter` array
+//! Omitted for now: the 2021 `into_iter` array
 //! shadowing, unstable-candidate reporting (rustc's E0658 and the
 //! `unstable_name_collisions` lint), and `self: Box<Self>`-style receivers beyond what
 //! autoderef reaches.
@@ -40,7 +41,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::Segment;
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal};
-use crate::error::Stop;
+use crate::error::{CheckError, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, List, Mutbl, Name, ScopeId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Step, Then};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
@@ -77,9 +78,26 @@ struct Miss {
     unmet: Option<(Cand, Ty)>,
 }
 
+/// How the receiver is adjusted at a step after its derefs, in the order tried (probe.rs
+/// `pick_all_method`: `pick_by_value_method`, `pick_autorefd_method` with `Not` then `Mut`,
+/// `pick_const_ptr_method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Autoref {
+    /// The step as it is (a reborrow at a reference step).
+    ByValue,
+    /// `&step` or `&mut step`.
+    Ref(Mutbl),
+    /// A `*mut T` step as `*const T` (`AdjustKind::MutToConstPointer`); at no other step.
+    ConstPtr,
+}
+
+impl Autoref {
+    const ORDER: [Autoref; 4] = [Autoref::ByValue, Autoref::Ref(Mutbl::Not), Autoref::Ref(Mutbl::Mut), Autoref::ConstPtr];
+}
+
 /// One pass's answer ([`Machine::pick_pass`]).
 enum Pass {
-    Picked { cand: Cand, step: usize, autoref: Option<Mutbl>, unsize: bool },
+    Picked { cand: Cand, step: usize, autoref: Autoref, unsize: bool },
     Ambiguous,
     Nothing,
 }
@@ -89,7 +107,7 @@ struct Pick<'a> {
     cand: Cand,
     steps: Vec<Step, Alloc<'a>>,
     step: usize,
-    autoref: Option<Mutbl>,
+    autoref: Autoref,
     unsize: bool,
 }
 
@@ -195,14 +213,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for i in 0..steps.len() {
             let step = steps[i];
             let unsize = unsize_at == Some(i);
-            for autoref in [None, Some(Mutbl::Not), Some(Mutbl::Mut)] {
-                if unsize && autoref.is_none() {
-                    continue;
-                }
-                let adjusted = match autoref {
-                    None => step.ty,
-                    Some(m) => self.mk(TyView::Ref(m, step.ty))?,
-                };
+            for autoref in Autoref::ORDER {
+                let Some(adjusted) = self.autoref_ty(step.ty, autoref, unsize)? else { continue };
                 for group in 0..2 {
                     let mut found = None;
                     let mut count = 0u32;
@@ -237,6 +249,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         Ok(Pass::Nothing)
+    }
+
+    /// The receiver's type at step type `step` under `autoref`, or `None` where that adjustment
+    /// is not tried: an unsize step only autorefs (probe.rs: `pick_by_value_method` and
+    /// `pick_const_ptr_method` return `None` on `step.unsize`), and `ConstPtr` only at a
+    /// `*mut T` step, as `*const T` (`pick_const_ptr_method`: "Don't convert an unsized
+    /// reference to ptr" / "if the self type is `*mut T`, try `*const T`"; the Reference,
+    /// "Type coercions": `*mut T` to `*const T`).
+    fn autoref_ty(&mut self, step: Ty, autoref: Autoref, unsize: bool) -> Result<Option<Ty>, Stop> {
+        Ok(match autoref {
+            Autoref::Ref(m) => Some(self.mk(TyView::Ref(m, step))?),
+            _ if unsize => None,
+            Autoref::ByValue => Some(step),
+            Autoref::ConstPtr => match self.view(step) {
+                TyView::Ptr(Mutbl::Mut, pointee) => Some(self.mk(TyView::Ptr(Mutbl::Not, pointee))?),
+                _ => None,
+            },
+        })
     }
 
     /// `probe_op` in `Mode::MethodCall`: the pick, or the code of the error.
@@ -357,14 +387,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for i in 0..steps.len() {
             let step = steps[i];
             let unsize = unsize_at == Some(i);
-            for autoref in [None, Some(Mutbl::Not), Some(Mutbl::Mut)] {
-                if unsize && autoref.is_none() {
-                    continue;
-                }
-                let adjusted = match autoref {
-                    None => step.ty,
-                    Some(m) => self.mk(TyView::Ref(m, step.ty))?,
-                };
+            for autoref in Autoref::ORDER {
+                let Some(adjusted) = self.autoref_ty(step.ty, autoref, unsize)? else { continue };
                 for &c in private.iter() {
                     if c.is_method && self.probe(|m| m.instantiate_method(c, adjusted, None, &mut false))?.is_some() {
                         return Ok(Err(Miss { code: DiagCode::PrivateMethod, unmet: None }));
@@ -518,9 +542,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `ConfirmContext::confirm`: the inputs after `self` and the output.
     fn confirm(&mut self, e: ExprId, receiver: ExprId, pick: &Pick<'a>, seg: Segment) -> Result<Option<(TyList, Ty)>, Stop> {
         let step_ty = pick.steps[pick.step].ty;
-        let adjusted = match pick.autoref {
-            None => step_ty,
-            Some(m) => self.mk(TyView::Ref(m, step_ty))?,
+        let Some(adjusted) = self.autoref_ty(step_ty, pick.autoref, pick.unsize)? else {
+            // The probe picked it only where `autoref_ty` gave a type.
+            return Err(Stop::Error(CheckError::Malformed(Malformed::Expr(receiver))));
         };
         let Some((parent, args)) = self.instantiate_method(pick.cand, adjusted, Some((At::Expr(e), seg)), &mut false)? else {
             return Ok(None);
@@ -531,14 +555,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.adjust_autoderef(receiver, &pick.steps, last_deref);
         // A by-value pick at a `&T` or `&mut T` step reborrows: one more deref and the borrow
         // again (probe.rs `pick_by_value_method`; Relax's `pick_all_method`, adjustment 0).
-        if pick.autoref.is_none() && !pick.unsize {
+        if pick.autoref == Autoref::ByValue && !pick.unsize {
             if let TyView::Ref(m, inner) = self.view(step_ty) {
                 self.adjust.push((receiver, AdjustKind::Deref { overloaded: None }, inner));
                 let kind = AdjustKind::Borrow { mutbl: m, two_phase: m == Mutbl::Mut, raw: false };
                 self.adjust.push((receiver, kind, step_ty));
             }
         }
-        if let Some(m) = pick.autoref {
+        if pick.autoref == Autoref::ConstPtr {
+            self.adjust.push((receiver, AdjustKind::MutToConstPointer, adjusted));
+        }
+        if let Autoref::Ref(m) = pick.autoref {
             let base = pick.steps[last_deref].ty;
             let borrowed = self.mk(TyView::Ref(m, base))?;
             let kind = AdjustKind::Borrow { mutbl: m, two_phase: m == Mutbl::Mut, raw: false };
