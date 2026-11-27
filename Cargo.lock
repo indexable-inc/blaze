@@ -3924,6 +3924,10 @@ dependencies = [
 name = "harness-native-model"
 version = "0.0.0"
 dependencies = [
+ "blaze-data",
+ "blaze-hash",
+ "blaze-json",
+ "blaze-own",
  "harness-chat",
  "harness-native-api",
  "harness-native-flecs",
@@ -6241,7 +6245,6 @@ dependencies = [
  "blaze-toolchain",
  "blaze-unit-graph",
  "edition",
- "serde_json",
 ]
 
 [[package]]
