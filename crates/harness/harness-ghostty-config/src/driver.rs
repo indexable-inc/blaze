@@ -1,0 +1,322 @@
+//! Driver over std's file system, environment, threads and clock, and CoreFoundation's
+//! preferences: it reads the files [`crate::load::Load`] asks for, stats what a config watched,
+//! reads `$HOME` and friends into [`Places`], runs the watch thread and asks macOS for its
+//! appearance. It decides nothing: what to read, in what order, and what changed are the core's.
+//!
+//! std stays here because the harness has no bstd `main` yet (no `Cx`, no `Fs`/`Env`
+//! grants): each std call below is one bstd capability call once it does (the report lists
+//! them as signatures).
+
+use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc, Vec};
+use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
+
+use crate::config::{Cadence, Config, Forced, PathBytes, Places, Sources, join_in};
+use crate::load::{Event, Load, LoadError, Loaded, Need};
+
+/// Why the environment gave no places.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EnvError {
+    /// `$HOME` is not set: `~/` and Ghostty's places have no meaning.
+    NoHome,
+}
+
+/// Why the live config stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LiveError {
+    Env(EnvError),
+    Load(LoadError),
+    Alloc(AllocFailure),
+}
+
+impl From<LoadError> for LiveError {
+    fn from(e: LoadError) -> LiveError {
+        LiveError::Load(e)
+    }
+}
+
+impl From<AllocFailure> for LiveError {
+    fn from(f: AllocFailure) -> LiveError {
+        LiveError::Alloc(f)
+    }
+}
+
+impl Show for LiveError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            LiveError::Env(EnvError::NoHome) => {
+                out.str("harness-ghostty-config: $HOME is not set, so Ghostty's config has no place");
+            }
+            LiveError::Load(e) => {
+                out.show(e);
+            }
+            LiveError::Alloc(f) => {
+                out.str("harness-ghostty-config: the allocator refused: ").debug(f);
+            }
+        }
+    }
+}
+
+/// The environment's values [`Places`] borrows, read once.
+pub struct EnvPlaces {
+    home: std::ffi::OsString,
+    xdg_config_home: Option<std::ffi::OsString>,
+    harness_home: Option<std::ffi::OsString>,
+    ghostty_resources_dir: Option<std::ffi::OsString>,
+}
+
+impl EnvPlaces {
+    /// `$HOME`, `$XDG_CONFIG_HOME` (when not empty), `$HARNESS_HOME`, `$GHOSTTY_RESOURCES_DIR`.
+    pub fn read() -> Result<EnvPlaces, EnvError> {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or(EnvError::NoHome)?;
+        Ok(EnvPlaces {
+            home,
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()),
+            harness_home: std::env::var_os("HARNESS_HOME"),
+            ghostty_resources_dir: std::env::var_os("GHOSTTY_RESOURCES_DIR"),
+        })
+    }
+
+    #[must_use]
+    pub fn places(&self) -> Places<'_> {
+        let b = |v: &std::ffi::OsStr| v.as_encoded_bytes();
+        Places {
+            home: b(&self.home),
+            xdg_config_home: self.xdg_config_home.as_deref().map(b),
+            harness_home: self.harness_home.as_deref().map(b),
+            ghostty_resources_dir: self.ghostty_resources_dir.as_deref().map(b),
+        }
+    }
+}
+
+/// Ghostty's own places on this machine, from the environment.
+pub fn standard_sources(alloc: Alloc<'_>) -> Result<Sources<'_>, LiveError> {
+    let env = EnvPlaces::read().map_err(LiveError::Env)?;
+    Ok(Sources::standard(&env.places(), alloc)?)
+}
+
+fn host(path: &HostPath) -> &std::path::Path {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
+}
+
+/// Reads every file `src` names and its includes and themes; prints each warning to stderr.
+pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveError> {
+    let mut machine = Load::new(src, alloc);
+    while let Some(Need::Read(path)) = machine.next_effect()? {
+        // Not there, a directory, unreadable: all "not read", as Ghostty treats them.
+        let bytes = std::fs::read(host(path)).ok();
+        machine.step(Event::Read(bytes.as_deref()))?;
+    }
+    let Loaded { config, warnings } = machine.finish()?;
+    for w in warnings.iter() {
+        std::eprintln!("{}", Shown(w));
+    }
+    Ok(config)
+}
+
+/// What a watched file looked like: where its links led, when it changed and how long it was.
+#[derive(PartialEq, Eq)]
+pub struct Stat<'a> {
+    real: PathBytes<'a>,
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+/// Each watched file's [`Stat`], `None` where it is not there.
+type Prints<'a> = Vec<Option<Stat<'a>>, Alloc<'a>>;
+
+fn prints<'a>(config: &Config<'a>, alloc: Alloc<'a>) -> Result<Prints<'a>, AllocFailure> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = Vec::try_with_capacity_in(config.watched.len(), alloc)?;
+    for p in config.watched() {
+        let stat = match std::fs::canonicalize(host(p)) {
+            Ok(real) => match std::fs::metadata(&real).and_then(|m| Ok((m.modified()?, m.len()))) {
+                Ok((modified, len)) => Some(Stat { real: join_in(b"", real.as_os_str().as_bytes(), alloc)?, modified, len }),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        out.push(stat);
+    }
+    Ok(out)
+}
+
+/// The config, re-read when a file it read (or looked for) changed. Checks at most every
+/// [`Cadence::CONFIG`].
+pub struct Live<'a> {
+    alloc: Alloc<'a>,
+    config: Config<'a>,
+    src: Sources<'a>,
+    prints: Prints<'a>,
+    cadence: Cadence,
+}
+
+impl<'a> Live<'a> {
+    /// The config from Ghostty's standard places.
+    pub fn new(alloc: Alloc<'a>) -> Result<Live<'a>, LiveError> {
+        Live::with(standard_sources(alloc)?, alloc)
+    }
+
+    pub fn with(src: Sources<'a>, alloc: Alloc<'a>) -> Result<Live<'a>, LiveError> {
+        let config = load(&src, alloc)?;
+        let prints = prints(&config, alloc)?;
+        Ok(Live { alloc, config, src, prints, cadence: Cadence::CONFIG })
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &Config<'a> {
+        &self.config
+    }
+
+    /// Re-read when a watched file changed since the last read; true when the config is now
+    /// different. `now_ns`: the caller's clock, for the cadence.
+    pub fn poll(&mut self, now_ns: u64) -> Result<bool, LiveError> {
+        if !self.cadence.due(now_ns) {
+            return Ok(false);
+        }
+        if prints(&self.config, self.alloc)? == self.prints {
+            return Ok(false);
+        }
+        let config = load(&self.src, self.alloc)?;
+        self.prints = prints(&config, self.alloc)?;
+        let changed = config != self.config;
+        self.config = config;
+        Ok(changed)
+    }
+}
+
+/// What the watch thread says.
+pub enum Watched {
+    /// The config read from Ghostty's places changed.
+    Changed,
+    /// The thread stopped: it could not read the environment, or a load failed.
+    Stopped(LiveError),
+}
+
+/// Why the watch thread did not start.
+pub enum WatchError {
+    Spawn(std::io::Error),
+}
+
+impl Show for WatchError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            WatchError::Spawn(e) => {
+                out.str("harness-ghostty-config: the watch thread did not start: ").put_display(e);
+            }
+        }
+    }
+}
+
+/// Calls `on` (on a thread of its own, checking once a second) whenever the config read from
+/// Ghostty's places changes: an idle window wakes to re-read it. The thread's config lives in
+/// `alloc`, which may cross threads.
+pub fn watch(alloc: SharedAlloc<'static>, mut on: impl FnMut(Watched) + Send + 'static) -> Result<(), WatchError> {
+    let spawned = std::thread::Builder::new().name("ghostty-config-watch".into()).spawn(move || {
+        let alloc = alloc.local();
+        let origin = std::time::Instant::now();
+        let mut live = match Live::new(alloc) {
+            Ok(live) => live,
+            Err(e) => return on(Watched::Stopped(e)),
+        };
+        loop {
+            std::thread::sleep(core::time::Duration::from_secs(1));
+            let now_ns = u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            match live.poll(now_ns) {
+                Ok(true) => on(Watched::Changed),
+                Ok(false) => {}
+                Err(e) => return on(Watched::Stopped(e)),
+            }
+        }
+    });
+    spawned.map(drop).map_err(WatchError::Spawn)
+}
+
+/// Why the system appearance could not be read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AppearanceError {
+    /// CoreFoundation would not make the `AppleInterfaceStyle` key string.
+    KeyString,
+}
+
+/// The system appearance, asked at most every [`Cadence::APPEARANCE`]:
+/// `HARNESS_NATIVE_APPEARANCE=light|dark` when set, else macOS's `AppleInterfaceStyle` (read
+/// through CFPreferences, synchronised).
+pub struct Appearance {
+    forced: Forced,
+    cadence: Cadence,
+    last: bool,
+}
+
+impl Appearance {
+    /// Reads `HARNESS_NATIVE_APPEARANCE` once.
+    #[must_use]
+    pub fn from_env() -> Appearance {
+        let v = std::env::var_os("HARNESS_NATIVE_APPEARANCE");
+        Appearance::new(Forced::from_var(v.as_deref().map(std::ffi::OsStr::as_encoded_bytes)))
+    }
+
+    #[must_use]
+    pub fn new(forced: Forced) -> Appearance {
+        Appearance { forced, cadence: Cadence::APPEARANCE, last: true }
+    }
+
+    /// Whether the appearance is dark at `now_ns` (the caller's clock).
+    pub fn dark(&mut self, now_ns: u64) -> Result<bool, AppearanceError> {
+        match self.forced {
+            Forced::Light => return Ok(false),
+            Forced::Dark => return Ok(true),
+            Forced::System => {}
+        }
+        if self.cadence.due(now_ns) {
+            self.last = mac::interface_style_dark()?;
+        }
+        Ok(self.last)
+    }
+}
+
+/// Driver over CoreFoundation's preferences.
+mod mac {
+    use core::ffi::{CStr, c_char, c_void};
+
+    use super::AppearanceError;
+
+    type CFStringRef = *const c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesAnyApplication: CFStringRef;
+        fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> CFStringRef;
+        fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, len: isize, enc: u32) -> bool;
+        fn CFGetTypeID(v: *const c_void) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFPreferencesCopyAppValue(key: CFStringRef, app: CFStringRef) -> *const c_void;
+        fn CFPreferencesAppSynchronize(app: CFStringRef) -> bool;
+        fn CFRelease(v: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+
+    /// True when the global `AppleInterfaceStyle` is "Dark", false when it is unset (light) or
+    /// anything else.
+    pub fn interface_style_dark() -> Result<bool, AppearanceError> {
+        // SAFETY: CoreFoundation calls on objects created and released here; the global domain constant is static.
+        unsafe {
+            let any = kCFPreferencesAnyApplication;
+            CFPreferencesAppSynchronize(any);
+            let key = CFStringCreateWithCString(core::ptr::null(), c"AppleInterfaceStyle".as_ptr(), UTF8);
+            if key.is_null() {
+                return Err(AppearanceError::KeyString);
+            }
+            let v = CFPreferencesCopyAppValue(key, any);
+            CFRelease(key);
+            if v.is_null() {
+                return Ok(false);
+            }
+            let mut buf = [0 as c_char; 32];
+            let dark = CFGetTypeID(v) == CFStringGetTypeID()
+                && CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, UTF8)
+                && CStr::from_ptr(buf.as_ptr()).to_bytes() == b"Dark";
+            CFRelease(v);
+            Ok(dark)
+        }
+    }
+}
