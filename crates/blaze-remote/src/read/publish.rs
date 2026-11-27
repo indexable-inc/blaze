@@ -12,6 +12,7 @@ use blaze_own::{Alloc, Vec};
 
 use super::form::{self, Head, Object, PAGE_ENTRIES_MOST, REMOTE_ENTRY, Row};
 use crate::trust::Signer;
+use crate::wire::Hex;
 use crate::wire_segment::{self, WireSegmentError};
 
 /// Why segments were not sealed into an origin's objects: each names the segment.
@@ -36,7 +37,9 @@ impl From<StoreError> for PublishError {
 
 impl core::fmt::Display for PublishError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let hex = |id: &ContentId| blaze_format::hex::encode(&id.0[..6]);
+        fn hex(id: &ContentId) -> Hex<'_> {
+            Hex(&id.0[..6])
+        }
         match self {
             PublishError::Segment(error) => write!(f, "{error}"),
             PublishError::Namespace { segment, found, wanted } => write!(f, "segment {}: of namespace {:#x}, not {:#x}", hex(segment), found.0, wanted.0),
@@ -137,12 +140,12 @@ pub fn publish_bound<'a>(
     let digest = ContentId::of(form::MANIFEST_DOMAIN, &manifest);
     let head = Head { namespace, generation, manifest: digest, manifest_len: manifest.len() as u64, signer: signer.public() };
     let head = head.encode(|domain, body| match bound {
-        None => signer.sign(domain, body),
+        None => signer.sign(domain, body, alloc),
         Some(bound) => {
             let mut message = [0u8; 32 + form::HEAD_SIGNED];
             message[..32].copy_from_slice(&bound.0);
             message[32..].copy_from_slice(body);
-            signer.sign(domain, &message)
+            signer.sign(domain, &message, alloc)
         }
     });
     // The prefix (published.md): the head, the manifest, then each row's summary in row order,
