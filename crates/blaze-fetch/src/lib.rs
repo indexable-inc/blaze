@@ -17,6 +17,9 @@
 //! - [`unpack`]: a `.crate` (gzip, then tar) or a git pack, read under limits, every path held
 //!   inside the unit's folder, into [`pack`]: the record's form, its files sorted, its tree's
 //!   listing digest and its own BLAKE3 in it.
+//! - [`submodule`]: a git commit's submodules from its record (each gitlink `.gitmodules`
+//!   maps, its URL resolved and checked as the plan checks a lock's), as units of their
+//!   pinned commits (D230).
 //! - [`digest`] and [`tree`] (kept from the old crate): the pins blaze-audit writes
 //!   (`<algo>:<hex>`) and the canonical listing a tree's pin is over, whose path rules the
 //!   record uses.
@@ -45,6 +48,7 @@ pub mod native;
 pub mod pack;
 pub mod peer;
 pub mod plan;
+pub mod submodule;
 pub mod tree;
 pub mod unpack;
 
