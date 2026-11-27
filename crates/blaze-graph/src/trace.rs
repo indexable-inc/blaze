@@ -73,13 +73,9 @@ impl Trace {
     pub fn read<A: Allocator + Clone>(text: &str, alloc: A) -> Result<Trace, TraceError<A>> {
         let mut lines = text.lines().enumerate().filter(|(_, it)| !it.trim().is_empty());
         let (at, first) = lines.next().ok_or(TraceError::NoConfig)?;
-        let line = |at: usize, text: &str| {
-            let read = blaze_json::from_slice_in(text.as_bytes(), blaze_json::Limits::SHIPPED, alloc.clone());
-            read.map_err(|why| TraceError::Line { line: at + 1, why })
-        };
-        let config = line(at, first)?;
+        let config = read_line(at, first, alloc.clone())?;
         // alloc: the inputs, kept whole for the replay
-        let inputs = lines.map(|(at, text)| line(at, text)).collect::<Result<_, _>>()?;
+        let inputs = lines.map(|(at, text)| read_line(at, text, alloc.clone())).collect::<Result<_, _>>()?;
         Ok(Trace { config, inputs })
     }
 
@@ -94,6 +90,13 @@ impl Trace {
         }
         Ok(outputs)
     }
+}
+
+/// Line `at` (from 0) of a trace, `text`, read as a `T` (the config or an input): generic, since
+/// a closure would fix `T` at its first call.
+fn read_line<T: FromValue<A>, A: Allocator + Clone>(at: usize, text: &str, alloc: A) -> Result<T, TraceError<A>> {
+    blaze_json::from_slice_in(text.as_bytes(), blaze_json::Limits::SHIPPED, alloc)
+        .map_err(|why| TraceError::Line { line: at + 1, why })
 }
 
 impl<A: Allocator + Clone> ToValue<A> for Config {
