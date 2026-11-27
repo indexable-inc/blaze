@@ -480,7 +480,7 @@ mod tests {
     #[test]
     fn pairs_hand_down_exactly_what_the_env_allows() {
         let env = env_of(&[("HOME", "/home/b"), ("TOKEN", "secret"), ("LANG", "C")]).only(&[name("HOME"), name("LANG")]);
-        let pairs = match env.pairs_in(blaze_own::testing::heap()) {
+        let pairs = match env.pairs_in(blaze_own::testing::heap().alloc()) {
             Ok(pairs) => pairs,
             Err(_) => panic!("the test heap has room for three pairs"),
         };
