@@ -21,7 +21,7 @@ A statement is a doc comment on the item that states or checks it, opening with 
     /// The reference model: <what it is the simple truth of>   on the model's type or function
 
 and running to the end of the doc comment. It is the doc comment's first line, so the words in the
-middle of other prose are not a statement. `crates/harness`, a workspace of its own, is not read. An invariant or a refinement is proved only with a
+middle of other prose are not a statement. An invariant or a refinement is proved only with a
 control beside it: a test in the same file named `the_oracle_catches_<the planted bug>`, which
 plants a bug and requires the oracle to find it (rule dst-not-review: a green test with a blind
 oracle proves nothing).
@@ -672,9 +672,6 @@ fn find(p: &Patterns, root: &Path) -> Found {
     let mut claims: Vec<Claim> = Vec::new();
     let mut tests: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for path in listed {
-        if path.starts_with("crates/harness/") {
-            continue;
-        }
         let Some(text) = read_text(&root.join(path)) else { continue };
         let (claimed, its_tests) = scan_claims(p, path, &text);
         claims.extend(claimed);
