@@ -175,7 +175,6 @@ std-allow-rust = [
     "blaze-fmt",
     "blaze-format",
     "blaze-format-core",
-    "blaze-fuzz",
     "blaze-git",
     "blaze-git-fetch",
     "blaze-git-meta",
@@ -362,14 +361,9 @@ env = "LLVM_SYS_231_PREFIX"
 packages = ["llvm-sys", "blaze-stencil/llvm-stencils"]
 
 [workspace.metadata.blaze.sandbox]
-# libghostty-vt-sys's build script clones Ghostty at its pinned commit and builds it with zig
-# (crates/harness/scripts/zig, through Nix), whose build fetches Ghostty's zig packages: all network, which blaze's
-# sandbox has none of. Until those come in as pinned native inputs (docs/contributing.md, "LLVM": Ghostty's source
-# and zig packages, and zig), it runs outside the sandbox. It is an Apple-only dependency (harness-vt), so it never
-# runs on Linux.
 # harness-native-render's build script runs `xcrun metal`, which needs the Metal toolchain's mount and xcrun's cache
 # under /var/folders: neither is inside the sandbox.
-unsandboxed-build-scripts = ["libghostty-vt-sys", "harness-native-render"]
+unsandboxed-build-scripts = ["harness-native-render"]
 
 [workspace.package]
 version = "0.0.0"
@@ -666,7 +660,6 @@ blaze-unit-graph = { path = "crates/blaze-unit-graph" } # Features and cfgs per 
 blaze-units = { path = "crates/blaze-units" }
 blaze-facts = { path = "crates/blaze-facts" }
 blaze-fmt = { path = "crates/blaze-fmt" }
-blaze-fuzz = { path = "crates/blaze-fuzz" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-graph = { path = "crates/blaze-graph" }
 blaze-protocol = { path = "crates/blaze-protocol" }
@@ -1040,7 +1033,6 @@ harfrust = "=0.14.0"
 icu_properties = "=2.3.0"
 icu_segmenter = "=2.3.0"
 ipld-core = "0.4"
-libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "575ed6b8ceb79ffaf247ecf7e34333876b0d5be4" }
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 # Default features off: their defaults pull in frameworks the player and the encoder never use.

@@ -19,7 +19,6 @@ crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); n
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-facts	UNKNOWN: D119 rule 9's one question interface for the evaluator and the builder; neither blaze-consteval nor blaze-build names it, and no switch row opens it
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
-crates/blaze-fuzz	test support: named only by blaze-protocol's dev-dependencies (changed and made-up inputs for store readers)
 crates/blaze-macro-run	port of blaze-proc-macro's server (D175), unswitched: see tools/switches.txt
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
 crates/blaze-parquet	UNKNOWN: the profile's tables as Parquet for DuckDB; named only by blaze-squeeze's dev-dependencies, no profile writer uses it
