@@ -1152,7 +1152,7 @@ pub fn report_lines(stdout: &str) -> Vec<String> {
         .filter(|text| text.starts_with('{') && text.contains("\"blaze-report\"") && text.contains("\"why:"))
         .filter(|text| {
             matches!(json::parse(text),
-                Ok(Value::Map(line)) if line.get("reason").and_then(Value::as_str) == Some("blaze-report"))
+                Ok(Value::Map(ref line)) if line.get("reason").and_then(Value::as_str) == Some("blaze-report"))
         })
         .map(str::to_owned)
         .collect()
