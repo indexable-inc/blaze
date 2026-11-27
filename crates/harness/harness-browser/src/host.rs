@@ -1,29 +1,44 @@
 //! The host's state, owned by CEF's UI thread (the main thread): every view, every socket connection, the app's port,
-//! the DevTools id table. Other threads reach it only through [`post`] (a command on a crossbeam channel plus one CEF
-//! task that drains it), so nothing here is shared.
+//! the DevTools id table, the configuration. Other threads reach it only through a [`Poster`] (a command on a channel
+//! plus one CEF task that drains it), so nothing here is shared.
 //!
 //! The one re-entrancy rule: CEF calls back synchronously (creating a browser asks for its view rect and screen info,
 //! closing one may run `OnBeforeClose`, a DevTools message may be answered before the send returns), so no CEF call is
 //! ever made inside [`with`]. Each step takes what it needs out of the host (a `Browser`, a `BrowserHost`, a message to
 //! send), lets go, and then calls CEF.
-use crate::cdp_ids::{Asker, CdpIds, HostAsk, Incoming};
-use crate::ring::{Copy as Blit, Frames, Gpu, Ring, SLOTS};
-use crate::slots::After;
-use crate::ui::Origin;
-use crate::{handlers, kernel, manage};
+//!
+//! The one piece of global state is the thread-local [`HOST`]: CEF's tasks and handlers (`CefTask::Execute`, every
+//! client handler, Core Location's delegate, MapKit's completion block) are called with no user pointer, so a callback
+//! on the UI thread reaches the host only through it. Nothing else is static: the configuration, the command channel
+//! and the stopping flag are the host's fields and the [`Poster`]'s.
+//!
+//! PORT STATE: this file is ported from its top through `teardown` (configuration, queue, state, sending, start). From
+//! `handle` down it still speaks the old API (`String` errors, `format!`, serde_json, `Vec<ViewInfo>`, `post`,
+//! `config()`); the report lists it as undone.
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::cell::RefCell;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+
+use blaze_own::{Arc, BTreeMap, BTreeSet, SharedAlloc, Vec};
+use blaze_text::{Put, PutDisplay, Show, Writes};
 use cef::*;
-use crossbeam_channel::{Receiver, Sender};
 use harness_mach::{SendError, SendRight, Source};
 use harness_proto::browser::{AppDown, KernelDown, KernelUp, ViewInfo};
 use harness_proto::cbor;
 use objc2_metal::MTLTexture;
-use serde_json::Value;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::c_void;
-use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::cdp_ids::{Asker, CdpIds, HostAsk, Incoming};
+use crate::extensions::Lossy;
+use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, SLOTS};
+use crate::slots::After;
+use crate::ui::Origin;
+use crate::{handlers, kernel, manage};
+
+/// The host's allocator: shared, because frames and commands cross from the socket threads to the UI thread. `main`
+/// hands it from its `Heap` grant (`heap.shared()`); pass `.local()` where an `Alloc` is asked for.
+pub type Al = SharedAlloc<'static>;
+/// Text the host owns: an error, a url, a reason.
+pub type Text = blaze_own::String<Al>;
 
 /// A view's size when the opener names none, in points.
 pub const DEFAULT_SIZE: [u32; 2] = [1280, 800];
@@ -38,32 +53,16 @@ pub const QUIT_GRACE_MS: i64 = 5_000;
 
 // ---------------------------------------------------------------- configuration
 
-/// What the host was started with.
+/// What the host was started with (main reads it from the environment; the process handler carries it to
+/// [`start`]).
 pub struct Config {
     /// `HARNESS_HOME`, exactly as the daemon passed it (the Mach service name is derived from these bytes).
-    pub home: PathBuf,
+    pub home: Vec<u8, Al>,
     /// `$HARNESS_HOME/browser`.
-    pub dir: PathBuf,
+    pub dir: Vec<u8, Al>,
     /// `HARNESS_DAEMON_PID`.
     pub daemon_pid: i32,
-}
-
-static CONFIG: OnceLock<Config> = OnceLock::new();
-
-/// Set the configuration (main, before `cef_initialize`).
-///
-/// # Errors
-/// It was set already.
-pub fn configure(cfg: Config) -> Result<(), String> {
-    CONFIG.set(cfg).map_err(|_| "the host's configuration was set twice".to_owned())
-}
-
-/// The configuration.
-///
-/// # Panics
-/// Before [`configure`] (main sets it before CEF can call anything that asks).
-pub fn config() -> &'static Config {
-    CONFIG.get().expect("main configures the host before cef_initialize")
+    pub alloc: Al,
 }
 
 // ---------------------------------------------------------------- the command queue
@@ -71,59 +70,148 @@ pub fn config() -> &'static Config {
 /// What other threads (and CEF callbacks that must not act in place) ask of the UI thread.
 pub enum Cmd {
     /// A socket client said hello: its frames go to `tx`.
-    Connected { conn: u64, tx: Sender<Vec<u8>> },
-    Kernel { conn: u64, msg: KernelUp },
+    Connected { conn: u64, tx: Sender<Vec<u8, Al>> },
+    Kernel { conn: u64, msg: KernelUp<Al> },
     /// A socket client is gone.
-    Dropped { conn: u64, why: String },
+    Dropped { conn: u64, why: Text },
     /// A page asked for a new window (window.open, target=_blank): open it as a view of its own.
-    OpenPopup { opener: u64, url: String },
+    OpenPopup { opener: u64, url: Text },
     /// The app's port died.
     AppGone,
     /// A location request's bound passed (location.rs): answer it if nothing has.
     LocationWaited { conn: u64, req: u64 },
-    Quit { why: String },
+    Quit { why: Text },
 }
 
-static QUEUE: OnceLock<(Sender<Cmd>, Receiver<Cmd>)> = OnceLock::new();
-/// The message loop was told to stop: nothing more is posted.
-static STOPPING: AtomicBool = AtomicBool::new(false);
-
-fn queue() -> &'static (Sender<Cmd>, Receiver<Cmd>) {
-    QUEUE.get_or_init(crossbeam_channel::unbounded)
+struct Shared {
+    tx: Sender<Cmd>,
+    /// The message loop was told to stop: nothing more is posted.
+    stopping: AtomicBool,
 }
 
-/// Ask the UI thread to run `cmd`. False once the host is stopping (the caller's thread should end).
-pub fn post(cmd: Cmd) -> bool {
-    if STOPPING.load(Ordering::Acquire) {
-        return false;
+/// The one way into the UI thread from elsewhere: a clone goes to each thread that posts (the accept and connection
+/// threads, the daemon watch, location's wait).
+#[derive(Clone)]
+pub struct Poster(Arc<Shared, Al>);
+
+impl Poster {
+    fn new(tx: Sender<Cmd>, alloc: Al) -> Self {
+        Self(Arc::new_in(Shared { tx, stopping: AtomicBool::new(false) }, alloc))
     }
-    if queue().0.send(cmd).is_err() {
-        return false;
+
+    /// Ask the UI thread to run `cmd`. False once the host is stopping (the caller's thread should end).
+    pub fn post(&self, cmd: Cmd) -> bool {
+        if self.0.stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.0.tx.send(cmd).is_err() {
+            return false;
+        }
+        // One drain task per command, so every command has the task that runs it.
+        let mut task = handlers::drain_task();
+        post_task(ThreadId::UI, Some(&mut task)) == 1
     }
-    // One drain task per command, so every command has the task that runs it.
-    let mut task = handlers::drain_task();
-    post_task(ThreadId::UI, Some(&mut task)) == 1
+
+    /// Stop the message loop (once).
+    pub fn stop_loop(&self, why: &str) {
+        if !self.0.stopping.swap(true, Ordering::AcqRel) {
+            eprintln!("harness-browser: stopping: {why}");
+            quit_message_loop();
+        }
+    }
 }
 
-/// Run one queued command (the drain task, on the UI thread).
+/// Run one queued command (the drain task, on the UI thread), outside the host's borrow.
 pub fn drain() {
-    if let Ok(cmd) = queue().1.try_recv() {
+    let next = with("draining the command queue", |h| match h.rx.try_recv() {
+        Ok(cmd) => Some(cmd),
+        // Each command posts its own task; one finding the queue empty ran after teardown took the host.
+        Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+    });
+    if let Some(Some(cmd)) = next {
         handle(cmd);
     }
 }
 
-/// Stop the message loop (once).
-pub fn stop_loop(why: &str) {
-    if !STOPPING.swap(true, Ordering::AcqRel) {
-        eprintln!("harness-browser: stopping: {why}");
-        quit_message_loop();
+/// The host's poster, for a step on the UI thread that hands one to a thread (location's wait).
+pub fn poster() -> Option<Poster> {
+    with("taking the host's poster", |h| h.poster.clone())
+}
+
+// ---------------------------------------------------------------- errors
+
+/// What a host step refused, naming the view or connection.
+pub enum HostError {
+    NotRunning { view: u64 },
+    NoView { view: u64 },
+    NoBrowser { view: u64 },
+    NoBrowserHost { view: u64 },
+    UiView { conn: u64, act: &'static str, view: u64, url: Text },
+}
+
+impl Show for HostError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::NotRunning { view } => out.str("view ").int(*view).str(": the host is not running"),
+            Self::NoView { view } => out.str("there is no view ").int(*view),
+            Self::NoBrowser { view } => out.str("view ").int(*view).str(" has no browser yet"),
+            Self::NoBrowserHost { view } => out.str("view ").int(*view).str("'s browser has no host"),
+            Self::UiView { conn, act, view, url } => out
+                .str("connection ")
+                .int(*conn)
+                .str(" cannot ")
+                .str(act)
+                .str(" view ")
+                .int(*view)
+                .str(" (")
+                .str(url)
+                .str("): it is a UI view, the app's own page"),
+        };
+    }
+}
+
+/// Why a message did not reach the app.
+pub enum ToAppError {
+    NoApp,
+    Send(SendError),
+}
+
+impl Show for ToAppError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::NoApp => out.str("no app is linked"),
+            Self::Send(e) => out.show(e),
+        };
+    }
+}
+
+/// What made the host unable to start.
+pub enum StartError {
+    Gpu(GpuError),
+    Kernel(kernel::KernelError),
+    CheckIn { service: Text, error: harness_mach::Error },
+    Source { service: Text, error: harness_mach::Error },
+    Watch(crate::parent::WatchError),
+    Borrowed,
+}
+
+impl Show for StartError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Self::Gpu(e) => out.show(e),
+            Self::Kernel(e) => out.show(e),
+            Self::CheckIn { service, error } => out.str("checking in the Mach service ").str(service).str(": ").show(error),
+            Self::Source { service, error } => out.str("draining the Mach service ").str(service).str(": ").show(error),
+            Self::Watch(e) => out.show(e),
+            Self::Borrowed => out.str("the host was borrowed during start"),
+        };
     }
 }
 
 // ---------------------------------------------------------------- the state
 
 struct Conn {
-    tx: Sender<Vec<u8>>,
+    tx: Sender<Vec<u8, Al>>,
 }
 
 /// Who waits for a view's `Opened`.
@@ -138,17 +226,17 @@ pub struct Page {
     browser: Option<Browser>,
     /// Keeps the DevTools observer registered; dropped with the page.
     _observer: Option<Registration>,
-    info: ViewInfo,
+    info: ViewInfo<Al>,
     /// The connection that opened it: closing that connection closes the view, unless `keep`.
     opener: Option<u64>,
     keep: bool,
     /// The connections its CDP events go to.
-    attached: BTreeSet<u64>,
-    waiters: Vec<Waiter>,
+    attached: BTreeSet<u64, Al>,
+    waiters: Vec<Waiter, Al>,
     watched: bool,
     frames: Frames,
     /// Why it is closing, once something closed it.
-    closing: Option<String>,
+    closing: Option<Text>,
     /// A UI view's lock and first url (README.md, "UI views"); None for every other view.
     ui: Option<UiPage>,
 }
@@ -156,8 +244,8 @@ pub struct Page {
 /// What a UI view keeps: the url it was opened at (loaded once its binding is in, named in its errors) and that url's
 /// origin, which it never leaves.
 struct UiPage {
-    url: String,
-    origin: Origin,
+    url: Text,
+    origin: Origin<Al>,
     /// The host has loaded `url` (its binding is in): until then nothing may navigate the view.
     loaded: bool,
 }
@@ -166,15 +254,26 @@ struct UiPage {
 pub const BINDING: &str = "harnessPost";
 
 pub struct Host {
+    config: Config,
+    alloc: Al,
+    poster: Poster,
+    /// The other end of the poster's channel: drained one command per drain task.
+    rx: Receiver<Cmd>,
     gpu: Gpu,
-    conns: BTreeMap<u64, Conn>,
-    pages: BTreeMap<u64, Page>,
+    conns: BTreeMap<u64, Conn, Al>,
+    pages: BTreeMap<u64, Page, Al>,
     next_view: u64,
-    cdp: CdpIds,
+    cdp: CdpIds<Al>,
     app: Option<SendRight>,
     /// The Mach service's receive source (dropping it cancels it).
     _source: Option<Source>,
-    quitting: Option<String>,
+    quitting: Option<Text>,
+    /// Location's state (was location.rs's `LOCATOR` thread-local); None until the first request.
+    pub locator: Option<crate::location::Locator>,
+    /// The MapKit searches under way (was places.rs's `SEARCHES` thread-local).
+    pub searches: BTreeMap<(u64, u64), objc2::rc::Retained<objc2::runtime::AnyObject>, Al>,
+    /// The manage window, if open (was manage.rs's `OPEN` thread-local).
+    pub manage: Option<manage::Open>,
 }
 
 thread_local! {
@@ -196,68 +295,75 @@ pub fn with<R>(what: &str, f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 // ---------------------------------------------------------------- sending
 
 /// Send `msg` to connection `conn`, from a step that is not the host's own (location.rs: Core Location's callbacks).
-pub fn answer(conn: u64, msg: &KernelDown) {
+pub fn answer(conn: u64, msg: &KernelDown<Al>) {
     with("an answer to a connection", |h| h.to_conn(conn, msg));
 }
 
-fn cdp_error(id: &Value, message: &str) -> String {
-    serde_json::json!({ "id": id, "error": { "code": -32000, "message": message } }).to_string()
+/// A DevTools error reply to the client's `id` (its JSON text as the client sent it), keys in sorted order.
+fn cdp_error(id: &str, message: &str, alloc: Al) -> Text {
+    blaze_text::text_in(alloc, |out| out.str(r#"{"error":{"code":-32000,"message":"#).json_str(message).str(r#"},"id":"#).str(id).str("}"))
 }
 
 /// Send to the app. A dead port clears it (and posts [`Cmd::AppGone`] for the watches it had).
-fn send_app(app: &mut Option<SendRight>, msg: &AppDown, ports: &[&SendRight]) -> Result<(), SendError> {
-    let Some(port) = app.as_ref() else { return Err(SendError::Other("no app is linked".into())) };
-    let r = port.send(&cbor::encode(msg), ports);
-    if r == Err(SendError::Dead) {
+fn send_app(app: &mut Option<SendRight>, poster: &Poster, msg: &AppDown<Al>, ports: &[&SendRight], alloc: Al) -> Result<(), ToAppError> {
+    let Some(port) = app.as_ref() else { return Err(ToAppError::NoApp) };
+    let r = port.send(&cbor::encode(msg, alloc), ports, alloc.local());
+    if let Err(SendError::Dead) = r {
         *app = None;
-        post(Cmd::AppGone);
+        poster.post(Cmd::AppGone);
     }
-    r
+    r.map_err(ToAppError::Send)
 }
 
 impl Host {
-    fn to_conn(&self, conn: u64, msg: &KernelDown) {
+    fn to_conn(&self, conn: u64, msg: &KernelDown<Al>) {
         if let Some(c) = self.conns.get(&conn) {
             // A connection whose writer ended is dropping; its Dropped command follows.
-            let _ = c.tx.send(kernel::frame(msg));
+            let _ = c.tx.send(kernel::frame(msg, self.alloc));
         }
     }
 
-    fn to_all(&self, msg: &KernelDown) {
-        let f = kernel::frame(msg);
+    fn to_all(&self, msg: &KernelDown<Al>) {
+        let f = kernel::frame(msg, self.alloc);
         for c in self.conns.values() {
-            let _ = c.tx.send(f.clone());
+            let _ = c.tx.send(f.clone_in(self.alloc));
         }
     }
 
     /// Send a message (no ports) to the app if one is linked; a failure other than "none linked" is reported.
-    fn to_app(&mut self, msg: &AppDown) {
+    fn to_app(&mut self, msg: &AppDown<Al>) {
         if self.app.is_none() {
             return;
         }
-        if let Err(e) = send_app(&mut self.app, msg, &[]) {
-            eprintln!("harness-browser: sending {} to the app: {e}", app_kind(msg));
+        if let Err(e) = send_app(&mut self.app, &self.poster, msg, &[], self.alloc) {
+            eprintln!("harness-browser: sending {} to the app: {}", app_kind(msg), blaze_text::Shown(&e));
         }
     }
 
-    fn app_error(&mut self, req: Option<u64>, error: String) {
-        eprintln!("harness-browser: app request refused: {error}");
+    fn app_error(&mut self, req: Option<u64>, error: Text) {
+        eprintln!("harness-browser: app request refused: {}", error.as_str());
         self.to_app(&AppDown::Error { req, error });
     }
 
-    fn views(&self) -> Vec<ViewInfo> {
-        self.pages.values().map(|p| p.info.clone()).collect() // alloc: one list per change, sent at once
+    /// Every view's info, in view order. The proto's `ViewInfo` has no `try_clone_in`: `clone` copies in its own
+    /// allocator (the report lists it).
+    fn views(&self) -> Vec<ViewInfo<Al>, Al> {
+        let mut out = Vec::with_capacity_in(self.pages.len(), self.alloc);
+        out.extend(self.pages.values().map(|p| p.info.clone()));
+        out
     }
 
     /// The views a socket client sees: all but the UI views, which are the app's alone.
-    fn kernel_views(&self) -> Vec<ViewInfo> {
-        self.pages.values().filter(|p| p.ui.is_none()).map(|p| p.info.clone()).collect() // alloc: one list per request
+    fn kernel_views(&self) -> Vec<ViewInfo<Al>, Al> {
+        let mut out = Vec::new_in(self.alloc);
+        out.extend(self.pages.values().filter(|p| p.ui.is_none()).map(|p| p.info.clone()));
+        out
     }
 
     /// Why connection `conn` may not `act` on view `view`: it is a UI view (None: it may, or there is no such view).
-    fn kernel_refused(&self, conn: u64, act: &str, view: u64) -> Option<String> {
+    fn kernel_refused(&self, conn: u64, act: &'static str, view: u64) -> Option<HostError> {
         let ui = self.pages.get(&view)?.ui.as_ref()?;
-        Some(format!("connection {conn} cannot {act} view {view} ({}): it is a UI view, the app's own page", ui.url))
+        Some(HostError::UiView { conn, act, view, url: ui.url.clone_in(self.alloc) })
     }
 
     fn views_changed(&mut self) {
@@ -265,7 +371,7 @@ impl Host {
         self.to_app(&AppDown::Views { views });
     }
 
-    fn answer(&mut self, w: Waiter, r: Result<ViewInfo, String>) {
+    fn answer(&mut self, w: Waiter, r: Result<ViewInfo<Al>, Text>) {
         match (w, r) {
             (Waiter::Kernel { conn, req }, Ok(view)) => self.to_conn(conn, &KernelDown::Opened { req, view }),
             (Waiter::Kernel { conn, req }, Err(error)) => self.to_conn(conn, &KernelDown::Error { req: Some(req), error }),
@@ -275,19 +381,20 @@ impl Host {
     }
 
     /// The page's browser host, cloned out to call outside the borrow.
-    fn browser_host(&self, view: u64) -> Result<BrowserHost, String> {
-        let p = self.pages.get(&view).ok_or_else(|| format!("there is no view {view}"))?;
-        let b = p.browser.as_ref().ok_or_else(|| format!("view {view} has no browser yet"))?;
-        b.host().ok_or_else(|| format!("view {view}'s browser has no host"))
+    fn browser_host(&self, view: u64) -> Result<BrowserHost, HostError> {
+        let p = self.pages.get(&view).ok_or(HostError::NoView { view })?;
+        let b = p.browser.as_ref().ok_or(HostError::NoBrowser { view })?;
+        b.host().ok_or(HostError::NoBrowserHost { view })
     }
 
-    fn browser(&self, view: u64) -> Result<Browser, String> {
-        let p = self.pages.get(&view).ok_or_else(|| format!("there is no view {view}"))?;
-        p.browser.clone().ok_or_else(|| format!("view {view} has no browser yet"))
+    /// The page's browser: a CEF reference (refcounted handle), so `clone` here takes a reference, not a copy.
+    fn browser(&self, view: u64) -> Result<Browser, HostError> {
+        let p = self.pages.get(&view).ok_or(HostError::NoView { view })?;
+        p.browser.clone().ok_or(HostError::NoBrowser { view })
     }
 }
 
-fn app_kind(msg: &AppDown) -> &'static str {
+fn app_kind(msg: &AppDown<Al>) -> &'static str {
     match msg {
         AppDown::Hello { .. } => "hello",
         AppDown::Views { .. } => "views",
@@ -305,21 +412,22 @@ fn app_kind(msg: &AppDown) -> &'static str {
 }
 
 /// The browser host of `view`, or the error naming it (taken out of the host; call CEF on it afterwards).
-pub fn host_of(view: u64) -> Result<BrowserHost, String> {
-    with("looking up a view", |h| h.browser_host(view)).unwrap_or_else(|| Err(format!("view {view}: the host is not running")))
+pub fn host_of(view: u64) -> Result<BrowserHost, HostError> {
+    with("looking up a view", |h| h.browser_host(view)).unwrap_or(Err(HostError::NotRunning { view }))
 }
 
 /// The browser of `view` (as [`host_of`]).
-pub fn browser_of(view: u64) -> Result<Browser, String> {
-    with("looking up a view", |h| h.browser(view)).unwrap_or_else(|| Err(format!("view {view}: the host is not running")))
+pub fn browser_of(view: u64) -> Result<Browser, HostError> {
+    with("looking up a view", |h| h.browser(view)).unwrap_or(Err(HostError::NotRunning { view }))
 }
 
 // ---------------------------------------------------------------- start and teardown
 
 /// Start serving (CEF's `OnContextInitialized`): the socket, the Mach service, the daemon watch, then the ready line.
 /// Any failure prints `harness-browser failed: <why>` on stdout (the daemon reads it) and exits 1.
-pub fn start() {
-    if let Err(e) = try_start() {
+pub fn start(cfg: Config) {
+    if let Err(e) = try_start(cfg) {
+        let e = blaze_text::Shown(&e);
         println!("harness-browser failed: {e}");
         eprintln!("harness-browser failed: {e}");
         std::process::exit(1);
@@ -329,45 +437,60 @@ pub fn start() {
     let _ = std::io::stdout().flush();
 }
 
-fn try_start() -> Result<(), String> {
-    let cfg = config();
-    let gpu = Gpu::new()?;
-    let listener = kernel::bind(&cfg.dir)?;
+fn try_start(config: Config) -> Result<(), StartError> {
+    let alloc = config.alloc;
+    let gpu = Gpu::new().map_err(StartError::Gpu)?;
+    let listener = kernel::bind(&config.dir).map_err(StartError::Kernel)?;
+    let (tx, rx) = channel();
+    let poster = Poster::new(tx, alloc);
+    let service = harness_proto::browser::service_name(blaze_own::HostPath::from_bytes(&config.home), alloc);
+    let daemon_pid = config.daemon_pid;
     HOST.with(|h| {
         *h.borrow_mut() = Some(Host {
+            config,
+            alloc,
+            poster: poster.clone(),
+            rx,
             gpu,
-            conns: BTreeMap::new(),
-            pages: BTreeMap::new(),
+            conns: BTreeMap::new_in(alloc),
+            pages: BTreeMap::new_in(alloc),
             next_view: 1,
-            cdp: CdpIds::new(),
+            cdp: CdpIds::new(alloc),
             app: None,
             _source: None,
             quitting: None,
+            locator: None,
+            searches: BTreeMap::new_in(alloc),
+            manage: None,
         });
     });
-    kernel::serve(listener)?;
-    let service = harness_proto::browser::service_name(&cfg.home);
-    let port = harness_mach::RecvPort::check_in(&service).map_err(|e| format!("checking in the Mach service {service}: {e}"))?;
-    let source = Source::on_main_queue(port, Box::new(crate::app_link::on_msg)).map_err(|e| format!("draining the Mach service {service}: {e}"))?; // alloc: the source's handler, for its life
-    with("start", |h| h._source = Some(source)).ok_or("the host was borrowed during start")?;
-    crate::parent::watch(cfg.daemon_pid)
+    kernel::serve(listener, poster.clone(), alloc).map_err(StartError::Kernel)?;
+    let port = harness_mach::RecvPort::check_in(&service).map_err(|error| StartError::CheckIn { service: service.clone_in(alloc), error })?;
+    let handler: harness_mach::Handler = blaze_own::Box::new_in(crate::app_link::on_msg, alloc.local());
+    let source = Source::on_main_queue(port, handler, alloc.local()).map_err(|error| StartError::Source { service, error })?;
+    with("start", |h| h._source = Some(source)).ok_or(StartError::Borrowed)?;
+    crate::parent::watch(daemon_pid, poster, alloc).map_err(StartError::Watch)
 }
 
 /// After the message loop: drop every view and the Mach source, and remove the socket.
 pub fn teardown() {
-    let host = HOST.with(|h| h.borrow_mut().take());
-    if let Some(h) = &host
-        && !h.pages.is_empty()
-    {
-        eprintln!("harness-browser: {} view(s) still open at teardown: {:?}", h.pages.len(), h.pages.keys().collect::<Vec<_>>());
+    let Some(host) = HOST.with(|h| h.borrow_mut().take()) else { return };
+    if !host.pages.is_empty() {
+        let open = blaze_text::text_in(host.alloc, |out| {
+            host.pages.keys().fold(out, |out, v| out.str(" ").int(*v))
+        });
+        eprintln!("harness-browser: {} view(s) still open at teardown:{}", host.pages.len(), open.as_str());
     }
-    drop(host);
-    let sock = config().dir.join(harness_proto::browser::SOCK);
-    if let Err(e) = std::fs::remove_file(&sock)
+    let mut sock = host.config.dir.clone_in(host.alloc);
+    sock.extend_from_slice(b"/");
+    sock.extend_from_slice(harness_proto::browser::SOCK.as_bytes());
+    let Host { config, .. } = host;
+    if let Err(e) = std::fs::remove_file(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&sock))
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        eprintln!("harness-browser: removing {}: {e}", sock.display());
+        eprintln!("harness-browser: removing {}: {e}", blaze_text::Shown(&Lossy(&sock)));
     }
+    drop(config);
 }
 
 // ---------------------------------------------------------------- commands
