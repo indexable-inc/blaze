@@ -21,6 +21,7 @@ serde_json.workspace = true
 blaze-data.workspace = true
 blaze-hash.workspace = true
 blaze-own.workspace = true
+blaze-text.workspace = true
 
 [dev-dependencies]
 blaze-json.workspace = true

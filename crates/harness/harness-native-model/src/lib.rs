@@ -361,7 +361,7 @@ pub struct Inbox {
 pub type Terms = Rc<RefCell<HashMap<u64, harness_vt::Term>>>;
 
 /// The transcripts of attached chat sessions, by session id.
-pub type Chats = Rc<RefCell<HashMap<u64, chat::Transcript>>>;
+pub type Chats = Rc<RefCell<HashMap<u64, chat::Transcript<Alloc<'static>>>>>;
 
 /// Rows of scrollback a terminal keeps.
 pub const SCROLLBACK: usize = 10_000;
@@ -795,7 +795,26 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
         Msg::Data { id, bytes } => {
             let Some(e) = by_id.get(&id).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) else { return };
             if e.has(ChatMode::id()) {
-                chats.borrow_mut().entry(id).or_default().feed(&bytes);
+                let fed = chats.borrow_mut().entry(id).or_insert_with(|| chat::Transcript::new_in(alloc)).feed(&bytes);
+                // A frame that is not an event, or a refused header (the rest of its bytes dropped), is named on the
+                // object, not passed over: the first of them, and how many were skipped.
+                if !fed.skipped.is_empty() || fed.dropped.is_some() {
+                    use blaze_text::Writes;
+                    let said = blaze_text::text_in(alloc, |o| {
+                        o.str("the chat stream: ");
+                        if let Some(first) = fed.skipped.first() {
+                            o.int(fed.skipped.len()).str(" event frame(s) skipped, the first: ").show(first);
+                        }
+                        if let Some(header) = &fed.dropped {
+                            if !fed.skipped.is_empty() {
+                                o.str("; ");
+                            }
+                            o.str("a refused header dropped the rest: ").show(header);
+                        }
+                        o
+                    });
+                    e.set(LinkError { text: said.as_str().into() });
+                }
                 return;
             }
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
