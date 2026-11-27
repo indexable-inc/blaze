@@ -11,7 +11,7 @@
 #![blaze::sans_io]
 
 use core::ops::RangeInclusive;
-use std::alloc::Global;
+// std's map: what `Tape::btree_map` hands the test (the crate's `implicit_allocator` note).
 use std::collections::BTreeMap;
 
 use blaze_own::{AString, Alloc};
@@ -712,6 +712,6 @@ impl Any for String {
 impl<T: Any> Any for Box<T> {
     #[blaze::nonblocking]
     fn any(tape: &Tape, label: &'static str) -> Box<T> {
-        Box::new_in(T::any(tape, label), Global)
+        Box::new(T::any(tape, label))
     }
 }

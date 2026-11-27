@@ -10,11 +10,13 @@
 
 #![blaze::sans_io]
 
-use std::alloc::Global;
-use std::ops::Range;
-use std::sync::{Arc, TryLockError};
+use core::alloc::Allocator;
+use core::ops::Range;
+use std::sync::TryLockError;
 
 use blaze_rng::SplitMix64;
+
+use crate::Root;
 
 /// One choice a case made, in canonical form.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,15 +68,20 @@ pub struct Note {
     pub text: String,
 }
 
-/// What a finished case's tape holds.
+/// What a finished case's tape holds, in the test engine's root ([`Root`]): the record a
+/// search, a check and the board's writer keep. A machine blaze ships takes a [`RecordIn`] in
+/// its caller's allocator (`RecordIn::new_in`).
+pub type Record = RecordIn<Root>;
+
+/// What a finished case's tape holds, in the allocator `A`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Record {
-    pub choices: Vec<Choice>,
+pub struct RecordIn<A: Allocator> {
+    pub choices: blaze_own::Vec<Choice, A>,
     /// In the order they were opened; one still open when the case ended is closed at the end.
-    pub spans: Vec<Span>,
-    pub notes: Vec<Note>,
+    pub spans: blaze_own::Vec<Span, A>,
+    pub notes: blaze_own::Vec<Note, A>,
     /// Each point once, in the order first reached.
-    pub reached: Vec<&'static str>,
+    pub reached: blaze_own::Vec<&'static str, A>,
     /// `Tape::discard` ended the case.
     pub discarded: bool,
     /// The case drew more than the tape's bound.
@@ -86,31 +93,58 @@ pub struct Record {
 }
 
 impl Record {
-    /// Empty, allocating nothing.
+    /// Empty, in the test root, allocating nothing.
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::nonblocking]
     pub fn new() -> Record {
-        Record {
-            choices: Vec::new_in(Global),
-            spans: Vec::new_in(Global),
-            notes: Vec::new_in(Global),
-            reached: Vec::new_in(Global),
+        RecordIn::new_in(Root::default())
+    }
+}
+
+impl<A: Allocator + Clone> RecordIn<A> {
+    /// Empty, in `alloc`, allocating nothing.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::nonblocking]
+    pub fn new_in(alloc: A) -> RecordIn<A> {
+        RecordIn {
+            choices: blaze_own::Vec::new_in(alloc.clone()),
+            spans: blaze_own::Vec::new_in(alloc.clone()),
+            notes: blaze_own::Vec::new_in(alloc.clone()),
+            reached: blaze_own::Vec::new_in(alloc),
             discarded: false,
             overran: false,
             clamped: 0,
             unused: 0,
         }
     }
+}
 
-    /// The values of `choices`, trailing zeros cut, into `out` (cleared first).
+impl<A: Allocator> RecordIn<A> {
+    /// The values of `choices`, trailing zeros cut.
+    fn kept_values(&self) -> impl Iterator<Item = u64> + '_ {
+        let kept =
+            self.choices.iter().rposition(|choice| choice.value != 0).map_or(0, |last| last + 1);
+        self.choices[..kept].iter().map(|choice| choice.value)
+    }
+
+    /// The values of `choices`, trailing zeros cut, into `out` (cleared first), a list in the
+    /// caller's allocator.
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    pub fn values_in<B: Allocator>(&self, out: &mut blaze_own::Vec<u64, B>) {
+        out.clear();
+        out.extend(self.kept_values());
+    }
+
+    /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
+    /// caller outside the crate (blaze-std simtest/drawn.rs) moves to `values_in`.
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn values_into(&self, out: &mut Vec<u64>) {
         out.clear();
-        let kept =
-            self.choices.iter().rposition(|choice| choice.value != 0).map_or(0, |last| last + 1);
-        out.extend(self.choices[..kept].iter().map(|choice| choice.value));
+        out.extend(self.kept_values());
     }
 }
 
@@ -194,18 +228,18 @@ const UNIFORM_FROM: u64 = 6;
 /// at most, so a seeded list is short more often than long whatever its sizes allow.
 const MOST_STOP_ONE_IN: u64 = 16;
 
-/// The tape's state behind its lock.
+/// The tape's state behind its lock, in the test root.
 struct State {
     /// The prefix values not yet handed out, in reverse: the next is the last, popped as drawn.
-    prefix: Vec<u64>,
+    prefix: blaze_own::Vec<u64, Root>,
     tail: Tail,
     most_choices: u32,
-    choices: Vec<Choice>,
-    spans: Vec<Span>,
+    choices: blaze_own::Vec<Choice, Root>,
+    spans: blaze_own::Vec<Span, Root>,
     /// Indices into `spans` of the spans still open, innermost last.
-    open: Vec<usize>,
-    notes: Vec<Note>,
-    reached: Vec<&'static str>,
+    open: blaze_own::Vec<usize, Root>,
+    notes: blaze_own::Vec<Note, Root>,
+    reached: blaze_own::Vec<&'static str, Root>,
     discarded: bool,
     overran: bool,
     clamped: u32,
@@ -284,7 +318,7 @@ pub(crate) fn list_stop_one_in(min: usize, max: usize) -> u64 {
     clippy::disallowed_types,
     reason = "blaze-sim sits below blaze-core and cannot name blaze_core::lock; the lock is only ever tried, never waited for"
 )]
-type Shared = Arc<std::sync::Mutex<State>, Global>;
+type Shared = blaze_own::Arc<std::sync::Mutex<State>, Root>;
 
 /// The handle every part of a case draws from. `Clone` is the same tape.
 #[derive(Clone)]
@@ -325,15 +359,16 @@ impl Tape {
         reason = "bstd's named `Lock` is not in this tree and blaze-sim sits below blaze-core; the lock is only ever tried, never waited for, so it neither blocks nor needs a deadline"
     )]
     fn make(prefix: &[u64], tail: Tail, most_choices: u32, recording: Recording) -> Tape {
+        let root = Root::default();
         let mut state = State {
-            prefix: Vec::with_capacity_in(prefix.len(), Global),
+            prefix: blaze_own::Vec::with_capacity_in(prefix.len(), root),
             tail: Tail::Calm,
             most_choices,
-            choices: Vec::new_in(Global),
-            spans: Vec::new_in(Global),
-            open: Vec::new_in(Global),
-            notes: Vec::new_in(Global),
-            reached: Vec::new_in(Global),
+            choices: blaze_own::Vec::new_in(root),
+            spans: blaze_own::Vec::new_in(root),
+            open: blaze_own::Vec::new_in(root),
+            notes: blaze_own::Vec::new_in(root),
+            reached: blaze_own::Vec::new_in(root),
             discarded: false,
             overran: false,
             clamped: 0,
@@ -342,7 +377,7 @@ impl Tape {
         };
         state.start(prefix, tail);
         Tape {
-            state: Arc::new_in(std::sync::Mutex::new(state), Global),
+            state: blaze_own::Arc::new_in(std::sync::Mutex::new(state), root),
             recording,
             #[cfg(test)]
             plant: Plant::None,
@@ -492,7 +527,7 @@ impl Tape {
 
     /// What the case drew, copied into `into` (its buffers reused); closes open spans, counts
     /// `unused`.
-    pub fn finish(&self, into: &mut Record) {
+    pub fn finish<A: Allocator>(&self, into: &mut RecordIn<A>) {
         self.with(FINISH, |state| {
             let end = state.drawn();
             for &open in &state.open {
@@ -503,8 +538,8 @@ impl Tape {
             into.choices.extend_from_slice(&state.choices);
             into.spans.clear();
             into.spans.extend_from_slice(&state.spans);
-            // `clone_from` keeps `into`'s note buffers, the strings' among them.
-            into.notes.clone_from(&state.notes);
+            into.notes.clear();
+            into.notes.extend_from_slice(&state.notes);
             into.reached.clear();
             into.reached.extend_from_slice(&state.reached);
             into.discarded = state.discarded;
@@ -723,7 +758,8 @@ impl Tape {
         let (min, max) = (*sizes.start(), *sizes.end());
         assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
         let stop = list_stop_one_in(min, max);
-        let mut out = Vec::with_capacity_in(min, Global);
+        // std's `Vec`: what `vec` hands the test (the crate's `implicit_allocator` note).
+        let mut out = Vec::with_capacity(min);
         // Bounded by `max`, and past `min` each turn draws, so a recorded tape's bound holds it.
         while out.len() < max {
             if out.len() >= min && !self.more(stop, label) {
@@ -829,7 +865,7 @@ impl Tape {
             return;
         }
         self.with(what, |state| {
-            if !state.reached.contains(&what) {
+            if state.reached.scan_for(&what).is_none() {
                 state.reached.push(what);
             }
         });

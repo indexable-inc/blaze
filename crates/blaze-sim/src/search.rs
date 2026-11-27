@@ -9,10 +9,9 @@
 
 #![blaze::sans_io]
 
-use std::alloc::Global;
-
 use blaze_rng::SplitMix64;
 
+use crate::Root;
 #[cfg(test)]
 use crate::shrink;
 use crate::limits::{Point, PointId};
@@ -249,7 +248,7 @@ impl core::fmt::Display for GivenError {
     }
 }
 
-impl std::error::Error for GivenError {}
+impl core::error::Error for GivenError {}
 
 /// How a case ended, as the driver saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,7 +283,7 @@ impl core::fmt::Display for Broke {
     }
 }
 
-impl std::error::Error for Broke {}
+impl core::error::Error for Broke {}
 
 /// What broke a case, typed (D165): the oracle's finding as a value of its own error type `E`
 /// (the component's typed error, or a small invariant enum the test defines), or the harness's
@@ -309,7 +308,7 @@ impl<E: core::fmt::Display> core::fmt::Display for Broken<E> {
     }
 }
 
-impl<E: core::fmt::Display + core::fmt::Debug> std::error::Error for Broken<E> {}
+impl<E: core::fmt::Display + core::fmt::Debug> core::error::Error for Broken<E> {}
 
 /// Where a failure came from: two failures are the same when their origins are equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -471,13 +470,13 @@ pub struct Search {
     /// Whether some case drew a choice.
     drew: bool,
     /// The points passing cases reached, each once.
-    reached: Vec<&'static str, Global>,
+    reached: blaze_own::Vec<&'static str, Root>,
     /// What the passing cases of the run drew (observe.rs).
     tally: Tally,
     found: Option<Found>,
     shrinker: Option<Shrinker>,
     /// The tape the final run replays: the shrinker's best.
-    least: Vec<u64, Global>,
+    least: blaze_own::Vec<u64, Root>,
     verdict: Option<Verdict>,
     #[cfg(test)]
     plant: Plant,
@@ -520,11 +519,11 @@ impl Search {
             discarded: 0,
             choices: 0,
             drew: false,
-            reached: Vec::new_in(Global),
+            reached: blaze_own::Vec::new_in(Root::default()),
             tally: Tally::new(),
             found: None,
             shrinker: None,
-            least: Vec::new_in(Global),
+            least: blaze_own::Vec::new_in(Root::default()),
             verdict: None,
             #[cfg(test)]
             plant: Plant::None,
@@ -614,7 +613,7 @@ impl Search {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn reached_point(&self, point: impl Point) -> bool {
-        self.reached.contains(&point.id().path())
+        self.reached.scan_for(&point.id().path()).is_some()
     }
 
     /// The most cases this search proposes: its cases, its shrink runs and the final run.
@@ -781,7 +780,7 @@ impl Search {
             Ended::Passed => {
                 self.passed += 1;
                 for point in &record.reached {
-                    if !self.reached.contains(point) {
+                    if self.reached.scan_for(point).is_none() {
                         self.reached.push(*point);
                     }
                 }
@@ -851,7 +850,8 @@ impl Search {
             again @ (Ended::Passed | Ended::Failed(..) | Ended::Discarded) => {
                 Verdict::NotAFunction {
                     seed: found.seed,
-                    tape: self.least.clone(),
+                    // `Verdict`'s public std `Vec` (the crate's `implicit_allocator` note).
+                    tape: self.least.to_vec(),
                     first: found.failure,
                     again,
                 }
@@ -893,13 +893,14 @@ impl Search {
 
     /// The points of `Config::must_reach`, then of `Config::must_reach_points` (as their paths),
     /// no passing case reached, each once, in their order; none when `reach` waives them.
-    fn missing(&self, reach: Reach) -> Vec<&'static str, Global> {
-        let mut missing = Vec::new_in(Global);
+    /// `Verdict::Unreached`'s public std `Vec` (the crate's `implicit_allocator` note).
+    fn missing(&self, reach: Reach) -> Vec<&'static str> {
+        let mut missing = Vec::new();
         match reach {
             Reach::Asked => {
                 let typed = self.config.must_reach_points.iter().map(|point| point.path());
                 for point in self.config.must_reach.iter().copied().chain(typed) {
-                    if !self.reached.contains(&point) && !missing.contains(&point) {
+                    if self.reached.scan_for(&point).is_none() && !missing.contains(&point) {
                         missing.push(point);
                     }
                 }
