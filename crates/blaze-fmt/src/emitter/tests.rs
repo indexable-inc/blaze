@@ -66,8 +66,23 @@ fn json_collects_until_the_footer() {
     assert!(matches!(emitter, Emitter::Json(_)));
     let (result, out) = emit(&mut emitter, "fn f(){}\n", "fn f() {}\n");
     assert!(result.has_diff);
-    assert!(out.starts_with(r#"[{"name":"/blaze-fmt-emitter-test/a.rs","mismatches":[{"#));
-    assert!(out.ends_with("}]\n"));
+    // Byte for byte rustfmt's (serde_json's) output: keys in declaration order, no blanks,
+    // newlines in strings as `\n`.
+    let expected = concat!(
+        r#"[{"name":"/blaze-fmt-emitter-test/a.rs","mismatches":[{"original_begin_line":1,"#,
+        r#""original_end_line":1,"expected_begin_line":1,"expected_end_line":1,"#,
+        r#""original":"fn f(){}\n","expected":"fn f() {}\n"}]}]"#,
+        "\n",
+    );
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn json_of_no_mismatch_is_an_empty_list() {
+    let mut emitter = Emitter::new(&config(EmitMode::Json));
+    let (result, out) = emit(&mut emitter, "fn f() {}\n", "fn f() {}\n");
+    assert!(!result.has_diff);
+    assert_eq!(out, "[]\n");
 }
 
 #[test]

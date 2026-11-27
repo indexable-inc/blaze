@@ -2,6 +2,9 @@
 //! 12433c307 (MIT or Apache-2.0) generates it, written as `macro_rules!` so no proc-macro crate is
 //! needed. A variant takes `#[value = ".."]` (its config text), `#[doc_hint = ".."]` and
 //! `#[unstable_variant]` among its doc comments; only unit variants are read from config text.
+//! rustfmt's serde `Serialize`/`Deserialize` are not generated: blaze-fmt reads and writes
+//! config through `ConfigType::from_toml`/`to_toml` (blaze-toml), and nothing serialized a
+//! config enum otherwise.
 
 macro_rules! config_type {
     (
@@ -130,67 +133,6 @@ macro_rules! config_type {
                     variants.iter().map(|v| format!(" `{v}`")).collect::<String>()
                 );
                 Err(Box::leak(message.into_boxed_str()))
-            }
-        }
-
-        impl ::serde::ser::Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: ::serde::ser::Serializer,
-            {
-                $(
-                    if matches!(self, $name::$variant { .. }) {
-                        return serializer.serialize_str(
-                            $crate::config::config_type_macro::config_type_value!(
-                                $variant; $([$($vattr)*])*
-                            ),
-                        );
-                    }
-                )*
-                unreachable!()
-            }
-        }
-
-        impl<'de> ::serde::de::Deserialize<'de> for $name {
-            fn deserialize<D>(d: D) -> Result<Self, D::Error>
-            where
-                D: ::serde::Deserializer<'de>,
-            {
-                use ::serde::de::{Error, Visitor};
-                use ::std::marker::PhantomData;
-                struct StringOnly<T>(PhantomData<T>);
-                impl<'de, T> Visitor<'de> for StringOnly<T>
-                where
-                    T: ::serde::Deserializer<'de>,
-                {
-                    type Value = String;
-                    fn expecting(
-                        &self,
-                        formatter: &mut ::std::fmt::Formatter<'_>,
-                    ) -> ::std::fmt::Result {
-                        formatter.write_str("string")
-                    }
-                    fn visit_str<E>(self, value: &str) -> Result<String, E> {
-                        Ok(String::from(value))
-                    }
-                }
-                let s = &d.deserialize_string(StringOnly::<D>(PhantomData))?;
-                let mut allowed: Vec<&'static str> = Vec::new();
-                $(
-                    $crate::config::config_type_macro::config_type_if_unit!(
-                        [$($($field)*)?]
-                        {
-                            let value = $crate::config::config_type_macro::config_type_value!(
-                                $variant; $([$($vattr)*])*
-                            );
-                            if value.eq_ignore_ascii_case(s) {
-                                return Ok($name::$variant);
-                            }
-                            allowed.push(value);
-                        }
-                    );
-                )*
-                Err(D::Error::unknown_variant(s, Box::leak(allowed.into_boxed_slice())))
             }
         }
     };

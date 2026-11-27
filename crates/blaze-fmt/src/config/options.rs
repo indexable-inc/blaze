@@ -9,9 +9,6 @@ use std::str::FromStr;
 
 use crate::config::config_type_macro::config_type;
 use stdx::iter::IterExt;
-use serde::de::{SeqAccess, Visitor};
-use serde::ser::SerializeSeq;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::Config;
 use crate::config::file_lines::FileLines;
@@ -275,7 +272,7 @@ pub enum Verbosity {
 }
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WidthHeuristics {
     // Maximum width of the args of a function call before falling back
     // to vertical formatting.
@@ -394,50 +391,6 @@ impl fmt::Display for IgnoreList {
                     path.to_string_lossy()
                 )))
         )
-    }
-}
-
-impl Serialize for IgnoreList {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut seq = serializer.serialize_seq(Some(self.path_set.len()))?;
-        for e in &self.path_set {
-            seq.serialize_element(e)?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for IgnoreList {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct HashSetVisitor;
-        impl<'v> Visitor<'v> for HashSetVisitor {
-            type Value = HashSet<PathBuf>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a sequence of path")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'v>,
-            {
-                let mut path_set = HashSet::new();
-                while let Some(elem) = seq.next_element()? {
-                    path_set.insert(elem);
-                }
-                Ok(path_set)
-            }
-        }
-        Ok(IgnoreList {
-            path_set: deserializer.deserialize_seq(HashSetVisitor)?,
-            rustfmt_toml_path: PathBuf::new(),
-        })
     }
 }
 

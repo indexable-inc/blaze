@@ -15,7 +15,11 @@ doctest = false
 
 [dependencies]
 blaze-own.workspace = true
-blaze-data.workspace = true
+# Config values, `--file-lines` and `--json` through blaze-data; `std` for the impls of std's
+# `String`, `Vec` and `PathBuf`, which the crate still holds.
+blaze-data = { workspace = true, features = ["std"] }
+# `--file-lines`, macro selector overrides and the JSON emitter.
+blaze-json.workspace = true
 blaze-toml.workspace = true
 blaze-semver.workspace = true
 # The version the pinned nightly's rustfmt is built with (rust-lang/rust's Cargo.lock at
@@ -29,8 +33,6 @@ diff.workspace = true
 blaze-unicode.workspace = true
 # The iterator adaptors rustfmt's code calls (`stdx::iter`); syntax brings stdx in already.
 stdx.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 blaze-trace.workspace = true
 
 blaze-manifest.workspace = true
