@@ -6,7 +6,7 @@
 //! copying tables, variables, or `def`s.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use core::sync::atomic::AtomicU32;
 
 use blaze_sh::{EngineState, ShellError, Value};
 use blaze_vt::terminal::{Terminal, Which};

@@ -2,10 +2,10 @@
 //! `ui_glyph_*`), fragment-shader rounded-rect clip table, 5-layer pass order (cards, glyphs,
 //! over-rects, popup overlays, popup glyphs), and offscreen PNG screenshot capture.
 
-use std::ffi::c_void;
+use core::ffi::c_void;
 use std::fs;
 use std::path::Path;
-use std::ptr::NonNull;
+use core::ptr::NonNull;
 
 use blaze_ui::shaders::{ClipRectGpu, GlyphInst, RectInst, ViewportUniform};
 use objc2::rc::Retained;
@@ -205,7 +205,7 @@ impl Renderer {
     }
 
     fn buffer<T: Copy>(&self, items: &[T]) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
-        let len = std::mem::size_of_val(items).max(16);
+        let len = core::mem::size_of_val(items).max(16);
         if items.is_empty() {
             return self
                 .dev

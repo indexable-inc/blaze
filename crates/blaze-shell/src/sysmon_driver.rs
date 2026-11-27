@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicUsize;
+use core::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -709,9 +709,9 @@ mod macos {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void};
     use std::fs;
-    use std::mem::size_of;
+    use core::mem::size_of;
     use std::path::Path;
-    use std::ptr::{null, null_mut};
+    use core::ptr::{null, null_mut};
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1294,7 +1294,7 @@ mod macos {
 
     fn c_bytes_to_str(bytes: &[u8]) -> &str {
         let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        std::str::from_utf8(&bytes[..nul]).unwrap_or("")
+        core::str::from_utf8(&bytes[..nul]).unwrap_or("")
     }
 
     pub(super) fn sample_processes(
@@ -1356,7 +1356,7 @@ mod macos {
                         bsd.ppid,
                         bsd.uid,
                         bsd.start_time_secs,
-                        std::str::from_utf8(bsd.name_bytes()).unwrap_or(""),
+                        core::str::from_utf8(bsd.name_bytes()).unwrap_or(""),
                         c_bytes_to_str(&bsd.comm),
                         31usize,
                     ),
@@ -1365,7 +1365,7 @@ mod macos {
                         ki.ppid,
                         0,
                         ki.start_time_secs,
-                        std::str::from_utf8(ki.name_bytes()).unwrap_or(""),
+                        core::str::from_utf8(ki.name_bytes()).unwrap_or(""),
                         "",
                         16usize,
                     ),
@@ -1539,7 +1539,7 @@ mod macos {
             let cg_img = unsafe {
                 ns_img.CGImageForProposedRect_context_hints(&raw mut proposed, None, None)
             }?;
-            let src_cg_ptr = std::ptr::from_ref::<CGImage>(&*cg_img).cast::<c_void>();
+            let src_cg_ptr = core::ptr::from_ref::<CGImage>(&*cg_img).cast::<c_void>();
 
             // Resample into a crisp 48×48 RGBA8 Retina canvas.
             // SAFETY: CoreGraphics calls operate on owned handles released by RAII guards.
@@ -1623,7 +1623,7 @@ mod macos {
                 return None;
             }
             // SAFETY: `ptr` is non-null and valid for `len as usize` contiguous bytes in `out_data`.
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, len as usize) };
             Some(bytes.to_vec())
         })
     }
@@ -1717,7 +1717,7 @@ mod tests {
             let mut out = Vec::new();
             out.extend_from_slice(&argc.to_ne_bytes());
             out.extend_from_slice(exec_path.as_bytes());
-            out.extend(std::iter::repeat_n(0u8, pad_nuls.max(1)));
+            out.extend(core::iter::repeat_n(0u8, pad_nuls.max(1)));
             for arg in argv {
                 out.extend_from_slice(arg.as_bytes());
                 out.push(0);
@@ -1762,8 +1762,8 @@ mod tests {
         assert!(parsed_long.ends_with('…'));
 
         // `argc` above 64 is clamped cleanly without panicking.
-        let many_args: Vec<&str> = std::iter::once("/usr/bin/tool")
-            .chain(std::iter::repeat_n("x", 80))
+        let many_args: Vec<&str> = core::iter::once("/usr/bin/tool")
+            .chain(core::iter::repeat_n("x", 80))
             .collect();
         let buf_many = build_procargs2(100, "/usr/bin/tool", 2, &many_args, &["ENV=1"]);
         let parsed_many = parse_kern_procargs2(&buf_many);

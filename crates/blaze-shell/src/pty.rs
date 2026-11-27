@@ -65,7 +65,7 @@ pub fn login_shell() -> Option<String> {
         if pw.is_null() || (*pw).pw_shell.is_null() {
             return None;
         }
-        std::ffi::CStr::from_ptr((*pw).pw_shell)
+        core::ffi::CStr::from_ptr((*pw).pw_shell)
             .to_str()
             .ok()
             .map(str::to_owned)
@@ -102,7 +102,7 @@ impl Pty {
             .map(|a| CString::new(*a).map_err(|e| e.to_string()))
             .collect::<Result<_, _>>()?;
         let mut ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
-        ptrs.push(std::ptr::null());
+        ptrs.push(core::ptr::null());
         let dir = CString::new(dir).map_err(|e| e.to_string())?;
         let ws = Winsize {
             ws_row: rows,
@@ -113,7 +113,7 @@ impl Pty {
         let mut fd: c_int = -1;
         // SAFETY: `fd` and `ws` outlive `forkpty`; in the child branch only async-signal-safe
         // calls (`chdir`, `execvp`, `_exit`) touch buffers prepared before the fork.
-        let pid = unsafe { forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null(), &ws) };
+        let pid = unsafe { forkpty(&mut fd, core::ptr::null_mut(), core::ptr::null(), &ws) };
         if pid < 0 {
             return Err("forkpty failed".to_owned());
         }
