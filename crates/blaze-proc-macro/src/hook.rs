@@ -115,6 +115,9 @@ pub enum Finding {
     Call { base: ContentId, error: ExpandError },
     /// The expansion ran but its record could not be read or kept.
     Record { base: ContentId, error: RecordError },
+    /// The comptime patch accepted the call's input and then did not finish: a bug in the
+    /// patch; the call failed and the real macro was not run (rule 3).
+    PatchBug(crate::comptime_patch::PatchBug),
 }
 
 impl std::fmt::Display for Finding {
@@ -127,6 +130,7 @@ impl std::fmt::Display for Finding {
             Finding::NoSuchMacro { krate, name, kind } => write!(f, "{krate} exports no {kind:?} macro `{name}`"),
             Finding::Call { base, error } => write!(f, "{error} (call {base:x})"),
             Finding::Record { base, error } => write!(f, "{error} (call {base:x})"),
+            Finding::PatchBug(bug) => write!(f, "{bug}"),
         }
     }
 }
@@ -204,8 +208,11 @@ pub struct ProcMacros<'r> {
     /// `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) is enabled.
     /// Enabled by default; disable with `BLAZE_NO_COMPTIME_PATCH=1` or [`Self::set_comptime_patch`].
     comptime_patch_enabled: bool,
+    /// Calls of patched macros by the route the patch's predicate chose
+    /// ([`crate::comptime_patch::ComptimePatchStats`]).
     patch_hits: AtomicU64,
-    patch_fallbacks: AtomicU64,
+    patch_declined: AtomicU64,
+    patch_bugs: AtomicU64,
     stage_seq: AtomicU64,
     /// Each package a call was expanded in, with its crate name's results and its own
     /// verdicts on them: sorted by the package's address, which a slot keeps alive, so a
@@ -250,7 +257,8 @@ impl<'r> ProcMacros<'r> {
             native_pool: Arc::new(crate::native_bridge::NativeServerPool::new()),
             comptime_patch_enabled,
             patch_hits: AtomicU64::new(0),
-            patch_fallbacks: AtomicU64::new(0),
+            patch_declined: AtomicU64::new(0),
+            patch_bugs: AtomicU64::new(0),
             stage_seq: AtomicU64::new(0),
             slots: Mutex::new(Vec::new()),
             tables: Mutex::new(Vec::new()),
@@ -268,11 +276,12 @@ impl<'r> ProcMacros<'r> {
         self.comptime_patch_enabled
     }
 
-    /// Telemetry counters for comptime-patch hits and lossless fallbacks.
+    /// Calls of patched macros by the route the patch's predicate chose.
     pub fn comptime_patch_stats(&self) -> crate::comptime_patch::ComptimePatchStats {
         crate::comptime_patch::ComptimePatchStats {
             hits: self.patch_hits.load(Ordering::Relaxed),
-            fallbacks: self.patch_fallbacks.load(Ordering::Relaxed),
+            declined: self.patch_declined.load(Ordering::Relaxed),
+            bugs: self.patch_bugs.load(Ordering::Relaxed),
         }
     }
 
@@ -457,6 +466,43 @@ impl<'r> ProcMacros<'r> {
         self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(finding);
     }
 
+    /// The native route refused a call before the server ran: reported as the call's finding,
+    /// naming the macro crate, the macro and (in `why`) the route and what stopped it.
+    fn native_refused(&self, macro_crate: &MacroCrate, export: &Exported, base: ContentId, why: String) -> RunRefused {
+        let error = ExpandError {
+            krate: macro_crate.label.clone(),
+            name: export.name.clone(),
+            error: CallError::Failed(format!("native route: {why}")),
+        };
+        let refused = RunRefused { host: error.error.host_error(), call: Some(error.error.clone()) };
+        self.report(Finding::Call { base, error });
+        refused
+    }
+
+    /// A call of a patched macro, routed once by the patch's predicate and counted by route:
+    /// `Some`, the patch's expansion; `None`, declined (the real macro's call, which the
+    /// caller runs); `Err`, the patch accepted and failed: a bug, reported, the call failed,
+    /// the real macro never run after it.
+    fn patch_route<'a>(&self, macro_crate: &MacroCrate, kind: ProcKind, name: &str, call: &ProcCall<'_>, edition: Edition, alloc: Alloc<'a>) -> Result<Option<Produced<'a>>, RunRefused> {
+        match crate::comptime_patch::route(&macro_crate.label, kind, name, call, edition, alloc) {
+            Ok(crate::comptime_patch::Route::Patch(produced)) => {
+                self.patch_hits.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(produced))
+            }
+            Ok(crate::comptime_patch::Route::Real(_)) => {
+                self.patch_declined.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(bug) => {
+                self.patch_bugs.fetch_add(1, Ordering::Relaxed);
+                let error = CallError::Failed(bug.to_string());
+                let refused = RunRefused { host: error.host_error(), call: Some(error) };
+                self.report(Finding::PatchBug(bug));
+                Err(refused)
+            }
+        }
+    }
+
     /// Why `def`'s crate cannot run it, when that is why a call of it was refused: the same
     /// finding [`ProcMacros::run`] files for it (the crate unregistered, its module missing under
     /// the key asked or unreadable, no such export, a module that does not load), so the caller
@@ -517,14 +563,9 @@ impl<'r> ProcMacros<'r> {
                 // `bytemuck_derive`, `thiserror-impl`, `derive_more`, `strum_macros`, `paste`) in-process
                 // even when no `.dylib`/`.wasm` proc-macro module has been compiled!
                 if self.comptime_patch_enabled && crate::comptime_patch::has_patch(&macro_crate.label, kind, name) {
-                    match crate::comptime_patch::try_expand(&macro_crate.label, kind, name, call, edition, alloc) {
-                        crate::comptime_patch::PatchResult::Expanded(produced) => {
-                            self.patch_hits.fetch_add(1, Ordering::Relaxed);
-                            return Ok(produced);
-                        }
-                        crate::comptime_patch::PatchResult::Fallback => {
-                            self.patch_fallbacks.fetch_add(1, Ordering::Relaxed);
-                        }
+                    // Declined: the real macro's call, and it has no module (below).
+                    if let Some(produced) = self.patch_route(macro_crate, kind, name, call, edition, alloc)? {
+                        return Ok(produced);
                     }
                 }
                 if !macro_crate.reported.swap(true, Ordering::Relaxed) {
@@ -538,19 +579,14 @@ impl<'r> ProcMacros<'r> {
             self.report(Finding::NoSuchMacro { krate: macro_crate.label.clone(), name: name.to_owned(), kind });
             return Err(refused);
         };
-        // Default built-in comptime patch fast path: expand in-process in microseconds without
-        // touching the disk proc-macro answer store (never polluting the real proc-macro's
-        // `base_key`), falling back losslessly to the cached/native/Wasm proc macro on exotic
-        // attributes or hygiene-sensitive macro_rules! inputs.
+        // Default built-in comptime patch: the patch's predicate decides the call's one route
+        // before anything runs. Accepted: expanded in-process in microseconds without touching
+        // the disk proc-macro answer store (never the real proc macro's `base_key`). Declined:
+        // the real macro (its record, native or wasm module) runs it. Accepted and then failed:
+        // the call fails as a patch bug; the real macro is not run after it (rule 3).
         if self.comptime_patch_enabled && crate::comptime_patch::has_patch(&macro_crate.label, kind, &export.name) {
-            match crate::comptime_patch::try_expand(&macro_crate.label, kind, &export.name, call, edition, alloc) {
-                crate::comptime_patch::PatchResult::Expanded(produced) => {
-                    self.patch_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(produced);
-                }
-                crate::comptime_patch::PatchResult::Fallback => {
-                    self.patch_fallbacks.fetch_add(1, Ordering::Relaxed);
-                }
+            if let Some(produced) = self.patch_route(macro_crate, kind, &export.name, call, edition, alloc)? {
+                return Ok(produced);
             }
         }
         let parts = self.runtime.parts();
@@ -569,23 +605,29 @@ impl<'r> ProcMacros<'r> {
         };
         // Native zero-Wasm fast path (D175): expand directly via `NativeServerPool` on host `.dylib`/`.so`.
         if let Some(ref dylib) = module.native_dylib {
-            let listed_dir: Option<blaze_own::AString<'_>>;
+            let listed_dir: blaze_own::AString<'_>;
             let member_joined;
-            let raw_dir: Option<&Path> = match &package.files {
-                crate::sandbox::Files::Folder(dir) => Some(dir.as_path()),
+            let raw_dir: &Path = match &package.files {
+                crate::sandbox::Files::Folder(dir) => dir.as_path(),
                 crate::sandbox::Files::Member { workspace, root } => {
                     let seen = root.seen().to_string();
-                    let rel = seen.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
-                    let base = if workspace.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        workspace.as_path()
+                    // A member's root is seen under `/workspace`; any other is no place in the
+                    // workspace to run in (rule 3: refused, never the workspace root instead).
+                    let Some(rel) = seen.strip_prefix("/workspace") else {
+                        let why = format!("the package root `{seen}` is not under `/workspace`; the native proc-macro server has no directory to run `{}` in", export.name);
+                        return Err(self.native_refused(macro_crate, export, base, why));
                     };
+                    let rel = rel.trim_start_matches('/');
+                    // An empty workspace path would be the process's directory (ambient).
+                    if workspace.as_os_str().is_empty() {
+                        let why = format!("the workspace of the package root `{seen}` has an empty path; the native proc-macro server has no directory to run `{}` in", export.name);
+                        return Err(self.native_refused(macro_crate, export, base, why));
+                    }
                     if rel.is_empty() {
-                        Some(base)
+                        workspace.as_path()
                     } else {
-                        member_joined = base.join(rel);
-                        Some(member_joined.as_path())
+                        member_joined = workspace.join(rel);
+                        member_joined.as_path()
                     }
                 }
                 crate::sandbox::Files::Listed(listed) => {
@@ -600,66 +642,59 @@ impl<'r> ProcMacros<'r> {
                         let why = format!(
                             "package contains unpopulated git submodule `{sub}` at commit {hex}; native proc-macro materialization refuses unpopulated submodules"
                         );
-                        let expand_err = ExpandError {
-                            krate: macro_crate.label.as_str().to_owned(),
-                            name: export.name.as_str().to_owned(),
-                            error: CallError::Failed(why.as_str().to_owned()),
-                        };
-                        let refused = RunRefused { host: expand_err.error.host_error(), call: Some(CallError::Failed(why)) };
-                        self.report(Finding::Call { base, error: expand_err });
-                        return Err(refused);
+                        return Err(self.native_refused(macro_crate, export, base, why));
                     }
                     // Materialize all safe relative files from the fetched crate once by content
                     // digest so proc macros (`proc-macro-crate`, `i18n-embed-fl`, `jsonrpsee`,
                     // `rust-embed`, etc.) can read any package file under `$CARGO_MANIFEST_DIR`.
-                    let base = std::env::temp_dir().join("blaze-pm-manifests");
+                    let staging = std::env::temp_dir().join("blaze-pm-manifests");
                     let seq = self.stage_seq.fetch_add(1, Ordering::Relaxed);
-                    listed_dir = materialize_listed_in(&base, &package.files, seq, alloc);
-                    listed_dir.as_deref().map(Path::new)
+                    listed_dir = match materialize_listed_in(&staging, &package.files, seq, alloc) {
+                        Ok(dir) => dir,
+                        Err(why) => {
+                            let why = format!("the native proc-macro server has no package directory to run `{}` in: {why}", export.name);
+                            return Err(self.native_refused(macro_crate, export, base, why));
+                        }
+                    };
+                    Path::new(listed_dir.as_str())
                 }
             };
-            let real_dir: Option<String> = raw_dir.map(|dir| {
-                let canon = fs::canonicalize(dir);
-                let resolved = canon.as_deref().unwrap_or(dir);
-                resolved.to_string_lossy().into_owned()
-            });
-            let manifest_path = real_dir
-                .as_deref()
-                .map(|dir| Path::new(dir).join("Cargo.toml").to_string_lossy().into_owned());
+            // The package's directory as the server will see it: one that does not resolve is
+            // an error naming it (rule 3: never the unresolved path instead).
+            let real_dir: String = match fs::canonicalize(raw_dir) {
+                Ok(resolved) => resolved.to_string_lossy().into_owned(),
+                Err(error) => {
+                    let why = format!("the package directory `{}` of `{}` does not resolve: {error}", raw_dir.display(), export.name);
+                    return Err(self.native_refused(macro_crate, export, base, why));
+                }
+            };
+            let manifest_path = Path::new(&real_dir).join("Cargo.toml").to_string_lossy().into_owned();
             let mut orig_manifest_dir = None;
             let mut env_refs: Vec<(&str, &str)> = Vec::new();
             let mut had_dir = false;
             let mut had_path = false;
             for (k, v) in package.env.vars() {
-                if let Some(dir) = real_dir.as_deref() {
-                    if k == "CARGO_MANIFEST_DIR" {
-                        orig_manifest_dir = Some(v);
-                        env_refs.push((k, dir));
-                        had_dir = true;
-                        continue;
-                    }
-                    if k == "CARGO_MANIFEST_PATH"
-                        && let Some(mp) = manifest_path.as_deref()
-                    {
-                        env_refs.push((k, mp));
-                        had_path = true;
-                        continue;
-                    }
+                if k == "CARGO_MANIFEST_DIR" {
+                    orig_manifest_dir = Some(v);
+                    env_refs.push((k, real_dir.as_str()));
+                    had_dir = true;
+                    continue;
+                }
+                if k == "CARGO_MANIFEST_PATH" {
+                    env_refs.push((k, manifest_path.as_str()));
+                    had_path = true;
+                    continue;
                 }
                 env_refs.push((k, v));
             }
-            if let Some(dir) = real_dir.as_deref() {
-                if !had_dir {
-                    env_refs.push(("CARGO_MANIFEST_DIR", dir));
-                }
-                if !had_path
-                    && let Some(mp) = manifest_path.as_deref()
-                {
-                    env_refs.push(("CARGO_MANIFEST_PATH", mp));
-                }
+            if !had_dir {
+                env_refs.push(("CARGO_MANIFEST_DIR", real_dir.as_str()));
             }
-            let path_remap = real_dir.as_deref().zip(orig_manifest_dir);
-            match self.native_pool.expand_macro(dylib, &export.name, call, edition, &env_refs, real_dir.as_deref(), path_remap, alloc) {
+            if !had_path {
+                env_refs.push(("CARGO_MANIFEST_PATH", manifest_path.as_str()));
+            }
+            let path_remap = orig_manifest_dir.map(|orig| (real_dir.as_str(), orig));
+            match self.native_pool.expand_macro(dylib, &export.name, call, edition, &env_refs, Some(real_dir.as_str()), path_remap, alloc) {
                 Ok(produced) => {
                     let mut mark = parts.start();
                     let kept = slot.results.insert(self.store, base, &produced);
@@ -807,23 +842,28 @@ fn safe_rel_path(name: &str) -> bool {
 /// `base/<tree-hex>/`, keyed by a SHA-256 digest of the canonically sorted `(name, bytes)`
 /// list. Uses a unique staging directory + atomic rename + sibling `<tree-hex>.ready` marker
 /// so concurrent workers never observe a half-populated tree and reuse the directory across runs.
-fn materialize_listed_in<'a>(base: &Path, files: &crate::sandbox::Files, seq: u64, alloc: Alloc<'a>) -> Option<blaze_own::AString<'a>> {
+///
+/// Every listed file is written or the call is refused ([`Unmaterialized`], rule 3): a path
+/// that would leave the directory, an empty list, or a failed write never runs the macro on a
+/// partial tree or none. Submodules are refused by the caller before this runs.
+fn materialize_listed_in<'a>(base: &Path, files: &crate::sandbox::Files, seq: u64, alloc: Alloc<'a>) -> Result<blaze_own::AString<'a>, Unmaterialized> {
     use core::fmt::Write as _;
 
     let crate::sandbox::Files::Listed(files) = files else {
-        return None;
+        return Err(Unmaterialized::NotListed);
     };
     let mut entries: blaze_own::Vec<(&str, &[u8]), Alloc<'a>> = blaze_own::Vec::new_in(alloc);
     for (name, bytes) in files.iter() {
         if matches!(bytes, crate::sandbox::ListedBytes::Submodule(_)) {
             continue;
         }
-        if safe_rel_path(name) {
-            entries.push((name.as_str(), bytes.as_slice()));
+        if !safe_rel_path(name) {
+            return Err(Unmaterialized::UnsafePath { path: name.as_str().to_owned() });
         }
+        entries.push((name.as_str(), bytes.as_slice()));
     }
     if entries.is_empty() {
-        return None;
+        return Err(Unmaterialized::Empty);
     }
     entries.sort_by(|a, b| a.0.cmp(b.0));
 
@@ -855,47 +895,81 @@ fn materialize_listed_in<'a>(base: &Path, files: &crate::sandbox::Files, seq: u6
         let _ = write!(&mut stage_name, ".stage-{hex}-{pid}-{seq}");
         let stage = base.join(stage_name.as_str());
 
-        let mk_dir = |p: &Path| fs::create_dir_all(p);
-        let write_file = |p: &Path, b: &[u8]| fs::write(p, b);
-        let rename = |from: &Path, to: &Path| fs::rename(from, to);
-        let rm_dir = |p: &Path| {
-            let _ = fs::remove_dir_all(p);
+        let io = |step: &'static str, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            move |error: std::io::Error| Unmaterialized::Io { step, path, error }
         };
-
-        rm_dir(&stage);
-        if mk_dir(&stage).is_err() {
-            return None;
+        // A stage left by an earlier run of this same pid and seq: absent is the usual case.
+        match fs::remove_dir_all(&stage) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("clear the stage", &stage)(error)),
         }
-        for &(rel, bytes) in entries.iter() {
-            let dest = stage.join(rel);
-            let ok = dest.parent().is_none_or(|p| mk_dir(p).is_ok()) && write_file(&dest, bytes).is_ok();
-            if !ok {
-                rm_dir(&stage);
-                return None;
+        let staged = (|| -> Result<(), Unmaterialized> {
+            fs::create_dir_all(&stage).map_err(io("create the stage", &stage))?;
+            for &(rel, bytes) in entries.iter() {
+                let dest = stage.join(rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(io("create a directory", parent))?;
+                }
+                fs::write(&dest, bytes).map_err(io("write a file", &dest))?;
             }
+            Ok(())
+        })();
+        if let Err(error) = staged {
+            // The stage is this call's own scratch; the error above is the one reported.
+            let _ = fs::remove_dir_all(&stage);
+            return Err(error);
         }
-        if rename(&stage, &dir).is_err() {
-            rm_dir(&stage);
+        if let Err(error) = fs::rename(&stage, &dir) {
+            let _ = fs::remove_dir_all(&stage);
+            // Another worker published the same digest first: its tree is this one.
             if !dir.is_dir() {
-                return None;
+                return Err(io("publish the tree", &dir)(error));
             }
         }
         let mut ready_tmp_name = blaze_own::AString::new_in(alloc);
         let _ = write!(&mut ready_tmp_name, ".ready-{hex}-{pid}-{seq}");
         let ready_tmp = base.join(ready_tmp_name.as_str());
-        if write_file(&ready_tmp, b"1").is_ok() {
-            let _ = rename(&ready_tmp, &ready);
-        }
+        fs::write(&ready_tmp, b"1").map_err(io("write the ready marker", &ready_tmp))?;
+        fs::rename(&ready_tmp, &ready).map_err(io("publish the ready marker", &ready))?;
     }
 
     let mut out = blaze_own::AString::new_in(alloc);
-    out.push_str(dir.to_str()?);
-    Some(out)
+    out.push_str(dir.to_str().ok_or_else(|| Unmaterialized::NotUtf8 { path: dir.to_string_lossy().into_owned() })?);
+    Ok(out)
+}
+
+/// Why a listed package's files could not be written for the native proc-macro server.
+#[derive(Debug)]
+enum Unmaterialized {
+    /// The package's files are not a list (a folder or a member is used in place).
+    NotListed,
+    /// A listed path would leave the package's directory.
+    UnsafePath { path: String },
+    /// The list holds no file.
+    Empty,
+    /// A step of writing the tree failed.
+    Io { step: &'static str, path: String, error: std::io::Error },
+    /// The tree's directory is not UTF-8, so no environment variable can name it.
+    NotUtf8 { path: String },
+}
+
+impl std::fmt::Display for Unmaterialized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unmaterialized::NotListed => write!(f, "the package's files are not a list"),
+            Unmaterialized::UnsafePath { path } => write!(f, "the listed path `{path}` would leave the package's directory"),
+            Unmaterialized::Empty => write!(f, "the package lists no file"),
+            Unmaterialized::Io { step, path, error } => write!(f, "could not {step} `{path}`: {error}"),
+            Unmaterialized::NotUtf8 { path } => write!(f, "the package's directory `{path}` is not UTF-8"),
+        }
+    }
 }
 
 #[cfg(test)]
 mod listed_dir_tests {
-    use super::{Arc, Path, fs, materialize_listed_in, safe_rel_path};
+    use super::{Arc, Path, Unmaterialized, fs, materialize_listed_in, safe_rel_path};
     use crate::sandbox::{Files, ListedBytes};
 
     fn listed<const N: usize>(items: [(&str, &'static [u8]); N]) -> Files {
@@ -940,16 +1014,26 @@ mod listed_dir_tests {
             ("i18n.toml", b"fallback_language = \"fr\"\n".as_slice()),
         ]);
 
-        let dir1_s = materialize_listed_in(root, &files_a, 0, alloc).expect("materializes safe files");
+        // A listed path that would leave the directory refuses the whole tree (never a partial
+        // tree with that file quietly left out), and writes nothing outside it.
+        let escaped = materialize_listed_in(root, &files_a, 0, alloc);
+        assert!(matches!(&escaped, Err(Unmaterialized::UnsafePath { path }) if path == "../escape.txt"), "{escaped:?}");
+        assert!(!root.join("escape.txt").exists(), "traversal path must not escape");
+
+        let dir1_s = materialize_listed_in(root, &files_a_reordered, 0, alloc).expect("materializes safe files");
         let dir1 = Path::new(dir1_s.as_str());
         assert_eq!(fs::read(dir1.join("Cargo.toml")).unwrap(), b"[package]\nname = \"age\"\n");
         assert_eq!(fs::read(dir1.join("i18n.toml")).unwrap(), b"fallback_language = \"en-US\"\n[fluent]\nassets_dir = \"i18n\"\n");
         assert_eq!(fs::read(dir1.join("i18n/en-US/age.ftl")).unwrap(), b"err-decryption = Decryption failed\n");
-        assert!(!root.join("escape.txt").exists(), "traversal path must not escape");
         assert!(!dir1.join(".ready").exists(), "marker must live outside the package dir");
 
-        // Reordered identical safe files reuse the exact same content-addressed directory.
-        let dir2_s = materialize_listed_in(root, &files_a_reordered, 1, alloc).expect("reuses tree");
+        // Reordered identical files reuse the exact same content-addressed directory.
+        let files_a_sorted = listed([
+            ("Cargo.toml", b"[package]\nname = \"age\"\n".as_slice()),
+            ("i18n.toml", b"fallback_language = \"en-US\"\n[fluent]\nassets_dir = \"i18n\"\n".as_slice()),
+            ("i18n/en-US/age.ftl", b"err-decryption = Decryption failed\n".as_slice()),
+        ]);
+        let dir2_s = materialize_listed_in(root, &files_a_sorted, 1, alloc).expect("reuses tree");
         assert_eq!(dir1_s.as_str(), dir2_s.as_str());
 
         // Simulating a race where another worker published `dir` before writing `.ready`:
@@ -963,7 +1047,7 @@ mod listed_dir_tests {
         let ready = root.join(ready_name.as_str());
         assert!(ready.is_file(), "ready marker must be created");
         let _ = fs::remove_file(&ready);
-        let dir_race_s = materialize_listed_in(root, &files_a, 2, alloc).expect("handles existing dir race");
+        let dir_race_s = materialize_listed_in(root, &files_a_sorted, 2, alloc).expect("handles existing dir race");
         assert_eq!(dir1_s.as_str(), dir_race_s.as_str());
         assert!(ready.is_file(), "ready marker must be restored");
 
@@ -971,9 +1055,14 @@ mod listed_dir_tests {
         let dir3_s = materialize_listed_in(root, &files_b, 3, alloc).expect("distinct tree");
         assert_ne!(dir1_s.as_str(), dir3_s.as_str());
 
-        // Empty or all-unsafe file lists return None.
-        assert!(materialize_listed_in(root, &listed([]), 4, alloc).is_none());
-        assert!(materialize_listed_in(root, &listed([("../bad", b"x".as_slice()), ("/bad", b"y".as_slice())]), 5, alloc).is_none());
+        // An empty list, or one with an unsafe path, is a named refusal.
+        assert!(matches!(materialize_listed_in(root, &listed([]), 4, alloc), Err(Unmaterialized::Empty)));
+        assert!(matches!(
+            materialize_listed_in(root, &listed([("/bad", b"y".as_slice())]), 5, alloc),
+            Err(Unmaterialized::UnsafePath { .. })
+        ));
+        // A folder is not materialized (it is used in place).
+        assert!(matches!(materialize_listed_in(root, &Files::Folder(root.to_path_buf()), 6, alloc), Err(Unmaterialized::NotListed)));
 
         let _ = fs::remove_dir_all(root);
     }

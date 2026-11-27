@@ -993,10 +993,11 @@ fn a_missing_module_is_one_finding_per_crate() {
 }
 
 /// Default built-in comptime patch library: `serde_derive` expands `Serialize` and `Deserialize`
-/// in-process by default even with NO compiled proc-macro module, falls back cleanly on exotic
-/// attributes, and can be disabled via `set_comptime_patch(false)`.
+/// in-process by default even with NO compiled proc-macro module; an input its predicate
+/// declines is the real macro's alone (counted as declined, never a patch attempt), and the
+/// patch can be disabled via `set_comptime_patch(false)`.
 #[test]
-fn comptime_patch_expands_serde_by_default_without_module_and_tracks_fallbacks() {
+fn comptime_patch_expands_serde_by_default_without_module_and_counts_declined() {
     let runtime = Runtime::new(blaze_own::testing::heap()).expect("the runtime");
     let store_dir = folder("comptime-patch-serde");
     let records = records_at(&store_dir);
@@ -1053,13 +1054,19 @@ fn comptime_patch_expands_serde_by_default_without_module_and_tracks_fallbacks()
     let de_out = procs.run(&de_def, &call, EDITION, &pkg, Alloc::global()).expect("Deserialize expands at comptime");
     assert!(!de_out.tokens.is_empty());
     assert_eq!(procs.comptime_patch_stats().hits, 2);
-    assert_eq!(procs.comptime_patch_stats().fallbacks, 0);
+    assert_eq!(procs.comptime_patch_stats().declined, 0);
 
-    // Exotic `#[serde(tag = "type")]` cleanly falls back (and since module is missing, refuses).
+    // Exotic `#[serde(tag = "type")]` is declined by the predicate: the real macro's call,
+    // which has no module here, so it is refused as a missing module (not a patch bug).
     let exotic = lex("#[serde(tag = \"type\")] pub enum Msg { A { x: u32 } }", EDITION, Alloc::global()).unwrap();
     let exotic_call = ProcCall { kind: ProcKind::Derive, input: &exotic, attr_args: None, file: Ok(CALL_FILE_SHOWN) };
     assert!(procs.run(&ser_def, &exotic_call, EDITION, &pkg, Alloc::global()).is_err());
-    assert_eq!(procs.comptime_patch_stats().fallbacks, 1);
+    assert_eq!(procs.comptime_patch_stats().declined, 1);
+    assert_eq!(procs.comptime_patch_stats().bugs, 0);
+    assert!(
+        procs.take_findings().iter().any(|f| matches!(f, crate::hook::Finding::MissingModule { .. })),
+        "the declined call went to the real macro's route"
+    );
 
     // Disabling comptime patch restores normal MissingModule refusal.
     procs.set_comptime_patch(false);
