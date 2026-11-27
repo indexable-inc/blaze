@@ -97,6 +97,7 @@ coordinator.
 | `#[blaze::sans_io]`, `#![blaze::capabilities]` | 262 (+92 lint levels), 0 / 294, 24 | std.md; blaze-lints (deleted) | A | **violation passes** | the module default of the row without `io`: `#![blaze::expect(..)]` on the module; fix: rewrite the mark | L |
 | `#[blaze::renders_positions]` | 43 (+8 levels) / 52 | rule 71; blaze-lints (deleted) | A | catch-all | an effect word `positions`; fix: rename | L |
 | `#[blaze::linear]`, `consumes`, `holds` | 17, 32, 2 / 182, 60, 11 | linear.md; hir-ty-linear | A | catch-all | as it was for `linear`, `consumes` (explicit end points); `holds` derived from a `PhantomData<T>` field by reflection (fix: add the field, 2 sites) | K |
+| `#[blaze::must_handle]` | blaze-cas error enums / 0 | errors-must-be-handled.md | A | inert; the token lint `blaze::discarded_error` and its ratchet hold it | a typed rule (blaze-typeck `MUST_HANDLE` bit), then linear.md's drop check with a variant test and any move consuming the value | K |
 | `#[blaze::drop(early/scoped)]`, `#![blaze::early_drop]` | 0, 0 / 40, 20 | early-drop.md; hir-ty-mir early_drop, hir-ty-pure drop_effects | B | catch-all | "frees only memory" derived from the `Drop` impl's effect row; the attribute only for `scoped` and `trusted` | K, B |
 | `#![blaze::handles]`, `norefcount` | 0 / 24, 12 | edition.md change 1; hir-ty-mir handles.rs | B | lang item refused | as it was (a `Handle` trait is a library) | K |
 | `#[blaze::sealed]` | 0 / 49 | sealed-orphan.md; hir-ty-coherence | A | catch-all | as it was | S |
