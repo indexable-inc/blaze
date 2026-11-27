@@ -137,6 +137,9 @@ pub struct Fx {
     /// `#[rustc_legacy_const_generics(..)]` of a fn ([`Fx::legacy_const_generics`]): its
     /// argument positions; a fn not named here has none.
     legacy: Vec<(ItemKey, Vec<u32>)>,
+    /// The members (a struct's field, an inherent impl's fn) the checked body may not name
+    /// ([`Fx::hide_member`]), what `member_visible` answers `false` for; every other is visible.
+    hidden_members: Vec<(ItemKey, Name)>,
 }
 
 /// The shape an impl's self type is bucketed by; `None` for a blanket impl.
@@ -209,7 +212,14 @@ impl Fx {
             assoc_generics: Vec::new(),
             attrs: Vec::new(),
             legacy: Vec::new(),
+            hidden_members: Vec::new(),
         }
+    }
+
+    /// Makes the member `name` of `container` (a struct's field, an inherent impl's fn)
+    /// private to a module the checked body is not in: `member_visible` answers `false`.
+    pub fn hide_member(&mut self, container: ItemKey, name: &str) {
+        self.hidden_members.push((container, Name::of(name)));
     }
 
     /// Gives fn `f` `#[rustc_legacy_const_generics(at..)]`: its own const parameters may be
@@ -1062,6 +1072,11 @@ impl World for Fx {
         Ok(None)
     }
 
+    /// Visible unless [`Fx::hide_member`] hid it.
+    fn member_visible(&self, _: Seal, container: ItemKey, name: Name) -> Fetch<bool> {
+        Ok(!self.hidden_members.contains(&(container, name)))
+    }
+
     fn opaque_hidden(&self, _: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
         Ok(self.hidden.iter().find(|r| r.0 == item).map(|r| Hidden { ty: r.1, types: self.t.view() }))
     }
@@ -1571,6 +1586,15 @@ impl Bb {
     /// `break` targeting `target`.
     pub fn break_(&mut self, target: ExprId) -> ExprId {
         self.e(Expr::Break { value: None, target })
+    }
+
+    /// `offset_of!(ty, fields[0].fields[1]..)`.
+    pub fn offset_of(&mut self, ty: PTy, fields: &[&str]) -> ExprId {
+        let start = self.segments.len() as u32;
+        for s in fields {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        self.e(Expr::OffsetOf { ty, fields: List { start, len: fields.len() as u32 } })
     }
 
     /// `const { stmts; tail }`.

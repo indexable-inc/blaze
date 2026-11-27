@@ -75,6 +75,11 @@ pub enum DiagCode {
     PrivateMethod,
     /// E0609: no field on type.
     NoField,
+    /// E0616: a field the body may not name ([`World::member_visible`]; the Reference,
+    /// "Visibility and privacy"), named by `offset_of!` (rules/field.rs `expr_offset_of`).
+    ///
+    /// [`World::member_visible`]: crate::world::World::member_visible
+    PrivateField,
     /// E0610: a primitive type has no fields.
     PrimitiveField,
     /// E0560: a struct has no field so named.
@@ -231,6 +236,7 @@ impl DiagCode {
             DiagCode::AmbiguousMethod => "E0034",
             DiagCode::PrivateMethod => "E0624",
             DiagCode::NoField => "E0609",
+            DiagCode::PrivateField => "E0616",
             DiagCode::PrimitiveField => "E0610",
             DiagCode::NoSuchFieldInit => "E0560",
             DiagCode::MissingFields => "E0063",
