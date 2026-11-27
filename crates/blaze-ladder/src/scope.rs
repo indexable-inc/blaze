@@ -171,6 +171,8 @@ impl Front2Refusal {
             | Front2Refusal::Static { .. }
             | Front2Refusal::NoHead { .. }
             | Front2Refusal::Attrs { .. }
+            // The item's own `#[linkage]` attribute, refused by name: its text.
+            | Front2Refusal::Linkage { .. }
             | Front2Refusal::Unplaced { .. }
             | Front2Refusal::Abi { .. }
             | Front2Refusal::Literal { .. }
@@ -222,6 +224,11 @@ impl CheckFail {
     pub fn scope(&self) -> Scope {
         match self {
             CheckFail::Tables { .. } | CheckFail::ReadsDiffer { .. } => Scope::Suite,
+            // The engine's own round scratch (1 GiB reserved, `Store::round_scratch`) could not
+            // be reserved or committed: the machine's address space or memory, which no test's
+            // code causes and every later check shares; as one test's NOT RUN it would hide that
+            // the run cannot check at all.
+            CheckFail::Frame { .. } => Scope::Suite,
             // Each was `matches!`'s `false`.
             CheckFail::Gap { .. }
             | CheckFail::NothingToFill { .. }
