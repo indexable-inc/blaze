@@ -24,13 +24,16 @@ pub struct Prepares<'d> {
     declares: Mutex<HashMap<ItemKey, bool, Alloc<'d>>>,
 }
 
-/// One definition as an expansion takes it: compiled once, or as written (its rules do not
-/// compile, so each call reports the error as an unprepared expansion does; or a builtin or a
-/// proc macro, which has nothing to compile).
+/// One definition as an expansion takes it: compiled once, as written (a builtin or a proc
+/// macro, which has nothing to compile; [`Prepares`] never keeps one), or failed to compile.
 #[derive(Clone, Copy)]
 pub enum Kept<'d> {
     Prepared(&'d Prepared<'d>),
     Written(&'d MacroDefinition<'d>),
+    /// Its rules do not compile: the error [`prepare`] gave, kept once by the definition's key.
+    /// Every call of it answers this error (what an unprepared [`expand`] gives first), never a
+    /// compile tried again at each call.
+    Failed { def: &'d MacroDefinition<'d>, error: ExpandError },
 }
 
 impl<'d> Kept<'d> {
@@ -38,16 +41,17 @@ impl<'d> Kept<'d> {
     pub fn def(self) -> &'d MacroDefinition<'d> {
         match self {
             Kept::Prepared(prepared) => prepared.def(),
-            Kept::Written(def) => def,
+            Kept::Written(def) | Kept::Failed { def, .. } => def,
         }
     }
 
-    /// `call` of this definition expanded: [`expand_prepared`] when it is compiled, else
-    /// [`expand`] (which prepares it for this call only).
+    /// `call` of this definition expanded: [`expand_prepared`] when it is compiled, [`expand`]
+    /// of one as written, and the kept compile error of one that failed.
     pub fn expand<'a>(self, call: &Call<'_>, cx: &impl ExpandCx, alloc: Alloc<'a>) -> Result<Expanded<'a>, ExpandError> {
         match self {
             Kept::Prepared(prepared) => expand_prepared(prepared, call, cx, alloc),
             Kept::Written(def) => expand(def, call, cx, alloc),
+            Kept::Failed { error, .. } => Err(error),
         }
     }
 }
@@ -102,13 +106,13 @@ impl<'d> Prepares<'d> {
         self.held().get(&item).copied()
     }
 
-    /// `def` prepared and kept under `item`; the one kept first when another thread kept it
-    /// meanwhile.
+    /// `def` prepared and kept under `item` (a compile error kept as [`Kept::Failed`]); the one
+    /// kept first when another thread kept it meanwhile.
     pub fn keep(&self, item: ItemKey, def: MacroDefinition<'d>) -> Kept<'d> {
         let def: &'d MacroDefinition<'d> = self.alloc.alloc_val(def);
         let kept = match prepare(def) {
             Ok(prepared) => Kept::Prepared(self.alloc.alloc_val(prepared)),
-            Err(_) => Kept::Written(def),
+            Err(error) => Kept::Failed { def, error },
         };
         *self.held().entry(item).or_insert(kept)
     }

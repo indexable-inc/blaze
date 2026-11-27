@@ -1665,6 +1665,11 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
 fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, edition: Edition, i: &crate::task::ImplSrc<'x>, alloc: Alloc<'_>) -> Result<ImplOut<'n>, ItemsRecordError> {
     let h = match blaze_file_items::impl_header(i.header, edition, alloc) {
         Ok(h) => h,
+        // Not a quiet default: the row is marked unread (`HEADER_UNREAD`, unfiled as
+        // `NotFiled::HeaderUnread`), and every reader refuses to file it from the row by that
+        // mark (blaze-ladder front2/buckets.rs `file_row`: `RowMiss::HeaderUnread`; blaze-flow-lower
+        // `ProjectionUnbound::ImplHeaderUnread`), reading the header text again where the parse
+        // error is named. The record keeps no error text: the header's text is its input.
         Err(_) => {
             return Ok(ImplOut {
                 key: i.key,
