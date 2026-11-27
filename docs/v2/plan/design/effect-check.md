@@ -2,7 +2,7 @@
 status: plan
 summary: The effect check on the item layer. A fifth effect word, `state`, is decided by one primitive (a shared pointer made mutable: `UnsafeCell::get`'s body), plus mutable or interior-mutable statics, thread-locals and integer-made pointers. A reach walk over blaze-body records which parameter's memory each mutation lands in. Summaries are computed bottom-up over the call graph's strongly connected components and keyed per instance (`EffectSummary`, tag 29). `pure` is the row `panic, alloc, diverge`. Three checks: a declared `expect(..)` is exact, the legacy marks are bounds, and a closure passed to a `#[blaze::pure] F` parameter is checked at the call. This is what replaces bstd Memo's `Immutable`.
 date: 2026-11-27
-unbuilt: crates/blaze-effects (written, not compiled), the `blaze check` hook (crates/blaze-ladder/src/front2/check.rs), the `EffectFacts` adapter over the checked record
+unbuilt: crates/blaze-effects (written, not compiled), FnHead::effects and head record 47 (written, not compiled), the `blaze check` hook (crates/blaze-ladder/src/front2/check.rs), the `BodyFacts` and `EffectFacts` adapters over the checked record, the in-signature grammar (needs blaze-solve FnPtrHeader widened), the type-parameter attribute column
 ---
 # The effect check
 
@@ -102,12 +102,118 @@ is never read as pure. One `EffectSummary` record is kept per instance (blaze-ke
 grain Instance, inputs `PerBody`): the body's result digest, plus the callees' summary keys in
 `beyond` (rule 21). `Answer` is blaze-query's shape (D225) minus the absent channel.
 
+## What reaches the head (written 2026-11-27, not compiled)
+
+- blaze-ty `FnHeader`: bits 0..8 ABI, 8 unsafe, 9 variadic, 10 "a row is declared", 11..16 the
+  five words, 16..32 bound vars. Const asserts keep the fields disjoint and covering. Before
+  this, `with_effects` cleared bits 10..15 but wrote 11..16, so it left bit 15 set, and
+  `declared_effects` read 4 bits, so it lost `state`. Keys: every key starts with the tool's code
+  identity, so no record of the old layout is read. No caller outside blaze-ty's tests set those
+  bits, so no value changes meaning.
+- blaze-effects `marks.rs`: `MarksReader` turns a fn item's attributes into an `ItemRow`
+  (`Unmarked`, `Declared(Exact | Bound)`, or `Malformed(MarkError)`). A wrong form is an error
+  kept on the head, never read as unmarked: `expect` without a list, an unknown word, `pure`
+  inside `expect(..)`, a repeated word, two `expect`s, a bound mark with arguments, or `expect`
+  next to a bound.
+- front2 `FnHead::effects` is read in heads.rs's attribute loop beside `cost`. The head record
+  (`K_FN`, VERSION 47) stores it as two bytes after the cost contract. Decoding refuses bytes it
+  never writes, and `same` compares the field. Heads that carry no text of their own are
+  `Unmarked`; `inline for` copies the original's row.
+- These rows are recorded and read by no stage. blaze-surface `tool_attrs.rs` keeps `pure`,
+  `expect`, `noalloc`, `nopanic`, `nonblocking` and `effects` `Unchecked`, so the commands' note
+  counts them as unchecked. They become `Checked(Effects)` in the same commit as the hook.
+
+## In-signature spelling (specified, not built)
+
+```text
+FnSig     := 'fn' Name Generics? '(' Params ')' ('->' Type)? EffectRow? WhereClause? FnClauses? (Block | ';')
+FnSugar   := ('Fn' | 'FnMut' | 'FnOnce') '(' Types ')' ('->' Type)? EffectRow?     // a bound's path segment
+FnPtrTy   := ForLifetimes? 'unsafe'? ('extern' Abi?)? 'fn' '(' Params ')' ('->' Type)? EffectRow?
+EffectRow := 'pure' | 'expect' '(' (Word (',' Word)* ','?)? ')'
+Word      := 'panic' | 'alloc' | 'block' | 'diverge' | 'state'
+```
+
+- `pure` and `expect` are contextual keywords, accepted only where the token's extensions field
+  has `Extensions::EFFECTS`. That bit is new (edition `Extensions`, the fourth bit, which is
+  still free in the token word) and is set by `#![blaze::effects]` in blaze-file-items, the way
+  `&uniq` and records are set. Without the bit, the tokens after `-> R` are what rustc reads, so
+  no program the pinned nightly accepts changes: in every position above, rustc allows only
+  `where`, `{`, `;`, `,`, `>`, `+`, `=` or `)` after the type.
+- One ambiguity: `-> R pure` where `R` ends in a path. `pure` cannot continue a type path
+  without `::`, so the parser closes the type first. `dyn Fn() -> R pure + Send` binds `pure` to
+  the `Fn` segment.
+- **WHY IT IS NOT BUILT: THE CHECK PATH'S FN-POINTER TYPE IS blaze-solve `FnPtrHeader`
+  (term.rs:362), ONE BYTE THAT IS ALREADY FULL (6 ABI, variadic, unsafe).** Holding a row in
+  `fn() pure` and `dyn Fn() pure` means widening it to 16 bits, plus the solve and typeck relate
+  rule (a fn pointer of row `a` coerces to row `b` iff `a ⊆ b`; `dyn` the same), the portable
+  type encoding, and every head record that holds a type. That is a type change that crosses
+  crates, one batch on its own. If only the parse were built, the row would be read and then
+  dropped, which is a quiet ignore (rule 3). So the grammar waits for that batch. The attribute
+  forms are the whole surface until then.
+- `#[blaze::pure] F` on a type parameter, specified: blaze-lower drops a type parameter's
+  attributes (machine.rs `TYPE_PARAM` produces `GenericParam::Type { name, bounds, default }`).
+  The form gets an `effects: ItemRow` column read through the same `MarksReader`, then a
+  `FnHead::param_rows` list (parameter index to row), stored in the head record after
+  `effects`. That list is what `check_bound_args`'s `EffectFacts::bound` answers from.
+
+## The hook: route and cost (chosen, not built)
+
+- **(a) An adapter over the flow IR: not possible as it stands.** blaze-flow's `Value` has only
+  Use, Borrow and Aggregate. `Operand::Const` carries no value. `StmtKind::Call` has no callee.
+  There are no casts and no asserts. So there are no callees, no statics and no int-to-pointer
+  casts, which are three of the five words. Adding them would widen the borrow check's IR, which
+  every body of every crate pays for on the hot path.
+- **(b) Lower an opted-in body to blaze-body: chosen.** `blaze_body_lower::keep(view, done,
+  facts, alloc)` is already the run path's lowering. Its caller is meant to be front2
+  borrows.rs `borrows_of`, after `gather_facts_planted` (task.rs `keep_checked`). Cost: zero
+  for a crate without `#![blaze::effects]`. For an opted-in body: one more lowering, linear in
+  the body's size and on the order of the flow lowering it sits beside, plus `scan`'s
+  flow-insensitive pass and a fixpoint over its SCC.
+- Pieces, in order:
+  1. A `BodyFacts` adapter over front2 `Records`: literal values from `Body.lowered`,
+     discriminants, `trait_item`, deref/index/fn-trait lang fns, closure kinds. task.rs
+     `FrontEndKeepFacts` is the model; this adapter is its check-path twin and the two merge
+     into one (rule 30).
+  2. An `EffectFacts` adapter over the same records and the heads' `effects` and `param_rows`.
+  3. `EffectSummary` records demanded as `Need`s through the engine (blaze-keyed tag 29).
+  4. A finding `error[effects]` located at the item's name, whose notes are `chain`'s witness
+     down to the primitive.
+  5. One `effects` stage in blaze-cli work.rs `CHECK_STAGES`, keyed by the crate's opt-in, so a
+     crate without it is not "NOT checked: effects".
+
 ## Proof it ran
 
 The hook in front2/check.rs runs the check after a body checks, on an item of a crate with
 `#![blaze::effects]`. It writes the verdict per item into the check record's findings:
 `effects: checked <n> items, <k> refused`. `blaze check`'s report prints that line under the
-crate. A crate without the opt-in prints `effects: off`, never a pass.
+crate. A crate without the opt-in prints `effects: off`, never a pass. Until the hook lands,
+the opt-in attribute itself stays `Unchecked` and is counted in the unchecked-attributes note.
+
+Source-text tests the hook lands with (the scan-level forms are already in blaze-effects
+tests.rs). The removal named for each is what flips it:
+
+1. `#[blaze::pure] fn f(c: &Cell<u8>) { c.set(1) }` is refused with the chain `f → Cell::set →
+   UnsafeCell::get`. Removing `c.set(1)` makes it pass.
+2. The same write two calls down (`f → g → h`) is refused, and the chain names all three.
+   Removing `h`'s write makes it pass.
+3. `#[blaze::pure] fn f() -> u32 { N.load(Relaxed) }` with `static N: AtomicU32` is refused as
+   `state`. Removing the load makes it pass.
+4. `memo.get_or_compute(k, || { c.set(1); v })` against `#[blaze::pure] F` is refused at the
+   call. Removing the capture of `c` makes it pass.
+5. `#[blaze::expect(alloc)] fn f() {}` is refused as stale. Adding `Vec::new_in(a).push(1)` to
+   the body makes it pass. Removing `alloc` from the list then refuses it as missing.
+6. `#[blaze::pure] fn f(n: u64) -> u64 { if n == 0 { 0 } else { f(n - 1) } }` passes: the
+   recursion adds only `diverge`, which `pure` allows. Adding `#[blaze::nopanic]`, plus a
+   `panic!()` in the body, makes it refused.
+
+## blaze-int, opted in (predicted, not run)
+
+All 17 marks are in time.rs, all `const fn` arithmetic on `Nanos(u64)` and `Deadline`. The
+prediction is that all 17 pass. Their words are `panic` (`Duration::from_nanos`'s and
+`checked_*`'s overflow paths) and `diverge` at most, with no `state` and no `block`. The only
+way one is refused is `Unseen`: the driver's intrinsic table lacks `mul_with_overflow` or
+`saturating_add`/`saturating_sub`, or a `core` body (`Duration::from_nanos`, `checked_mul`) did
+not lower. That would be a bug in the table, not in the crate.
 
 ## Migration
 

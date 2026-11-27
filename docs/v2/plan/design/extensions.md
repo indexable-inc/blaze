@@ -198,7 +198,10 @@ item, in a `Fn*` bound, a fn pointer or a `dyn Fn` type. `pure`, `noalloc`, `nop
 `nonblocking` are read as bounds on that row, `expect(..)` as the exact row; `pure` moves from
 DERIVE to KEEP below. The effect summary is computed by crates/blaze-effects (written, not
 compiled, not yet called by `blaze check`): until a crate opts in with `#![blaze::effects]` the
-marks stay inert, and nothing below says they are enforced.
+marks stay inert, and nothing below says they are enforced. Written 2026-11-27, not compiled:
+a fn item's attribute forms reach its head as `FnHead::effects` (head record 47). The
+in-signature form and `#[blaze::pure] F` are specified in effect-check.md and not built.
+blaze-int carries `#![blaze::effects]`, but it is still `Unchecked`.
 
 The owner, 2026-11-16: on bstd an effect is a value you are handed (an allocator, `Io` or a
 narrower capability, `&Cx` for a wait), and under the blaze edition Rust's `std` has no name
