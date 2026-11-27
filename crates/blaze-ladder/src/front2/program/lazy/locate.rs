@@ -671,31 +671,49 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 None => LowerTarget::Free(lib),
             };
             let member_row = member.map(|(container, mk, mkind)| (mk, MemberRow { container, kind: mkind, name }));
-            let chain_of = |within: u32| -> Option<Chain> {
-                let keys = walked.chain_to(within, alloc).ok()?.ok()?;
+            // The chain of bodies down to the encloser `within`: `Ok(None)` when an encloser on
+            // it has no key of its own (`Unkeyed`: a block module's container, or one after a
+            // statement macro call, whose locals are reached by their own route below); a
+            // walk that could not read the line is the walk's refusal, never "not indexed".
+            let chain_of = |within: u32| -> Result<Option<Chain>, LazyRefusal> {
+                let keys = match walked.chain_to(within, alloc) {
+                    Ok(Ok(keys)) => keys,
+                    Ok(Err(_unkeyed)) => return Ok(None),
+                    Err(r) => {
+                        return Err(LazyRefusal::Head { item: self.refused_shown(checker_of(lib)), why: format!("the chain to an item declared in its body did not read: {r}").into_boxed_str() });
+                    }
+                };
                 let mut c: Chain = Vec::new_in(Global);
                 c.push(first);
                 c.extend(keys.iter().skip(1).map(|&k| LowerTarget::Free(k)));
-                Some(c)
+                Ok(Some(c))
             };
             for l in walked.locals.iter() {
                 match l.key {
                     Ok(k) => {
                         let ck = checker_of(k);
                         if !by_key.contains_key(&ck)
-                            && let Some(chain) = chain_of(l.within)
+                            && let Some(chain) = chain_of(l.within)?
                         {
                             by_key.insert(ck, LocalEntry { member: member_row, chain });
                         }
                     }
                     Err(Unkeyed::AfterCall) => {
-                        if let Some(chain) = chain_of(l.within)
+                        if let Some(chain) = chain_of(l.within)?
                             && !after_call.iter().any(|e| e.chain == chain)
                         {
                             after_call.push(LocalEntry { member: member_row, chain });
                         }
                     }
-                    Err(_) => {}
+                    // Declared in a module, impl or trait written in a block: its key is the
+                    // names library's block module's item, located as a module item is, never
+                    // through a body's local index.
+                    Err(Unkeyed::InContainer) => {}
+                    // The walk was given this top's library key (`Top::library` above), so no
+                    // local of it is unkeyed for want of one.
+                    Err(Unkeyed::NoLibrary) => {
+                        return Err(LazyRefusal::Head { item: self.refused_shown(checker_of(lib)), why: Box::from("an item declared in its body was walked without its library key, which the walk was given") });
+                    }
                 }
             }
         }
