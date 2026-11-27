@@ -201,24 +201,30 @@ enum Part {
     Arg(usize, usize),
 }
 
+/// The `map_err` of a view read of `expr`'s lowering that failed, naming `what`. A generic fn,
+/// not a closure: the view's reads fail with two error types (`BadRow`, `TextAt`), and a
+/// closure's parameter would take the first one's.
+fn unread_at<E>(expr: ExprId, what: &'static str) -> impl FnOnce(E) -> TemplateUnread {
+    move |_| TemplateUnread { expr, what }
+}
+
 /// `Ok(None)`: the text is one the module doc refuses (the builder names it); `Err`: a row of
 /// the lowering the view does not hold.
 fn template(view: &View<'_>, id: ExprId) -> Result<Option<Template>, TemplateUnread> {
-    let unread = |what: &'static str| move |_| TemplateUnread { expr: id, what };
-    let LExpr::FormatArgs { row } = view.expr(id).map_err(unread("its expression row"))? else {
+    let LExpr::FormatArgs { row } = view.expr(id).map_err(unread_at(id, "its expression row"))? else {
         return Err(TemplateUnread { expr: id, what: "its expression row, which is no `FormatArgs`" });
     };
-    let f = view.format_args(view.row(row).map_err(unread("its `FormatArgs` row"))?).map_err(unread("its `FormatArgs` row"))?;
-    let source = view.text_at(f.template).map_err(unread("its template's text"))?;
-    let whole = view.text_at(view.expr_range(id).map_err(unread("its range"))?).map_err(unread("its text"))?;
+    let f = view.format_args(view.row(row).map_err(unread_at(id, "its `FormatArgs` row"))?).map_err(unread_at(id, "its `FormatArgs` row"))?;
+    let source = view.text_at(f.template).map_err(unread_at(id, "its template's text"))?;
+    let whole = view.text_at(view.expr_range(id).map_err(unread_at(id, "its range"))?).map_err(unread_at(id, "its text"))?;
     let Some(raw) = is_raw(whole, source) else { return Ok(None) };
     let mut text = String::new();
     let mut parts: Vec<Part, Global> = Vec::new_in(Global);
-    for &n in view.rows(f.pieces).map_err(unread("its pieces"))? {
-        match view.fmt_piece(n).map_err(unread("a piece"))? {
+    for &n in view.rows(f.pieces).map_err(unread_at(id, "its pieces"))? {
+        match view.fmt_piece(n).map_err(unread_at(id, "a piece"))? {
             LPiece::Text(r) => {
                 let start = text.len();
-                if push_text(view.text_at(r).map_err(unread("a piece's text"))?, raw, &mut text).is_none() {
+                if push_text(view.text_at(r).map_err(unread_at(id, "a piece's text"))?, raw, &mut text).is_none() {
                     return Ok(None);
                 }
                 if text.len() > start {
@@ -228,7 +234,7 @@ fn template(view: &View<'_>, id: ExprId) -> Result<Option<Template>, TemplateUnr
             LPiece::Arg { spec, .. } => {
                 // The spec's escapes are the template string's, processed the same way.
                 let start = text.len();
-                if push_text(view.text_at(spec).map_err(unread("a placeholder's spec"))?, raw, &mut text).is_none() {
+                if push_text(view.text_at(spec).map_err(unread_at(id, "a placeholder's spec"))?, raw, &mut text).is_none() {
                     return Ok(None);
                 }
                 parts.push(Part::Arg(start, text.len()));

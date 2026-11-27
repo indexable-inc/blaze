@@ -892,7 +892,7 @@ pub extern \"C\" fn main() -> i32 {
         let files = [SourceFile { path: "src/main.rs", text: AUTOREF_PROMOTED_DYN_PROGRAM }];
         #[cfg(target_arch = "aarch64")]
         assert_eq!(
-            run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| format!("{e}")),
+            blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).map_err(|e| format!("{e}")),
             Ok(55),
             "promoted autoref `&'static Fork` (33) + `(&Fork::Homestead).score()` (22)"
         );
