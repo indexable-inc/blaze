@@ -221,6 +221,9 @@ pub struct App {
     /// The heap `main` was granted (`bstd::mem::Heap::alloc`): what the app's long-lived state and caches are made in
     /// ([`App::alloc`]); a frame's scratch takes a frame of its own.
     alloc: blaze_own::Alloc<'static>,
+    /// The same heap's `Send` handle (`Heap::shared`): what a value that crosses a thread is made in (the daemon link's
+    /// and the world api's messages, src/proto.rs).
+    shared: blaze_own::SharedAlloc<'static>,
     /// Every environment variable the app reads, read once by `main` ([`App::config`], src/config.rs).
     config: crate::config::Config,
     /// `$HOME` as `main` read it ("" when unset): chat's paths and `~` (src/app/chat.rs, peek.rs, mention.rs).
@@ -327,7 +330,7 @@ pub struct App {
     pub shot_working: bool,
     /// An offscreen shot's `HARNESS_NATIVE_SHOT_PLAN` (src/shot.rs, chat/plan.rs): every chat's status bar shows this plan;
     /// empty, each shows what its agent kind last reported.
-    pub shot_plan: Vec<harness_proto::event::PlanWindow>,
+    pub shot_plan: blaze_own::Vec<harness_proto::event::PlanWindow<crate::proto::H>, crate::proto::H>,
     pub focused: bool,
     pub title: String,
     /// The title-bar strip the window reports, and the (strip, zoom) last written into the view.
@@ -564,7 +567,7 @@ impl App {
             model::install(w, &host, &crate::link::sock().display().to_string(), rx, shared, term_look);
         let key_file = keys::KeyFile::watch(config.harness_home(), wake.clone());
         let browser_wake = wake.clone();
-        let link = Link::start(tx, wake);
+        let link = Link::start(tx, wake, shared, config.clone());
         // The view's fixed frame: the window row, the sidebar (device row over the tree), the main card.
         let root = View::root(w, "hn.Window");
         // The fold's clip holds the sidebar and, at its right edge, the hairline between it and the main card: folded to
@@ -641,6 +644,7 @@ impl App {
         let mut app = Self {
             world,
             alloc,
+            shared,
             config,
             home_dir,
             unix_ms: 0,
@@ -702,7 +706,7 @@ impl App {
             tuck: None,
             persist: true,
             shot_working: false,
-            shot_plan: Vec::new(), // alloc: empty but in a shot
+            shot_plan: blaze_own::Vec::new_in(shared), // empty but in a shot
             focused: true,
             title: "harness".into(),
             chrome: Chrome::default(),
@@ -711,7 +715,7 @@ impl App {
             headroom: harness_native_render::hdr::Headroom::SDR,
             tree: sidebar::TreeScroll::default(),
             arch_scroll: archive::ListScroll::default(),
-            learn: core::cell::RefCell::new(learn::Learn::default()),
+            learn: core::cell::RefCell::new(learn::Learn::new(shared)),
             home: true,
             learn_scroll: core::cell::RefCell::new(view::field::FieldScroll::default()),
             first_message: None,
@@ -730,7 +734,7 @@ impl App {
             floats: Vec::new(), // alloc: empty until an overlay's window shows
             hover_help: tooltip::HoverHelp::default(),
             maps: Vec::new(), // alloc: empty until a cell draws a Map
-            browser: browser::Browser::new(browser_wake, web_clip, web_pane),
+            browser: browser::Browser::new(browser_wake, web_clip, web_pane, alloc, shared),
             row_menu: None,
         };
         app.apply_ghostty();
@@ -747,6 +751,12 @@ impl App {
     #[must_use]
     pub(crate) fn alloc(&self) -> blaze_own::Alloc<'static> {
         self.alloc
+    }
+
+    /// [`App::alloc`]'s heap as a `Send` handle, for what a thread of the app's takes (src/proto.rs's `H`).
+    #[must_use]
+    pub(crate) fn shared(&self) -> blaze_own::SharedAlloc<'static> {
+        self.shared
     }
 
     /// Every environment variable the app reads, as `main` read them once (src/config.rs).
@@ -877,8 +887,10 @@ impl App {
             let id: u64 = id.parse().map_err(|_| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number"))?;
             let mut bytes = Vec::new();
             for e in evs.as_array().into_iter().flatten() {
-                let ev = harness_proto::event::Event::from_json(e).ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {e}"))?;
-                bytes.extend(ev.frame());
+                let v = crate::proto::from_json(e, self.shared);
+                let ev = harness_proto::event::Event::<crate::proto::H>::from_json(&v, self.shared)
+                    .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {e}"))?;
+                bytes.extend_from_slice(&ev.frame(self.shared));
             }
             self.shot_feed.insert(id, bytes);
         }
@@ -2916,7 +2928,7 @@ fn row_status(status: &'static str, chat: bool, code: Option<i32>) -> &'static s
 
 /// The share of its work the running step of transcript `t` says it has done ("\u{2026} \u{b7} 132/388" in its words: a
 /// build's, a test's, a cell's `progress`): done, total and when the step began. None when no running step says.
-fn step_share(t: &model::chat::Transcript) -> Option<(u64, u64, Option<u64>)> {
+fn step_share(t: &model::chat::Transcript<crate::proto::H>) -> Option<(u64, u64, Option<u64>)> {
     use model::chat::Item;
     let block = t.items.iter().rev().find_map(|i| match i {
         Item::Tool { block, result: None, .. } => Some(block),
@@ -2959,7 +2971,7 @@ impl Doing {
 }
 
 /// [`Doing`] of transcript `t` while its agent works (None at rest or before it says anything).
-fn doing_of(t: &model::chat::Transcript) -> Option<Doing> {
+fn doing_of(t: &model::chat::Transcript<crate::proto::H>) -> Option<Doing> {
     use model::chat::Item;
     if !t.busy {
         return None;
@@ -2978,7 +2990,7 @@ fn doing_of(t: &model::chat::Transcript) -> Option<Doing> {
             }
         }
         Item::Tool { name, input, result: None, .. } => {
-            let s = |k: &str| input[k].as_str().unwrap_or("").to_owned();
+            let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
             let n = name.to_ascii_lowercase();
             if ["bash", "shell", "command", "exec"].iter().any(|k| n.contains(k)) {
                 Doing { what: "Running a command", detail: short_cmd(&s("command")) }

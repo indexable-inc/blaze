@@ -19,7 +19,9 @@ name = "harness-native"
 path = "src/main.rs"
 
 [dependencies]
+blaze-data.workspace = true
 blaze-hash.workspace = true
+blaze-json.workspace = true
 blaze-own.workspace = true
 blaze-std.workspace = true
 blaze-text.workspace = true

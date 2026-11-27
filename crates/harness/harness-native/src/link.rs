@@ -9,12 +9,17 @@
 //! - Each attached object has a thread reading its stream (`attach`: `attached`, then the snapshot and live terminal
 //!   bytes, or a chat's T_EVENT frames, and the exit) into [`Msg::Data`] and [`Msg::Exit`]; its write half takes the
 //!   keyboard (`T_DATA`), resizes (`Up::Resize`) and the detach (`Up::Detach`).
+use blaze_own::DefaultIn;
 use harness_native_model::{LinkState, Mailbox, Msg};
 use harness_proto::frame::{self, T_CBOR, T_DATA, T_EVENT};
-use harness_proto::event::ModelChoice;
-use harness_proto::msg::{Down, Reply, Request, RunReq, Up};
-use harness_proto::peek::{GhChecks, GhItem, GhRef, PageMeta, REFS_MAX};
+use harness_proto::peek::REFS_MAX;
 use serde_json::Value;
+
+use crate::frame_io;
+use crate::proto::{
+    self, Bytes, Down, GhChecks, GhItem, GhRef, H, List, ModelChoice, PageMeta, Reply, Request, RunReq, Up, describe,
+    opt_text, owned, text, texts,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
@@ -50,21 +55,27 @@ pub fn sock() -> PathBuf {
     home().join("harnessd.sock")
 }
 
-/// One message's frame.
-fn up(m: &Up) -> Vec<u8> {
-    frame::frame(T_CBOR, &harness_proto::cbor::encode(m))
+/// One message's frame, in `a`.
+fn up(m: &Up, a: H) -> Bytes {
+    frame::frame(T_CBOR, &proto::encode(m, a), a)
 }
 
-fn decode_down(payload: &[u8]) -> std::io::Result<Down> {
-    harness_proto::cbor::decode(payload).map_err(|e| {
-        std::io::Error::other(format!("harnessd sent a message that is not harness schema {}'s: {e}", harness_proto::SCHEMA))
-    })
+fn decode_down(payload: &[u8], a: H) -> std::io::Result<Down> {
+    proto::decode(payload, a).map_err(|e| std::io::Error::other(format!("harnessd sent {e}")))
+}
+
+/// What a read of the daemon's next message got, for a log line (the protocol types have no `Debug`).
+fn said(got: &std::io::Result<Down>, a: H) -> String {
+    match got {
+        Ok(m) => describe(m, a),
+        Err(e) => e.to_string(),
+    }
 }
 
 /// The daemon's next message.
-fn recv(r: &mut impl Read) -> std::io::Result<Down> {
-    match frame::read(r)? {
-        Some((T_CBOR, body)) => decode_down(&body),
+fn recv(r: &mut impl Read, a: H) -> std::io::Result<Down> {
+    match frame_io::read(r, a)? {
+        Some((T_CBOR, body)) => decode_down(&body, a),
         Some((t, _)) => Err(std::io::Error::other(format!("harnessd sent a frame of type {t} where a message belongs"))),
         None => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "harnessd closed the connection")),
     }
@@ -117,16 +128,16 @@ fn peer_pid(s: &UnixStream) -> Option<i32> {
 /// # Errors
 /// The socket's (no daemon, a connection closed or reset), or a [`Refused`] naming the daemon's pid and socket: no hello
 /// within [`HELLO_WAIT`] (an older daemon), another schema's, or a hello this app cannot read.
-fn open(first: &Up) -> std::io::Result<UnixStream> {
+fn open(first: &Up, a: H) -> std::io::Result<UnixStream> {
     let path = sock();
     let mut s = UnixStream::connect(&path)?;
     s.set_read_timeout(Some(HELLO_WAIT))?;
-    let mut out = up(&Up::Hello { schema: harness_proto::SCHEMA });
-    out.extend_from_slice(&up(first));
+    let mut out = up(&Up::Hello { schema: harness_proto::SCHEMA }, a);
+    out.extend_from_slice(&up(first, a));
     std::io::Write::write_all(&mut s, &out)?;
     let pid = peer_pid(&s).map_or("unknown".to_owned(), |p| p.to_string());
     let who = || format!("harnessd (pid {pid}, socket {})", path.display());
-    let hello = match recv(&mut s) {
+    let hello = match recv(&mut s, a) {
         Ok(m) => m,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
             return Err(refused(format!(
@@ -153,30 +164,30 @@ fn open(first: &Up) -> std::io::Result<UnixStream> {
             harness_proto::SCHEMA
         ))),
         Down::Error { error } => Err(refused(format!("{} refused the connection: {error}", who()))),
-        m => Err(refused(format!("{} answered the hello with {m:?}", who()))),
+        m => Err(refused(format!("{} answered the hello with {}", who(), describe(&m, a)))),
     }
 }
 
-/// One request on a fresh connection: its reply, or the daemon's refusal (the inner error, naming why). The outer error
-/// is the socket's (no daemon, a closed connection).
-pub fn request(r: Request) -> std::io::Result<Result<Reply, String>> {
-    request_within(r, REPLY_WAIT)
+/// One request on a fresh connection, its messages in `a`: its reply, or the daemon's refusal (the inner error, naming
+/// why). The outer error is the socket's (no daemon, a closed connection).
+pub fn request(r: Request, a: H) -> std::io::Result<Result<Reply, String>> {
+    request_within(r, REPLY_WAIT, a)
 }
 
 /// [`request`], its answer waited for up to `wait` (a request the daemon may take minutes over, an aside's).
-fn request_within(r: Request, wait: Duration) -> std::io::Result<Result<Reply, String>> {
-    let mut s = open(&Up::Req(r))?;
+fn request_within(r: Request, wait: Duration, a: H) -> std::io::Result<Result<Reply, String>> {
+    let mut s = open(&Up::Req(r), a)?;
     s.set_read_timeout(Some(wait))?;
-    match recv(&mut s)? {
+    match recv(&mut s, a)? {
         Down::Reply(reply) => Ok(Ok(reply)),
-        Down::Error { error } => Ok(Err(error)),
-        m => Err(std::io::Error::other(format!("harnessd answered a request with {m:?}"))),
+        Down::Error { error } => Ok(Err(owned(&error))),
+        m => Err(std::io::Error::other(format!("harnessd answered a request with {}", describe(&m, a)))),
     }
 }
 
 /// The thread that sends the UI's events to the daemon, one at a time so they arrive in the order they happened (a
 /// slider's values while it is dragged), and the sender that feeds it.
-fn ui_sender() -> Sender<UiEvent> {
+fn ui_sender(a: H) -> Sender<UiEvent> {
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     std::thread::Builder::new()
         .name("harness-ui-events".into())
@@ -184,7 +195,8 @@ fn ui_sender() -> Sender<UiEvent> {
             for UiEvent { cell, handler, value } in rx {
                 let shown: String = value.to_string().chars().take(80).collect();
                 let said = format!("harness-native: ui event {cell} {handler} {shown}");
-                match request(Request::UiEvent { cell, handler, value }) {
+                let r = Request::UiEvent { cell: text(&cell, a), handler: text(&handler, a), value: proto::from_json(&value, a) };
+                match request(r, a) {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => eprintln!("{said}: the daemon refused it: {e}"),
                     Err(e) => eprintln!("{said}: {e}"),
@@ -195,18 +207,18 @@ fn ui_sender() -> Sender<UiEvent> {
     tx
 }
 
-/// A request whose reply is an open record (runs, objects).
-fn record(r: Request) -> std::io::Result<Result<Value, String>> {
-    Ok(request(r)?.and_then(|reply| match reply {
-        Reply::Record(v) => Ok(v),
+/// A request whose reply is an open record (runs, objects), as serde_json for the model.
+fn record(r: Request, a: H) -> std::io::Result<Result<Value, String>> {
+    Ok(request(r, a)?.and_then(|reply| match reply {
+        Reply::Record(m) => Ok(proto::map_to_json(&m)),
         Reply::Ok => Ok(serde_json::json!({"ok": true})),
-        r => Err(format!("harnessd answered with {r:?} where a record belongs")),
+        r => Err(format!("harnessd answered with {} where a record belongs", describe(&r, a))),
     }))
 }
 
 /// The newest runs (`before`, `q` as `runs` takes them).
-fn runs(limit: usize, before: Option<u64>, q: Option<String>) -> std::io::Result<Result<Vec<Value>, String>> {
-    Ok(record(Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before, q }))?
+fn runs(limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> std::io::Result<Result<Vec<Value>, String>> {
+    Ok(record(Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before, q: opt_text(q, a) }), a)?
         .map(|v| v["runs"].as_array().cloned().unwrap_or_default()))
 }
 
@@ -265,12 +277,12 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Open the daemon's change feed: `watch` answers `watching`, then sends `Down::Changed` each time its sessions or runs
 /// change. None when the daemon is not there or refused it.
-fn watch_feed() -> Option<UnixStream> {
-    let mut s = open(&Up::Req(Request::Watch)).ok()?;
-    match recv(&mut s) {
+fn watch_feed(a: H) -> Option<UnixStream> {
+    let mut s = open(&Up::Req(Request::Watch), a).ok()?;
+    match recv(&mut s, a) {
         Ok(Down::Reply(Reply::Watching)) => {}
         other => {
-            eprintln!("harness-native: watch: {other:?}");
+            eprintln!("harness-native: watch: {}", said(&other, a));
             return None;
         }
     }
@@ -288,17 +300,21 @@ fn follow(
     stream: &str,
     live: &dyn Fn() -> bool,
     mut got: impl FnMut(&Value),
+    a: H,
 ) -> bool {
     let mut offset = 0u64;
     while live() {
-        let v = match record(Request::Runs(RunReq::RunRead {
-            id: format!("r{run}"),
-            stage: stage.map(|s| s as usize),
-            stream: stream.to_owned(),
-            offset,
-            max_bytes: None,
-            wait_ms: RUN_WAIT_MS,
-        })) {
+        let v = match record(
+            Request::Runs(RunReq::RunRead {
+                id: text(&format!("r{run}"), a),
+                stage: stage.map(|s| s as usize),
+                stream: text(stream, a),
+                offset,
+                max_bytes: None,
+                wait_ms: RUN_WAIT_MS,
+            }),
+            a,
+        ) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 if stream != "ordered" {
@@ -351,6 +367,8 @@ pub struct Link {
     /// What the daemon said of the things chats' chips point at (`github_status`, `page_peek`), for the chips and their
     /// hover cards (src/app/chat/peek.rs); bumped `rev` and a wake each time an answer lands.
     peeks: Arc<Mutex<Peeks>>,
+    /// What every message and answer is held in (`Grants::shared`): `Send`, so the link's threads take it by value.
+    alloc: H,
 }
 
 /// The daemon's answers about chips' targets: a pull request's or issue's state by ref, a shown pull request's checks one
@@ -380,7 +398,10 @@ impl Link {
         self.tx.clone()
     }
 
-    pub fn start(tx: Mailbox, wake: Wake) -> Self {
+    /// Start the list thread; messages and answers are held in `alloc`, and a daemon that is not there is started as
+    /// `config` names it ([`ensure_daemon`]).
+    pub fn start(tx: Mailbox, wake: Wake, alloc: H, config: crate::config::Config) -> Self {
+        let a = alloc;
         let (poke, poked) = std::sync::mpsc::channel::<()>();
         let link = Self {
             tx: tx.clone(),
@@ -392,9 +413,10 @@ impl Link {
             pid: Arc::default(),
             bytes: Arc::default(),
             run_bytes: Arc::default(),
-            ui: ui_sender(),
+            ui: ui_sender(a),
             models: Arc::default(),
             peeks: Arc::default(),
+            alloc,
         };
         let (rtt_us, pid, agent_models) = (link.rtt_us.clone(), link.pid.clone(), link.models.clone());
         std::thread::Builder::new()
@@ -410,15 +432,17 @@ impl Link {
                     let asked = std::time::Instant::now();
                     // Every chat too, from before the daemon's restarts (the Archive files them; opening one asks the
                     // daemon for its log's events, resuming one sends it a message).
-                    let listed = match request(Request::List { all: false, chats: true }) {
+                    let listed = match request(Request::List { all: false, chats: true }, a) {
                         Ok(Ok(Reply::Sessions { sessions, models })) => {
+                            let models: BTreeMap<String, Vec<ModelChoice>> =
+                                models.iter().map(|(k, v)| (owned(k), v.iter().cloned().collect())).collect();
                             let mut kept = agent_models.lock().unwrap();
                             if **kept != models {
                                 *kept = Arc::new(models);
                             }
                             Ok(sessions)
                         }
-                        Ok(Ok(r)) => Err((format!("list answered {r:?}"), None)),
+                        Ok(Ok(r)) => Err((format!("list answered {}", describe(&r, a)), None)),
                         Ok(Err(e)) => Err((e, None)),
                         Err(e) => Err((e.to_string(), refusal(&e).map(str::to_owned))),
                     };
@@ -426,17 +450,17 @@ impl Link {
                         Ok(sessions) => {
                             rtt_us.store(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
                             if up != Some(LinkState::Up) {
-                                let p = match request(Request::Info) {
+                                let p = match request(Request::Info, a) {
                                     Ok(Ok(Reply::Daemon { pid, .. })) => pid,
                                     _ => 0,
                                 };
                                 pid.store(p, Ordering::Relaxed);
                             }
                             // The model reads each row by its fields' names (the schema's SessionInfo).
-                            let rows = sessions.iter().filter_map(|s| serde_json::to_value(s).ok()).collect();
+                            let rows = sessions.iter().map(|s| proto::json_of(s, a)).collect();
                             tx.send(Msg::List(rows));
                             // The recent shell runs, beside the sessions they ran in.
-                            match runs(RUNS, None, None) {
+                            match runs(RUNS, None, None, a) {
                                 Ok(Ok(r)) => {
                                     tx.send(Msg::Runs(r));
                                 }
@@ -463,7 +487,7 @@ impl Link {
                                 tx.send(Msg::Link(LinkState::Connecting));
                                 wake();
                             }
-                            match ensure_daemon() {
+                            match ensure_daemon(&config) {
                                 Ok(()) => LinkState::Connecting,
                                 Err(e) => {
                                     eprintln!("harness-native: {e}");
@@ -489,7 +513,7 @@ impl Link {
                     // The daemon pushes a change event (a session or run came, went, or changed its status, title or
                     // busyness): ask for the list again only then. Its events coalesce, so a burst asks once.
                     if feed.is_none() && !polled {
-                        feed = watch_feed();
+                        feed = watch_feed(a);
                         polled = feed.is_none();
                         if feed.is_some() {
                             // Ask once more: a change made before the feed opened is in this answer.
@@ -497,7 +521,7 @@ impl Link {
                         }
                     }
                     match feed.as_mut() {
-                        Some(s) => match recv(s) {
+                        Some(s) => match recv(s, a) {
                             Ok(Down::Changed { .. }) => {}
                             _ => feed = None,
                         },
@@ -555,7 +579,8 @@ impl Link {
         if self.attached(id) {
             return;
         }
-        let s = match open(&Up::Req(Request::Attach { id, cols: Some(cols), rows: Some(rows), events })) {
+        let a = self.alloc;
+        let s = match open(&Up::Req(Request::Attach { id, cols: Some(cols), rows: Some(rows), events }), a) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("harness-native: attach {id}: {e}");
@@ -575,14 +600,14 @@ impl Link {
             .spawn(move || {
                 let mut s = std::io::BufReader::with_capacity(256 * 1024, s);
                 // `attached` (or an error) first.
-                match recv(&mut s) {
+                match recv(&mut s, a) {
                     Ok(Down::Reply(Reply::Attached { .. })) => {}
-                    other => eprintln!("harness-native: attach {id}: {other:?}"),
+                    other => eprintln!("harness-native: attach {id}: {}", said(&other, a)),
                 }
                 // A chat's events, as whole frames, gathered while more are already read (a history comes as one batch).
                 let mut events = Vec::new();
                 loop {
-                    let got = frame::read(&mut s);
+                    let got = frame_io::read(&mut s, a);
                     if let Ok(Some((T_EVENT, body))) = &got {
                         events.extend_from_slice(&frame::head(T_EVENT, body.len()));
                         events.extend_from_slice(body);
@@ -598,13 +623,13 @@ impl Link {
                         Ok(Some((T_EVENT, _))) => {}
                         Ok(Some((T_DATA, body))) => {
                             counted.fetch_add(body.len() as u64, Ordering::Relaxed);
-                            tx.send(Msg::Data { id, bytes: body });
+                            tx.send(Msg::Data { id, bytes: body.to_vec() });
                         }
-                        Ok(Some((T_CBOR, body))) => match decode_down(&body) {
+                        Ok(Some((T_CBOR, body))) => match decode_down(&body, a) {
                             Ok(Down::Exit { code }) => {
                                 tx.send(Msg::Exit { id, code });
                             }
-                            other => eprintln!("harness-native: attach {id}: {other:?}"),
+                            other => eprintln!("harness-native: attach {id}: {}", said(&other, a)),
                         },
                         Ok(Some((t, _))) => eprintln!("harness-native: attach {id}: a frame of type {t}"),
                         Ok(None) => break,
@@ -629,7 +654,7 @@ impl Link {
     /// Detach from `id` (`Up::Detach` ends the attach; the session keeps running).
     pub fn detach(&self, id: u64) {
         if let Some((_, mut s)) = self.streams.lock().unwrap().remove(&id) {
-            let _ = std::io::Write::write_all(&mut s, &up(&Up::Detach));
+            let _ = std::io::Write::write_all(&mut s, &up(&Up::Detach, self.alloc));
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -637,22 +662,23 @@ impl Link {
     /// Keyboard bytes into `id`'s PTY.
     pub fn input(&self, id: u64, bytes: &[u8]) {
         if let Some((_, s)) = self.streams.lock().unwrap().get_mut(&id) {
-            let _ = frame::write(s, T_DATA, bytes);
+            let _ = frame_io::write(s, T_DATA, bytes, self.alloc);
         }
     }
 
     pub fn resize(&self, id: u64, cols: u16, rows: u16) {
         if let Some((_, s)) = self.streams.lock().unwrap().get_mut(&id) {
-            let _ = std::io::Write::write_all(s, &up(&Up::Resize { cols, rows }));
+            let _ = std::io::Write::write_all(s, &up(&Up::Resize { cols, rows }, self.alloc));
         }
     }
 
     /// A message from the person into chat session `id`, with the pictures at `images` (the daemon writes it to the agent
     /// as a user turn).
     pub fn chat_send(&self, id: u64, text: &str, images: Vec<String>) {
-        let (text, poke) = (text.to_owned(), self.poke.clone());
+        let (a, poke) = (self.alloc, self.poke.clone());
+        let r = Request::Send { id, text: proto::text(text, a), raw: false, submit: None, images: texts(&images, a) };
         std::thread::spawn(move || {
-            match request(Request::Send { id, text, raw: false, submit: None, images }) {
+            match request(r, a) {
                 Ok(Err(e)) => eprintln!("harness-native: send {id}: {e}"),
                 Ok(Ok(_)) => {}
                 Err(e) => eprintln!("harness-native: send {id}: {e}"),
@@ -667,12 +693,13 @@ impl Link {
     /// after. The reply is waited for the daemon's own bound on the fork ([`harness_proto::msg::ASIDE_SECS`]) and a
     /// little more, never past it.
     pub fn chat_aside(&self, id: u64, text: &str, then: impl FnOnce(Result<String, String>) + Send + 'static) {
-        let (text, wake) = (text.to_owned(), self.wake.clone());
+        let (a, wake) = (self.alloc, self.wake.clone());
+        let r = Request::Aside { id, text: proto::text(text, a) };
         std::thread::spawn(move || {
             let wait = Duration::from_secs(harness_proto::msg::ASIDE_SECS) + REPLY_WAIT;
-            let answer = match request_within(Request::Aside { id, text }, wait) {
-                Ok(Ok(Reply::Aside { text })) => Ok(text),
-                Ok(Ok(r)) => Err(format!("the daemon answered the aside to chat s{id} with {r:?}")),
+            let answer = match request_within(r, wait, a) {
+                Ok(Ok(Reply::Aside { text })) => Ok(owned(&text)),
+                Ok(Ok(r)) => Err(format!("the daemon answered the aside to chat s{id} with {}", describe(&r, a))),
                 Ok(Err(e)) => Err(e),
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                     Err(format!("the daemon did not answer the aside to chat s{id} within {}s", wait.as_secs()))
@@ -701,10 +728,10 @@ impl Link {
     /// has its agent switch and logs the choice). A refusal (a model or effort its agent does not offer) is logged naming
     /// the chat and what was asked.
     pub fn chat_choose(&self, id: u64, model: Option<String>, effort: Option<String>) {
-        let poke = self.poke.clone();
+        let (a, poke) = (self.alloc, self.poke.clone());
         std::thread::spawn(move || {
             let what = format!("model {model:?} effort {effort:?}");
-            match request(Request::SetModel { id, model, effort }) {
+            match request(Request::SetModel { id, model: opt_text(model.as_deref(), a), effort: opt_text(effort.as_deref(), a) }, a) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => eprintln!("harness-native: set-model {id} ({what}): {e}"),
                 Err(e) => eprintln!("harness-native: set-model {id} ({what}): {e}"),
@@ -731,15 +758,16 @@ impl Link {
         if refs.is_empty() {
             return;
         }
-        let (peeks, wake) = (self.peeks.clone(), self.wake.clone());
+        let (a, peeks, wake) = (self.alloc, self.peeks.clone(), self.wake.clone());
         std::thread::spawn(move || {
             for batch in refs.chunks(REFS_MAX) {
                 let failed = |why: String| -> Vec<GhItem> {
-                    batch.iter().map(|r| GhItem::failed(r, format!("{}#{}: {why}", r.repo, r.n))).collect()
+                    batch.iter().map(|r| GhItem::failed(r, text(&format!("{}#{}: {why}", r.repo, r.n), a))).collect()
                 };
-                let items = match request(Request::GithubStatus { refs: batch.to_vec(), fresh }) {
-                    Ok(Ok(Reply::Github { items })) if items.len() == batch.len() => items,
-                    Ok(Ok(r)) => failed(format!("the daemon answered github_status with {r:?}")),
+                let asked = Request::GithubStatus { refs: List::from_slice_in(batch, a), fresh };
+                let items = match request(asked, a) {
+                    Ok(Ok(Reply::Github { items })) if items.len() == batch.len() => items.iter().cloned().collect(),
+                    Ok(Ok(r)) => failed(format!("the daemon answered github_status with {}", describe(&r, a))),
                     Ok(Err(e)) => failed(e),
                     Err(e) => failed(format!("no daemon: {e}")),
                 };
@@ -764,12 +792,12 @@ impl Link {
         if !self.peeks().asking_checks.insert(pr.clone()) {
             return;
         }
-        let (peeks, wake) = (self.peeks.clone(), self.wake.clone());
+        let (a, peeks, wake) = (self.alloc, self.peeks.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let failed = |why: String| GhChecks::failed(&pr, format!("{}#{}: {why}", pr.repo, pr.n));
-            let checks = match request(Request::GithubChecks { pr: pr.clone() }) {
+            let failed = |why: String| GhChecks::failed(&pr, text(&format!("{}#{}: {why}", pr.repo, pr.n), a));
+            let checks = match request(Request::GithubChecks { pr: pr.clone() }, a) {
                 Ok(Ok(Reply::GithubChecks { checks })) => checks,
-                Ok(Ok(r)) => failed(format!("the daemon answered github_checks with {r:?}")),
+                Ok(Ok(r)) => failed(format!("the daemon answered github_checks with {}", describe(&r, a))),
                 Ok(Err(e)) => failed(e),
                 Err(e) => failed(format!("no daemon: {e}")),
             };
@@ -807,13 +835,17 @@ impl Link {
         if urls.is_empty() {
             return;
         }
-        let (peeks, wake) = (self.peeks.clone(), self.wake.clone());
+        let (a, peeks, wake) = (self.alloc, self.peeks.clone(), self.wake.clone());
         std::thread::spawn(move || {
             for url in urls {
-                let failed = |why: String| PageMeta { url: url.clone(), error: format!("{url}: {why}"), ..PageMeta::default() };
-                let page = match request(Request::PagePeek { url: url.clone() }) {
+                let failed = |why: String| PageMeta {
+                    url: text(&url, a),
+                    error: text(&format!("{url}: {why}"), a),
+                    ..PageMeta::default_in(a)
+                };
+                let page = match request(Request::PagePeek { url: text(&url, a) }, a) {
                     Ok(Ok(Reply::Page { page })) => page,
-                    Ok(Ok(r)) => failed(format!("the daemon answered page_peek with {r:?}")),
+                    Ok(Ok(r)) => failed(format!("the daemon answered page_peek with {}", describe(&r, a))),
                     Ok(Err(e)) => failed(e),
                     Err(e) => failed(format!("no daemon: {e}")),
                 };
@@ -832,9 +864,10 @@ impl Link {
 
     /// Interrupt chat session `id`'s turn in flight.
     pub fn chat_interrupt(&self, id: u64) {
+        let a = self.alloc;
         std::thread::spawn(move || {
-            let r = Request::Rpc { id: format!("s{id}"), method: "interrupt".into(), args: Value::Null };
-            match request(r) {
+            let r = Request::Rpc { id: text(&format!("s{id}"), a), method: text("interrupt", a), args: proto::Value::Null };
+            match request(r, a) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => eprintln!("harness-native: interrupt {id}: {e}"),
                 Err(e) => eprintln!("harness-native: interrupt {id}: {e}"),
@@ -845,10 +878,10 @@ impl Link {
     /// Name session `id` `title` (empty: its automatic name again); the daemon keeps it, and its change feed brings the
     /// row back with it.
     pub fn rename(&self, id: u64, title: &str) {
-        let title = title.to_owned();
+        let (a, title) = (self.alloc, title.to_owned());
         std::thread::spawn(move || {
             let what = format!("rename {id} to {title:?}");
-            match request(Request::Rename { id, title }) {
+            match request(Request::Rename { id, title: text(&title, a) }, a) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => eprintln!("harness-native: {what}: {e}"),
                 Err(e) => eprintln!("harness-native: {what}: {e}"),
@@ -868,30 +901,30 @@ impl Link {
         rows: u16,
         then: impl FnOnce(u64) + Send + 'static,
     ) {
-        let (kind, poke) = (kind.to_owned(), self.poke.clone());
+        let (a, kind, poke) = (self.alloc, kind.to_owned(), self.poke.clone());
         std::thread::spawn(move || {
             let (k, mode) = match kind.as_str() {
                 k => k.strip_suffix("-tui").map_or((k, None), |k| (k, Some("tui"))),
             };
             let r = Request::Spawn {
-                kind: k.to_owned(),
-                args: Vec::new(),
+                kind: text(k, a),
+                args: List::new_in(a),
                 parent: None,
-                cwd,
+                cwd: opt_text(cwd.as_deref(), a),
                 prompt: None,
                 name: None,
                 cols: Some(cols),
                 rows: Some(rows),
-                mode: mode.map(str::to_owned),
-                model,
-                effort,
+                mode: opt_text(mode, a),
+                model: opt_text(model.as_deref(), a),
+                effort: opt_text(effort.as_deref(), a),
             };
-            match request(r) {
+            match request(r, a) {
                 Ok(Ok(Reply::Spawned { id })) => {
                     let _ = poke.send(());
                     then(id);
                 }
-                Ok(Ok(r)) => eprintln!("harness-native: spawn {kind}: answered {r:?}"),
+                Ok(Ok(r)) => eprintln!("harness-native: spawn {kind}: answered {}", describe(&r, a)),
                 Ok(Err(e)) => eprintln!("harness-native: spawn {kind}: {e}"),
                 Err(e) => eprintln!("harness-native: spawn {kind}: {e}"),
             }
@@ -907,7 +940,7 @@ impl Link {
         static GEN: AtomicU64 = AtomicU64::new(1);
         let generation = GEN.fetch_add(1, Ordering::Relaxed);
         self.run_watch.lock().unwrap().insert((run, stage), generation);
-        let (tx, wake, watches) = (self.tx.clone(), self.wake.clone(), self.run_watch.clone());
+        let (a, tx, wake, watches) = (self.alloc, self.tx.clone(), self.wake.clone(), self.run_watch.clone());
         let counted = self.run_bytes.lock().unwrap().entry((run, stage)).or_default().clone();
         let current = move || watches.lock().unwrap().get(&(run, stage)) == Some(&generation);
         std::thread::Builder::new()
@@ -930,7 +963,7 @@ impl Link {
                     for c in v["chunks"].as_array().into_iter().flatten() {
                         send(c["err"].as_bool() == Some(true), c["data"].as_str().unwrap_or(""));
                     }
-                }) {
+                }, a) {
                     return;
                 }
                 let err_side = {
@@ -947,10 +980,10 @@ impl Link {
                                 });
                                 wake();
                             }
-                        });
+                        }, a);
                     })
                 };
-                follow(run, stage, "out", &live, |v| send(false, v["data"].as_str().unwrap_or("")));
+                follow(run, stage, "out", &live, |v| send(false, v["data"].as_str().unwrap_or("")), a);
                 let _ = err_side.join();
             })
             .expect("run reader thread");
@@ -963,9 +996,9 @@ impl Link {
 
     /// A page of [`PAGE`] runs older than `r{before}` (the Archive's history): it comes as `Msg::RunsPage`.
     pub fn runs_page(&self, before: u64) {
-        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        let (a, tx, wake) = (self.alloc, self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let runs = match runs(PAGE, Some(before), None) {
+            let runs = match runs(PAGE, Some(before), None, a) {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     eprintln!("harness-native: runs before r{before}: {e}");
@@ -985,8 +1018,8 @@ impl Link {
     /// Runs from all of history whose command or id holds `q` (the palette's search; the daemon filters, newest first,
     /// up to [`PAGE`]): they come as `Msg::RunsFound`.
     pub fn runs_search(&self, q: &str) {
-        let (tx, wake, q) = (self.tx.clone(), self.wake.clone(), q.to_owned());
-        std::thread::spawn(move || match runs(PAGE, None, Some(q.clone())) {
+        let (a, tx, wake, q) = (self.alloc, self.tx.clone(), self.wake.clone(), q.to_owned());
+        std::thread::spawn(move || match runs(PAGE, None, Some(&q), a) {
             Ok(Ok(r)) => {
                 tx.send(Msg::RunsFound(r));
                 wake();
@@ -998,9 +1031,9 @@ impl Link {
 
     /// Kill shell run `r{n}` (its process group).
     pub fn kill_run(&self, n: u64) {
-        let poke = self.poke.clone();
+        let (a, poke) = (self.alloc, self.poke.clone());
         std::thread::spawn(move || {
-            match request(Request::Runs(RunReq::RunKill { id: format!("r{n}") })) {
+            match request(Request::Runs(RunReq::RunKill { id: text(&format!("r{n}"), a) }), a) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => eprintln!("harness-native: run_kill r{n}: {e}"),
                 Err(e) => eprintln!("harness-native: run_kill r{n}: {e}"),
@@ -1010,9 +1043,9 @@ impl Link {
     }
 
     pub fn kill(&self, id: u64) {
-        let poke = self.poke.clone();
+        let (a, poke) = (self.alloc, self.poke.clone());
         std::thread::spawn(move || {
-            match request(Request::Kill { id }) {
+            match request(Request::Kill { id }, a) {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => eprintln!("harness-native: kill {id}: {e}"),
                 Err(e) => eprintln!("harness-native: kill {id}: {e}"),

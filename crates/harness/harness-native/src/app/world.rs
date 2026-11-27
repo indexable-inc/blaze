@@ -7,7 +7,7 @@ use serde_json::Value;
 impl App {
     /// Serve the world to agents (the window's only: a shot or a test serves nothing) and replay the saved edits.
     pub fn serve_world(&mut self) {
-        match world_api::serve(self.link.waker()) {
+        match world_api::serve(self.link.waker(), self.shared) {
             Ok(rx) => self.world_rx = Some(rx),
             Err(e) => eprintln!("harness-native: world api: {e}"),
         }

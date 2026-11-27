@@ -10,7 +10,6 @@
 //! An edit asked with `save` is kept in the journal (`$HARNESS_HOME/world.json`: the edits in order, each as it was
 //! asked but with the whole value it left, so a later launch reaches the same world) and replayed after the scene loads.
 //! A later edit of the same thing replaces the earlier one. `saved` lists it; `forget` drops one or all.
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -19,8 +18,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use core::time::Duration;
 
-use harness_proto::frame::{self, T_CBOR};
+use harness_proto::frame::T_CBOR;
 use serde::{Deserialize, Serialize};
+
+use crate::frame_io;
+use crate::proto::{self, H};
 use serde_json::{Value, json};
 
 /// The schema of the socket's messages: a kernel on another one is refused, naming both.
@@ -78,13 +80,6 @@ pub enum Call {
     },
 }
 
-/// A request as it arrives.
-#[derive(Deserialize)]
-struct Envelope {
-    schema: u32,
-    call: Value,
-}
-
 /// A call on its way to the main thread, and where its answer goes.
 pub struct Pending {
     pub call: Call,
@@ -97,11 +92,11 @@ pub fn sock() -> PathBuf {
 }
 
 /// Serve the socket on threads of its own: each call comes out of the receiver, `wake` called so the main thread
-/// draws a frame and answers it.
+/// draws a frame and answers it. The threads' frames and messages are held in `a`.
 ///
 /// # Errors
 /// Another app already serves the socket, or it cannot be bound (named with its path).
-pub fn serve(wake: crate::app::Wake) -> Result<Receiver<Pending>, String> {
+pub fn serve(wake: crate::app::Wake, a: H) -> Result<Receiver<Pending>, String> {
     let path = sock();
     if UnixStream::connect(&path).is_ok() {
         return Err(format!("another harness app already serves {}", path.display()));
@@ -119,12 +114,12 @@ pub fn serve(wake: crate::app::Wake) -> Result<Receiver<Pending>, String> {
                 let Ok(mut s) = conn else { continue };
                 if live.fetch_add(1, Ordering::AcqRel) >= CONNS {
                     live.fetch_sub(1, Ordering::AcqRel);
-                    let _ = answer(&mut s, &Err(format!("the app already serves {CONNS} world connections: close one")));
+                    let _ = answer(&mut s, &Err(format!("the app already serves {CONNS} world connections: close one")), a);
                     continue;
                 }
                 let (tx, wake, live) = (tx.clone(), wake.clone(), live.clone());
                 let spawned = std::thread::Builder::new().name("world-conn".into()).spawn(move || {
-                    connection(s, &tx, &wake);
+                    connection(s, &tx, &wake, a);
                     live.fetch_sub(1, Ordering::AcqRel);
                 });
                 if let Err(e) = spawned {
@@ -137,34 +132,40 @@ pub fn serve(wake: crate::app::Wake) -> Result<Receiver<Pending>, String> {
 }
 
 /// Write one answer.
-fn answer(s: &mut UnixStream, r: &Result<Value, String>) -> std::io::Result<()> {
+fn answer(s: &mut UnixStream, r: &Result<Value, String>, a: H) -> std::io::Result<()> {
     let m = match r {
         Ok(v) => json!({"ok": v}),
         Err(e) => json!({"error": e}),
     };
-    s.write_all(&frame::frame(T_CBOR, &harness_proto::cbor::encode(&m)))
+    // THE ANSWER GOES THROUGH SERDE_JSON FIRST (Call and its answers are still serde types): it becomes the blaze-data
+    // value harness-proto's CBOR writes.
+    frame_io::write(s, T_CBOR, &proto::encode(&proto::from_json(&m, a), a), a)
 }
 
 /// One connection: each request answered in turn, until it closes, idles past [`IDLE`] or sends what is not a request.
-fn connection(mut s: UnixStream, tx: &Sender<Pending>, wake: &crate::app::Wake) {
+fn connection(mut s: UnixStream, tx: &Sender<Pending>, wake: &crate::app::Wake, a: H) {
     if s.set_read_timeout(Some(IDLE)).is_err() {
         return;
     }
-    while let Ok(Some((t, body))) = frame::read(&mut s) {
-        let r = if t == T_CBOR { ask(&body, tx, wake) } else { Err(format!("a frame of type {t} where a request belongs")) };
-        if answer(&mut s, &r).is_err() {
+    while let Ok(Some((t, body))) = frame_io::read(&mut s, a) {
+        let r = if t == T_CBOR { ask(&body, tx, wake, a) } else { Err(format!("a frame of type {t} where a request belongs")) };
+        if answer(&mut s, &r, a).is_err() {
             return;
         }
     }
 }
 
-/// One request's answer: read, checked, handed to the main thread and waited for.
-fn ask(body: &[u8], tx: &Sender<Pending>, wake: &crate::app::Wake) -> Result<Value, String> {
-    let env: Envelope = harness_proto::cbor::decode(body).map_err(|e| format!("a request is {{schema, call}} in CBOR: {e}"))?;
-    if env.schema != SCHEMA {
-        return Err(format!("this app speaks world schema {SCHEMA}, the request {}: restart the older of the two", env.schema));
+/// One request's answer: read, checked, handed to the main thread and waited for. A request is the map
+/// `{schema, call}`.
+fn ask(body: &[u8], tx: &Sender<Pending>, wake: &crate::app::Wake, a: H) -> Result<Value, String> {
+    let env: proto::Value = proto::decode(body, a).map_err(|e| format!("a request is {{schema, call}} in CBOR: {e}"))?;
+    let schema = env.get("schema").and_then(blaze_data::Value::as_u64);
+    if schema != Some(u64::from(SCHEMA)) {
+        let said = schema.map_or_else(|| "none".to_owned(), |s| s.to_string());
+        return Err(format!("this app speaks world schema {SCHEMA}, the request {said}: restart the older of the two"));
     }
-    let call: Call = serde_json::from_value(env.call).map_err(|e| format!("not a world call: {e}"))?;
+    let call = env.get("call").map(proto::to_json).unwrap_or(Value::Null);
+    let call: Call = serde_json::from_value(call).map_err(|e| format!("not a world call: {e}"))?;
     let (answer, got) = sync_channel(1);
     tx.send(Pending { call, answer }).map_err(|_| "the app is quitting".to_owned())?;
     wake();

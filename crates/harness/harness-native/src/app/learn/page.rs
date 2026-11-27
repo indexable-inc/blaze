@@ -1,8 +1,8 @@
 //! The start page and lessons as a web page (crates/harness/web, its README the contract): the harness browser draws it
 //! as one `ui.Browser` filling the main pane; this file sends it the screen and does what it says the person did.
 
-use super::{App, Learn, Screen, today};
-use harness_learn::{Input, Mark, Run, Step};
+use super::{App, Learn, Run, Screen, Step, today};
+use harness_learn::{Input, Mark};
 use serde_json::{Value, json};
 
 /// The page to load: `$HARNESS_WEB_URL` as `config` read it (the dev server, while designing), else the build in
@@ -40,14 +40,14 @@ fn screen(l: &Learn) -> Value {
                     } else {
                         "later"
                     };
-                    json!({"id": x.id, "title": x.title, "about": x.about, "state": state, "mastery": p.lesson_mastery(&c.id, x)})
+                    json!({"id": x.id.as_str(), "title": x.title.as_str(), "about": x.about.as_str(), "state": state, "mastery": p.lesson_mastery(&c.id, x)})
                 })
                 .collect();
-            json!({"kind": "course", "id": c.id, "title": c.title, "goal": c.goal, "mastery": p.mastery(c),
+            json!({"kind": "course", "id": c.id.as_str(), "title": c.title.as_str(), "goal": c.goal.as_str(), "mastery": p.mastery(c),
                    "due": p.due(c, day).len(), "lessons": lessons})
         }
         (Screen::Done { kicker, title, score, next: _, course }, _) => {
-            let next = l.course(course).and_then(|c| p.next_lesson(c)).map_or(String::new(), |x| x.title.clone());
+            let next = l.course(course).and_then(|c| p.next_lesson(c)).map_or(String::new(), |x| x.title.as_str().to_owned());
             json!({"kind": "done", "kicker": kicker, "title": title, "score": score, "next": next})
         }
         _ => {
@@ -56,7 +56,7 @@ fn screen(l: &Learn) -> Value {
                 .courses
                 .iter()
                 .take(3)
-                .map(|c| json!({"id": c.id, "title": c.title, "due": p.due(c, day).len(), "mastery": p.mastery(c)}))
+                .map(|c| json!({"id": c.id.as_str(), "title": c.title.as_str(), "due": p.due(c, day).len(), "mastery": p.mastery(c)}))
                 .collect();
             json!({"kind": "start", "note": l.note, "continue": rows})
         }
@@ -69,14 +69,19 @@ fn step(l: &Learn, run: &Run) -> Value {
     let Some(s) = run.view() else { return json!({"kind": "start", "note": "", "continue": []}) };
     let course = l.course(run.course_id());
     let lesson = run.lesson_id().and_then(|id| course.and_then(|c| c.lesson(id))).map_or("Review", |x| x.title.as_str());
+    let words = |v: &[crate::proto::Str]| v.iter().map(|w| w.as_str()).collect::<Vec<&str>>(); // alloc: one step's options, for its JSON
     let (shown, answer) = match s.step {
-        Step::Read { title, body, code } => (json!({"kind": "read", "title": title, "body": body, "code": code}), String::new()),
+        Step::Read { title, body, code } => {
+            (json!({"kind": "read", "title": title.as_str(), "body": body.as_str(), "code": code.as_str()}), String::new())
+        }
         Step::Choice { prompt, code, options, answer, .. } => (
-            json!({"kind": "choice", "prompt": prompt, "code": code, "options": options}),
-            options.get(*answer).cloned().unwrap_or_default(),
+            json!({"kind": "choice", "prompt": prompt.as_str(), "code": code.as_str(), "options": words(options)}),
+            options.get(*answer).map(|o| o.as_str().to_owned()).unwrap_or_default(),
         ),
-        Step::Fill { prompt, answer, .. } => (json!({"kind": "fill", "prompt": prompt}), answer.clone()),
-        Step::Order { prompt, items, .. } => (json!({"kind": "order", "prompt": prompt, "items": items}), items.join(" \u{2192} ")),
+        Step::Fill { prompt, answer, .. } => (json!({"kind": "fill", "prompt": prompt.as_str()}), answer.as_str().to_owned()),
+        Step::Order { prompt, items, .. } => {
+            (json!({"kind": "order", "prompt": prompt.as_str(), "items": words(items)}), words(items).join(" \u{2192} "))
+        }
     };
     let mark = s.mark.map(|m| json!({"right": m == Mark::Right, "answer": answer, "why": s.step.why()}));
     json!({"kind": "step", "course": course.map_or("", |c| c.title.as_str()), "lesson": lesson,
@@ -155,7 +160,7 @@ impl App {
             Up::Open { course } => self.learn_action(&format!("course:{course}")),
             Up::Lesson { course, lesson } => self.learn_action(&format!("lesson:{course}/{lesson}")),
             Up::Pick { i } => self.learn_action(&format!("pick:{i}")),
-            Up::Type { text } => self.learn_input(Input::Type(text)),
+            Up::Type { text } => self.learn_input(Input::Type(&text)),
             Up::Order { order } => {
                 // The new order as moves: each place in turn takes the item the page put there.
                 let now = self.learn.borrow().run.as_ref().and_then(|r| r.view().map(|v| v.order.to_vec())).unwrap_or_default();

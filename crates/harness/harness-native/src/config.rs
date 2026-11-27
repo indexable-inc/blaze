@@ -14,6 +14,10 @@ pub enum Var {
     Home,
     /// `HARNESS_HOME`: the daemon's home (default `$HOME/.harness`).
     HarnessHome,
+    /// `CLAUDE_CONFIG_DIR`: Claude Code's home, whose chats the library reads (default `$HOME/.claude`).
+    ClaudeConfigDir,
+    /// `CODEX_HOME`: Codex's home, whose chats the library reads (default `$HOME/.codex`).
+    CodexHome,
     /// `HARNESS_BIN`: the `harness` binary to start the daemon with (default: next to this one, else on `PATH`).
     HarnessBin,
     /// `HARNESS_WEB_URL`: Learn's page served from a dev server in place of the built one.
@@ -91,9 +95,11 @@ pub enum Var {
 
 impl Var {
     /// Every variable, in declaration order (a [`Config`]'s slots).
-    pub const ALL: [Var; 53] = [
+    pub const ALL: [Var; 55] = [
         Var::Home,
         Var::HarnessHome,
+        Var::ClaudeConfigDir,
+        Var::CodexHome,
         Var::HarnessBin,
         Var::WebUrl,
         Var::Select,
@@ -156,6 +162,8 @@ impl Var {
         match self {
             Var::Home => "HOME",
             Var::HarnessHome => "HARNESS_HOME",
+            Var::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
+            Var::CodexHome => "CODEX_HOME",
             Var::HarnessBin => "HARNESS_BIN",
             Var::WebUrl => "HARNESS_WEB_URL",
             Var::Select => "HARNESS_NATIVE_SELECT",

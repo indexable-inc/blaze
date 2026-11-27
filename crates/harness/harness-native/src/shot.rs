@@ -38,7 +38,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     if let Some(g) = cfg.get(Var::Gallery) {
         if g == "genui" {
             genui = Some((crate::gallery::load_genui(&app, 32.0)?, crate::gallery::genui_tree(&cfg)?));
-            crate::gallery::genui_cells(&cfg)?;
+            crate::gallery::genui_cells(&cfg, app.shared())?;
         } else {
             crate::gallery::load(&app, 32.0, g == "prims")?;
         }
