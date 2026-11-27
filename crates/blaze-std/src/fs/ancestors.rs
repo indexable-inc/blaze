@@ -1,12 +1,12 @@
 //! The folders above the start folder (std.md, "Folders above the start folder"):
-//! [`Fs::ancestors`] hands out an [`Ancestor`] per folder, nearest first, up to the granted
+//! [`Fs::ancestors_in`] hands out an [`Ancestor`] per folder, nearest first, up to the granted
 //! top. An ancestor is read-only by its type: it has `stat`, `read_all` and `list`, and the
 //! name it reads by, blaze-core's [`blaze_core::Above`], is taken by `Effect::Above` alone, which
 //! reads. No `Dir`, `File` or write effect can name a file above the start, and the only way to
 //! make an `Above` is [`blaze_core::Ancestors::above`] on the driver's own answer, which refuses a
 //! step past the granted top and a name that walks back down into the start.
 
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
 use core::fmt;
 
 use blaze_core::{Above, AboveOp, AboveRefused, Ancestors, Done, Effect, FileName};
@@ -16,7 +16,7 @@ use blaze_own::Vec as OwnVec;
 use super::{Fs, Meta};
 use crate::{Plant, Stopped, cx::Cx, io::Io, mem::Bytes, path::Path};
 
-/// One folder above the start folder, from [`Fs::ancestors`]: read-only.
+/// One folder above the start folder, from [`Fs::ancestors_in`]: read-only.
 #[derive(Clone)] // clone: authority held, refcounts
 pub struct Ancestor {
     io: Io,
@@ -109,14 +109,7 @@ impl Fs {
     /// The folders above the start folder, nearest first, up to the granted top (std.md,
     /// "Folders above the start folder"): the filesystem's root for a command, none for a
     /// program launched with a run spec. Asked of the driver here, once per call; nothing of
-    /// it is read at start.
-    pub fn ancestors(&self, cx: &Cx) -> Result<Vec<Ancestor>, AncestorError> {
-        let ancestors = self.asked(cx)?;
-        // clone: authority held, refcounts.
-        Ok((1..=ancestors.depth()).map(|up| Ancestor { io: self.io.clone(), ancestors: ancestors.clone(), up }).collect())
-    }
-
-    /// [`Fs::ancestors`] in `frame`: the folders above, nearest first, up to the granted top.
+    /// it is read at start. The list is made in `frame`.
     pub fn ancestors_in<'a>(&self, cx: &Cx, frame: &'a Frame) -> Result<OwnVec<Ancestor, &'a Frame>, AncestorError> {
         let ancestors = self.asked(cx)?;
         let depth = usize::from(ancestors.depth());

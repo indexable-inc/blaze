@@ -1093,7 +1093,7 @@ pub(crate) enum Plant {
     OrderTokenTwice,
     /// A task resumed from a wait is put on another worker than the one it started on.
     TaskMigrates,
-    /// `Fs::ancestors` asks the driver for every folder above the start, not only the granted
+    /// `Fs::ancestors_in` asks the driver for every folder above the start, not only the granted
     /// ones: the bound not checked.
     AncestorsUnbounded,
 }

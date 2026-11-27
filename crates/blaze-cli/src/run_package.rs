@@ -11,7 +11,7 @@
 //! `[workspace]` whose `exclude` does not leave it out, else the package alone. The walk up to
 //! the start folder is the workspace's one manifest reader's (blaze-manifest `Layout`, started
 //! at the package); above the start folder it is the read-only ancestors' (bstd
-//! `Fs::ancestors`), which can find a root there but give no folder to check it as (a checkout
+//! `Fs::ancestors_in`), which can find a root there but give no folder to check it as (a checkout
 //! is a `Dir` beneath the start), so such a root is a refusal naming it and how to start
 //! there ([`PickError::RootAboveStart`]), never the package read alone against a root that
 //! says otherwise.
@@ -729,7 +729,7 @@ enum Want {
 /// package is `package` beneath the start folder (`""`: the start folder).
 fn above(cx: &Cx, fs: &Fs, package: &str, want: Want, frame: &Frame) -> Result<Option<Owned>, CliError> {
     let failed = |error: AncestorError| CliError::RunPackage(PickError::Above(error));
-    let ancestors = fs.ancestors(cx).map_err(failed)?;
+    let ancestors = fs.ancestors_in(cx, frame).map_err(failed)?;
     let manifest = Path::new(MANIFEST)?;
     let mut bytes = Bytes::new_in(frame, "a manifest above the start folder");
     for (at, ancestor) in ancestors.iter().enumerate() {

@@ -1,5 +1,5 @@
 //! The folders above the start folder (std.md, "Folders above the start folder"):
-//! `Fs::ancestors` gives exactly the granted ones, nearest first, each reading what the world
+//! `Fs::ancestors_in` gives exactly the granted ones, nearest first, each reading what the world
 //! put there; a walk up finds the nearest `Cargo.toml`; a step past the granted top and a name
 //! that walks back down into the start are typed refusals. That no write reaches them is the
 //! types' (refusals/ancestor_read_only.rs, refusals/ancestor_made_by_fs.rs).

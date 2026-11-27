@@ -571,7 +571,7 @@ pub struct SimWorld {
     /// What standard output and standard error are drawn on, in that order: not terminals
     /// unless a test says so.
     pub ttys: [crate::term::Tty; 2],
-    /// The folders above its root, nearest first ([`crate::fs::Fs::ancestors`]): none unless a
+    /// The folders above its root, nearest first ([`crate::fs::Fs::ancestors_in`]): none unless a
     /// test says so.
     pub above: Vec<blaze_core::sim::SimAbove>,
     /// How many of them are granted: all by default.
@@ -633,7 +633,7 @@ pub struct NativeWorld<'a> {
     /// The seed of [`Io::rng`]'s generator: `None` draws it from the host's secure source at
     /// the first [`Io::rng`], so a program that never asks for randomness never draws.
     pub seed: Option<u64>,
-    /// How many folders above `root` it may read ([`crate::fs::Fs::ancestors`]): every one
+    /// How many folders above `root` it may read ([`crate::fs::Fs::ancestors_in`]): every one
     /// up to the filesystem's root (`u8::MAX`) for a command, none for a launched program.
     pub above: u8,
     /// The bounds its waits, closes and trace end by.
@@ -791,7 +791,7 @@ impl Io {
 
     /// The world's lock: a shared world's, or a hosted run's escape, made now if this is its
     /// first use. Everything off a hosted run's hot path reaches its world here.
-    /// How many folders above the root this world may read ([`crate::fs::Fs::ancestors`]):
+    /// How many folders above the root this world may read ([`crate::fs::Fs::ancestors_in`]):
     /// none for a hosted run, whose wire carries none.
     pub(crate) fn above_most(&self) -> u8 {
         match &self.reach {

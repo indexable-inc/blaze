@@ -2415,7 +2415,8 @@ mod tests {
                 z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
                 z ^ (z >> 31)
             };
-            let mut core: ReaperCore<(usize, bool)> = ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant);
+            let mut core: ReaperCore<(usize, bool)> =
+                ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant, blaze_own::testing::heap().shared());
             // Active simulated workers: `(item_id, permanently_wedged)`.
             let mut workers = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
             let mut reaped = 0usize;
@@ -2548,7 +2549,8 @@ mod tests {
         // while `pending == 0` must reserve every slot so the next admission is refused BEFORE
         // any of them wedge, and retiring all reserved owners keeps `active + pending + reserved`
         // strictly bounded at `MAX_WORKERS + MAX_PENDING`.
-        let mut cap_core: ReaperCore<usize> = ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant);
+        let mut cap_core: ReaperCore<usize> =
+            ReaperCore::new(MAX_WORKERS, MAX_PENDING, plant, blaze_own::testing::heap().shared());
         for _ in 0..(MAX_WORKERS + MAX_PENDING) {
             if !cap_core.try_reserve() {
                 return Err("reaper oracle: try_reserve failed before MAX_WORKERS + MAX_PENDING");
@@ -2615,7 +2617,8 @@ mod tests {
                 rng ^= rng << 17;
                 rng
             };
-            let mut core = StandbyReaperCore::<u64>::new(MAX_WORKERS, MAX_PENDING, plant);
+            let mut core =
+                StandbyReaperCore::<u64>::new(MAX_WORKERS, MAX_PENDING, plant, blaze_own::testing::heap().shared());
             let mut spawning_queue: VecDeque<bool> = VecDeque::new();
             let mut live_reserved = 0usize;
             let mut live_idle_workers = 0usize;
@@ -2786,7 +2789,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn run_lock_runtime_dst(plant: bstd::procs::hermetic::LockPlant) -> Result<u64, &'static str> {
-        use bstd::procs::hermetic::{AttemptSignal, LockBackend, LockRuntime};
+        use bstd::procs::hermetic::{AttemptSignal, LockBackend, LockFault, LockRuntime, LockRuntimeOpts};
         use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::collections::VecDeque;
         use std::sync::{Arc as StdArc, Mutex as StdMutex};
@@ -2871,7 +2874,7 @@ mod tests {
         }
 
         impl LockBackend<TrackedHandle> for SimLockBackend {
-            fn open_and_try_lock(&self) -> Result<Option<TrackedHandle>, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+            fn open_and_try_lock(&self) -> Result<Option<TrackedHandle>, LockFault> {
                 let r = self.state.lock().expect("sim state lock").next_u64();
                 if r % 5 == 0 {
                     // Contended attempt.
@@ -2887,7 +2890,7 @@ mod tests {
                 }))
             }
 
-            fn unlock_and_close(&self, handle: TrackedHandle) -> Result<(), blaze_own::String<blaze_own::SharedAlloc<'static>>> {
+            fn unlock_and_close(&self, handle: TrackedHandle) -> Result<(), LockFault> {
                 handle.unlocked.store(true, Ordering::Release);
                 drop(handle);
                 Ok(())
@@ -2964,7 +2967,12 @@ mod tests {
             let dropped_on_caller = StdArc::new(AtomicUsize::new(0));
             // Small cap (`max_workers = 2, max_pending = 4`) deterministically saturates workers,
             // queues reapers, and exercises spawn failures on every seed.
-            let rt = LockRuntime::new(2, 4, plant);
+            let rt = LockRuntime::new(LockRuntimeOpts {
+                max_workers: 2,
+                max_pending: 4,
+                plant,
+                alloc: blaze_own::testing::heap().shared(),
+            });
             let backend = blaze_own::Arc::new_in(
                 SimLockBackend {
                     state: StdMutex::new(SimState {
