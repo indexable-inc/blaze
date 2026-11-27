@@ -1,12 +1,10 @@
 //! `blaze run`'s program, after its check: the package's source files read through bstd and
-//! handed to the walking skeleton's straight line (`blaze_ladder::run::run_program`: the new
-//! front end over the toolchain's shelf), which places the code in this process and calls
-//! `main` (crates/blaze-cli/tests/ladder/README.md, route (e)). A reached function this build
-//! cannot make is a stub: the program runs, and stops by name only if it calls one. Which
-//! process the program runs in is decided first, before anything is built
-//! (`blaze_ladder::run::entry_start`, the program's start as the launcher's form): every
-//! program goes to its own process (own_process.rs; run.md "Every program runs in the child")
-//! and is never built here.
+//! handed to the program's own process (own_process.rs `run_own`; run.md "Every program runs
+//! in the child"), whose functions run_parent.rs's `CommandFront` makes from records as they
+//! are reached. A reached function this build cannot make is a stub: the program runs, and
+//! stops by name only if it calls one. Which process the program runs in is decided first,
+//! before anything is built (`blaze_ladder::run::entry_start`, the program's start as the
+//! launcher's form); the program is never built or run in this process.
 
 use blaze_ladder::run::OverflowChecks;
 use blaze_manifest::layout::panic;
