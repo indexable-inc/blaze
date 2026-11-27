@@ -1281,6 +1281,42 @@ pub(crate) struct RunTally {
     /// The record walk's own counts (body_ids.rs `Counts`): its names' longest, most items and
     /// arena bytes among them; `None` when the run never started the walk.
     pub walk: Option<body_ids::Counts>,
+    /// The run viewer's files in `v2/runs/`; `None` with telemetry off (own_process.rs).
+    pub telemetry: Option<TelemetryFiles>,
+}
+
+/// The run viewer's files of one run (`<stem>.build.json` written twice, the `.telem` ring and
+/// `.meta` removed at its end): lossy by design, since the program runs without them, so each
+/// write or removal that failed is counted here for the profile's `run` line, never dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct TelemetryFiles {
+    /// The `v2/runs/` folder could not be opened: nothing written or removed.
+    pub folder_unopened: bool,
+    pub written: u32,
+    pub unwritten: u32,
+    pub removed: u32,
+    /// Removals that failed (a file not there is not one).
+    pub unremoved: u32,
+    /// The home's `.blaze` folder could not be opened to look at the viewer's lock: the ring and
+    /// its meta are kept for `blaze gc` to sweep (gc.rs), not removed under a viewer.
+    pub viewer_unknown: bool,
+}
+
+impl TelemetryFiles {
+    pub(crate) const NONE: TelemetryFiles = TelemetryFiles { folder_unopened: false, written: 0, unwritten: 0, removed: 0, unremoved: 0, viewer_unknown: false };
+}
+
+impl fmt::Display for TelemetryFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.folder_unopened {
+            return f.write_str("telemetry files: none written, the folder v2/runs/ not opened");
+        }
+        write!(f, "telemetry files: {} written, {} not written, {} removed, {} not removed", self.written, self.unwritten, self.removed, self.unremoved)?;
+        if self.viewer_unknown {
+            f.write_str("; the viewer's lock not looked at (the .blaze folder not opened): the ring kept for blaze gc")?;
+        }
+        Ok(())
+    }
 }
 
 /// The body ids and the maker: made on the first row stepped.

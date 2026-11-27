@@ -65,6 +65,14 @@ enum RunCleanup {
     KeepForViewer,
 }
 
+/// One of the run viewer's files written into `v2/runs/`, its outcome counted in `files`.
+fn publish_run_file(cx: &Cx, dir: &bstd::fs::Dir<bstd::fs::ReadWrite>, name: &str, body: &[u8], files: &mut run_parent::TelemetryFiles) {
+    match Path::new(name).map(|rel| dir.publish(cx, &rel, bstd::fs::Content::bytes(body), bstd::fs::Durable::No)) {
+        Ok(Ok(_)) => files.written = files.written.saturating_add(1),
+        Ok(Err(_)) | Err(_) => files.unwritten = files.unwritten.saturating_add(1),
+    }
+}
+
 fn decide_run_cleanup(open: blaze_run::viewer::OpenExplore, viewer_active: bool) -> RunCleanup {
     match (open, viewer_active) {
         (blaze_run::viewer::OpenExplore::No, false) => RunCleanup::UnlinkTelemAndMeta,
@@ -111,6 +119,16 @@ pub enum OwnError {
     OpenWithoutTelemetry { why: &'static str },
     /// A line on the command's error stream.
     Out(bstd::out::OutError),
+    /// A variable's name blaze reads (`HOME`, `BLAZE_NO_TELEMETRY`) is not a name.
+    EnvName(bstd::env::VarNameError),
+    /// The command's env may not read a variable the run reads: refused, never taken as unset.
+    EnvNotAllowed(bstd::env::NotAllowed),
+}
+
+/// The command's variable `name` (`None`: unset); one the env may not read is an error.
+fn own_var<'e>(env: &'e bstd::env::Env, name: &str) -> Result<Option<&'e str>, OwnError> {
+    let key = VarName::new(name).map_err(OwnError::EnvName)?;
+    env.get(&key).map_err(OwnError::EnvNotAllowed)
 }
 
 impl fmt::Display for OwnError {
@@ -136,6 +154,8 @@ impl fmt::Display for OwnError {
             OwnError::StartList(error) => write!(f, "`blaze run` did not start the program (run.md stage 7): {error}"),
             OwnError::OpenWithoutTelemetry { why } => write!(f, "{rule}: `--open` needs live telemetry, and {why}"),
             OwnError::Out(error) => write!(f, "`blaze run`: the error stream: {error}"),
+            OwnError::EnvName(error) => write!(f, "{rule}: {error}"),
+            OwnError::EnvNotAllowed(error) => write!(f, "{rule}: {error}"),
         }
     }
 }
@@ -240,10 +260,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // library is a file there, engine_native.rs).
     let home: &str = match overrides.store_home {
         Some(h) => h,
-        None => {
-            let home_name = VarName::new("HOME").map_err(|_| OwnError::Parent(ParentError::NoHome))?;
-            env.get(&home_name).ok().flatten().ok_or(OwnError::Parent(ParentError::NoHome))?
-        }
+        None => own_var(env, "HOME")?.ok_or(OwnError::Parent(ParentError::NoHome))?,
     };
     let records = Path::new(RECORDS).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
     let folder = fs.home(cx, home, &records).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
@@ -316,11 +333,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     }
     // Live shared-memory telemetry ring (non-comptime, opt-out via `BLAZE_NO_TELEMETRY=1`);
     // opening the Explore web page is opt-in via `blaze run --open`.
-    let no_telemetry = VarName::new("BLAZE_NO_TELEMETRY")
-        .ok()
-        .and_then(|name| env.get(&name).ok().flatten())
-        .is_some();
-    let runs_dir = Path::new(".blaze/v2/runs").ok().and_then(|rel| fs.home(cx, home, &rel).ok());
+    let no_telemetry = own_var(env, "BLAZE_NO_TELEMETRY")?.is_some();
     let run_stem = if line.form != EntryForm::Comptime && !no_telemetry {
         let cert = today.certificate.prefix();
         Some(bstd::mem::format_in!(
@@ -338,7 +351,22 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let telem_path = run_stem.as_ref().map(|stem| {
         bstd::mem::format_in!(frame, "{}/.blaze/v2/runs/{}.telem", home.trim_end_matches('/'), stem.as_str())
     });
-    if let (Some(dir), Some(stem)) = (runs_dir.as_ref(), run_stem.as_ref()) {
+    // The run viewer's folder, with telemetry on: one it cannot open is counted (TelemetryFiles).
+    let mut files = run_stem.as_ref().map(|_| run_parent::TelemetryFiles::NONE);
+    let runs_dir = match files.as_mut() {
+        None => None,
+        Some(files) => {
+            let rel = Path::new(".blaze/v2/runs").map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
+            match fs.home(cx, home, &rel) {
+                Ok(dir) => Some(dir),
+                Err(_) => {
+                    files.folder_unopened = true;
+                    None
+                }
+            }
+        }
+    };
+    if let (Some(dir), Some(stem), Some(files)) = (runs_dir.as_ref(), run_stem.as_ref(), files.as_mut()) {
         let reason = match listed {
             run_parent::ListHeld::Today => "Certificate cache hit (start list pre-placed)",
             run_parent::ListHeld::Other => "Certificate changed (source or dependency edit invalidated start list)",
@@ -356,9 +384,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             reason,
         );
         let name = bstd::mem::format_in!(frame, "{}.build.json", stem.as_str());
-        if let Ok(rel) = Path::new(name.as_str()) {
-            let _ = dir.publish(cx, &rel, bstd::fs::Content::bytes(body.as_bytes()), bstd::fs::Durable::No);
-        }
+        publish_run_file(cx, dir, name.as_str(), body.as_bytes(), files);
     }
     let telemetry = match (line.form, no_telemetry, telem_path.as_ref()) {
         (_, _, Some(path)) => Telemetry::On(path.as_str()),
@@ -377,8 +403,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     };
     let tally = lazy.tally();
     let start_tally = needs.start_tally(lazy.built(), listed);
-    *counted = Some(run_parent::RunTally { codes: tally, start: start_tally, lowerings: lazy.lowering_counts(), walk: lazy.walk_counts() });
-    if let (Some(dir), Some(stem)) = (runs_dir.as_ref(), run_stem.as_ref()) {
+    *counted = Some(run_parent::RunTally { codes: tally, start: start_tally, lowerings: lazy.lowering_counts(), walk: lazy.walk_counts(), telemetry: files });
+    if let (Some(dir), Some(stem), Some(files)) = (runs_dir.as_ref(), run_stem.as_ref(), files.as_mut()) {
         let exit_code = ran.as_ref().ok().map(|r| r.status);
         let status_str = match exit_code {
             Some(0) => "ok",
@@ -431,29 +457,35 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             reason,
         );
         let name = bstd::mem::format_in!(frame, "{}.build.json", stem.as_str());
-        if let Ok(rel) = Path::new(name.as_str()) {
-            let _ = dir.publish(cx, &rel, bstd::fs::Content::bytes(body.as_bytes()), bstd::fs::Durable::No);
-        }
+        publish_run_file(cx, dir, name.as_str(), body.as_bytes(), files);
         // Reclaim the 256 KiB `.telem` ring and `.meta` immediately on child exit when `--open`
         // was not passed and no live viewer holds `v2/runs/viewer.lock` (1 stat fast path when
         // no viewer has run; leaves files for the viewer's 15s collector when one is active).
         let viewer_active = match launch.open {
             blaze_run::viewer::OpenExplore::Open => true,
-            blaze_run::viewer::OpenExplore::No => {
-                Path::new(".blaze")
-                    .ok()
-                    .and_then(|rel| fs.home(cx, home, &rel).ok())
-                    .map_or(false, |blaze_dir| crate::gc::viewer_lock_is_held(cx, &blaze_dir))
-            }
+            // A `.blaze` folder it cannot open: whether a viewer is there is unknown, so the ring
+            // is kept (as under a viewer) for `blaze gc`, and that is counted.
+            blaze_run::viewer::OpenExplore::No => match Path::new(".blaze").map(|rel| fs.home(cx, home, &rel)) {
+                Ok(Ok(blaze_dir)) => crate::gc::viewer_lock_is_held(cx, &blaze_dir),
+                Ok(Err(_)) | Err(_) => {
+                    files.viewer_unknown = true;
+                    true
+                }
+            },
         };
         if decide_run_cleanup(launch.open, viewer_active) == RunCleanup::UnlinkTelemAndMeta {
             for ext in [".telem", ".meta"] {
                 let leaf = bstd::mem::format_in!(frame, "{}{ext}", stem.as_str());
-                if let Ok(rel) = Path::new(leaf.as_str()) {
-                    let _ = dir.remove(cx, &rel, bstd::fs::Durable::No);
+                match Path::new(leaf.as_str()).map(|rel| dir.remove(cx, &rel, bstd::fs::Durable::No)) {
+                    Ok(Ok(_)) => files.removed = files.removed.saturating_add(1),
+                    Ok(Err(error)) if error.kind == bstd::fs::FsKind::NotFound => {}
+                    Ok(Err(_)) | Err(_) => files.unremoved = files.unremoved.saturating_add(1),
                 }
             }
         }
+    }
+    if let Some(tally) = counted.as_mut() {
+        tally.telemetry = files;
     }
     // A crash the program's handler told by place, named while the walk is alive (rule 19,
     // run_fault.rs): the fn by its path, the trap by the instruction in its record.
@@ -619,6 +651,21 @@ fn start_env<'e>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A variable the run reads that the command's env may not read is refused by name, not
+    /// taken as unset: `HOME` is not "no home", `BLAZE_NO_TELEMETRY` is not "telemetry on".
+    #[test]
+    fn a_run_variable_the_env_may_not_read_is_an_error_not_unset() {
+        let vars = bstd::env::Vars::from_pairs_in(&[("HOME", "/h"), ("BLAZE_NO_TELEMETRY", "1")], blaze_own::testing::heap().alloc());
+        let whole = bstd::env::Env::from_vars(vars);
+        let path = VarName::new("PATH").expect("a name");
+        let narrowed = whole.only(core::slice::from_ref(&path));
+        for name in ["HOME", "BLAZE_NO_TELEMETRY"] {
+            assert!(matches!(own_var(&narrowed, name), Err(OwnError::EnvNotAllowed(_))), "{name} read as unset through a narrowed env");
+            assert!(matches!(own_var(&whole, name), Ok(Some(_))), "{name} not read where it may be");
+        }
+        assert!(matches!(own_var(&narrowed, "PATH"), Ok(None)), "an allowed, unset variable");
+    }
 
     /// Asserts: the launcher is found beside the binary; a hosted program gets
     /// `BLAZE_LAUNCH_GRANTS` (empty with no grant, the pair with one); a `c-main` program gets

@@ -465,6 +465,9 @@ impl fmt::Display for Phases {
             if let Some(walk) = tally.walk {
                 writeln!(f, "run walk     {walk}")?;
             }
+            if let Some(files) = tally.telemetry {
+                writeln!(f, "run          {files}")?;
+            }
         }
         if let Some(read) = self.run_names {
             writeln!(f, "run          {read}")?;
@@ -617,7 +620,7 @@ mod tests {
         let mut phases = Phases::new(io.need_clock().expect("the simulated clock"));
         let start = StartTally { placed: 0, answered: 0, data: 0, positioned: 0, resolved: 0, built: Built::Head, held: ListHeld::None };
         let lowerings = LoweringCounts { bodies_lowered: 7, lower_again: 2, forks: 1, typing: None };
-        phases.code_records = Some(RunTally { codes: Tally::default(), start, lowerings, walk: None });
+        phases.code_records = Some(RunTally { codes: Tally::default(), start, lowerings, walk: None, telemetry: None });
         let profile = std::format!("{phases}");
         assert!(profile.lines().any(|line| line == "run          bodies lowered 7, lower_again calls 2, forks 1"), "{profile}");
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("the simulated context");
