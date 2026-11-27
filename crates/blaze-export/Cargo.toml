@@ -20,6 +20,8 @@ blaze-code.workspace = true
 blaze-own.workspace = true
 # O(1) symbol, data, and import index tables (`FixedState` SwissTable, `#![no_std]`).
 blaze-hash.workspace = true
+# The report's profile and identity digits; a pinned dylib's digest checked as lowercase hex.
+blaze-hex.workspace = true
 # The domain-separated BLAKE3 `Hasher`: fold digests, the file's identity (`LC_UUID`, build id).
 # By path, as blaze-code takes it: the workspace entry turns on its `serde` adapter.
 blaze-ids.workspace = true

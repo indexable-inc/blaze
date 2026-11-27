@@ -78,6 +78,8 @@ blaze-manifest = { workspace = true, default-features = false }
 blaze-fetch.workspace = true
 # examples/crates.rs: `PackageEdition`, `BlazeEdition::prelude`: what a blaze edition puts in scope.
 edition.workspace = true
+# examples/workspace.rs and crates.rs: a record's file name and a digest's short digits.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

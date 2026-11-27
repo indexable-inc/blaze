@@ -723,7 +723,7 @@ pub fn build_dir_name(ws: &Path) -> String {
 }
 
 fn is_build_id(text: &str) -> bool {
-    text.len() == 32 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    blaze_hex::decode_lower_array::<16>(text.as_bytes()).is_ok()
 }
 
 /// The build directory the daemon of `home` gave the workspace at `ws` when no target directory

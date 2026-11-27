@@ -23,6 +23,8 @@ blaze-own.workspace = true
 blaze-cbor.workspace = true
 # LEB128 of the unwind entry (frame.rs): the one home, on blaze-own alone.
 blaze-leb128.workspace = true
+# A record's short digits in a refusal (`ImageError::NotGiven`).
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # A test's root allocator (`blaze_own::testing::heap()`), in place of the global heap.

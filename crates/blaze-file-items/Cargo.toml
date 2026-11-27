@@ -51,6 +51,8 @@ blaze-expand.workspace = true
 blaze-sim.workspace = true
 # `Aligned`: a record's bytes at the alignment its view reads them at.
 blaze-format.workspace = true
+# examples/scratch.rs: the records' digest in words.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

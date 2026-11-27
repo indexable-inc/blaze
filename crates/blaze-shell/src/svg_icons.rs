@@ -670,7 +670,15 @@ impl<'s> Iterator for Attributes<'s> {
 
 fn parse_color<'s>(v: &'s str) -> Result<Option<[f32; 4]>, SvgError<'s>> {
     let v = v.trim();
-    let byte = |s: &str| u8::from_str_radix(s, 16).map_err(|_| SvgError::BadHex { color: v });
+    // One digit (`#abc`'s) or two.
+    let byte = |s: &str| {
+        let digits = s.as_bytes();
+        let one = match digits {
+            [d] => blaze_hex::nibble(*d),
+            _ => blaze_hex::decode_array::<1>(digits).ok().map(|[b]| b),
+        };
+        one.ok_or(SvgError::BadHex { color: v })
+    };
     let hex = |s: &str| byte(s).map(|b| f32::from(b) / 255.0);
     Ok(Some(match v {
         "none" | "transparent" => return Ok(None),

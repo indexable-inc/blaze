@@ -46,7 +46,7 @@ use blaze_script::input::{self, Fields, Input, InputError};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
 use blaze_toolchain::side::{SideTriple, TargetSide, cut_triples};
-use blaze_toolchain::{Hex, ToolchainView, parse_hex};
+use blaze_toolchain::ToolchainView;
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
 
 const SCRIPT: &str = "toolchain_cut";
@@ -313,7 +313,7 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
         }
         (LockSource::Registry { .. }, Origin::Workspace) => {
             let Checksum::Sha256(hex) = &p.checksum else { fail(&format!("{what}: the lock has no checksum")) };
-            let Some(sha256) = parse_hex(hex.as_str().as_bytes()) else { fail(&format!("{what}: a checksum that is not 64 hex digits")) };
+            let Ok(sha256) = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()) else { fail(&format!("{what}: a checksum that is not 64 hex digits")) };
             let source_id = SourceId::Crate { name, version: &version, sha256 };
             let (pack, view): (&'static [u8], PackView<'static>) = if let Some(sources) = source.sources
                 && let Ok(bytes) = std::fs::read(sources.join(source_id.key().to_string()))
@@ -703,8 +703,8 @@ fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTree
 /// `bytes` on the shelf under its digest: written to a temporary name and renamed, or, when a
 /// file of that name is there, read and compared.
 fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
-    let name = Hex::of(digest);
-    let path = shelf.join(name.as_str());
+    let name = blaze_hex::Hex(digest);
+    let path = shelf.join(name.to_string());
     if let Ok(there) = std::fs::read(&path) {
         if there != bytes {
             fail(&format!("{}: a file under this digest holds other bytes; remove it", path.display()));
@@ -743,7 +743,7 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
     };
     let from = prefix.join(member);
     let bytes = std::fs::read(&from).unwrap_or_else(|e| fail(&format!("{}: {e}", from.display())));
-    let got = Hex::of(&blaze_sha256::digest(&bytes));
+    let got = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
     if got.as_str() != want {
         fail(&format!("{}: sha256 {got}, {} pins {want} for {target}", from.display(), pin_path.display()));
     }
@@ -983,7 +983,8 @@ fn main() {
     let pinned_path = tree.join("crates/blaze-toolchain/PINNED");
     if args.check {
         let pinned = std::fs::read(&pinned_path).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
-        if parse_hex(&pinned) != Some(id.0) {
+        // The pin file is the 64 digits and an optional newline.
+        if blaze_hex::decode_lower_array::<32>(pinned.strip_suffix(b"\n").unwrap_or(&pinned)) != Ok(id.0) {
             fail(&format!("{} is not {id}: run toolchain_cut with \"write_pin\": true", pinned_path.display()));
         }
         println!("check         {} is the tree's toolchain", pinned_path.display());

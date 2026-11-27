@@ -27,6 +27,8 @@ blaze-own = { workspace = true, features = ["std"] }
 blaze-text.workspace = true
 bgit.workspace = true
 blaze-base64.workspace = true
+# An SVG's and an image's `#rgb`/`#rrggbb[aa]` colours read.
+blaze-hex.workspace = true
 blaze-git.workspace = true
 blaze-html.workspace = true
 blaze-preview.workspace = true

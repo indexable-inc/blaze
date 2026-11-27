@@ -486,11 +486,9 @@ impl fmt::Display for ImageError<'_> {
             }
             ImageError::TlsAccessOwn { of } => write!(f, "`{of}`: a thread-local access of its own bytes"),
             ImageError::Unwind { of, why } => write!(f, "`{of}`: its unwind entry: {why}"),
-            ImageError::NotGiven { id } => write!(
-                f,
-                "record {:02x}{:02x}{:02x}{:02x} is named and was not given",
-                id.0[0], id.0[1], id.0[2], id.0[3]
-            ),
+            ImageError::NotGiven { id } => {
+                write!(f, "record {} is named and was not given", blaze_hex::Hex(&id.0[..4]))
+            }
             ImageError::Page { page } => write!(f, "a page of {page} bytes is no power of two"),
             ImageError::TooManySlots { slots, most } => {
                 write!(f, "{slots} slots, past the {most} a launcher's table holds")

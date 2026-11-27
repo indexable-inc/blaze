@@ -185,7 +185,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
     if image.platform != Platform::MacosArm64 {
         return Err(DylibError::NotMac);
     }
-    if identifier.len() != 64 || !identifier.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if blaze_hex::decode_lower_array::<32>(identifier.as_bytes()).is_err() {
         return Err(DylibError::Identifier { len: identifier.len() });
     }
     if !image.tls.is_empty() {
