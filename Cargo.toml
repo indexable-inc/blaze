@@ -590,26 +590,12 @@ rustls = { path = "vendor/rustls" }
 cef-dll-sys = { path = "crates/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
-arrow-array = { version = "60.1.0", default-features = false }
 astlog = { path = "tools/astlog/cli" }
-crossbeam-channel = "0.5.17"
-crossbeam-queue = "0.3.14"
 gpu = { path = "crates/gpu" }
 gpu-macros = { path = "crates/gpu-macros" }
 parking_lot = "0.12.5"
-aho-corasick = "1.1.5"
-arrayvec = "0.7.8"
-either = "1.19.0"
-expect-test = "1.5.1"
-indexmap = { version = "2.14.2", features = ["serde"] }
-itertools = "0.15.0"
 scripts = { path = "scripts" }
-smallvec = { version = "1.16.4", features = [
-    "const_new",
-    "union",
-    "const_generics",
-] }
-tracing = { version = "0.1.44", default-features = false, features = ["std", "release_max_level_debug"] }
+tracing ={ version = "0.1.44", default-features = false, features = ["std", "release_max_level_debug"] }
 tracing-tree = "0.4.1"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = [
     "registry",
