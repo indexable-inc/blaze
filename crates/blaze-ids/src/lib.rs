@@ -16,7 +16,6 @@
 #![deny(unsafe_code)]
 
 use core::{alloc::Allocator, fmt, hash, marker::PhantomData, num::NonZeroUsize};
-use std::alloc::Global;
 
 // The once-cell, the spin lock and the atomics are blaze-swiss's: `core`'s atomics, or the
 // model checker's in a model build (docs/v2/plan/design/model-checker.md, "The switch").
@@ -424,9 +423,8 @@ pub trait Interner<T>: Sync {
 /// past [`Interner::len`].
 ///
 /// Its chunks, shards and indexes are in `A`, the allocator its maker names
-/// ([`Sharded::new_in`]). The default `Global` is the old form's ([`Sharded::new`]), kept for the
-/// callers outside this crate until they name theirs; it goes with them.
-pub struct Sharded<T, A: Allocator + Clone = Global> {
+/// ([`Sharded::new_in`]).
+pub struct Sharded<T, A: Allocator + Clone> {
     slots: Chunks<T, A>,
     /// The first index no shard has claimed.
     next: AtomicU64,
@@ -521,14 +519,6 @@ fn chunk_of(raw: u32) -> (usize, usize) {
     let biased = raw as usize / FIRST + 1;
     let chunk = (usize::BITS - 1 - biased.leading_zeros()) as usize;
     (chunk, raw as usize - FIRST * ((1 << chunk) - 1))
-}
-
-impl<T: Send + Sync> Sharded<T, Global> {
-    /// [`Sharded::new_in`] on the global heap: the old form, for the callers outside this
-    /// crate that name no allocator yet (blaze-resolve's `PACKAGE_IDS`); it goes with them.
-    pub fn new(shards: Shards) -> Sharded<T, Global> {
-        Sharded::new_in(shards, Global)
-    }
 }
 
 impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {

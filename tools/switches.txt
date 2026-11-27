@@ -20,9 +20,26 @@ crates/blaze-emit/src/sota/regalloc.rs	crates/blaze-emit/src/sota/mra.rs	docs/v2
 crates/blaze-engine/src/pages.rs	crates/blaze-answer	D157 (end-state.md)	the engine's stored answer written through blaze-answer; pages.rs deleted
 crates/blaze-flow-lower	crates/blaze-body-flow	D119 (backend-next.md "One lowering", P7)	P7: the borrow check reads blaze-body-flow's projection of the body; blaze-flow-lower, its oracle until then, deleted
 crates/blaze-flow-lower	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: the one lowering is blaze-body-lower; blaze-flow-lower deleted
-crates/blaze-inproc	crates/blaze-launch	docs/v2/plan/design/launcher.md	dev runs and tests place code through blaze-launch; blaze-inproc's CodeMemory deleted
+crates/blaze-format/src/hex.rs	crates/blaze-hex	rule 30: one home of hex text	every caller of blaze-format's hex ported to blaze-hex; hex.rs deleted
+crates/blaze-format/src/leb.rs	crates/blaze-leb128	rule 30: one home of LEB128	every caller of blaze-format's leb ported to blaze-leb128; leb.rs deleted
+crates/blaze-inproc	crates/blaze-launchdocs/v2/plan/design/launcher.md	dev runs and tests place code through blaze-launch; blaze-inproc's CodeMemory deleted
 crates/blaze-inproc	crates/blaze-launch-rt	docs/v2/plan/design/launcher.md	the launched program's side is blaze-launch-rt; blaze-inproc deleted
 crates/blaze-ladder/src/front2/program/tabled.rs	crates/blaze-ladder/src/front2/program/lazy	docs/v2/plan/design/one-front-end.md (ladder-split.md D3)	the ladders, the survey and the suite run over LazyProgram; Front2Program, tabled.rs, suite.rs, walk_report.rs, left_out.rs and reach/ deleted
 crates/blaze-ladder/src/place.rs	crates/blaze-run	D159 (ladder-split.md D3)	rungs run through blaze-run's Parent; place.rs, trap.rs, stub.rs, argv.rs, build_from and run/run_built deleted
 crates/blaze-proc-macro/src/server.rs	crates/blaze-macro-run/src/server.rs	D175 (D193 point 1, piece 0)	proc macros run through blaze-macro-run's session; blaze-proc-macro's server deleted
 crates/blaze-scope/src/resolve.rs	crates/blaze-scope/src/cells	D158	names decided by module cells on demand; CrateScope and the per-module core in resolve.rs deleted
+crates/blaze-std/src/hex.rs	crates/blaze-hex	rule 30: one home of hex text	bstd's hex callers ported to blaze-hex (bstd re-exports it or names it); hex.rs deleted
+#
+# Item-level switches the path rows cannot hold: the old and new forms are in ONE file, or the
+# new form is in a file the base already had (a row would be a rise the check refuses). One
+# line each: <file of the old item> <old> -> <new> [<file of the new item>]; what deletes the
+# old is the same in every case: its last caller ported, then the old form deleted.
+# crates/blaze-file-items/src/lib.rs: free outline, outline_fed_by, outline_tokens, outline_item, outline_with, outline_with_extensions, outline_auto_extensions, outline_hashed_by -> OutlineScratch methods (crates/blaze-file-items/src/walk.rs)
+# crates/blaze-format-core/src/writer.rs: Writer::on_the_global_heap_until_ported -> Writer::new; Aligned -> AlignedIn
+# crates/blaze-h1/src/out.rs: impl Out for alloc::vec::Vec<u8> -> impl Out for blaze_own::Vec<u8, B>
+# crates/blaze-ids/src/fuse.rs: Fuse8::of, decode, encode -> of_in, decode_in, encode_into
+# crates/blaze-launch/src/sink.rs: impls for alloc's Vec -> impls for blaze_own::Vec
+# crates/blaze-sim/src/tape.rs: RecordIn::values_into -> values_in
+# crates/blaze-sim/src/text.rs: parse -> parse_in; print -> write_tape
+# crates/blaze-std/src/io/native_in.rs: Io::native_in (and until_switched) -> Io::native_in_heap; blocked on blaze-launcher's main taking a Heap grant
+# crates/blaze-surface/src/column.rs: RecordBytes -> blaze_own::AVec (crates/blaze-own)
