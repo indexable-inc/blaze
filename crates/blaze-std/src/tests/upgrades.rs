@@ -491,22 +491,24 @@ fn net_connect_with_and_open_native_quiet_limits() {
     // `open_native` uses `Limits::QUIET` by default and `Limits::USUAL` when `BLAZE_TRACE=1`.
     let dir = std::env::temp_dir().join(format!("bstd-upgrades-limits-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let quiet = crate::rt::open_native(
+    let quiet = crate::rt::open_native_heap(
         blaze_core::testing::os(),
         crate::args::ArgList::given(Vec::new()),
         crate::env::Vars::given(Vec::new()),
         &dir,
         0,
+        crate::mem::Heap::of(blaze_own::testing::heap()),
     )
     .expect("quiet native world");
     assert_eq!(quiet.limits().trace_most, 0);
 
-    let traced = crate::rt::open_native(
+    let traced = crate::rt::open_native_heap(
         blaze_core::testing::os(),
         crate::args::ArgList::given(Vec::new()),
         crate::env::Vars::given(vec![("BLAZE_TRACE".to_owned(), "1".to_owned())]),
         &dir,
         0,
+        crate::mem::Heap::of(blaze_own::testing::heap()),
     )
     .expect("traced native world");
     assert_eq!(traced.limits().trace_most, Limits::USUAL.trace_most);
@@ -621,12 +623,13 @@ fn native_readonly_inline_calls_and_quiet_spans_take_zero_world_locks() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     std::fs::write(dir.join("hello.txt"), b"lock-free-read").expect("seed file");
 
-    let io = crate::rt::open_native(
+    let io = crate::rt::open_native_heap(
         blaze_core::testing::os(),
         crate::args::ArgList::given(Vec::new()),
         crate::env::Vars::given(Vec::new()),
         &dir,
         0,
+        crate::mem::Heap::of(blaze_own::testing::heap()),
     )
     .expect("quiet native io");
     let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
@@ -680,12 +683,13 @@ fn dir_read_all_confined_blocks_leaf_and_intermediate_symlink_escapes() {
     std::os::unix::fs::symlink(outside.join("secret.txt"), root_path.join("leaf_escape")).expect("leaf symlink");
     std::os::unix::fs::symlink(&outside, root_path.join("dir_escape")).expect("dir symlink");
 
-    let io = crate::rt::open_native(
+    let io = crate::rt::open_native_heap(
         blaze_core::testing::os(),
         crate::args::ArgList::given(Vec::new()),
         crate::env::Vars::given(Vec::new()),
         &root_path,
         0,
+        crate::mem::Heap::of(blaze_own::testing::heap()),
     )
     .expect("native io");
     let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
