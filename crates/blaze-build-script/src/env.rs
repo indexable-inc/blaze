@@ -20,7 +20,10 @@
 //! - for an `-apple-darwin` target, `MACOSX_DEPLOYMENT_TARGET`
 //!   ([`crate::toolchain::MACOS_MIN`]): not cargo's, but what `cc` reads first, so it never asks
 //!   `xcrun --show-sdk-version` (a deferred tool) for the `-mmacosx-version-min` of its
-//!   compiles; a compiler probe's row (pins/answers/clang.json) is keyed with it.
+//!   compiles; a compiler probe's row (pins/answers/clang.json) is keyed with it;
+//! - for each pinned native input the root manifest grants the package
+//!   (docs/v2/plan/design/native-inputs.md), its declared variable set to its mount's guest
+//!   path, `/native/<name>` ([`Env::give_native`]); never a path of the machine.
 //!
 //! Not set: `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_LINKER`, `PATH`, `HOME`, and every
 //! variable of the user's: a switch such as `LIBC_CI` is unset.
@@ -84,6 +87,33 @@ pub struct Given<'s, 'u> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Env<'a> {
     pub vars: AVec<'a, (AString<'a>, AString<'a>)>,
+}
+
+/// A native input's variable that is already set (by blaze, or by another input): refused, never
+/// overwritten (rule 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VarTaken<'v> {
+    pub var: &'v str,
+}
+
+impl core::fmt::Display for VarTaken<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the native input's variable `{}` is already set for this script (native-inputs.md)", self.var)
+    }
+}
+
+impl<'a> Env<'a> {
+    /// A native input given (native-inputs.md): `var` set to `guest`, the input's mount
+    /// (`/native/<name>`), in its sorted place, so it is in the key as every variable is.
+    pub fn give_native<'v>(&mut self, var: &'v str, guest: &str, alloc: Alloc<'a>) -> Result<(), VarTaken<'v>> {
+        match self.vars.binary_search_by(|(n, _)| n.as_str().cmp(var)) {
+            Ok(_) => Err(VarTaken { var }),
+            Err(at) => {
+                self.vars.insert(at, (AString::from_str_in(var, alloc), AString::from_str_in(guest, alloc)));
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Env<'_> {
