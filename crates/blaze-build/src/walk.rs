@@ -3855,7 +3855,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// `(**self).call(args)`): that value, on top of the stack, is replaced by its fields, and
     /// its repr and pass in `reprs` and `passes` by theirs. A field of an aggregate is passed by
     /// its address inside the tuple: the tuple is the caller's copy already.
-    fn spread_tuple(&mut self, reprs: &mut Vec<Repr, A>, passes: &mut Vec<Pass, A>) -> Result<(), BuildError> {
+    fn spread_tuple(&mut self, reprs: &mut blaze_own::Vec<Repr, A>, passes: &mut blaze_own::Vec<Pass, A>) -> Result<(), BuildError> {
         let lost = || malformed("a \"rust-call\" call without its tuple of arguments");
         let repr = reprs.pop().ok_or_else(lost)?;
         passes.pop().ok_or_else(lost)?;
@@ -7506,8 +7506,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let item = instance.item;
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
         let n = list.len();
-        let mut reprs = Vec::with_capacity_in(n, self.alloc);
-        let mut passes = Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
         // A C-variadic callee: its declared count splits the arguments (walk/c_variadic.rs).
         let declared = self.adts.c_variadic(item).map(|d| d as usize);
         if declared.is_some() {
@@ -7593,8 +7593,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let item = instance.item;
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
         let n = list.len();
-        let mut reprs = Vec::with_capacity_in(n, self.alloc);
-        let mut passes = Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
         let mut wide = Repr::None;
         for (i, &a) in list.iter().enumerate() {
             if i == 0 && by_value {
@@ -7730,8 +7730,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Self::c_variadic_abi(e, abi, Some(nounwind))?;
         }
         let n = list.len();
-        let mut reprs = Vec::with_capacity_in(n, self.alloc);
-        let mut passes = Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
         for (i, &a) in list.iter().enumerate() {
             let t = self.adjusted_ty(a)?;
             let g = self.ground_ty(t).map_err(|error| Self::ty_err(a, error))?;
