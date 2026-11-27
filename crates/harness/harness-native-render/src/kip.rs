@@ -10,19 +10,20 @@ use crate::pack::Frame;
 use harness_native_kip::MascotQuad;
 use harness_native_kip::model::Vertex;
 use bytemuck::{Pod, Zeroable};
-use dispatch2::DispatchData;
+use crate::gpu::{ShaderError, ShaderWhy, entry, library};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::collections::HashMap;
 use core::ptr::NonNull;
 
 mod bindings {
-    include!(concat!(env!("OUT_DIR"), "/mascot_bindings.rs"));
+    include!("../shaders/gen/mascot_bindings.rs");
 }
 
-static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mascot.metallib"));
+/// shaders/mascot.slang as MSL, as slangc wrote it (scripts/src/bin/shaders.rs); compiled when the renderer is made
+/// ([`library`]).
+const MASCOT_MSL: &str = include_str!("../shaders/gen/mascot.metal");
 
 /// Samples a pixel of the picture takes.
 const SAMPLES: usize = 4;
@@ -75,23 +76,30 @@ fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
 }
 
 impl Mascots {
-    pub fn new(dev: &Dev) -> Self {
-        let data = DispatchData::from_bytes(METALLIB);
-        let lib = dev.newLibraryWithData_error(&data).expect("mascot metallib");
-        let f = |n: &str| lib.newFunctionWithName(&NSString::from_str(n)).unwrap_or_else(|| panic!("shader entry {n} missing from mascot.metallib"));
+    /// Kip's pipelines on `dev`, from mascot.metal compiled.
+    ///
+    /// # Errors
+    /// mascot.metal that Metal does not compile, an entry missing from it, or a pipeline Metal does not make ([`ShaderError`]).
+    pub fn new(dev: &Dev) -> Result<Self, ShaderError> {
+        const SHADER: &str = "mascot";
+        let lib = library(dev, SHADER, MASCOT_MSL)?;
+        let made = |desc: &MTLRenderPipelineDescriptor, vs: &'static str, fs: &'static str| {
+            dev.newRenderPipelineStateWithDescriptor_error(desc)
+                .map_err(|error| ShaderError { shader: SHADER, why: ShaderWhy::Pipeline { vs, fs, error } })
+        };
 
         let desc = MTLRenderPipelineDescriptor::new();
-        desc.setVertexFunction(Some(&f("mascot_vs")));
-        desc.setFragmentFunction(Some(&f("mascot_fs")));
+        desc.setVertexFunction(Some(&entry(&lib, SHADER, "mascot_vs")?));
+        desc.setFragmentFunction(Some(&entry(&lib, SHADER, "mascot_fs")?));
         desc.setRasterSampleCount(SAMPLES);
         desc.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
         // SAFETY: attachment 0 always exists.
         unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(PIXEL_FORMAT);
-        let mesh = dev.newRenderPipelineStateWithDescriptor_error(&desc).unwrap_or_else(|e| panic!("pipeline mascot_vs/mascot_fs: {e}"));
+        let mesh = made(&desc, "mascot_vs", "mascot_fs")?;
 
         let desc = MTLRenderPipelineDescriptor::new();
-        desc.setVertexFunction(Some(&f("mascot_quad_vs")));
-        desc.setFragmentFunction(Some(&f("mascot_quad_fs")));
+        desc.setVertexFunction(Some(&entry(&lib, SHADER, "mascot_quad_vs")?));
+        desc.setFragmentFunction(Some(&entry(&lib, SHADER, "mascot_quad_fs")?));
         // SAFETY: attachment 0 always exists.
         let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         att.setPixelFormat(PIXEL_FORMAT);
@@ -100,7 +108,7 @@ impl Mascots {
         att.setSourceAlphaBlendFactor(MTLBlendFactor::One);
         att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
         att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-        let composite = dev.newRenderPipelineStateWithDescriptor_error(&desc).unwrap_or_else(|e| panic!("pipeline mascot_quad_vs/mascot_quad_fs: {e}"));
+        let composite = made(&desc, "mascot_quad_vs", "mascot_quad_fs")?;
 
         let dd = MTLDepthStencilDescriptor::new();
         dd.setDepthCompareFunction(MTLCompareFunction::Less);
@@ -114,7 +122,7 @@ impl Mascots {
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
         let sampler = dev.newSamplerStateWithDescriptor(&sd).expect("mascot sampler");
         let memoryless = dev.supportsFamily(MTLGPUFamily::Apple1);
-        Self { dev: dev.clone(), mesh, composite, depth, sampler, memoryless, meshes: HashMap::new(), pictures: HashMap::new(), serial: 0 }
+        Ok(Self { dev: dev.clone(), mesh, composite, depth, sampler, memoryless, meshes: HashMap::new(), pictures: HashMap::new(), serial: 0 })
     }
 
     fn texture(&self, format: MTLPixelFormat, (w, h): (usize, usize), samples: usize) -> Option<Tex> {

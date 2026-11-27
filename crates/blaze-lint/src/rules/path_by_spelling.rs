@@ -434,6 +434,10 @@ mod tests {
         assert!(found(R, text, marked.scope(FILE)).is_empty());
         assert_eq!(found(R, text, unmarked.scope(FILE)).len(), 1);
         assert_ne!(marked.scope(FILE).key(), FILE.key());
+        // A crate root's mark is the root file's alone (`file_marks: file.file_marks` in
+        // `RootMarks::join`; OR the root's in and this flips).
+        let module = crate::RootMarks::read("fn g() {}\n");
+        assert_eq!(found(R, text, marked.join(module).scope(FILE)).len(), 1);
     }
 
     #[test]

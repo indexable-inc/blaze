@@ -13,7 +13,6 @@
 
 use core::alloc::Allocator;
 
-use blaze_int::Int;
 use blaze_own::Vec;
 
 /// Pure data-parallel execution seam for sans-IO plain-store algorithms (Rule 14, Rule 78).
@@ -132,7 +131,7 @@ impl<'a> ShuffledPar<'a> {
         if bound <= 1 {
             return 0;
         }
-        let bound_u64 = bound.widen_to::<u64>();
+        let bound_u64 = u64::try_from(bound).unwrap_or(u64::MAX);
         let draw = match &self.source {
             ShuffleSource::Seed(state) => {
                 let mut z = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -143,8 +142,7 @@ impl<'a> ShuffledPar<'a> {
             }
             ShuffleSource::Tape(tape) => tape.below(bound_u64, "par_shuffle"),
         };
-        // fits: `draw` is below `bound_u64`, which was the usize `bound`.
-        draw.narrow_or_stop::<usize>()
+        usize::try_from(draw).unwrap_or(0)
     }
 
     fn shuffle<T>(&self, slice: &mut [T]) {

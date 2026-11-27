@@ -88,6 +88,8 @@ blaze-sort.workspace = true
 blaze-tab.workspace = true
 blaze-tar.workspace = true
 blaze-toml.workspace = true
+# `error::ignored` records each ignored error (why, file, line) on the profile ring.
+blaze-trace.workspace = true
 blaze-unicode.workspace = true
 blaze-units.workspace = true
 # bstd::git: sans-IO Starship-class Git prompt and status core driven over bstd::fs.

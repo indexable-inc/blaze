@@ -1,4 +1,5 @@
-//! The Metal renderer: pipelines from the Slang metallib, instance rings, one pass per target a frame draws (the window,
+//! The Metal renderer: pipelines from the Slang shaders' checked-in MSL (shaders/gen/, written by `scripts shaders`;
+//! Metal compiles it when the renderer is made: [`library`]), instance rings, one pass per target a frame draws (the window,
 //! and each windowed overlay's window: [`Pass`]), all in one command buffer.
 //!
 //! Copied from den-native's gpu.rs (github.com/andrewgazelka/den) and stripped to what harness draws: panels, glyphs and
@@ -11,12 +12,13 @@ use crate::media::Media;
 use crate::pack::{GlyphInst, ImageInst, LineInst, PanelInst, PathInst, SpriteInst, SurfaceInst};
 use block2::RcBlock;
 use bytemuck::Pod;
-use dispatch2::{DispatchData, DispatchRetained, DispatchSemaphore, DispatchTime};
+use dispatch2::{DispatchRetained, DispatchSemaphore, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
 use objc2_quartz_core::CAMetalDrawable as _;
+use blaze_text::{Put, Show, Shown};
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -26,10 +28,12 @@ use std::rc::Rc;
 pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 pub const FRAMES: usize = 3;
 
-static METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/harness.metallib"));
-include!(concat!(env!("OUT_DIR"), "/harness_bindings.rs"));
+/// shaders/harness.slang as MSL, as slangc wrote it (scripts/src/bin/shaders.rs, `{"command": "write", ..}`); its first
+/// line names the `.slang` digest it was made from, which the gate's `shaders stale` row holds to the source.
+const HARNESS_MSL: &str = include_str!("../shaders/gen/harness.metal");
+include!("../shaders/gen/harness_bindings.rs");
 
-/// Slot of an entry point's parameter, from the table build.rs read out of the generated MSL.
+/// Slot of an entry point's parameter, from the table `scripts shaders` read out of the generated MSL.
 fn slot(entry: &str, param: &str) -> usize {
     BINDINGS
         .iter()
@@ -98,14 +102,80 @@ fn s(x: &str) -> Retained<NSString> {
     NSString::from_str(x)
 }
 
-fn pipeline(dev: &Dev, lib: &Retained<ProtocolObject<dyn MTLLibrary>>, vs: &str, fs: &str) -> Pso {
+pub type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
+
+/// Why one of the renderer's shaders could not be made ready, naming it (`harness` or `mascot`: shaders/<name>.slang,
+/// compiled from shaders/gen/<name>.metal).
+pub struct ShaderError {
+    pub shader: &'static str,
+    pub why: ShaderWhy,
+}
+
+pub enum ShaderWhy {
+    /// Metal refused the checked-in MSL.
+    Compile(Retained<NSError>),
+    /// An entry point the renderer binds is not in the compiled library.
+    NoEntry(&'static str),
+    /// Metal could not make the pipeline of these two entries.
+    Pipeline { vs: &'static str, fs: &'static str, error: Retained<NSError> },
+}
+
+impl Show for ShaderError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("shaders/").str(self.shader).str(".slang (its MSL shaders/gen/").str(self.shader).str(".metal): ");
+        match &self.why {
+            ShaderWhy::Compile(e) => out.str("Metal could not compile it: ").str(&e.localizedDescription().to_string()),
+            ShaderWhy::NoEntry(n) => out.str("its entry point ").str(n).str(" is not in the compiled library"),
+            ShaderWhy::Pipeline { vs, fs, error } => out
+                .str("Metal could not make the pipeline ")
+                .str(vs)
+                .str("/")
+                .str(fs)
+                .str(": ")
+                .str(&error.localizedDescription().to_string()),
+        };
+    }
+}
+
+impl core::fmt::Display for ShaderError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+/// The options shaders/gen/'s MSL is compiled with: what the build script's `xcrun metal -std=metal3.1 -ffast-math` gave.
+/// No SDK is chosen: the device's own compiler builds for the OS it runs on, so the old per-SDK table (macosx,
+/// iphoneos, iphonesimulator with `-mios-version-min=17.0`) has no counterpart; Metal 3.1 is still iOS 17's and macOS 14's.
+#[allow(deprecated, reason = "`mathMode` is macOS 15's and iOS 18's; the harness loads on iOS 17, where only `fastMathEnabled` exists")]
+fn compile_options() -> Retained<MTLCompileOptions> {
+    let opts = MTLCompileOptions::new();
+    opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
+    opts.setFastMathEnabled(true);
+    opts
+}
+
+/// `shader`'s library, compiled from its checked-in MSL `msl` on this thread before the first frame (as media/shader.rs
+/// compiles an element's MSL, but waited for: the renderer has no frame without it). This costs start-up time that the
+/// old prebuilt `.metallib` did not: unmeasured, likely tens of milliseconds for harness.metal on a cold start; Metal
+/// keeps compiled libraries in its own on-disk shader cache, keyed by the source, so later starts read them back.
+pub fn library(dev: &Dev, shader: &'static str, msl: &'static str) -> Result<Library, ShaderError> {
+    dev.newLibraryWithSource_options_error(&s(msl), Some(&compile_options()))
+        .map_err(|e| ShaderError { shader, why: ShaderWhy::Compile(e) })
+}
+
+/// The function `name` of `shader`'s library `lib`.
+pub fn entry(
+    lib: &Library,
+    shader: &'static str,
+    name: &'static str,
+) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, ShaderError> {
+    lib.newFunctionWithName(&s(name)).ok_or(ShaderError { shader, why: ShaderWhy::NoEntry(name) })
+}
+
+fn pipeline(dev: &Dev, lib: &Library, vs: &'static str, fs: &'static str) -> Result<Pso, ShaderError> {
     let desc = MTLRenderPipelineDescriptor::new();
-    let f = |n: &str| {
-        lib.newFunctionWithName(&s(n))
-            .unwrap_or_else(|| panic!("shader entry {n} missing from the metallib"))
-    };
-    desc.setVertexFunction(Some(&f(vs)));
-    desc.setFragmentFunction(Some(&f(fs)));
+    desc.setVertexFunction(Some(&entry(lib, "harness", vs)?));
+    desc.setFragmentFunction(Some(&entry(lib, "harness", fs)?));
     // SAFETY: attachment 0 always exists.
     let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     att.setPixelFormat(PIXEL_FORMAT);
@@ -116,16 +186,25 @@ fn pipeline(dev: &Dev, lib: &Retained<ProtocolObject<dyn MTLLibrary>>, vs: &str,
     att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     dev.newRenderPipelineStateWithDescriptor_error(&desc)
-        .unwrap_or_else(|e| panic!("pipeline {vs}/{fs}: {e}"))
+        .map_err(|error| ShaderError { shader: "harness", why: ShaderWhy::Pipeline { vs, fs, error } })
 }
 
 impl Renderer {
-    /// A renderer on `dev`. The brand marks' outlines (icons.rs) are built in `scratch` and copied into Metal buffers;
-    /// nothing of `scratch` is kept.
+    /// [`Self::compiled`], ending the process on a shader that does not compile. Kept until its callers (harness-native's
+    /// window.rs, shot.rs and ios.rs, harness-video's main.rs) take the error from [`Self::compiled`]; then it goes.
     pub fn new(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Self {
+        Self::compiled(dev, scratch).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A renderer on `dev`, its shaders compiled from their checked-in MSL ([`library`]). The brand marks' outlines
+    /// (icons.rs) are built in `scratch` and copied into Metal buffers; nothing of `scratch` is kept.
+    ///
+    /// # Errors
+    /// A shader Metal does not compile, an entry point missing from it, or a pipeline Metal does not make, naming the
+    /// shader ([`ShaderError`]).
+    pub fn compiled(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, ShaderError> {
         let queue = dev.newCommandQueue().expect("command queue");
-        let data = DispatchData::from_bytes(METALLIB);
-        let lib = dev.newLibraryWithData_error(&data).expect("metallib");
+        let lib = library(&dev, "harness", HARNESS_MSL)?;
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);
@@ -164,15 +243,15 @@ impl Renderer {
         let curves = fixed(bytemuck::cast_slice(&marks.curves[..]));
         let bands = fixed(bytemuck::cast_slice(&marks.bands[..]));
         let media = Rc::new(RefCell::new(Media::new(&dev)));
-        Self {
-            panel: pipeline(&dev, &lib, "panel_vs", "panel_fs"),
-            glyph: pipeline(&dev, &lib, "glyph_vs", "glyph_fs"),
-            line: pipeline(&dev, &lib, "line_vs", "line_fs"),
-            path: pipeline(&dev, &lib, "path_vs", "path_fs"),
-            sprite: pipeline(&dev, &lib, "sprite_vs", "sprite_fs"),
-            image: pipeline(&dev, &lib, "image_vs", "image_fs"),
-            kips: crate::kip::Mascots::new(&dev),
-            surface: pipeline(&dev, &lib, "surface_vs", "surface_fs"),
+        Ok(Self {
+            panel: pipeline(&dev, &lib, "panel_vs", "panel_fs")?,
+            glyph: pipeline(&dev, &lib, "glyph_vs", "glyph_fs")?,
+            line: pipeline(&dev, &lib, "line_vs", "line_fs")?,
+            path: pipeline(&dev, &lib, "path_vs", "path_fs")?,
+            sprite: pipeline(&dev, &lib, "sprite_vs", "sprite_fs")?,
+            image: pipeline(&dev, &lib, "image_vs", "image_fs")?,
+            kips: crate::kip::Mascots::new(&dev)?,
+            surface: pipeline(&dev, &lib, "surface_vs", "surface_fs")?,
             dev,
             queue,
             sampler,
@@ -184,7 +263,7 @@ impl Renderer {
             sem: DispatchSemaphore::new(FRAMES as isize),
             gpu_ms: std::sync::Arc::default(),
             media,
-        }
+        })
     }
 
     /// The live pictures Surface nodes show: the host reads shader status and video state from it (and, in the offscreen
