@@ -202,9 +202,6 @@ pub enum ExternalOutcome {
 }
 
 impl ExternalOutcome {
-    /// `SIGINT`: the first signal a cancel sends.
-    pub const SIGINT: i32 = 2;
-
     /// The exit code the shell records: the code itself, `128 + signal` for a signal (sent by
     /// the shell or not), 124 for a passed deadline (`timeout(1)`), 127 for a failed spawn.
     pub const fn exit_code(self) -> i32 {
