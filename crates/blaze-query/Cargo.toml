@@ -1,0 +1,21 @@
+[package]
+name = "blaze-query"
+description = "The one answer of a query against the world (docs/v2/plan/design/query-answers.md): `Answer<T, Q>` is have, absent (the world says there is none) or need (the record is not made; `Q` names what to make), with errors outside it; the need is a linear `Needed<Q>` that `?` passes up to the driver and no method turns into absent or a default"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+# None: the answer is below every crate that asks or answers (blaze-typeck, blaze-scope,
+# blaze-borrow, blaze-flow-lower, blaze-build, blaze-ladder, blaze-ask, blaze-facts).
+[dependencies]
+
+[lints]
+workspace = true

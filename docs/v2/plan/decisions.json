@@ -1810,6 +1810,14 @@
    "recommended": "A rule on every Result<T, E> lost: binary_search's and compare_exchange's Err is no error, and it could not be rolled out crate by crate.",
    "why": "Class 1 of the 2026-11-27 cleanup: ~5,100 silent discards in 137 crates (an rg approximation of the lint's shapes); a failed stat read as mtime 0 let gc delete a live run's files. Rule 3 (no-fallback) said it in prose only.",
    "state": "decided by the owner 2026-11-27 (design approved; checker specified, not built)"
+  },
+  {
+   "id": "D225",
+   "date": "2026-11-27",
+   "decision": "A fact asked of the world answers blaze_query::Answer<T, Q>: have, absent (the record says there is none) or need (the record is not made; Q names what to make), with errors outside as Result<Answer<T, Q>, E> and read with `??` (docs/v2/plan/design/query-answers.md). The need is a #[blaze::linear] Needed<Q> that `?` passes only into an Answer, a Must or a Result whose error is From<Needed<Q>>; no method turns it into absent or a default (require and have_or_absent with a gate's proof are the two conversions). A trait marked #[blaze::query] is held by the deny lint blaze::query_option (no Option or bool facts). blaze-borrow Selected's four clause facts are the first port; the other query traits are rows in tools/switches.txt.",
+   "recommended": "A fourth variant Answer::Error(E): one residual holding the need and the error, split again by every receiver, where an Err(_) arm catches both (classes 1 and 2 merged).",
+   "why": "Class 2 of the 2026-11-27 cleanup: the query traits answer 290 facts as Option or bool, whose None/false is both 'there is none' and 'not computed yet', so a lookup made before its record is filed reads an empty answer and the result depends on the order of the work (rule 21).",
+   "state": "decided by the owner 2026-11-27 (design approved); the type and the Selected port written, not compiled; the lint written, not registered"
   }
  ]
 }

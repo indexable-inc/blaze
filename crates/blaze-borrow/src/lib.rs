@@ -47,8 +47,9 @@ mod tests;
 
 pub use call::{CallScratch, call, call_in};
 pub use inst::{
-    Arg, Ask, Callee, Clause, ClauseIn, EnvId, Envs, GenericArgs, ImplHead, ImplValue, Inst, Late, NotSelected, RpititTarget, Selected,
-    Selection, SelfShape, Side, Sig, Slots, Typed, ValueKind, instantiate, instantiate_into, split_fn_col, split_fn_col_into,
+    Arg, Ask, Callee, Clause, ClauseIn, Clauses, EnvId, Envs, FactRefused, GenericArgs, HeadNeed, ImplHead, ImplValue, Inst, Late,
+    NotSelected, Rpitit, RpititTarget, Selected, Selection, SelfShape, Side, Sig, Slots, Typed, ValueKind, head_read, instantiate,
+    instantiate_into, split_fn_col, split_fn_col_into,
 };
 pub use relate::{ClosureSig, Constraints, Cx, Kind, Owner, clauses, head_eq, relate, relate_sides, well_formed};
 pub use sink::FlowConstraints;
@@ -337,6 +338,27 @@ pub enum Refused {
     Unselected { item: ItemKey, node: PTy, trait_: ItemKey, name: Option<Name>, why: NotSelected },
     /// An input that does not fit its own description.
     Malformed { item: ItemKey, node: PTy, what: Bad },
+    /// A fact the call rule asked of the selections is not made: the head record to make
+    /// ([`inst::HeadNeed`]). The need of a [`blaze_query::Answer`], passed up by `?` to the
+    /// driver; never read as "no clause".
+    Unmade(inst::HeadNeed),
+    /// A fact the call rule asked of the selections has no answer: a refused head, a malformed
+    /// input, two answers ([`inst::FactRefused`]).
+    Fact(inst::FactRefused),
+}
+
+/// `?` on a [`blaze_query::Answer`] in the walk: the need is the walk's [`Refused::Unmade`], the
+/// one place the walk takes a need apart.
+impl From<blaze_query::Needed<inst::HeadNeed>> for Refused {
+    fn from(need: blaze_query::Needed<inst::HeadNeed>) -> Refused {
+        Refused::Unmade(need.hand_up())
+    }
+}
+
+impl From<inst::FactRefused> for Refused {
+    fn from(why: inst::FactRefused) -> Refused {
+        Refused::Fact(why)
+    }
 }
 
 impl core::fmt::Display for Refused {
@@ -361,6 +383,10 @@ impl core::fmt::Display for Refused {
             Refused::Malformed { item, node, what } => {
                 write!(f, "borrow: call of item {:#034x}: malformed at type node {}: {what:?} (rule 19)", item.0, node.0)
             }
+            Refused::Unmade(need) => {
+                write!(f, "borrow: a call's clauses read the head of item {:#034x}, which is not made yet (query-answers.md)", need.item.0)
+            }
+            Refused::Fact(why) => write!(f, "borrow: a call's clauses could not be read: {why:?} (query-answers.md)"),
         }
     }
 }

@@ -7,6 +7,8 @@
 # path does not exist is refused. Checked by scripts/src/bin/homes.rs
 # (`{"command": "switches-check", "base": ".."}`) in the gate. One path a field, from the root.
 # old path	new path	decision or doc	what deletes the old
+crates/blaze-borrow/src/inst.rs	crates/blaze-query	D225 (query-answers.md)	`Selected`'s eight bool facts (relates_nothing, is_auto_trait, ..) answer blaze_query::Answer with flow-lower `Facts`; the trait marked #[blaze::query]
+crates/blaze-build/src/lib.rs	crates/blaze-query	D225 (query-answers.md)	`Adts`' 33 Option and 2 Result<Option> facts answer blaze_query::Answer; the trait marked #[blaze::query]
 crates/blaze-build/src/walk.rs	crates/blaze-body-build	D119 (backend-next.md "One lowering", P7)	P7: front2 builds each instance from the body through blaze-body-build; the walk is deleted
 crates/blaze-build/src/walk.rs	crates/blaze-body-drops	D119 (backend-next.md "One lowering", P7)	P7: drops elaborated body to body by blaze-body-drops; the walk's own drop lowering goes with the walk
 crates/blaze-build/src/walk.rs	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: a checked body is lowered once by blaze-body-lower; the walk's lowering is deleted
@@ -14,21 +16,27 @@ crates/blaze-cast	crates/blaze-int	rule 30: two homes of named number casts; no 
 crates/blaze-cli-spec/src/app.rs	crates/blaze-std/src/cli.rs	AGENTS.md scope (`bstd::cli` for CLI binaries); no decision row names the survivor	every CLI parses with bstd::cli; app.rs deleted
 crates/blaze-cli/src/engine_check.rs	crates/blaze-engine/src/kinds.rs	D157 (end-state.md; cli-split.md Wave 0e)	each stage of engine_check.rs's seven-way `checking` becomes a TaskKind run by blaze-engine (D157's order: Outline, Script, Lint, Body, Head, CrateNames, UnitGraph, Manifest); `checking`, HeadsOnce, member rows, listing records, the journal checkpoint and work::Record deleted
 crates/blaze-consteval/src/machine	crates/blaze-body-eval	D119 rule 7 (backend-next.md "One lowering", P5, P7)	P7: constants evaluated over the body by blaze-body-eval; the machine's own compiler deleted (its memory stays)
+crates/blaze-consteval/src/machine.rs	crates/blaze-query	D225 (query-answers.md)	the machine's own `Answer<T>{Done, Need}` and `Stop::Need` are blaze_query::Answer and Needed; `ConstWorld`'s 6 Option and 1 bool facts answer Answer; the trait marked #[blaze::query]
 crates/blaze-drive/src/answers.rs	crates/blaze-answer	D157 (end-state.md)	the answer table read and written through blaze-answer; answers.rs deleted
 crates/blaze-emit/src/sota/isel.rs	crates/blaze-emit/src/sota/misel.rs	docs/v2/plan/design/sota-a64-architecture.md (V3)	the Sota tier selects through MFunc (misel); V2's isel.rs deleted
 crates/blaze-emit/src/sota/regalloc.rs	crates/blaze-emit/src/sota/mra.rs	docs/v2/plan/design/sota-a64-architecture.md (V3)	the Sota tier allocates on MFunc (mra); V2's regalloc.rs deleted
 crates/blaze-engine/src/pages.rs	crates/blaze-answer	D157 (end-state.md)	the engine's stored answer written through blaze-answer; pages.rs deleted
+crates/blaze-facts/src/answer.rs	crates/blaze-query	D225 (query-answers.md)	blaze-facts' `Answer` (Missing / Unknown) is blaze_query::Answer with its own need; answer.rs deleted
 crates/blaze-flow-lower	crates/blaze-body-flow	D119 (backend-next.md "One lowering", P7)	P7: the borrow check reads blaze-body-flow's projection of the body; blaze-flow-lower, its oracle until then, deleted
 crates/blaze-flow-lower	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: the one lowering is blaze-body-lower; blaze-flow-lower deleted
+crates/blaze-flow-lower/src/lib.rs	crates/blaze-query	D225 (query-answers.md)	`Facts`' 27 Option and 13 bool facts (assoc_item, rpitit_opaque, impl_fn, trait_lifetimes, ..) answer blaze_query::Answer; the trait marked #[blaze::query]
 crates/blaze-format/src/hex.rs	crates/blaze-hex	rule 30: one home of hex text	every caller of blaze-format's hex ported to blaze-hex; hex.rs deleted
 crates/blaze-format/src/leb.rs	crates/blaze-leb128	rule 30: one home of LEB128	every caller of blaze-format's leb ported to blaze-leb128; leb.rs deleted
 crates/blaze-inproc	crates/blaze-launchdocs/v2/plan/design/launcher.md	dev runs and tests place code through blaze-launch; blaze-inproc's CodeMemory deleted
 crates/blaze-inproc	crates/blaze-launch-rt	docs/v2/plan/design/launcher.md	the launched program's side is blaze-launch-rt; blaze-inproc deleted
 crates/blaze-ladder/src/front2/program/tabled.rs	crates/blaze-ladder/src/front2/program/lazy	docs/v2/plan/design/one-front-end.md (ladder-split.md D3)	the ladders, the survey and the suite run over LazyProgram; Front2Program, tabled.rs, suite.rs, walk_report.rs, left_out.rs and reach/ deleted
 crates/blaze-ladder/src/place.rs	crates/blaze-run	D159 (ladder-split.md D3)	rungs run through blaze-run's Parent; place.rs, trap.rs, stub.rs, argv.rs, build_from and run/run_built deleted
+crates/blaze-ladder/src/seam.rs	crates/blaze-query	D225 (query-answers.md)	`FrontEnd`'s 42 Option, 2 bool and 11 Result<Option|bool> facts answer blaze_query::Answer; the trait marked #[blaze::query]
 crates/blaze-proc-macro/src/server.rs	crates/blaze-macro-run/src/server.rs	D175 (D193 point 1, piece 0)	proc macros run through blaze-macro-run's session; blaze-proc-macro's server deleted
 crates/blaze-scope/src/resolve.rs	crates/blaze-scope/src/cells	D158	names decided by module cells on demand; CrateScope and the per-module core in resolve.rs deleted
 crates/blaze-std/src/hex.rs	crates/blaze-hex	rule 30: one home of hex text	bstd's hex callers ported to blaze-hex (bstd re-exports it or names it); hex.rs deleted
+crates/blaze-typeck/src/region_facts.rs	crates/blaze-query	D225 (query-answers.md)	`RegionFacts`' reads answer Result<Answer<T, HeadNeed>, RegionsUnread>: `UnreadWhy::NoHead` (not filed and no such part at once) split into the need and an error; blaze-borrow `head_read` deleted
+crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	typeck `World`'s Option and bool facts answer blaze_query::Answer; the trait marked #[blaze::query]
 #
 # Item-level switches the path rows cannot hold: the old and new forms are in ONE file, or the
 # new form is in a file the base already had (a row would be a rise the check refuses). One
