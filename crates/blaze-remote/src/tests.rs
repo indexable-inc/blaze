@@ -25,7 +25,7 @@ use blaze_sim::{Broke, Broken, Config, Tape};
 
 use crate::{
     PLANT, Plant,
-    bucket::{Bucket, Failure, Machine, Misuse, Op, Replies, Step, drive},
+    bucket::{Bucket, Failure, Machine, Misuse, Op, Replies, Step, drive::drive},
     bundle::{self, Bundle, BundleId},
     cmd::Connect,
     exec::{self, Batch, ExecRefused, Outcome, RecordRef, Sent, Status, Usage},
@@ -974,7 +974,7 @@ fn no_cache_or_a_disabled_one_contacts_nothing() {
         let no_store = Erased::new(&arena);
         for words in [&["pull", TOOLCHAIN, "aarch64-apple-darwin", "std"][..], &["push", r#"{"toolchain": "nightly-2026-11-13"}"#]] {
             let mut connect = counting(&made, &store, &tape);
-            let connect: Connect<'_, '_> = &mut connect;
+            let connect: Connect<'_, '_, '_> = &mut connect;
             let out = crate::cmd::run(&dir, NO_ENV, words, 0, connect, alloc, no_store.handle());
             assert!(out.is_err_and(|it| format_in!(alloc, "{it}").contains("nothing was contacted")), "{words:?}");
         }
@@ -1018,7 +1018,7 @@ fn a_push_from_a_machine_that_is_not_a_trusted_writer_sends_nothing() {
     let arena = blaze_own::Inline::<262144>::new();
     let store_alloc = Erased::new(&arena);
     let mut connect = counting(&made, &store, &tape);
-    let connect: Connect<'_, '_> = &mut connect;
+    let connect: Connect<'_, '_, '_> = &mut connect;
     let out = crate::cmd::run(&dir, env, &["push", r#"{"toolchain": "nightly-2026-11-13"}"#], 0, connect, alloc, store_alloc.handle());
     let why = format_in!(alloc, "{}", out.expect_err("refused"));
     assert!(why.contains("`trusted_writer` is off") && why.contains("nothing pushed"), "{why}");
@@ -1114,7 +1114,11 @@ fn sigv4_signs_as_the_algorithm_defines() {
     let to_sign = format_in!(alloc, "AWS4-HMAC-SHA256\n20261113T115959Z\n20261113/auto/s3/aws4_request\n{}", sha(canonical.as_bytes()));
     let key = hmac(&hmac(&hmac(&hmac(format_in!(alloc, "AWS4{secret}").as_bytes(), b"20261113"), b"auto"), b"s3"), b"aws4_request");
     let signature = hex_of(&hmac(&key, to_sign.as_bytes()));
-    let header = |signed: &crate::s3::Signed<'_>, name: &str| signed.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).expect("the header");
+    // A fn, not a closure: the header answers in the signed request's allocator `'a`, which a
+    // closure's `&Signed<'_>` would make a lifetime of each call.
+    fn header<'a>(signed: &crate::s3::Signed<'a>, name: &str) -> String<Alloc<'a>> {
+        signed.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).expect("the header")
+    }
     assert_eq!(
         header(&signed, "authorization"),
         format_in!(alloc, "AWS4-HMAC-SHA256 Credential=test-id/20261113/auto/s3/aws4_request, SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date, Signature={signature}")
@@ -1425,7 +1429,7 @@ fn bundles_round_trip() {
         let ns = Namespace(tape.int::<u64>("namespace"));
         let it = Bundle { namespace: ns, id: id_, issued: tape.int::<u64>("issued"), keys_serial: tape.int::<u64>("keys serial"), segments };
         let bytes = it.encode(&signer, alloc);
-        let (back, by) = Bundle::decode("b", &bytes, ns, &id_, alloc, &ledger).expect("decodes");
+        let (back, by) = Bundle::decode("b", &bytes, ns, &it.id, alloc, &ledger).expect("decodes");
         assert_eq!((back, by), (it, signer.public()));
         // A manifest is only ever the one its name asks for.
         let other = BundleId::new(TOOLCHAIN, "x86_64-unknown-linux-gnu", "other").expect("an id");

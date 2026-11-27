@@ -39,7 +39,7 @@ use blaze_own::{Alloc, Box, OsStr, String, Vec, format_in, format_into, vec_in};
 use crate::settings::{FileWhy, Place, Unread, opt_text, read_json, read_whole};
 use crate::{
     Bounded,
-    bucket::{Bucket, Failure, drive},
+    bucket::{Bucket, Failure, drive::drive},
     bundle::BundleId,
     name::{self, BadName, Toolchain},
     pull::Remote,
@@ -57,8 +57,10 @@ pub const USAGE: &str = "blaze cache status | blaze cache pull <toolchain> <targ
 
 /// Makes the bucket a command talks to: the HTTP driver, or a test's fake. The bucket answers
 /// in `'a`, the command's allocator, and may borrow what the maker borrows (`'k`: the binary's
-/// clock).
-pub type Connect<'k, 'a> = &'k mut dyn FnMut(&Settings<'a>) -> Result<Box<dyn Bucket<'a> + 'k, Alloc<'a>>, Failure<'a>>;
+/// clock). The maker is lent for `'m`, apart from `'k`: tied to one lifetime, a maker whose
+/// type has drop glue over `'k` (a test's `impl FnMut + 'k`) would be borrowed until its own
+/// drop, which is refused.
+pub type Connect<'m, 'k, 'a> = &'m mut dyn FnMut(&Settings<'a>) -> Result<Box<dyn Bucket<'a> + 'k, Alloc<'a>>, Failure<'a>>;
 
 /// Why a command did not do what it was asked: each names the setting, the file or the
 /// namespace, never a secret's value.
@@ -197,7 +199,7 @@ pub fn main<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, heap: 
     let unix_s = || now_s + start.elapsed().as_secs();
     let clock = Clock { since_start: &since_start, unix_s: &unix_s };
     let (alloc, shared) = (heap.alloc(), heap.shared());
-    let connect: Connect<'_, 'a> = &mut |settings| {
+    let connect: Connect<'_, '_, 'a> = &mut |settings| {
         let bucket = HttpBucket::new(settings, env, clock, shared, alloc)?;
         Ok(Box::new_in(bucket, alloc) as Box<dyn Bucket<'a> + '_, Alloc<'a>>)
     };
@@ -207,7 +209,7 @@ pub fn main<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, heap: 
 /// `blaze cache <words>`, the bucket made by `connect` (called only when the cache contacts
 /// a bucket and the command needs one), everything made in `alloc` but the store, opened in
 /// `store`.
-pub fn run<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, connect: Connect<'_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+pub fn run<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, connect: Connect<'_, '_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
     match words {
         ["status"] => {
             let settings = Settings::read(root, env, alloc)?;
@@ -344,7 +346,7 @@ fn contacts_nothing<'a>(settings: &Settings<'_>, alloc: Alloc<'a>) -> CmdError<'
     CmdError::ContactsNothing { status: status(settings, alloc) }
 }
 
-fn pull<'a>(root: &'a Path, env: Env<'_>, toolchain: &str, target: &str, cfg: &str, namespace: &str, connect: Connect<'_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+fn pull<'a>(root: &'a Path, env: Env<'_>, toolchain: &str, target: &str, cfg: &str, namespace: &str, connect: Connect<'_, '_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
     let settings = Settings::read(root, env, alloc)?;
     if settings.contacts().is_none() {
         return Err(contacts_nothing(&settings, alloc));
@@ -423,7 +425,7 @@ const PUSH_NEEDS: [&str; 5] = [
     "the signed key list (BLAZE_CACHE_KEY_LIST)",
 ];
 
-fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Connect<'_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Connect<'_, '_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
     let input: PushInput<'a> = read_json(json.as_bytes(), alloc).map_err(CmdError::PushInput)?;
     let settings = Settings::read(root, env, alloc)?;
     let Some(bucket_settings) = settings.contacts() else {
