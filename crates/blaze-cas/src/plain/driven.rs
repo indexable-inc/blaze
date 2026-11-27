@@ -58,7 +58,8 @@ impl LocalDir {
     }
 
     fn path(&self, digest: &ContentId, ext: &str) -> PathBuf {
-        self.dir.join(format!("{}.{ext}", blaze_format::hex::encode(&digest.0)))
+        // `{:x}`: ContentId's LowerHex, all 64 digits (blaze-ids, the id's own home).
+        self.dir.join(format!("{digest:x}.{ext}"))
     }
 
     /// Puts a segment's bytes and its statement in the directory, unchanged; the segment it is.
