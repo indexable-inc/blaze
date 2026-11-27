@@ -3581,17 +3581,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
 
 [[package]]
-name = "futures-executor"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
-dependencies = [
- "futures-core",
- "futures-task",
- "futures-util",
-]
-
-[[package]]
 name = "futures-io"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3728,10 +3717,15 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "blaze-data",
+ "blaze-json",
+ "blaze-own",
  "blaze-sim",
+ "blaze-text",
  "bytes",
  "crossterm",
  "harness-chat",
+ "harness-ghostty-config",
  "harness-proto",
  "harness-vt",
  "libc",
@@ -3750,7 +3744,11 @@ dependencies = [
 name = "harness-browser"
 version = "0.0.0"
 dependencies = [
+ "blaze-data",
+ "blaze-json",
+ "blaze-own",
  "blaze-sim",
+ "blaze-text",
  "block2",
  "cef",
  "crossbeam-channel",
@@ -3769,6 +3767,11 @@ dependencies = [
 name = "harness-chat"
 version = "0.0.0"
 dependencies = [
+ "blaze-data",
+ "blaze-json",
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
  "harness-proto",
  "serde_json",
 ]
@@ -3777,7 +3780,14 @@ dependencies = [
 name = "harness-chat-library"
 version = "0.0.0"
 dependencies = [
+ "blaze-data",
+ "blaze-hash",
+ "blaze-json",
+ "blaze-own",
  "blaze-sim",
+ "blaze-std",
+ "blaze-sys",
+ "blaze-text",
  "harness-proto",
  "rusqlite",
  "serde",
@@ -3787,11 +3797,20 @@ dependencies = [
 [[package]]
 name = "harness-ghostty-config"
 version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
+]
 
 [[package]]
 name = "harness-learn"
 version = "0.0.0"
 dependencies = [
+ "blaze-data",
+ "blaze-json",
+ "blaze-own",
+ "blaze-text",
  "serde",
  "serde_json",
 ]
@@ -3799,11 +3818,19 @@ dependencies = [
 [[package]]
 name = "harness-mach"
 version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-text",
+]
 
 [[package]]
 name = "harness-native"
 version = "0.0.0"
 dependencies = [
+ "blaze-hash",
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
  "block2",
  "bytemuck",
  "dispatch2",
@@ -3865,6 +3892,7 @@ dependencies = [
 name = "harness-native-api"
 version = "0.0.0"
 dependencies = [
+ "blaze-std",
  "harness-native-flecs",
  "harness-native-ui-input-api",
  "harness-native-ui-spring-api",
@@ -3877,22 +3905,30 @@ dependencies = [
 [[package]]
 name = "harness-native-blaze"
 version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
 
 [[package]]
 name = "harness-native-ecs"
 version = "0.0.0"
 dependencies = [
- "futures-channel",
- "futures-executor",
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
  "hyperion-ecs",
  "hyperion-flecs-c",
- "tokio",
 ]
 
 [[package]]
 name = "harness-native-flecs"
 version = "0.0.0"
 dependencies = [
+ "blaze-data",
+ "blaze-json",
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
  "harness-native-flecs-derive",
  "hyperion-abi-layout",
  "hyperion-api-layouts",
@@ -3900,8 +3936,6 @@ dependencies = [
  "hyperion-ecs-core",
  "hyperion-panic",
  "inventory",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -3917,6 +3951,10 @@ dependencies = [
 name = "harness-native-kip"
 version = "0.0.0"
 dependencies = [
+ "blaze-hash",
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
  "bytemuck",
 ]
 
@@ -3928,6 +3966,7 @@ dependencies = [
  "blaze-hash",
  "blaze-json",
  "blaze-own",
+ "blaze-std",
  "harness-chat",
  "harness-native-api",
  "harness-native-flecs",
@@ -3939,7 +3978,10 @@ dependencies = [
 name = "harness-native-render"
 version = "0.0.0"
 dependencies = [
+ "blaze-hash",
+ "blaze-own",
  "blaze-sim",
+ "blaze-text",
  "block2",
  "bytemuck",
  "dispatch2",
@@ -4017,6 +4059,7 @@ dependencies = [
 name = "harness-native-ui-draw"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
  "harness-native-api",
  "harness-native-flecs",
  "harness-native-ui-draw-api",
@@ -4044,6 +4087,7 @@ version = "0.0.0"
 name = "harness-native-ui-input"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
  "harness-native-api",
  "harness-native-flecs",
  "harness-native-ui-input-api",
@@ -4065,6 +4109,7 @@ dependencies = [
 name = "harness-native-ui-layout"
 version = "0.0.0"
 dependencies = [
+ "blaze-hash",
  "harness-native-api",
  "harness-native-flecs",
  "harness-native-ui-layout-api",
@@ -4094,6 +4139,8 @@ dependencies = [
 name = "harness-native-ui-motion"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
+ "blaze-text",
  "harness-native-api",
  "harness-native-flecs",
  "harness-native-ui-layout-api",
@@ -4118,6 +4165,7 @@ dependencies = [
 name = "harness-native-ui-node-api"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
  "harness-native-flecs",
  "hyperion-api-layouts",
 ]
@@ -4159,6 +4207,8 @@ dependencies = [
 name = "harness-native-ui-text-api"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
+ "blaze-text",
  "harness-native-flecs",
  "harness-native-ui-look-api",
  "hyperion-api-layouts",
@@ -4168,6 +4218,8 @@ dependencies = [
 name = "harness-native-ui-timeline"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
+ "blaze-text",
  "harness-native-flecs",
  "harness-native-ui-node-api",
  "harness-native-ui-timeline-api",
@@ -4187,6 +4239,7 @@ dependencies = [
 name = "harness-native-ui-view"
 version = "0.0.0"
 dependencies = [
+ "blaze-hash",
  "harness-native-api",
  "harness-native-flecs",
  "harness-native-scroll-physics",
@@ -4202,6 +4255,13 @@ dependencies = [
 name = "harness-proto"
 version = "0.0.0"
 dependencies = [
+ "blaze-cbor",
+ "blaze-data",
+ "blaze-hash",
+ "blaze-json",
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
  "ciborium",
  "serde",
  "serde_json",
@@ -4212,6 +4272,9 @@ dependencies = [
 name = "harness-video"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
  "block2",
  "harness-native",
  "harness-native-api",
@@ -4250,8 +4313,11 @@ dependencies = [
 name = "harness-vt"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
+ "blaze-std",
+ "blaze-text",
+ "blaze-vt",
  "harness-ghostty-config",
- "libghostty-vt",
 ]
 
 [[package]]
@@ -4541,18 +4607,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "int-enum"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98e2fe9fba0e74e6b4cbc96a06d473ee6f2dd675f4b26ef6391a4973060c7ed1"
-dependencies = [
- "proc-macro2",
- "proc-macro2-diagnostics",
- "quote",
- "syn 3.0.9",
-]
-
-[[package]]
 name = "intern"
 version = "0.0.0"
 dependencies = [
@@ -4656,21 +4710,6 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
-
-[[package]]
-name = "libghostty-vt"
-version = "0.2.1"
-source = "git+https://github.com/uzaaft/libghostty-rs?rev=575ed6b8ceb79ffaf247ecf7e34333876b0d5be4#575ed6b8ceb79ffaf247ecf7e34333876b0d5be4"
-dependencies = [
- "bitflags 2.13.2",
- "int-enum",
- "libghostty-vt-sys",
-]
-
-[[package]]
-name = "libghostty-vt-sys"
-version = "0.2.1"
-source = "git+https://github.com/uzaaft/libghostty-rs?rev=575ed6b8ceb79ffaf247ecf7e34333876b0d5be4#575ed6b8ceb79ffaf247ecf7e34333876b0d5be4"
 
 [[package]]
 name = "libloading"
@@ -5638,17 +5677,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "proc-macro2-diagnostics"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df921e1ef974ebc8dd9effdb0c037a96928ae8cbf871438e02d6fd67204b595e"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.9",
 ]
 
 [[package]]
