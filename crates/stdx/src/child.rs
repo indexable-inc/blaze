@@ -78,7 +78,8 @@ fn drain(
 #[cfg(target_os = "linux")]
 fn exited_by(child: &mut Child, what: &'static str, deadline: Deadline, clock: &Monotonic) -> bool {
     use blaze_core::wait::Waited;
-    let pid = libc::pid_t::try_from(child.id()).expect("a child's pid fits a pid_t");
+    // `pid_t` is `i32` on Linux; blaze-core's `exited` takes it.
+    let pid = i32::try_from(child.id()).expect("a child's pid fits a pid_t");
     match blaze_core::wait::exited(what, pid, Some(deadline), clock) {
         Ok(Waited::Ready(())) => true,
         Ok(Waited::Deadline) => false,
