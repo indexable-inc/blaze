@@ -1834,10 +1834,9 @@ fn refuse_outer(outer: *const Frame, seal: u64, owner: u32, starting: u32) -> ! 
             on if on == here => "ended on this thread",
             _ => "ended on another thread",
         };
-        // alloc: once, for the panic's message
-        format!(" Task {owner} was opened at {opened_at} and {ended}.")
+        DroppedOwner(Some((owner, opened_at, ended)))
     } else {
-        String::new()
+        DroppedOwner(None)
     };
     panic!(
         "blaze-mem: task {starting} starts inside the frame at {outer:p}, which this thread's \
@@ -1850,20 +1849,48 @@ fn refuse_outer(outer: *const Frame, seal: u64, owner: u32, starting: u32) -> ! 
     )
 }
 
+/// What a dropped frame's bytes still say of its owner (its id, where it was opened, where it
+/// ended), for [`refuse_outer`]'s message; nothing for bytes that are no frame's. Written into
+/// the panic's message, so nothing is allocated for it.
+struct DroppedOwner(Option<(u32, &'static Location<'static>, &'static str)>);
+
+impl core::fmt::Display for DroppedOwner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some((owner, opened_at, ended)) => write!(f, " Task {owner} was opened at {opened_at} and {ended}."),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Where a frame lies against the stack pointer of the thread that asked ([`whereabouts`]),
+/// written into a panic's message with nothing allocated.
+struct Whereabouts {
+    by: usize,
+    side: &'static str,
+    sp: usize,
+}
+
+impl core::fmt::Display for Whereabouts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Whereabouts { by, side, sp } = self;
+        write!(f, "{by:#x} bytes {side} this thread's stack pointer {sp:#x}")
+    }
+}
+
 /// Where `at` lies against the calling thread's stack pointer: the frame of a call still under
 /// way on this stack is above it, by less than the stack's size; one below it is of a call
 /// that returned, and one far either way is on another stack (another fiber's, a segment
 /// `stdx::ensure_sufficient_stack` grew) or not on a stack.
 #[inline(never)]
-fn whereabouts(at: *const Frame) -> String {
+fn whereabouts(at: *const Frame) -> Whereabouts {
     let here = 0u8;
     let sp = ptr::from_ref(&here).addr();
     let (by, side) = match at.addr().checked_sub(sp) {
         Some(above) => (above, "above"),
         None => (sp - at.addr(), "below"),
     };
-    // alloc: once, for a panic's message
-    format!("{by:#x} bytes {side} this thread's stack pointer {sp:#x}")
+    Whereabouts { by, side, sp }
 }
 
 /// The seal and the owner's id in the frame-sized, aligned bytes at `at`, as the memory holds
@@ -2274,9 +2301,9 @@ pub fn settle_spare() -> bool {
 /// The items of `items` in a vector in `frame`, its room the iterator's lower bound to start:
 /// `bumpalo`'s `Vec::from_iter_in`.
 #[inline]
-pub fn collect<'f, T>(frame: &'f Frame, items: impl IntoIterator<Item = T>) -> Vec<T, &'f Frame> {
+pub fn collect<'f, T>(frame: &'f Frame, items: impl IntoIterator<Item = T>) -> blaze_own::Vec<T, &'f Frame> {
     let items = items.into_iter();
-    let mut out = Vec::with_capacity_in(items.size_hint().0, frame);
+    let mut out = blaze_own::Vec::with_capacity_in(items.size_hint().0, frame);
     out.extend(items);
     out
 }

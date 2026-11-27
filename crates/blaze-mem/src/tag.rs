@@ -27,7 +27,10 @@
 //! ([`heap_churned`]). Churn far past what a tag holds is scratch that belongs on a frame: the
 //! pages it leaves behind are what the allocator keeps.
 
-use std::{cell::Cell, fmt, sync::OnceLock};
+use core::{cell::Cell, fmt};
+// The global allocator's and the daemon's hooks (`heap_committed_by`, `heap_pages_by`,
+// `resident_by`) are set once for the process; blaze-own has no once-cell.
+use std::sync::OnceLock;
 
 // `core`'s even under `cfg(blaze_check)`: the counters are process-wide statics every test
 // shares, and a model execution restarts a checker atomic from its initial value and writes

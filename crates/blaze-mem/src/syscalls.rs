@@ -9,10 +9,10 @@
 //! Relaxed atomics, a pair of clock reads per call: nothing next to a system call that changes
 //! the address space.
 
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
-};
+use core::sync::atomic::{AtomicU64, Ordering};
+// The meter's clock around each call: blaze-sys has no one-home monotonic clock for Linux and
+// macOS both yet (`posix::io::clock_gettime` is macOS's alone).
+use std::time::Instant;
 
 /// Which call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

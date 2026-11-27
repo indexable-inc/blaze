@@ -395,7 +395,7 @@ impl<'a> ArenaLocal<'a> {
 
     /// Keeps what `vec` holds for the arena's life, as a slice: a vector built in the arena
     /// and then frozen.
-    pub fn keep<T>(&self, vec: Vec<T, &ArenaLocal<'a>>) -> &'a mut [T] {
+    pub fn keep<T>(&self, vec: blaze_own::Vec<T, &ArenaLocal<'a>>) -> &'a mut [T] {
         let mut vec = ManuallyDrop::new(vec);
         let len = vec.len();
         let ptr = vec.as_mut_ptr();

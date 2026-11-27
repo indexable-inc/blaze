@@ -26,11 +26,9 @@
 //!
 //! [`HUGE_PAGE`]: crate::HUGE_PAGE
 
-use std::{
-    ffi::OsStr,
-    io,
-    sync::atomic::{AtomicU8, Ordering},
-};
+use core::sync::atomic::{AtomicU8, Ordering};
+// `io::Error` is `MemError`'s OS refusal; `OsStr` the variable's value as `std::env` gives it.
+use std::{ffi::OsStr, io};
 
 use crate::host::{HostMemory, HugeChoice};
 

@@ -1,4 +1,7 @@
-use std::{fmt, io};
+use core::fmt;
+// The OS's refusal is std's `io::Error` (custom texts included, os.rs), so `MemError` is on
+// std: a typed refusal over `blaze_sys::Errno` with the call and its sizes is what replaces it.
+use std::io;
 
 use crate::Tag;
 

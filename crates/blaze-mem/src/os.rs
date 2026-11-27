@@ -28,7 +28,10 @@
 //! A reservation can prefer a NUMA node for its pages ([`reserve_on`], [`bind`]): Linux's
 //! `mbind`, Windows' `VirtualAllocExNuma` at reservation; macOS has one memory node.
 
-use std::{io, ptr::NonNull, sync::atomic};
+use core::{ptr::NonNull, sync::atomic};
+// `io::Error` is every kernel call's refusal here and `MemError`'s OS cause (its typed form,
+// over `blaze_sys::Errno`, is listed in the crate's report).
+use std::io;
 
 #[cfg(unix)]
 use crate::syscalls::{Kind, timed};

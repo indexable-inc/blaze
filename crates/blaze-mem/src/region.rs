@@ -15,12 +15,13 @@
 //! one is huge pages from its second 2 MB on (and from its first under transparent huge
 //! pages, collapsed when it outgrows it).
 
-use std::{
-    io,
+use core::{
     ops::Range,
     ptr::NonNull,
-    sync::{PoisonError, atomic::AtomicUsize, atomic::Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
 };
+// `io::Error` is `MemError`'s OS refusal; the mutex is `RESERVED_GROWTH`'s (below).
+use std::{io, sync::PoisonError};
 
 use crate::{MemError, Tag, huge::Pages, os, tag};
 

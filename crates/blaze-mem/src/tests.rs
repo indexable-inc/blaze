@@ -923,9 +923,9 @@ fn frame_vec_matches_vec_and_grows_in_place() {
 #[test]
 fn frame_collect_is_the_copies_it_replaced() {
     /// blaze-link's `arena::collect_in` and hir-ty-wfcheck's `mem::collect`.
-    fn kept<'f, T>(frame: &'f Frame, items: impl IntoIterator<Item = T>) -> Vec<T, &'f Frame> {
+    fn kept<'f, T>(frame: &'f Frame, items: impl IntoIterator<Item = T>) -> blaze_own::Vec<T, &'f Frame> {
         let items = items.into_iter();
-        let mut out = Vec::with_capacity_in(items.size_hint().0, frame);
+        let mut out = blaze_own::Vec::with_capacity_in(items.size_hint().0, frame);
         out.extend(items);
         out
     }
@@ -1763,7 +1763,7 @@ fn arena_vec_matches_vec_and_keep_freezes_it() {
     let arena = Arena::new(Tag::Nameres);
     let local = arena.local();
     let mut rng = SplitMix64::new(4);
-    let mut vec: Vec<u32, _> = Vec::new_in(&local);
+    let mut vec: blaze_own::Vec<u32, _> = blaze_own::Vec::new_in(&local);
     let mut model = Vec::new();
     for _ in 0..100_000 {
         if rng.below(5) == 0 {
