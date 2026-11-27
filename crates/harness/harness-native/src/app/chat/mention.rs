@@ -400,7 +400,7 @@ impl App {
             .world_ref()
             .entity_from_id(e)
             .try_cloned::<&model::Cwd>()
-            .map_or_else(|| self.home.as_str().to_owned(), |c| c.s.as_str().to_owned())
+            .map_or_else(|| self.home_dir.as_str().to_owned(), |c| c.s.as_str().to_owned())
     }
 
     /// Chat pane `pv`'s mention menu (its composer card's `mention` slot) for its draft, while the chat has the keys.
@@ -408,7 +408,7 @@ impl App {
         let w = self.world.world_ref();
         let Some(card) = composer(pv) else { return };
         let Some(slot) = card.part("mention") else { return };
-        let home = self.home.as_str();
+        let home = self.home_dir.as_str();
         let open = focused && st.pick.is_none() && st.mention.update(&st.draft, cwd, &home, &self.link.waker());
         view::for_each_of(slot, open.then_some(("plate", "hn.ChatMention", ())), |_, (), _| {});
         let Some(plate) = slot.part("plate").filter(|_| open) else { return };
@@ -544,7 +544,7 @@ impl App {
     /// Whether chat `sid`'s mention menu is open now (its draft ends in an `@` word Escape did not close).
     fn mention_open(&self, sid: u64, e: u64) -> bool {
         let cwd = self.chat_cwd(e);
-        let home = self.home.as_str();
+        let home = self.home_dir.as_str();
         let wake = self.link.waker();
         let mut states = self.chat.borrow_mut();
         let Some(st) = states.get_mut(&sid) else { return false };

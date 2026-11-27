@@ -381,7 +381,7 @@ impl App {
     /// same wherever it is said (absolute, or from `~`) is kept: its key is the place as written, and a relative one is
     /// another place in each session's directory, so its chip keeps the icon its name says.
     fn sync_places(&self, w: WorldRef<'_>, places: &[(String, String, EntityView<'_>)]) {
-        let home = self.home.as_str();
+        let home = self.home_dir.as_str();
         let alloc = self.alloc;
         let fixed = places.iter().filter(|(_, loc, _)| loc.starts_with('/') || loc == "~" || loc.starts_with("~/"));
         let mut fixed = fixed.peekable();
@@ -498,7 +498,7 @@ impl App {
             let at = Checks { known: checks.as_ref(), open, now: self.unix_now(), expand: block };
             gh_lines(w, tag, &r, item.as_ref(), &at, dark, &mut lines);
         } else {
-            match vocab::target(w, tag, cwd, self.home.as_str()) {
+            match vocab::target(w, tag, cwd, self.home_dir.as_str()) {
                 Ok(url) if url.starts_with("https://") || url.starts_with("http://") => {
                     self.link.page(&url);
                     let page = self.link.peeks().pages.get(&url).cloned();

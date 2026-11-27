@@ -1659,7 +1659,7 @@ impl App {
         let mut paint = self.paint.borrow_mut();
         let mut measure = |s: &str, style: &TextStyle, md: bool| paint.width(s, style, md);
         // HARNESS_NATIVE_GENUI_CELLS: the cells a CellRef in the tree shows (checked as the shot starts).
-        let cells = crate::gallery::genui_cells().ok().flatten();
+        let cells = crate::gallery::genui_cells(self.config()).ok().flatten();
         genui::fill_in(ui, tree, "gallery.0", cells, Some(&self.genui), true, &mut measure);
     }
 
@@ -1903,7 +1903,7 @@ impl App {
             .world_ref()
             .entity_from_id(e)
             .try_cloned::<&model::Cwd>()
-            .map_or_else(|| self.home.as_str().to_owned(), |c| c.s.as_str().to_owned());
+            .map_or_else(|| self.home_dir.as_str().to_owned(), |c| c.s.as_str().to_owned());
         self.fill_chat_peek(pv, st, t, &rows, focused, &cwd);
         // Each card in view as its hover card would be: the same lines, from the same answers.
         for (id, i) in cards {
@@ -2104,7 +2104,7 @@ impl App {
         if let Some(pop) = foot.part("activity_pop") {
             // The running turn's item in the transcript (its line's head, hn.StepLineLive) opens the turn's card: what it
             // is on, for how long, and the steps so far.
-            let turn = working.then(|| turn_chip(t, now, self.home.as_str()));
+            let turn = working.then(|| turn_chip(t, now, self.home_dir.as_str()));
             let head = foot.entity().parent().and_then(|pane| View::of(pane).part("list")).and_then(|l| l.part("rows")).and_then(|rows| {
                 let mut found = None;
                 rows.entity().each_child(|c| {
@@ -3284,7 +3284,7 @@ impl App {
         let m = harness_native_render::markdown::inline(&t.src);
         let w = self.world.world_ref();
         let target = if let Some(t) = m.tags.iter().find(|t| (t.start..t.end).contains(&s.at)) {
-            let home = self.home.as_str();
+            let home = self.home_dir.as_str();
             let cwd = self
                 .focused_chat()
                 .filter(|c| c.2 == sid)
