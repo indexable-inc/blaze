@@ -723,3 +723,407 @@ fn a_variable_the_env_may_not_read_is_an_error_never_unset() {
         other => panic!("a name that is no variable's must be refused, got {other:?}"),
     }
 }
+
+/// The `v2/runs/` sweep's DST (rule 43, the change of c9159d8762 to what it deletes):
+/// `sweep_runs_in`, the sweep's whole decision core, run over a model home whose runs start,
+/// write their `.meta`, end and crash between gcs and between the sweep's own reads, with
+/// listings, stats, reads and removes failing and the pid probe answering unknown.
+mod runs_dst {
+    use core::cell::RefCell;
+    use core::fmt;
+
+    use blaze_sim::{Broken, Config, Tape};
+    use bstd::io::Io;
+    use bstd::mem::{Frame, TASK_FRAME};
+    use bstd::test::BUDGET;
+
+    use super::super::{
+        AUX_EXPIRY_NS, AuxLimits, AuxSweepCtx, AuxSweepPlant, BUILDS_KEEP_MOST, ORPHAN_GRACE_NS, PidProbe, PidState, RunsFile, RunsFolder,
+        RunsPlant, Seen, Stamp, VIEWER_DEAD_GRACE_NS, sweep_runs_in,
+    };
+
+    const SECOND: u64 = 1_000_000_000;
+    const DAY: u64 = 86_400 * SECOND;
+    /// Run `i`'s process id is `FIRST_PID + i`.
+    const FIRST_PID: u32 = 1000;
+    /// How far the clock moves in one step: a live run writes its ring at each.
+    const STEPS: [u64; 6] = [SECOND, 30 * SECOND, 120 * SECOND, 1200 * SECOND, 7200 * SECOND, 3 * DAY];
+
+    /// One run of the model home: its process and what it wrote under `v2/runs/` as `r<i>.*`.
+    #[derive(Clone, Copy, Debug)]
+    struct Run {
+        live: bool,
+        /// The `.telem` ring's modified stamp: written first, and again at each step while live.
+        telem: Option<u64>,
+        /// The `.meta`'s modified stamp, and whether it holds a `pid=` line.
+        meta: Option<(u64, bool)>,
+        /// The `.build.json` summary's modified stamp, written when the run ends cleanly.
+        build: Option<u64>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Part {
+        Telem,
+        Meta,
+        Build,
+    }
+
+    impl Part {
+        const ALL: [(Part, &'static str); 3] = [(Part::Telem, "telem"), (Part::Meta, "meta"), (Part::Build, "build.json")];
+    }
+
+    /// `r<i>.<part>` as the run and the part, or `None` for any other name.
+    fn parse(name: &str) -> Option<(usize, Part)> {
+        let (stem, ext) = name.split_once('.')?;
+        let part = Part::ALL.iter().find(|(_, suffix)| *suffix == ext)?.0;
+        Some((stem.strip_prefix('r')?.parse().ok()?, part))
+    }
+
+    /// The reference model: the runs of a home, the virtual clock, and whether a viewer holds
+    /// its lock (it changes only between gcs: the sweep reads it once, at its start).
+    struct Home {
+        now_ns: u64,
+        viewer: bool,
+        runs: Vec<Run>,
+    }
+
+    impl Home {
+        /// A home holding old finished runs of every age up to ten days, some of whose files
+        /// are gone, many with summaries (more than `BUILDS_KEEP_MOST`, so they are ranked).
+        fn seeded(tape: &Tape) -> Home {
+            let now_ns = 30 * DAY;
+            let mut runs = Vec::new();
+            for _ in 0..tape.below(100, "old finished runs") {
+                let ended = now_ns - tape.below(10 * DAY, "how long ago it ended");
+                let meta = tape.coin("its .meta is there").then(|| (ended, !tape.one_in(6, "the old .meta has no pid line")));
+                runs.push(Run {
+                    live: false,
+                    telem: tape.coin("its ring is there").then_some(ended),
+                    meta,
+                    build: tape.coin("its summary is there").then_some(ended),
+                });
+            }
+            Home { now_ns, viewer: tape.coin("a viewer at the start"), runs }
+        }
+
+        fn at(&self, run: usize, part: Part) -> Option<u64> {
+            let run = self.runs.get(run)?;
+            match part {
+                Part::Telem => run.telem,
+                Part::Meta => run.meta.map(|(at, _)| at),
+                Part::Build => run.build,
+            }
+        }
+
+        fn remove(&mut self, run: usize, part: Part) {
+            if let Some(run) = self.runs.get_mut(run) {
+                match part {
+                    Part::Telem => run.telem = None,
+                    Part::Meta => run.meta = None,
+                    Part::Build => run.build = None,
+                }
+            }
+        }
+
+        fn live(&self, pick: impl Fn(&Run) -> bool) -> Vec<usize> {
+            (0..self.runs.len()).filter(|&i| self.runs[i].live && pick(&self.runs[i])).collect()
+        }
+
+        /// A run starts (its ring first, its `.meta` now or later), writes its `.meta`, or ends
+        /// (with its summary, or by a crash with none).
+        fn event(&mut self, tape: &Tape) {
+            let now = self.now_ns;
+            match tape.below(3, "which run event") {
+                0 => {
+                    let meta = tape.coin("the run writes its .meta at once").then(|| (now, !tape.one_in(6, "the .meta has no pid line")));
+                    self.runs.push(Run { live: true, telem: Some(now), meta, build: None });
+                }
+                1 => {
+                    let waiting = self.live(|run| run.meta.is_none());
+                    if let Some(&run) = tape.pick(&waiting, "the run writing its .meta") {
+                        self.runs[run].meta = Some((now, !tape.one_in(6, "the late .meta has no pid line")));
+                    }
+                }
+                _ => {
+                    let live = self.live(|_| true);
+                    if let Some(&run) = tape.pick(&live, "the run ending") {
+                        self.runs[run].live = false;
+                        if tape.coin("it ends with a summary") {
+                            self.runs[run].build = Some(now);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The clock moves `by`; each live run writes its ring meanwhile.
+        fn advance(&mut self, by: u64) {
+            self.now_ns += by;
+            let now = self.now_ns;
+            for run in self.runs.iter_mut().filter(|run| run.live) {
+                run.telem = Some(now);
+            }
+        }
+    }
+
+    /// What the oracle saw broken.
+    #[derive(Debug)]
+    enum RunsBroken {
+        /// A file of a run whose process is alive was removed.
+        LiveRemoved { file: String },
+        /// An entry one of whose reads failed in this sweep was removed.
+        UnreadRemoved { file: String },
+        /// A dead or unowned run's file was removed younger than its keep age: 0 for a known dead
+        /// owner with no viewer, `VIEWER_DEAD_GRACE_NS` with one, `ORPHAN_GRACE_NS` for an owner
+        /// no `pid=` names.
+        YoungRemoved { file: String, age_ns: u64, keep_ns: u64 },
+        /// A file the model has no rule to remove (the viewer's lock, a summary neither expired
+        /// nor ranked past the newest `BUILDS_KEEP_MOST`).
+        NotRemovable { file: String },
+        /// The sweep's unread count is not the number of its calls that failed.
+        UnreadUncounted { failed: u32, counted: u32 },
+        /// The sweep made more calls than its listing bounds.
+        Unbounded { calls: u32, listed: u32 },
+    }
+
+    impl fmt::Display for RunsBroken {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                RunsBroken::LiveRemoved { file } => write!(f, "`{file}` of a live run was removed"),
+                RunsBroken::UnreadRemoved { file } => write!(f, "`{file}` was removed in the sweep that failed to read it"),
+                RunsBroken::YoungRemoved { file, age_ns, keep_ns } => write!(f, "`{file}` was removed at {age_ns} ns old, under its keep age {keep_ns} ns"),
+                RunsBroken::NotRemovable { file } => write!(f, "`{file}` was removed, which nothing makes removable"),
+                RunsBroken::UnreadUncounted { failed, counted } => write!(f, "{failed} call(s) failed and the sweep counted {counted} unread"),
+                RunsBroken::Unbounded { calls, listed } => write!(f, "{calls} calls for a listing of {listed} files"),
+            }
+        }
+    }
+
+    blaze_sim::plants! {
+        impl RunsPlant breaks RunsBroken {
+            None,
+            FailedStatIsEpoch => RunsBroken::UnreadRemoved { .. } | RunsBroken::LiveRemoved { .. },
+            UnknownOwnerIsDead => RunsBroken::LiveRemoved { .. } | RunsBroken::YoungRemoved { .. },
+            UnreadNotCounted => RunsBroken::UnreadUncounted { .. },
+        }
+    }
+
+    /// What one sweep did to the model, beside it.
+    #[derive(Default)]
+    struct Log {
+        calls: u32,
+        listed: u32,
+        failed: u32,
+        /// The entries a read of which failed: the run, and whether it is its summary (else its
+        /// `.telem`/`.meta` pair).
+        unread: Vec<(usize, bool)>,
+        broken: Option<RunsBroken>,
+    }
+
+    /// The model home as the sweep's folder: each call may first let a run move, then fail.
+    struct Folder<'a> {
+        tape: &'a Tape,
+        home: &'a RefCell<Home>,
+        log: RefCell<Log>,
+    }
+
+    impl Folder<'_> {
+        /// One call of the sweep: a run may start, write its `.meta` or end before it answers.
+        fn moves(&self) {
+            self.log.borrow_mut().calls += 1;
+            if self.tape.one_in(4, "a run moves during the sweep") {
+                self.home.borrow_mut().event(self.tape);
+            }
+        }
+
+        /// Whether this call fails; a failed read marks its entry unread.
+        fn fails(&self, run: usize, part: Part, read: bool) -> bool {
+            if !self.tape.one_in(6, "the call fails") {
+                return false;
+            }
+            let mut log = self.log.borrow_mut();
+            log.failed += 1;
+            if read {
+                log.unread.push((run, part == Part::Build));
+            }
+            true
+        }
+
+        /// The first invariant the removal of `name` breaks, judged on the model as it is now.
+        fn judge(&self, name: &str) -> Option<RunsBroken> {
+            let file = || name.to_owned();
+            let home = self.home.borrow();
+            let log = self.log.borrow();
+            let Some((run, part)) = parse(name) else { return Some(RunsBroken::NotRemovable { file: file() }) };
+            let Some(r) = home.runs.get(run) else { return Some(RunsBroken::NotRemovable { file: file() }) };
+            match part {
+                Part::Telem | Part::Meta => {
+                    if r.live {
+                        return Some(RunsBroken::LiveRemoved { file: file() });
+                    }
+                    if log.unread.contains(&(run, false)) {
+                        return Some(RunsBroken::UnreadRemoved { file: file() });
+                    }
+                    let newest = r.telem.into_iter().chain(r.meta.map(|(at, _)| at)).max()?;
+                    let age_ns = home.now_ns.saturating_sub(newest);
+                    let keep_ns = match r.meta {
+                        Some((_, true)) if home.viewer => VIEWER_DEAD_GRACE_NS,
+                        Some((_, true)) => 0,
+                        _ => ORPHAN_GRACE_NS,
+                    };
+                    (age_ns < keep_ns).then(|| RunsBroken::YoungRemoved { file: file(), age_ns, keep_ns })
+                }
+                Part::Build => {
+                    if log.unread.contains(&(run, true)) {
+                        return Some(RunsBroken::UnreadRemoved { file: file() });
+                    }
+                    let at = r.build?;
+                    if home.now_ns.saturating_sub(at) >= AUX_EXPIRY_NS {
+                        return None;
+                    }
+                    let newer = home.runs.iter().enumerate().filter(|&(j, other)| j != run && other.build.is_some_and(|b| b >= at)).count();
+                    (newer < BUILDS_KEEP_MOST).then(|| RunsBroken::NotRemovable { file: file() })
+                }
+            }
+        }
+    }
+
+    impl RunsFolder for Folder<'_> {
+        fn files<'f>(&self, frame: &'f Frame) -> Seen<blaze_own::Vec<RunsFile<'f>, &'f Frame>> {
+            self.moves();
+            if self.tape.one_in(6, "the listing fails") {
+                self.log.borrow_mut().failed += 1;
+                return Seen::Failed;
+            }
+            let home = self.home.borrow();
+            let mut files = blaze_own::Vec::new_in(frame);
+            files.push(RunsFile { name: bstd::mem::format_in!(frame, "{}", blaze_launch::telemetry::VIEWER_LOCK_LEAF), len: 0 });
+            for run in 0..home.runs.len() {
+                for (part, suffix) in Part::ALL {
+                    if home.at(run, part).is_some() {
+                        files.push(RunsFile { name: bstd::mem::format_in!(frame, "r{run}.{suffix}"), len: 16 });
+                    }
+                }
+            }
+            self.log.borrow_mut().listed = u32::try_from(files.len()).unwrap_or(u32::MAX);
+            Seen::Got(files)
+        }
+
+        fn stamp(&self, name: &str) -> Seen<Stamp> {
+            self.moves();
+            let Some((run, part)) = parse(name) else { return Seen::Gone };
+            let Some(at) = self.home.borrow().at(run, part) else { return Seen::Gone };
+            if self.fails(run, part, true) {
+                return Seen::Failed;
+            }
+            Seen::Got(Stamp { modified_ns: at, len: 16 })
+        }
+
+        fn read_pid(&self, name: &str) -> Seen<Option<u32>> {
+            self.moves();
+            let Some((run, Part::Meta)) = parse(name) else { return Seen::Gone };
+            let Some((_, has_pid)) = self.home.borrow().runs.get(run).and_then(|r| r.meta) else { return Seen::Gone };
+            if self.fails(run, Part::Meta, true) {
+                return Seen::Failed;
+            }
+            Seen::Got(has_pid.then(|| FIRST_PID + u32::try_from(run).unwrap_or(0)))
+        }
+
+        fn remove(&self, name: &str) -> bool {
+            self.moves();
+            if let Some(broken) = self.judge(name) {
+                self.log.borrow_mut().broken.get_or_insert(broken);
+            }
+            let Some((run, part)) = parse(name) else { return false };
+            if self.fails(run, part, false) {
+                return false;
+            }
+            self.home.borrow_mut().remove(run, part);
+            true
+        }
+    }
+
+    /// The model's processes: a run's pid is alive while the run is; one probe in eight
+    /// answers unknown (`kill` failing otherwise than `ESRCH`/`EPERM`).
+    struct Probe<'a> {
+        tape: &'a Tape,
+        home: &'a RefCell<Home>,
+    }
+
+    impl PidProbe for Probe<'_> {
+        fn probe(&self, pid: u32) -> PidState {
+            if self.tape.one_in(8, "the probe answers unknown") {
+                return PidState::Unknown;
+            }
+            let run = usize::try_from(pid.saturating_sub(FIRST_PID)).unwrap_or(usize::MAX);
+            match self.home.borrow().runs.get(run) {
+                Some(run) if run.live => PidState::Alive,
+                _ => PidState::Dead,
+            }
+        }
+    }
+
+    /// One gc of the home's `v2/runs/` at the model's clock, judged.
+    fn gc(tape: &Tape, frame: &Frame, home: &RefCell<Home>, plant: RunsPlant) -> Result<(), Broken<RunsBroken>> {
+        let (now_ns, viewer) = {
+            let home = home.borrow();
+            (home.now_ns, home.viewer)
+        };
+        let folder = Folder { tape, home, log: RefCell::new(Log::default()) };
+        let probe = Probe { tape, home };
+        let mut ctx = AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, 0, 0, false, AuxSweepPlant::None);
+        sweep_runs_in(frame, &folder, &probe, viewer, &mut ctx, plant);
+        let log = folder.log.into_inner();
+        if let Some(broken) = log.broken {
+            return Err(Broken::Oracle(broken));
+        }
+        if ctx.summary.unread != log.failed {
+            return Err(Broken::Oracle(RunsBroken::UnreadUncounted { failed: log.failed, counted: ctx.summary.unread }));
+        }
+        // Per listed file at most a stamp, a second stamp and a read (its `.meta`) and two
+        // removes; and the listing itself.
+        if log.calls > 5 * log.listed + 1 {
+            return Err(Broken::Oracle(RunsBroken::Unbounded { calls: log.calls, listed: log.listed }));
+        }
+        Ok(())
+    }
+
+    /// A home's life: runs starting, writing their `.meta`, ending and crashing, the clock
+    /// moving, a viewer coming and going, gcs between, and a last gc.
+    fn life(tape: &Tape, plant: RunsPlant) -> Result<(), Broken<RunsBroken>> {
+        let io = Io::sim(tape.next_u64("the world's seed"));
+        let cx = io.cx(BUDGET, TASK_FRAME).map_err(|error| Broken::Harness(format!("a root context: {error:?}")))?;
+        let home = RefCell::new(Home::seeded(tape));
+        for _ in 0..tape.range(4..40, "steps") {
+            match tape.below(6, "the next step") {
+                0 | 1 => home.borrow_mut().event(tape),
+                2 => {
+                    let by = tape.pick(&STEPS, "how far the clock moves").copied().unwrap_or(SECOND);
+                    home.borrow_mut().advance(by + tape.below(SECOND, "and a part of a second"));
+                }
+                3 => {
+                    let mut home = home.borrow_mut();
+                    home.viewer = !home.viewer;
+                }
+                _ => gc(tape, cx.frame(), &home, plant)?,
+            }
+        }
+        gc(tape, cx.frame(), &home, plant)
+    }
+
+    /// The invariant: a gc of `v2/runs/` interleaved with runs starting, writing their
+    /// `.meta`, ending and crashing, under failing listings, stats, reads and removes and pid
+    /// probes answering unknown, never removes a live run's file; removes a dead or unowned
+    /// run's file only past its keep age, and a summary only expired or ranked past the newest
+    /// `BUILDS_KEEP_MOST`; never removes an entry in the sweep that failed to read it, and counts
+    /// each failed call once in `AuxSummary::unread`; and ends within five calls per listed file.
+    /// The controls (`RunsPlant`): a failed stat judged as modified at 0 (`runs_stamp`, the
+    /// line before c9159d8762), an owner not known alive judged dead (`runs_should_sweep`), and
+    /// an unread entry not counted (`runs_unread`).
+    ///
+    /// Expected: `test gc::tests::runs_dst::a_gc_never_removes_a_live_or_unread_run_entry ... ok`
+    #[test]
+    fn a_gc_never_removes_a_live_or_unread_run_entry() {
+        blaze_sim::controls(Config::cases(96), life);
+    }
+}
