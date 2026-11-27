@@ -40,7 +40,7 @@ pub use machine::{DEFAULT_FUEL, Machine};
 pub use parse::parse;
 pub use persist::{PMap, PVec};
 pub use protocol::{
-    Answer, BuiltinSpec, DirEntry, EvalOutcome, ExternalMode, ExternalResult, FileKind, FsOp,
+    Answer, BuiltinSpec, DirEntry, EvalOutcome, ExternalMode, ExternalOutcome, ExternalResult, FileKind, FsOp,
     ProcEntry, Request, RustEvalResult, Step, StreamChunk, SysSnapshot,
 };
 pub use span::{LineCol, Span, line_col};
