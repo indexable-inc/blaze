@@ -62,9 +62,10 @@
 //! plain store as it pulls from [`pull::Remote`] (its statement by [`Trusted::verifier`] of the
 //! namespace pulled, its bytes by the store) or by [`Trusted::prove`], which alone makes a
 //! [`pull::Proven`]. A shard head or block is checked once per client and cached by digest. A
-//! root is checked once per digest of its bytes. A key list is checked once a process. Counters
-//! ([`trust::checks`]) count every signature and digest checked, and every second check of one
-//! object; the simulation requires zero second checks.
+//! root is checked once per digest of its bytes. A key list is checked once a process. The
+//! reader's [`trust::Ledger`], a value handed last to every check, counts every signature and
+//! digest checked, and every second check of one object; the simulation requires zero second
+//! checks.
 //!
 //! # Trust
 //!
