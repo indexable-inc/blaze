@@ -1997,11 +1997,14 @@ const fn float_cond_to_mcond(c: FloatCond) -> Option<MCond> {
     }
 }
 
+/// The clobbers of the direct call at `lir_inst`: its callee's summary from `table`, or for a
+/// callee with none the bound every convention keeps within (`super::UNSUMMARISED_CALLEE_CLOBBERS`
+/// says why that is not a guess at the callee's ABI).
 fn lookup_lir_call_clobbers(table: &[(u32, CallClobbers)], lir_inst: u32) -> CallClobbers {
-    if let Ok(pos) = table.binary_search_by_key(&lir_inst, |&(idx, _)| idx) {
-        return table[pos].1;
+    match table.binary_search_by_key(&lir_inst, |&(idx, _)| idx) {
+        Ok(pos) => table[pos].1,
+        Err(_) => super::UNSUMMARISED_CALLEE_CLOBBERS,
     }
-    CallClobbers::C_ABI_ARM64
 }
 
 /// Converts a LIR block's `BlockLayout` frequency/cold/depth info into a `mra` block weight.

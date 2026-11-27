@@ -1091,8 +1091,25 @@ fn is_safe_for_cold_preserve_all(view: blaze_lir::View<'_>) -> bool {
     !has_call || (view.head.attrs & FnAttrs::NOUNWIND) != 0
 }
 
+/// The clobber set of a direct call whose callee has no IPRA summary in the caller's table
+/// ([`SotaRecordAbiOpts::callee_clobbers`], misel's `MIseOpts::call_clobbers`): the C ABI's.
+///
+/// Not a guess that such a callee speaks the C ABI. A summary exists only for a callee already
+/// emitted (bottom-up, lower SCCs first: blaze-ladder `run/export_lto_all.rs`, `module.rs`), so a
+/// callee in the caller's own SCC (recursion) has none whatever its convention, `InternalFast`
+/// included; refusing those would refuse every recursive `InternalFast` function. The C set is
+/// instead an upper bound on what a callee of ANY convention blaze assigns ([`abi::CallConvKind`])
+/// may clobber: `abi.rs` `compute_preserved_regs` gives `CAbi`, `InternalFast` and `PinnedScc`
+/// the C ABI's preserved set (`x19..x28`, `v8..v15`) less their return registers (all within
+/// `x0..x7` / `v0..v7`, which the C set clobbers) and `ColdPreserveAll` a larger one, and the
+/// selectors' prologues (misel.rs `insert_prologue_epilogue`) save each used `x19..x28` /
+/// `v8..v15` whatever the convention. A new convention that preserves less breaks
+/// `fallback_tests::every_planned_convention_clobbers_within_the_unsummarised_bound`.
+pub(crate) const UNSUMMARISED_CALLEE_CLOBBERS: CallClobbers = CallClobbers::C_ABI_ARM64;
+
 /// Looks up a direct `Op::Call` / `Op::Invoke` / `Op::TailCall` instruction's IPRA callee
-/// [`CallClobbers`] by its invariant `Outside::Func(place)` index in `callee_clobbers`.
+/// [`CallClobbers`] by its invariant `Outside::Func(place)` index in `callee_clobbers`. `None`:
+/// the callee has no summary ([`UNSUMMARISED_CALLEE_CLOBBERS`] is its bound).
 fn lookup_direct_callee_clobbers(
     view: blaze_lir::View<'_>,
     inst: usize,
@@ -1187,8 +1204,9 @@ pub enum SelectorChoice {
     /// `misel`'s subset check (`misel::check_misel_subset`, the check its entry runs first)
     /// accepted the function.
     Misel,
-    /// `misel`'s subset check refused it, `misel_refused` naming what, and the function's ABI
-    /// does not need `misel`: `isel` selects it.
+    /// `misel`'s subset check refused it, `misel_refused` naming what, the function's ABI does
+    /// not need `misel`, and `isel`'s subset check (`isel::check_subset`) accepted it: `isel`
+    /// selects it.
     Isel { misel_refused: TierError },
 }
 
@@ -1201,22 +1219,36 @@ impl SelectorChoice {
     }
 }
 
-/// The selector for `view` (the function the mid-end made), chosen by `misel`'s subset check
-/// under the exact options `misel` will run with: `misel` when it covers the function, else
-/// `isel`, except when `must_use_misel` (`InternalFast` is the function's ABI or a callee's),
-/// where `misel`'s refusal is the answer.
+/// The selector for `view` (the function the mid-end made), chosen by the selectors' subset
+/// checks under the exact options each will run with: `misel` when its check
+/// (`misel::check_misel_subset`) covers the function, else `isel` when its check
+/// (`isel::check_subset`, on `opts.machine`'s features and system) does, except when
+/// `must_use_misel` (`InternalFast` is the function's ABI or a callee's), where `misel`'s refusal
+/// is the answer. A function neither selector covers fails here, before either runs, with
+/// `isel`'s refusal and the op it names (both checks index `view`).
 pub(crate) fn choose_a64_selector(
     view: View<'_>,
     names: &dyn Names,
     opts: misel::MIseOpts<'_>,
     must_use_misel: bool,
 ) -> Result<SelectorChoice, RecordEmitError> {
-    match misel::check_misel_subset(&view, names, opts) {
-        Ok(()) => Ok(SelectorChoice::Misel),
+    let misel_refused = match misel::check_misel_subset(&view, names, opts) {
+        Ok(()) => return Ok(SelectorChoice::Misel),
         // A name the caller lacks is the caller's, whichever selector would run.
-        Err(TierError::NoName { of, .. }) => Err(RecordEmitError::NoSymbol { of }),
-        Err(refused) if must_use_misel => Err(selector_refused(Selector::Misel, Some(view), refused)),
-        Err(misel_refused) => Ok(SelectorChoice::Isel { misel_refused }),
+        Err(TierError::NoName { of, .. }) => return Err(RecordEmitError::NoSymbol { of }),
+        Err(refused) if must_use_misel => return Err(selector_refused(Selector::Misel, Some(view), refused)),
+        Err(misel_refused) => misel_refused,
+    };
+    let machine = opts.machine;
+    let os = match machine.os {
+        blaze_tier::Os::MacOs => crate::Os::MacOs,
+        blaze_tier::Os::Linux => crate::Os::Linux,
+    };
+    let has_lse = machine.features & Machine::LSE != 0;
+    let has_crc32 = machine.features & Machine::CRC32 != 0;
+    match isel::check_subset(&view, has_lse, has_crc32, os) {
+        Ok(()) => Ok(SelectorChoice::Isel { misel_refused }),
+        Err(isel_refused) => Err(selector_refused(Selector::Isel, Some(view), isel_refused)),
     }
 }
 
@@ -1374,15 +1406,16 @@ fn try_emit_sota_a64_core<'a>(
         SelectorChoice::Misel => misel::emit_mfunc_ssa_a64(emit_v, names, misel_opts, alloc)
             .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
             .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?,
-        // `isel` reorders blocks into RPO before some of its refusals, so their instruction
-        // numbers do not index `full_view`: no op is named for them.
+        // `isel`'s subset refusals were met by `choose_a64_selector`, op named. A refusal past
+        // its subset check comes after it reorders blocks into RPO, so its instruction number
+        // does not index `full_view`: no op is named for it.
         SelectorChoice::Isel { misel_refused: _ } => isel::emit_sota_a64_with_abi_profile(
             full_view,
             names,
             CallMode::GotSlot,
             machine.features,
             is_macos,
-            |inst| lookup_clobbers(inst).unwrap_or(CallClobbers::C_ABI_ARM64),
+            |inst| lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS),
             ra_order.as_ref(),
             effective_preserve_all_cold,
             fast_mode,
@@ -1399,7 +1432,7 @@ fn try_emit_sota_a64_core<'a>(
         for inst in 0..full_view.len() {
             match full_view.op(inst) {
                 Op::Call | Op::Invoke | Op::TailCall => {
-                    let callee_clob = lookup_clobbers(inst).unwrap_or(CallClobbers::C_ABI_ARM64);
+                    let callee_clob = lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS);
                     clobbers.clobbered = clobbers.clobbered.union(callee_clob.clobbered);
                 }
                 Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => {

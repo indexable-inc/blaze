@@ -2855,9 +2855,11 @@ fn check_sota_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, os: crate::
     Ok(())
 }
 
-/// Validates that `view` is inside `Sota`'s direct AArch64 fused subset, returning `Err` naming the
-/// exact offending instruction so `Sota::with_fallback` can cleanly delegate exotic ops.
-fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: crate::Os) -> Result<(), TierError> {
+/// Validates that `view` is inside `isel`'s AArch64 fused subset, returning `Err` naming the
+/// exact offending instruction of `view` (before any block reordering). `choose_a64_selector`
+/// (sota/mod.rs) runs it before choosing `isel`, so a function neither selector covers is refused
+/// there with the op named; this crate's `isel` entry runs it again for its other callers.
+pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: crate::Os) -> Result<(), TierError> {
     if view.head.ptr_bits != 64 {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "non-64-bit pointers" });
     }
@@ -3828,13 +3830,19 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
     // Canonicalize into dominator-respecting RPO order before fusion, loop-depth analysis, and
     // linear-interval register allocation (`regalloc` requires `def_block <= use_block` for all
     // reachable blocks and `target <= src` for all natural loop back-edges).
-    let rpo_owned = blaze_lir::coldsplit::reorder_blocks_rpo(view, alloc).ok().flatten();
+    // `None`: the blocks are already in RPO. A failure is the pass's, never read as "already in
+    // order" (an unordered function breaks the allocator's requirement above).
+    let rpo_owned = blaze_lir::coldsplit::reorder_blocks_rpo(view, alloc)
+        .map_err(|error| TierError::Pass { tier: TIER, pass: "reorder_blocks_rpo", error })?;
     let view = rpo_owned.as_ref().map_or(view, |r| r.func.view());
     let call_clobbers = |new_inst: usize| -> CallClobbers {
-        let orig = rpo_owned
-            .as_ref()
-            .and_then(|r| r.old_inst_of_new.get(new_inst).copied())
-            .unwrap_or(new_inst);
+        let orig = match rpo_owned.as_ref() {
+            None => new_inst,
+            Some(r) => *r
+                .old_inst_of_new
+                .get(new_inst)
+                .expect("reorder_blocks_rpo's old_inst_of_new has one row per instruction of its output"),
+        };
         call_clobbers(orig)
     };
 

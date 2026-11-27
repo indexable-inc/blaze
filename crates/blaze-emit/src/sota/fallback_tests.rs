@@ -46,6 +46,39 @@ fn add(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     b.finish_verified().expect("add LIR verifies")
 }
 
+/// `fn(a: f64, b: f64) -> f64 { a.copysign(b) }`: a `fcopysign` (instruction 2), which neither
+/// `misel`'s subset nor `isel`'s takes, in a function the record path does not route to
+/// Reference (no `asm`, not naked).
+fn copysign(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
+    let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64), Param::of(Ty::F64)], &[Param::of(Ty::F64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::F64);
+    let y = b.param(Ty::F64);
+    let signed = b.binary(Op::Fcopysign, Flags::NONE, x, y);
+    b.ret(&[signed]);
+    b.finish_verified().expect("copysign LIR verifies")
+}
+
+/// `fn(a0..a11: i64) -> i64 { a0 }`: twelve integer arguments, past the C ABI's eight
+/// registers, so the ABI planner gives an internal one `InternalFast`.
+fn wide(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
+    let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+    let params: [Param; 12] = core::array::from_fn(|_| Param::of(Ty::I64));
+    let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let first = b.param(Ty::I64);
+    for _ in 1..12 {
+        let _unused = b.param(Ty::I64);
+    }
+    b.ret(&[first]);
+    b.finish_verified().expect("wide LIR verifies")
+}
+
 /// `fn() { asm!("nop") }`: inline `asm`, which neither `misel` nor `isel` selects.
 fn with_asm(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
     let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
@@ -165,4 +198,82 @@ fn planted_pass_failure_on_the_tier_path_is_tier_error_pass() {
         matches!(err, TierError::Pass { tier: TierName::Sota, pass: "sota_optimize_fixpoint", .. }),
         "expected TierError::Pass naming sota_optimize_fixpoint, got {err:?}"
     );
+}
+
+/// A function neither selector covers fails in `choose_a64_selector`, BEFORE either selector
+/// runs, as `EmitError::Selector` naming `isel` and the op (`fcopysign`, instruction 2). It is
+/// refused before selection: a failure planted on the `isel` run, which fires after the choice
+/// and names no op, is never reached. Control: the plain add, with the same options, emits.
+/// Removing the `isel::check_subset` call from `choose_a64_selector` makes this fail (the
+/// planted failure is then the answer, with no op).
+#[test]
+fn neither_selector_covers_fails_before_selection_naming_the_op() {
+    let heap = blaze_own::testing::heap();
+    let opts = SotaRecordAbiOpts::for_machine_fast(MAC_ARM64);
+    emit(&add(heap.alloc()), opts, Plant::None, heap.alloc()).expect("control: the add emits");
+    let func = copysign(heap.alloc());
+    for plant in [Plant::None, Plant::SelectorFails(Selector::Isel)] {
+        let err = emit(&func, opts, plant, heap.alloc()).expect_err("no selector covers fcopysign");
+        assert!(
+            matches!(
+                err,
+                RecordEmitError::Emit(EmitError::Selector {
+                    selector: Selector::Isel,
+                    inst: Some(2),
+                    op: Some(Op::Fcopysign),
+                    error: TierError::Refused { tier: TierName::Sota, inst: Some(2), what: "fcopysign" },
+                })
+            ),
+            "expected isel's up-front refusal naming fcopysign at instruction 2 ({plant:?}), got {err:?}"
+        );
+    }
+}
+
+/// A direct call whose callee has no summary is given `UNSUMMARISED_CALLEE_CLOBBERS` (the C
+/// ABI's set), whatever the callee's convention: a callee in the caller's SCC never has a
+/// summary, `InternalFast` or not. That is sound only while no convention the ABI planner
+/// assigns lets a callee clobber a register outside that set. Each plan, with every allocatable
+/// register (`x0..x28`, `x30`, `v0..v31`) touched, clobbers within it; the planner gives the
+/// three functions `CAbi`, `InternalFast` and `ColdPreserveAll`. Planted control: a plan that
+/// preserves one callee-saved register fewer (`x19`) escapes the bound, so the check can fail.
+#[test]
+fn every_planned_convention_clobbers_within_the_unsummarised_bound() {
+    use blaze_tier::{CallClobbers, Reg, RegSet};
+
+    use super::{
+        UNSUMMARISED_CALLEE_CLOBBERS,
+        abi::{AbiFnInput, CallConvKind, ZeroAbiOpts, plan_call_clobbers, plan_module_abi},
+    };
+
+    assert_eq!(UNSUMMARISED_CALLEE_CLOBBERS, CallClobbers::C_ABI_ARM64);
+    let heap = blaze_own::testing::heap();
+    let exported = add(heap.alloc());
+    let internal = wide(heap.alloc());
+    let cold = add(heap.alloc());
+    let input = |view, is_exported, is_cold| AbiFnInput {
+        view,
+        is_exported,
+        address_taken: false,
+        is_cold,
+        direct_callees: &[],
+        caller_live_pressure_gprs: RegSet::EMPTY,
+        caller_live_pressure_fps: RegSet::EMPTY,
+    };
+    let inputs = [
+        input(exported.verified().view(), true, false),
+        input(internal.verified().view(), false, false),
+        input(cold.verified().view(), false, true),
+    ];
+    let plan = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), heap.alloc());
+    let convs: [CallConvKind; 3] = core::array::from_fn(|i| plan.plans[i].conv);
+    assert_eq!(convs, [CallConvKind::CAbi, CallConvKind::InternalFast, CallConvKind::ColdPreserveAll]);
+
+    let allocatable = RegSet(0x5fff_ffff | (0xffff_ffffu64 << 32));
+    let within = |clobbers: CallClobbers| clobbers.clobbered.minus(UNSUMMARISED_CALLEE_CLOBBERS.clobbered) == RegSet::EMPTY;
+    for p in plan.plans.iter() {
+        let clobbers = plan_call_clobbers(p, allocatable);
+        assert!(within(clobbers), "{:?} clobbers {:?}, outside the unsummarised bound", p.conv, clobbers.clobbered);
+    }
+    let fewer = CallClobbers { clobbered: allocatable.minus(plan.plans[1].preserved_regs.without(Reg(19))) };
+    assert!(!within(fewer), "planted control: a convention that does not preserve x19 must escape the bound");
 }
