@@ -55,25 +55,26 @@ pub const RULES: &[Rule] = &[
                and what it prints reaches every link of its package and of what links it, so its \
                `rustc-link-arg` lines (and their -bins, -bin=, -tests, -benches, -examples and -cdylib forms) \
                may give only arguments that change how the output is linked, never which program links it or \
-               what it loads: the list in crates/blaze-cargo/src/directives.rs (LINK_ARGS), `-lNAME`, and an \
-               rpath to $ORIGIN or to a directory `rustc-link-search` may name.\n\n\
-               Way out: a script that needs more runs outside the sandbox, by name in \
-               `unsandboxed-build-scripts` under [workspace.metadata.blaze.sandbox] in the workspace's root \
-               manifest.",
+               what it loads: the listed linker flags, `-lNAME`, and an rpath to $ORIGIN or to a directory \
+               `rustc-link-search` may name.\n\n\
+               There is no way to run a script outside the sandbox. A library or tool from outside the \
+               package comes in as a pinned native input (docs/v2/plan/design/native-inputs.md): a \
+               [workspace.metadata.blaze.native.<name>] table in the workspace's root manifest names its pin \
+               file, the variable the script is given and the packages given it, and the script sees it \
+               read-only at /native/<name>.",
     },
     Rule {
         id: "sandbox:link-dir",
         title: "a sandboxed build script may name only its own, its build's and the system's library directories",
         text: "A build script runs in the sandbox, and a `rustc-link-search` (or a `-L` in `rustc-flags`) it \
                prints reaches every link of its package and of what links it. So the directory must be inside \
-               its OUT_DIR, its package, the build directory (its dependencies' OUT_DIRs), a system directory \
-               the linker searches anyway (/usr/lib, /nix/store, Homebrew's and Apple's SDKs; the list is \
-               SYSTEM in crates/blaze-cargo/src/directives.rs), or a layout of blaze's own pinned native \
-               inputs (a `sha256-<digest>` directory under `<BLAZE_HOME>/native`).\n\n\
-               Ways out: a directory of the system it links from goes in `build-script-link-dirs = [...]` under \
-               [workspace.metadata.blaze.sandbox] in the workspace's root manifest (`${VAR}/lib` names one \
-               under a variable the script is given); a script that needs more runs outside the sandbox, by name \
-               in `unsandboxed-build-scripts` there.",
+               its OUT_DIR, its package, the build directory (its dependencies' OUT_DIRs), the Apple SDK, or \
+               a pinned native input it is given (/native/<name>).\n\n\
+               There is no way to run a script outside the sandbox, and no list of the machine's own \
+               directories to add. A library from outside the package comes in as a pinned native input \
+               (docs/v2/plan/design/native-inputs.md): a [workspace.metadata.blaze.native.<name>] table in the \
+               workspace's root manifest names its pin file (archive, size, SHA-256 and tree digest), the \
+               variable the script is given (set to /native/<name>) and the packages given it.",
     },
     Rule {
         id: "sandbox:rustc-env",
@@ -81,10 +82,12 @@ pub const RULES: &[Rule] = &[
         text: "A build script's `rustc-env=NAME=VALUE` sets NAME for its package's compilation. A sandboxed \
                script may not set what cargo gives a crate itself (CARGO_PKG_*, CARGO_BIN_EXE_*, CARGO_MANIFEST_DIR \
                and the rest) or what rustc, rustdoc or cargo read while building it (RUSTC_BOOTSTRAP, RUSTFLAGS, \
-               RUSTC_WRAPPER and the rest; GIVEN in crates/blaze-cargo/src/directives.rs): that would change \
-               another tool's behaviour or a crate's identity from outside the sandbox.\n\n\
-               Way out: a script that needs to runs outside the sandbox, by name in `unsandboxed-build-scripts` \
-               under [workspace.metadata.blaze.sandbox] in the workspace's root manifest.",
+               RUSTC_WRAPPER and the rest): that would change another tool's behaviour or a crate's identity \
+               from outside the sandbox.\n\n\
+               There is no way to run a script outside the sandbox. A crate that needs such a variable set \
+               is patched (a `[patch]` of the crate that does not set it); a native tool it runs is a pinned \
+               native input (docs/v2/plan/design/native-inputs.md), and a spawn of it is answered from that \
+               pinned tool's recorded facts or refused by name.",
     },
 ];
 
