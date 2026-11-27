@@ -51,9 +51,9 @@ block2.workspace = true
 objc2-video-toolbox.workspace = true
 objc2-core-video = { workspace = true, features = ["objc2-metal", "CVMetalTexture", "CVMetalTextureCache"] }
 objc2-core-media.workspace = true
-objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-audio-types = { workspace = true, features = ["std", "CoreAudioBaseTypes"] }
 objc2-av-foundation = { workspace = true, features = ["AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "block2", "objc2-core-media"] }
-objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioSettings"] }
+objc2-avf-audio = { workspace = true, features = ["std", "AVAudioSettings"] }
 
 [lints.rust]
 unsafe_code = "allow"

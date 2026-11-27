@@ -18,13 +18,13 @@ harness-native-blaze.workspace = true
 harness-native-kip.workspace = true
 harness-native-ui-timeline-api.workspace = true
 # 0.26, the tree-sitter of the root's row (astlog's): tree-sitter `links = "tree-sitter"`, so one version is in the lock.
-tree-sitter-highlight = "0.26.13"
-tree-sitter-bash = "0.25"
+tree-sitter-highlight.workspace = true
+tree-sitter-bash.workspace = true
 tree-sitter-rust.workspace = true
-tree-sitter-typescript = "0.23"
-tree-sitter-javascript = "0.25"
+tree-sitter-typescript.workspace = true
+tree-sitter-javascript.workspace = true
 tree-sitter-python.workspace = true
-tree-sitter-json = "0.24"
+tree-sitter-json.workspace = true
 tree-sitter.workspace = true
 harness-native-ui-node-api.workspace = true
 harness-native-ui-input-api.workspace = true
@@ -48,10 +48,10 @@ unicode-bidi.workspace = true
 # LaTeX math (math.rs): RaTeX, a pure-Rust port of KaTeX's parser and layout, gives a display list of positioned
 # glyphs, rules and outlines that the painter draws itself. Pinned exactly: it is 0.x and its layout moves between patch releases.
 # Only the four crates the typesetter's API is in are named; their own (ratex-lexer and a few small ones) come with them.
-ratex-types = "=0.1.14"
-ratex-font = "=0.1.14"
-ratex-parser = "=0.1.14"
-ratex-layout = "=0.1.14"
+ratex-types.workspace = true
+ratex-font.workspace = true
+ratex-parser.workspace = true
+ratex-layout.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2.workspace = true

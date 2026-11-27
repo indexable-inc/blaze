@@ -25,12 +25,12 @@ crossbeam-channel.workspace = true
 # macOS only, as the binary is (src/main.rs): cef-dll-sys has bindings for aarch64-apple-darwin alone
 # (vendor/SOURCE.md), and blaze's workspace is checked and tested on Linux too.
 [target.'cfg(target_os = "macos")'.dependencies]
-cef = { version = "=156.3.0", default-features = false, features = ["sandbox"] }
+cef = { workspace = true, features = ["sandbox"] }
 objc2.workspace = true
 block2.workspace = true
 objc2-foundation.workspace = true
 objc2-metal = { workspace = true, features = ["objc2-io-surface"] }
-objc2-io-surface = "0.3"
+objc2-io-surface.workspace = true
 
 [dev-dependencies]
 # Property tests and the DSTs (slots.rs, cdp_ids.rs): blaze's own test engine (crates/blaze-sim).

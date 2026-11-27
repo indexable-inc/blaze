@@ -16,9 +16,9 @@ repository.workspace = true
 scripts = ["dep:flecs-snapshot"]
 
 [dependencies]
-ipld-core = "0.4"
-serde_ipld_dagcbor = "0.7"
-regex-lite = "0.1"
+ipld-core.workspace = true
+serde_ipld_dagcbor.workspace = true
+regex-lite.workspace = true
 # Pinned to a commit of indexable-inc/flecs-opinionated (public; cargo fetches its vendor/flecs submodule), so CI and
 # dev hosts build the same thing.
-flecs-snapshot = { git = "https://github.com/indexable-inc/flecs-opinionated", rev = "959ccd42741ec72d075563b0161945fae80cdb88", optional = true }
+flecs-snapshot = { workspace = true, optional = true }

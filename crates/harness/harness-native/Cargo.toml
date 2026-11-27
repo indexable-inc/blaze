@@ -71,7 +71,7 @@ objc2-app-kit.workspace = true
 
 # The phone's shell (src/ios.rs): UIKit's view, touches and keyboard.
 [target.'cfg(target_os = "ios")'.dependencies]
-objc2-ui-kit = "0.3"
+objc2-ui-kit.workspace = true
 
 # What both shells and the app's core use: Metal, layers, text, the run loop.
 [target.'cfg(target_vendor = "apple")'.dependencies]

@@ -11,7 +11,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-ciborium = "0.2.2"
+ciborium.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util"], optional = true }

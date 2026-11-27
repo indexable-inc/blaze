@@ -1029,25 +1029,52 @@ objc2-video-toolbox = { version = "0.3.2", default-features = false, features = 
 # harness-native-render, pinned exactly as den pins them.
 block2 = "0.6.2"
 bytemuck = { version = "1.25.2", features = ["derive"] }
+cef = { version = "=156.3.0", default-features = false }
+ciborium = "0.2.2"
+crossterm = "0.29.0"
 dispatch2 = "0.3.1"
+flecs-snapshot = { git = "https://github.com/indexable-inc/flecs-opinionated", rev = "959ccd42741ec72d075563b0161945fae80cdb88" }
+futures-channel = "0.3"
+futures-executor = "0.3"
 harfrust = "=0.14.0"
 icu_properties = "=2.3.0"
 icu_segmenter = "=2.3.0"
+ipld-core = "0.4"
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "575ed6b8ceb79ffaf247ecf7e34333876b0d5be4" }
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
 # Default features off: their defaults pull in frameworks the player and the encoder never use.
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-avf-audio = { version = "0.3.2", default-features = false }
+objc2-core-audio-types = { version = "0.3.2", default-features = false }
 objc2-core-graphics = "0.3.2"
 objc2-core-text = "0.3.2"
 objc2-foundation = "0.3.2"
+objc2-io-surface = "0.3"
 objc2-metal = "0.3.2"
 objc2-quartz-core = "0.3.2"
+objc2-ui-kit = "0.3"
+parquet = { version = "60.1.0", default-features = false }
 png = "0.17.16"
+portable-pty = "0.9.0"
+ratatui = "0.30.2"
+ratex-font = "=0.1.14"
+ratex-layout = "=0.1.14"
+ratex-parser = "=0.1.14"
+ratex-types = "=0.1.14"
 read-fonts = "=0.45.0"
+regex-lite = "0.1"
 # The harness daemon's index and the chat library (harness, harness-chat-library).
 rusqlite = { version = "0.41.1", features = ["bundled"] }
+serde_ipld_dagcbor = "0.7"
+tiktoken-rs = "0.12.1"
 # The harness daemon (`full`), harness-proto's framing (`io-util`, optional) and harness-native-ecs's tests.
 tokio = "1.54.1"
+tree-sitter-bash = "0.25"
+tree-sitter-highlight = "0.26.13"
+tree-sitter-javascript = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-typescript = "0.23"
 unicode-bidi = "=0.3.18"
 # blaze-hash's hasher (`crates/blaze-hash`), not a crate's own pick.
 foldhash = "0.2.0"
