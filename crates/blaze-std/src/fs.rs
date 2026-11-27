@@ -1761,8 +1761,8 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         }
         const WINDOW: usize = 128;
         let cap = dirs.len().min(WINDOW);
-        let mut tags: Vec<Tag, &Frame> = Vec::new_in(frame);
-        let mut meta: Vec<(usize, DirName, Option<Path>), &Frame> = Vec::new_in(frame);
+        let mut tags: blaze_own::Vec<Tag, &Frame> = blaze_own::Vec::new_in(frame);
+        let mut meta: blaze_own::Vec<(usize, DirName, Option<Path>), &Frame> = blaze_own::Vec::new_in(frame);
         let _ = tags.try_reserve(cap);
         let _ = meta.try_reserve(cap);
 
@@ -2054,7 +2054,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         }
         // 1. One batched Stamp verifies every path exists and is a regular file, and tells us its size.
         let looks = self.looks(cx, paths.iter().copied())?;
-        let mut names: Vec<FileName, &blaze_mem::Frame> = Vec::new_in(cx.frame());
+        let mut names: blaze_own::Vec<FileName, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
         names
             .try_reserve(paths.len())
             .map_err(|_| FsError::new(FsOp::Read, &self.base, FsKind::Stopped(Stopped::OutOfMemory { arena: "bstd::fs::read_all_many", asked: paths.len() * size_of::<FileName>() })))?;
@@ -2083,8 +2083,8 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         // 2. Overlap up to WINDOW concurrent ReadAll ops and drain completions as they land.
         const WINDOW: usize = 64;
         let cap = paths.len().min(WINDOW);
-        let mut tags: Vec<Tag, &blaze_mem::Frame> = Vec::new_in(cx.frame());
-        let mut indices: Vec<usize, &blaze_mem::Frame> = Vec::new_in(cx.frame());
+        let mut tags: blaze_own::Vec<Tag, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
+        let mut indices: blaze_own::Vec<usize, &blaze_mem::Frame> = blaze_own::Vec::new_in(cx.frame());
         let _ = tags.try_reserve(cap);
         let _ = indices.try_reserve(cap);
         let mut next = 0usize;
