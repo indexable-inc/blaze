@@ -183,6 +183,10 @@ pub use self::linked::run::{TestSandbox, UNWOUND_FD, UnwoundChannel};
 #[cfg(unix)]
 pub use self::linked::{
     BorrowedFd, Exit, Linked, LinkedSpec, Spawner, Waited,
+    output::{
+        Collect, CollectPlant, Collected, Collector, Got, OutStream, OutputError, OutputFault, OutputOpts, OutputSpec, Part, PartFault,
+        SLICE as OUTPUT_SLICE, Step as CollectStep,
+    },
     run::{
         CHILD_FD, ChannelError, ChannelReady, DetachedSpec, Input, Message, OutPipe, Output, PREFIX, ParentDeath, Pipes, Read, Reaped, Run,
         RunChild, RunError, RunFault, RunSpec, RunStep, RunWaited, Served, ServedEnd, Started, Streams, Write, whole_messages,
