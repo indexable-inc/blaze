@@ -2,6 +2,11 @@
 //! settings and capsules are written in.
 
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+
+use core::alloc::Allocator;
+
+use blaze_own::Vec;
 
 /// The largest value a variable-length integer holds.
 pub(crate) const MAX: u64 = (1 << 62) - 1;
@@ -18,7 +23,7 @@ pub(crate) fn len(value: u64) -> usize {
 
 /// Appends `value`, which is at most [`MAX`]: every value the core writes is a `u32`, a stream
 /// ID or a length, all below it.
-pub(crate) fn put(out: &mut Vec<u8>, value: u64) {
+pub(crate) fn put<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
     debug_assert!(value <= MAX, "{value} is past QUIC's variable-length integers");
     match len(value) {
         1 => out.push(value as u8),
@@ -43,6 +48,8 @@ pub(crate) fn get(bytes: &[u8]) -> Option<(u64, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::testing;
+
     use super::*;
 
     /// RFC 9000, appendix A.1's examples.
@@ -56,7 +63,7 @@ mod tests {
         ];
         for (bytes, value) in cases {
             assert_eq!(get(bytes), Some((value, bytes.len())));
-            let mut out = Vec::new();
+            let mut out = Vec::new_in(testing::heap().alloc());
             put(&mut out, value);
             assert_eq!(out, bytes);
         }
