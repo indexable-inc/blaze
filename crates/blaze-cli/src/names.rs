@@ -20,11 +20,13 @@
 //! into the crate's input and its `OUT_DIR` and `rustc-env` pairs into the crate's
 //! environment, and lists it in its reads; never in its key.
 //!
-//! Interim, said in the closing note: proc macros are not run (their calls are counted as
-//! unresolved by a known gap); every record lives in the project's store, the toolchain's and
-//! fetched crates' too (they belong in the shared store); a path package must be a workspace
-//! member (each is read under its own directory; one outside the workspace root is refused);
-//! the world and the records are held in the global allocator for the command.
+//! Proc macro calls run through the world's runner (`Names::procs`, proc_runner.rs; names/scope.rs
+//! `run_proc_macro`). The public crates' records (the toolchain's and checksummed registry
+//! archives') go to the machine store ([`tell_public`]); a project's own stay in its store.
+//!
+//! Interim: a path package must be a workspace member (each is read under its own directory;
+//! one outside the workspace root is refused by name); the world and the records are held in
+//! the global allocator for the command.
 
 use std::alloc::Global;
 use std::string::String;

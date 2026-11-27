@@ -1,6 +1,6 @@
-//! `blaze engine-check [dir] [--stats] [--workers N]` (end-state.md D157): `check` driven through the
-//! execution engine (crates/blaze-engine) beside the old machine, until the switch makes it
-//! `check` itself and this word goes.
+//! `blaze check [dir] [--stats] [--workers N]` (end-state.md D157): the one checker, driven
+//! through the execution engine (crates/blaze-engine). The old machine is gone (2026-11-19,
+//! check_command.rs); `engine-check` is an alias of `check` in `BLAZE_APP`.
 //!
 //! The command plans, then drives:
 //!

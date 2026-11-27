@@ -348,9 +348,6 @@ pub(crate) fn run_with_store<'w>(
     }
     let frame = cx.frame();
     let checkout = crate::checkout::checkout(dir, frame)?;
-    // Best-effort non-blocking shutdown of any resident daemon(s) before removing checkout or
-    // shared store state (Wave 7, rule 70). `--store` / `--all` deletes the HOME-wide store
-    // shared by every checkout, so shut down every daemon under `<HOME>/.blaze/v2/daemon/`.
     #[cfg(unix)]
     let (root, lead) = match &checkout {
         crate::checkout::Checkout::Under(under) => (fs.open_dir(cx, under)?, bstd::mem::format_in!(frame, "{under}/")),
