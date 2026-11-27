@@ -70,7 +70,7 @@ const RETARGET_DURATION: f64 = 2.0;
 /// `velocityVectorAfterDuration:` zero threshold, 0x3e80000000000000 = 2^-23.
 const VECTOR_EPSILON: f64 = 1.0 / 8388608.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
@@ -82,7 +82,7 @@ pub struct Size {
     pub height: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub origin: Point,
     pub size: Size,
@@ -109,7 +109,7 @@ impl Rect {
 }
 
 /// `_rubberBandingAxis` (q at ivar offset 256): 0 none, 1 horizontal, 2 vertical.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RubberBandAxis {
     None,
     Horizontal,
@@ -118,7 +118,7 @@ pub enum RubberBandAxis {
 
 /// Mirrors the ivars of `_NSScrollingMomentumCalculator` (offsets 16..152) and
 /// `_NSScrollingMomentumCatesCalculator` (offsets 160..256).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CatesMomentum {
     initial_origin: Point,
     initial_velocity: Point,
@@ -700,6 +700,9 @@ impl CatesCalculator {
 }
 
 impl MomentumCalculator for CatesCalculator {
+    fn start(init: &MomentumInit) -> Self {
+        Self::new(init)
+    }
     fn position_after_duration(&self, t: f64) -> Vec2 {
         let (x, y) = self.0.position_after(t);
         Vec2::new(x, y)

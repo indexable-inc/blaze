@@ -117,7 +117,7 @@ impl Vec2 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub origin: Vec2,
     pub size: Vec2,
@@ -159,7 +159,7 @@ impl Phase {
 }
 
 /// One `NSEventTypeScrollWheel` event as the scroll view sees it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct WheelEvent {
     /// `scrollingDeltaX/Y` (points for precise events, lines for line wheels).
     pub delta: Vec2,
@@ -172,7 +172,7 @@ pub struct WheelEvent {
 }
 
 /// `_NSScrollingPredominantAxisFilter.predominantAxisMode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AxisFilterMode {
     /// 0: pass both axes.
     Both,
@@ -187,7 +187,7 @@ pub enum AxisFilterMode {
 
 /// How the behaviour chooses the axis mode when a gesture starts
 /// (`-[NSScrollingBehaviorSingleThreadedVBL _scrollView:scrollingWillBeginWithDelta:]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AxisModePolicy {
     /// `_scrollingModeForAxis:` is 0 for both axes: `usesPredominantAxisScrolling ? 3 : 0`.
     /// A default `NSScrollView` reports mode 3 (measured, `axis=3` in every trace).
@@ -199,7 +199,7 @@ pub enum AxisModePolicy {
     LockToFirstEvent,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Geometry {
     /// `-[NSScrollingBehaviorSingleThreadedVBL scrollableFrame]`: origin = the constrained
     /// minimum clip origin, size = max(clip size, effective document size).
@@ -249,7 +249,7 @@ impl Geometry {
 /// Arguments of `-[_NSScrollingMomentumCalculator initWithInitialOrigin:velocity:documentFrame:
 /// constrainedClippingOrigin:clippingSize:tolerance:]` as `-[NSScrollingAnimator
 /// _momentumCalulatorWithOffset:velocity:] +156..+204` passes them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct MomentumInit {
     /// Current clip origin.
     pub initial_origin: Vec2,
@@ -267,6 +267,11 @@ pub struct MomentumInit {
 
 /// The subset of `_NSScrollingMomentumCalculator` that `NSScrollingAnimator` uses.
 pub trait MomentumCalculator {
+    /// `-[_NSScrollingMomentumCalculator initWithInitialOrigin:...]`: a calculator for one coast. The animator holds its
+    /// calculator by value (`ScrollAnimator<M>`), so starting one allocates nothing.
+    fn start(init: &MomentumInit) -> Self
+    where
+        Self: Sized;
     /// `positionAfterDuration:` — absolute clip origin `t` seconds after momentum start.
     fn position_after_duration(&self, t: f64) -> Vec2;
     /// `velocityAfterDuration:` — scalar speed (points/s) along the initial velocity direction.
@@ -281,13 +286,11 @@ pub trait MomentumCalculator {
     fn is_rubber_banding_after_duration(&self, t: f64) -> bool;
 }
 
-pub type MomentumFactory = Box<dyn FnMut(&MomentumInit) -> Box<dyn MomentumCalculator>>;
-
 // ---------------------------------------------------------------------------------------------
 // Velocity filter (_NS1DVelocityFilter)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct VelocityFilter1D {
     /// `_maxAllowedVelocity`; 0 = unclamped (default, never changed on this path).
     max_allowed: f64,
@@ -357,7 +360,7 @@ impl VelocityFilter1D {
 // Rubber band filter (_NSScrollingRubberbandFilter), exact transcription
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct RubberbandFilter {
     constrained_origin: Vec2,
     clip: Vec2,
@@ -754,7 +757,7 @@ impl RubberbandFilter {
 // ---------------------------------------------------------------------------------------------
 
 /// `animatorStateString.stateNames`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle = 0,
     MayBegin = 1,
@@ -779,7 +782,7 @@ enum Event {
 }
 
 /// Display-link state owned by the VBL behaviour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DisplayLink {
     /// No link: frames are ignored.
     Off,
@@ -788,7 +791,7 @@ pub enum DisplayLink {
     Paused,
 }
 
-pub struct ScrollAnimator {
+pub struct ScrollAnimator<M: MomentumCalculator> {
     geometry: Geometry,
     origin: Vec2,
     state: State,
@@ -796,8 +799,7 @@ pub struct ScrollAnimator {
     vel_x: VelocityFilter1D,
     vel_y: VelocityFilter1D,
     rubberband: RubberbandFilter,
-    momentum_factory: MomentumFactory,
-    momentum: Option<Box<dyn MomentumCalculator>>,
+    momentum: Option<M>,
     unused_delta: Vec2,
     last_event_velocity: Vec2,
     last_filtered_velocity: Vec2,
@@ -821,8 +823,8 @@ pub struct ScrollAnimator {
     discrete_deadline: Option<f64>,
 }
 
-impl ScrollAnimator {
-    pub fn new(geometry: Geometry, origin: Vec2, momentum_factory: MomentumFactory) -> Self {
+impl<M: MomentumCalculator> ScrollAnimator<M> {
+    pub fn new(geometry: Geometry, origin: Vec2) -> Self {
         let mut rubberband = RubberbandFilter::new();
         rubberband.flipped = geometry.flipped;
         ScrollAnimator {
@@ -833,7 +835,6 @@ impl ScrollAnimator {
             vel_x: VelocityFilter1D::new(),
             vel_y: VelocityFilter1D::new(),
             rubberband,
-            momentum_factory,
             momentum: None,
             unused_delta: Vec2::ZERO,
             last_event_velocity: Vec2::ZERO,
@@ -1186,7 +1187,7 @@ impl ScrollAnimator {
 
     /// `_momentumCalulatorWithOffset:velocity:` (the VBL momentum-target hook returns the
     /// destination unchanged for a scroll view without a delegate override).
-    fn make_momentum(&mut self, origin: Vec2, velocity: Vec2) -> Box<dyn MomentumCalculator> {
+    fn make_momentum(&mut self, origin: Vec2, velocity: Vec2) -> M {
         let g = &self.geometry;
         let ppp = g.points_per_pixel;
         let init = MomentumInit {
@@ -1197,7 +1198,7 @@ impl ScrollAnimator {
             clipping_size: g.clip_size,
             tolerance: Vec2::new(ppp, ppp),
         };
-        (self.momentum_factory)(&init)
+        M::start(&init)
     }
 
     /// `_startMomentumAnimation` + `_cacheMomentumAnimationIvars`.
