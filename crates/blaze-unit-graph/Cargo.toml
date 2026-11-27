@@ -16,6 +16,8 @@ doctest = false
 [dependencies]
 # `String`, `Vec`, `BTreeMap`: every owner in the caller's allocator.
 blaze-own.workspace = true
+# A missing record's key in words (`SourceError`).
+blaze-hex.workspace = true
 # The packages' facts (`layout::Member`) and the lock (`lock::Lock`), on blaze's own crates only.
 blaze-manifest = { workspace = true, default-features = false }
 # A registry dependency's requirement, matched against the lock's versions when two of one name are locked.

@@ -79,7 +79,7 @@ impl fmt::Display for OfferError {
             OfferError::NoBody { instance } => write!(
                 f,
                 "offer set: a call edge names instance {}, which has no body (offer.rs refuses an edge without a body; rule 3: never skipped)",
-                Hex(&instance.0)
+                Hex(&instance.0[..8])
             ),
         }
     }

@@ -361,11 +361,6 @@ struct Dict<A: Allocator> {
 
 const EMPTY: u32 = u32::MAX;
 
-/// FNV-1a: a table's hash, deterministic and seedless (keys are a stream's own text).
-fn hash(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
-}
-
 impl<A: Allocator + Clone> Dict<A> {
     fn new(field: usize, id: i64, alloc: &A) -> Dict<A> {
         Dict { field, id, values: Texts::new_in(alloc.clone()), slots: Vec::from_elem_in(EMPTY, 16, alloc.clone()), sent: None }
@@ -373,7 +368,8 @@ impl<A: Allocator + Clone> Dict<A> {
 
     fn place(slots: &[u32], values: &Texts<A>, text: &str) -> (usize, Option<u32>) {
         let mask = slots.len() - 1;
-        let mut at = usize::try_from(hash(text) & mask.widen_to::<u64>()).unwrap_or(0);
+        // FNV-1a: deterministic and seedless (keys are a stream's own text).
+        let mut at = usize::try_from(blaze_hash::fnv1a_64(text.as_bytes()) & mask.widen_to::<u64>()).unwrap_or(0);
         loop {
             match slots[at] {
                 EMPTY => return (at, None),

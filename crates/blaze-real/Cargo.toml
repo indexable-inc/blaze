@@ -59,6 +59,8 @@ blaze-build-script.workspace = true
 blaze-ladder.workspace = true
 # The frame `Front2::new` keeps a body's local items in (tempo_front).
 blaze-mem.workspace = true
+# examples/names_load: a source record's file name, its key's digits.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

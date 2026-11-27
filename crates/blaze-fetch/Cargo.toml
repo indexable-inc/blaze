@@ -34,6 +34,8 @@ blaze-deflate.workspace = true
 blaze-tar.workspace = true
 # RFC 8878 Zstandard + raw-content dictionary: per-file payload compression in `BLZFPK04` packs.
 blaze-zstd.workspace = true
+# A native input's `.tar.bz2` (CEF's minimal distribution): decoded a piece at a time, bounded.
+blaze-bzip2.workspace = true
 # A git commit: protocol v2's request and answer, the pack read and its tree walked.
 blaze-git-fetch.workspace = true
 # Source corrections (`correct`, D58): the table read strictly, crate versions matched, files
@@ -56,6 +58,8 @@ blaze-mem.workspace = true
 blaze-http.workspace = true
 # The example's store: records made in place (`blaze_core::reserve`) on the native driver.
 blaze-core.workspace = true
+# The `.tar.bz2` test's archive: the test encoder (`blaze_bzip2::testing`).
+blaze-bzip2 = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

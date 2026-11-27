@@ -174,7 +174,7 @@ fn is_arm64_br_x16(code: &[u8], off: u32) -> bool {
     let Ok(arr) = <[u8; 4]>::try_from(bytes) else {
         return false;
     };
-    u32::from_le_bytes(arr) == 0xd61f_0200
+    u32::from_le_bytes(arr) == blaze_code::a64::BR_X16
 }
 
 /// Extracts sorted, deduplicated direct-call target node indices from a sealed `CodeRecord` slice

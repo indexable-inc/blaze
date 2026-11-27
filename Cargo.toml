@@ -152,6 +152,7 @@ std-allow-rust = [
     "blaze-core",
     "blaze-ctx",
     "blaze-cunit",
+    "blaze-bzip2",
     "blaze-data",
     "blaze-deflate",
     "blaze-diag-parse",
@@ -428,6 +429,7 @@ blaze-build.opt-level = 2
 blaze-lir.opt-level = 2
 blaze-emit.opt-level = 2
 blaze-ed25519.opt-level = 2
+blaze-bzip2.opt-level = 2
 blaze-deflate.opt-level = 2
 blaze-zstd.opt-level = 2
 # Generic front-end and engine crates (`blaze-ladder` monomorphizes `blaze-typeck`/`blaze-solve`/
@@ -689,6 +691,8 @@ blaze-hex = { path = "crates/blaze-hex" }
 blaze-leb128 = { path = "crates/blaze-leb128" }
 # blaze's own DEFLATE, zlib and gzip, in place of flate2 and miniz_oxide: no_std, sans-IO, bounded.
 blaze-deflate = { path = "crates/blaze-deflate" }
+# blaze's own bzip2 decoder (a pinned native input's `.tar.bz2`): no_std, sans-IO, bounded.
+blaze-bzip2 = { path = "crates/blaze-bzip2" }
 # blaze's own tar reader (ustar, pax, GNU long names; every escape refused) and deterministic writer.
 blaze-tar = { path = "crates/blaze-tar" }
 # blaze's own HTTP/1.1 client machine (no_std, sans-IO), and its driver over bstd's `Net` with a `Tls` seam.

@@ -23,10 +23,7 @@ use crate::tys::Tys;
 use super::tys::TestTys;
 
 fn fnv(s: &str, seed: u64) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed;
-    for b in s.bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let h = blaze_hash::Fnv1a64::from_state(blaze_hash::fnv::FNV64_OFFSET ^ seed).str(s).get();
     h ^ (h >> 31)
 }
 
@@ -1197,10 +1194,10 @@ impl World {
                     list.iter().map(|d| prefilter::fingerprint_impl(portable, self.impls[d].args)).collect();
                 let mut columns = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
                 let stride = prefilter::columns_of(&fps, &mut columns);
-                let mut digest = 0x51u64;
-                for d in &list {
-                    digest = (digest ^ self.impls[d].digest).wrapping_mul(0x0000_0100_0000_01b3);
-                }
+                let digest = list
+                    .iter()
+                    .fold(blaze_hash::Fnv1a64::from_state(0x51), |h, d| h.word(self.impls[d].digest))
+                    .get();
                 self.buckets.insert((tr, s), Bucket { impls: list, columns, stride, digest });
             }
         }

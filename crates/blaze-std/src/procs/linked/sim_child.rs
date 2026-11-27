@@ -25,6 +25,7 @@ use core::alloc::Allocator;
 use core::time::Duration;
 
 use blaze_core::wait::Deadline;
+use blaze_hash::Fnv1a64;
 
 use super::{
     Exit, Waited,
@@ -71,7 +72,8 @@ pub struct SimChild<'s> {
     ended: Option<Exit>,
     killed: bool,
     rng: u64,
-    trace: u64,
+    /// FNV-1a over each piece's size and arrival time, one word each.
+    trace: Fnv1a64,
 }
 
 impl<'s> SimChild<'s> {
@@ -90,7 +92,7 @@ impl<'s> SimChild<'s> {
             killed: false,
             // A zero state would stay zero (xorshift): the seed is mixed with an odd constant.
             rng: seed ^ 0x9e37_79b9_7f4a_7c15,
-            trace: 0xcbf2_9ce4_8422_2325,
+            trace: Fnv1a64::new(),
         }
     }
 
@@ -108,7 +110,7 @@ impl<'s> SimChild<'s> {
     /// the same pieces at the same times. A model test counts distinct traces across seeds to
     /// show it explored more than one execution.
     pub fn trace(&self) -> u64 {
-        self.trace
+        self.trace.get()
     }
 
     fn draw(&mut self, below: u64) -> u64 {
@@ -120,7 +122,7 @@ impl<'s> SimChild<'s> {
     }
 
     fn mix(&mut self, value: u64) {
-        self.trace = (self.trace ^ value).wrapping_mul(0x0100_0000_01b3);
+        self.trace = self.trace.word(value);
     }
 
     fn error(&self, step: RunStep, fault: RunFault) -> RunError {

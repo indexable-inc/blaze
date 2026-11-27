@@ -53,27 +53,14 @@ pub struct Entry {
     pub lsda: Option<usize>,
 }
 
-fn uleb<O: Bytes>(out: &mut O, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        out.push(if value == 0 { byte } else { byte | 0x80 });
-        if value == 0 {
-            return;
-        }
-    }
+fn uleb<O: Bytes>(out: &mut O, value: u64) {
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
-fn sleb<O: Bytes>(out: &mut O, mut value: i64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
-        out.push(if done { byte } else { byte | 0x80 });
-        if done {
-            return;
-        }
-    }
+fn sleb<O: Bytes>(out: &mut O, value: i64) {
+    let (bytes, len) = blaze_leb128::encode_i64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 /// Ends the record that began at `start` of `out`: pads it with `DW_CFA_nop` to a multiple

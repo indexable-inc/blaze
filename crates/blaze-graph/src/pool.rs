@@ -3940,7 +3940,7 @@ mod tests {
         assert!(joined.is_err(), "the holder's own panic goes on up");
         let failed =
             rx.recv_timeout(LONG).expect("the parked job ended").expect_err("the parked job fails");
-        let hex: String = key.0.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex = blaze_hex::Hex(&key.0).to_string();
         for name in ["pool stopped", &hex, "the thread dropping its pool", "unwinds from a panic"] {
             assert!(failed.contains(name), "the failure names `{name}`: {failed}");
         }

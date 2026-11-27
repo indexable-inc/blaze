@@ -606,7 +606,9 @@ impl<I: Copy> Out<'_, I> {
     fn state_in(&mut self, region: Region, w: Witness<I>) {
         match region.root {
             Root::Global => self.word(EffectSet::STATE, w),
-            Root::Param(param) => add_via(&mut self.via, Via { param, mode: region.mode, witness: w }),
+            Root::Param(param) => {
+                add_via(&mut self.via, Via { param, mode: region.mode, witness: w });
+            }
         }
     }
 }

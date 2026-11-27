@@ -491,8 +491,7 @@ fn a_browser_pairs_once_through_a_local_confirm() {
     assert_eq!(r.uint().expect("version"), 1);
     let ticket: [u8; 16] = r.fixed().expect("ticket");
     let code: [u8; 8] = r.text(8, "code").expect("code").as_bytes().try_into().expect("8 bytes");
-    let hex: String = ticket.iter().map(|b| format!("{b:02x}")).collect();
-    let poll = format!("/v1/pair/{hex}");
+    let poll = format!("/v1/pair/{}", blaze_hex::Hex(&ticket));
     assert_eq!(status(&rig.ask(2, &request("GET", &poll, headers, b""), Nanos(1)).expect("poll")), 200);
     // Another user's command cannot confirm.
     rig.step(Event::Local { conn: LocalId(1), uid: UID + 1, ask: Ask::Confirm(crate::pairing::Code(code)), now: Nanos(2) })

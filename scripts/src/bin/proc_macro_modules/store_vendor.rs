@@ -656,11 +656,7 @@ mod tests {
     const NO_STD: &str = "version = 4\n";
 
     fn sha(text: &str) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (at, byte) in out.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).expect("hex");
-        }
-        out
+        blaze_hex::decode_array(text.as_bytes()).expect("hex")
     }
 
     /// A fresh folder of the test's own.

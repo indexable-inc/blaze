@@ -478,10 +478,10 @@ fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Option<String<Shar
     let mut out = Vec::with_capacity_in(bytes.len(), alloc);
     let mut at = 0;
     while at < bytes.len() {
-        let hex = |i: usize| bytes.get(i).and_then(|&b| (b as char).to_digit(16));
+        let hex = |i: usize| bytes.get(i).and_then(|&b| blaze_hex::nibble(b));
         match (bytes[at], hex(at + 1), hex(at + 2)) {
             (b'%', Some(high), Some(low)) => {
-                out.push((high * 16 + low) as u8);
+                out.push((high << 4) | low);
                 at += 3;
             }
             (byte, ..) => {

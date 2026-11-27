@@ -630,22 +630,16 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
         let hex = s.strip_prefix('#')?;
         match hex.len() {
             3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let digit = |at: usize| blaze_hex::nibble(hex.as_bytes()[at]).map(|d| d * 17);
+                let (r, g, b) = (digit(0)?, digit(1)?, digit(2)?);
                 Some([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0])
             }
             6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let [r, g, b] = blaze_hex::decode_array::<3>(hex.as_bytes()).ok()?;
                 Some([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0])
             }
             8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                let [r, g, b, a] = blaze_hex::decode_array::<4>(hex.as_bytes()).ok()?;
                 Some([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, a as f64 / 255.0])
             }
             _ => None,

@@ -98,7 +98,9 @@ fn files(path: &str) -> impl FnOnce(std::io::Error) -> NativeFactsError + '_ {
 pub fn place_shim(work: &str, from: &str) -> Result<std::string::String, NativeFactsError> {
     let bytes = std::fs::read(from).map_err(|e| NativeFactsError::NoShim { path: from.to_owned(), why: e.to_string() })?;
     let digest = file_answer(&bytes);
-    let folder = format!("{work}/{SHIM_IN_WORK}/{}", blaze_hex::Hex(&digest.0));
+    let mut hex_place = [0u8; 2 * 32];
+    let hex = blaze_hex::encode_array_str(&digest.0, &mut hex_place);
+    let folder = format!("{work}/{SHIM_IN_WORK}/{hex}");
     std::fs::create_dir_all(&folder).map_err(files(&folder))?;
     let path = format!("{folder}/{SHIM_NAME}");
     if std::fs::read(&path).ok().as_deref() != Some(&bytes[..]) {

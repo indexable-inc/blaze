@@ -27,6 +27,8 @@ blaze-own = { workspace = true, features = ["std"] }
 blaze-text.workspace = true
 bgit.workspace = true
 blaze-base64.workspace = true
+# An SVG's and an image's `#rgb`/`#rrggbb[aa]` colours read.
+blaze-hex.workspace = true
 blaze-git.workspace = true
 blaze-html.workspace = true
 blaze-preview.workspace = true
@@ -42,6 +44,8 @@ blaze-cli-spec.workspace = true
 blaze-diag-parse.workspace = true
 blaze-dust.workspace = true
 blaze-git-meta.workspace = true
+# `sysmon_driver`'s icon cache names: 64-bit FNV-1a of the bundle path.
+blaze-hash.workspace = true
 blaze-sys.workspace = true
 blaze-sysmon.workspace = true
 blaze-term-api.workspace = true

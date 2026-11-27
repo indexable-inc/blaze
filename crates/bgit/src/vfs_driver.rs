@@ -62,11 +62,7 @@ fn mount_id_for(canonical_mountpoint: &Path) -> String {
     let bytes = canonical_mountpoint.as_os_str().as_encoded_bytes();
     let c1 = blaze_deflate::crc32(bytes);
     // Mix with FNV-1a 64-bit so distinct paths never collide in the registry dir.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let h = blaze_hash::fnv1a_64(bytes);
     format!("{c1:08x}-{h:016x}")
 }
 

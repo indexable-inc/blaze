@@ -1288,30 +1288,12 @@ pub fn ws_accept_key(key: &str) -> String {
     let mut sha1 = blaze_sha1::Sha1::new();
     sha1.update(key.as_bytes());
     sha1.update(WS_GUID.as_bytes());
-    base64_encode(&sha1.finish())
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = usize::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { usize::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { usize::from(chunk[2]) } else { 0 };
-        out.push(char::from(TABLE[b0 >> 2]));
-        out.push(char::from(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]));
-        out.push(if chunk.len() > 1 {
-            char::from(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(TABLE[b2 & 0x3f])
-        } else {
-            '='
-        });
-    }
-    out
+    // A 20-byte digest is 28 symbols, padded (base64's one home, blaze-base64).
+    let mut out = [0u8; 28];
+    let Ok(28) = blaze_base64::STANDARD.encode_into(&sha1.finish(), &mut out) else {
+        unreachable!("a SHA-1 digest is 28 base64 symbols")
+    };
+    out.iter().map(|&b| char::from(b)).collect()
 }
 
 const LOCAL_EXPLORE_HTML: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>blaze explore (local)</title>

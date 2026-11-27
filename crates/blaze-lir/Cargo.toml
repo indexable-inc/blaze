@@ -18,6 +18,8 @@ doctest = false
 blaze-format.workspace = true
 # The interning tables of the builder, in the builder's allocator.
 blaze-hash.workspace = true
+# The text form's hex: a data's bytes, a content ID and a constant's words, printed and parsed.
+blaze-hex.workspace = true
 # `ContentId`: a variable's type and a span's anchor, by content.
 blaze-ids.workspace = true
 # `Vec<T, A>` for the simplify passes' scratch: blaze's own, never std's (std-alloc ratchet).

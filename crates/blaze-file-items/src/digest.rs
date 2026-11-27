@@ -626,17 +626,10 @@ fn tokens(sink: &mut impl Sink, own: Own<'_>, from: u32, to: u32, limit: u32) {
     }
 }
 
-/// `value` as LEB128: seven bits a byte, low first, the top bit set on every byte but the last.
-fn leb128(sink: &mut impl Sink, mut value: u64) {
-    loop {
-        let low = (value & 0x7F) as u8;
-        value >>= 7;
-        if value == 0 {
-            sink.put(&[low]);
-            return;
-        }
-        sink.put(&[low | 0x80]);
-    }
+/// `value` as LEB128 (blaze-leb128, the one home), into the sink.
+fn leb128(sink: &mut impl Sink, value: u64) {
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    sink.put(&bytes[..len]);
 }
 
 /// The digest of each of `ranges` of `text` in [`PART_DOMAIN`](crate::PART_DOMAIN), into the

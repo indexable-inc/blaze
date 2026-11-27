@@ -52,11 +52,8 @@ pub(crate) fn parse_uuid(source: &'static str, text: &[u8]) -> Result<Boot, NoBo
             }
             continue;
         }
-        let digit = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return Err(refuse("not a hex digit")),
+        let Some(digit) = blaze_hex::nibble(c) else {
+            return Err(refuse("not a hex digit"));
         };
         bytes[nibbles / 2] |= digit << if nibbles % 2 == 0 { 4 } else { 0 };
         nibbles += 1;

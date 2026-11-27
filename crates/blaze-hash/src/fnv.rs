@@ -9,7 +9,10 @@
 //!
 //! - One shot: [`fnv1a_64`], [`fnv1a_32`].
 //! - In parts, `const`: [`Fnv1a64::new`] then [`Fnv1a64::bytes`], [`Fnv1a64::u64_le`], ... and
-//!   [`Fnv1a64::get`]; [`Fnv1a64::from_state`] continues a chain from a hash already made.
+//!   [`Fnv1a64::get`]; [`Fnv1a64::from_state`] continues a chain from a hash already made (or
+//!   starts a seeded one: `from_state(FNV64_OFFSET ^ seed)`); [`Fnv1a32`] the same at 32 bits.
+//! - Over whole 64-bit words, one step a word: [`Fnv1a64::word`] (a different hash from
+//!   [`Fnv1a64::u64_le`] of the same value).
 //! - As a [`core::hash::Hasher`] and a [`core::fmt::Write`]: every integer is written
 //!   little-endian at its own width (`usize` and `isize` as 64 bits), so the hash of a value is
 //!   the same on every target, which `Hasher`'s defaults (native order, native `usize`) are not.
@@ -37,14 +40,47 @@ pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// The 32-bit FNV-1a of `bytes`.
 #[must_use]
 pub const fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut hash = FNV32_OFFSET;
-    let mut at = 0;
-    while at < bytes.len() {
-        hash ^= bytes[at] as u32;
-        hash = hash.wrapping_mul(FNV32_PRIME);
-        at += 1;
+    Fnv1a32::new().bytes(bytes).get()
+}
+
+/// A 32-bit FNV-1a of bytes given in parts: the same as [`fnv1a_32`] of them joined. A value, as
+/// [`Fnv1a64`] is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fnv1a32 {
+    state: u32,
+}
+
+impl Fnv1a32 {
+    /// The hash of no bytes (the offset basis).
+    #[expect(clippy::new_without_default, reason = "a hash's start is named, not defaulted")]
+    #[must_use]
+    pub const fn new() -> Fnv1a32 {
+        Fnv1a32 { state: FNV32_OFFSET }
     }
-    hash
+
+    /// After one byte.
+    #[must_use]
+    pub const fn byte(self, byte: u8) -> Fnv1a32 {
+        Fnv1a32 { state: (self.state ^ byte as u32).wrapping_mul(FNV32_PRIME) }
+    }
+
+    /// After `bytes`.
+    #[must_use]
+    pub const fn bytes(self, bytes: &[u8]) -> Fnv1a32 {
+        let mut state = self.state;
+        let mut at = 0;
+        while at < bytes.len() {
+            state = (state ^ bytes[at] as u32).wrapping_mul(FNV32_PRIME);
+            at += 1;
+        }
+        Fnv1a32 { state }
+    }
+
+    /// The hash of everything given so far.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.state
+    }
 }
 
 /// A 64-bit FNV-1a of bytes given in parts: the same as [`fnv1a_64`] of them joined. A value,
@@ -115,6 +151,16 @@ impl Fnv1a64 {
     #[must_use]
     pub const fn u128_le(self, value: u128) -> Fnv1a64 {
         self.bytes(&value.to_le_bytes())
+    }
+
+    /// After `word` folded whole: one xor of all 64 bits and one multiply, FNV-1a's step over a
+    /// 64-bit symbol. NOT [`Fnv1a64::u64_le`] (eight byte steps): a different hash of the same
+    /// value, for hot keys over words (a layout's inputs, a solver key's `u32`s widened, a
+    /// trace of sizes) where one step a word is the point.
+    #[inline]
+    #[must_use]
+    pub const fn word(self, word: u64) -> Fnv1a64 {
+        Fnv1a64 { state: (self.state ^ word).wrapping_mul(FNV64_PRIME) }
     }
 
     /// The hash of everything given so far.
@@ -259,6 +305,29 @@ mod tests {
         let mut hasher = Fnv1a64::new();
         hasher.write_i32(-1);
         assert_eq!(hasher.finish(), fnv1a_64(&[0xff; 4]));
+    }
+
+    /// A word is one step, as the copies it replaced wrote it (`(h ^ w) * prime`), and is not
+    /// the hash of its eight bytes.
+    #[test]
+    fn a_word_is_one_step() {
+        let h = Fnv1a64::new();
+        assert_eq!(h.word(0x0102_0304_0506_0708).get(), (FNV64_OFFSET ^ 0x0102_0304_0506_0708).wrapping_mul(FNV64_PRIME));
+        assert_eq!(h.word(u64::from(b'a')).get(), fnv1a_64(b"a"));
+        assert_ne!(h.word(0x0102_0304_0506_0708).get(), h.u64_le(0x0102_0304_0506_0708).get());
+        const WORDS: u64 = Fnv1a64::new().word(1).word(2).get();
+        assert_eq!(WORDS, ((FNV64_OFFSET ^ 1).wrapping_mul(FNV64_PRIME) ^ 2).wrapping_mul(FNV64_PRIME));
+    }
+
+    #[test]
+    fn parts_hash_as_the_whole_at_32_bits() {
+        let whole = fnv1a_32(b"chongo was here!\n");
+        for cut in 0..=17 {
+            let (head, tail) = b"chongo was here!\n".split_at(cut);
+            assert_eq!(Fnv1a32::new().bytes(head).bytes(tail).get(), whole, "cut at {cut}");
+        }
+        const PARTS: u32 = Fnv1a32::new().bytes(b"fooba").byte(b'r').get();
+        assert_eq!(PARTS, 0xbf9c_f968);
     }
 
     #[test]

@@ -139,11 +139,7 @@ impl fmt::Display for SourceError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SourceError::NotFetched { package, version, source, key } => {
-                write!(f, "{package} {version}: source not fetched ({source}); the store holds no record ")?;
-                for b in key {
-                    write!(f, "{b:02x}")?;
-                }
-                Ok(())
+                write!(f, "{package} {version}: source not fetched ({source}); the store holds no record {}", blaze_hex::Hex(&key[..]))
             }
             SourceError::NotFetchable { package, version, why } => write!(f, "{package} {version}: no source blaze can verify: {why}"),
             SourceError::Plan { why } => write!(f, "the lock cannot be fetched: {why}"),

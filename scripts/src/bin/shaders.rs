@@ -228,11 +228,7 @@ fn bindings(msl: &str, entries: &[(String, String)]) -> Result<String, GenError>
 }
 
 fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
+    blaze_hex::Hex(bytes).to_string()
 }
 
 /// A generated file's first line: the shader and its source's SHA-256 (hex).

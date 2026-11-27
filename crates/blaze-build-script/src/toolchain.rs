@@ -114,7 +114,9 @@ pub fn clang_pin<'t>(text: &'t str, target: &'t str) -> Result<ClangPin<'t>, Pin
     let (row, _) = object(targets, target, 0).ok_or(PinError::NoRow { target })?;
     let name = scalar(row, "name").ok_or(malformed("name"))?;
     let size = scalar(row, "size").and_then(|s| s.parse().ok()).ok_or(malformed("size"))?;
-    let sha256 = scalar(row, "sha256").and_then(hex32).ok_or(malformed("sha256"))?;
+    let sha256 = scalar(row, "sha256")
+        .and_then(|s| blaze_hex::decode_array::<32>(s.as_bytes()).ok())
+        .ok_or(malformed("sha256"))?;
     if !release.starts_with("https://") {
         return Err(malformed("release"));
     }

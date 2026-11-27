@@ -21,6 +21,8 @@ blaze-own.workspace = true
 blaze-ids.workspace = true
 # LEB128 of the unwind entry's CIE, FDE and LSDA (eh.rs): the one home.
 blaze-leb128.workspace = true
+# A symbol's 12 digits through `{}`.
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # `Alloc::global()`, the handle the tests hand every function.

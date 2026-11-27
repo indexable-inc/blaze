@@ -81,12 +81,9 @@ fn ofs(back: u64, out: &mut StdVec<u8>) {
     out.extend_from_slice(&bytes);
 }
 
-fn varint(mut n: usize, out: &mut StdVec<u8>) {
-    while n >= 0x80 {
-        out.push((n & 0x7f) as u8 | 0x80);
-        n >>= 7;
-    }
-    out.push(n as u8);
+fn varint(n: usize, out: &mut StdVec<u8>) {
+    let (bytes, len) = blaze_leb128::encode_u64(n as u64);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 #[derive(Clone, Debug)]

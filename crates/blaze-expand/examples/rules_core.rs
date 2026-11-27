@@ -258,7 +258,7 @@ fn main() {
     let mut queue: std::collections::VecDeque<CallAt> = calls.into_iter().collect();
     let top_calls = queue.len();
     let mut unresolved = 0usize;
-    let mut digests = vec![compare::FNV_START; defs.len()];
+    let mut digests = vec![blaze_hash::Fnv1a64::new(); defs.len()];
     const MAX_PAIRS: usize = 400_000;
     while let Some(call) = queue.pop_front() {
         let targets = resolve(call.krate, &call.name);
@@ -274,7 +274,7 @@ fn main() {
             let fn_call = Call::fn_like(call.input, site());
             let result = expand_prepared(&def.prepared, &fn_call, &NoCx, alloc);
             pairs.push((idx, call.input));
-            digests[idx] = compare::fnv(digests[idx], compare::render(&result).as_bytes());
+            digests[idx] = digests[idx].bytes(compare::render(&result).as_bytes());
             if let Err(error) = &result {
                 refused += 1;
                 if refused <= show {
@@ -333,7 +333,7 @@ fn main() {
         let mut lines = String::new();
         for (idx, def) in defs.iter().enumerate() {
             let nth = seen.entry((def.krate, def.name.as_str())).or_default();
-            lines.push_str(&format!("{} {} {} {:016x}\n", CRATES[def.krate], def.name, nth, digests[idx]));
+            lines.push_str(&format!("{} {} {} {:016x}\n", CRATES[def.krate], def.name, nth, digests[idx].get()));
             *nth += 1;
         }
         match mode {

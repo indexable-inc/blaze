@@ -1207,11 +1207,8 @@ fn newest_git_ref_mtime(wt_git_dir: &Path, common_git_dir: &Path) -> Option<Syst
 }
 
 fn ref_tree_fingerprint(repo_dir: &Path) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |v: u64| {
-        h ^= v;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
+    let mut h = blaze_hash::Fnv1a64::new();
+    let mut mix = |v: u64| h = h.word(v);
     let mut hash_file = |p: &Path| {
         if let Ok(m) = fs::metadata(p) {
             mix(m.len());
@@ -1240,5 +1237,5 @@ fn ref_tree_fingerprint(repo_dir: &Path) -> u64 {
             }
         }
     }
-    h
+    h.get()
 }

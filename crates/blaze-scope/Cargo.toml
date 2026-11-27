@@ -42,6 +42,8 @@ blaze-file-items.workspace = true
 blaze-ids.workspace = true
 # resolve.rs: the item macros a crate's names need, expanded as the fill names them.
 blaze-expand.workspace = true
+# expansion_records.rs: the origin column's deltas, LEB128 by its one home.
+blaze-leb128.workspace = true
 # resolve.rs: `OutputsRef`, a crate's build-script outputs read in place from their record, and
 # `cx::ScriptCx`, which lays them over the expansion host (`env!("OUT_DIR")`, `include!` of a
 # generated file). No cycle: blaze-build-script depends on blaze-own, blaze-ids,
@@ -76,6 +78,8 @@ blaze-manifest = { workspace = true, default-features = false }
 blaze-fetch.workspace = true
 # examples/crates.rs: `PackageEdition`, `BlazeEdition::prelude`: what a blaze edition puts in scope.
 edition.workspace = true
+# examples/workspace.rs and crates.rs: a record's file name and a digest's short digits.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

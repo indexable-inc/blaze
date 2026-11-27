@@ -59,12 +59,7 @@ pub fn app_icon_cache_dir() -> Option<PathBuf> {
 
 /// Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars for cache filenames.
 fn fnv1a_64_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in input.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", blaze_hash::fnv1a_64(input.as_bytes()))
 }
 
 /// Parse a PID from an IOKit `IOUserClientCreator` string such as `"pid 465, WindowServer"`.

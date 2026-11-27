@@ -14,6 +14,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 blaze-lex.workspace = true
+# A JSON `\uXXXX` escape's four digits: hex, its one home.
+blaze-hex.workspace = true
+# The flame graph's colour per frame name: 32-bit FNV-1a, its one home.
+blaze-hash.workspace = true
 
 # Not the root's `[workspace.lints]`: this crate had only `unexpected_cfgs = "allow"`, and the root's deny-level lints
 # (clippy `correctness`, `perf`; `unsafe_op_in_unsafe_fn`) were never run over it.

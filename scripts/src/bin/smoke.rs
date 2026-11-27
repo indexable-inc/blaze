@@ -264,11 +264,7 @@ const TREE_LENS: [usize; 2] = [40, 64];
 const SHA256_LENS: [usize; 1] = [64];
 
 fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    blaze_hex::Hex(bytes).to_string()
 }
 
 /// The one quote in `text` (a file, a pull request's body: other lines around it are allowed,

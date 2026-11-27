@@ -341,13 +341,7 @@ pub struct FactCache<'a> {
 
 /// The key of a `where const` condition's arguments in the cache: an FNV-1a hash of the terms.
 fn args_key(args: &[STy]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for t in args {
-        for b in t.0.to_le_bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
+    args.iter().fold(blaze_hash::Fnv1a64::new(), |h, t| h.bytes(&t.0.to_le_bytes())).get()
 }
 
 fn digest(domain: &str, v: &impl ContentHash) -> u64 {

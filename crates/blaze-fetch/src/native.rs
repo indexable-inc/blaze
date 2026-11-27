@@ -14,8 +14,9 @@
 //! size).
 //!
 //! Formats, by the archive name's suffix: `.tar`, `.tar.gz`/`.tgz` (blaze-deflate, inflated a
-//! piece at a time) and `.tar.zst` (blaze-zstd). `.tar.bz2` and `.tar.xz` are refused naming
-//! the decoder the tree does not have yet; each is its own piece (native-inputs.md, "Open").
+//! piece at a time), `.tar.bz2` (blaze-bzip2, decoded a piece at a time in one block's memory)
+//! and `.tar.zst` (blaze-zstd). `.tar.xz` is refused naming the decoder the tree does not have
+//! yet (native-inputs.md, "Open").
 
 #![blaze::sans_io]
 
@@ -59,6 +60,7 @@ impl Limits {
 pub enum Format {
     Tar,
     TarGz,
+    TarBz2,
     TarZst,
 }
 
@@ -69,7 +71,7 @@ impl Format {
             () if name.ends_with(".tar.gz") || name.ends_with(".tgz") => Ok(Format::TarGz),
             () if name.ends_with(".tar.zst") => Ok(Format::TarZst),
             () if name.ends_with(".tar") => Ok(Format::Tar),
-            () if name.ends_with(".tar.bz2") => Err(NativeError::NoDecoder { format: "bzip2", piece: "a bzip2 decoder crate (blaze-bzip2) beside blaze-deflate" }),
+            () if name.ends_with(".tar.bz2") => Ok(Format::TarBz2),
             () if name.ends_with(".tar.xz") => Err(NativeError::NoDecoder { format: "xz", piece: "an xz/LZMA2 decoder crate (blaze-xz) beside blaze-deflate" }),
             () => Err(NativeError::UnknownFormat),
         }
@@ -92,6 +94,8 @@ pub enum NativeError {
     /// Bytes after the one gzip member, or the zstd frames.
     After { extra: u64 },
     Zstd(blaze_zstd::ZstdError),
+    /// The bzip2 streams refused (bytes after the last stream among the causes).
+    Bzip2(blaze_bzip2::Bzip2Error),
     Unpack(UnpackError),
     /// The tree unpacked is not the one pinned.
     Tree { pinned: [u8; 32], got: [u8; 32] },
@@ -129,6 +133,7 @@ impl Show for NativeError {
             NativeError::UnknownFormat => _ = out.str("the archive's name ends in none of .tar, .tar.gz, .tgz, .tar.zst, .tar.bz2, .tar.xz"),
             NativeError::After { extra } => _ = out.int(*extra).str(" bytes after the archive's compressed stream"),
             NativeError::Zstd(e) => _ = out.str("zstd: ").put_display(e),
+            NativeError::Bzip2(e) => _ = out.show(e),
             NativeError::Unpack(e) => _ = out.show(e),
             NativeError::Tree { pinned, got } => {
                 out.str("the unpacked tree's digest is ");
@@ -284,6 +289,29 @@ pub fn record_in<'a, S: Sink>(
             if extra != 0 {
                 return Err(NativeError::After { extra });
             }
+        }
+        Format::TarBz2 => {
+            // A piece at a time: the decoder holds one block (at most 3.6 MB at level 9), the
+            // piece is the tar reader's next bytes. Bytes after the last stream are refused by
+            // the decoder (no `BZh` where a next stream would start).
+            let limits = blaze_bzip2::Limits { most_level: 9, most_out: most_unpacked };
+            let mut bzip2 = blaze_bzip2::Decoder::new(blaze_bzip2::DecoderOpts { alloc, limits });
+            let mut piece: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
+            piece.try_reserve_exact(PIECE).map_err(NativeError::Alloc)?;
+            piece.resize(PIECE, 0);
+            let mut fed_at = 0usize;
+            // Bounded: a pass that stops for room wrote a whole piece, counted against
+            // `most_unpacked`; any other pass took the rest of the input.
+            loop {
+                let step = bzip2.step(bytes.get(fed_at..).unwrap_or(&[]), piece.as_mut_slice()).map_err(NativeError::Bzip2)?;
+                fed_at += step.consumed;
+                into.take(piece.get(..step.produced).unwrap_or(&[]))?;
+                match step.status {
+                    blaze_bzip2::Status::OutputFull => {}
+                    blaze_bzip2::Status::NeedsInput | blaze_bzip2::Status::Done => break,
+                }
+            }
+            bzip2.finish().map_err(NativeError::Bzip2)?;
         }
         Format::TarZst => {
             // Whole, under the bound: a streaming zstd reader is the "Open" piece of the spec

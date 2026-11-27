@@ -407,8 +407,7 @@ impl<A: Allocator> Writer<A> {
     }
 
     fn hex_upper(&mut self, b: u8) {
-        const HEX: &[u8; 16] = b"0123456789ABCDEF";
-        self.bytes(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xF)]]);
+        self.bytes(&blaze_hex::byte_upper(b));
     }
 }
 

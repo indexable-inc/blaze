@@ -253,6 +253,5 @@ fn main() {
         all.extend_from_slice(&blaze_blake3::hash(&record));
     }
     let digest = blaze_blake3::hash(&all);
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    println!("records of {} files under library/: digest {hex}", library.len());
+    println!("records of {} files under library/: digest {}", library.len(), blaze_hex::Hex(&digest));
 }

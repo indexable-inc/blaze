@@ -654,22 +654,10 @@ pub(crate) fn ofs_back(pack: &[u8], pos: &mut usize) -> Option<u64> {
     Some(back)
 }
 
-/// A delta's size varint.
+/// A delta's size varint: unsigned LEB128 (blaze-leb128, the one home). The entry header's size
+/// and the offset delta's distance above are git's own forms, not LEB128.
 fn delta_size(delta: &[u8], pos: &mut usize) -> Result<u64, PackWhy> {
-    let mut size = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let byte = *delta.get(*pos).ok_or(PackWhy::Delta(DeltaWhy::Truncated))?;
-        *pos += 1;
-        if shift > 63 {
-            return Err(PackWhy::Delta(DeltaWhy::Truncated));
-        }
-        size |= u64::from(byte & 0x7f) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return Ok(size);
-        }
-    }
+    blaze_leb128::read_u64(delta, pos).map_err(|_| PackWhy::Delta(DeltaWhy::Truncated))
 }
 
 /// `delta` applied to `base`, into `out`; `plant` is the seam of the copy's plant.

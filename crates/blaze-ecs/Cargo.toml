@@ -18,6 +18,8 @@ doctest = false
 blaze-data.workspace = true
 # Explicit integer conversions (zero `as` casts).
 blaze-int.workspace = true
+# The Explorer's `%XX` percent escapes read.
+blaze-hex.workspace = true
 # Zero-copy JSON parser and writer for the sans-IO Explorer API and WASM client.
 blaze-json.workspace = true
 # Deterministic `#![no_std]` math (`sqrt`, etc.) for the ECS force-graph and WebGPU layout.

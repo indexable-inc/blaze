@@ -78,10 +78,6 @@ fn text<'a>(view: &View<'a>, first: u32, len: u32) -> &'a str {
     core::str::from_utf8(view.asm_str(first, len)).unwrap_or("?")
 }
 
-fn hex(bytes: &[u8], out: &mut impl fmt::Write) -> fmt::Result {
-    bytes.iter().try_for_each(|byte| write!(out, "{byte:02x}"))
-}
-
 fn none_or(word: u32, out: &mut impl fmt::Write) -> fmt::Result {
     match word {
         NONE => out.write_str("none"),
@@ -214,9 +210,12 @@ fn tables(view: &View<'_>, out: &mut impl fmt::Write) -> fmt::Result {
         }
     }
     for (r, rec) in view.datas.iter().enumerate() {
-        write!(out, "data d{r} = align {} bytes \"", rec.align)?;
-        hex(view.data_bytes_of(crate::func::DataId(r as u32)), out)?;
-        out.write_str("\" relocs [")?;
+        write!(
+            out,
+            "data d{r} = align {} bytes \"{}\" relocs [",
+            rec.align,
+            blaze_hex::Hex(view.data_bytes_of(crate::func::DataId(r as u32)))
+        )?;
         for (i, reloc) in view.data_relocs_of(crate::func::DataId(r as u32)).iter().enumerate() {
             if i > 0 {
                 out.write_str(", ")?;

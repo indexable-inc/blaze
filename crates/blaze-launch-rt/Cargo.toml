@@ -22,6 +22,8 @@ blaze-queue.workspace = true
 blaze-blake3.workspace = true
 # `viewer`: the WebSocket handshake's `Sec-WebSocket-Accept` (SHA-1, its one home).
 blaze-sha1.workspace = true
+# `viewer`: the same accept key's base64 (standard, padded): its one home.
+blaze-base64.workspace = true
 # `zygote`: the test pool, a child's steps, the report form and the OS-call classifier it drives.
 blaze-run.workspace = true
 # `zygote`: the driver's vectors, in the allocator the caller names.

@@ -223,12 +223,7 @@ impl Gen<'_> {
             }
             Storage::Blob => {
                 let bytes = self.tape.bytes(0..=4, "blob literal");
-                let mut out = String::from("x'");
-                for byte in bytes {
-                    let _ = write!(out, "{byte:02x}");
-                }
-                out.push('\'');
-                out
+                format!("x'{}'", blaze_hex::Hex(&bytes))
             }
         }
     }

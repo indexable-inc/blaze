@@ -451,7 +451,7 @@ mod stored_tests {
     use blaze_build_script::outputs::{FileLimits, FileMode, Outputs, OutputsRef};
     use blaze_own::AVec;
 
-    use super::{DIGEST_ARENA, NativeScriptError, StoredOutputs, common_folder, hex64, listed_under, store_out_dir};
+    use super::{DIGEST_ARENA, NativeScriptError, StoredOutputs, common_folder, listed_under, store_out_dir};
 
     /// A fresh `<temp>/blaze-scr-<test>-<pid>` with `out` and `files` folders, canonical (the
     /// Mac's temp folder is behind a link), removed by the caller.

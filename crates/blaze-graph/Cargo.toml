@@ -20,6 +20,8 @@ blaze-data = { workspace = true, features = ["std"] }
 blaze-json.workspace = true
 blaze-own.workspace = true
 blaze-hash.workspace = true
+# A key's digits in a stall's, a give-way's and a panic's words.
+blaze-hex.workspace = true
 blaze-kit.workspace = true
 blaze-mem.workspace = true
 blaze-radix.workspace = true

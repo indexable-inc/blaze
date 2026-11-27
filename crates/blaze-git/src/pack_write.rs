@@ -84,19 +84,6 @@ pub fn write_ofs_back<'a>(mut back: u64, out: &mut AVec<'a, u8>) {
     out.extend_from_slice(&buf[pos..]);
 }
 
-fn write_delta_varint<'a>(mut n: usize, out: &mut AVec<'a, u8>) {
-    loop {
-        let mut b = (n & 0x7f) as u8;
-        n >>= 7;
-        if n > 0 {
-            b |= 0x80;
-        }
-        out.push(b);
-        if n == 0 {
-            break;
-        }
-    }
-}
 
 /// Encodes a standard Git binary delta transforming `base` into `target`.
 ///
@@ -114,8 +101,10 @@ pub fn encode_delta<'a>(
         return false;
     }
     out.clear();
-    write_delta_varint(base.len(), out);
-    write_delta_varint(target.len(), out);
+    // The delta's base and target sizes: unsigned LEB128 (the entry header and `OFS_DELTA`
+    // above are git's own forms).
+    blaze_leb128::write_u64_in(out, base.len() as u64);
+    blaze_leb128::write_u64_in(out, target.len() as u64);
 
     // Index non-overlapping 16-byte chunks of `base` by a fast 64-bit fingerprint.
     let mut index: Map<u64, u32, FixedState, Alloc<'a>> = Map::new(MapOpts {

@@ -491,11 +491,7 @@ impl fmt::Display for PinRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             PinRefused::NotPinned { sha256, pins } => {
-                f.write_str("the server's certificate (SHA-256 ")?;
-                for byte in sha256 {
-                    write!(f, "{byte:02x}")?;
-                }
-                write!(f, ") is not one of the {pins} pinned")
+                write!(f, "the server's certificate (SHA-256 {}) is not one of the {pins} pinned", blaze_hex::Hex(&sha256))
             }
             PinRefused::NotDer(why) => {
                 write!(f, "the server's certificate is not DER this client reads: {why}")

@@ -27,6 +27,7 @@ blaze-core.workspace = true
 test-utils.workspace = true
 
 blaze-alloc-count.workspace = true
+blaze-hash.workspace = true
 blaze-sim.workspace = true
 
 [[bench]]

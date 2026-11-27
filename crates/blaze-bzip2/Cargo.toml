@@ -1,0 +1,37 @@
+[package]
+name = "blaze-bzip2"
+description = "blaze's own bzip2 decoder: concatenated `BZh1`..`BZh9` streams read by a sans-IO state machine fed in pieces into the caller's slice, one block's working set (level * 400 KB) allocated once in the allocator passed in, every count and index checked, block and stream CRCs (CRC-32/BZIP2) verified, output bounded so a bomb is a typed refusal; `no_std`; a test-only encoder behind `testing`"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# `blaze_bzip2::testing`: an encoder that writes valid streams and planted faults, for tests of
+# this crate and of its callers (blaze-fetch's native inputs). Never on in a normal graph.
+testing = []
+
+[dependencies]
+# The block array, the selectors and the tables, in the caller's allocator.
+blaze-own.workspace = true
+# Each refusal's words (`Show`), without `core::fmt`.
+blaze-text.workspace = true
+
+[dev-dependencies]
+# The tests' root allocator capability (`testing::heap()`, D102) in place of `Global`, and the
+# counting allocator the working set is measured by.
+blaze-own = { workspace = true, features = ["testing"] }
+# Property tests and planted-bug controls.
+blaze-sim.workspace = true
+# The pinned digests of what the reference vectors decode to.
+blaze-sha256.workspace = true
+
+[lints]
+workspace = true

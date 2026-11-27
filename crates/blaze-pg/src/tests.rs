@@ -397,10 +397,9 @@ fn close_text(connection: &mut Connection<Global>) -> String {
 }
 
 fn hex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-        .collect()
+    let mut out = vec![0; text.len() / 2];
+    blaze_hex::decode_into(text.as_bytes(), &mut out).expect("hex");
+    out
 }
 
 // ---------------------------------------------------------------------------------------------

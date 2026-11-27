@@ -555,7 +555,7 @@ impl fmt::Display for FileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             FileError::NotKept { test, why } => {
-                write!(f, "test {}'s pass is not kept ({}), so it is not filed", Hex(&test.0), NotKeptWords(why))
+                write!(f, "test {}'s pass is not kept ({}), so it is not filed", Hex(&test.0[..8]), NotKeptWords(why))
             }
         }
     }
@@ -623,11 +623,11 @@ impl Finding {
         write!(
             out,
             "test {} passed and failed at address {}: it passed on checkout {} and {} on checkout {}, so its result rests on something its asks do not name",
-            Hex(&flaky.test.0),
-            Hex(&flaky.address.0),
-            Hex(&flaky.passed.0),
+            Hex(&flaky.test.0[..8]),
+            Hex(&flaky.address.0[..8]),
+            Hex(&flaky.passed.0[..8]),
             Why(flaky.why),
-            Hex(&flaky.failed.0),
+            Hex(&flaky.failed.0[..8]),
         )
     }
 }

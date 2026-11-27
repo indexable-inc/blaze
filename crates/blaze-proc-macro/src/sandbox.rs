@@ -182,20 +182,6 @@ impl Files {
         None
     }
 
-    fn submodule_hex(commit: &[u8; 20]) -> [u8; 40] {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = [0u8; 40];
-        for (i, &byte) in commit.iter().enumerate() {
-            if let Some(hi) = out.get_mut(i * 2) {
-                *hi = *HEX.get(usize::from(byte >> 4)).unwrap_or(&b'0');
-            }
-            if let Some(lo) = out.get_mut(i * 2 + 1) {
-                *lo = *HEX.get(usize::from(byte & 0x0f)).unwrap_or(&b'0');
-            }
-        }
-        out
-    }
-
     fn find(&self, rel: &str) -> Result<Option<Found>, String> {
         match self {
             Files::Folder(root) | Files::Member { workspace: root, .. } => {
@@ -203,8 +189,7 @@ impl Files {
             }
             Files::Listed(files) | Files::Repo { files, .. } => {
                 if let Some((path, commit)) = self.submodule_covering(rel) {
-                    let hex = Self::submodule_hex(&commit);
-                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));
+                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
                 if let Ok(at) = files.binary_search_by(|(path, _)| path.as_str().cmp(rel)) {
                     return Ok(Some(Found::File(files[at].1.len() as u64)));
@@ -220,8 +205,7 @@ impl Files {
             Files::Folder(root) | Files::Member { workspace: root, .. } => Ok(self.real(root, rel)?.and_then(|real| std::fs::read(real).ok())),
             Files::Listed(files) | Files::Repo { files, .. } => {
                 if let Some((path, commit)) = self.submodule_covering(rel) {
-                    let hex = Self::submodule_hex(&commit);
-                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));
+                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
                 Ok(files.binary_search_by(|(path, _)| path.as_str().cmp(rel)).ok().map(|at| files[at].1.to_vec()))
             }
@@ -234,8 +218,7 @@ impl Files {
             Files::Folder(root) | Files::Member { workspace: root, .. } => Ok(self.real(root, rel)?.map(|real| listing(&real)).unwrap_or_default()),
             Files::Listed(files) | Files::Repo { files, .. } => {
                 if let Some((path, commit)) = self.submodule_covering(rel) {
-                    let hex = Self::submodule_hex(&commit);
-                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", core::str::from_utf8(&hex).unwrap_or("")));
+                    return Err(format!("`{rel}` is inside unpopulated git submodule `{path}` at commit {}", blaze_hex::Hex(&commit)));
                 }
                 let mut entries: Vec<(Vec<u8>, Filetype)> = Vec::new();
                 for (rest, bytes) in Files::under(files, rel) {

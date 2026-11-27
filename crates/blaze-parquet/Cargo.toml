@@ -20,8 +20,10 @@ blaze-columns.workspace = true
 blaze-own.workspace = true
 # Integer conversions that say what they do, in place of `as`.
 blaze-int.workspace = true
-# Zigzag and LEB128 (`codec`); the chunk's dictionary (`Dict`).
+# Zigzag (`codec`); the chunk's dictionary (`Dict`).
 blaze-kit.workspace = true
+# LEB128: thrift's varints, the delta and level headers, by its one home.
+blaze-leb128.workspace = true
 # ZSTD pages, for cold files: the store's zstd (C zstd 1.5.7, vendor/zstd-sys), which the blaze
 # binary links already.
 zstd.workspace = true

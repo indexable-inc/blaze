@@ -133,18 +133,18 @@ impl TierSlot {
     }
 }
 
-/// AArch64 `NOP` (`0xd503_201f`), concurrently modifiable per ARM ARM B2.2.5.
+/// AArch64 `NOP`, concurrently modifiable per ARM ARM B2.2.5.
 #[cfg(target_arch = "aarch64")]
-const AARCH64_NOP: u32 = 0xd503_201f;
+const AARCH64_NOP: u32 = blaze_code::a64::NOP;
 /// AArch64 `LDR x16, [pc, #12]` — loads the 8-byte target word at `+0x10` from `+0x04`.
 #[cfg(target_arch = "aarch64")]
 const AARCH64_LDR_X16_PC12: u32 = 0x5800_0070;
 /// AArch64 `BR x16` — indirect branch to `x16`.
 #[cfg(target_arch = "aarch64")]
-const AARCH64_BR_X16: u32 = 0xd61f_0200;
+const AARCH64_BR_X16: u32 = blaze_code::a64::BR_X16;
 /// AArch64 `BRK #0` — unreachable padding between `BR x16` and the 8-byte target word.
 #[cfg(target_arch = "aarch64")]
-const AARCH64_BRK0: u32 = 0xd420_0000;
+const AARCH64_BRK0: u32 = blaze_code::a64::brk(0);
 /// AArch64 tier slot layout: `[B/NOP (4B) | LDR x16, #12 (4B) | BR x16 (4B) | BRK #0 (4B) | .quad target (8B)]`.
 #[cfg(target_arch = "aarch64")]
 const AARCH64_TIER_SLOT_BYTES: usize = 24;
@@ -158,22 +158,6 @@ const X86_64_TIER_STUB_HEAD: [u8; 8] = [0xff, 0x25, 0x02, 0x00, 0x00, 0x00, 0xcc
 const X86_64_TIER_SLOT_BYTES: usize = 16;
 #[cfg(target_arch = "x86_64")]
 const X86_64_TIER_TARGET_DELTA: u64 = 8;
-
-/// Encodes an AArch64 unconditional `B <to_rx>` from `from_rx` if in ±128 MiB and 4-byte aligned.
-#[cfg(target_arch = "aarch64")]
-fn encode_aarch64_b(from_rx: u64, to_rx: u64) -> Option<u32> {
-    if !from_rx.is_multiple_of(4) || !to_rx.is_multiple_of(4) {
-        return None;
-    }
-    let delta = i128::from(to_rx) - i128::from(from_rx);
-    let imm26 = delta >> 2;
-    const MIN_IMM26: i128 = -(1i128 << 25);
-    const MAX_IMM26: i128 = (1i128 << 25) - 1;
-    if !(MIN_IMM26..=MAX_IMM26).contains(&imm26) {
-        return None;
-    }
-    Some(0x1400_0000u32 | ((imm26 as u32) & 0x03ff_ffff))
-}
 
 /// Dual-mapped W^X in-process JIT code pool.
 ///
@@ -555,7 +539,7 @@ impl JitPool {
             }
             // Store the 8-byte target word before publishing the entry instruction.
             self.rw.word(target_word_offset as usize).store(target_addr, Ordering::Release);
-            let entry_insn = encode_aarch64_b(slot_rx, target_addr).unwrap_or(AARCH64_NOP);
+            let entry_insn = blaze_code::a64::b(slot_rx, target_addr).unwrap_or(AARCH64_NOP);
             if !crate::is_concurrently_modifiable(entry_insn) {
                 self.heap.give(handle.range);
                 return Err(Error::new(format!(
@@ -628,7 +612,7 @@ impl JitPool {
             // falling through a `NOP` sees a valid target address (old or new).
             self.rw.word(slot.target_word_offset as usize).store(target_addr, Ordering::Release);
 
-            if let Some(b_insn) = encode_aarch64_b(slot_rx, target_addr) {
+            if let Ok(b_insn) = blaze_code::a64::b(slot_rx, target_addr) {
                 if !crate::is_concurrently_modifiable(b_insn) {
                     return Err(Error::new(format!(
                         "encoded branch {b_insn:#010x} is not concurrently modifiable"
