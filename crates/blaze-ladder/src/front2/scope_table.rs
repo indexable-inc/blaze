@@ -195,14 +195,15 @@ pub(super) fn direct_name_in<'a, 'n, S: super::source::NamesSource<'n>>(
 /// Whether a block `use` row resolves only in the type namespace (e.g. `use foo::bar::{self}`
 /// importing module `bar`, or importing a braced struct/trait/enum) and NOT in the value
 /// namespace. In Rust's namespaces a type-only `use` must not shadow an outer value binding
-/// (`fn bar()`) for a single-segment value path.
+/// (`fn bar()`) for a single-segment value path. `Err`: the names library could not say
+/// ([`crate::resolve::Paths::resolves_exact`]), never read as "binds a value".
 pub(super) fn use_is_type_only<'n, S: super::source::NamesSource<'n>>(
     paths: &crate::resolve::Paths<S>,
     locals: &super::locals::Locals<'_>,
     owner: blaze_typeck::ItemKey,
     module: LibKey,
     row: &super::locals::Row<'_>,
-) -> bool {
+) -> Result<bool, crate::resolve::ResolveError> {
     let mut use_module = module;
     if let Some(&head) = row.path.first()
         && !row.abs
@@ -210,12 +211,27 @@ pub(super) fn use_is_type_only<'n, S: super::source::NamesSource<'n>>(
     {
         match item.module {
             Some(m) => use_module = m,
-            None => return false,
+            None => return Ok(false),
         }
     }
     let dollar = if row.abs { None } else { super::glob_uses::dollar_of(row.path.first().copied(), row.first_mark) };
-    !paths.resolves_exact(use_module, dollar, row.abs, row.path, crate::resolve::Ns::Value)
-        && paths.resolves_exact(use_module, dollar, row.abs, row.path, crate::resolve::Ns::Type)
+    Ok(!paths.resolves_exact(use_module, dollar, row.abs, row.path, crate::resolve::Ns::Value)?
+        && paths.resolves_exact(use_module, dollar, row.abs, row.path, crate::resolve::Ns::Type)?)
+}
+
+/// [`value_prefix`]'s refusal of a block `use` whose namespaces the names library could not
+/// tell ([`use_is_type_only`]'s `Err`): a scope not read yet (`NotRead`, `Unbounded`), or a
+/// refused macro call, kept apart from a binding error (private, ambiguous, a crate key).
+const USE_NS_UNREAD: &str = "a block `use` whose target's scope is not read yet (the names library's NotRead, Unbounded or Refused answer), so whether it binds a value is not known";
+const USE_NS_REFUSED: &str = "a block `use` whose target the names library refuses (private, ambiguous, or past a non-module), so whether it binds a value is not known";
+
+fn use_ns_gap(row: &super::locals::Row<'_>, error: &crate::resolve::ResolveError) -> super::locals::LocalGap {
+    use blaze_scope::names::Why;
+    let form = match error {
+        crate::resolve::ResolveError::Path(e) if matches!(e.why, Why::NotRead { .. } | Why::Unbounded | Why::Refused { .. }) => USE_NS_UNREAD,
+        _ => USE_NS_REFUSED,
+    };
+    super::locals::LocalGap { item: row.key, form, range: row.range }
 }
 
 /// The first segment of an expression path. A local item keeps its body's key and shadows an
@@ -237,9 +253,29 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
     use super::locals::{LocalKind, LocalNs};
     let ns = if single { LocalNs::Value } else { LocalNs::Type };
     let mut row = if single && path_ns == crate::resolve::Ns::Value {
-        locals.find_matching(owner, scope, first, ns, |r| {
-            r.kind != LocalKind::Use || !use_is_type_only(paths, locals, owner, module, r)
-        })
+        // The first `use` whose namespaces could not be told stops the search: read as
+        // "binds a value" it would shadow an outer binding it may not bind, read as
+        // "type only" it would let one through that it shadows.
+        let mut unread: Option<super::locals::LocalGap> = None;
+        let found = locals.find_matching(owner, scope, first, ns, |r| {
+            if unread.is_some() {
+                return false;
+            }
+            if r.kind != LocalKind::Use {
+                return true;
+            }
+            match use_is_type_only(paths, locals, owner, module, r) {
+                Ok(type_only) => !type_only,
+                Err(error) => {
+                    unread = Some(use_ns_gap(r, &error));
+                    false
+                }
+            }
+        });
+        if let Some(gap) = unread {
+            return Err(gap);
+        }
+        found
     } else {
         locals.find(owner, scope, first, ns)
     };
