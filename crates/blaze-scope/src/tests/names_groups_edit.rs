@@ -11,7 +11,8 @@
 //! of the new name); an item added in a glob cycle 1; an import that closes a cycle replaces
 //! the 2 old groups by one; nothing changed enters none. The control: the driver with one moved
 //! reader skipped is caught. A call whose textual scope walks into a module outside its group
-//! is refused by type (`SolveWhole`), and the crate is then solved whole.
+//! is refused by type (`EditError::NotIncremental`, `NotIncremental::TextualOutside`), never
+//! solved whole.
 
 use std::string::String;
 use std::vec::Vec;
