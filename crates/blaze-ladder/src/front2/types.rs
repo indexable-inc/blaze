@@ -4214,7 +4214,9 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         next += own as usize;
                         for &a in col {
                             let slot = match a {
-                                AliasSlot::Static => Slot::written(SlotKind::Static),
+                                // A `'static` inside the alias's own definition is not written at
+                                // this use: elision counts only what the signature itself writes.
+                                AliasSlot::Static => Slot::quiet(SlotKind::Static),
                                 AliasSlot::ObjectDefault => Slot::quiet(SlotKind::ObjectDefault(r)),
                                 AliasSlot::Late { binder, var } => match binder_at.get(binder as usize) {
                                     Some(&b) => Slot::written(SlotKind::Late { binder: b, var }),

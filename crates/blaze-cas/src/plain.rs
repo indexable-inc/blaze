@@ -237,6 +237,16 @@ pub(crate) fn test_root() -> blaze_mem::Frame {
     blaze_mem::Frame::new(blaze_mem::Tag::Store).expect("a test's frame")
 }
 
+/// `bytes` as a `str` when every byte of it is UTF-8, else `None`: the check written without a
+/// `Result` (errors-must-be-handled.md), for bytes whose not being UTF-8 is an answer of the
+/// caller's (a torn head's name, a name the store built), not an error to carry. The one home
+/// in this crate.
+pub(crate) fn utf8(bytes: &[u8]) -> Option<&str> {
+    let mut chunks = bytes.utf8_chunks();
+    let Some(first) = chunks.next() else { return Some("") };
+    (first.invalid().is_empty() && first.valid().len() == bytes.len()).then_some(first.valid())
+}
+
 pub use self::core::{
     Batch, CACHEDIR_SIGNATURE, CACHEDIR_TAG, CARRY_ROUNDS, CommitDurability, Committed, DEFAULT_MAX_STORE_BYTES, Found, GRACE_NS, GcPlan, Got, INDEX_KEYS_MOST, LEASE_NS, LentRecord, Liveness,
     LockStep, LockWaited, Lost, MIN_MAX_STORE_BYTES, Named, NoPidCheck, POINTER_LEN, PidCheck, PidLiveness, Placed, Plain, PlainConfig, Probe, Probes, PutError, PutPath, ROOT_INDEXES_MOST,

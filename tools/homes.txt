@@ -21,6 +21,7 @@ json string escaping	crates/blaze-text	blaze_text::escape::json
 leb128	crates/blaze-leb128	blaze_leb128
 memchr	crates/blaze-memchr	blaze_memchr::memchr
 phf	crates/blaze-phf	blaze_phf::Phf
+query answer (have / absent / need)	crates/blaze-query	blaze_query::Answer
 radix sort	crates/blaze-radix	blaze_radix::Radix
 semver	crates/blaze-semver	blaze_semver::Version
 sha-1	crates/blaze-sha1	blaze_sha1

@@ -7737,6 +7737,21 @@ pub fn p(q: fn(&u8) -> &u8) {}
         assert_eq!(sig, [Region::Param(0), Region::Param(0)], "CONTROL: one input's lifetime is the output's");
     }
 
+    /// A `'static` inside a type alias's definition is no input lifetime of a signature that
+    /// names the alias (`harness::client::ordered`'s `&[SessionInfo]`): the one elided `&` is
+    /// the output's. Control: the same `'static` written in the signature itself is a second
+    /// input lifetime, E0106. Flips if `AliasSlot::Static` is laid `Slot::written` again.
+    #[test]
+    fn an_aliass_own_static_is_no_input_lifetime() {
+        const ALIAS: &str = "pub struct Foo<'a>(pub &'a u8);\npub type S = Foo<'static>;\npub fn h(x: &u8, s: S) -> &u8 { let _ = s; x }\n";
+        const DIRECT: &str = "pub struct Foo<'a>(pub &'a u8);\npub fn h(x: &u8, s: Foo<'static>) -> &u8 { let _ = s; x }\n";
+        if let Err(e) = sig_of(ALIAS, free("h")) {
+            panic!("ORACLE: an alias's own `'static` was counted as an input lifetime: {e}");
+        }
+        let refused = sig_of(DIRECT, free("h")).expect_err("CONTROL: a written `'static` beside an elided `&` was laid");
+        assert!(refused.contains("E0106"), "CONTROL: the refusal names E0106: {refused}");
+    }
+
     /// Smart-pointer reference receivers (`self: &Arc<Self>`, `self: Pin<&mut Self>` — as in
     /// `commonware-runtime`'s `Opens::open(self: &Arc<Self>, partition: &str, name: &[u8]) ->
     /// Opened<'_>`) elide output lifetimes to that single receiver reference's lifetime (RFC 2394).

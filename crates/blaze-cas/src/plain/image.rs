@@ -64,6 +64,8 @@ impl<A: Allocator> std::fmt::Debug for StartupImage<A> {
 
 /// Why bytes are not a startup image: what is wrong and the byte it is at.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// An error of this type is propagated, matched by variant, or given to bstd::error::ignored (errors-must-be-handled.md).
+#[blaze::must_handle]
 pub enum ImageError {
     /// Shorter than its header or than the rows it says it holds.
     Short { len: u64, wanted: u64 },

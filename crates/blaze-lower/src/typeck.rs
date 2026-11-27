@@ -184,6 +184,94 @@ pub trait Types {
         let _ = (view, t, tys, closure, param, out);
         false
     }
+
+    /// Records the regions of the signature a `let`'s written type expects closure `closure` to
+    /// have, under `(closure, u32::MAX)`: each input `i` at `push_step(ROOT, i)` and the output
+    /// at `push_step(ROOT, inputs)`, in the structural `(path, own)` order the closure's lowering
+    /// reads (blaze-flow-lower closure.rs `lay_let_sig_part`). One recorder for both shapes of
+    /// expectation, as the Reference has one rule for both ("Closure expressions": a closure's
+    /// signature is deduced from the expected type): a fn pointer (`let f: fn(&u8) -> &u8 = |x|
+    /// x;`) and a `dyn Fn*` object (`let f: &mut dyn FnMut(&T<'a>) = &mut |t| ..;`, its `Fn`
+    /// sugar's or `FnOnce::Output`'s types, rustc `deduce_closure_signature` on `ty::Dynamic`).
+    ///
+    /// `t` is the written type the closure meets after the `&` layers [`Conv`] matched
+    /// syntactically; `peel` the layers between `t` and the closure that `t` does not spell
+    /// (written through a type alias, `Box<..>`), outermost first, which the made type must
+    /// have, else nothing is recorded. Each region recorded is the enclosing item's (`Named`,
+    /// one region for every call), `'static`, inferred (`_`), or chosen per call (`Late`, bound
+    /// by the expected type's own `for<..>` or elided in its `Fn` sugar or fn pointer inputs;
+    /// `Elided`, an elided lifetime outside any such binder, read per call, the stricter
+    /// reading). Returns `true` when recorded; `false` records nothing (the default: a caller
+    /// that makes no types), and the closure's signature is then laid by the stricter reading.
+    fn let_closure_regions(
+        &mut self,
+        view: &View<'_>,
+        t: TypeId,
+        peel: LetPeel,
+        tys: &mut PortableTys<'_>,
+        closure: tc::ExprId,
+        out: &mut dyn FnMut(tc::ClosureParamRegion),
+    ) -> bool {
+        let _ = (view, t, peel, tys, closure, out);
+        false
+    }
+}
+
+/// One layer between a `let`'s written type and a closure of its initializer that the written
+/// type does not spell ([`Types::let_closure_regions`]): `&`/`&mut` (a `&` expression where the
+/// written type is a path, `type Named<'m> = &'m mut dyn FnMut(..)`), or `Box::new(..)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LetLayer {
+    /// A `&` or `&mut` expression: the made type's layer is a reference.
+    Ref,
+    /// A call of the path `Box::new` (or `std::boxed::Box::new`, `alloc::boxed::Box::new`) with
+    /// one argument: the made type's layer is an ADT whose first type argument is the boxed
+    /// type. Which ADT is checked where types are known (blaze-flow-lower closure.rs
+    /// `let_layers_typed`: the call's type is the owned box).
+    Box,
+}
+
+/// The [`LetLayer`]s between a `let`'s written type and a closure, outermost first, at most
+/// [`LetPeel::MOST`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LetPeel {
+    len: u8,
+    /// Bit `i`: layer `i` is [`LetLayer::Box`].
+    boxes: u8,
+}
+
+impl LetPeel {
+    /// No layer: the written type is the closure's expected type.
+    pub const NONE: LetPeel = LetPeel { len: 0, boxes: 0 };
+    /// The most layers kept (one bit each in `boxes`).
+    pub const MOST: u8 = 8;
+
+    /// `self` with `layer` inside its last; `None` past [`LetPeel::MOST`] layers.
+    pub fn then(self, layer: LetLayer) -> Option<LetPeel> {
+        if self.len >= Self::MOST {
+            return None;
+        }
+        let bit = u8::from(layer == LetLayer::Box) << self.len;
+        Some(LetPeel { len: self.len + 1, boxes: self.boxes | bit })
+    }
+
+    /// How many layers.
+    pub fn len(self) -> u8 {
+        self.len
+    }
+
+    /// Whether there is no layer.
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    /// Layer `i`, outermost first; `None` past the last.
+    pub fn layer(self, i: u8) -> Option<LetLayer> {
+        if i >= self.len {
+            return None;
+        }
+        Some(if self.boxes & (1 << i) != 0 { LetLayer::Box } else { LetLayer::Ref })
+    }
 }
 
 impl ConstGapWhy {
@@ -1725,11 +1813,20 @@ impl Conv<'_, '_, '_, '_, '_> {
     }
 
     /// Walks a `let` statement's written type annotation `root_ty` alongside its initializer
-    /// expression `root_expr` through transparent containers (`Ref`, `Array`/`Slice`, `Tuple`,
-    /// `Match`, `If`, `Paren`), recording the expected `fn`-pointer type's regions under
-    /// `(closure_expr, u32::MAX)` for every closure leaf.
+    /// expression `root_expr` through transparent containers (`Ref`, `Box::new`, `Array`/`Slice`,
+    /// `Tuple`, `Match`, `If`, `Paren`), recording the expected fn pointer's or `dyn Fn*`
+    /// object's regions under `(closure_expr, u32::MAX)` for every closure leaf
+    /// ([`Types::let_closure_regions`]).
+    ///
+    /// A `&` whose written type is a `&` is matched syntactically; one whose written type is no
+    /// `&` (a type alias: `let f: Named<'_, 'a> = &mut |t| ..` with `type Named<'m, 'a> = &'m
+    /// mut dyn FnMut(&T<'a>)`) and a `Box::new(..)` (whose written type is the path `Box<..>`)
+    /// are layers the made type is peeled of ([`LetPeel`]); past the first such layer only
+    /// layers, `match` and `if` are followed (an array's or tuple's written elements are not
+    /// spelled there), and a closure under anything else records nothing, so its signature is
+    /// laid by the stricter reading.
     fn record_let_fn_ptr_regions(&mut self, root_ty: TypeId, root_expr: ExprId) -> Result<(), Refused> {
-        let mut stack: [(TypeId, ExprId); 64] = [(root_ty, root_expr); 64];
+        let mut stack: [(TypeId, ExprId, LetPeel); 64] = [(root_ty, root_expr, LetPeel::NONE); 64];
         let mut sp = 1usize;
         let mut steps = 0u32;
         while let Some(top) = sp.checked_sub(1) {
@@ -1738,7 +1835,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             if steps > 128 {
                 break;
             }
-            let Some(&(mut tid, mut eid)) = stack.get(top) else { break };
+            let Some(&(tid, mut eid, peel)) = stack.get(top) else { break };
             for _ in 0..16 {
                 match self.v.expr(eid)? {
                     Expr::Paren(inner) => eid = inner,
@@ -1748,7 +1845,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             match self.v.expr(eid)? {
                 Expr::Closure { .. } => {
                     let before = self.out.closure_param_regions.len();
-                    let handled = self.types.closure_param_regions(self.v, tid, self.tys, eid, u32::MAX, &mut |r| {
+                    let handled = self.types.let_closure_regions(self.v, tid, peel, self.tys, eid, &mut |r| {
                         self.out.closure_param_regions.push(r);
                     });
                     if !handled {
@@ -1756,13 +1853,27 @@ impl Conv<'_, '_, '_, '_, '_> {
                     }
                 }
                 Expr::Ref { operand, raw: false, .. } => {
-                    if let TypeRef::Ref { inner, .. } = self.v.ty(tid)?
+                    let next = match self.v.ty(tid)? {
+                        TypeRef::Ref { inner, .. } if peel.is_empty() => Some((inner, LetPeel::NONE)),
+                        _ => peel.then(LetLayer::Ref).map(|p| (tid, p)),
+                    };
+                    if let Some((t, p)) = next
                         && let Some(slot) = stack.get_mut(sp)
                     {
-                        *slot = (inner, operand);
+                        *slot = (t, operand, p);
                         sp += 1;
                     }
                 }
+                Expr::Call { callee, args } if self.is_box_new(callee)? => {
+                    if let &[arg] = self.v.ids(args)?
+                        && let Some(p) = peel.then(LetLayer::Box)
+                        && let Some(slot) = stack.get_mut(sp)
+                    {
+                        *slot = (tid, ExprId(arg), p);
+                        sp += 1;
+                    }
+                }
+                Expr::Array { .. } | Expr::Tuple { .. } if !peel.is_empty() => {}
                 Expr::Array { elems } => {
                     let elem_ty = match self.v.ty(tid)? {
                         TypeRef::Array { elem, .. } | TypeRef::Slice(elem) => Some(elem),
@@ -1771,7 +1882,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     if let Some(et) = elem_ty {
                         for &id in self.v.ids(elems)? {
                             if let Some(slot) = stack.get_mut(sp) {
-                                *slot = (et, ExprId(id));
+                                *slot = (et, ExprId(id), LetPeel::NONE);
                                 sp += 1;
                             }
                         }
@@ -1784,7 +1895,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                         if ts.len() == es.len() {
                             for (&tid_i, &eid_i) in ts.iter().zip(es.iter()) {
                                 if let Some(slot) = stack.get_mut(sp) {
-                                    *slot = (TypeId(tid_i), ExprId(eid_i));
+                                    *slot = (TypeId(tid_i), ExprId(eid_i), LetPeel::NONE);
                                     sp += 1;
                                 }
                             }
@@ -1795,20 +1906,20 @@ impl Conv<'_, '_, '_, '_, '_> {
                     for &n in self.v.rows(arms)? {
                         let a = Arm::decode(n)?;
                         if let Some(slot) = stack.get_mut(sp) {
-                            *slot = (tid, a.body);
+                            *slot = (tid, a.body, peel);
                             sp += 1;
                         }
                     }
                 }
                 Expr::If { then, else_, .. } => {
                     if let Some(slot) = stack.get_mut(sp) {
-                        *slot = (tid, then);
+                        *slot = (tid, then, peel);
                         sp += 1;
                     }
                     if let Some(el) = else_
                         && let Some(slot) = stack.get_mut(sp)
                     {
-                        *slot = (tid, el);
+                        *slot = (tid, el, peel);
                         sp += 1;
                     }
                 }
@@ -1816,6 +1927,43 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `callee` is written as the path `Box::new`, `std::boxed::Box::new` or
+    /// `alloc::boxed::Box::new` (generic arguments on `Box` allowed, none on `new`): a
+    /// [`LetLayer::Box`]. The spelling only; what `Box` names is checked where types are known
+    /// (blaze-flow-lower closure.rs `let_layers_typed`), so a shadowing `Box` records a layer
+    /// that is then not read.
+    fn is_box_new(&self, callee: ExprId) -> Result<bool, Refused> {
+        let mut callee = callee;
+        for _ in 0..16 {
+            match self.v.expr(callee)? {
+                Expr::Paren(inner) => callee = inner,
+                _ => break,
+            }
+        }
+        let Expr::Path(path_idx) = self.v.expr(callee)? else { return Ok(false) };
+        let p = self.v.path(path_idx)?;
+        let segs = self.v.segments(p)?;
+        let mut texts: [&str; 4] = [""; 4];
+        if segs.len() != 2 && segs.len() != 4 {
+            return Ok(false);
+        }
+        for (i, &row) in segs.iter().enumerate() {
+            let s = Segment::decode(row)?;
+            let the_box = i + 2 == segs.len();
+            if s.kind != SegKind::Ident || s.parenthesized || s.return_notation || (s.has_args && !the_box) {
+                return Ok(false);
+            }
+            let Some(nm) = s.name else { return Ok(false) };
+            if let Some(slot) = texts.get_mut(i) {
+                *slot = self.v.name_text(nm)?;
+            }
+        }
+        Ok(match segs.len() {
+            2 => texts[0] == "Box" && texts[1] == "new",
+            _ => (texts[0] == "std" || texts[0] == "alloc") && texts[1] == "boxed" && texts[2] == "Box" && texts[3] == "new",
+        })
     }
 
     fn stmt(&mut self, s: StmtId) -> Result<tc::Stmt, Refused> {

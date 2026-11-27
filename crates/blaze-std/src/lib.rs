@@ -212,6 +212,9 @@ pub mod dns;
 pub mod dotenv;
 pub mod entry;
 pub mod env;
+/// What may be done with an error: propagate it, match it, `absent_if` its named variants, or
+/// `ignored(err, why)`, the one counted sink (errors-must-be-handled.md).
+pub mod error;
 /// Who decides how a pure function is computed: `Eval` and its providers, memo points, keys.
 pub mod eval;
 /// Zero-cost compile-time enum reflection traits (`Enum`, `UnitEnum`, `EnumMeta`,

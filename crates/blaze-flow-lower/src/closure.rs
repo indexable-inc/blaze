@@ -529,10 +529,13 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         // Rust takes the closure's signature from the expecting object's (rustc
         // `deduce_closure_signature` on `ty::Dynamic`): only the regions its `for<..>` binds
         // (written, or elided in `Fn(&T)`) are chosen per call; a lifetime it names (`dyn
-        // Fn(&S<'a>)`'s `'a`) is the owner's, one region for every call. With the object not
-        // read, `sig_slots` laid every input per call, which may make a false "borrowed data
-        // escapes" (blaze-remote cmd.rs `let connect: Connect<'_, '_, 'a> = &mut |settings|
-        // ..`): the stricter reading is named, so a finding it may have made refuses the body
+        // Fn(&S<'a>)`'s `'a`) is the owner's, one region for every call. `sig_slots` reads the
+        // object from a `let`'s written type (blaze-lower's record, `let_sig_recorded`:
+        // blaze-remote cmd.rs `let connect: Connect<'_, '_, 'a> = &mut |settings| ..`), or
+        // from a struct field, a call's argument or the owner's signature
+        // (`object_expectation`). With neither, it laid every input per call, which may make a
+        // false "borrowed data escapes": that stricter reading is named (as is a `let`'s `'_`
+        // laid per call, `object_sig_unread`), so a finding it may have made refuses the body
         // by that name. Here, in the closure's own lowering only: the owner's flow relates no
         // per-call position, so the reading makes no finding there.
         if slots.iter().any(|s| matches!(s, SigSlot::Late(_))) && self.object_sig_unread(row, inputs.len(), closure) {
@@ -774,6 +777,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     ///   type check inferred), every output position the owner's. For a trait object whose
     ///   expecting type was not found, that is the stricter reading, noted
     ///   (`Form::ClosureObjectSigUnread`).
+    /// - Expected by a fn pointer or a trait object a `let` writes (blaze-lower's record under
+    ///   `(closure, u32::MAX)`, [`Self::let_sig_recorded`]): each position as the record says
+    ///   ([`Self::lay_let_sig_part`]), the object's read before `object_expectation`'s.
     pub(crate) fn sig_slots(&self, row: usize, e: ExprId, out: &mut Vec<SigSlot, A>) -> Result<(), Refusal> {
         out.clear();
         let ck: &'c Checked<'c> = self.ck;
@@ -838,9 +844,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 }
             }
             SigFrom::Object => {
-                if let Some((in_s, decl_tup, out_part, binder)) =
-                    ck.closures.column::<0>().get(row).copied().and_then(|ce| self.object_expectation(ce, inputs.len(), &heads, e))
-                {
+                let ce = ck.closures.column::<0>().get(row).copied();
+                if ce.is_some_and(|ce| self.let_sig_recorded(ce, from, e)) {
+                    // A `let`'s written object, read below (`lay_let_sig_part`): first, since
+                    // it is the closure's expected type exactly, where the owner's-signature
+                    // search of `object_expectation` may match another object of the same
+                    // traits.
+                    (None, None)
+                } else if let Some((in_s, decl_tup, out_part, binder)) = ce.and_then(|ce| self.object_expectation(ce, inputs.len(), &heads, e)) {
                     outer_binder = binder;
                     static_as_static = true;
                     (Some((in_s, Some(decl_tup), None)), out_part)
@@ -853,30 +864,39 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             SigFrom::Written | SigFrom::Inferred => (None, None),
         };
         let mut owner = 0u32;
-        if from == SigFrom::FnPtr
+        if matches!(from, SigFrom::FnPtr | SigFrom::Object)
             && ins.is_none()
             && outs.is_none()
             && let Some(ce) = ck.closures.column::<0>().get(row).copied()
         {
-            if self.body.closure_param_regions.iter().any(|r| r.closure == ce && r.param == u32::MAX) {
-                // `let f: fn(..) -> .. = |..| ..;`: `blaze-lower` recorded the written `let`
-                // fn-pointer type's regions under `(ce, u32::MAX)` with inputs at `step(ROOT, i)`
-                // and output at `step(ROOT, inputs.len())`, preserving exact elided `for<'a>`
-                // ties, explicit `'static`, and named enclosing lifetimes.
+            if self.let_sig_recorded(ce, from, e) {
+                // `let f: fn(..) -> .. = |..| ..;` or `let f: &dyn Fn*(..) -> .. = &|..| ..;`
+                // (through a type alias, `&mut`, `Box::new`): `blaze-lower` recorded the
+                // expected type's regions under `(ce, u32::MAX)` with inputs at `step(ROOT, i)`
+                // and output at `step(ROOT, inputs.len())` (blaze-lower typeck.rs
+                // `Types::let_closure_regions`), preserving exact elided `for<'a>` ties,
+                // explicit `'static`, and named enclosing lifetimes (one region for every call:
+                // the owner's, which the owner ties to the object or fn pointer it coerces to).
                 for (pi, &t) in inputs.iter().enumerate() {
                     if let Some(root_path) = blaze_typeck::ClosureParamRegion::push_step(blaze_typeck::ClosureParamRegion::ROOT, to_u32(pi)) {
-                        self.lay_let_fn_ptr_part(ce, root_path, t, false, &mut owner, out, e)?;
+                        self.lay_let_sig_part(ce, root_path, t, false, &mut owner, out, e)?;
                     } else {
                         return self.refuse(Form::Bound, e);
                     }
                 }
                 if let Some(ret_path) = blaze_typeck::ClosureParamRegion::push_step(blaze_typeck::ClosureParamRegion::ROOT, to_u32(inputs.len())) {
-                    self.lay_let_fn_ptr_part(ce, ret_path, output, true, &mut owner, out, e)?;
+                    self.lay_let_sig_part(ce, ret_path, output, true, &mut owner, out, e)?;
                 } else {
                     return self.refuse(Form::Bound, e);
                 }
                 return Ok(());
             }
+        }
+        if from == SigFrom::FnPtr
+            && ins.is_none()
+            && outs.is_none()
+            && let Some(ce) = ck.closures.column::<0>().get(row).copied()
+        {
             if nin == 1 && nout > 0 && self.local_closure_fn_ptr_elided(ce) {
                 // A closure coerced to an elided `fn(&T) -> &U` parameter of a local closure
                 // (`let count = |pick: fn(&Tally) -> &AtomicU64| ..; count(|t| &t.field)`): Rust's
@@ -944,18 +964,82 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     }
 
     /// Whether closure row `row` (of `n_inputs` inputs, expression `e`) took its signature from
-    /// a trait object (`SigFrom::Object`) whose expecting type [`Self::object_expectation`]
-    /// does not find, so `sig_slots` laid its inputs by the stricter reading.
+    /// a trait object (`SigFrom::Object`) that `sig_slots` laid by a stricter reading than
+    /// Rust's: its expecting type neither recorded by a `let` ([`Self::let_sig_recorded`]) nor
+    /// found by [`Self::object_expectation`] (every input laid per call), or recorded by a
+    /// `let` with a region elided outside the object's binder (`type Named<'m, 'a> = &'m mut
+    /// dyn FnMut(&T<'a>)` written `Named<'_, '_>`: in a `let`'s type an inferred region,
+    /// laid per call).
     fn object_sig_unread(&self, row: usize, n_inputs: usize, e: ExprId) -> bool {
         let ck: &'c Checked<'c> = self.ck;
         if ck.closures.column::<4>().get(row) != Some(&SigFrom::Object) {
             return false;
         }
         let Some(&ce) = ck.closures.column::<0>().get(row) else { return true };
+        if self.let_sig_recorded(ce, SigFrom::Object, e) {
+            return self
+                .body
+                .closure_param_regions
+                .iter()
+                .any(|r| r.closure == ce && r.param == u32::MAX && matches!(r.kind, blaze_typeck::WrittenRegion::Elided(_)));
+        }
         let facts: &'b F = self.facts;
         let arity = crate::one_call::FactsArity { facts };
         let heads = blaze_borrow::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
         self.object_expectation(ce, n_inputs, &heads, e).is_none()
+    }
+
+    /// Whether closure `ce`, whose signature `from` says it was expected by a fn pointer or a
+    /// trait object, is read from the `let` record blaze-lower made of the written type it
+    /// initializes (`(ce, u32::MAX)`, blaze-lower typeck.rs `Types::let_closure_regions`): a
+    /// record exists, and for a trait object each layer between the closure and the `let`
+    /// that the written type did not spell is what blaze-lower took it for
+    /// ([`Self::let_layers_typed`]). Otherwise the signature is laid by `sig_slots`' other
+    /// readings (for a trait object, the stricter one, named).
+    fn let_sig_recorded(&self, ce: ExprId, from: SigFrom, e: ExprId) -> bool {
+        if !self.body.closure_param_regions.iter().any(|r| r.closure == ce && r.param == u32::MAX) {
+            return false;
+        }
+        match from {
+            SigFrom::FnPtr => true,
+            SigFrom::Object => self.let_layers_typed(ce, e),
+            _ => false,
+        }
+    }
+
+    /// Whether every call between closure `ce` and the expression it is coerced at, through
+    /// parentheses, `&`/`&mut` and one-argument calls, is typed as the owned box (`Box::new(..)`:
+    /// blaze-lower records a `LetLayer::Box` for the spelling `Box::new` only, so a `Box` that
+    /// names another type reads as no record). A call typed otherwise: `false`.
+    fn let_layers_typed(&self, ce: ExprId, e: ExprId) -> bool {
+        let facts: &'b F = self.facts;
+        let mut cur = ce;
+        for _ in 0..16 {
+            let mut parent = None;
+            for (ix, expr) in self.body.exprs.iter().enumerate() {
+                let pe = ExprId(to_u32(ix));
+                match *expr {
+                    Expr::Paren(inner) | Expr::Ref { operand: inner, .. } if inner == cur => {
+                        parent = Some(pe);
+                        break;
+                    }
+                    Expr::Call { args, .. } if self.body.expr_lists.get(args.range()).is_some_and(|es| matches!(es, &[a] if a == cur)) => {
+                        let boxed = self.expr_ty(pe).is_ok_and(|t| matches!(self.node(t, e), Ok(PNode::Adt(k, _)) if facts.adt(k).is_some_and(|a| a.is_box)));
+                        if !boxed {
+                            return false;
+                        }
+                        parent = Some(pe);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(p) = parent else { return true };
+            cur = p;
+        }
+        // Past the bound: blaze-lower records at most `LetPeel::MOST` layers, so a chain this
+        // long is no record's.
+        false
     }
 
     /// Whether `ce` (a closure with `SigFrom::FnPtr`) is passed directly as an argument to a
@@ -1442,10 +1526,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         binders
     }
 
-    /// Lays `SigSlot`s for one input or output part of a closure directly initialized into a
-    /// `let f: fn(..) -> .. = |..| ..;` binding, reading the written `fn`-pointer's regions
-    /// recorded under `(ce, u32::MAX)` at `root_path`.
-    fn lay_let_fn_ptr_part(
+    /// Lays `SigSlot`s for one input or output part of a closure whose signature a `let`'s
+    /// written type expects (`let f: fn(..) -> .. = |..| ..;`, `let f: &mut dyn FnMut(..) =
+    /// &mut |..| ..;`), reading the expected fn pointer's or object's regions recorded under
+    /// `(ce, u32::MAX)` at `root_path` ([`Self::let_sig_recorded`]): `'static` as `'static`, a
+    /// named (the enclosing item's) or inferred one the owner's, a late or elided one per call
+    /// (one region per binder variable). A position with no record: an input per call, an
+    /// output the owner's (as with no expectation read).
+    fn lay_let_sig_part(
         &self,
         ce: ExprId,
         root_path: u64,
@@ -1497,6 +1585,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 push_default(self.npos(t, e)?, owner, out);
                 continue;
             };
+            // A written `_` at `p` (`let f: &dyn Fn(_) = &|v| ..`): every region its inferred
+            // type has is the owner's, as `lay_written_param` lays it.
+            if self.body.closure_param_region(ce, u32::MAX, p, 0) == Some(blaze_typeck::WrittenRegion::Inferred) {
+                for _ in 0..self.npos(t, e)? {
+                    out.push(SigSlot::Owner(*owner));
+                    *owner += 1;
+                }
+                continue;
+            }
             match self.node(t, e)? {
                 PNode::Ref(_, inner) => {
                     push_written(p, 0, owner, out);

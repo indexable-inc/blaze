@@ -14,7 +14,7 @@ use core::iter::Peekable;
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, Tokens, tokenize};
 
-use crate::{Level, Levels, Rule, RuleSet, Scope};
+use crate::{FileMarks, Level, Levels, Rule, RuleSet, Scope};
 
 /// The marks of one file's top: what its inner attributes say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
@@ -30,7 +30,10 @@ pub struct RootMarks {
     /// `#![blaze::uniq]`: crate uses `&uniq` / `ref uniq`, turning on `blaze::mut_ref` deprecation.
     pub uniq: bool,
     /// The rules whose lint the file denies or forbids, as [`Rule::bit`]s.
-    denied: u64,
+    denied: u128,
+    /// The file marks of the module rules (rules.rs `FILE_MARKS`): `#![blaze::host_glue]`,
+    /// `#![blaze::spelling_table = "<why>"]`.
+    pub file_marks: FileMarks,
 }
 
 impl RootMarks {
@@ -42,6 +45,7 @@ impl RootMarks {
         trust_unsafe: false,
         uniq: false,
         denied: 0,
+        file_marks: FileMarks::NONE,
     };
 
     /// The marks `text`'s leading inner attributes give. Comments and doc comments between them
@@ -72,20 +76,22 @@ impl RootMarks {
             trust_unsafe: self.trust_unsafe || file.trust_unsafe,
             uniq: self.uniq || file.uniq,
             denied: self.denied | file.denied,
+            file_marks: self.file_marks.union(file.file_marks),
         }
     }
 
     /// Everything the marks say as one integer, for a record's key: two marks with one key are
     /// equal. The rules they add ([`RootMarks::rules`]) are a function of it, so a key that has
     /// it covers them.
-    pub const fn key(&self) -> u64 {
-        const _: () = assert!(Rule::COUNT < 59, "RootMarks::key reserves bits 59..64 for flags");
+    pub const fn key(&self) -> u128 {
+        const _: () = assert!(Rule::COUNT < 100, "RootMarks::key holds the denied rules in bits 0..100, the flags in 100..105, the file marks in 105..121");
         self.denied
-            | (if self.uniq { 1u64 << 59 } else { 0 })
-            | (self.no_std as u64) << 60
-            | (self.sans_io as u64) << 61
-            | (self.driver as u64) << 62
-            | (self.trust_unsafe as u64) << 63
+            | (self.uniq as u128) << 100
+            | (self.no_std as u128) << 101
+            | (self.sans_io as u128) << 102
+            | (self.driver as u128) << 103
+            | (self.trust_unsafe as u128) << 104
+            | (self.file_marks.0 as u128) << 105
     }
 
     /// Whether the file denies or forbids `rule`'s lint.
@@ -97,6 +103,7 @@ impl RootMarks {
     /// where the crate root carries a valid `#![blaze::trust(unsafe, reason = "..")]`.
     pub const fn scope(&self, scope: Scope) -> Scope {
         let scope = if self.sans_io { scope.in_core() } else { scope };
+        let scope = scope.with_marks(scope.marks.union(self.file_marks));
         if self.trust_unsafe { scope.with_trust_unsafe() } else { scope }
     }
 
@@ -156,7 +163,20 @@ impl RootMarks {
                         self.trust_unsafe = true;
                     }
                 }
-                _ => {}
+                // A module rule's file mark (rules.rs `FILE_MARKS`): bare, or `= "<why>"` for
+                // one that takes a reason; written otherwise it marks nothing.
+                Some(name) => {
+                    if let Some((mark, reason)) = FileMarks::named(name) {
+                        let given = match reason {
+                            false => peek_is(sig, TokenKind::CloseBracket),
+                            true => mark_reason(sig),
+                        };
+                        if given {
+                            self.file_marks = self.file_marks.union(mark);
+                        }
+                    }
+                }
+                None => {}
             },
             "deny" | "forbid" if peek_is(sig, TokenKind::OpenParen) => self.denied |= denied_list(sig),
             _ => {}
@@ -297,9 +317,21 @@ fn blaze_path<'t>(sig: &mut Peekable<Sig<'t>>) -> Option<&'t str> {
     sig.next().map(|(_, name)| name)
 }
 
+/// `= "<why>" ]` after a file mark's name: a string literal that says something, then the
+/// attribute's `]` (left for the caller).
+fn mark_reason(sig: &mut Peekable<Sig<'_>>) -> bool {
+    if !next_is(sig, TokenKind::Eq) {
+        return false;
+    }
+    match sig.next() {
+        Some((TokenKind::Literal { .. }, value)) => crate::engine::says_something(value) && peek_is(sig, TokenKind::CloseBracket),
+        _ => false,
+    }
+}
+
 /// `(blaze::a, blaze::b, other, reason = "..")` after a `deny` or `forbid`: the rules of the
 /// `blaze::` lints named, as bits; the list read up to and with its `)`.
-fn denied_list(sig: &mut Peekable<Sig<'_>>) -> u64 {
+fn denied_list(sig: &mut Peekable<Sig<'_>>) -> u128 {
     let mut bits = 0;
     let mut depth = 0usize;
     // Bounded: each turn takes one token of the text.

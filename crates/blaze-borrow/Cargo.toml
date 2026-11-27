@@ -18,6 +18,7 @@ doctest = false
 blaze-flow.workspace = true
 blaze-typeck.workspace = true
 blaze-own.workspace = true
+blaze-query.workspace = true
 
 [dev-dependencies]
 # `testing::heap()`: the tests' root allocator (D102).

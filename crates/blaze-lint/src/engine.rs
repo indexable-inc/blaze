@@ -349,6 +349,9 @@ pub(crate) fn run_with<'a>(
     if (pass.saw & SAW_VEC) != 0 && rules.runs(Rule::ParallelVecs) {
         pass.parallel_vecs_pass();
     }
+    // The module rules (rules.rs), each over the same tokens.
+    let view = crate::rules::View { text: pass.text, toks: &pass.toks[..], scope: pass.scope };
+    crate::rules::run(rules, &view, pass.cands, &mut pass.cost);
     let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
     let from = count(out.list.len())?;
     pass.emit(out)?;
@@ -931,6 +934,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             lock_reason: self.scope.lock_reason || self.reasoned(t.start),
             trust_unsafe: self.scope.trust_unsafe,
             in_hermetic: self.scope.in_hermetic,
+            marks: self.scope.marks,
             context,
         };
         self.children.push(scope);

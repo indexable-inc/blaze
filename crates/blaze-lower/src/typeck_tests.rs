@@ -13,6 +13,8 @@ use crate::{Cfg, CfgAnswer, Edition, lower_body};
 
 /// `_` as an inferred const in each const-argument position, lowered from text and checked.
 mod infer_const;
+/// A `let`'s closure: the written type and layers handed to `Types::let_closure_regions`.
+mod let_closure;
 /// Structural record literals: the schema `to_typeck` files for each, by base form.
 mod records;
 

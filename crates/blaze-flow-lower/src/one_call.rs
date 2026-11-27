@@ -36,9 +36,10 @@
 use core::alloc::Allocator;
 
 use blaze_borrow::{
-    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, GenericArgs, ImplHead, ImplValue, Kind, NotSelected, Owner, Refused,
-    RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances,
+    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, FactRefused, GenericArgs, ImplHead, ImplValue, Kind, NotSelected, Owner,
+    Refused, RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances, head_read,
 };
+use blaze_query::Answer;
 use blaze_borrow::inst::{AskArgs, ImplWhere, Keyed, SelfHead, Unkeyed};
 use blaze_flow::{Origin, Place};
 use blaze_own::Vec;
@@ -218,6 +219,13 @@ pub enum OneRuleWhy {
     /// one model): the two records disagree, so what the trait's lifetimes are at the call is
     /// not known. Never read as "no clause" (that would leave the lifetimes free).
     TieUnlaid { param: u32, trait_: ItemKey },
+    /// A clause fact the walk asked (a trait's, an associated type's or an opaque's clauses, an
+    /// RPITIT's target) reads the head of `item`, which is not filed: the need, named
+    /// (`blaze_borrow::Refused::Unmade`, query-answers.md). Never read as "no clause".
+    HeadUnmade { item: ItemKey },
+    /// A clause fact the walk asked has no answer: a refused head, a malformed input, two
+    /// answers (`blaze_borrow::Refused::Fact`).
+    FactRefused(blaze_borrow::FactRefused),
 }
 
 /// Which count of a call the one rule could not make ([`OneRuleWhy::Count`]).
@@ -421,6 +429,8 @@ impl OneRuleWhy {
             Refused::HigherRanked { node, binder, .. } => OneRuleWhy::HigherRanked { node, binder },
             Refused::Unselected { node, trait_, why, .. } => OneRuleWhy::Unselected { node, trait_, why: Unselected::of(why) },
             Refused::Malformed { node, what, .. } => OneRuleWhy::Malformed { node, why: MalformedWhy::of(what) },
+            Refused::Unmade(need) => OneRuleWhy::HeadUnmade { item: need.item },
+            Refused::Fact(why) => OneRuleWhy::FactRefused(why),
         }
     }
 }
@@ -615,6 +625,15 @@ impl<F: Facts> CallSel<'_, F> {
         let Ok(types) = self.tys.list(args) else { return Selection::Not(NotSelected::Unanswered) };
         self.impl_at_count(ask, imp, u32::try_from(types.len()).unwrap_or(u32::MAX))
     }
+
+    /// An item's declared clauses and lifetime count from its head: both, or the head as the
+    /// need, or the refused read as the error ([`head_read`]).
+    fn item_clauses(&self, item: ItemKey) -> blaze_borrow::Clauses<'_> {
+        let regions = self.facts.regions();
+        let views = head_read(regions.clauses(item))?;
+        let params = head_read(regions.lifetime_params(item))?;
+        Ok(params.zip(views).map(|(params, views)| (params.count(), views)))
+    }
 }
 
 impl<F: Facts> Selected for CallSel<'_, F> {
@@ -658,27 +677,26 @@ impl<F: Facts> Selected for CallSel<'_, F> {
         };
         Ok((sig.params, sig.col, ImplWhere { params: sig.params.outlives(), outlives, views }))
     }
-    fn trait_clauses(&self, trait_: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-        let regions = self.facts.regions();
-        let views = regions.clauses(trait_).ok()?;
-        let lts = regions.lifetime_params(trait_).ok().map(|p| p.count()).or_else(|| self.facts.trait_lifetimes(trait_))?;
-        Some((lts, views))
+    /// The trait's head: its clauses and its lifetime count, both from the regions (the old
+    /// `Facts::trait_lifetimes` second source is gone: one head answers both, or it is the need).
+    fn trait_clauses(&self, trait_: ItemKey) -> blaze_borrow::Clauses<'_> {
+        self.item_clauses(trait_)
     }
-    fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Option<(u32, &[ClauseView<'_>])> {
-        let assoc_item = self.facts.assoc_item(trait_, name)?;
-        let regions = self.facts.regions();
-        let views = regions.clauses(assoc_item).ok()?;
-        let lts = regions.lifetime_params(assoc_item).ok()?.count();
-        Some((lts, views))
+    /// Absent where the lowering's facts name no such associated item: `Facts::assoc_item`'s
+    /// `None` is "no such item" and "not known" at once until `Facts` is ported
+    /// (tools/switches.txt), so this one absence is as good as that answer.
+    fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> blaze_borrow::Clauses<'_> {
+        let Some(assoc_item) = self.facts.assoc_item(trait_, name) else { return Ok(Answer::absent()) };
+        self.item_clauses(assoc_item)
     }
-    fn opaque_clauses(&self, opaque: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-        let regions = self.facts.regions();
-        let views = regions.clauses(opaque).ok()?;
-        let lts = regions.lifetime_params(opaque).ok()?.count();
-        Some((lts, views))
+    fn opaque_clauses(&self, opaque: ItemKey) -> blaze_borrow::Clauses<'_> {
+        self.item_clauses(opaque)
     }
-    fn rpitit_target(&self, opaque: ItemKey, args: &dyn AskArgs) -> Option<blaze_borrow::RpititTarget<'_>> {
-        let info = self.facts.rpitit_opaque(opaque)?;
+    /// Absent: no RPITIT opaque (`Facts::rpitit_opaque`, unported as `assoc_item` above), no
+    /// impl selected for its trait here, or no impl fn and no default body twin. Two rows that
+    /// disagree are an error (`TwoSources`), never a pick; a head not filed is the need.
+    fn rpitit_target(&self, opaque: ItemKey, args: &dyn AskArgs) -> blaze_borrow::Rpitit<'_> {
+        let Some(info) = self.facts.rpitit_opaque(opaque) else { return Ok(Answer::absent()) };
         let answers = |r: &&Projected| {
             r.trait_ == info.trait_
                 && (r.name == Some(info.name) || (r.name.is_none() && matches!(r.selected, blaze_typeck::Selected::Impl { .. })))
@@ -717,44 +735,56 @@ impl<F: Facts> Selected for CallSel<'_, F> {
                 Keyed::Same => match exact {
                     None => exact = Some(r),
                     Some(f) if same_selected(f.selected, r.selected) => {}
-                    Some(_) => return None,
+                    Some(_) => return Err(FactRefused::TwoSources { opaque }),
                 },
                 Keyed::Unknown => match loose {
                     None => loose = Some(r),
                     Some(f) if same_selected(f.selected, r.selected) => {}
-                    Some(_) => return None,
+                    Some(_) => return Err(FactRefused::TwoSources { opaque }),
                 },
             }
         }
-        let r = exact.or(loose)?;
+        let Some(r) = exact.or(loose) else { return Ok(Answer::absent()) };
         let blaze_typeck::Selected::Impl { imp, args: imp_args } = r.selected else {
-            return None;
+            return Ok(Answer::absent());
         };
         let Some(impl_fn) = self.facts.impl_fn(imp, info.fn_name) else {
-            return info.default_twin.map(|twin| blaze_borrow::RpititTarget::Twin { twin });
+            return Ok(match info.default_twin {
+                Some(twin) => Answer::have(blaze_borrow::RpititTarget::Twin { twin }),
+                None => Answer::absent(),
+            });
         };
-        let types = self.tys.list(imp_args).ok()?;
-        let ntypes = u32::try_from(types.len()).ok()?;
+        let Ok(types) = self.tys.list(imp_args) else { return Err(FactRefused::Malformed { item: imp }) };
+        let Ok(ntypes) = u32::try_from(types.len()) else { return Err(FactRefused::Malformed { item: imp }) };
         let regions = self.facts.regions();
-        let (_, Some(trait_col)) = regions.impl_header(imp).ok()? else { return None };
-        let params = regions.lifetime_params(imp).ok()?;
-        let impl_sig = regions.sig(impl_fn).ok()?;
-        let trait_sig = regions.sig(info.trait_fn).ok()?;
-        let head = ImplHead {
-            imp,
-            lifetimes: params.count(),
-            types: ntypes,
-            trait_ref: Typed { ty: trait_col.ty(), col: trait_col.as_slice() },
-        };
-        Some(blaze_borrow::RpititTarget::ImplFn {
-            trait_: info.trait_,
-            head,
-            trait_types: info.trait_types,
-            impl_fn,
-            impl_params: impl_sig.params,
-            impl_col: impl_sig.col,
-            trait_col: trait_sig.col,
-        })
+        // Every head read first, each an error or an answer; the first not filed is the need.
+        let header = head_read(regions.impl_header(imp))?;
+        let params = head_read(regions.lifetime_params(imp))?;
+        let impl_sig = head_read(regions.sig(impl_fn))?;
+        let trait_sig = head_read(regions.sig(info.trait_fn))?;
+        header
+            .zip(params)
+            .zip(impl_sig.zip(trait_sig))
+            .map(|(((_, trait_col), params), (impl_sig, trait_sig))| {
+                // A selected TRAIT impl whose header has no trait reference: malformed.
+                let Some(trait_col) = trait_col else { return Err(FactRefused::Malformed { item: imp }) };
+                let head = ImplHead {
+                    imp,
+                    lifetimes: params.count(),
+                    types: ntypes,
+                    trait_ref: Typed { ty: trait_col.ty(), col: trait_col.as_slice() },
+                };
+                Ok(blaze_borrow::RpititTarget::ImplFn {
+                    trait_: info.trait_,
+                    head,
+                    trait_types: info.trait_types,
+                    impl_fn,
+                    impl_params: impl_sig.params,
+                    impl_col: impl_sig.col,
+                    trait_col: trait_sig.col,
+                })
+            })
+            .transpose()
     }
 
     fn is_rpitit_alias(&self, opaque: ItemKey, trait_: ItemKey, name: Name) -> bool {

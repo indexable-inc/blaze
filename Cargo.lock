@@ -670,6 +670,7 @@ dependencies = [
  "blaze-format",
  "blaze-hash",
  "blaze-ids",
+ "blaze-int",
  "blaze-json",
  "blaze-keyed",
  "blaze-mem",
@@ -1181,14 +1182,6 @@ dependencies = [
  "blaze-ids",
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-fuzz"
-version = "0.0.0"
-dependencies = [
- "blaze-alloc-count",
- "blaze-ids",
 ]
 
 [[package]]
@@ -3769,6 +3762,7 @@ dependencies = [
  "blaze-data",
  "blaze-json",
  "blaze-own",
+ "blaze-std",
  "blaze-text",
 ]
 

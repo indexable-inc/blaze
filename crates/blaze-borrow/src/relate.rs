@@ -1693,7 +1693,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         let Slots::Sig { env: call_env, .. } = s.slots else { return Ok(RpititStep::None) };
         let selected: &'c dyn Selected = self.selected;
         let key = Keyer::new(&*self, AskAt::Kids(s));
-        let Some(target) = key.checked(selected.rpitit_target(op_key, &key))? else {
+        // The keyer's fault, then the fact's error, then its need: each passed up; `None` is a
+        // true absence (no RPITIT opaque, no impl selected for its trait here).
+        let asked = key.checked(selected.rpitit_target(op_key, &key))?;
+        let Some(target) = asked?? else {
             return Ok(RpititStep::None);
         };
         match target {
@@ -1898,7 +1901,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             let selected: &'c dyn Selected = self.selected;
             let s_own = self.own(cur)?;
             let skids = self.kids_of(cur)?;
-            for source in [selected.assoc_clauses(at, name), selected.trait_clauses(at)] {
+            for source in [selected.assoc_clauses(at, name)??, selected.trait_clauses(at)??] {
                 let Some((at_lts, views)) = source else { continue };
                 if views.is_empty() || !views.iter().any(|cv| cv.outlives.is_some() && cv.binders == 0) {
                     continue;
@@ -2198,7 +2201,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// (e.g. `impl ExecutableTxIterator<Self>` where `ExecutableTxTuple: Send + 'static`).
     fn opaque_assumed_outlives(&mut self, op_key: ItemKey, cur: Side<'c>, region: Reg) -> Result<bool, Refused> {
         let selected: &'c dyn Selected = self.selected;
-        let Some((op_lts, views)) = selected.opaque_clauses(op_key) else {
+        let Some((op_lts, views)) = selected.opaque_clauses(op_key)?? else {
             return Ok(false);
         };
         if views.is_empty() || self.fits(cur).is_err() {
@@ -3865,7 +3868,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// its lifetime params from `seed_trait`'s own slots and `Param(0..)` from `[seed_self, args..]`.
     fn trait_env_from_seed(&mut self, seed_tr: ItemKey, seed_self: Side<'c>, seed_trait: Side<'c>, seed_has_self: bool) -> Result<Option<(EnvId, &'c [blaze_typeck::region_facts::ClauseView<'c>])>, Refused> {
         let selected: &'c dyn Selected = self.selected;
-        let Some((tr_lts, views)) = selected.trait_clauses(seed_tr) else { return Ok(None) };
+        let Some((tr_lts, views)) = selected.trait_clauses(seed_tr)?? else { return Ok(None) };
         if views.is_empty() || self.fits(seed_trait).is_err() {
             return Ok(None);
         }
@@ -4247,7 +4250,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         trait_: ItemKey,
     ) -> Result<bool, Refused> {
         let selected: &'c dyn Selected = self.selected;
-        let Some((op_lts, views)) = selected.opaque_clauses(op_key) else {
+        let Some((op_lts, views)) = selected.opaque_clauses(op_key)?? else {
             return Ok(false);
         };
         for allow_alias in [false, true] {
@@ -4305,7 +4308,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         name: blaze_typeck::Name,
     ) -> Result<Option<Side<'c>>, Refused> {
         let selected: &'c dyn Selected = self.selected;
-        let Some((op_lts, views)) = selected.opaque_clauses(op_key) else {
+        let Some((op_lts, views)) = selected.opaque_clauses(op_key)?? else {
             return Ok(None);
         };
         for allow_alias in [false, true] {
@@ -4518,7 +4521,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 let selected: &'c dyn Selected = self.selected;
                 // Check the associated type's own item bounds (`type Searcher<'a>: Searcher<'a>`,
                 // `type Structural: UniqueSet`) first, then the trait's own clauses.
-                for source in [selected.assoc_clauses(at, name), selected.trait_clauses(at)] {
+                for source in [selected.assoc_clauses(at, name)??, selected.trait_clauses(at)??] {
                     if let Some((at_lts, views)) = source
                         && !views.is_empty()
                         && self.fits(subject).is_ok()
@@ -4539,7 +4542,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                             }
                         }
                         Ok(PNode::Alias { trait_: aat, name: aname, .. }) => {
-                            for source in [selected.assoc_clauses(aat, aname), selected.trait_clauses(aat)] {
+                            for source in [selected.assoc_clauses(aat, aname)??, selected.trait_clauses(aat)??] {
                                 if let Some((at_lts, views)) = source
                                     && !views.is_empty()
                                     && self.fits(anc).is_ok()
@@ -4846,7 +4849,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             }
             PNode::Alias { trait_: at, name: an, .. } => {
                 let selected: &'c dyn Selected = self.selected;
-                for source in [selected.assoc_clauses(at, an), selected.trait_clauses(at)] {
+                for source in [selected.assoc_clauses(at, an)??, selected.trait_clauses(at)??] {
                     if let Some((at_lts, views)) = source
                         && !views.is_empty()
                         && self.fits(subject).is_ok()
@@ -4864,7 +4867,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                             }
                         }
                         Ok(PNode::Alias { trait_: anc_tr, name: anc_name, .. }) => {
-                            for source in [selected.assoc_clauses(anc_tr, anc_name), selected.trait_clauses(anc_tr)] {
+                            for source in [selected.assoc_clauses(anc_tr, anc_name)??, selected.trait_clauses(anc_tr)??] {
                                 if let Some((at_lts, views)) = source
                                     && !views.is_empty()
                                     && self.fits(anc).is_ok()

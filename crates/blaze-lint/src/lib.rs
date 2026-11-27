@@ -56,6 +56,7 @@ mod marks;
 mod matcher;
 mod message;
 pub mod pgo;
+mod rules;
 mod sequences;
 mod units;
 mod variants;
@@ -70,6 +71,7 @@ pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
 pub use marks::{OwnHeads, RootMarks};
 pub use message::show_message;
+pub use rules::{FileMarks, TEMPLATE_BASE, kind_of};
 pub use units::{ChildHoles, HOLE_MARK, HOLE_MARK_LEN, OwnUnit, UnitLinted, UnitPlan, Units, holes_in, own_place, own_text, real_place, real_range};
 pub use variants::{Geometry, Variants, VariantsView};
 
@@ -315,14 +317,58 @@ pub enum Rule {
     /// ([`Rule::typed`]). Error at every step ([`Step::levels`]). The lint
     /// `blaze::capability_in_sans_io`.
     CapabilityInSansIo = 48,
+    // ---- module rules (rules.rs): each one line here, one in `Template`, its row and file
+    // there. The ids go on without a gap.
+    /// An error dropped where nothing says so (`.ok()`, `let _ =`, `Err(_) =>`, ...):
+    /// `blaze::discarded_error`, rules/discarded_error.rs.
+    DiscardedError = 49,
+    /// A name's spelling compared to a literal to decide what it is: `blaze::path_by_spelling`,
+    /// rules/path_by_spelling.rs.
+    PathBySpelling = 50,
+    /// `cfg!(target_*)` / `#[cfg(target_*)]` deciding a fact of the program by the host:
+    /// `blaze::host_target_fact`, rules/host_target_fact.rs.
+    HostTargetFact = 51,
+    /// A binding that hides a capability parameter of its function:
+    /// `blaze::capability_shadowed`, rules/capability_shadowed.rs.
+    CapabilityShadowed = 52,
+    /// core's `assert_eq!`/`assert_ne!` where bstd's print by reflection:
+    /// `blaze::core_assert_eq`, rules/core_assert_eq.rs.
+    CoreAssertEq = 53,
 }
 
 impl Rule {
     /// How many rules there are: the largest id.
     pub const COUNT: usize = core::mem::variant_count::<Rule>();
 
-    /// Every rule, by id.
-    pub const ALL: [Rule; Rule::COUNT] = [
+    /// Every rule, by id: the built-in rules, then the module rules (rules.rs `MODULES`).
+    pub const ALL: [Rule; Rule::COUNT] = {
+        let mut all = [Rule::Casts; Rule::COUNT];
+        let mut at = 0;
+        // Bounded: one turn per built-in rule.
+        while at < Rule::BUILT_IN.len() {
+            all[at] = Rule::BUILT_IN[at];
+            at += 1;
+        }
+        let mut m = 0;
+        // Bounded: one turn per module rule; a missing or extra row is an index out of bounds,
+        // a compile error.
+        while m < rules::MODULES.len() {
+            all[at] = rules::MODULES[m].rule;
+            at += 1;
+            m += 1;
+        }
+        assert!(at == Rule::COUNT, "every rule is a built-in rule or a rules.rs row");
+        let mut check = 0;
+        // Bounded: one turn per rule. `Levels` and `Cost` index by `id - 1`.
+        while check < Rule::COUNT {
+            assert!(all[check] as usize == check + 1, "Rule::ALL is in id order without a gap");
+            check += 1;
+        }
+        all
+    };
+
+    /// The rules defined in this file, by id.
+    const BUILT_IN: [Rule; 48] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -394,6 +440,9 @@ impl Rule {
     }
 
     pub const fn name(self) -> &'static str {
+        if let Some(module) = rules::module(self) {
+            return module.name;
+        }
         match self {
             Rule::Casts => "casts",
             Rule::Clones => "clones",
@@ -443,6 +492,8 @@ impl Rule {
             Rule::ParallelVecs => "parallel-vecs",
             Rule::CostContract => "cost-contract",
             Rule::CapabilityInSansIo => "capability-in-sans-io",
+            // A module rule is answered above from its row.
+            _ => "",
         }
     }
 
@@ -450,6 +501,9 @@ impl Rule {
     /// without its `blaze::`: one rule per lint, so a level a crate sets lands on one rule. The
     /// lints are blaze-lint-defs' (`lints.rs`); a rule no lint names has none.
     pub const fn lint(self) -> Option<&'static str> {
+        if let Some(module) = rules::module(self) {
+            return Some(module.lint);
+        }
         match self {
             Rule::Casts => Some("as_cast"),
             Rule::Untyped => Some("untyped_error"),
@@ -512,15 +566,19 @@ impl Rule {
     /// The rule's version: raised whenever what it finds changes, so a record of the old one is
     /// not read as the new one's (the version joins [`RuleSet::id`]).
     pub const fn version(self) -> u16 {
+        if let Some(module) = rules::module(self) {
+            return module.version;
+        }
         match self {
             Rule::AmbientHeap | Rule::AmbientHasher => 2,
             _ => 1,
         }
     }
 
+    /// The rule's bit in a [`RuleSet`] and in `RootMarks`' denied set: room for 127 rules.
     #[inline]
-    const fn bit(self) -> u64 {
-        1u64 << (self as u16)
+    const fn bit(self) -> u128 {
+        1u128 << (self as u16)
     }
 
     /// The test code a site in exempts it from this rule: allocs.rs reads only `#[cfg(test)]`
@@ -529,6 +587,9 @@ impl Rule {
     /// anywhere.
     #[inline]
     pub const fn exempt(self) -> TestBits {
+        if let Some(module) = rules::module(self) {
+            return module.exempt;
+        }
         match self {
             Rule::Allocs => TestBits::CFG,
             Rule::UnsafeComment | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut => TestBits::NONE,
@@ -744,6 +805,13 @@ pub enum Template {
     HeapLeak = 410,
     /// 3+ adjacent `Vec`/`AVec`/`StdVec` local bindings or struct fields; argument: count.
     ParallelVecs = 420,
+    // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
+    // id; the kind is the finding's first argument.
+    DiscardedError = 1049,
+    PathBySpelling = 1050,
+    HostTargetFact = 1051,
+    CapabilityShadowed = 1052,
+    CoreAssertEq = 1053,
 }
 
 impl Template {
@@ -793,7 +861,10 @@ impl Template {
             400 => Rule::UnusedMut,
             410 => Rule::HeapLeak,
             420 => Rule::ParallelVecs,
-            _ => Rule::VariantCount,
+            _ => match rules::by_template(self) {
+                Some(module) => module.rule,
+                None => Rule::VariantCount,
+            },
         }
     }
 
@@ -891,6 +962,12 @@ impl Template {
             Template::UnusedMut => "unused-mut",
             Template::HeapLeak => "heap-leak",
             Template::ParallelVecs => "parallel-vecs",
+            // A module rule's template: its rule's name (its kinds are its findings' first
+            // argument, `kind_of`).
+            module => match rules::by_template(module) {
+                Some(module) => module.name,
+                None => "?",
+            },
         }
     }
 }
@@ -1149,6 +1226,9 @@ pub struct Scope {
     /// The file belongs to `bstd::procs::hermetic` ([`is_hermetic_path`]), which is allowed to
     /// invoke the OS's `sandbox-exec` binary directly: what `raw-sandbox-exec` reads.
     pub in_hermetic: bool,
+    /// The file marks (rules.rs `FILE_MARKS`: `#![blaze::host_glue]`, ..) the file's crate root
+    /// or own top carries ([`RootMarks::scope`]): the module rules' named escapes.
+    pub marks: FileMarks,
     pub context: Context,
 }
 
@@ -1168,6 +1248,7 @@ impl Scope {
             lock_reason: false,
             trust_unsafe: false,
             in_hermetic: false,
+            marks: FileMarks::NONE,
             context: Context {
                 clone_above: Walk::NONE,
                 clone_after: None,
@@ -1214,9 +1295,14 @@ impl Scope {
         self.sans_io && rules.runs(Rule::SansIoCore)
     }
 
+    /// The same scope in a file carrying `marks` ([`RootMarks::scope`]).
+    pub const fn with_marks(self, marks: FileMarks) -> Scope {
+        Scope { marks, ..self }
+    }
+
     /// Everything in the scope as one integer, for the record's key: two scopes with one key
-    /// are equal.
-    pub const fn key(&self) -> u64 {
+    /// are equal. The low 64 bits as before the file marks; the marks in bits 64..80.
+    pub const fn key(&self) -> u128 {
         let c = &self.context;
         let clone_above = if c.clone_above.dist == 0 {
             0u64
@@ -1253,7 +1339,7 @@ impl Scope {
         };
         // 17 * 2 = 34 < 64 (6 bits: low 4 in bits 23..27, high 2 in bits 62..64).
         let seqcst_bits = seqcst_above * 2 + (c.seqcst_after as u64);
-        (self.test.0 as u64)
+        let low = (self.test.0 as u64)
             | (self.block as u64) << 2
             | (self.assoc as u64) << 5
             | (self.in_module as u64) << 6
@@ -1269,7 +1355,8 @@ impl Scope {
             | (self.in_hermetic as u64) << 59
             | (self.lock_reason as u64) << 60
             | (self.trust_unsafe as u64) << 61
-            | (seqcst_bits >> 4) << 62
+            | (seqcst_bits >> 4) << 62;
+        (low as u128) | (self.marks.0 as u128) << 64
     }
 }
 
@@ -1338,13 +1425,13 @@ const ONLY_OWN: [&str; 2] = ["insert_many", "try_insert_many"];
 /// Which rules run, with their tables: what [`RuleSet::id`] digests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleSet {
-    enabled: u64,
+    enabled: u128,
     renames: &'static [Rename],
 }
 
 impl RuleSet {
     /// Every rule, with [`RENAMES`].
-    pub const ALL: RuleSet = RuleSet { enabled: u64::MAX, renames: &RENAMES };
+    pub const ALL: RuleSet = RuleSet { enabled: u128::MAX, renames: &RENAMES };
 
     /// No rule runs: a driver makes no lint task for it.
     pub const fn is_empty(&self) -> bool {

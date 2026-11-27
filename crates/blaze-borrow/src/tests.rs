@@ -22,6 +22,40 @@ use crate::relate::{Constraints, Cx, Kind, Owner};
 use crate::types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 use crate::{Bad, Refused, Variance, call};
 
+/// A test table's answer to the clause facts it does not model: the world says there are none
+/// (`Answer::absent`), written out per table since `Selected` has no default for them
+/// (query-answers.md). `absent!(trait_clauses, opaque_clauses)` writes those two.
+macro_rules! absent {
+    (trait_clauses) => {
+        fn trait_clauses(&self, _: blaze_typeck::ItemKey) -> crate::inst::Clauses<'_> {
+            Ok(blaze_query::Answer::absent())
+        }
+    };
+    (assoc_clauses) => {
+        fn assoc_clauses(&self, _: blaze_typeck::ItemKey, _: blaze_typeck::Name) -> crate::inst::Clauses<'_> {
+            Ok(blaze_query::Answer::absent())
+        }
+    };
+    (opaque_clauses) => {
+        fn opaque_clauses(&self, _: blaze_typeck::ItemKey) -> crate::inst::Clauses<'_> {
+            Ok(blaze_query::Answer::absent())
+        }
+    };
+    (rpitit_target) => {
+        fn rpitit_target(&self, _: blaze_typeck::ItemKey, _: &dyn crate::inst::AskArgs) -> crate::inst::Rpitit<'_> {
+            Ok(blaze_query::Answer::absent())
+        }
+    };
+    ($($fact:ident),+) => {
+        $(absent!($fact);)+
+    };
+}
+
+/// A clause fact a test table models: have when `hit`, else absent.
+fn clauses_if<'s>(hit: bool, lifetimes: u32, views: &'s [blaze_typeck::region_facts::ClauseView<'s>]) -> crate::inst::Clauses<'s> {
+    Ok(if hit { blaze_query::Answer::have((lifetimes, views)) } else { blaze_query::Answer::absent() })
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fixture.
 
@@ -204,6 +238,7 @@ impl Selected for Sel<'_> {
             .find(|r| r.0 == ask.trait_ && r.1 == ask.name)
             .map_or(Selection::Not(NotSelected::Unanswered), |r| r.2)
     }
+    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
 }
 
 /// The caller.
@@ -1190,6 +1225,7 @@ impl Selected for WhereSel<'_> {
     fn impl_where(&self, imp: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
         Ok(if imp == self.imp { self.wh } else { ImplWhere::NONE })
     }
+    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
 }
 
 /// THE IMPL'S PROOF (D190 step 2 (iv)): `impl<'x> Visitor<'x> for Plain where 'x: 'static`
@@ -1554,13 +1590,13 @@ fn assoc_item_bounds_prove_alias_trait_clauses() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Alias))
         }
-        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Option<(u32, &[ClauseView<'_>])> {
-            if trait_ == T_PAT && name == SEARCHER {
-                self.bound.as_ref().map(|(n, c)| (*n, &c[..]))
-            } else {
-                None
-            }
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+            Ok(match &self.bound {
+                Some((n, c)) if trait_ == T_PAT && name == SEARCHER => blaze_query::Answer::have((*n, &c[..])),
+                _ => blaze_query::Answer::absent(),
+            })
         }
+        absent!(trait_clauses, opaque_clauses, rpitit_target);
     }
 
     // `fn run<'a, P: Pattern>(s: P::Searcher<'a>, x: &'a u8) where P::Searcher<'a>: Searcher<'a>`
@@ -1958,9 +1994,10 @@ fn assoc_type_item_outlives_bound_proves_alias_static() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::Unanswered)
         }
-        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Option<(u32, &[ClauseView<'_>])> {
-            (trait_ == T_TR && name == ERR).then_some((0, self.views))
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+            clauses_if(trait_ == T_TR && name == ERR, 0, self.views)
         }
+        absent!(trait_clauses, opaque_clauses, rpitit_target);
     }
 
     let col_self = RegionCol::lay(t.t.view(), alias_err, &facts, NONE, alloc()).expect("empty column");
@@ -2016,17 +2053,23 @@ fn opaque_ancestor_clause_elaborates_for_alias_subject() {
     struct OpSel<'a> {
         op_views: &'a [ClauseView<'a>],
         sub_views: &'a [ClauseView<'a>],
+        /// The opaque's head is not filed: its clauses are the need, not an absence.
+        op_unmade: bool,
     }
     impl Selected for OpSel<'_> {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::Unanswered)
         }
-        fn opaque_clauses(&self, opaque: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-            (opaque == K_OP).then_some((1, self.op_views))
+        fn opaque_clauses(&self, opaque: ItemKey) -> crate::inst::Clauses<'_> {
+            if self.op_unmade && opaque == K_OP {
+                return Ok(blaze_query::Answer::need(crate::inst::HeadNeed { item: K_OP }));
+            }
+            clauses_if(opaque == K_OP, 1, self.op_views)
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-            (trait_ == T_SUB).then_some((1, self.sub_views))
+        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+            clauses_if(trait_ == T_SUB, 1, self.sub_views)
         }
+        absent!(assoc_clauses, rpitit_target);
     }
 
     const P0_P0: &[Region] = &[Region::Param(0), Region::Param(0)];
@@ -2034,7 +2077,7 @@ fn opaque_ancestor_clause_elaborates_for_alias_subject() {
     let sub_col = RegionCol::lay(t.t.view(), self_out_is_target, &facts, P0, alloc()).unwrap();
     let op_views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&op_col), outlives: None }];
     let sub_views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&sub_col), outlives: None }];
-    let sel = OpSel { op_views: &op_views, sub_views: &sub_views };
+    let sel = OpSel { op_views: &op_views, sub_views: &sub_views, op_unmade: false };
 
     let p = params(1, &[]);
     let clauses = [ClauseIn::TraitOf { trait_ref: ty(p0_is_target, P0), binders: 0 }];
@@ -2048,6 +2091,18 @@ fn opaque_ancestor_clause_elaborates_for_alias_subject() {
     let types_bad = [arg(op_err, 1, 1)];
     let (res, _) = run(&cols, &sel, &Own::default(), 2, Callee::Fn(sig), GenericArgs { lifetimes: range(0, 1), types: &types_bad }, &[], arg(unit, 2, 0));
     assert!(matches!(res, Err(Refused::Unselected { .. })), "NEGATIVE CONTROL: `<Opaque as Base>::Err` has no `Target` bound: {res:?}");
+
+    // The same proof with the opaque's head not filed: its clauses are a NEED, passed up as
+    // `Refused::Unmade` naming the head (query-answers.md). Read as "no clause" (the old
+    // `Option`'s `None`; drop the second `?` of `opaque_clauses(op_key)??` in relate.rs
+    // `try_prove_from_opaque_clauses` and read the need as absent) it would be the control's
+    // `Unselected` above: a proof refused for a fact nobody looked up.
+    let unmade = OpSel { op_views: &op_views, sub_views: &sub_views, op_unmade: true };
+    let (res, _) = run(&cols, &unmade, &Own::default(), 2, Callee::Fn(sig), GenericArgs { lifetimes: range(0, 1), types: &types_ok }, &[], arg(unit, 2, 0));
+    assert!(
+        matches!(res, Err(Refused::Unmade(crate::inst::HeadNeed { item: K_OP }))),
+        "PLANTED: the opaque's head not made is a need for that head, never a missing clause: {res:?}"
+    );
 }
 
 /// Higher-ranked clause over `dyn for<'a> Tr<'a>` Skolemizes via canonical `dyn_placeholder(ord)`
@@ -2146,18 +2201,19 @@ fn opaque_supertrait_static_outlives_does_not_constrain_captures() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::Unanswered)
         }
-        fn opaque_clauses(&self, opaque: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-            (opaque == K_OP_STATIC).then_some((2, self.op_views))
+        fn opaque_clauses(&self, opaque: ItemKey) -> crate::inst::Clauses<'_> {
+            clauses_if(opaque == K_OP_STATIC, 2, self.op_views)
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-            if trait_ == T_SUB {
-                Some((0, self.sub_views))
+        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+            Ok(if trait_ == T_SUB {
+                blaze_query::Answer::have((0, self.sub_views))
             } else if trait_ == T_BASE {
-                Some((0, self.base_views))
+                blaze_query::Answer::have((0, self.base_views))
             } else {
-                None
-            }
+                blaze_query::Answer::absent()
+            })
         }
+        absent!(assoc_clauses, rpitit_target);
     }
 
     const P0_P1: &[Region] = &[Region::Param(0), Region::Param(1)];
@@ -2233,9 +2289,10 @@ fn higher_ranked_gat_projection_supertrait_clause_normalizes_cleanly() {
         fn select(&self, _: Ask) -> Selection<'_> {
             Selection::Not(NotSelected::GenericSelf(SelfHead::Alias))
         }
-        fn trait_clauses(&self, trait_: ItemKey) -> Option<(u32, &[ClauseView<'_>])> {
-            (trait_ == T_CONF).then_some((0, self.0))
+        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+            clauses_if(trait_ == T_CONF, 0, self.0)
         }
+        absent!(assoc_clauses, opaque_clauses, rpitit_target);
     }
     struct HrGatOwn<'a>(&'a [ClauseView<'a>]);
     impl Owner for HrGatOwn<'_> {
@@ -2416,6 +2473,7 @@ fn higher_ranked_impl_projection_propagates_bound_type_param() {
                 Ok(ImplWhere::NONE)
             }
         }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     let sel = WorldSel {
@@ -2527,6 +2585,7 @@ fn impl_header_walks_non_alias_arg_before_alias_arg() {
                 Selection::Not(NotSelected::Unanswered)
             }
         }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     let sel = StrictSel {
@@ -2604,6 +2663,7 @@ fn pointee_dyn_metadata_relates_dyn_object_lifetimes_soundly() {
         fn is_zero_slot_builtin_assoc(&self, trait_: ItemKey, name: Name) -> bool {
             trait_ == T_POINTEE && name == METADATA
         }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     let own = Own::default();
@@ -2704,6 +2764,7 @@ fn builtin_fn_trait_peels_mut_ref_closure_and_enforces_regions() {
     impl Selected for FnSel {
         fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
         fn is_fn_trait(&self, trait_: ItemKey) -> bool { trait_ == T_FN_MUT || trait_ == T_FN_ONCE }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
     struct ClosureOwn {
         sig_ty: PTy,
@@ -2853,9 +2914,10 @@ fn assoc_from_bound_does_not_shadow_reflexive_from_impl() {
                 Selection::Not(NotSelected::Unanswered)
             }
         }
-        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> Option<(u32, &[ClauseView<'_>])> {
-            (trait_ == T_SRC && name == ERROR).then_some((0, self.assoc_cv))
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+            clauses_if(trait_ == T_SRC && name == ERROR, 0, self.assoc_cv)
         }
+        absent!(trait_clauses, opaque_clauses, rpitit_target);
     }
 
     let from_head = ImplHead { imp: IMP_FROM_REFL, lifetimes: 0, types: 1, trait_ref: ty(from_refl_header, NONE) };
@@ -2989,6 +3051,7 @@ fn try_as_dyn_compatible_ties_object_lifetime_invariantly() {
         fn is_try_as_dyn_trait(&self, trait_: ItemKey) -> bool {
             trait_ == T_TRY_AS_DYN
         }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     // Positive 1: `fn trait_info_of<'a, T: TryAsDynCompatible<'a> + ?Sized>() -> ()`
@@ -3132,6 +3195,7 @@ fn impl_header_alias_enforces_assoc_impl_where_clauses() {
         fn impl_where(&self, imp: ItemKey) -> Result<crate::inst::ImplWhere<'_>, NotSelected> {
             if imp == IMP_ASCX { Ok(self.ascx_where) } else { Ok(crate::inst::ImplWhere::NONE) }
         }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
     let from_head = ImplHead { imp: IMP_FROM, lifetimes: 1, types: 1, trait_ref: ty(from_header, P00) };

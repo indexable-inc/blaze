@@ -58,7 +58,7 @@ impl LocalDir {
     }
 
     fn path(&self, digest: &ContentId, ext: &str) -> PathBuf {
-        self.dir.join(format!("{}.{ext}", hex(digest)))
+        self.dir.join(format!("{}.{ext}", blaze_format::hex::encode(&digest.0)))
     }
 
     /// Puts a segment's bytes and its statement in the directory, unchanged; the segment it is.
@@ -78,25 +78,6 @@ impl LocalDir {
     }
 }
 
-fn hex(id: &ContentId) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(64);
-    for byte in id.0 {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-fn unhex(text: &str) -> Option<ContentId> {
-    if text.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(ContentId(out))
-}
 
 impl Source for LocalDir {
     fn find(&mut self, namespace: Namespace, keys: &[RecordRef], found: &mut [Option<Located>]) -> Result<(), StoreError> {
@@ -113,7 +94,7 @@ impl Source for LocalDir {
         for entry in entries {
             let entry = entry.map_err(|e| os("readdir", "a local source's directory", &e))?;
             let name = entry.file_name();
-            if let Some(digest) = name.to_str().and_then(|it| it.strip_suffix(".seg")).and_then(unhex) {
+            if let Some(digest) = name.to_str().and_then(|it| it.strip_suffix(".seg")).and_then(|it| blaze_format::hex::decode::<32>(it).map(ContentId)) {
                 digests.push((digest, entry.metadata().map_err(|e| os("stat", "a local source's segment", &e))?.len()));
             }
         }
@@ -822,7 +803,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.commit_records_par(batches, records, now, par, &mut self.effects)?;
         self.run_with_par("committing", batches, records, par)?;
         if auto_folded {
-            let _ = self.core.take_sliced();
+            drop(self.core.take_sliced());
         }
         match self.core.take_committed() {
             Some(outcome) => outcome,
@@ -1295,9 +1276,10 @@ impl PidCheck for OsPidCheck {
 pub fn lower_this_thread() -> Result<(), StoreError> {
     #[cfg(target_vendor = "apple")]
     {
-        if let Ok((current, _)) = blaze_core::threads::qos::this_thread()
-            && !current.above(blaze_core::threads::qos::Qos::Utility)
-        {
+        // A class that cannot be read is an error, not "lower it anyway": that could raise a
+        // thread already below utility (background) to utility.
+        let (current, _) = blaze_core::threads::qos::this_thread().map_err(|e| StoreError::Os { call: e.call, what: "the calling thread's QoS class", errno: e.errno })?;
+        if !current.above(blaze_core::threads::qos::Qos::Utility) {
             return Ok(());
         }
         // SAFETY: one call about the calling thread, no memory passed.

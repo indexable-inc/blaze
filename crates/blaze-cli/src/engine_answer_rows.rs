@@ -1077,9 +1077,50 @@ pub(crate) struct StoreSink<'s, 'c, 'm, 'r, D: Driver, S: Sharing> {
 pub(crate) enum PublishError {
     Command(CliError),
     Cas(blaze_cas::plain::LentError),
-    ExpansionIndex { record: Key, index: Key, namespace: u64, tag: u16, bytes: usize },
+    /// A `CrateScope` record a page lists whose expansion records could not be read from it.
+    ScopeRecord { record: Key, why: ScopeRecordWhy },
     RowsIndex { segment: Key, index: Key },
     RowsReach { segment: Key, cap: usize },
+}
+
+/// Why a page's `CrateScope` record did not give the keys of its expansion records
+/// ([`StoreSink::index_rows_into`]).
+#[derive(Debug)]
+pub(crate) enum ScopeRecordWhy {
+    /// The store holds no record under the key the page lists.
+    Missing,
+    /// The record is a shape, not a whole record with a payload.
+    NotWhole,
+    /// The record is not a drive record.
+    Wire(blaze_drive::WireError),
+    /// Its payload is not a `CrateScope` payload of this form.
+    Sections(crate::names::sections::SectionsError),
+    /// Its expansions directory does not read.
+    Directory(blaze_scope::expansion_records::ExpansionRecordsError),
+}
+
+impl ScopeRecordWhy {
+    /// What it says in a page reach error (engine_answer.rs `reach_error`).
+    pub(crate) fn says(&self) -> &'static str {
+        match self {
+            Self::Missing => "a names record its page lists is not in the store",
+            Self::NotWhole => "a names record its page lists is a shape, not a whole record",
+            Self::Wire(_) => "a names record its page lists is not a drive record",
+            Self::Sections(_) => "a names record its page lists has no CrateScope payload of this form",
+            Self::Directory(_) => "a names record its page lists has an expansions directory that does not read",
+        }
+    }
+}
+
+impl fmt::Display for ScopeRecordWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing | Self::NotWhole => f.write_str(self.says()),
+            Self::Wire(why) => write!(f, "{}: {why}", self.says()),
+            Self::Sections(why) => write!(f, "{}: {why}", self.says()),
+            Self::Directory(why) => write!(f, "{}: {why}", self.says()),
+        }
+    }
 }
 
 impl fmt::Display for PublishError {
@@ -1087,11 +1128,33 @@ impl fmt::Display for PublishError {
         match self {
             Self::Command(why) => write!(f, "{why}"),
             Self::Cas(why) => write!(f, "answer publication: {why}"),
-            Self::ExpansionIndex { record, index, namespace, tag, bytes } => write!(f, "expansion index {index:?} of record {record:?} has namespace {namespace}, tag {tag} and {bytes} bytes"),
+            Self::ScopeRecord { record, why } => write!(f, "names record {record:?}: {why} (engine_answer_rows.rs `index_rows_into`)"),
             Self::RowsIndex { segment, index } => write!(f, "rows segment {segment:?} is missing its admitted local payload index {index:?}"),
             Self::RowsReach { segment, cap } => write!(f, "rows segment {segment:?} reaches more than {cap} record keys"),
         }
     }
+}
+
+/// The keys of the expansion records the `CrateScope` record `bytes` (under `record`) owns,
+/// pushed onto `out`: its expansions directory's record keys, one per call (repeats and all:
+/// an index sorts and dedups them). The same keys engine_store.rs `put_all` filed beside it
+/// (names.rs `encode_expansions_section`: `extras.records` are the directory's distinct
+/// records), read from the record itself, so they are a function of its bytes alone.
+fn expansion_keys_into<A: core::alloc::Allocator>(record: Key, bytes: &[u8], out: &mut Vec<blaze_cas::Key, A>) -> Result<(), PublishError> {
+    let refused = |why| PublishError::ScopeRecord { record, why };
+    let view = match blaze_drive::record::open(bytes) {
+        Ok(blaze_drive::record::Stored::Whole(view)) => view,
+        Ok(blaze_drive::record::Stored::Shape(_)) => return Err(refused(ScopeRecordWhy::NotWhole)),
+        Err(why) => return Err(refused(ScopeRecordWhy::Wire(why))),
+    };
+    let parts = crate::names::sections::sections(view.payload).map_err(|why| refused(ScopeRecordWhy::Sections(why)))?;
+    let directory = blaze_scope::expansion_records::Directory::open(parts.expansions).map_err(|why| refused(ScopeRecordWhy::Directory(why)))?;
+    out.reserve(directory.len());
+    for i in 0..directory.len() {
+        let entry = directory.entry_at(i).map_err(|why| refused(ScopeRecordWhy::Directory(why)))?;
+        out.push(blaze_cas::Key(entry.record));
+    }
+    Ok(())
 }
 
 impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
@@ -1105,8 +1168,7 @@ impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
         scopes: &[(Name, Key)],
         cas_buf: &mut Vec<blaze_cas::Key, A>,
     ) -> Result<blaze_cas::Key, PublishError> {
-        use blaze_cas::plain::{INDEX_KEYS_MOST, beside_key};
-        use blaze_keyed::kind::ReservedTag;
+        use blaze_cas::plain::INDEX_KEYS_MOST;
 
         // Fast path for a single-key page with no CrateScope expansions (e.g. a readers-only page):
         // skip buffer copy/sort/dedup and file the 32-byte beside index directly.
@@ -1115,32 +1177,34 @@ impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
         }
         // CAS reach follows one index level. Include each expansion's key and its owner's
         // side index so a later carried names row can be indexed again after compaction.
+        //
+        // The index is filed under the page's key alone (blaze-cas `beside_key`), so what it holds must
+        // be a function of the page (rule 21). The expansion keys are therefore read from each
+        // names record's own expansions directory (a function of the record's bytes, which its
+        // key covers), never from whether the index beside it happens to be held right now: a
+        // names record carried while that index was swept, or written by a command that filed
+        // none, once made this page's index without them, and the next command that held the
+        // index made it with them, under the same key (the store's two-values stop, rule 21).
+        // The index beside the names record is filed again from the same keys: equal bytes to
+        // `put_all`'s, so a put of what is held is no new value. Use `with_bytes` rather than
+        // `get` so the record read never pins the shared arena across commit.
         cas_buf.clear();
         cas_buf.reserve(records.len());
         cas_buf.extend(records.iter().map(|key| blaze_cas::Key(key.0)));
         for &(_, record) in scopes {
-            let index = beside_key(blaze_cas::Key(record.0));
-            // put_all creates this optional local index only for a nonempty expansion set.
-            // Use `with_bytes` rather than `get` so uncommitted expansion indexes never pin the
-            // shared arena across commit.
-            let checked = self
+            let owned_from = cas_buf.len();
+            let read = self
                 .lent
-                .with_bytes(&index, |tag, namespace, bytes| {
-                    if namespace != blaze_cas::plain::Namespace::LOCAL || !ReservedTag::Index.is(tag) || bytes.len() % 32 != 0 || bytes.len() / 32 > INDEX_KEYS_MOST {
-                        return Err(PublishError::ExpansionIndex { record, index: Key(index.0), namespace: namespace.0, tag: tag.0, bytes: bytes.len() });
-                    }
-                    cas_buf.reserve(1 + bytes.len() / 32);
-                    cas_buf.push(index);
-                    for chunk in bytes.chunks_exact(32) {
-                        if let Ok(raw) = <[u8; 32]>::try_from(chunk) {
-                            cas_buf.push(blaze_cas::Key(ContentId(raw)));
-                        }
-                    }
-                    Ok(())
-                })
+                .with_bytes(&blaze_cas::Key(record.0), |_, _, bytes| expansion_keys_into(record, bytes, cas_buf))
                 .map_err(PublishError::Cas)?;
-            if let Some(res) = checked {
-                res?;
+            match read {
+                Some(read) => read?,
+                None => return Err(PublishError::ScopeRecord { record, why: ScopeRecordWhy::Missing }),
+            }
+            // `put_all` files an index beside a names record only for a nonempty expansion set.
+            if cas_buf.len() > owned_from {
+                let index = self.lent.index_beside(blaze_cas::Key(record.0), &cas_buf[owned_from..]).map_err(PublishError::Cas)?;
+                cas_buf.push(index);
             }
         }
         cas_buf.sort_unstable();

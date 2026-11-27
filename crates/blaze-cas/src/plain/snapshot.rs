@@ -95,6 +95,8 @@ const _: () = assert!(SNAPSHOT_SEGMENTS_MOST >= 1024, "no store the old cap admi
 
 /// Why a snapshot could not be taken or read, by name (rule 19).
 #[derive(Clone, Debug)]
+// An error of this type is propagated, matched by variant, or given to bstd::error::ignored (errors-must-be-handled.md).
+#[blaze::must_handle]
 pub enum SnapshotError {
     /// The store's owner refused while making the store whole for the snapshot (`doing`).
     Lent { doing: &'static str, why: LentError },
