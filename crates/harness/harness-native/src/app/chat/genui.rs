@@ -128,7 +128,7 @@ struct Budget<'a, 'm> {
     ids: std::collections::BTreeMap<String, surface::Ref>,
     shaders: Vec<u64>,
     /// This chat's cells, by tool call (its transcript's `details`), for a CellRef; None outside a transcript.
-    cells: Option<&'a std::collections::HashMap<String, Detail>>,
+    cells: Option<&'a super::wire::Details>,
     /// The tree is a cell's view shown in another's CellRef: a CellRef in it shows only a note.
     nested: bool,
 }
@@ -171,7 +171,7 @@ pub(super) fn fill_in(
     row: View<'_>,
     ui: &Value,
     cell: &str,
-    cells: Option<&std::collections::HashMap<String, Detail>>,
+    cells: Option<&super::wire::Details>,
     live: Option<&core::cell::RefCell<Live>>,
     playing: bool,
     measure: &mut Measure<'_>,
@@ -622,16 +622,20 @@ mod tests {
             {"type": "CellRef", "props": {"task": "t2", "call": "c2"}, "children": []}
         ]);
         let printed: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
-        let mut cells = std::collections::HashMap::new();
-        cells.insert("c1".to_owned(), Detail {
-            cell: "other.1".to_owned(),
-            status: "running".to_owned(),
-            ui: std::sync::Arc::new(serde_json::json!({"type": "Column", "props": {}, "children": [
-                {"type": "File", "props": {"name": "inner.txt", "onClick": "h9"}, "children": []},
-                {"type": "CellRef", "props": {"task": "t1", "call": "c1"}, "children": []}]})),
-            ..Default::default()
+        use blaze_own::DefaultIn as _;
+        let a = super::wire::test_al();
+        let s = |t: &str| super::wire::Str::from_str_in(t, a);
+        let mut cells = super::wire::Details::new_in(a);
+        let inner = serde_json::json!({"type": "Column", "props": {}, "children": [
+            {"type": "File", "props": {"name": "inner.txt", "onClick": "h9"}, "children": []},
+            {"type": "CellRef", "props": {"task": "t1", "call": "c1"}, "children": []}]});
+        cells.insert(s("c1"), super::wire::Detail {
+            cell: s("other.1"),
+            status: s("running"),
+            ui: blaze_own::Arc::new_in(crate::proto::from_json(&inner, a), a),
+            ..super::wire::Detail::default_in(a)
         });
-        cells.insert("c2".to_owned(), Detail { cell: "other.2".to_owned(), status: "error".to_owned(), logs: printed.join("\n"), ..Default::default() });
+        cells.insert(s("c2"), super::wire::Detail { cell: s("other.2"), status: s("error"), logs: s(&printed.join("\n")), ..super::wire::Detail::default_in(a) });
         let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
         let held = super::memo();

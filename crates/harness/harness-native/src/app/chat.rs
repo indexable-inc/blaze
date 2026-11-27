@@ -20,8 +20,8 @@ use harness_native_render::markdown;
 use harness_native_ui_input_api::Tooltip;
 use harness_native_ui_look_api::TextStyle;
 use harness_native_ui_text_api::{MarkdownText, Text};
-use model::chat::group::{self, Act, Grouped, Piece};
-use wire::{Detail, Item, Transcript};
+use model::chat::group::{self, Act};
+use wire::{Detail, Grouped, Item, Piece, Transcript};
 use blaze_own::Alloc;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -77,6 +77,13 @@ pub(in crate::app) mod wire {
     pub type Detail = harness_native_model::chat::Detail<Al>;
     pub type Effect = harness_native_model::chat::Effect<Al>;
     pub type Fed = harness_native_model::chat::Fed<Al>;
+    /// A transcript's cells by tool call ([`Transcript::details`]).
+    pub type Details = blaze_own::BTreeMap<Str, Detail, Al>;
+    pub type Call = harness_native_model::chat::group::Call<Al>;
+    pub type Run = harness_native_model::chat::group::Run<Al>;
+    pub type Piece = harness_native_model::chat::group::Piece<Al>;
+    pub type Grouped = harness_native_model::chat::group::Grouped<Al>;
+    pub use crate::proto::Value;
 
     pub type Event = harness_proto::event::Event<Al>;
     pub type Body = harness_proto::event::Body<Al>;
@@ -641,7 +648,7 @@ impl ChatState {
         for item in &t.items {
             let Item::Text { block, text, done } = item else { continue };
             let have = settled_len(text, *done, forms);
-            self.stream.insert(block.clone(), Stream { paced: Paced::at(have), live: false }); // alloc: one entry per text block, kept with the pane
+            self.stream.insert(block.as_str().to_owned(), Stream { paced: Paced::at(have), live: false }); // alloc: one entry per text block, kept with the pane
         }
         self.cut.clear();
         self.row_born.clear();
@@ -1038,13 +1045,24 @@ fn item(t: &str) -> Option<(String, &str)> {
 }
 
 /// Pretty JSON of a tool's input, its main string fields shown as they read (a command or code with real newlines).
-fn tool_input(v: &serde_json::Value) -> String {
-    match v.as_object() {
-        Some(o) if o.len() == 1 && o.values().all(serde_json::Value::is_string) => {
-            o.values().next().and_then(|s| s.as_str()).unwrap_or("").to_owned()
-        }
-        _ => serde_json::to_string_pretty(v).unwrap_or_default(),
+fn tool_input(v: &wire::Value, al: wire::Al) -> String {
+    if let Some(o) = v.as_map()
+        && o.len() == 1
+        && let Some((_, wire::Value::Text(s))) = o.iter().next()
+    {
+        return s.as_str().to_owned();
     }
+    match blaze_json::to_string_in(v, blaze_json::WriteOptions::PRETTY, al) {
+        Ok(s) => s.as_str().to_owned(),
+        // A value JSON cannot hold (a float that is not finite) is said, not shown blank.
+        Err(e) => format!("(an input JSON cannot show: {})", blaze_text::Shown(&e)),
+    }
+}
+
+/// A tool call's main argument ([`harness_native_model::chat::main_arg`]: its command, path or query), as a std
+/// `String` for the rows still on std.
+fn main_arg(input: &wire::Value, al: wire::Al) -> String {
+    model::chat::main_arg(input, al).as_str().to_owned()
 }
 
 /// The key in a chat's `open` set that shows card `block`'s code.
@@ -1092,16 +1110,34 @@ fn head_lines(s: &str, n: usize) -> String {
     format!("{}\n\u{2026} {} more lines", lines[..n].join("\n"), lines.len() - n)
 }
 
+/// Text field `k` of map `v`; empty when it is missing or not text.
+fn field<'v>(v: &'v wire::Value, k: &str) -> &'v str {
+    v.get(k).and_then(wire::Value::as_str).unwrap_or("")
+}
+
+/// harness-chat's plain sentence for `s` ([`group::plain`]), as a std `String` for the rows still on std.
+fn plain(s: &str, al: wire::Al) -> String {
+    group::plain(s, al).as_str().to_owned()
+}
+
+/// A transcript value as serde_json, for the rows still drawn from it (a cell's view in genui, a grid, a step's opened
+/// value). JANK, SAID IN CAPS AS THE RULES ASK: A DRAWN CELL'S VIEW IS COPIED INTO SERDE_JSON EACH TIME ITS ROWS ARE
+/// MADE. IT GOES WHEN GENUI, THE GRID AND steps.rs's VALUE ROWS READ blaze-data's `Value` (the genui move waiting on
+/// W1/W5's value types).
+fn json_of(v: &wire::Value) -> Arc<Value> {
+    Arc::new(crate::proto::to_json(v))
+}
+
 /// Whether a shown value (or a genui tree) has nothing to draw: null, a grid with no rows, blank text or error, an
 /// empty list of views.
-fn empty_value(v: &Value) -> bool {
-    let blank = |k: &str| v[k].as_str().is_none_or(|s| s.trim().is_empty());
+fn empty_value(v: &wire::Value) -> bool {
+    let blank = |k: &str| field(v, k).trim().is_empty();
     match v {
-        Value::Null => true,
-        Value::Array(a) => a.iter().all(empty_value),
-        Value::Object(_) if v.get("type").is_some() => false, // a genui element
-        _ => match v["t"].as_str().unwrap_or("") {
-            "table" | "record" | "list" => v["rows"].as_array().is_none_or(Vec::is_empty),
+        wire::Value::Null => true,
+        wire::Value::List(a) => a.iter().all(empty_value),
+        wire::Value::Map(o) if o.contains_key("type") => false, // a genui element
+        _ => match field(v, "t") {
+            "table" | "record" | "list" => v.get("rows").and_then(wire::Value::as_list).is_none_or(<[wire::Value]>::is_empty),
             "text" => blank("v"),
             "error" => blank("stack") && blank("message"),
             "scalar" => false,
@@ -1116,14 +1152,14 @@ fn empty_value(v: &Value) -> bool {
 /// A harness REPL cell standing alone (not in a run): its one line ([`steps::call_line`]), and opened, its outputs
 /// ([`steps::outs`]). A cell that drew (and did not fail) is its view alone, no line over it: the view is the message,
 /// and its code shows under it from the view's hover-only code button.
-fn cell_rows(block: &str, d: &Detail, call: Option<&group::Call>, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
+fn cell_rows(block: &str, d: &Detail, call: Option<&wire::Call>, fold: &HashMap<String, bool>, out: &mut Vec<Row>) {
     let failed = call.is_some_and(|c| c.failed);
     let code = fold.get(&code_key(block)).copied().unwrap_or(false);
     let draws = !empty_value(&d.ui);
     if draws && !failed {
-        out.push(Row::Ui { v: d.ui.clone(), cell: d.cell.clone(), block: block.to_owned(), code });
+        out.push(Row::Ui { v: json_of(&d.ui), cell: d.cell.as_str().to_owned(), block: block.to_owned(), code });
         if code {
-            out.push(Row::Code { lang: "ts".into(), text: d.code.clone() });
+            out.push(Row::Code { lang: "ts".into(), text: d.code.as_str().to_owned() });
         }
         return;
     }
@@ -1132,7 +1168,7 @@ fn cell_rows(block: &str, d: &Detail, call: Option<&group::Call>, fold: &HashMap
         out.push(Row::Steps(steps::call_line(block, c, d, open)));
     }
     if draws {
-        out.push(Row::Ui { v: d.ui.clone(), cell: d.cell.clone(), block: block.to_owned(), code: false });
+        out.push(Row::Ui { v: json_of(&d.ui), cell: d.cell.as_str().to_owned(), block: block.to_owned(), code: false });
     }
     if open {
         steps::outs(block, d, fold, out);
@@ -1150,25 +1186,25 @@ fn item_rows(t: &Transcript, n: usize, shows: Shows<'_>, out: &mut Vec<(String, 
         Item::User { text, images } => {
             let words = !text.trim().is_empty();
             if !images.is_empty() {
-                part.push(Row::Pictures(images.clone(), !words));
+                part.push(Row::Pictures(images.iter().map(|i| i.as_str().to_owned()).collect(), !words));
             }
             if words || images.is_empty() {
-                part.push(Row::User(text.clone(), !images.is_empty(), None));
+                part.push(Row::User(text.as_str().to_owned(), !images.is_empty(), None));
             }
         }
-        Item::Text { block, text, done } => match shows.cut.get(block) {
+        Item::Text { block, text, done } => match shows.cut.get(block.as_str()) {
             Some(&k) => blocks(&text[..k.min(text.len())], true, &mut part, shows.fx),
             None => blocks(text, !done, &mut part, shows.fx),
         },
         Item::Thinking { block, text, done } => {
             if !text.trim().is_empty() || !done {
-                let open = fold.get(block).copied().unwrap_or(false);
-                part.push(Row::Thinking { block: block.clone(), open, text: text.clone(), live: !done });
+                let open = fold.get(block.as_str()).copied().unwrap_or(false);
+                part.push(Row::Thinking { block: block.as_str().to_owned(), open, text: text.as_str().to_owned(), live: !done });
             }
         }
         Item::Tool { block, name, input, partial, result, done } => {
             if let Some(d) = t.details.get(block) {
-                cell_rows(block, d, group::call(t, n).as_ref(), fold, &mut part);
+                cell_rows(block, d, group::call(t, n, t.allocator()).as_ref(), fold, &mut part);
             } else {
                 let failed = result.as_ref().is_some_and(|r| r.error);
                 // A failure is a small mark in its detail (src/app/chat.rs fill_row), never its words in red.
@@ -1178,21 +1214,21 @@ fn item_rows(t: &Transcript, n: usize, shows: Shows<'_>, out: &mut Vec<(String, 
                     None if *done && !t.busy => Some("no_result"),
                     None => Some("running"),
                 };
-                let input_text = if *done { tool_input(input) } else { partial.clone() };
+                let input_text = if *done { tool_input(input, t.allocator()) } else { partial.as_str().to_owned() };
                 part.push(Row::Tool {
-                    block: block.clone(),
-                    name: name.clone(),
-                    arg: model::chat::main_arg(input),
+                    block: block.as_str().to_owned(),
+                    name: name.as_str().to_owned(),
+                    arg: main_arg(input, t.allocator()),
                     state,
                     shown: Shown::of(fold, block),
                     failed,
                     input: input_text,
-                    result: result.as_ref().map(|r| r.text.clone()).unwrap_or_default(),
+                    result: result.as_ref().map(|r| r.text.as_str().to_owned()).unwrap_or_default(),
                 });
             }
         }
-        Item::Note { text } => part.push(Row::Note(text.clone())),
-        Item::Error { text } => part.push(Row::Error(text.clone())),
+        Item::Note { text } => part.push(Row::Note(text.as_str().to_owned())),
+        Item::Error { text } => part.push(Row::Error(text.as_str().to_owned())),
         // A turn ends quietly: no time or cost under it (an interruption shows as its own note).
         Item::TurnEnd { .. } => {}
     }
@@ -1209,7 +1245,7 @@ fn item_rows(t: &Transcript, n: usize, shows: Shows<'_>, out: &mut Vec<(String, 
 /// every step (native.json `chat_steps: "all"`, [`Shows::all`]).
 fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet<String>) {
     let fold = shows.fold;
-    let g = Grouped::of(t);
+    let g = Grouped::of(t, t.allocator());
     let mut out = Vec::new();
     let mut nested = HashSet::new();
     let is_user = |p: &Piece| matches!(p, Piece::Item(n) if matches!(t.items[*n], Item::User { .. }) && !t.is_queued(*n));
@@ -1256,13 +1292,13 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
         }
         let key = format!("turn:{u}");
         let open = fold.get(&key).copied().unwrap_or(false);
-        let calls: Vec<group::Call> = rest
+        let calls: Vec<wire::Call> = rest
             .iter()
             .flat_map(|p| match p {
-                Piece::Item(n) => vec![*n],
-                Piece::Run(r) => r.items.clone(),
+                Piece::Item(n) => core::slice::from_ref(n),
+                Piece::Run(r) => r.items.as_slice(),
             })
-            .filter_map(|n| group::call(t, n))
+            .filter_map(|&n| group::call(t, n, t.allocator()))
             .collect();
         let live = ended.is_none() && t.busy;
         // A finished turn's line stays folded away: its steps button on the message's row (hover-only) shows it, and
@@ -1296,16 +1332,16 @@ fn rows_nested(t: &Transcript, shows: Shows<'_>) -> (Vec<(String, Row)>, HashSet
         // pane (opened, each step says its own). One line a view, at the address the turn left it.
         if !open {
             let mut pages: Vec<(u64, String, String)> = Vec::new(); // alloc: a turn's pages, a handful
-            for n in rest.iter().flat_map(|p| match p {
-                Piece::Item(n) => vec![*n],
-                Piece::Run(r) => r.items.clone(),
+            for &n in rest.iter().flat_map(|p| match p {
+                Piece::Item(n) => core::slice::from_ref(n),
+                Piece::Run(r) => r.items.as_slice(),
             }) {
                 let Item::Tool { block, .. } = &t.items[n] else { continue };
                 let Some(d) = t.details.get(block) else { continue };
                 for e in &d.effects {
                     if let Some(view) = steps::pane_view(&e.value) {
                         pages.retain(|(v, _, _)| *v != view);
-                        let said = |k: &str| e.value[k].as_str().unwrap_or("").to_owned();
+                        let said = |k: &str| field(&e.value, k).to_owned();
                         pages.push((view, said("url"), said("title")));
                     }
                 }
@@ -1330,7 +1366,7 @@ fn piece_rows(t: &Transcript, piece: &Piece, shows: Shows<'_>, headless: bool, o
     match piece {
         Piece::Item(n) => item_rows(t, *n, shows, out),
         Piece::Run(run) => {
-            let key = run.key();
+            let key = run.key(t.allocator()).as_str().to_owned();
             if !headless {
                 let open = fold.get(&key).copied().unwrap_or(false);
                 out.push((key.clone(), Row::Steps(steps::run_line(&key, run, t, open))));
@@ -1799,7 +1835,17 @@ impl App {
             return;
         }
         self.chat.borrow_mut().entry(sid).or_insert_with(|| ChatState::new(self.alloc)).started = Some((model.map(str::to_owned), effort.map(str::to_owned)));
-        self.chats.borrow_mut().entry(sid).or_default().start_on(model, effort);
+        let al = self.wire_alloc();
+        self.chats.borrow_mut().entry(sid).or_insert_with(|| Transcript::new_in(al)).start_on(model, effort);
+    }
+
+    /// Feed a shot's recorded chat `sid` (`bytes`, the fixture's frames) to its transcript in `chats`. A frame in it that is
+    /// no event of this schema, or a header it refuses, is the fixture's bug: the shot stops and names it, never draws the
+    /// chat with it left out.
+    fn feed_shot(&self, chats: &mut std::collections::HashMap<u64, Transcript>, sid: u64, bytes: &[u8]) {
+        let al = self.wire_alloc();
+        let fed = chats.entry(sid).or_insert_with(|| Transcript::new_in(al)).feed(bytes);
+        assert!(fed.is_clean(), "shot fixture chat {sid}: {}", blaze_text::Shown(&fed));
     }
 
     /// Fill a chat pane from its session's transcript: attach for its events, its rows in view, its input and status.
@@ -1839,11 +1885,12 @@ impl App {
                 let mut chats = self.chats.borrow_mut();
                 chats.remove(&sid);
                 if let Some((m, e)) = &st.started {
-                    chats.entry(sid).or_default().start_on(m.as_deref(), e.as_deref());
+                    let al = self.wire_alloc();
+                    chats.entry(sid).or_insert_with(|| Transcript::new_in(al)).start_on(m.as_deref(), e.as_deref());
                 }
                 // A shot's recorded chat stands in for the daemon's stream.
                 match self.shot_feed.get(&sid) {
-                    Some(bytes) => chats.entry(sid).or_default().feed(bytes),
+                    Some(bytes) => self.feed_shot(&mut chats, sid, bytes),
                     None => {
                         drop(chats);
                         self.link.attach(sid, 80, 24, true);
@@ -1863,7 +1910,7 @@ impl App {
         }
         self.watch_chats();
         let chats = self.chats.borrow();
-        let empty = Transcript::default();
+        let empty = Transcript::new_in(self.wire_alloc());
         let t = chats.get(&sid).unwrap_or(&empty);
         let (rows, nested) = rows_nested(t, Shows::of(st, self.steps_all, self.inline_cx()));
         // The pictures shown (a sent message's, the draft's): each one's size read once.
@@ -1883,7 +1930,7 @@ impl App {
         for (key, _) in &rows {
             let item = key.strip_prefix('i').and_then(|k| k.split_once('.')).and_then(|(n, _)| n.parse::<usize>().ok());
             let live = item.and_then(|n| t.items.get(n)).is_some_and(|it| {
-                matches!(it, Item::Text { block, .. } if st.stream.get(block).is_some_and(|s| s.live))
+                matches!(it, Item::Text { block, .. } if st.stream.get(block.as_str()).is_some_and(|s| s.live))
             });
             if live {
                 let born = match st.row_born.get(key) {
@@ -2239,7 +2286,7 @@ impl App {
                 continue;
             }
             match self.shot_feed.get(&sid) {
-                Some(bytes) => self.chats.borrow_mut().entry(sid).or_default().feed(bytes),
+                Some(bytes) => self.feed_shot(&mut self.chats.borrow_mut(), sid, bytes),
                 None => self.link.attach(sid, 80, 24, true),
             }
         }
@@ -2478,10 +2525,11 @@ impl App {
         let mut behind = false;
         for item in &t.items {
             let Item::Text { block, text, done } = item else { continue };
+            let block = block.as_str();
             let have = settled_len(text, *done, &self.forms);
             if !st.stream.contains_key(block) {
                 let s = Stream { paced: Paced::at(if replay { have } else { 0 }), live: !replay };
-                st.stream.insert(block.clone(), s); // alloc: one entry per text block, kept with the pane
+                st.stream.insert(block.to_owned(), s); // alloc: one entry per text block, kept with the pane
             }
             let Some(s) = st.stream.get_mut(block) else { continue };
             let mut k = s.paced.step(have, pace, dt);
@@ -2494,7 +2542,7 @@ impl App {
             } else if let Some(c) = st.cut.get_mut(block) {
                 *c = k;
             } else {
-                st.cut.insert(block.clone(), k); // alloc: one key per block still streaming
+                st.cut.insert(block.to_owned(), k); // alloc: one key per block still streaming
             }
         }
         behind
@@ -3008,7 +3056,7 @@ impl App {
         let Some(st) = states.get(&sid) else { return Some(None) };
         if let Some((a, b)) = st.sel.filter(|(a, b)| a != b) {
             let chats = self.chats.borrow();
-            let empty = Transcript::default();
+            let empty = Transcript::new_in(self.wire_alloc());
             let rows = rows(chats.get(&sid).unwrap_or(&empty), Shows::of(st, self.steps_all, self.inline_cx()));
             let text = transcript_text(&rows, a.min(b), a.max(b), self.inline_cx());
             return Some((!text.is_empty()).then_some((text, Copied::Transcript)));
@@ -3019,7 +3067,7 @@ impl App {
         }
         // A table row: the one under the pointer, else the first one opened, as a markdown table of its header and it.
         let chats = self.chats.borrow();
-        let empty = Transcript::default();
+        let empty = Transcript::new_in(self.wire_alloc());
         let rows = rows(chats.get(&sid).unwrap_or(&empty), Shows::of(st, self.steps_all, self.inline_cx()));
         let at = |key: &str, r: usize| {
             let t = rows.iter().find(|(k, _)| k == key).and_then(|(_, row)| row_table(row))?;
@@ -3408,7 +3456,7 @@ impl App {
     /// Session `sid`'s transcript as rows.
     fn chat_rows(&self, sid: u64) -> Vec<(String, Row)> {
         let chats = self.chats.borrow();
-        let empty = Transcript::default();
+        let empty = Transcript::new_in(self.wire_alloc());
         let states = self.chat.borrow();
         let none = ChatState::new(self.alloc);
         rows(chats.get(&sid).unwrap_or(&empty), Shows::of(states.get(&sid).unwrap_or(&none), self.steps_all, self.inline_cx()))
@@ -3465,7 +3513,7 @@ struct RowCtx<'k> {
     /// Its agent is at work: a cell's UI new to the transcript plays (genui's `playing`).
     playing: bool,
     /// The transcript's cells by tool call, for a cell's UI that shows another (a CellRef).
-    cells: Option<&'k HashMap<String, Detail>>,
+    cells: Option<&'k wire::Details>,
     /// The formulas typeset so far ([`App::formulas`]), for its inline markdown and displayed formulas.
     fx: InlineCx<'k>,
 }
@@ -3610,7 +3658,7 @@ fn clip_lines(s: &str, lines: usize, chars: usize) -> String {
 
 /// A step's words as a chip says them: a command by what it runs (`blaze check`), anything else by its own words while
 /// it runs (`Reading chat.rs`), without the ellipsis (its time follows).
-pub(super) fn step_words(e: &model::chat::Effect) -> String {
+pub(super) fn step_words(e: &wire::Effect) -> String {
     let cmd = super::short_cmd(&e.target);
     if e.kind == "exec" && !cmd.is_empty() {
         return cmd;
@@ -3642,7 +3690,7 @@ fn turn_chip(t: &Transcript, now: u64, home: &str) -> Chip {
                         None => words = "Running code".to_owned(),
                     },
                     None => {
-                        let arg = model::chat::main_arg(input);
+                        let arg = main_arg(input, t.allocator());
                         let bash = ["bash", "shell", "exec", "command"].iter().any(|k| name.to_ascii_lowercase().contains(k));
                         words = match (bash, arg.is_empty()) {
                             (true, false) => super::short_cmd(&arg),
@@ -3741,7 +3789,7 @@ fn turn_steps(t: &Transcript, since: usize, home: &str) -> Vec<PopLine> {
                 "running" => step_words(e),
                 "error" => steps::tried(doing, &e.done),
                 _ if e.done.is_empty() => step_words(e),
-                _ => e.done.clone(),
+                _ => e.done.as_str().to_owned(),
             };
             all.push(PopLine::Step(kind, StepWords::of(&words, &e.target, e.kind == "exec" || e.kind == "build", home)));
         }
@@ -3812,8 +3860,8 @@ fn turn_chip_words(t: &Transcript) -> Option<String> {
         Item::Tool { block, input, name, result: None, .. } => Some(match t.details.get(block).and_then(|d| d.effects.iter().rev().find(|e| e.status == "running")) {
             Some(e) => step_words(e),
             None => {
-                let arg = model::chat::main_arg(input);
-                if arg.is_empty() { name.clone() } else { arg }
+                let arg = main_arg(input, t.allocator());
+                if arg.is_empty() { name.as_str().to_owned() } else { arg }
             }
         }),
         Item::Thinking { done: false, .. } => Some("Thinking".to_owned()),
@@ -4297,6 +4345,17 @@ impl App {
 mod tests {
     use super::*;
 
+    /// A transcript of the events of before schema 1 `lines` (JSON, as a log held them), in the test heap.
+    fn transcript_of(lines: &[Value]) -> Transcript {
+        let a = wire::test_al();
+        let mut t = Transcript::new_in(a);
+        for l in lines {
+            let e = wire::Event::from_json(&crate::proto::from_json(l, a), a);
+            t.apply(&e.unwrap_or_else(|| panic!("no event: {l}")));
+        }
+        t
+    }
+
     /// What of a block still streaming may show: whole words, never a bold run or code span still open, never a line that
     /// so far only opens a list item, a heading or a fence; all of it once done.
     /// An aside is left by taking the spaces it starts with: what follows stays, the caret keeps its place in it, and a
@@ -4315,7 +4374,10 @@ mod tests {
     /// A page a step opened is the browser pane's to show: its shown value draws nothing in the transcript.
     #[test]
     fn a_page_draws_nothing_in_the_transcript() {
-        assert!(empty_value(&serde_json::json!({"t": "browser", "view": "4", "url": "https://x", "title": "", "pane": true})));
+        let page = serde_json::json!({"t": "browser", "view": "4", "url": "https://x", "title": "", "pane": true});
+        let page = crate::proto::from_json(&page, wire::test_al());
+        assert!(empty_value(&page));
+        assert_eq!(steps::pane_view(&page), Some(4), "the browser pane's to show");
     }
 
     #[test]
@@ -4369,10 +4431,7 @@ mod tests {
             "value": {"t": "text", "v": ""}}), Value::Null, view));
         lines.push(serde_json::json!({"ev": "block", "block": "m", "kind": "text", "text": "Done."}));
         lines.push(serde_json::json!({"ev": "turn_end", "ok": true, "stop": "end_turn"}));
-        let mut t = Transcript::default();
-        for l in &lines {
-            t.apply(&harness_proto::event::Event::from_json(l).unwrap());
-        }
+        let t = transcript_of(&lines);
         let (fold, cut) = (HashMap::new(), HashMap::new());
         let (rows, nested) = rows_nested(&t, Shows { fold: &fold, cut: &cut, all: true, fx: memo().cx() });
         let kinds: Vec<(&str, &str)> = rows.iter().map(|(k, r)| (k.as_str(), r.prefab())).collect();
@@ -4429,10 +4488,7 @@ mod tests {
             serde_json::json!({"ev": "user", "text": "and then land it", "ts": 5_000}),
             serde_json::json!({"ev": "busy", "busy": true, "ts": 5_000}),
         ];
-        let mut t = Transcript::default();
-        for l in &lines {
-            t.apply(&harness_proto::event::Event::from_json(l).unwrap());
-        }
+        let t = transcript_of(&lines);
         let home = "/home/t";
         let c = turn_chip(&t, 4_000 + 360_000, home);
         assert_eq!((c.words.as_str(), c.took.as_str()), ("blaze check", "6 min"));
@@ -4446,7 +4502,7 @@ mod tests {
         let failed = StepWords::of("Couldn't run git -C /x fetch", "git -C /x fetch", true, home);
         assert_eq!((failed.verb.as_str(), failed.what.as_str()), ("Couldn't run", "git -C /x fetch"));
         // The message sent meanwhile waits over the composer, not in the transcript, until Claude takes it.
-        assert_eq!(t.queued, vec![2]);
+        assert_eq!(t.queued.as_slice(), [2]);
         let (fold, cut) = (HashMap::new(), HashMap::new());
         let shown = rows(&t, Shows { fold: &fold, cut: &cut, all: false, fx: memo().cx() });
         assert!(!shown.iter().any(|(_, r)| matches!(r, Row::User(s, ..) if s == "and then land it")));
