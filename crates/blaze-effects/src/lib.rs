@@ -14,6 +14,8 @@
 //! - [`check`]: a summary judged at its root (its parameters' types decide whether memory
 //!   reached through them is held exclusively), against a declared row or a bound, and a
 //!   closure argument against the row its parameter demands; each refusal with its chain.
+//! - [`marks`]: an item's `blaze::` effect attributes read to the row its head keeps
+//!   ([`marks::ItemRow`], two bytes of the head record), a wrong form an error, never unmarked.
 //!
 //! `state` is decided by one primitive, not by type names: a pointer made mutable from a shared
 //! one (`*const T as *mut T`, a transmute to `&mut`), which is the only way any `Cell`,
@@ -35,6 +37,7 @@ extern crate std;
 
 pub mod check;
 pub mod facts;
+pub mod marks;
 pub mod scan;
 pub mod solve;
 
@@ -46,5 +49,6 @@ pub use check::{
     ArgViolation, Declared, Judged, Step, Violation, chain, check_bound_args, check_declared, judge,
 };
 pub use facts::{Answer, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen};
+pub use marks::{Args, ItemRow, MarkError, MarksReader};
 pub use scan::{BoundArg, Call, Cause, Op, Region, Root, Scan, ScanError, Sub, Via, Witness, scan};
 pub use solve::{Known, SolveError, Solver, Source, Summary};
