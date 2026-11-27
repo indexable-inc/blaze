@@ -12,8 +12,11 @@
 //!   [`LeftPackage`]: a finding at the call, a warning, never an error). A member's proc
 //!   macro's read is the same (resolve.rs `Host::run_proc_macro`, from its read list:
 //!   [`SeenRoot::left_package`], the path made by [`served_tree`]);
-//! - a DEPENDENCY (it sees `/package`) reads only inside its own package, as does a crate whose
-//!   environment is not known;
+//! - a GIT DEPENDENCY (it sees `/repo/<dir>`, D230) may read any file of its fetched
+//!   repository, as Cargo's checkout gives it (`SourceOrigin::GitCheckout`); one outside its
+//!   own package is reported as a member's is;
+//! - a registry DEPENDENCY (it sees `/package`) reads only inside its own package, as does a
+//!   crate whose environment is not known;
 //! - a path leaving that bound, or absolute and not under the root the crate sees for its own
 //!   package (`concat!(env!("CARGO_MANIFEST_DIR"), "/x")`, D96 (4)), is `None`: the host
 //!   answers `Included::Outside` and the expansion refuses it by its path and the rule

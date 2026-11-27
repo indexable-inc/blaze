@@ -113,7 +113,7 @@ pub const ROW: usize = 216;
 /// side.
 pub const FLAGS_AT: usize = 65;
 /// Where a row's environment facts start.
-const ENV_AT: usize = 100;
+pub const ENV_AT: usize = 100;
 /// Where a row's package metadata starts.
 const META_AT: usize = 144;
 /// Where a row's package binaries are (after the 8 metadata strings).
@@ -128,7 +128,7 @@ const ENV_BUILD_SCRIPT: u8 = 4;
 /// An integration test or a bench.
 const ENV_TEST_OR_BENCH: u8 = 8;
 /// It sees its workspace member's dir (at 132; D96 `SeenRoot::Member`), else `/package`.
-const ENV_MEMBER: u8 = 16;
+pub const ENV_MEMBER: u8 = 16;
 /// Its package's metadata is known (at [`META_AT`]); without it, the `CARGO_PKG_*` metadata
 /// names are unknown.
 const ENV_META: u8 = 32;

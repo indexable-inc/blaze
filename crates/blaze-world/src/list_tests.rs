@@ -789,3 +789,82 @@ version = \"0.1.0\"
     assert_eq!(list.root(patched_at), "/0/vendor/patched/src/lib.rs");
     assert_eq!(list.env_facts(patched_at).seen, blaze_scope::crate_env::SeenRoot::Package);
 }
+
+/// D230 (git-dep-root.md D1, D2): a git dependency's crate sees its repository,
+/// `CARGO_MANIFEST_DIR = /repo/<dir>` (its build script's root, blaze-scope `fetched_seen`),
+/// and the crate list keeps it exactly (`ENV_GIT`, the dir in the member's dir slot): the list
+/// reads back with 0 differences and the row's root is `Git { dir }`. CONTROLS: the row with
+/// `ENV_GIT` cleared reads `/package` and differs from its world; a row with both `ENV_GIT` and
+/// `ENV_MEMBER` is refused at `open`. Prints `crate list: a git dependency sees /repo/<dir>`.
+#[test]
+fn a_git_dependency_sees_its_repository_and_its_row_keeps_it() {
+    use blaze_fetch::pack::{Builder, Kind, Limits};
+    use blaze_scope::crate_env::SeenRoot;
+
+    use crate::crate_list::{CrateList, ENV_AT, ENV_GIT, ENV_MEMBER, HEADER_LEN, ListError, ROW, differences, encode};
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const GIT_LOCK: &str = "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.1.0\"
+dependencies = [\"flecs\"]
+
+[[package]]
+name = \"flecs\"
+version = \"1.0.0\"
+source = \"git+https://github.com/o/r?rev=abc#0123456789abcdef0123456789abcdef01234567\"
+";
+    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(GIT_LOCK.as_bytes(), a()).expect("lock")));
+    let mut commit = [0u8; 32];
+    for (at, byte) in commit[..20].iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&COMMIT[2 * at..2 * at + 2], 16).expect("hex");
+    }
+    let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
+    let mut builder = Builder::new(Kind::Git, commit, limits, 0, a()).expect("a builder");
+    builder.file("crates/flecs/src/lib.rs", blaze_fetch::Mode::File, b"pub struct World;\n").expect("a row");
+    builder.file("vendor/flecs.c", blaze_fetch::Mode::File, b"/* c */\n").expect("a row");
+    let record: &'static [u8] = StdBox::leak(builder.finish().expect("a record").to_vec().into_boxed_slice());
+    struct GitPlaces {
+        app: LockId,
+        view: PackView<'static>,
+    }
+    impl Packages<'static> for GitPlaces {
+        fn place(&mut self, id: LockId) -> Result<Place<'static>, WorldError<'static>> {
+            if id == self.app { Ok(Place::Checkout { dir: "app" }) } else { Ok(Place::Pack { view: self.view, dir: "crates/flecs" }) }
+        }
+    }
+    let mut units = AVec::new_in(a());
+    units.push(unit(lock, "flecs", UnitKind::Lib, false, &[]));
+    units.push(unit(lock, "app", UnitKind::Lib, false, &[("flecs", 0)]));
+    let graph: &'static UnitGraph<'static> =
+        StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
+    let mut places = GitPlaces { app: lock.named("app").next().expect("app"), view: PackView::open(record).expect("the git record") };
+    let (id, mut shelf) = shelf(false);
+    let listed = open_list(&mut shelf, id, TRIPLE, graph, lock, &mut places, b()).unwrap_or_else(|e| panic!("{e}"));
+    let listed = StdBox::leak(StdBox::new(listed));
+    let w = world(graph, lock, listed, &mut places, &NoFiles, b()).unwrap_or_else(|e| panic!("{e}"));
+    let at = w.crates.iter().position(|c| c.input.name == "flecs").expect("the git crate");
+    let env = blaze_scope::resolve::SourceTexts::crate_env(&w.texts, at).expect("the git crate's environment");
+    assert_eq!(env.seen(), SeenRoot::Git { dir: "crates/flecs" });
+    assert_eq!(env.get("CARGO_MANIFEST_DIR").ok().flatten(), Some("/repo/crates/flecs"), "the crate's root is its script's");
+    assert!(!w.crates[at].member, "a git dependency is no member");
+
+    let bytes = encode(&w, &|_| None, a()).unwrap_or_else(|e| panic!("{e}"));
+    let list = CrateList::open(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(differences(&w, &list), 0, "the list differs from its world");
+    assert_eq!(list.env_facts(at).seen, SeenRoot::Git { dir: "crates/flecs" });
+
+    let flags = HEADER_LEN + at * ROW + ENV_AT + 40;
+    assert_eq!(bytes[flags] & (ENV_GIT | ENV_MEMBER), ENV_GIT, "the git row's flag");
+    let mut cleared = bytes.to_vec();
+    cleared[flags] &= !ENV_GIT;
+    let cleared_list = CrateList::open(&cleared).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(cleared_list.env_facts(at).seen, SeenRoot::Package);
+    assert!(differences(&w, &cleared_list) > 0, "CONTROL: a git row read as `/package` must differ");
+    let mut both = bytes.to_vec();
+    both[flags] |= ENV_MEMBER;
+    assert!(matches!(CrateList::open(&both).err(), Some(ListError::Form { .. })), "CONTROL: a row both a member's and a git package's is refused");
+    std::println!("crate list: a git dependency sees {}", env.get("CARGO_MANIFEST_DIR").ok().flatten().unwrap_or(""));
+}

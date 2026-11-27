@@ -61,7 +61,7 @@ use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::found::{Found, Unread};
 use blaze_own::{AString, AVec, Alloc, Bump};
-use blaze_scope::crate_env::{CrateEnv, MemberDirError};
+use blaze_scope::crate_env::{CrateEnv, MemberDirError, RepoDirError};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{CrateInput, Names, NamesError, SourceTexts, resolve_crates};
 use blaze_scope::task::Par;
@@ -512,6 +512,8 @@ pub enum WorldError<'w> {
     Correction { package: &'w str, version: &'w str, why: &'w str },
     /// A member's directory cannot be seen at `/workspace/<dir>` (D96).
     MemberDir { package: &'w str, error: MemberDirError<'w> },
+    /// A git package's directory in its commit cannot be seen at `/repo/<dir>` (D230).
+    RepoDir { package: &'w str, error: RepoDirError<'w> },
     /// A crate's environment cannot be made (its version has not three parts).
     Env(blaze_scope::crate_env::CrateEnvError<'w>),
     /// Two units under one crate key name two build-script runs ([`script_subject`]): the key
@@ -524,6 +526,7 @@ impl fmt::Display for WorldError<'_> {
         match self {
             WorldError::Source(e) => write!(f, "{e}"),
             WorldError::MemberDir { package, error } => write!(f, "the member `{package}`: {error}"),
+            WorldError::RepoDir { package, error } => write!(f, "the git package `{package}`: {error}"),
             WorldError::Env(e) => write!(f, "{e}"),
             WorldError::ScriptClash { first, second } => write!(
                 f,
