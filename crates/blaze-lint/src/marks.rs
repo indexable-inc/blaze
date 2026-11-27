@@ -166,8 +166,8 @@ impl RootMarks {
 }
 
 /// The IO module names (engine.rs `IO_MODULES`: fs, net, process, io, os, thread, env) a file makes its own: declared there
-/// (`mod io;`, `mod io { .. }`) or imported from anything but `std`, `core` or `alloc`
-/// (`use crate::io;`, `use super::{fs, x};`). A bare path head (`io::Plan`) resolves only to a
+/// (`mod io;`, `mod io { .. }`) or imported from anything but `std` (`use crate::io;`,
+/// `use super::{fs, x};`, `use core::net;`: core's are data, never IO). A bare path head (`io::Plan`) resolves only to a
 /// name in scope, so in such a file it is the crate's module, never std's, and `sans-io-core`
 /// does not report it; in a file that imports it from std (`use std::io;`), or names none, it is
 /// std's. Read from the whole file's tokens with the tree's lexer; a `use` inside a function
@@ -204,7 +204,7 @@ impl OwnHeads {
 }
 
 /// The rest of a `use` up to its `;`: the IO module names it imports as leaves (a name before
-/// `,`, `}`, `;` or `as`), when its root is not `std`, `core` or `alloc`.
+/// `,`, `}`, `;` or `as`), when its root is not `std`.
 fn own_imports(sig: &mut Peekable<Sig<'_>>, bit: &impl Fn(&str) -> u8) -> u8 {
     let mut bits = 0u8;
     let mut root: Option<bool> = None;
@@ -220,7 +220,7 @@ fn own_imports(sig: &mut Peekable<Sig<'_>>, bit: &impl Fn(&str) -> u8) -> u8 {
             TokenKind::Semi => break,
             TokenKind::Ident if word != "as" => {
                 if root.is_none() {
-                    root = Some(matches!(word, "std" | "core" | "alloc"));
+                    root = Some(word == "std");
                 }
                 last = Some(word);
             }
