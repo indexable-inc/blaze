@@ -214,8 +214,9 @@ pub mod table_gen;
 mod tier;
 pub use blaze_tier::Machine;
 pub use sota::{
-    CallMode, CompiledModuleFn, EmitProfile, InternalFastRole, ModuleFn, ScratchOrder, Sota,
-    SotaModuleOpts, SotaModuleOut, SotaRecordAbiOpts,
+    CallMode, CompiledModuleFn, EmitProfile, InternalFastRole, MidendPass, ModuleFn, RecordFault, ReferenceRoute,
+    ScratchOrder, Selector, SelectorChoice, Sota, SotaModuleOpts, SotaModuleOut, SotaRecordAbiOpts,
+    choose_a64_route,
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     can_use_internal_fast_a64, compile_module_a64, emit_sota_record_for_machine,
     emit_sota_record_for_machine_with_abi, emit_sota_record_measured,
@@ -567,6 +568,20 @@ pub enum EmitError {
     /// The template of the `asm` at instruction `inst` (asm.rs): line `line` of it (from 1) is
     /// not assembled, for `why`, at `token` (a mnemonic, a directive, a label or an operand).
     Asm { inst: u32, line: u32, why: &'static str, token: AsmToken },
+    /// The optimizing tier's mid-end pass `pass` failed on the function: a bug of the pass or a
+    /// form it does not take (sota/mod.rs `MidendError` says why no error means "does not
+    /// apply"). Never skipped: the function is not emitted without the pass.
+    Pass { pass: MidendPass, error: blaze_lir::simplify::SimplifyError },
+    /// The optimizing tier's mid-end pass `pass` made a function that is not LIR, breaking
+    /// `why`: a miscompile of the pass, never replaced by the function before it.
+    PassBrokeVerify { pass: MidendPass, why: blaze_lir::VerifyError },
+    /// The selector chosen for the function (sota/mod.rs `choose_a64_selector`) refused it:
+    /// `error` is the selector's own, at instruction `inst` (`op`) where known. No other
+    /// selector, and no other tier, was run.
+    Selector { selector: Selector, inst: Option<u32>, op: Option<Op>, error: blaze_tier::TierError },
+    /// The machine code `selector` made does not convert into a code record: `why` names the
+    /// part (a bug of the selector's output).
+    SelectorRecord { selector: Selector, why: RecordFault },
 }
 
 impl fmt::Display for EmitError {
@@ -583,6 +598,25 @@ impl fmt::Display for EmitError {
             EmitError::Legalize(why) => why.fmt(f),
             EmitError::Asm { inst, line, why, token } => {
                 write!(f, "instruction {inst} (`asm`): line {line} of its template is not assembled: {why}: {token}")
+            }
+            EmitError::Pass { pass, error } => {
+                write!(f, "the sota tier's pass `{}` failed: {error}", pass.as_str())
+            }
+            EmitError::PassBrokeVerify { pass, why } => {
+                write!(f, "the sota tier's pass `{}` made a function that is not LIR (a miscompile): {why}", pass.as_str())
+            }
+            EmitError::Selector { selector, inst, op, error } => {
+                write!(f, "the sota tier's selector `{}` refused the function", selector.as_str())?;
+                match (inst, op) {
+                    (Some(inst), Some(op)) => write!(f, " at instruction {inst} (`{}`)", op.name())?,
+                    (Some(inst), None) => write!(f, " at instruction {inst}")?,
+                    (None, Some(op)) => write!(f, " at a `{}`", op.name())?,
+                    (None, None) => {}
+                }
+                write!(f, ": {error}")
+            }
+            EmitError::SelectorRecord { selector, why } => {
+                write!(f, "the sota tier's selector `{}` made code that is not a code record: {why}", selector.as_str())
             }
         }
     }

@@ -347,7 +347,6 @@ fn sota_matches_evaluator_across_150_random_lir_programs() {
     use crate::tests::{FUEL, mask, random, run};
 
     let standalone_compared = core::cell::Cell::new(0u32);
-    let fallback_compared = core::cell::Cell::new(0u32);
 
     blaze_sim::check(Config::cases(150), |tape: &Tape| {
         let (func, args) = random::program(tape).map_err(|why| Broke::Harness(format!("build: {why:?}")))?;
@@ -381,29 +380,11 @@ fn sota_matches_evaluator_across_150_random_lir_programs() {
             }
             standalone_compared.set(standalone_compared.get() + 1);
         }
-
-        // 2. Test Sota::with_fallback(Reference) — must handle 100% of Reference's subset!
-        let emitted = Sota::with_fallback(Reference)
-            .emit(v, &NoNames, MAC_ARM64, Alloc::global())
-            .map_err(|e| Broke::Oracle(format!("Sota::with_fallback refused: {e}")))?;
-        let (exec, _) = load_exec(emitted);
-        let got = run::call(&exec, regs);
-        if got != want {
-            return Err(Broke::Oracle(format!(
-                "Sota::with_fallback diverged: got {got:#x}, eval {want:#x} on {args:x?}\n{}",
-                blaze_lir::print(view)
-            )));
-        }
-        fallback_compared.set(fallback_compared.get() + 1);
         Ok(())
     });
 
     let sc = standalone_compared.get();
-    let fc = fallback_compared.get();
-    std::eprintln!(
-        "Sota fuzz tier-equality: {fc} full-coverage runs, {sc} direct fused-A64 runs — 0 divergences!"
-    );
-    assert!(fc >= 20, "expected >= 20 compared programs, got {fc}");
+    std::eprintln!("Sota fuzz tier-equality: {sc} direct fused-A64 runs — 0 divergences!");
     assert!(sc >= 5, "expected >= 5 direct fused-A64 programs, got {sc}");
 }
 
@@ -2469,24 +2450,16 @@ mod std_readiness_tests {
             eval::run_in(func.view(), &[], 10_000, alloc).unwrap(),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
-        let pre = crate::sota::run_sroa_thread_cleanup(func.view(), alloc);
-        let mid_in = pre.as_ref().map_or(func.view(), |f| f.view());
-        let opt = blaze_lir::egraph::sota_optimize_fixpoint(
-            mid_in,
-            blaze_lir::egraph::RegBudget::AARCH64,
-            3,
-            |_| 1,
-            alloc,
-        )
-        .unwrap();
-        let late = crate::sota::run_sota_loop_and_late_passes(
-            opt.func.view(),
+        let late = crate::sota::optimize_sota_midend(
+            verify(func.view()).unwrap(),
             MAC_ARM64,
-            blaze_lir::egraph::RegBudget::AARCH64,
+            3,
             true,
             Some(blaze_lir::superopt::SuperoptOpts::apple_silicon()),
+            crate::sota::Plant::None,
             alloc,
-        );
+        )
+        .expect("every mid-end pass takes the loop");
         let emitted = crate::sota::isel::emit_sota_a64(
             late.view(),
             &NoNames,

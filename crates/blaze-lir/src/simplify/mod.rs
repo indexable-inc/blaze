@@ -121,8 +121,11 @@ mod prop_tests;
 #[cfg(test)]
 mod sroa_tests;
 
-/// Why a simplify pass made no function.
-#[derive(Debug)]
+/// Why a simplify pass made no function. Every variant is a failure (a bug of the pass, or a form
+/// or size it does not take); "the pass does not apply" is never an `Err`: a pass says it with
+/// `Ok` and its stats at zero. `Copy`, so the tiers' errors can carry it whole (blaze-emit
+/// `EmitError::Pass`, blaze-tier `TierError::Pass`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SimplifyError {
     /// A builder the pass drove refused what it was given.
     Build(BuildError),
