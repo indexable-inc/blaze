@@ -182,7 +182,7 @@ struct Tally {
 
 impl Sink for Tally {
     fn refused(&mut self, item: &ItemRef<'_>, refusal: blaze_lower::Refusal<'_>) {
-        let entry = self.unhandled.entry(format!("macro call refused ({:?})", refusal.bound)).or_default();
+        let entry = self.unhandled.entry(format!("macro call refused ({:?})", refusal.why)).or_default();
         entry.count += 1;
         if entry.examples.len() < 3 {
             entry.examples.push(format!("{} on {}", refusal.path, item.item_text().chars().take(60).collect::<String>().replace('\n', " ")));

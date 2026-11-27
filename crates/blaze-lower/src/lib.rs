@@ -52,7 +52,8 @@
 //! ([`View::text_at`]). Locals and labels are keyed by name and local hygiene
 //! (blaze-expand's `body` module states the rule). `format_args!` and its kin stay one node
 //! (`fmt`); `asm!` and `naked_asm!` lower to one [`Expr::Asm`] row ([`asm`]); `global_asm!` is
-//! refused by name ([`Why::Asm`]).
+//! refused ([`Why::Asm`]) when the expander's resolution of its path names the library's
+//! builtin, never by its spelling.
 //!
 //! # What blaze-typeck's form lacks
 //!
@@ -118,8 +119,8 @@ pub use blaze_surface::{Edition, Range};
 
 pub use crate::columns::{BodyRange, Columns, Head, LoweredRoot, Open, TextAt, View, head, open};
 pub use crate::driver::{
-    BodyCall, BodyOut, Bound, CallInput, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, Expansions, FileStats, InputMarks, ItemRef, Outcome,
-    Refusal, Sink, Source, What, lower_file,
+    BodyCall, BodyOut, Bound, CallInput, CfgNotKnown, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, Expansions, FileStats, InputMarks, ItemRef,
+    Outcome, Refusal, Refused, Sink, Source, Unresolved, What, lower_file,
 };
 pub use crate::form::*;
 pub use crate::machine::Mode;

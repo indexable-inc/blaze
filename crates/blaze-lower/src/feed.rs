@@ -255,6 +255,9 @@ fn run<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, toks: Toks<'_, '_, 
                 levels.push(Level { parse: Parse::Expansion(output), at: 0, toks: Toks::Words { ranges, pos: 0 } });
             }
             Expansion::Unsupported => m.unexpanded(request, Why::NotExpanded),
+            // The path's resolution had no answer: no definition found, which `NotExpanded`
+            // names; the expander reported no error, so it is not `ExpansionFailed`.
+            Expansion::Unresolved(_) => m.unexpanded(request, Why::NotExpanded),
             Expansion::Failed => m.unexpanded(request, Why::ExpansionFailed),
         }
     }

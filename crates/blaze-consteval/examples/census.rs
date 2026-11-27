@@ -171,7 +171,7 @@ struct Keep {
 impl Sink for Keep {
     fn refused(&mut self, item: &ItemRef<'_>, refusal: blaze_lower::Refusal<'_>) {
         let first = item.item_text().lines().next().unwrap_or("");
-        self.refused.push(format_in!(self.alloc, "macro call refused: {} on {first}: {}", refusal.path, refusal.bound));
+        self.refused.push(format_in!(self.alloc, "macro call refused: {} on {first}: {}", refusal.path, refusal.why));
     }
 
     fn record(&mut self, item: &ItemRef<'_>, what: What, _key: ContentId, outcome: Outcome<'_, '_>) {
