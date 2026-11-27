@@ -10,9 +10,10 @@
 //!
 //! `#![no_std]`, `#![forbid(unsafe_code)]`, explicit allocator only.
 
-use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
+
+use blaze_own::Vec;
 
 /// Canonical Wasm64 host import module name (`blaze-export::wasm64::HOST_MODULE`).
 pub const HOST_MODULE: &str = "blaze_host_v1";
