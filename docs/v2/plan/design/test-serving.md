@@ -1,8 +1,7 @@
 ---
 status: plan
-summary: "How `blaze test` serves its test processes' first calls: what the one CI profile of `blaze test .` on blaze (linux arm64, 48 workers, 1,726 s) says the time went to (16 saturated code workers, not the command thread's 1 ms tick), the floor, and the pieces in order: code-making width from the pool, then a sans-IO serving core in blaze-run that sleeps until a child or a worker has something."
+summary: "How `blaze test` serves its test processes' first calls: what the one CI profile of `blaze test .` on blaze (linux arm64, 48 workers, 1,726 s) says the time went to (16 saturated code workers, not the command thread's 1 ms tick), what each code worker holds privately and why the 16 stays until blaze-ladder's names records are shareable, the floor, and the pieces: code-making width from the pool, the sans-IO serving core `ServeLoop` in blaze-run (built, with its simulation; its driver in test_drive.rs is the next piece), and the record walk moved to the workers."
 date: 2026-11-27
-unbuilt: [crates/blaze-run/src/serve_loop.rs, crates/blaze-run/src/serve_loop_tests.rs]
 ---
 # Serving test processes
 
@@ -76,12 +75,54 @@ linear extrapolation says up to about 3x. A constant cap by memory is what rule 
 (footprint is the measure, the kernel's limit the ceiling); the cause is per-worker copies of
 read-only suite state. The design removes the copies, not the width.
 
+## What a code worker holds (read, test_drive.rs `work`, `SuiteMakers`, at 9628b4cf4f)
+
+A worker (`work`) makes one frame (`Frame::new`, reserve 4 GiB), then loops: wait for a make,
+make it with its `SuiteMakers`, hand it back; when the frame passes its reset point it drops the
+makers, resets and trims the frame to 16 MiB, and builds them again. Per make it reads:
+
+| piece | where it lives | bytes (basis) | class |
+|---|---|---|---|
+| the suite's crates (`RunCrates`), builder, make watch (`SuiteSide`) | the command's, one for all workers | small | (a), shared already |
+| post-check typed records (`SyncTypedFrom` over the store snapshot) | the store, read in place lock-free | mapped | (a), shared already |
+| the suite's names records (`NamesRecords`: `Records` over every crate's names and items records, their trees, the lang crates, body sources), opened at the worker's first make of the suite (run_names.rs `names_in`) | the worker's frame | part of up to 3 GiB a worker (`WORKER_FRAME_HARD_RESET_AT`); 69 GB resident at 16 workers is at most about 4.3 GB a worker in all | (a): read-only content, the same for every worker of the suite, but **not shareable today**: `Records` (`crates/blaze-ladder/src/front2/source.rs`) fills `RefCell`/`Cell` memos on read (beginnings, marks, local starts, the glob walk's scratch) and says it is one thread's |
+| lowered heads, evaluated constants and statics, member indexes of the suite's program | each kept maker's `RecordsProgram` (`Store`, `Consts`) | not measured | (a): now ALSO in one `SuiteFront` a suite (`SharedLazyFront`, `crates/blaze-ladder/src/front2/program/lazy/shared.rs`), so each is lowered once across workers and frame resets; each worker's `Store` still imports its own copy of what it uses |
+| a maker's state (`MakerState`: instances made, its checks), its rows and live bodies | the maker, tables in the command heap | not measured | (c) per maker: the session's memo of what it made; it is per worker because the maker is |
+| what one make lowers, checks and builds | the same frame as the names records | `a code worker makes one entry`: heap 10 TB over 254,575 makes | (b) per task, but **cannot be reset per make**: it shares the frame with the long-lived names records and programs, so the frame grows until the reset point |
+| the made entry's bytes (`scratch`) | the worker's heap vector, cleared per make | the entry | (b), per task already |
+| the proc-macro runner (`WorkerProcs`), its trees count (`TreesSeen`) | the worker | a pointer, a count | (c), tiny |
+
+So the two pieces that make a worker large are both blaze-ladder's, and neither can be changed
+from blaze-cli: the names records are not `Sync`, and a make's scratch has no allocator of its
+own. **The cap stays until they change** (the `MAX_CODE_WORKERS` comment names the change):
+
+1. `Records` made `Sync` (its memos sharded behind `blaze_core::lock::ReadLock`s as
+   `SharedLazyFront` shards its tables, or filled before the workers start), so `pooled` opens
+   each suite's `NamesRecords` once, in the command's frame, and every worker's maker borrows
+   them. Sound because every memo is a function of the records' bytes (append-only, canonical),
+   as `SharedLazyFront`'s are.
+2. `Maker` (`crates/blaze-ladder/src/run/make_one.rs`) takes a per-make allocator for what one
+   make lowers and checks (a frame the worker resets per entry: skill `memory-and-data`, "a
+   task's frame, reset per item in a long task"), keeping only the session's memo in its own.
+3. `Maker` takes a `SharedLazyFrontHandle` at construction and attaches it where it makes its
+   program, so the FIRST make of each maker reads the shared front too (today `SuiteFront`
+   attaches it after the make that made the program, the same as parallel export does).
+
+With 1 and 2 a worker's footprint is its maker's memo plus one make's scratch; then
+`MAX_CODE_WORKERS` is deleted and the width is `config.plan.width.min(pending_runs.len())`
+beside the pool's `cx.workers() - 1`, decided once in `DirtySuites::run`.
+
 ## The design, in pieces
 
 1. **Width from the pool, decided once, reported.** `MAX_CODE_WORKERS` deleted; code workers =
    `cx.workers() - 1` (capped by the tests asked, as now), printed in `--stats` ("code workers:
    47 of 48"), with a per-worker peak-footprint row. If 47 workers' footprint is over the host,
-   piece 3 comes first, never a constant.
+   piece 3 comes first, never a constant. Status: the cap STAYS until the blaze-ladder changes of
+   "What a code worker holds" land. Reported now, as spans (no `--stats` gauge reaches the test
+   command): `blaze test: a code worker started (...)`, one a worker, its count the width; and
+   `blaze test: a code worker's frame reached N` for N in 64 MiB .. 4 GiB, one a worker the first
+   time its frame holds that much, so the deepest row with a count is the peak footprint and the
+   counts say how many workers reached it. One `SuiteFront` a suite shares heads and constants.
 2. **`ServeLoop<H>` in `crates/blaze-run/src/serve_loop.rs`** (sans-IO, allocator handed in,
    typed errors): states Serving, Closed, Ended per child; events in (a frame from child c, a
    pipe chunk, child exit, an entry made by worker w, the clock at a wake); effects out (route
@@ -90,6 +131,19 @@ read-only suite state. The design removes the copies, not the width.
    wait over every child's fds plus the code workers' done channel's wake fd, with that one
    deadline, named (rule 18). No round, no tick, no per-child future: `OneEach::sweep`,
    `next_turn`, `Signals::wait`/`progress` and the per-child loop at :3732 are deleted with it.
+   Status: the core and its simulation are built (`ServeLoop`, `Handles`, `Event`, `Effect`,
+   `ServePlant`; `ServeLoop::next_wake` is the one deadline). Its events are a whole ask (a
+   decoded frame), a made answer, an exit, a start with the child's deadline, a wake, the end
+   of starts, a stop; pipe chunks stay the driver's (they are bytes to a buffer, not a state
+   change). The driver switch is next and is not done: (1) `Host for TestLoop`'s child map
+   becomes `ServeLoop<TestServe>` with `Ask = (Frame bytes, the child's needs cursor)`,
+   `Answer = Reply`; (2) the driver loop is one `bstd::procs` wait over every child's channel
+   and pipes plus the pool relay's wake fd until `next_wake()`, feeding each frame as `Asked`,
+   each relay reply as `Made`, each `Waited` as `Exited`; (3) `Effect::Give` goes to the pool
+   as a job that runs `needs.serve` itself (piece 3), `Answer` is a channel write, `Dropped` is
+   counted, `Kill` is `RunChild::kill`, `Reap` closes the row; (4) `OneEach`, `sweep`,
+   `next_turn`, `DRAIN_EVERY`, `Signals::wait` and the per-child future are deleted in the same
+   change (tools/switches.txt row: test_drive.rs to serve_loop.rs).
 3. **Nothing that scales with the program on the command thread.** The record walk moves into
    the job: a request becomes a worker's walk + make; the command thread routes and writes back.
    Per-suite names records and lazy tables become one shared, read-only copy the workers read in
@@ -114,7 +168,9 @@ virtual clock moves only on wakes. The oracle checks each invariant above per ca
 bugs, one per invariant, each caught: answer the lowest-numbered pending request instead of the
 child's oldest; deliver a made entry to a child that exited; drop a dead child's pending answers
 without ending it (the run never ends); a wake with no event (re-arm a 1 ms timer each wake);
-hand a second make to a busy worker.
+hand a second make to a busy worker. Built with two more: a sweep of every child each step (the
+step bound) and skipping a child's second ask (an ask unanswered). Each plant is a
+`ServePlant` variant checked at the one line it changes, and `controls` proves each caught.
 
 ## Measurement after each piece (`blaze test . --stats`, same host)
 

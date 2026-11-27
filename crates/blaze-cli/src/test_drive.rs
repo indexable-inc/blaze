@@ -49,6 +49,7 @@ use core::time::Duration;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::code_records::Builder;
+use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
 use blaze_ladder::run::make_one::{ByKind, Maker, NamesRecords};
 use blaze_ladder::run::special::Roots;
 use blaze_ladder::run::special::test_roots::test_roots;
@@ -2091,8 +2092,18 @@ impl Refuse for EntryCheck<'_, '_, '_> {
 /// to `Serial` when `--workers 1`, only one test runs, or the thread pool has 1 thread).
 pub(crate) const CODES: Codes = Codes::Pooled;
 
-/// Upper cap on concurrent `CodePool` compiler workers so per-worker `Maker` memory stays bounded
-/// even on 128-core hosts while scaling parallel JIT compilation across cores.
+/// Upper cap on concurrent `CodePool` compiler workers, added (#2439) so per-worker `Maker`
+/// memory stays bounded. A constant that bounds memory by limiting work is what rule 50 forbids;
+/// it stays until its cause is gone (docs/v2/plan/design/test-serving.md, "What a code worker
+/// holds"): each worker opens its OWN `NamesRecords` per suite (run_names.rs `names_in`, into
+/// its frame of up to [`WORKER_FRAME_HARD_RESET_AT`]) and its own `RecordsProgram` per kept
+/// maker, because blaze-ladder's `front2::source::Records` holds `RefCell`/`Cell` memos and is
+/// one thread's. The change that deletes this line: blaze-ladder's `Records` made `Sync` (its
+/// memos sharded behind `blaze_core::lock::ReadLock`s as `SharedLazyFront` does, or filled
+/// once before the workers start), so `pooled` opens each suite's names records ONCE and every
+/// worker's maker reads them in place; then the width is `config.plan.width.min(pending)`,
+/// decided once in `DirtySuites::run`, and nothing else. What is shared already: the suite's
+/// lowered heads, constants and member indexes ([`SuiteFront`]).
 const MAX_CODE_WORKERS: usize = 16;
 
 /// How long one test's ask for its code may wait for a worker's make (rule 18): past it the test
@@ -2913,6 +2924,79 @@ pub(crate) struct SuiteSide<'s> {
     pub builder: Builder,
     /// The command's make watch (run_parent.rs `command_make_watch`): every worker's makers are handed it.
     pub make_watch: blaze_ladder::run::make_one::MakeWatch<'static>,
+    /// The suite's lowered heads, constants and member indexes, one for all its workers.
+    pub front: &'s SuiteFront,
+}
+
+/// One suite's [`SharedLazyFront`], shared by every code worker's makers of that suite (the
+/// mechanism parallel export runs 128 workers on, engine_export.rs `SharedExportTyping`), so
+/// no head is lowered and no constant evaluated twice across workers or worker frame resets.
+/// Per suite, never per command: a type's members are the impls its program's crates hold, so
+/// two suites' heads of one item may differ. It lives while some worker's program holds it
+/// (`LazyProgram::attach_shared` keeps the handle): the slot keeps only a weak one, so a suite
+/// whose makers every worker has dropped frees its front with them (rule 50: nothing kept for
+/// memory's sake, nothing kept past its use).
+pub(crate) struct SuiteFront {
+    live: blaze_core::lock::Lock<Option<std::sync::Weak<SharedLazyFront, SharedAlloc<'static>>>>,
+    alloc: SharedAlloc<'static>,
+}
+
+impl SuiteFront {
+    pub(crate) fn new(alloc: SharedAlloc<'static>) -> SuiteFront {
+        SuiteFront { live: blaze_core::lock::Lock::new("blaze test: a suite's shared lazy front", None), alloc }
+    }
+
+    /// The suite's front: the live one, or a new one stored for the next worker to find. The
+    /// lock is held for a pointer's upgrade or store, never for the making.
+    fn handle(&self) -> SharedLazyFrontHandle {
+        if let Some(live) = self.live.lock().as_ref().and_then(std::sync::Weak::upgrade) {
+            return live;
+        }
+        let made: SharedLazyFrontHandle = std::sync::Arc::new_in(SharedLazyFront::new_in(self.alloc), self.alloc);
+        let mut live = self.live.lock();
+        // Another worker of the suite made one meanwhile: that one is the suite's.
+        if let Some(raced) = live.as_ref().and_then(std::sync::Weak::upgrade) {
+            return raced;
+        }
+        *live = Some(std::sync::Arc::downgrade(&made));
+        made
+    }
+
+    /// `maker`'s program, once made, reads and fills the suite's front (idempotent).
+    fn share_with(&self, maker: &TestMaker<'_>) {
+        if let Some(program) = maker.program() {
+            program.attach_shared(&self.handle());
+        }
+    }
+}
+
+/// The sizes a code worker's frame is said to have reached, one span each in `--stats` the
+/// first time a worker's frame holds that many bytes (`Frame::committed`): a row's count is how
+/// many workers reached it, so the rows are the workers' peak footprint by level (test-serving.md,
+/// "Measurement"). The frame is where a worker's names records, programs and makes live.
+const FRAME_LEVELS: [(usize, &str); 8] = [
+    (64 << 20, "blaze test: a code worker's frame reached 64 MiB"),
+    (128 << 20, "blaze test: a code worker's frame reached 128 MiB"),
+    (256 << 20, "blaze test: a code worker's frame reached 256 MiB"),
+    (512 << 20, "blaze test: a code worker's frame reached 512 MiB"),
+    (1 << 30, "blaze test: a code worker's frame reached 1 GiB"),
+    (2 << 30, "blaze test: a code worker's frame reached 2 GiB"),
+    (3 << 30, "blaze test: a code worker's frame reached 3 GiB"),
+    (4 << 30, "blaze test: a code worker's frame reached 4 GiB"),
+];
+
+/// One span per level `frame` newly reached, from `reached` (the levels said already).
+fn say_frame_levels(cx: &Cx, frame: &Frame, reached: &Cell<usize>) {
+    let committed = frame.committed();
+    let mut at = reached.get();
+    while let Some(&(bytes, name)) = FRAME_LEVELS.get(at) {
+        if committed < bytes {
+            break;
+        }
+        let _reached = cx.span(name);
+        at += 1;
+    }
+    reached.set(at);
 }
 
 /// The words of a make whose suite's names records could not be made on its worker.
@@ -2939,9 +3023,12 @@ pub(crate) struct SuiteMakers<'w> {
     makes: usize,
     reset_at: usize,
     evict_reset_at: usize,
+    /// The [`FRAME_LEVELS`] this worker's frame was said to reach, across its frame's resets.
+    reached: &'w Cell<usize>,
 }
 
 impl<'w> SuiteMakers<'w> {
+    #[expect(clippy::too_many_arguments, reason = "a worker's makers take the shared suite sides, typed lookup, procs, frame and its level count")]
     pub(crate) fn new(
         cx: &'w Cx,
         root: &'w Dir<ReadWrite>,
@@ -2949,6 +3036,7 @@ impl<'w> SuiteMakers<'w> {
         typed: crate::engine_body_record::SyncTypedFrom<'w>,
         procs: crate::job_texts::Procs<'w>,
         frame: &'w Frame,
+        reached: &'w Cell<usize>,
         heap: &'static blaze_own::Heap,
     ) -> SuiteMakers<'w> {
         let mut names = Vec::with_capacity_in(sides.len(), heap.alloc());
@@ -2967,6 +3055,7 @@ impl<'w> SuiteMakers<'w> {
             makes: 0,
             reset_at: WORKER_FRAME_RESET_AT,
             evict_reset_at: WORKER_FRAME_EVICT_RESET_AT,
+            reached,
         }
     }
 }
@@ -2998,7 +3087,12 @@ impl KeptMakers for SuiteMakers<'_> {
             Ok(Maker::of_start(names, job.entry, job.start, ByKind::new(reader), &side.builder, Some(side.make_watch), tables))
         })?;
         maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
+        // The program is made by the first make (or by `prepare_local`): attached on the make
+        // after its making, and kept attached for its life (`attach_shared` is idempotent).
+        side.front.share_with(maker);
         let out = job.order.make(maker, &job.proof, job.name.as_slice(), entry);
+        side.front.share_with(maker);
+        say_frame_levels(self.cx, self.frame, self.reached);
         let cold_resident = self.makers.len() > before_makers && !self.makers.evicted();
         self.makes = self.makes.saturating_add(1);
         if cold_resident {
@@ -3043,6 +3137,8 @@ struct SuiteMakersFactory<'w, 'p> {
     typed: crate::engine_body_record::SyncTypedFrom<'w>,
     procs: ProcsSide<'p>,
     by_need: WorkerProcs<'w, 'p>,
+    /// The worker's [`FRAME_LEVELS`] said so far: the factory outlives each epoch's makers.
+    reached: Cell<usize>,
     heap: &'static blaze_own::Heap,
 }
 
@@ -3057,9 +3153,13 @@ impl<'w, 'p: 'w> MakerFactory for SuiteMakersFactory<'w, 'p> {
             ProcsSide::Made(made) => crate::job_texts::Procs::Made(made),
             ProcsSide::ByNeed => crate::job_texts::Procs::ByNeed(&self.by_need),
         };
-        SuiteMakers::new(self.cx, self.root, self.sides, self.typed, procs, frame, self.heap)
+        SuiteMakers::new(self.cx, self.root, self.sides, self.typed, procs, frame, &self.reached, self.heap)
     }
 }
+
+/// The span each code worker opens once as it starts: in `--stats` its count is the command's
+/// code-worker width (test-serving.md, "Measurement").
+const CODE_WORKER_STARTED: &str = "blaze test: a code worker started (the count is the code workers' width)";
 
 /// One code worker's task (D194 piece 2): its reusable frame, its proc-macro runner by need,
 /// its makers over every suite, then its loop until the command closes its lane.
@@ -3074,6 +3174,7 @@ pub(crate) fn work<'p>(
     procs: ProcsSide<'p>,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), WorkerEnd> {
+    drop(cx.span(CODE_WORKER_STARTED));
     let mut frame = Frame::new(bstd::mem::Tag::Other).map_err(WorkerEnd::Frame)?;
     let factory = SuiteMakersFactory {
         cx,
@@ -3082,6 +3183,7 @@ pub(crate) fn work<'p>(
         typed,
         procs,
         by_need: WorkerProcs { cx, clock, lane, got: core::cell::OnceCell::new() },
+        reached: Cell::new(0),
         heap,
     };
     lane.run_with_frame(cx, clock, &mut frame, WORKER_FRAME_KEEP, &factory, heap)
@@ -5248,9 +5350,12 @@ fn pooled<'h>(
         return Err(DriveError::NoCodeWorkers { have });
     };
     let lanes = Lanes::new(most, heap);
+    // One shared front a suite, read and filled by all its workers ([`SuiteFront`]).
+    let mut fronts: AVec<'static, SuiteFront> = Vec::with_capacity_in(suites.len(), heap.alloc());
+    fronts.extend(suites.iter().map(|_| SuiteFront::new(heap.shared())));
     let mut sides: AVec<'static, Option<SuiteSide<'_>>> = Vec::with_capacity_in(suites.len(), heap.alloc());
-    sides.extend(suites.iter().map(|suite| {
-        suite.as_ref().map(|suite| SuiteSide { crates: suite.crates, builder: suite.builder, make_watch })
+    sides.extend(suites.iter().zip(fronts.iter()).map(|(suite, front)| {
+        suite.as_ref().map(|suite| SuiteSide { crates: suite.crates, builder: suite.builder, make_watch, front })
     }));
     let sides = sides.as_slice();
     let side = ProcsSide::of(procs);
