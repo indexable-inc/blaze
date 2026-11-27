@@ -478,7 +478,10 @@ pub fn native_outputs<'a>(
     let (cmd_id, run_seq) = native.jobs.next_run_id();
     let run_key = blaze_own::format_in!(alloc, "{key_hex}-{cmd_id}-{run_seq}");
     let mut work_guard = RunWorkGuard::new(native.work, alloc);
-    let (package_dir, ws_root_dir, listed): (String, Option<String>, Option<AVec<'a, AString<'a>>>) = match &tree {
+    // `written_root`: a fetched tree written out whose package is a folder in it (a git
+    // dependency's repository, D230): granted read-only beside the package, as a member's
+    // workspace root is, so `$CARGO_MANIFEST_DIR/../../vendor/x` reads the tree.
+    let (package_dir, ws_root_dir, listed, written_root): (String, Option<String>, Option<AVec<'a, AString<'a>>>, Option<String>) = match &tree {
         // Already the resolved root (`RealRoot`, the edge's one realpath, as Seatbelt matches
         // paths): not resolved again. For a workspace member (`root.seen()` = `/workspace/<rel>`),
         // `package_dir` (CARGO_MANIFEST_DIR + cwd) is `<workspace>/<rel>`, while the workspace
@@ -491,7 +494,7 @@ pub fn native_outputs<'a>(
             let rel = seen_str.strip_prefix("/workspace").unwrap_or("").trim_start_matches('/');
             let pkg_path = if rel.is_empty() { dir.path().to_path_buf() } else { std::fs::canonicalize(dir.path().join(rel)).unwrap_or_else(|_| dir.path().join(rel)) };
             let pkg_real = pkg_path.to_str().ok_or_else(|| NativeUnitError::Files { package: pkg(), folder: pkg_path.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
-            (pkg_real, Some(ws_real), None)
+            (pkg_real, Some(ws_real), None, None)
         }
         Tree::Mem { files, submodules, .. } => {
             if let Some((sub, commit)) = submodules.first() {
@@ -512,7 +515,13 @@ pub fn native_outputs<'a>(
             for (n, _) in files.iter() {
                 names.push(OwnString::from_str_in(n.as_str(), alloc));
             }
-            (dir, None, Some(names))
+            // The tree is written whole; the package is at the root's folder in it (`""` for a
+            // registry crate, whose tree is its package; a git package's dir, D230), the
+            // folder `CARGO_MANIFEST_DIR` and the cwd name, never the written root.
+            match root.seen().folder() {
+                "" => (dir, None, Some(names), None),
+                folder => (format!("{dir}/{folder}"), None, Some(names), Some(dir)),
+            }
         }
     };
     let out_rel = blaze_own::format_in!(alloc, "out/{}", run_key.as_str());
@@ -560,6 +569,9 @@ pub fn native_outputs<'a>(
     let mut dep_reads: AVec<'a, &str> = Vec::new_in(alloc);
     if let Some(ws) = ws_root_dir.as_deref().filter(|&ws| ws != package_dir.as_str()) {
         dep_reads.push(ws);
+    }
+    if let Some(written) = written_root.as_deref() {
+        dep_reads.push(written);
     }
     dep_reads.extend_from_slice(&laid_folders);
     let mut dep_shown: AVec<'a, (&str, &str)> = Vec::new_in(alloc);

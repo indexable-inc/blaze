@@ -22,7 +22,7 @@ use crate::script::{ScriptError, ScriptWhy};
 use crate::script_sandbox::{Refusal, Script, ScriptSandbox, SpawnRefusal, Tree};
 use crate::spawn_records::Recorded;
 use crate::spawn_route::{
-    Decoded, PinnedTool, ProbeCwd, Route, SpawnSetting, child_env, classify_probe_cwd, guest_dir_under_rel, hex,
+    Decoded, PinnedTool, ProbeCwd, Route, SpawnSetting, child_env, classify_probe_cwd, guest_dir_under_rel,
     program_found, route,
 };
 
@@ -341,7 +341,7 @@ fn a_model_executor_answers_and_its_files_land_in_out_dir() {
     }
     assert!(sandbox.stdout.windows(26).any(|w| w == b"cargo:rustc-cfg=from_child"), "the child's inherited stdout is the script's");
     let Some(key) = *model.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) else { panic!("the model was not asked") };
-    let subject = format!("spawn:{}", hex(&key.0));
+    let subject = format!("spawn:{}", blaze_hex::Hex(&key.0));
     assert!(sandbox.reads.iter().any(|read: &Read| read.subject == subject && read.digest.is_some()), "the read list holds {subject}: {:?}", sandbox.reads);
 }
 

@@ -451,15 +451,6 @@ pub(crate) fn tree_digest(files: &[(String, Vec<u8>)]) -> ContentId {
     ContentId::of(blaze_spawn::digest::TREE_DOMAIN, &bytes)
 }
 
-/// 64 lowercase hex digits.
-pub(crate) fn hex(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        out.push(char::from(b"0123456789abcdef"[usize::from(byte >> 4)]));
-        out.push(char::from(b"0123456789abcdef"[usize::from(byte & 15)]));
-    }
-    out
-}
 
 /// The bytes behind a request's reads and present files: the served tree at the script's mount
 /// (`/package` or `/workspace`, D96) and the in-memory `OUT_DIR`, by guest path.
@@ -817,10 +808,7 @@ impl ScriptSandbox {
             return Err(self.refuse(Refusal::Spawn(SpawnRefusal::TreeOnDisk { program: program.to_owned(), args: args.to_vec() })));
         };
         if let Some((sub, commit)) = submodules.first() {
-            let mut hex = blaze_own::AString::new_in(alloc);
-            for byte in commit {
-                let _ = core::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
-            }
+            let hex = blaze_hex::Hex(&commit[..]);
             return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(format!(
                 "`{program}`: package contains unpopulated git submodule `{sub}` at commit {hex}; executor spawns refuse unpopulated submodules"
             )))));
@@ -887,7 +875,7 @@ impl ScriptSandbox {
         };
         self.apply_written(program, out_dir, answer.written.as_slice())?;
         use blaze_build_script::host_tools::{SPAWN_ANSWER, SPAWN_GRANT};
-        let key = hex(&key.0);
+        let key = blaze_hex::Hex(&key.0);
         let subject = |prefix: &str| blaze_own::format_in!(alloc, "{prefix}{key}").as_str().to_owned();
         self.record(subject(SPAWN_ANSWER), Some(answer.digest(alloc)));
         if let Some(grant) = setting.executor_id(alloc) {
