@@ -155,7 +155,7 @@ fn a_shelf_opens_what_it_holds_and_names_what_it_lacks() {
     shelf.0.remove(Hex::of(&bstd.pack).as_str());
     let error = shelf::open_pack(&mut shelf, id, &bstd).expect_err("gone");
     assert_eq!(error.why, Why::Absent);
-    assert_eq!(error.what, What::Pack { name: "blaze-std".into(), version: "0.1.0".into() });
+    assert_eq!(error.what, What::pack("blaze-std", "0.1.0"));
     let said = error.to_string();
     assert!(said.contains(Hex::of(&bstd.pack).as_str()) && said.contains("/home/.blaze/v2/toolchain"), "{said}");
 

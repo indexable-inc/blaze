@@ -15,8 +15,6 @@
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
-
-extern crate alloc;
 pub mod implied;
 pub mod record;
 pub mod shelf;
