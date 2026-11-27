@@ -17,6 +17,20 @@ fn alloc() -> Alloc<'static> {
 
 /// A tar of `entries` (path, bytes; a `None` body is a folder), gzipped.
 fn tar_gz(entries: &[(&str, Option<&[u8]>)], link: Option<(&str, &str)>) -> std::vec::Vec<u8> {
+    let tar = tar_of(entries, link);
+    let mut gz = Vec::new_in(alloc());
+    blaze_deflate::gzip(tar.as_slice(), blaze_deflate::Level::Fast, alloc(), &mut gz).expect("gzip");
+    gz.as_slice().to_vec()
+}
+
+/// A tar of `entries`, as bzip2 (the test encoder; level 1, so a tar over 100k is two blocks).
+fn tar_bz2(entries: &[(&str, Option<&[u8]>)]) -> std::vec::Vec<u8> {
+    let tar = tar_of(entries, None);
+    let opts = blaze_bzip2::testing::EncodeOpts { level: 1, tables: 4, seed: 7, fault: blaze_bzip2::testing::Fault::None };
+    blaze_bzip2::testing::encode_in(tar.as_slice(), opts, alloc()).expect("bzip2").as_slice().to_vec()
+}
+
+fn tar_of(entries: &[(&str, Option<&[u8]>)], link: Option<(&str, &str)>) -> Vec<u8, Alloc<'static>> {
     let mut tar = Vec::new_in(alloc());
     let mut w = Writer::new();
     for (path, body) in entries {
@@ -29,9 +43,7 @@ fn tar_gz(entries: &[(&str, Option<&[u8]>)], link: Option<(&str, &str)>) -> std:
         w.entry(path, Make::Symlink { target }, &[], &mut tar).expect("a link");
     }
     w.finish(&mut tar).expect("the end");
-    let mut gz = Vec::new_in(alloc());
-    blaze_deflate::gzip(tar.as_slice(), blaze_deflate::Level::Fast, alloc(), &mut gz).expect("gzip");
-    gz.as_slice().to_vec()
+    tar
 }
 
 fn honest() -> std::vec::Vec<u8> {
@@ -40,8 +52,12 @@ fn honest() -> std::vec::Vec<u8> {
 }
 
 fn pin_of(bytes: &[u8], tree: TreePin) -> Archive<'static> {
+    named_pin("dist.tar.gz", bytes, tree)
+}
+
+fn named_pin(name: &str, bytes: &[u8], tree: TreePin) -> Archive<'static> {
     Archive {
-        name: String::from_str_in("dist.tar.gz", alloc()),
+        name: String::from_str_in(name, alloc()),
         size: bytes.len() as u64,
         sha256: blaze_sha256::digest(bytes),
         top: Some(String::from_str_in(TOP, alloc())),
@@ -118,8 +134,35 @@ fn an_escaping_entry_is_refused() {
 }
 
 #[test]
+fn a_tar_bz2_makes_the_same_tree_as_the_same_tar_gzipped() {
+    // Over level 1's 100k block, so the tar crosses a block (and a piece) boundary.
+    let big: std::vec::Vec<u8> = (0..150_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let include = std::format!("{TOP}/include/cef.h");
+    let lib = std::format!("{TOP}/lib/libcef.bin");
+    let entries: [(&str, Option<&[u8]>); 3] = [(TOP, None), (&include, Some(b"#define CEF 1\n")), (&lib, Some(&big))];
+    let gz = tar_gz(&entries, None);
+    let tree = match record(&gz, &pin_of(&gz, TreePin::Pending)) {
+        Err(NativeError::TreePending { got }) => got,
+        other => panic!("the gzip tar's tree: {:?}", other.map(|r| r.len())),
+    };
+    let bz2 = tar_bz2(&entries);
+    let made = record(&bz2, &named_pin("dist.tar.bz2", &bz2, TreePin::Blake3(tree))).expect("the gzip tar's tree pins the bzip2 tar");
+    let view = PackView::open(&made).expect("a record");
+    assert_eq!(view.tree().0, tree);
+    let file = view.read("lib/libcef.bin", alloc()).expect("read").expect("the file");
+    assert_eq!(file.bytes.as_slice(), &big[..]);
+    // A flipped byte inside the stream (past the header, the digest pinned to the flipped
+    // bytes so `verify` passes): the decoder refuses it, typed.
+    let mut flipped = bz2.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x20;
+    let got = record(&flipped, &named_pin("dist.tar.bz2", &flipped, TreePin::Blake3(tree)));
+    assert!(matches!(got, Err(NativeError::Bzip2(_))), "{:?}", got.map(|r| r.len()));
+}
+
+#[test]
 fn a_format_without_a_decoder_is_refused_naming_the_piece() {
-    assert!(matches!(Format::of("cef_minimal.tar.bz2"), Err(NativeError::NoDecoder { format: "bzip2", .. })));
+    assert_eq!(Format::of("cef_minimal.tar.bz2").ok(), Some(Format::TarBz2));
     assert!(matches!(Format::of("llvm.tar.xz"), Err(NativeError::NoDecoder { format: "xz", .. })));
     assert!(matches!(Format::of("x.zip"), Err(NativeError::UnknownFormat)));
     assert_eq!(Format::of("x.tar.zst").ok(), Some(Format::TarZst));
