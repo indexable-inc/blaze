@@ -30,15 +30,8 @@ exclude = [
     "library",
     # Patched below; its own tests need dev-dependencies blaze has no use for.
     "vendor/sonic-rs",
-    # Patched below; its own tests and benches need dev-dependencies blaze has no use for.
-    "vendor/arrow-buffer",
-    # Its own tests need dev-dependencies blaze has no use for (vendor/blake3-servil/SOURCE.md).
-    "vendor/blake3-servil",
     # Patched below; its own tests need dev-dependencies blaze has no use for (vendor/wasmtime/SOURCE.md).
     "vendor/wasmtime",
-    # Charon's library (charon_lib), built only as a dependency of hir-ty-charon
-    # (vendor/charon/SOURCE.md).
-    "vendor/charon/charon",
     # blaze's zstd, picked per target: patched below (vendor/zstd-sys/SOURCE.md); libzstd-rs-sys
     # is its wasm implementation, built only there (vendor/libzstd-rs-sys/SOURCE.md).
     "vendor/zstd-sys",
