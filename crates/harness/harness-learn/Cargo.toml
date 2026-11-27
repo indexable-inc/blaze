@@ -17,3 +17,6 @@ blaze-text.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }
+# `bstd::test::{assert_eq, assert_ne, expect_ok, expect_err}`: a test's checks print by reflection, so no type here
+# derives `Debug` for them.
+blaze-std.workspace = true

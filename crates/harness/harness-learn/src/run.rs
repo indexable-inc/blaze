@@ -336,6 +336,7 @@ mod tests {
     use super::*;
     use blaze_own::DefaultIn;
     use blaze_own::testing::TestHeap;
+    use bstd::test::{assert_eq, assert_ne};
 
     const H: TestHeap = TestHeap;
 

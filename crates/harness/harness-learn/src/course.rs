@@ -32,8 +32,6 @@ pub struct Course<A: Allocator> {
 }
 
 /// One sitting: a few ideas told and asked back.
-// `Debug` for the tests' `unwrap_err` (blaze-text: a `Debug` for `unwrap`/`assert_eq!` is the derived one).
-#[cfg_attr(test, derive(Debug))]
 pub struct Lesson<A: Allocator> {
     /// Stable within its course.
     pub id: String<A>,
@@ -45,7 +43,6 @@ pub struct Lesson<A: Allocator> {
 }
 
 /// One screen of a lesson.
-#[cfg_attr(test, derive(Debug))]
 pub enum Step<A: Allocator> {
     /// One small idea, told: a title and a few sentences of markdown (at most [`READ_WORDS_MAX`] words), with an
     /// optional block of code or a worked example under it.
@@ -153,7 +150,8 @@ impl<A: Allocator> core::fmt::Display for CourseError<A> {
     }
 }
 
-/// For `unwrap` in tests: the same text.
+/// The `Debug` bound of `core::error::Error`: the same text. (Tests need none: `bstd::test::expect_ok` prints by
+/// reflection.)
 impl<A: Allocator> core::fmt::Debug for CourseError<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&Shown(self), f)
@@ -540,6 +538,7 @@ mod tests {
     use super::*;
     use blaze_json::{KeyOrder, WriteOptions};
     use blaze_own::testing::TestHeap;
+    use bstd::test::{assert_eq, expect_err, expect_ok};
 
     const H: TestHeap = TestHeap;
 
@@ -572,7 +571,7 @@ mod tests {
 
     #[test]
     fn a_tutors_fenced_answer_parses_into_a_lesson() {
-        let l = outline().with_steps(LESSON, H).unwrap();
+        let l = expect_ok(outline().with_steps(LESSON, H));
         assert_eq!(l.steps.len(), 4);
         let mut checks = l.checks();
         assert!(checks.next() == Some("c1") && checks.next() == Some("f1") && checks.next() == Some("o1") && checks.next().is_none());
@@ -587,7 +586,7 @@ mod tests {
     #[test]
     fn an_answer_past_the_options_is_refused_by_name() {
         let text = r#"{"steps": [{"kind": "choice", "id": "c", "prompt": "p", "options": ["a", "b"], "answer": 2, "why": "w"}]}"#;
-        let e = outline().with_steps(text, H).unwrap_err();
+        let e = expect_err(outline().with_steps(text, H));
         assert!(matches!(&e, CourseError::AnswerOutOfRange { lesson, id, answer: 2, options: 2 } if lesson == "l1" && id == "c"));
         assert!(text_in(H, |o| o.show(&e)).contains("\"c\""));
     }
@@ -604,7 +603,7 @@ mod tests {
     #[test]
     fn a_saved_course_reads_and_writes_in_its_old_shape() {
         let saved = r#"{"id":"rust-borrows","title":"Borrowing","goal":"Read borrow errors","lessons":[{"id":"l1","title":"Borrows","about":"What a reference is","steps":[{"kind":"read","title":"A borrow","body":"A reference borrows a value.","code":""},{"kind":"choice","id":"c1","prompt":"Who owns `s`?","code":"let r = &s;","options":["r","s"],"answer":1,"why":"A borrow never moves ownership."},{"kind":"fill","id":"f1","prompt":"A `&mut T` is a ___ borrow.","answer":"mutable","accept":["unique"],"why":"One at a time."},{"kind":"order","id":"o1","prompt":"A value's life","items":["created","borrowed","dropped"],"why":"A borrow cannot outlive its value."}]},{"id":"l2","title":"Lifetimes","about":"How long a borrow lasts","steps":[]}]}"#;
-        let course = Course::parse(saved, H).unwrap();
+        let course = expect_ok(Course::parse(saved, H));
         assert!(json(&course) == saved);
     }
 
@@ -616,7 +615,7 @@ mod tests {
             {"id": "a", "title": "A", "about": "x", "steps": [{"kind": "read", "title": "t", "body": "b", "note": "?"},
              {"kind": "fill", "id": "f", "prompt": "p", "answer": "x", "why": "w"}]},
             {"id": "b", "title": "B", "about": "y"}]}"#;
-        let course = Course::parse(text, H).unwrap();
+        let course = expect_ok(Course::parse(text, H));
         let want = r#"{"id":"k","title":"K","goal":"g","lessons":[{"id":"a","title":"A","about":"x","steps":[{"kind":"read","title":"t","body":"b","code":""},{"kind":"fill","id":"f","prompt":"p","answer":"x","accept":[],"why":"w"}]},{"id":"b","title":"B","about":"y","steps":[]}]}"#;
         assert!(json(&course) == want);
     }
@@ -624,7 +623,7 @@ mod tests {
     #[test]
     fn an_unknown_kind_of_step_is_refused_naming_it() {
         let text = r#"{"steps": [{"kind": "quiz", "id": "q"}]}"#;
-        let e = outline().with_steps(text, H).unwrap_err();
+        let e = expect_err(outline().with_steps(text, H));
         assert!(matches!(e, CourseError::Json { what: "lesson's steps", .. }));
         assert!(text_in(H, |o| o.show(&e)).contains("quiz"));
     }

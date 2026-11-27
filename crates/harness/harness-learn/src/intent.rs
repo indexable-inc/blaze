@@ -146,6 +146,7 @@ fn clean(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bstd::test::assert_eq;
 
     fn learns(m: &str) -> &str {
         match of(m) {

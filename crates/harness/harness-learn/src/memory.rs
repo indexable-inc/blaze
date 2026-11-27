@@ -420,6 +420,7 @@ mod tests {
     use blaze_data::decode_lossy;
     use blaze_json::{KeyOrder, Limits, Style, WriteOptions};
     use blaze_own::testing::TestHeap;
+    use bstd::test::assert_eq;
 
     const H: TestHeap = TestHeap;
 
