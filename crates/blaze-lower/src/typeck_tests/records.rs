@@ -19,9 +19,10 @@
 //! - change `if matches!(base, tc::StructBase::None) {` to `if true {`:
 //!   `a_literal_with_a_base_files_no_schema` fails on `{ a: 9u8, ..r }`.
 //!
-//! `a_defaults_literal_with_no_record_type_is_e0282` pins the blaze-typeck change this lane
-//! could not make (rules/adt.rs `expr_record`, state 0): it fails with
-//! `Malformed(NoRecordSchema(..))` until that lands.
+//! `a_defaults_literal_with_no_record_type_is_e0282` pins blaze-typeck's rules/adt.rs
+//! `expr_record`, state 0: a `..` literal with no expected record type is a finding at the
+//! literal (here the `let`'s undecided variable, E0282), never `Malformed(NoRecordSchema(..))`
+//! (blaze-typeck suite/fallbacks.rs covers the no-type and non-record cases).
 
 use std::string::String;
 use std::vec::Vec as StdVec;
@@ -175,8 +176,8 @@ fn literals_with_no_base_check_from_text() {
 
 /// `{ a: 1u8, .. }` with no record type expected is ill-formed (records.md, "Values": it
 /// "need[s] a known expected record type and say[s] so"): a user's error at the literal,
-/// E0282 (`AnnotationsNeeded`), never `Malformed` (which says blaze's own data is broken).
-/// Needs the blaze-typeck change to rules/adt.rs `expr_record` state 0 (this lane's report).
+/// E0282 (`AnnotationsNeeded`: `d`'s type is an undecided variable, the literal's expected
+/// type), never `Malformed` (which says blaze's own data is broken).
 ///
 /// Prints: `test typeck_tests::records::a_defaults_literal_with_no_record_type_is_e0282 ... ok`
 #[test]

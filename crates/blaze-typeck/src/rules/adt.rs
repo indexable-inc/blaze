@@ -562,7 +562,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Structural record literal `{ b: 1u8, a: 2i32 }` and record update `{ a: 9, ..base }`.
     /// States:
     /// - 0: dispatch `StructBase::Expr` (push base -> state 1) vs `StructBase::None`/`Defaults`
-    ///   (expected record -> state 3, inferred anonymous record -> state 4).
+    ///   (expected record -> state 3, inferred anonymous record -> state 4; `Defaults` with no
+    ///   expected record -> a finding at the literal, then state 3 with `f.b == 1`).
     /// - 1: base finished; resolve base record type, fall through to state 2.
     /// - 2: check written fields against base record type, then record `fru_fields` and finish.
     /// - 3: check written fields against expected record type, check missing fields, finish.
@@ -622,6 +623,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             f.b = 0;
                             f.state = 3;
                         }
+                    } else if base == StructBase::Defaults {
+                        // `{ a: 1, .. }` takes its other fields' defaults from its type, so it
+                        // needs a known expected record type (records.md, "Values"); the
+                        // lowering files no schema for it (its names are a subset of the
+                        // type's). A user's error at the literal, never `Malformed`: an
+                        // undecided variable is E0282 with its origin, another type E0308,
+                        // no type at all `RecordDefaultsNeedType`. The literal is the error
+                        // type; state 3 with `f.b == 1` still checks each written field's
+                        // expression, with no expectation and no field findings.
+                        match f.expect.only_has_type() {
+                            Some(t) => {
+                                let r = self.structurally_resolve(t, At::Expr(e))?;
+                                if !matches!(self.view(r), TyView::Error) {
+                                    self.diag(DiagCode::Mismatch, At::Expr(e), About::expected(r));
+                                }
+                            }
+                            None => {
+                                let about = match inits.first() {
+                                    Some(init) => About::Name(init.name),
+                                    None => About::found(self.common.err),
+                                };
+                                self.diag(DiagCode::RecordDefaultsNeedType, At::Expr(e), about);
+                            }
+                        }
+                        f.t = self.common.err;
+                        f.b = 1;
+                        f.state = 3;
                     } else {
                         f.b = 2;
                         f.state = 4;

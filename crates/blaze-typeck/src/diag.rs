@@ -46,6 +46,12 @@ pub enum DiagCode {
     IfWithoutElse,
     /// E0282: type annotations needed.
     AnnotationsNeeded,
+    /// E0282: a record literal with `..` and no base (`{ a: 1, .. }`, `#![blaze::records]`)
+    /// takes its other fields' defaults from its type, and no type is expected there at all
+    /// (records.md, "Values": it needs a known expected record type and says so). `name` is
+    /// the first written field (rules/adt.rs `expr_record`, state 0). An expected type still
+    /// undecided is [`DiagCode::AnnotationsNeeded`]; one that is not a record, `Mismatch`.
+    RecordDefaultsNeedType,
     /// E0283: type annotations needed, a trait goal other than `Sized` still ambiguous at the
     /// end ("cannot satisfy `A: Conv<_>`"; rustc's `maybe_report_ambiguity`).
     CannotSatisfy,
@@ -238,7 +244,7 @@ impl DiagCode {
             | DiagCode::TargetFeatureToSafeFnPointer => "E0308",
             DiagCode::TargetFeatureContextUnread => "E0000",
             DiagCode::IfWithoutElse => "E0317",
-            DiagCode::AnnotationsNeeded => "E0282",
+            DiagCode::AnnotationsNeeded | DiagCode::RecordDefaultsNeedType => "E0282",
             DiagCode::CannotSatisfy => "E0283",
             DiagCode::ProjectionMismatch => "E0271",
             DiagCode::NonExhaustiveMatch => "E0004",
