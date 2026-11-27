@@ -1445,7 +1445,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
 
-    let renderer = Renderer::new(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?);
+    let renderer = Renderer::new(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, grants.alloc);
     let layer = CAMetalLayer::new();
     layer.setDevice(Some(&**renderer.device()));
     layer.setPixelFormat(gpu::PIXEL_FORMAT);

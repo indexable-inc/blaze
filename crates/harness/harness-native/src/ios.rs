@@ -300,7 +300,10 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
     let bounds = window.bounds();
     // SAFETY: UIView's designated initialiser, on a fresh allocation of its subclass.
     let view: Retained<HarnessView> = unsafe { msg_send![HarnessView::alloc(mtm), initWithFrame: bounds] };
-    let renderer = Renderer::new(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?);
+    let alloc = LAUNCH
+        .with(|l| l.borrow().as_ref().map(|g| g.alloc))
+        .ok_or_else(|| "harness-native: the scene connected without main's grants (ios::run hands them over)".to_owned())?;
+    let renderer = Renderer::new(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, alloc);
     // SAFETY: the view's layer is a CAMetalLayer (`layerClass`).
     let layer: Retained<CAMetalLayer> = unsafe { Retained::cast_unchecked(view.layer()) };
     layer.setDevice(Some(&**renderer.device()));

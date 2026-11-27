@@ -455,7 +455,7 @@ impl App {
                 if let PalGlyph::Kind(kind) = glyph { crate::look::kind_mark(w, icon.entity(), kind); }
             }
             if let Some(words) = row.part("words") {
-                if let Some(name) = words.part("name") { name.text(&library_title(title)); }
+                if let Some(name) = words.part("name") { name.text(&library_title(title, &mut self.formulas.borrow_mut())); }
                 if let Some(label) = words.part("meta") { label.text(meta); }
             }
             if let Some(hit) = self.library.hits.iter().find(|h| h.session.key == *key) {
@@ -472,7 +472,7 @@ impl App {
                 if let Some(source) = content.part("source") {
                     source.text(selected.map_or("Conversation preview", |row| row.3.as_str()));
                 }
-                if let Some(title) = content.part("title") { title.text(&selected.map_or_else(|| "Find a conversation".to_owned(), |row| library_title(&row.2))); }
+                if let Some(title) = content.part("title") { title.text(&selected.map_or_else(|| "Find a conversation".to_owned(), |row| library_title(&row.2, &mut self.formulas.borrow_mut()))); }
                 if let Some(identity) = content.part("identity") { identity.text(hit.map_or("", |h| h.session.chat_id.as_str())); }
                 if let Some(excerpt) = content.part("excerpt") {
                     let text = hit.map_or_else(|| if selected.is_some() { "Open this chat to view its conversation." } else { "Search your Claude, Codex and Harness chats by title, ID, or anything said in the conversation." }, |h| h.snippet.as_str());
@@ -486,10 +486,10 @@ impl App {
 }
 
 /// Search titles are labels, not raw Markdown. A task's quoted name stands on its own; the full source stays in its tooltip.
-fn library_title(source: &str) -> String {
+fn library_title(source: &str, formulas: &mut harness_native_render::math::Formulas<'static>) -> String {
     let source = source.trim();
     let task = source.strip_prefix("Task:").map(str::trim);
     let source = task.and_then(|t| t.strip_prefix('"').and_then(|t| t.split_once('"').map(|(name, _)| name))).unwrap_or(source);
     let source = source.trim_start_matches('#').trim();
-    harness_native_render::markdown::inline(source).text.split_whitespace().collect::<Vec<_>>().join(" ")
+    harness_native_render::markdown::inline(source, formulas).text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

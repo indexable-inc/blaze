@@ -227,6 +227,8 @@ pub struct App {
     home_dir: String,
     /// The wall clock in Unix milliseconds, set at the top of each [`App::frame`]: the one "now" the frame's cores read.
     unix_ms: i64,
+    /// The formulas inline markdown has typeset (`markdown::inline`), remembered for the app's life in its heap.
+    formulas: core::cell::RefCell<harness_native_render::math::Formulas<'static>>,
     /// Whether a chat shows every step of a turn (native.json `chat_steps` = `all`), read once at start.
     steps_all: bool,
     /// Fonts, glyph atlas, layouts and pictures, and the paint pass shared with harness-video (harness-native-render).
@@ -614,7 +616,10 @@ impl App {
             bar: bar.id(),
             row_menu: row_menu.id(),
         };
-        let mut paint = Painter::new(TypeLook { code_scale: 1.0, ..TypeLook::default() });
+        let mut paint = Painter::new(harness_native_render::paint::PainterOpts {
+            look: TypeLook { code_scale: 1.0, ..TypeLook::default() },
+            alloc,
+        });
         let grid = Grid::new(&mut paint.fonts, TERM_SIZE, 2.0, alloc);
         // F3's overlay as it was left (native.json `stats`), or HARNESS_NATIVE_STATS=1|0 over that.
         let stats_asked = match config.get(crate::config::Var::Stats) {
@@ -631,6 +636,7 @@ impl App {
             config,
             home_dir,
             unix_ms: 0,
+            formulas: core::cell::RefCell::new(harness_native_render::math::Formulas::new(alloc)),
             steps_all,
             paint: core::cell::RefCell::new(paint),
             terms,
