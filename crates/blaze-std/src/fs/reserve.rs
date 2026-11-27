@@ -10,7 +10,7 @@ use blaze_core::{
 };
 use blaze_own::Share as _;
 
-use super::{Dir, DirName, Durable, EntryKind, FsError, FsKind, FsOp, Meta, ReadWrite, answered_error, driver_error, stat};
+use super::{Dir, DirName, Durable, EntryKind, FsError, FsKind, FsOp, Meta, ReadWrite, Reserving, stat};
 use crate::{Stopped, cx::Cx, io::Io, path::Path};
 
 /// Bounded teardown window for settling an in-flight reservation effect or removing an abandoned
@@ -31,8 +31,7 @@ fn retag(effect: Effect, tag: Tag) -> Effect {
 fn reserve_error(key: &FileName, err: ReserveError) -> FsError {
     match err.why {
         Why::Failed(io_err) => FsError::new(FsOp::Publish, key, FsKind::Driver(io_err.0)),
-        Why::Answer(got) => answered_error(FsOp::Publish, key, &got),
-        Why::TooLong { .. } | Why::NotNow => driver_error(FsOp::Publish, key, &err),
+        Why::Answer(_) | Why::TooLong { .. } | Why::NotNow => FsError::new(FsOp::Publish, key, FsKind::Reserve(err)),
     }
 }
 
@@ -192,20 +191,20 @@ impl Dir<ReadWrite> {
                         Some(f) => {
                             let Some(buf) = guard.mapping.as_mut().map(MappingWrite::bytes_mut) else {
                                 let _ = guard.abandon_now();
-                                return Err(driver_error(FsOp::Publish, &key, &"reserve mapping missing"));
+                                return Err(FsError::new(FsOp::Publish, &key, FsKind::Reserving(Reserving::MappingMissing)));
                             };
                             f(buf)
                         }
                         None => {
                             let _ = guard.abandon_now();
-                            return Err(driver_error(FsOp::Publish, &key, &"reserve write invoked twice"));
+                            return Err(FsError::new(FsOp::Publish, &key, FsKind::Reserving(Reserving::WriteTwice)));
                         }
                     };
                     match outcome {
                         Ok(len) => {
                             let Some(mapping) = guard.mapping.take() else {
                                 let _ = guard.abandon_now();
-                                return Err(driver_error(FsOp::Publish, &key, &"reserve mapping missing"));
+                                return Err(FsError::new(FsOp::Publish, &key, FsKind::Reserving(Reserving::MappingMissing)));
                             };
                             let effect = match guard.reserve.finish(mapping, len) {
                                 Ok(effect) => effect,
@@ -253,7 +252,7 @@ impl Dir<ReadWrite> {
                 }
                 Ok(Next::Abandoned) => {
                     guard.active = false;
-                    return Err(driver_error(FsOp::Publish, &key, &"reservation abandoned unexpectedly"));
+                    return Err(FsError::new(FsOp::Publish, &key, FsKind::Reserving(Reserving::Abandoned)));
                 }
                 Err(err) => {
                     let _ = guard.abandon_now();

@@ -207,14 +207,16 @@ pub enum LeafError {
     /// Not a valid relative [`Path`] (empty, rooted, `.`, `..`, `\`, or NUL).
     Path(crate::path::PathError),
     /// Contains a `/` separator and therefore names a nested path rather than a direct child.
-    Nested { raw: String },
+    Nested { raw: Path },
 }
 
 impl fmt::Display for LeafError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LeafError::Path(e) => fmt::Display::fmt(e, f),
-            LeafError::Nested { raw } => write!(f, "leaf name {raw:?} contains `/`: a flat Dir accesses only direct children"),
+            LeafError::Nested { raw } => {
+                write!(f, "leaf name {:?} contains `/`: a flat Dir accesses only direct children", raw.as_str())
+            }
         }
     }
 }
@@ -226,7 +228,7 @@ impl Leaf {
     pub fn new(raw: &str) -> Result<Leaf, LeafError> {
         let path = Path::new(raw).map_err(LeafError::Path)?;
         if path.as_str().as_bytes().contains(&b'/') {
-            return Err(LeafError::Nested { raw: alloc::borrow::ToOwned::to_owned(raw) });
+            return Err(LeafError::Nested { raw: path });
         }
         Ok(Leaf(path))
     }
@@ -483,13 +485,14 @@ impl FileLock {
                 if len_u64 > max_bytes {
                     return Ok(BoundedRead::Oversized);
                 }
-                let len = usize::try_from(len_u64).map_err(|_| driver_error(FsOp::Read, &name, &"record length overflow"))?;
-                let cap = len.checked_add(1).ok_or_else(|| driver_error(FsOp::Read, &name, &"record capacity overflow"))?;
+                let too_long = || FsError::new(FsOp::Read, &name, FsKind::TooLong { len: len_u64 });
+                let len = usize::try_from(len_u64).map_err(|_| too_long())?;
+                let cap = len.checked_add(1).ok_or_else(too_long)?;
                 let mut bytes = blaze_own::Vec::with_capacity_in(cap, alloc);
                 bytes.resize(cap, 0u8);
                 let mut filled = 0usize;
                 while filled < cap {
-                    let step_off = u64::try_from(filled).map_err(|_| driver_error(FsOp::Read, &name, &"read offset overflow"))?;
+                    let step_off = u64::try_from(filled).map_err(|_| too_long())?;
                     let Some(dst) = bytes.as_mut_slice().get_mut(filled..) else {
                         break;
                     };
@@ -900,10 +903,67 @@ pub enum FsKind {
     /// open file's `fstat` said `stated` bytes and the read found `read` (one more: it grew).
     /// Nothing was added.
     Moved { stated: u64, read: u64 },
-    /// The driver failed it, saying this.
+    /// The driver failed it, saying this (blaze-core's `IoError`, the driver's words).
     Driver(String),
-    /// The driver answered with a completion of another kind: a driver's bug.
-    Answered(String),
+    /// The driver answered what the call cannot take: a driver's bug, named.
+    Answered(Answered),
+    /// A record written in place ([`Dir::reserve`]) was refused by its state machine:
+    /// blaze-core's error, the step and why.
+    Reserve(blaze_core::reserve::ReserveError),
+    /// The write in place lost its order on bstd's side: a bstd bug, named.
+    Reserving(Reserving),
+    /// A file of `len` bytes is longer than this machine's memory can index.
+    TooLong { len: u64 },
+    /// A confined call ([`Dir`] confined beneath its root) met a part of the path it refuses.
+    Confined(Confined),
+    /// A native world has no open descriptor of its root to lock beneath.
+    NoRootDescriptor,
+}
+
+/// What a driver answered that a call cannot take ([`FsKind::Answered`]).
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub enum Answered {
+    /// A completion of another kind than the call makes, as its `Debug` shows it (owed:
+    /// blaze-core's `Done::kind`, which names a completion with no message made).
+    Other(String),
+    /// A listing held `name`, which is no path beneath the folder listed.
+    NotBeneath { name: FileName },
+    /// A listing of `listed`, not of the folder asked.
+    OtherListing { listed: DirName },
+    /// A part's read gave `read` bytes at `at` of a part that ends at `end` (none, or more
+    /// than asked).
+    ShortPart { read: usize, at: u64, end: u64 },
+}
+
+impl fmt::Display for Answered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Answered::Other(done) => f.write_str(done),
+            Answered::NotBeneath { name } => write!(f, "a listing with {name}, which is no path beneath it"),
+            Answered::OtherListing { listed } => write!(f, "a listing of {listed}, not of the folder asked"),
+            Answered::ShortPart { read, at, end } => write!(f, "{read} bytes read at {at} of a part that ends at {end}"),
+        }
+    }
+}
+
+/// Where [`Dir::reserve`]'s own order broke ([`FsKind::Reserving`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reserving {
+    /// The mapping to write was not held when the write came.
+    MappingMissing,
+    /// The write was asked for a second time.
+    WriteTwice,
+    /// The reservation was abandoned while it was being stored.
+    Abandoned,
+}
+
+/// What a confined call refused ([`FsKind::Confined`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Confined {
+    /// A folder above the leaf is no path of its own.
+    PrefixNotPath,
+    /// A part of the path is a symbolic link or a file, not a directory.
+    NotADirectory,
 }
 
 /// A file call that failed: the call, the file (under the driver's root) and how.
@@ -964,6 +1024,14 @@ impl fmt::Display for FsError {
             FsKind::Answered(done) => {
                 write!(f, "bstd::fs {op} of {path}: the driver answered {done} (a driver's bug)")
             }
+            FsKind::Reserve(error) => write!(f, "bstd::fs {op} of {path}: {error}"),
+            FsKind::Reserving(why) => write!(f, "bstd::fs {op} of {path}: the write in place lost its order ({why:?}, a bstd bug)"),
+            FsKind::TooLong { len } => write!(f, "bstd::fs {op} of {path}: {len} bytes is more than this machine's memory indexes"),
+            FsKind::Confined(Confined::PrefixNotPath) => write!(f, "bstd::fs {op} of {path}: a folder above it is no path"),
+            FsKind::Confined(Confined::NotADirectory) => {
+                write!(f, "bstd::fs {op} of {path}: a symbolic link (or a file) where a confined call needs a directory")
+            }
+            FsKind::NoRootDescriptor => write!(f, "bstd::fs {op} of {path}: the native world has no open descriptor of its root"),
         }
     }
 }
@@ -1019,7 +1087,7 @@ impl FsError {
     pub fn stopped(&self) -> Option<&Stopped> {
         match &self.kind {
             FsKind::Stopped(stopped) => Some(stopped),
-            FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory | FsKind::Exists | FsKind::OverQuota(..) | FsKind::Stale { .. } | FsKind::Moved { .. } | FsKind::Driver(..) | FsKind::Answered(..) => None,
+            FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory | FsKind::Exists | FsKind::OverQuota(..) | FsKind::Stale { .. } | FsKind::Moved { .. } | FsKind::Driver(..) | FsKind::Answered(..) | FsKind::Reserve(..) | FsKind::Reserving(..) | FsKind::TooLong { .. } | FsKind::Confined(..) | FsKind::NoRootDescriptor => None,
         }
     }
 }
@@ -1029,18 +1097,13 @@ fn driver_error(op: FsOp, path: &(impl Named + ?Sized), value: &dyn fmt::Display
     FsError::new(op, path, FsKind::Driver(format!("{value}")))
 }
 
-/// Builds an `FsError` carrying a formatted `Display` message as `FsKind::Answered`.
-fn answered_error(op: FsOp, path: &(impl Named + ?Sized), value: &dyn fmt::Display) -> FsError {
-    FsError::new(op, path, FsKind::Answered(format!("{value}")))
-}
-
 /// `done`, which was not what `op` expects, as its error.
 fn unexpected(op: FsOp, path: &(impl Named + ?Sized), done: Done) -> FsError {
     let kind = match done {
-        // alloc: an error's message.
+        // The driver's words, moved (blaze-core's `IoError`).
         Done::Failed(error) => FsKind::Driver(error.0),
-        // alloc: an error's message.
-        done => FsKind::Answered(format!("{done:?}")),
+        // alloc: an error's message, until blaze-core names a completion's kind (`Done::kind`).
+        done => FsKind::Answered(Answered::Other(format!("{done:?}"))),
     };
     FsError::new(op, path, kind)
 }
@@ -1630,9 +1693,9 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             let rest = self.base.holds(name).then(|| name.as_str().get(start..)).flatten();
             let beneath = rest.and_then(|rest| Path::new(rest).ok());
             let Some(path) = beneath else {
-                // alloc: an error's message.
-                let said = format!("a listing with {name}, which is no path beneath it");
-                return Err(FsError::new(FsOp::List, &self.base, FsKind::Answered(said)));
+                // clone: an error's name, a refcount.
+                let answered = Answered::NotBeneath { name: name.clone() };
+                return Err(FsError::new(FsOp::List, &self.base, FsKind::Answered(answered)));
             };
             found.try_reserve(1).map_err(|_| {
                 let stopped = Stopped::OutOfMemory { arena: "bstd::fs list", asked: size_of::<(Path, Meta)>() };
@@ -1768,9 +1831,9 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             done => return Err(unexpected(FsOp::Entries, &dir, done)),
         };
         if listing.dir() != &dir {
-            // alloc: an error's message.
-            let said = format!("a listing of {}, not of the folder asked", listing.dir());
-            return Err(FsError::new(FsOp::Entries, &dir, FsKind::Answered(said)));
+            // clone: an error's name, a refcount.
+            let answered = Answered::OtherListing { listed: listing.dir().clone() };
+            return Err(FsError::new(FsOp::Entries, &dir, FsKind::Answered(answered)));
         }
         Ok(Entries { listing, path })
     }
@@ -1864,7 +1927,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         for (idx, _) in raw_rel.match_indices('/') {
             let Some(prefix) = raw_rel.get(..idx) else { continue };
             let Ok(sub) = Path::new(prefix) else {
-                return Err(FsError::new(op, name, FsKind::Driver("invalid path prefix".into())));
+                return Err(FsError::new(op, name, FsKind::Confined(Confined::PrefixNotPath)));
             };
             prefixes.try_reserve(1).map_err(|_| {
                 let stopped = Stopped::OutOfMemory { arena: "bstd::fs confined prefixes", asked: size_of::<Path>() };
@@ -1877,7 +1940,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             match looks.get(i).map(|l| l.kind) {
                 Some(EntryKind::Dir) => {}
                 Some(EntryKind::Gone) => return Ok(Some(EntryKind::Gone)),
-                _ => return Err(FsError::new(op, &self.beneath(sub), FsKind::Driver("symbolic link refused in confined op".into()))),
+                _ => return Err(FsError::new(op, &self.beneath(sub), FsKind::Confined(Confined::NotADirectory))),
             }
         }
         Ok(looks.get(prefixes.len()).map(|l| l.kind))
@@ -1903,7 +1966,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             Some(EntryKind::Dir) => {}
             Some(EntryKind::Gone) => return Ok(None),
             Some(EntryKind::File) => return Err(FsError::new(FsOp::Entries, &dir_name, FsKind::NotADirectory)),
-            _ => return Err(FsError::new(FsOp::Entries, &dir_name, FsKind::Driver("symbolic link refused in confined entries".into()))),
+            _ => return Err(FsError::new(FsOp::Entries, &dir_name, FsKind::Confined(Confined::NotADirectory))),
         }
         self.list_one(cx, dir_name, owned_path).map(Some)
     }
@@ -1926,7 +1989,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             Some(EntryKind::File) => {}
             Some(EntryKind::Dir) => return Err(FsError::new(FsOp::Read, &name, FsKind::IsADirectory)),
             Some(EntryKind::Gone) => return Err(FsError::new(FsOp::Read, &name, FsKind::NotFound)),
-            _ => return Err(FsError::new(FsOp::Read, &name, FsKind::Driver("symbolic link refused in confined read".into()))),
+            _ => return Err(FsError::new(FsOp::Read, &name, FsKind::Confined(Confined::NotADirectory))),
         }
         let file = name.share();
         match call(&self.io, cx, FsOp::Read, &name, |tag| Effect::Read { file, at, len, tag })? {
@@ -1959,7 +2022,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             Some(EntryKind::File) => {}
             Some(EntryKind::Dir) => return Err(FsError::new(FsOp::Read, &name, FsKind::IsADirectory)),
             Some(EntryKind::Gone) => return Err(FsError::new(FsOp::Read, &name, FsKind::NotFound)),
-            _ => return Err(FsError::new(FsOp::Read, &name, FsKind::Driver("symbolic link refused in confined read".into()))),
+            _ => return Err(FsError::new(FsOp::Read, &name, FsKind::Confined(Confined::NotADirectory))),
         }
         let file = name.share();
         match call(&self.io, cx, FsOp::Read, &name, |tag| Effect::ReadAll { file, tag })? {
@@ -2181,9 +2244,8 @@ impl Dir<ReadWrite> {
                             done => return Err(unexpected(FsOp::Publish, of, done)),
                         };
                         if read.is_empty() || read.len() > len {
-                            // alloc: an error's words.
-                            let said = format!("{} bytes read at {at} of a part that ends at {end}", read.len());
-                            return Err(FsError::new(FsOp::Publish, of, FsKind::Answered(said)));
+                            let answered = Answered::ShortPart { read: read.len(), at, end };
+                            return Err(FsError::new(FsOp::Publish, of, FsKind::Answered(answered)));
                         }
                         bytes.extend_from_slice(&read);
                         at += read.len() as u64;
@@ -2397,9 +2459,8 @@ impl Dir<ReadWrite> {
         let name = self.beneath(path);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.io.is_native_driver() {
-            let root_dir = self.io.native_root_dir().ok_or_else(|| {
-                driver_error(FsOp::Publish, &name, &"native world missing opened root directory descriptor")
-            })?;
+            let root_dir =
+                self.io.native_root_dir().ok_or_else(|| FsError::new(FsOp::Publish, &name, FsKind::NoRootDescriptor))?;
             let native = crate::rt::lock_exclusive_off_thread(cx, root_dir, name.as_str()).map_err(|err| match err {
                 crate::rt::NativeLockErr::Stopped(s) => FsError::new(FsOp::Publish, &name, FsKind::Stopped(s)),
                 crate::rt::NativeLockErr::Driver(msg) => driver_error(FsOp::Publish, &name, &msg.as_str()),
