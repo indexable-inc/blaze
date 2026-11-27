@@ -1,6 +1,54 @@
 [workspace]
 members = [
     "crates/*",
+    # The harness app and daemon (crates/harness/README.md), one entry each: `crates/harness` is in `exclude`, which a
+    # glob here would not override.
+    "crates/harness/harness",
+    "crates/harness/harness-browser",
+    "crates/harness/harness-chat",
+    "crates/harness/harness-chat-library",
+    "crates/harness/harness-ghostty-config",
+    "crates/harness/harness-learn",
+    "crates/harness/harness-mach",
+    "crates/harness/harness-native",
+    "crates/harness/harness-native-api",
+    "crates/harness/harness-native-blaze",
+    "crates/harness/harness-native-ecs",
+    "crates/harness/harness-native-flecs",
+    "crates/harness/harness-native-flecs-derive",
+    "crates/harness/harness-native-kip",
+    "crates/harness/harness-native-model",
+    "crates/harness/harness-native-render",
+    "crates/harness/harness-native-scroll-physics",
+    "crates/harness/harness-native-shaders",
+    "crates/harness/harness-native-ui-browser-api",
+    "crates/harness/harness-native-ui-draw",
+    "crates/harness/harness-native-ui-draw-api",
+    "crates/harness/harness-native-ui-inline",
+    "crates/harness/harness-native-ui-input",
+    "crates/harness/harness-native-ui-input-api",
+    "crates/harness/harness-native-ui-layout",
+    "crates/harness/harness-native-ui-layout-api",
+    "crates/harness/harness-native-ui-look-api",
+    "crates/harness/harness-native-ui-motion",
+    "crates/harness/harness-native-ui-motion-api",
+    "crates/harness/harness-native-ui-node-api",
+    "crates/harness/harness-native-ui-prims",
+    "crates/harness/harness-native-ui-spring-api",
+    "crates/harness/harness-native-ui-state-api",
+    "crates/harness/harness-native-ui-text-api",
+    "crates/harness/harness-native-ui-timeline",
+    "crates/harness/harness-native-ui-timeline-api",
+    "crates/harness/harness-native-ui-view",
+    "crates/harness/harness-proto",
+    "crates/harness/harness-video",
+    "crates/harness/harness-vt",
+    # The site's renderer (site/renderer/README.md; still built by cargo in site.yaml, a known gap) and the explore
+    # page's wasm core. site/renderer/serve is not a member: a wasi:http demo nothing builds, listed for deletion.
+    "site/renderer/core",
+    "site/renderer/wasm",
+    "site/renderer/snapshot",
+    "site/explore/wasm",
     # The repository's scripts, built by the pinned released blaze (docs/v2/plan/design/scripts.md).
     "scripts",
     # ix's linter and rewriter (tools/astlog/UPSTREAM).
@@ -12,18 +60,11 @@ members = [
     "tools/astlog/langs",
 ]
 exclude = [
+    # Not the harness's crates (each is in `members`, which overrides this) but the rest of the directory: vendor/
+    # (the hyperion crates and cef-dll-sys, path dependencies and not members, as vendor/ below), mcp/, web/, scripts/.
+    "crates/harness",
     # Parked (docs/v2/plan/parked.md): kept on disk, out of the build until the new item layer
     # (docs/v2/plan/design/bottom.md) gives what each waits on. The list there says why.
-    # harness, its own workspace with its own lock: a macOS app and daemon blaze does not build
-    # (crates/harness/README.md).
-    "crates/harness",
-    # Experimental (2026-11-16, docs/v2/plan/design/hvbox.md): a Hypervisor.framework sandbox for
-    # build steps on macOS. Its own workspace with its own lock; nothing depends on it and
-    # nothing selects it.
-    "crates/blaze-hvbox",
-    # Native macOS shell app (docs/v2/plan/design/sh.md): AppKit/Metal/CoreText through objc2;
-    # its own workspace with its own lock while blaze-sh and blaze-vt stay workspace members.
-    "crates/blaze-shell",
     "demo",
     "harness",
     # The standard library's own workspace (docs/toolchain.md).
@@ -124,6 +165,7 @@ std-allow-rust = [
     "blaze-emit",
     "blaze-engine",
     "blaze-expand",
+    "blaze-explore-wasm",
     "blaze-export",
     "blaze-facts",
     "blaze-fetch",
@@ -199,6 +241,7 @@ std-allow-rust = [
     "blaze-semver",
     "blaze-sh",
     "blaze-sha256",
+    "blaze-shell",
     "blaze-shell-config",
     "blaze-sim",
     "blaze-site",
@@ -249,12 +292,55 @@ std-allow-rust = [
     "edition",
     "error-chain",
     "gpu",
+    "harness",
+    "harness-browser",
+    "harness-chat",
+    "harness-chat-library",
+    "harness-ghostty-config",
+    "harness-learn",
+    "harness-mach",
+    "harness-native",
+    "harness-native-api",
+    "harness-native-blaze",
+    "harness-native-ecs",
+    "harness-native-flecs",
+    "harness-native-flecs-derive",
+    "harness-native-kip",
+    "harness-native-model",
+    "harness-native-render",
+    "harness-native-scroll-physics",
+    "harness-native-shaders",
+    "harness-native-ui-browser-api",
+    "harness-native-ui-draw",
+    "harness-native-ui-draw-api",
+    "harness-native-ui-inline",
+    "harness-native-ui-input",
+    "harness-native-ui-input-api",
+    "harness-native-ui-layout",
+    "harness-native-ui-layout-api",
+    "harness-native-ui-look-api",
+    "harness-native-ui-motion",
+    "harness-native-ui-motion-api",
+    "harness-native-ui-node-api",
+    "harness-native-ui-prims",
+    "harness-native-ui-spring-api",
+    "harness-native-ui-state-api",
+    "harness-native-ui-text-api",
+    "harness-native-ui-timeline",
+    "harness-native-ui-timeline-api",
+    "harness-native-ui-view",
+    "harness-proto",
+    "harness-video",
+    "harness-vt",
     "intern",
     "parser",
     "paths",
     "rustc_abi",
     "rustc_lexer",
     "scripts",
+    "site-render",
+    "site-snapshot",
+    "site-wasm",
     "stdx",
     "syntax",
     "syntax-tree",
@@ -271,6 +357,16 @@ std-allow-rust = [
 pin = "pins/llvm.json"
 env = "LLVM_SYS_231_PREFIX"
 packages = ["llvm-sys", "blaze-stencil/llvm-stencils"]
+
+[workspace.metadata.blaze.sandbox]
+# libghostty-vt-sys's build script clones Ghostty at its pinned commit and builds it with zig
+# (crates/harness/scripts/zig, through Nix), whose build fetches Ghostty's zig packages: all network, which blaze's
+# sandbox has none of. Until those come in as pinned native inputs (docs/contributing.md, "LLVM": Ghostty's source
+# and zig packages, and zig), it runs outside the sandbox. It is an Apple-only dependency (harness-vt), so it never
+# runs on Linux.
+# harness-native-render's build script runs `xcrun metal`, which needs the Metal toolchain's mount and xcrun's cache
+# under /var/folders: neither is inside the sandbox.
+unsandboxed-build-scripts = ["libghostty-vt-sys", "harness-native-render"]
 
 [workspace.package]
 version = "0.0.0"
@@ -445,6 +541,19 @@ lto = "thin"
 # builds `dist`, so its longer build delays no edit.
 codegen-units = 1
 
+# The site's wasm modules (site/renderer/build.py: site-wasm, site-snapshot) and the explore page's core
+# (site/explore/wasm): smallest code, then wasm-opt -Oz. Every field the root's `release` sets that these did not
+# have is set back to what they had (no debug info, no incremental).
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
+
 [patch.'crates-io']
 # Links the pinned LLVM statically, with a static libstdc++ on Linux (vendor/llvm-sys/SOURCE.md).
 llvm-sys = { path = "vendor/llvm-sys" }
@@ -478,6 +587,9 @@ ra-ap-rustc_pattern_analysis = { path = "vendor/ra-ap-rustc_pattern_analysis" }
 # 0.23.46 plus a TLS 1.3 client ticket as bytes, so a process resumes (and sends 0-RTT) with a
 # ticket an earlier one got: the remote cache's HTTP/3 reads (vendor/rustls/SOURCE.md).
 rustls = { path = "vendor/rustls" }
+# cef-rs's sys crate with its build script replaced: the pinned CEF from crates/harness/scripts/cef.py's cache, no
+# download, no cmake (crates/harness/harness-browser/README.md, crates/harness/vendor/SOURCE.md).
+cef-dll-sys = { path = "crates/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
 arrow-array = { version = "60.1.0", default-features = false }
@@ -750,6 +862,54 @@ const-ast = { path = "crates/const-ast", version = "0.0.0" }
 target-features = { path = "crates/target-features", version = "0.0.0" }
 test-utils = { path = "crates/test-utils", version = "0.0.0" }
 edition = { path = "crates/edition", version = "0.0.0" }
+# The harness (crates/harness): its crates and the vendored hyperion crates they share (path dependencies, not members).
+harness-chat = { path = "crates/harness/harness-chat" }
+harness-chat-library = { path = "crates/harness/harness-chat-library" }
+harness-ghostty-config = { path = "crates/harness/harness-ghostty-config" }
+harness-learn = { path = "crates/harness/harness-learn" }
+harness-mach = { path = "crates/harness/harness-mach" }
+harness-native = { path = "crates/harness/harness-native" }
+harness-native-api = { path = "crates/harness/harness-native-api" }
+harness-native-blaze = { path = "crates/harness/harness-native-blaze" }
+harness-native-ecs = { path = "crates/harness/harness-native-ecs" }
+harness-native-flecs = { path = "crates/harness/harness-native-flecs" }
+harness-native-flecs-derive = { path = "crates/harness/harness-native-flecs-derive" }
+harness-native-kip = { path = "crates/harness/harness-native-kip" }
+harness-native-model = { path = "crates/harness/harness-native-model" }
+harness-native-render = { path = "crates/harness/harness-native-render" }
+harness-native-scroll-physics = { path = "crates/harness/harness-native-scroll-physics" }
+harness-native-shaders = { path = "crates/harness/harness-native-shaders" }
+harness-native-ui-browser-api = { path = "crates/harness/harness-native-ui-browser-api" }
+harness-native-ui-draw = { path = "crates/harness/harness-native-ui-draw" }
+harness-native-ui-draw-api = { path = "crates/harness/harness-native-ui-draw-api" }
+harness-native-ui-inline = { path = "crates/harness/harness-native-ui-inline" }
+harness-native-ui-input = { path = "crates/harness/harness-native-ui-input" }
+harness-native-ui-input-api = { path = "crates/harness/harness-native-ui-input-api" }
+harness-native-ui-layout = { path = "crates/harness/harness-native-ui-layout" }
+harness-native-ui-layout-api = { path = "crates/harness/harness-native-ui-layout-api" }
+harness-native-ui-look-api = { path = "crates/harness/harness-native-ui-look-api" }
+harness-native-ui-motion = { path = "crates/harness/harness-native-ui-motion" }
+harness-native-ui-motion-api = { path = "crates/harness/harness-native-ui-motion-api" }
+harness-native-ui-node-api = { path = "crates/harness/harness-native-ui-node-api" }
+harness-native-ui-prims = { path = "crates/harness/harness-native-ui-prims" }
+harness-native-ui-spring-api = { path = "crates/harness/harness-native-ui-spring-api" }
+harness-native-ui-state-api = { path = "crates/harness/harness-native-ui-state-api" }
+harness-native-ui-text-api = { path = "crates/harness/harness-native-ui-text-api" }
+harness-native-ui-timeline = { path = "crates/harness/harness-native-ui-timeline" }
+harness-native-ui-timeline-api = { path = "crates/harness/harness-native-ui-timeline-api" }
+harness-native-ui-view = { path = "crates/harness/harness-native-ui-view" }
+harness-proto = { path = "crates/harness/harness-proto" }
+harness-vt = { path = "crates/harness/harness-vt" }
+hyperion-abi = { path = "crates/harness/vendor/hyperion-abi" }
+hyperion-api-layouts = { path = "crates/harness/vendor/hyperion-api-layouts" }
+hyperion-ecs = { path = "crates/harness/vendor/hyperion-ecs" }
+hyperion-ecs-core = { path = "crates/harness/vendor/hyperion-ecs-core" }
+hyperion-flecs-c = { path = "crates/harness/vendor/hyperion-flecs-c" }
+hyperion-layout = { path = "crates/harness/vendor/hyperion-layout", package = "hyperion-abi-layout" }
+hyperion-manifest-types = { path = "crates/harness/vendor/hyperion-manifest-types" }
+hyperion-panic = { path = "crates/harness/vendor/hyperion-panic" }
+# The site's renderer core (site/renderer/core).
+site-render = { path = "site/renderer/core" }
 
 # The pinned nightly's lexer and format-string parser, re-vendored on every bump
 # (harness/toolchain_bump.py).
@@ -852,6 +1012,31 @@ objc2-core-foundation = "0.3.2"
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CMBase", "CMTime", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "objc2-core-audio-types"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
+# Apple's frameworks through objc2: blaze-shell, the harness app, its renderer, browser host and video tool (macOS/iOS
+# target tables only).
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+objc2-metal = "0.3.2"
+objc2-quartz-core = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-core-text = "0.3.2"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+# Default features off: their defaults pull in frameworks the player and the encoder never use.
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+# harness-native and harness-native-render: den's typesetter, pinned exactly as den pins them.
+harfrust = "=0.14.0"
+read-fonts = "=0.45.0"
+icu_segmenter = "=2.3.0"
+icu_properties = "=2.3.0"
+unicode-bidi = "=0.3.18"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+png = "0.17.16"
+# The harness daemon's index and the chat library (harness, harness-chat-library).
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+# The harness daemon (`full`), harness-proto's framing (`io-util`, optional) and harness-native-ecs's tests.
+tokio = "1.54.1"
 # blaze-hash's hasher (`crates/blaze-hash`), not a crate's own pick.
 foldhash = "0.2.0"
 fst = { version = "0.4.7", default-features = false }
