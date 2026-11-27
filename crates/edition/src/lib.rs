@@ -19,10 +19,6 @@
 // (blaze-manifest's `FeatureError::UnknownBlazeEdition`), and this line with it.
 extern crate alloc;
 
-// The tests' `format!` and `to_string`.
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -396,9 +392,19 @@ impl Extensions {
 
 #[cfg(test)]
 mod blaze_edition_tests {
-    use std::{format, string::ToString};
+    use core::fmt::{self, Write};
+
+    use blaze_own::FixedString;
 
     use super::{BlazeEdition, Edition, KnownBlazeEditions, NoEdition, PackageEdition, ParseEditionError};
+
+    /// What `args` prints, inline: no test here prints past 128 bytes, and one that did is
+    /// refused by name rather than cut.
+    fn said(args: fmt::Arguments<'_>) -> FixedString<128> {
+        let mut out = FixedString::new();
+        out.write_fmt(args).expect("a test's text fits 128 bytes");
+        out
+    }
 
     /// Each blaze edition is read back from each of its spellings, and every spelling is
     /// derived from the version: the manifest's value, the crate attribute, the prelude.
@@ -407,10 +413,15 @@ mod blaze_edition_tests {
         for it in BlazeEdition::ALL {
             assert_eq!(BlazeEdition::from_version(it.version()), Some(it));
             assert_eq!(BlazeEdition::from_manifest(it.manifest()), Ok(Some(it)));
-            assert_eq!(it.manifest(), format!("{}{}", BlazeEdition::MANIFEST_PREFIX, it.version()));
-            assert_eq!(it.crate_attr(), format!("#![{} = \"{}\"]", BlazeEdition::ATTR, it.version()));
-            assert_eq!(it.prelude(), format!("blaze_{}", it.version().replace('.', "_")));
-            assert_eq!(it.to_string(), it.manifest());
+            assert_eq!(it.manifest(), &*said(format_args!("{}{}", BlazeEdition::MANIFEST_PREFIX, it.version())));
+            assert_eq!(it.crate_attr(), &*said(format_args!("#![{} = \"{}\"]", BlazeEdition::ATTR, it.version())));
+            let mut prelude: FixedString<128> = FixedString::new();
+            prelude.try_push_str("blaze_").expect("fits");
+            for c in it.version().chars() {
+                prelude.try_push(if c == '.' { '_' } else { c }).expect("fits");
+            }
+            assert_eq!(it.prelude(), &*prelude);
+            assert_eq!(&*said(format_args!("{it}")), it.manifest());
         }
         assert_eq!(BlazeEdition::LATEST, *BlazeEdition::ALL.last().unwrap());
         assert_eq!(BlazeEdition::Blaze2026_11.rust(), Edition::Edition2024);
@@ -424,15 +435,15 @@ mod blaze_edition_tests {
             assert_eq!(BlazeEdition::of_manifest(rust), Ok(None), "{rust}");
             assert_eq!(BlazeEdition::from_manifest(rust), Ok(None), "{rust}");
         }
-        assert_eq!(KnownBlazeEditions.to_string(), "`blaze-2026.11`");
+        assert_eq!(&*said(format_args!("{KnownBlazeEditions}")), "`blaze-2026.11`");
         for unknown in ["blaze-", "blaze-2024", "blaze-2026.12", "blaze-2026.11 "] {
             assert_eq!(BlazeEdition::of_manifest(unknown), Err(NoEdition::UnknownBlaze), "{unknown}");
             assert_eq!(PackageEdition::of_manifest(unknown), Err(NoEdition::UnknownBlaze), "{unknown}");
             // The deprecated form, while blaze-manifest holds its error.
             let refused = BlazeEdition::from_manifest(unknown).unwrap_err();
             assert_eq!(refused.written, unknown);
-            let said = refused.to_string();
-            assert!(said.contains(unknown) && said.contains("`blaze-2026.11`"), "{said}");
+            let text = said(format_args!("{refused}"));
+            assert!(text.contains(unknown) && text.contains("`blaze-2026.11`"), "{text}");
         }
         assert_eq!(PackageEdition::of_manifest("2019"), Err(NoEdition::Unknown));
         assert_eq!("2019".parse::<Edition>(), Err(ParseEditionError(())));
