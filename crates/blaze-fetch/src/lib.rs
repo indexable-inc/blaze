@@ -40,6 +40,8 @@ pub mod drive;
 pub mod fetch;
 pub mod index;
 pub mod local;
+// A pinned native input's archive verified, unpacked and checked against its tree pin.
+pub mod native;
 pub mod pack;
 pub mod peer;
 pub mod plan;
