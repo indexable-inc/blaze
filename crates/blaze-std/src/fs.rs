@@ -148,6 +148,10 @@ pub use remove_all::{RemoveAllOpts, RemovedAll};
 mod mode;
 pub use mode::{FileMode, LookAt, ModeError};
 
+// A temporary folder made beneath a directory held, finished linearly (`Dir::temp_dir`).
+mod temp_dir;
+pub use temp_dir::{KeptDir, TEMP_PREFIX_MOST, TempDir, TempDirError};
+
 // What changed beneath a folder since a saved place in the system's journal of changes, asked
 // with no process having been alive in between (`Dir::changes_since`).
 mod journal;
