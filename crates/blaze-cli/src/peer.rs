@@ -110,6 +110,9 @@ pub(crate) enum PeerError {
     Listen(NetKind),
     UdpBind(NetKind),
     PortExhausted(IpAddr),
+    /// The serve loop's wait for a datagram or a connection failed (not its deadline): what it
+    /// had counted up to then.
+    Serve { kind: NetKind, served: Served },
 }
 
 impl fmt::Display for PeerError {
@@ -125,6 +128,7 @@ impl fmt::Display for PeerError {
             PeerError::Listen(kind) => write!(f, "blaze peer: TCP listen failed: {kind:?}"),
             PeerError::UdpBind(kind) => write!(f, "blaze peer: UDP bind failed: {kind:?}"),
             PeerError::PortExhausted(ip) => write!(f, "blaze peer: no free ephemeral TCP port found on {ip} after {PORT_TRIES} tries"),
+            PeerError::Serve { kind, served } => write!(f, "blaze peer: waiting for a datagram or a connection failed: {kind:?}; until then: {served}"),
         }
     }
 }
@@ -871,6 +875,58 @@ fn response_allows_keep_alive(head_str: &str) -> bool {
 }
 
 /// Serves one HTTP/1.1 connection (`GET /v1/crate/<sha256>` or `GET /v1/segz/<blake3>`) with
+/// What the server could not do for its clients, counted by every worker (relaxed counters, read
+/// once the workers are joined) and reported on its summary line: no 503 is answered silently.
+#[derive(Default)]
+struct ServeCounts {
+    /// A held `.crate` or segment answered 503: its frame, its read or its `BZS1` encoding failed.
+    unserved: AtomicU64,
+    /// A connection answered 503 and closed: the worker queue was full or gone.
+    turned_away: AtomicU64,
+    /// A batch of `HAS` / `HAS_SEGZ` replies whose send failed.
+    replies_unsent: AtomicU64,
+    /// A worker task that could not be started or ended in a failure ([`bstd::task::TaskError`]),
+    /// or the scope's join.
+    workers_failed: AtomicU64,
+}
+
+impl ServeCounts {
+    fn read(&self) -> Served {
+        Served {
+            unserved: self.unserved.load(Ordering::Relaxed),
+            turned_away: self.turned_away.load(Ordering::Relaxed),
+            replies_unsent: self.replies_unsent.load(Ordering::Relaxed),
+            workers_failed: self.workers_failed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// [`ServeCounts`] at the server's end: its summary line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Served {
+    pub unserved: u64,
+    pub turned_away: u64,
+    pub replies_unsent: u64,
+    pub workers_failed: u64,
+}
+
+impl fmt::Display for Served {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} held files answered 503 (their frame, read or BZS1 encoding failed), {} connections turned away with 503 (the worker queue full), {} reply batches not sent, {} workers not started or failed",
+            self.unserved, self.turned_away, self.replies_unsent, self.workers_failed
+        )
+    }
+}
+
+/// Answers 503 for a held file the server could not serve, counted. A failed send of the answer
+/// is the client's connection gone, which the caller then ends.
+fn answer_unserved(conn: &Conn, send_cx: &Cx, counts: &ServeCounts) {
+    counts.unserved.fetch_add(1, Ordering::Relaxed);
+    let _ = conn.send_all(send_cx, error_response(503));
+}
+
 /// HTTP/1.1 keep-alive support (up to [`KEEP_ALIVE_REQUESTS_MOST`] sequential requests),
 /// enforcing bounded header length (`MAX_REQUEST_HEAD`) and bounded per-request deadlines
 /// (`CONN_WAIT`). Segment transfers are ALWAYS `BZS1`-compressed on the wire, with
@@ -889,6 +945,7 @@ fn serve_conn(
     stop: Option<&AtomicBool>,
     allow_keep_alive: bool,
     corrupt_for_test: bool,
+    counts: &ServeCounts,
 ) {
     let mut head_buf = [0u8; MAX_REQUEST_HEAD];
     let mut got = 0usize;
@@ -986,11 +1043,11 @@ fn serve_conn(
                             };
                             sent.is_ok() && can_keep_alive
                         } else {
-                            let _ = conn.send_all(&send_cx, error_response(503));
+                            answer_unserved(&conn, &send_cx, counts);
                             false
                         }
                     } else {
-                        let _ = conn.send_all(&send_cx, error_response(503));
+                        answer_unserved(&conn, &send_cx, counts);
                         false
                     }
                 }
@@ -1006,11 +1063,11 @@ fn serve_conn(
                                 if seg_dir.read_all(&send_cx, &entry.path, &mut raw_body).is_ok() {
                                     send_segz_payload(&conn, &send_cx, raw_body.as_slice(), can_keep_alive, corrupt_for_test)
                                 } else {
-                                    let _ = conn.send_all(&send_cx, error_response(503));
+                                    answer_unserved(&conn, &send_cx, counts);
                                     false
                                 }
                             } else {
-                                let _ = conn.send_all(&send_cx, error_response(503));
+                                answer_unserved(&conn, &send_cx, counts);
                                 false
                             }
                         }
@@ -1030,7 +1087,7 @@ fn serve_conn(
                             if let Some(payload_arc) = cached {
                                 send_segz_payload(&conn, &send_cx, payload_arc.as_slice(), can_keep_alive, corrupt_for_test)
                             } else {
-                                let _ = conn.send_all(&send_cx, error_response(503));
+                                answer_unserved(&conn, &send_cx, counts);
                                 false
                             }
                         }
@@ -1103,9 +1160,9 @@ fn serve_loop(
     idle_expiry: Duration,
     stop: Option<&AtomicBool>,
     corrupt_for_test: bool,
-) -> Result<(), PeerError> {
+) -> Result<Served, PeerError> {
     let bzs1_cache = Bzs1Cache::new();
-    serve_loop_with_cache(
+    let served = serve_loop_with_cache(
         cx,
         clock,
         &mut listener,
@@ -1121,10 +1178,11 @@ fn serve_loop(
         stop,
         corrupt_for_test,
     )?;
+    // The server's sockets at its end: a failed close leaves nothing a later run reads.
     let close_cx = cx.until(clock.after(CLOSE_WAIT));
     let _ = udp.close(&close_cx);
     let _ = listener.close(&close_cx);
-    Ok(())
+    Ok(served)
 }
 
 #[expect(clippy::too_many_arguments, reason = "peer server loop takes explicit capabilities and shared cache (rule 75)")]
@@ -1143,10 +1201,11 @@ fn serve_loop_with_cache(
     idle_expiry: Duration,
     stop: Option<&AtomicBool>,
     corrupt_for_test: bool,
-) -> Result<(), PeerError> {
+) -> Result<Served, PeerError> {
     let active_transfers = CachePadded::new(AtomicU32::new(0));
     let last_active_ns = CachePadded::new(AtomicU64::new(peer_now_ns(clock)));
     let shutdown = AtomicBool::new(false);
+    let counts = ServeCounts::default();
 
     // Dispatch accepted TCP connections to a bounded worker pool (up to `PEER_WORKERS_MOST`)
     // when worker threads are available, so one 32 MiB GET never blocks UDP `HAVE`/`HAVE_SEGZ`
@@ -1165,6 +1224,7 @@ fn serve_loop_with_cache(
             let active_ref = &active_transfers;
             let last_ref = &last_active_ns;
             let shutdown_ref = &shutdown;
+            let counts_ref = &counts;
             let spawned_res = scope.must_overlap("blaze-peer-http-worker", TASK_FRAME, move |worker_cx| -> Result<(), PeerError> {
                 loop {
                     match rx_ref.recv_timeout_named("blaze peer: waiting for TCP client", WORKER_RECV_WAIT) {
@@ -1183,6 +1243,7 @@ fn serve_loop_with_cache(
                                 stop,
                                 true,
                                 corrupt_for_test,
+                                counts_ref,
                             );
                             active_ref.fetch_sub(1, Ordering::Relaxed);
                             last_ref.fetch_max(peer_now_ns(clock), Ordering::Relaxed);
@@ -1199,7 +1260,11 @@ fn serve_loop_with_cache(
             });
             match spawned_res {
                 Ok(task) => worker_tasks.push(task),
-                Err(_) => break,
+                // Fewer workers serve (none: the accept loop serves inline), counted.
+                Err(_) => {
+                    counts.workers_failed.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
             }
         }
         if !worker_tasks.is_empty() {
@@ -1212,7 +1277,9 @@ fn serve_loop_with_cache(
             match tx.try_send(conn) {
                 Ok(()) => {}
                 Err(blaze_core::chan::TrySendError::Full(conn) | blaze_core::chan::TrySendError::Disconnected(conn)) => {
+                    counts.turned_away.fetch_add(1, Ordering::Relaxed);
                     let send_cx = cx.until(clock.after(CLOSE_WAIT));
+                    // A failed answer or close is the turned-away client's connection gone.
                     let _ = conn.send_all(&send_cx, error_response(503));
                     let _ = conn.finish(&send_cx);
                 }
@@ -1232,6 +1299,7 @@ fn serve_loop_with_cache(
                 stop,
                 false,
                 corrupt_for_test,
+                &counts,
             );
             active_transfers.fetch_sub(1, Ordering::Relaxed);
             last_active_ns.fetch_max(peer_now_ns(clock), Ordering::Relaxed);
@@ -1248,6 +1316,8 @@ fn serve_loop_with_cache(
     let mut tx_batch = Batch::new();
     let slots = Slots { most: 16, size: 1200 };
     let tick = if stop.is_some() { WATCHDOG_STOP_TICK } else { WATCHDOG_IDLE_TICK };
+    // A wait that failed (not its deadline) ends the server with an error, never as an idle end.
+    let mut failed: Option<NetKind> = None;
 
     loop {
         if let Some(flag) = stop
@@ -1322,6 +1392,9 @@ fn serve_loop_with_cache(
                     if let Ok(cleared) = udp.send(&send_cx, tx_batch) {
                         tx_batch = cleared;
                     } else {
+                        // The batch is gone with the failed send; the asking clients' probes
+                        // time out (take.rs `PeerUse`) and the miss is counted here.
+                        counts.replies_unsent.fetch_add(1, Ordering::Relaxed);
                         tx_batch = Batch::new();
                     }
                 }
@@ -1331,7 +1404,10 @@ fn serve_loop_with_cache(
                 dispatch_conn(conn);
             }
             Err(err) if matches!(err.kind, NetKind::Stopped(Stopped::Deadline { .. })) => {}
-            Err(_) => break,
+            Err(err) => {
+                failed = Some(err.kind);
+                break;
+            }
         }
     }
 
@@ -1339,10 +1415,17 @@ fn serve_loop_with_cache(
     shutdown.store(true, Ordering::Relaxed);
     drop(conn_tx);
     for task in worker_tasks {
-        let _ = task.join(cx);
+        if task.join(cx).is_err() {
+            counts.workers_failed.fetch_add(1, Ordering::Relaxed);
+        }
     }
-    let _ = scope.join(cx);
-    Ok(())
+    if scope.join(cx).is_err() {
+        counts.workers_failed.fetch_add(1, Ordering::Relaxed);
+    }
+    match failed {
+        Some(kind) => Err(PeerError::Serve { kind, served: counts.read() }),
+        None => Ok(counts.read()),
+    }
 }
 
 /// Typed failure discovering or fetching a verified `BZS1` (`segz-`) segment from a LAN peer.
@@ -1763,7 +1846,7 @@ pub(crate) fn run(
         ),
     )?;
 
-    serve_loop(
+    let served = serve_loop(
         cx,
         clock,
         listener,
@@ -1779,7 +1862,7 @@ pub(crate) fn run(
         false,
     )
     .map_err(CliError::Peer)?;
-    out.line(cx, format_args!("blaze peer: idle expiry reached, exiting"))?;
+    out.line(cx, format_args!("blaze peer: idle expiry reached, exiting; {served}"))?;
     Ok(Status::OK)
 }
 
@@ -1898,7 +1981,7 @@ mod tests {
             let peer_cargo_str = peer_cargo_abs.as_str();
             let stop_ref = &stop;
             let peer_task = scope
-                .must_overlap("blaze-peer-loopback", TASK_FRAME, move |_| -> Result<(), PeerError> {
+                .must_overlap("blaze-peer-loopback", TASK_FRAME, move |_| -> Result<Served, PeerError> {
                     // Own `Io` world for the peer (mirrors a separate `blaze peer` process so the
                     // client's `Io` and the peer's `Io` never share a driver mutex).
                     let peer_io: Io = bstd::test::native("/tmp".as_ref()).expect("peer native world");
@@ -2121,7 +2204,18 @@ mod tests {
         (raw, wire, desc.digest, records)
     }
 
-    fn run_segz_loopback(label: &str, udp_port: u16, corrupt: bool) {
+    /// What the loopback peer does with the one segment it advertises.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Serving {
+        Honest,
+        /// It flips a byte of what it sends.
+        Corrupt,
+        /// Its file is removed after the probe, before the fetch: the server answers 503.
+        Vanished,
+    }
+
+    fn run_segz_loopback(label: &str, udp_port: u16, serving: Serving) {
+        let corrupt = serving == Serving::Corrupt;
         let alloc = blaze_own::testing::heap().alloc();
         let (raw, wire, digest, records) = make_test_segment(Namespace::PUBLIC, alloc);
         assert!(
@@ -2165,7 +2259,7 @@ mod tests {
             let stop_ref = &stop;
 
             let peer_task = scope
-                .must_overlap("blaze-peer-segz-loopback", TASK_FRAME, move |_| -> Result<(), PeerError> {
+                .must_overlap("blaze-peer-segz-loopback", TASK_FRAME, move |_| -> Result<Served, PeerError> {
                     let peer_io: Io = bstd::test::native("/tmp".as_ref()).expect("peer native world");
                     let peer_cx = peer_io.cx(Duration::from_secs(30), TASK_FRAME).expect("peer cx");
                     let peer_fs = peer_io.need_fs().expect("peer fs");
@@ -2204,6 +2298,9 @@ mod tests {
                 .expect("probe_lan_segz")
                 .expect("peer must answer HAS_SEGZ");
             assert_eq!(found.mask, 1);
+            if serving == Serving::Vanished {
+                fs.root().remove(cx, &Path::new(segz_rel.as_str()).expect("p"), Durable::No).expect("remove the advertised segment");
+            }
 
             let mut wire_buf = OwnVec::new_in(alloc);
             let fetched = fetch_verified_segz_from_peer(
@@ -2217,12 +2314,18 @@ mod tests {
                 alloc,
             );
             stop.store(true, Ordering::Relaxed);
-            let _ = peer_task.join(cx);
-            let _ = scope.join(cx);
+            let served = peer_task.join(cx).expect("the peer server ends without a failure");
+            scope.join(cx).expect("the test's scope");
 
+            if serving == Serving::Vanished {
+                assert!(matches!(fetched, Err(SegzFetchError::HttpStatus(503))), "a vanished segment is not a 503: {:?}", fetched.as_ref().err());
+                assert_eq!(served.unserved, 1, "the 503 is not counted in the server's summary: {served}");
+            } else {
+                assert_eq!(served.unserved, 0, "{served}");
+            }
             if corrupt {
                 assert!(fetched.is_err(), "corrupted BZS1 peer response MUST be rejected");
-            } else {
+            } else if serving == Serving::Honest {
                 let verified = fetched.expect("verified BZS1 segment from loopback peer");
                 assert_eq!(verified.described().digest, digest);
                 assert_eq!(verified.len(), records.len());
@@ -2240,12 +2343,19 @@ mod tests {
 
     #[test]
     fn loopback_peer_advertises_serves_and_fetches_verified_bzs1_segment() {
-        run_segz_loopback("honest", 45729, false);
+        run_segz_loopback("honest", 45729, Serving::Honest);
+    }
+
+    /// A held segment the server cannot read is answered 503 and counted in its summary (the
+    /// cause removed, the file kept, the count is 0: the honest case above).
+    #[test]
+    fn a_503_the_peer_answers_is_counted_in_its_summary() {
+        run_segz_loopback("vanished", 48729, Serving::Vanished);
     }
 
     #[test]
     fn corrupted_loopback_peer_bzs1_segment_is_rejected() {
-        run_segz_loopback("corrupt", 46729, true);
+        run_segz_loopback("corrupt", 46729, Serving::Corrupt);
     }
 
     #[test]
@@ -2328,7 +2438,7 @@ mod tests {
             let stop_ref = &stop;
 
             let peer_task = scope
-                .must_overlap("blaze-peer-ka-server", TASK_FRAME, move |_| -> Result<(), PeerError> {
+                .must_overlap("blaze-peer-ka-server", TASK_FRAME, move |_| -> Result<Served, PeerError> {
                     let peer_io: Io = bstd::test::native("/tmp".as_ref()).expect("peer native world");
                     let peer_workers = NonZeroU32::new(4).expect("four peer workers");
                     peer_io.with_test_workers(peer_workers, |peer_cx| -> Result<(), PeerError> {
