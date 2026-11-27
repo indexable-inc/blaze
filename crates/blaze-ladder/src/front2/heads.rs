@@ -7369,7 +7369,7 @@ impl<'n> Store<'n> {
         let mut saw_cost = false;
         // Its declared effect row (effect-check.md, "Rows and marks"): a wrong form is kept as
         // the error the effect check names, never as unmarked.
-        let mut marks = blaze_effects::MarksReader::new();
+        let mut effect_marks = blaze_effects::MarksReader::new();
         if container_const {
             qualifiers.0 |= FnQualifiers::CONST.0;
         }
@@ -7383,7 +7383,7 @@ impl<'n> Store<'n> {
                 lf::AttrMeta::Tokens => blaze_effects::Args::Tokens(v.text_at(a.args)?),
                 lf::AttrMeta::KeyValue | lf::AttrMeta::Unsafe => blaze_effects::Args::Other,
             };
-            marks.read(path, mark_args);
+            effect_marks.read(path, mark_args);
             if path == "rustc_legacy_const_generics" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
                 legacy_positions(v.text_at(a.args)?, r, &mut legacy_const_generics)?;
@@ -7539,7 +7539,7 @@ impl<'n> Store<'n> {
                 c_variadic,
                 qualifiers,
                 cost,
-                effects: marks.finish(),
+                effects: effect_marks.finish(),
                 legacy_const_generics,
                 inputs,
                 output,
