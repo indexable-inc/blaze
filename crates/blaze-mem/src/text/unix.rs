@@ -1,16 +1,20 @@
 //! [`OsString`] and [`PathBuf`] in an allocator, on unix, where an `OsStr` is any bytes.
+//!
+//! Their bytes are a `blaze_own::Vec<u8, A>`; `std` is named for `OsStr`, `OsStrExt` and `Path`
+//! alone, the borrowed forms they deref to (a bridge kept until blaze-own has an `OsStr` and a
+//! `Path` of its own).
 
-use std::{
+use core::{
     alloc::Allocator,
     borrow::Borrow,
     cmp::Ordering,
-    ffi::OsStr,
     fmt,
     hash::{Hash, Hasher},
     ops::Deref,
-    os::unix::ffi::OsStrExt,
-    path::Path,
 };
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+use blaze_own::Vec;
 
 use super::String;
 
@@ -106,7 +110,7 @@ impl<A: Allocator> OsString<A> {
 
 impl<A: Allocator> From<String<A>> for OsString<A> {
     fn from(text: String<A>) -> OsString<A> {
-        OsString { bytes: super::into_std_bytes(text) }
+        OsString { bytes: text.into_bytes() }
     }
 }
 
@@ -320,7 +324,7 @@ impl<A: Allocator> PathBuf<A> {
 
 impl<A: Allocator> From<String<A>> for PathBuf<A> {
     fn from(text: String<A>) -> PathBuf<A> {
-        PathBuf { bytes: super::into_std_bytes(text) }
+        PathBuf { bytes: text.into_bytes() }
     }
 }
 
