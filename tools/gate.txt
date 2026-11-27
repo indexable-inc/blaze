@@ -57,6 +57,11 @@ casts selftest | 120 | - | "$BLAZE_SCRIPTS/casts" selftest
 casts | 300 | base | "$BLAZE_SCRIPTS/casts" '{"command": "check"}'
 recursion selftest | 120 | - | "$BLAZE_SCRIPTS/recursion" selftest
 recursion | 300 | base | "$BLAZE_SCRIPTS/recursion" '{"command": "check"}'
+# One concept, one home (rules 24, 30): crates nothing uses, unfinished replacements, each concept's home.
+homes selftest | 120 | - | "$BLAZE_SCRIPTS/homes" selftest
+orphans | 300 | - | "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'
+switches | 120 | base | "$BLAZE_SCRIPTS/homes" '{"command": "switches-check"}'
+homes | 120 | - | "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
 dups selftest | 120 | - | "$BLAZE_SCRIPTS/dups" selftest
 layouts selftest | 120 | - | "$BLAZE_SCRIPTS/layouts" selftest
 layouts | 300 | base | "$BLAZE_SCRIPTS/layouts" '{"command": "check"}'
