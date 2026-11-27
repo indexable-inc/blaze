@@ -127,9 +127,14 @@ pub enum EngineCheckError {
     StartNoGraph,
     /// A row a start reads (`name`) is on a page of the stored answer that was refused.
     StartPage { name: Name, why: &'static str },
-    /// `--driver=ready` asked for a driver that cannot serve this request (engine_ready_edit.rs
-    /// `choose`/`admit`): refused by name, never run on the phases instead (rule 3).
+    /// The ready driver cannot serve this request (engine_ready_edit.rs `choose_driver`,
+    /// `decide_ready`, `admit`): under `--driver=ready` any refusal, under no override a refusal
+    /// that is a failure (`ReadyRefused::not_ready_edit` `None`); refused by name, never run on
+    /// the phases instead (rule 3).
     ReadyRefused(crate::engine_ready_edit::ReadyRefused),
+    /// `choose_driver` chose the ready driver, yet `fact`, one of the facts it chose it from, is
+    /// missing at the ready setup (engine_check.rs `checking`): a bug of the choice's caller.
+    WakeWithout { fact: &'static str },
     /// The ready driver stopped (blaze-engine ready.rs `Error`), kept in the command's heap.
     Ready(blaze_engine::ready::Error<'static>),
     /// A ready kind's run could not give `task` its row (engine_ready_check.rs): its file or
@@ -283,6 +288,7 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::StartNoGraph => write!(f, "the checkout's answer has no dependency graph (no `Cargo.lock`, or its layout was refused): no program can start (engine_check.rs `check_for_start`)"),
             EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: {why}, so the start cannot read its row (engine_run_answer.rs `Records`)"),
             EngineCheckError::ReadyRefused(refused) => write!(f, "{refused}"),
+            EngineCheckError::WakeWithout { fact } => write!(f, "the ready driver was chosen (engine_ready_edit.rs `choose_driver`) but the ready setup has no {fact} (engine_check.rs `checking`)"),
             EngineCheckError::Ready(error) => write!(f, "the ready driver: {error}"),
             EngineCheckError::ReadyHost { task, what } => write!(f, "{task:?}: {what} (engine_ready_check.rs)"),
             EngineCheckError::ReadyKinds(error) => write!(f, "the ready path's kinds: {error} (engine_ready_check.rs `drive_edit`)"),
@@ -2978,10 +2984,11 @@ pub(crate) struct Opts<'f> {
     /// decided twice and compared, answered in full (as `fresh`) so every crate is entered; a
     /// disagreement fails the command. The command's default is `Off`.
     pub(crate) names_oracle: crate::engine_names::NamesOracle,
-    /// `--driver=ready|phases` (engine_ready_edit.rs `Driver`, D187): which driver runs an edit.
-    /// The command's default is `Phases`; under `Ready` an edit the ready path cannot serve stops
-    /// the request, naming why (`EngineCheckError::ReadyRefused`), never runs the phases.
-    pub(crate) driver: crate::engine_ready_edit::Driver,
+    /// `--driver=ready|phases` (engine_ready_edit.rs `Driver`, D187): the driver forced, or
+    /// `None` (the command's default): chosen once by engine_ready_edit.rs `choose_driver`.
+    /// Under `Some(Ready)` an edit the ready path cannot serve stops the request, naming why
+    /// (`EngineCheckError::ReadyRefused`), never runs the phases.
+    pub(crate) driver: Option<crate::engine_ready_edit::Driver>,
     /// The ready commit's planted bug (engine_ready_edit.rs `CommitPlant`, rule 23): the
     /// command's is `None`; the world test plants a dropped cause to see its oracle catch it.
     pub(crate) ready_plant: crate::engine_ready_edit::CommitPlant,
@@ -3317,7 +3324,7 @@ fn check_live<'f, 's: 'f>(
                 if !printed
                     && !opts.fresh
                     && recovery != StoredRecovery::Fresh
-                    && opts.driver != crate::engine_ready_edit::Driver::Ready =>
+                    && opts.driver != Some(crate::engine_ready_edit::Driver::Ready) =>
             {
                 missing_stored_record(error).map(|unreadable| {
                     let next = match (recovery, used_pointer) {
@@ -3961,7 +3968,7 @@ fn checking<'f, 's: 'f>(
         match opened_root {
             Ok(root_dir) => Some(root_dir),
             Err(crate::engine_answer::Unreadable::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }))
-                if driver == crate::engine_ready_edit::Driver::Ready =>
+                if driver == Some(crate::engine_ready_edit::Driver::Ready) =>
             {
                 return Err(crate::engine_answer::page_error(missing));
             }
@@ -4024,29 +4031,27 @@ fn checking<'f, 's: 'f>(
         (Some(root_dir), Some(ptr)) => Some((root_dir, &ptr.headers)),
         _ => None,
     };
-    // The driver, decided before any row is read (engine_ready_edit.rs `choose`): from the
-    // stored root and the sweep's changed leaves. Under `--driver=ready` an edit the ready path
-    // cannot serve stops here, naming why (rule 3: the phases never run in its place). Under
-    // `--driver=auto` (the default) an ineligible edit routes cleanly to the phase path.
+    // THE DRIVER, chosen once before any task is planned (engine_ready_edit.rs `choose_driver`,
+    // rule 78) from the facts read so far: the override, the stored root and what it is to this
+    // request, the sweep's changed leaves and what they prove, and last whether a build script
+    // reads a moved checkout fact. Under `--driver=ready` an edit the ready path cannot serve
+    // stops here, naming why (rule 3: the phases never run in its place). The choice is the
+    // profile's `driver:` line (`DriverLine`) every request.
     // When narrowing from this checkout's whole-workspace answer into a scoped root (`own_whole`),
-    // route through the phase path so out-of-scope rows (and any out-of-scope findings) are dropped
-    // cleanly while standing scoped Heads and Bodies are preserved.
+    // the phase path is chosen so out-of-scope rows (and any out-of-scope findings) are dropped
+    // while standing scoped Heads and Bodies are preserved.
     let changed = followed_kept.as_ref().map(|followed| crate::engine_ready_edit::changed_leaves(followed, request));
-    let has_script_leaf = changed.as_deref().is_some_and(|rows| rows.iter().any(|one| one.kind.by_script()));
     let choose_base = if own_whole { crate::engine_ready_edit::StoredBase::OtherCheckout } else { base };
-    let mut chosen = crate::engine_ready_edit::choose(driver, last.as_ref().map(|(root, _)| root), choose_base, changed.as_deref().unwrap_or(&[])).map_err(EngineCheckError::ReadyRefused)?;
-    drop(changed);
+    let snapshot = if last.is_some() { Some(store.snapshot_in(request)?) } else { None };
     // The ready path reads no header shard (D187): the index it reads is the one its commit
     // leaves, `Absent` since this request (blaze-engine headers.rs `Headers::after` of a ready
     // commit), so every header and planner row is read from its row's page. An index already
-    // absent is read as it is.
-    let ready_headers = match (&last, chosen) {
-        (Some((root, blaze_engine::pages::Headers::Current(_))), crate::engine_ready_edit::Chosen::Wake { .. }) => {
-            Some(made_boxed(heap, || blaze_engine::pages::Headers::Absent { since: blaze_engine::Gen(root.serial.0 + 1) }))
-        }
+    // absent is read as it is. Made before the choice so the choice's one stored read (a build
+    // script's readers, `wakes_script`) reads as the ready path does.
+    let ready_headers = match &last {
+        Some((root, blaze_engine::pages::Headers::Current(_))) => Some(made_boxed(heap, || blaze_engine::pages::Headers::Absent { since: blaze_engine::Gen(root.serial.0 + 1) })),
         _ => None,
     };
-    let snapshot = if last.is_some() { Some(store.snapshot_in(request)?) } else { None };
     #[inline(never)]
     fn open_stored<'a>(
         root: &'a blaze_engine::pages::Root<'a>,
@@ -4056,31 +4061,40 @@ fn checking<'f, 's: 'f>(
     ) -> crate::engine_answer::Stored<'a> {
         crate::engine_answer::Stored::new(root, snapshot, headers, blaze_engine::pages::Check::Store, alloc)
     }
+    let stood = followed_kept.as_ref().and_then(crate::engine_units::Stood::of);
+    let facts = crate::engine_ready_edit::DriverFacts {
+        forced: driver,
+        root: last.as_ref().map(|(root, _)| root),
+        base: choose_base,
+        changed: changed.as_deref().unwrap_or(&[]),
+        stood: stood.is_some(),
+        lines: last_lines.is_some(),
+    };
+    // A moved `by_script()` leaf (e.g. a clean-to-dirty git transition): whether a `Kind::Script`
+    // reader wakes, in O(moved Given tasks) from the stored pages, before anything is planned.
+    let script_wakes = || -> Result<bool, CliError> {
+        match (&last, &snapshot, followed_kept.as_ref()) {
+            (Some((root, headers)), Some(snapshot), Some(followed)) => {
+                let headers: &blaze_engine::pages::Headers = ready_headers.as_deref().unwrap_or(*headers);
+                crate::engine_ready_edit::wakes_script(&open_stored(root, snapshot, headers, request), followed, &tools, request)
+            }
+            _ => Ok(false),
+        }
+    };
+    let mut chosen = crate::engine_ready_edit::choose_driver(&facts, script_wakes)?.map_err(EngineCheckError::ReadyRefused)?;
+    drop(changed);
+    // The stored answer as the chosen driver reads it: the ready path through the `Absent`
+    // index above, the phase path through the stored header shards.
     let mut stored = match (&last, &snapshot) {
         (Some((root, headers)), Some(snapshot)) => {
-            let headers: &blaze_engine::pages::Headers = ready_headers.as_deref().unwrap_or(*headers);
+            let headers: &blaze_engine::pages::Headers = match chosen {
+                crate::engine_ready_edit::Chosen::Wake { .. } => ready_headers.as_deref().unwrap_or(*headers),
+                crate::engine_ready_edit::Chosen::Phases(_) => *headers,
+            };
             Some(open_stored(root, snapshot, headers, request))
         }
         _ => None,
     };
-    // When the sweep saw a moved `by_script()` leaf (e.g. a clean-to-dirty git transition),
-    // check in O(moved Given tasks) whether any `Kind::Script` reader actually wakes BEFORE
-    // running `ready_preflight`, avoiding throwing away `ready_setup` + `plan_reach` + outlining.
-    if matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. })
-        && has_script_leaf
-        && let (Some(last_stored), Some(followed)) = (stored.as_ref(), followed_kept.as_ref())
-        && crate::engine_ready_edit::wakes_script(last_stored, followed, &tools, request)?
-    {
-        let why = crate::engine_ready_edit::PhasesWhy::ScriptRead;
-        if driver == crate::engine_ready_edit::Driver::Auto {
-            chosen = crate::engine_ready_edit::Chosen::Phases(why);
-            if let (Some((root, headers)), Some(snapshot)) = (&last, &snapshot) {
-                stored = Some(open_stored(root, snapshot, headers, request));
-            }
-        } else {
-            return Err(EngineCheckError::ReadyRefused(crate::engine_ready_edit::ReadyRefused::Root(why)).into());
-        }
-    }
     let last_root = stored.as_ref().map(|source| source.root);
     let last_serial = last_root.map_or(0, |root| root.serial.0);
     if pointer.is_some() {
@@ -4096,7 +4110,6 @@ fn checking<'f, 's: 'f>(
     // The request's handle: the plan, the engine, the buffers the workers fill (merged into the
     // answer), the lines printed. Nothing over it outlives this call.
     let alloc = request;
-    let stood = followed_kept.as_ref().and_then(crate::engine_units::Stood::of);
     let mut scripts = made_boxed(heap, || ScriptsStage::new(frame));
     scripts.status_view = script_sweep.as_ref().map(crate::engine_script_reads::CheckoutSweep::view);
     let aux_read_root = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
@@ -4123,9 +4136,11 @@ fn checking<'f, 's: 'f>(
     bodies.grains_from(grains_record, last_serial);
     bodies.members_from(members_record, last_serial);
 
-    // 1a/1b. Setup (ready preflight with optional `Auto` fallback to phase setup), in a single
-    // `own_frame` returning a heap-boxed struct so none of the setup's locals, closures, or
-    // 14-field outputs sit on `checking`'s debug stack frame under the stages (rule 54).
+    // 1a/1b. Setup: on the ready driver its preflight first, the second step of the choice
+    // (engine_ready_edit.rs `decide_ready`), which writes nothing; else, or when it decides the
+    // phase path, the phase setup. Each in a single `own_frame` returning a heap-boxed struct so
+    // none of the setup's locals, closures, or 14-field outputs sit on `checking`'s debug stack
+    // frame under the stages (rule 54).
     struct CheckedSetup<'f, 'h> {
         laid: Option<blaze_own::Box<crate::units::Laid<'f>, blaze_own::Alloc<'static>>>,
         rows: Rows<'f>,
@@ -4150,12 +4165,15 @@ fn checking<'f, 's: 'f>(
         let attempt = own_frame(|| -> Result<Result<blaze_own::Box<CheckedSetup<'_, '_>, blaze_own::Alloc<'static>>, crate::engine_ready_edit::ReadyRefused>, CliError> {
             #[cfg(test)]
             stack_probe::at("checking: the setup");
-            use crate::engine_ready_edit::{PhasesWhy, ReadyRefused};
-            let Some(stood) = stood.as_ref() else { return Ok(Err(ReadyRefused::Root(PhasesWhy::Layout))) };
-            let Some(last) = last_root else { return Ok(Err(ReadyRefused::Root(PhasesWhy::NoAnswer))) };
-            let Some(last_stored) = stored.as_ref() else { return Ok(Err(ReadyRefused::Root(PhasesWhy::NoAnswer))) };
-            let Some(followed) = followed_kept.as_ref() else { return Ok(Err(ReadyRefused::Root(PhasesWhy::NoAnswer))) };
-            let Some(lines) = last_lines.as_ref() else { return Ok(Err(ReadyRefused::Root(PhasesWhy::NoAnswer))) };
+            use crate::engine_ready_edit::ReadyRefused;
+            // `choose_driver` chose the wake only with each of these (its facts `stood`, `root`,
+            // `lines`, a changed leaf and so a sweep): one missing here is this function's bug.
+            let without = |fact: &'static str| -> CliError { EngineCheckError::WakeWithout { fact }.into() };
+            let Some(stood) = stood.as_ref() else { return Err(without("the sweep's proof that no layout row moved")) };
+            let Some(last) = last_root else { return Err(without("the stored answer's root")) };
+            let Some(last_stored) = stored.as_ref() else { return Err(without("the stored answer's snapshot")) };
+            let Some(followed) = followed_kept.as_ref() else { return Err(without("the sweep of the stored answer's leaves")) };
+            let Some(lines) = last_lines.as_ref() else { return Err(without("the last lines record")) };
             let pre_start = last_stored.answer();
             let pre_records = RecordKeys { base: Some(last_stored as &dyn StoredPages), changes: SMap::new_in(alloc) };
             let setup = match ready_setup(cx, root, &stamps, stood, followed, last, lines, last_stored, &pre_start, &pre_records, &tools, &mut store, &env, workers, Some(linting.rules), alloc, frame)? {
@@ -4244,20 +4262,28 @@ fn checking<'f, 's: 'f>(
             )))
         })?;
         match attempt {
-            Ok(preflight) => ready_preflight = Some(preflight),
-            Err(why) if driver == crate::engine_ready_edit::Driver::Auto => {
-                chosen = crate::engine_ready_edit::Chosen::Phases(why.phases_why());
-                // Restore the stored answer with its real producer header shards so the phase
-                // path reads headers from shards instead of task pages.
+            Ok(preflight) => {
+                // Decided: the ready driver runs. Only now is the store told the stored crate
+                // list's public and toolchain crates (where this request's puts are kept).
+                if let Some(world) = preflight.names.as_ref().and_then(|stage| stage.names.as_ref()) {
+                    crate::names::tell_public(&mut store, world);
+                }
+                ready_preflight = Some(preflight);
+            }
+            Err(refused) => {
+                // The choice's second step, once (engine_ready_edit.rs `decide_ready`): this edit
+                // is not one the ready driver serves yet, so the phase path is the request's
+                // driver and the `driver:` line says why; or, forced or a failure, the error.
+                // The preflight wrote nothing: the stored answer is opened again as the phase
+                // path reads it (through its header shards); `bodies` keeps only the members
+                // record it opened (keyed by the record, the same the phase path reads), and the
+                // phase setup's `plan_reach` sets its reach afresh.
+                chosen = crate::engine_ready_edit::Chosen::Phases(crate::engine_ready_edit::decide_ready(driver, refused)?);
                 if let (Some((root, headers)), Some(snapshot)) = (&last, &snapshot) {
                     stored = Some(open_stored(root, snapshot, headers, request));
                 }
-                bodies = made_boxed(heap, || crate::engine_bodies::BodiesStage::new(scope_reads));
-                bodies.grains_from(grains_record, last_serial);
-                bodies.members_from(members_record, last_serial);
-                phases.mark_cx(cx, "ready preflight (ineligible; running phases)", frame);
+                phases.mark_cx(cx, "ready preflight (decided: the phase path, the profile's `driver:` line says why)", frame);
             }
-            Err(why) => return Err(EngineCheckError::ReadyRefused(why).into()),
         }
     }
 
@@ -4522,7 +4548,7 @@ fn checking<'f, 's: 'f>(
         }
         // A file the last answer planned and today's plan does not (deleted, or no module names it
         // now): in the edit with no tasks, so its rows go and their cells move to absent. The phase
-        // path's alone: the ready path plans the edited files only, and `choose` woke it because no
+        // path's alone: the ready path plans the edited files only, and `choose_driver` woke it because no
         // file was added or removed (engine_ready_edit.rs `PhasesWhy::FileAddedOrRemoved`).
         if let Some(root) = last_root {
             let whole_plan = matches!(chosen, crate::engine_ready_edit::Chosen::Phases(_));
@@ -5504,7 +5530,7 @@ fn lines_of<'a, 'f>(
     }
     // A build script whose outputs this command uses and does not keep says so, once (lane NR2).
     // None on the ready path: such a script's row is owed (engine_scripts.rs: `buffer.owed`),
-    // and `choose` refuses an answer that owes (the phase path enters it and says it again).
+    // and `choose_driver` refuses an answer that owes (the phase path enters it and says it again).
     for (name, why) in scripts.unkept() {
         lines.note(name, crate::engine_lines::Class::Told, bstd::mem::format_in!(frame, "{}", crate::engine_scripts::UnkeptWords(name, why)).as_bytes());
     }
@@ -7027,7 +7053,7 @@ fn bodies_phase<'r, 'm, 'p>(
     Ok(facts)
 }
 
-/// What [`checking`] drives, decided by engine_ready_edit.rs `choose`: the phase path's engine
+/// What [`checking`] drives, decided by engine_ready_edit.rs `choose_driver` and `decide_ready`: the phase path's engine
 /// over every task, or the ready path's start, its engine made once the wake has scoped it to
 /// the entering names ([`ready_drive`]).
 #[allow(clippy::large_enum_variant, reason = "one value a request, moved once into its drive")]
@@ -7152,7 +7178,7 @@ struct ReadySetup<'f, 'h> {
 /// 1. on `Ready` (`check --driver=ready`, D187), in place of the layout (units.rs `lay`), the
 /// units stage (engine_units.rs `discover`), the file walk ([`plan`]) and the names, scripts and
 /// heads plans: what the edit needs, from the stored answer alone. Taken under the sweep's
-/// [`crate::engine_units::Stood`] (no manifest, listing or lock moved) and `choose`'s
+/// [`crate::engine_units::Stood`] (no manifest, listing or lock moved) and `choose_driver`'s
 /// precondition (every changed leaf a file's text, present before and today):
 ///
 /// 1. The unit graph's row and record, and the crate list it was sealed with (crate_list.rs
@@ -7221,7 +7247,8 @@ fn ready_setup<'f, 'h, 'a>(
             Err(_) => return Err(CliError::Text { what: "names.rs `of_list` refused the crate list by neither `List` nor `ListFact` (engine_check.rs `ready_setup`)" }),
         }
     };
-    crate::names::tell_public(store, &names);
+    // The store is told the list's public crates by the caller once the ready driver is decided
+    // (`checking`, after `decide_ready`): this setup writes nothing.
     let graph = blaze_drive::Input { name, at: row.key, out: row.out };
     // 2. The skipped files, from the places' flags (sorted: the root's map is); and the skipped
     // targets as [`plan`] finds them: a target root (a place that is its own crate root, as

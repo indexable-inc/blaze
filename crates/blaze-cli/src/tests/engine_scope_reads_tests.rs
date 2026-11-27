@@ -495,7 +495,7 @@ fn ready_body_edit_runs_each_body_once_and_skips_unused_dep_headers() {
     // 1-line body edit inside `app/src/lib.rs`: only `dep0` is actually used; `dep1..dep5` are unused.
     write(&io, "app/src/lib.rs", "pub fn f() -> u32 {\n    dep0::val() + 1\n}\n");
     let mut edit_opts = opts(&io, 2, false);
-    edit_opts.driver = Driver::Ready;
+    edit_opts.driver = Some(Driver::Ready);
     let (_, edit) = engine_opts(&io, edit_opts);
     assert_ne!(edit.status.0, Status::FAILED.0, "ready edit checks clean");
     let prof = profile(&io);
@@ -545,7 +545,7 @@ fn phases_crate_scope_edit_opens_only_asked_scope_crates_and_pages_standing_shel
     // Add a private fn: moves `app`'s `CrateScope` and adds 1 `Signature` task, 0 `ImplBucket` tasks.
     write(&io, "app/src/lib.rs", "pub fn f() -> u32 {\n    dep0::val()\n}\n\nfn _private_helper() -> u32 {\n    42\n}\n");
     let mut edit_opts = opts(&io, 2, false);
-    edit_opts.driver = Driver::Phases;
+    edit_opts.driver = Some(Driver::Phases);
     let (_, edit) = engine_opts(&io, edit_opts);
     assert_ne!(edit.status.0, Status::FAILED.0, "phases CrateScope edit checks clean");
     assert!(edit.stages[blaze_engine::Stage::Names.index()].entered > 0, "CrateScope ran on phases");
@@ -612,7 +612,7 @@ fn phases_moved_heads_uses_paged_heads_overlay_and_matches_fresh() {
     write(&inc_io, "app/src/inner.rs", with_priv);
     write(&fresh_io, "app/src/inner.rs", with_priv);
     let mut inc_opts = opts(&inc_io, 2, false);
-    inc_opts.driver = Driver::Phases;
+    inc_opts.driver = Some(Driver::Phases);
     let (inc_ids, inc_checked) = engine_opts(&inc_io, inc_opts);
     let (fresh_ids, fresh_checked) = engine_opts(&fresh_io, opts(&fresh_io, 2, true));
     assert!(inc_checked.stages[blaze_engine::Stage::Heads.index()].entered > 0, "Heads stage ran");
@@ -641,7 +641,7 @@ fn phases_moved_heads_uses_paged_heads_overlay_and_matches_fresh() {
     write(&inc_io, "app/src/inner.rs", broken_sig);
     write(&fresh_io, "app/src/inner.rs", broken_sig);
     let mut inc_opts2 = opts(&inc_io, 2, false);
-    inc_opts2.driver = Driver::Phases;
+    inc_opts2.driver = Some(Driver::Phases);
     let (inc_ids2, inc_checked2) = engine_opts(&inc_io, inc_opts2);
     let (fresh_ids2, fresh_checked2) = engine_opts(&fresh_io, opts(&fresh_io, 2, true));
     assert_eq!(inc_checked2.status.0, Status::FAILED.0, "changed signature must fail caller");
@@ -691,10 +691,10 @@ fn ready_body_edit_with_impl_lookup_skips_unused_dep_crate_scope_opens() {
     write(&phases_io, "app/src/lib.rs", edited);
 
     let mut ready_opts = opts(&ready_io, 2, false);
-    ready_opts.driver = Driver::Ready;
+    ready_opts.driver = Some(Driver::Ready);
     let (ready_ids, ready_checked) = engine_opts(&ready_io, ready_opts);
     let mut phases_opts = opts(&phases_io, 2, false);
-    phases_opts.driver = Driver::Phases;
+    phases_opts.driver = Some(Driver::Phases);
     let (phases_ids, phases_checked) = engine_opts(&phases_io, phases_opts);
     assert_eq!(ready_checked.status.0, phases_checked.status.0, "status matches Phases");
     assert_eq!(ready_ids, phases_ids, "findings match Phases");

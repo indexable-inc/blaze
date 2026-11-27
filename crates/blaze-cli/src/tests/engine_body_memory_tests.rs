@@ -713,7 +713,7 @@ fn the_read_grains_are_a_stored_row_and_an_edit_reads_no_crate_facts() {
     let run_auto = |io: &Io| {
         let before = stdout(io).len();
         let mut o = opts(io, 2, false);
-        o.driver = crate::engine_ready_edit::Driver::Auto;
+        o.driver = None;
         let (ids, checked) = engine_opts(io, o);
         let text = stdout(io).split_off(before);
         let mut lines: std::vec::Vec<std::string::String> = text.lines().map(str::to_owned).collect();

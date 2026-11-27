@@ -178,7 +178,7 @@ fn incremental_edit_and_second_cold_repo_do_not_rewrite_toolchain_base() {
             let mut opts = engine_check_tests::opts(&io, 2, false);
             opts.place.checkout = checkout.dir;
             opts.toolchain = shelf;
-            opts.driver = crate::engine_ready_edit::Driver::Auto;
+            opts.driver = None;
             opts
         };
         check_in::<fix::Atomic>(&io, checkout, &opts, View::Person, None)
@@ -205,7 +205,7 @@ fn incremental_edit_and_second_cold_repo_do_not_rewrite_toolchain_base() {
     let a1 = check_with_shelf(A1);
     assert_eq!(a1.errors, 0, "A1 cold check clean:\n{}", a1.profile);
     let key_after_cold = read_tc_ptr();
-    // 1-line body edit in A1 under Driver::Auto (takes ready path, 0 toolchain rows touched).
+    // 1-line body edit in A1 with no --driver (the ready path is chosen, 0 toolchain rows touched).
     write_in(&io, A1, "src/a.rs", "pub fn g() -> u8 {\n    42\n}\n");
     let a1_edit = check_with_shelf(A1);
     assert_eq!(a1_edit.errors, 0, "A1 body edit clean:\n{}", a1_edit.profile);

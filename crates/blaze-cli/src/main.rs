@@ -444,9 +444,11 @@ struct Flags<'a> {
     /// `--names-oracle`: `check` decides every crate's names twice and compares them (D158 step
     /// 1, engine_names.rs `NamesOracle`).
     names_oracle: engine_names::NamesOracle,
-    /// `--driver=auto|ready|phases`: which driver `check` runs an edit on (D187; engine_ready_edit.rs
-    /// `Driver`). `auto` (the default) uses `ready` for eligible edits and falls back to `phases`.
-    driver: engine_ready_edit::Driver,
+    /// `--driver=ready|phases`: the driver `check` is forced to run an edit on (D187;
+    /// engine_ready_edit.rs `Driver`), an error when it cannot serve the edit. `None` (the
+    /// default): chosen once, up front, by engine_ready_edit.rs `choose_driver` and named on the
+    /// profile's `driver:` line.
+    driver: Option<engine_ready_edit::Driver>,
     /// `--block-scopes=bodies|modules` (D189 step 4, rule 78): whether a body's blocks are
     /// modules of the crate solve (`modules`, the default) or each body's own `BodyScope`
     /// (`bodies`). Step 4: `bodies` runs the whole-crate differential inside `--names-oracle`
@@ -478,7 +480,7 @@ impl<'a> Flags<'a> {
             release: false,
             standalone: false,
             names_oracle: engine_names::NamesOracle::Off,
-            driver: engine_ready_edit::Driver::Auto,
+            driver: None,
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
         }
     }
@@ -617,7 +619,7 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
         flags.names_oracle = engine_names::NamesOracle::On;
     }
     for word in parsed.values("driver") {
-        flags.driver = engine_ready_edit::Driver::parse(word).ok_or(CliError::Usage("--driver is auto, ready or phases"))?;
+        flags.driver = Some(engine_ready_edit::Driver::parse(word).ok_or(CliError::Usage("--driver is ready or phases (unset, the driver is chosen from the edit)"))?);
     }
     for word in parsed.values("block-scopes") {
         flags.block_scopes = blaze_scope::surface::BlockScopes::parse(word).ok_or(CliError::Usage("--block-scopes is bodies or modules"))?;
@@ -1902,7 +1904,7 @@ mod tests {
         assert_eq!(parsed.fix, Some((3, 5)));
         assert_eq!(parsed.view, Some(View::Json));
         assert_eq!(parsed.color, Choice::Never);
-        assert_eq!(parsed.driver, engine_ready_edit::Driver::Ready);
+        assert_eq!(parsed.driver, Some(engine_ready_edit::Driver::Ready));
         assert_eq!(parsed.names_oracle, engine_names::NamesOracle::Blocks);
 
         let export = args_of(&["blaze", "export"]);

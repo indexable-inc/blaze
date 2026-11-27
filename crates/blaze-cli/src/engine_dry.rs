@@ -226,7 +226,10 @@ pub(crate) fn run(
                 // The precondition, as `check` would decide it for this one edited file.
                 let edited = [edit::Changed { kind: LeafKind::Slot, both: true }];
                 let base = if pointer.certifies_under(&tools) { edit::StoredBase::Own } else { edit::StoredBase::ToolsMoved };
-                match edit::choose(driver, Some(&directory), base, &edited) {
+                // One text edit of a file the stored answer holds: the sweep's proof stands, no
+                // build script's read moved, and the lines record is not this command's to read.
+                let facts = edit::DriverFacts { forced: driver, root: Some(&directory), base, changed: &edited, stood: true, lines: true };
+                match edit::choose_driver(&facts, || Ok(false))? {
                     Ok(edit::Chosen::Phases(why)) => line(&mut text, format_args!("{}", edit::EditPath::Phases(why))),
                     Ok(edit::Chosen::Wake { files }) => line(&mut text, format_args!("precondition, from the root: the wake plans {files} edited file(s); the entering kinds decide below")),
                     Err(why) => line(&mut text, format_args!("{why}")),

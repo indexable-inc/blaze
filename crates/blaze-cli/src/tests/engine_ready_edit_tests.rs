@@ -100,7 +100,7 @@ fn cold(crates: usize) -> Io {
 }
 
 /// The `n`th edit made in `io` and checked on `driver` with `plant`.
-fn edited(io: &Io, n: u32, driver: Driver, plant: CommitPlant) -> Edited {
+fn edited(io: &Io, n: u32, driver: Option<Driver>, plant: CommitPlant) -> Edited {
     edit(io, n);
     let mut options = opts(io, 4, false);
     options.driver = driver;
@@ -119,8 +119,8 @@ fn edited(io: &Io, n: u32, driver: Driver, plant: CommitPlant) -> Edited {
 /// asked, not pages read: a page holds the rows its names' leading bits pick, so one set of
 /// names spans more pages in a larger answer (blaze-drive answers.rs `page_of`, `bits_for`).
 fn at_size(crates: usize) -> (crate::engine_answer::AskedByKind, u32, (u32, u32)) {
-    let phases = edited(&cold(crates), 1, Driver::Phases, CommitPlant::None);
-    let ready = edited(&cold(crates), 1, Driver::Ready, CommitPlant::None);
+    let phases = edited(&cold(crates), 1, Some(Driver::Phases), CommitPlant::None);
+    let ready = edited(&cold(crates), 1, Some(Driver::Ready), CommitPlant::None);
     let counts = std::format!(
         "phases read {} task pages and {} header shards; ready read {} task pages and {} header shards",
         phases.stored.pages_read, phases.stored.header_shards_read, ready.stored.pages_read, ready.stored.header_shards_read,
@@ -136,12 +136,12 @@ fn at_size(crates: usize) -> (crate::engine_answer::AskedByKind, u32, (u32, u32)
     assert_eq!(entered(blaze_engine::Stage::Names), 0, "{crates} crates: no crate's names entered");
     assert_eq!(ready.stored.header_shards_read, 0, "{crates} crates: no header shard read ({counts})");
     // THE CONTROL: a commit that drops a moved row's cause is seen by the oracle.
-    let dropped = edited(&cold(crates), 1, Driver::Ready, CommitPlant::DropsMovedPage);
+    let dropped = edited(&cold(crates), 1, Some(Driver::Ready), CommitPlant::DropsMovedPage);
     assert_ne!(dropped.stored.root, phases.stored.root, "{crates} crates: CONTROL: a ready commit that drops a moved row's cause must give another root, or the oracle sees nothing");
     // THE SEAM'S CONTROL (rule 78): the paged head entries answering "no head task" for every
     // name refuse the edited body its member head, so the oracle sees the table: the two
     // strategies' equality above is evidence.
-    let missed = edited(&cold(crates), 1, Driver::Ready, CommitPlant::PagedHeadsMiss);
+    let missed = edited(&cold(crates), 1, Some(Driver::Ready), CommitPlant::PagedHeadsMiss);
     assert_ne!(missed.stored.root, phases.stored.root, "{crates} crates: CONTROL: paged head entries that miss must give another root, or the edit reads no member head through the table");
     // THE SETUP'S SEAM (rule 78, engine_members_record.rs): the ready setup takes every member
     // none of whose files moved from the members record the cold request wrote, unvisited; the
@@ -161,7 +161,7 @@ fn standing_control(crates: usize, phases: &StoredKeys) {
     let io = cold(crates);
     edit(&io, 1);
     let mut options = opts(&io, 4, false);
-    options.driver = Driver::Ready;
+    options.driver = Some(Driver::Ready);
     options.ready_plant = CommitPlant::StandingDropsHeads;
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let frame = cx.frame();
@@ -239,7 +239,7 @@ fn a_signature_edit_under_ready_is_refused_by_kind() {
     assert_ne!(moved, lib(EDITED, None), "the signature edit changes the text");
     write(&io, &std::format!("c{EDITED}/src/lib.rs"), &moved);
     let mut options = opts(&io, 4, false);
-    options.driver = Driver::Ready;
+    options.driver = Some(Driver::Ready);
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let frame = cx.frame();
     let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("a path")).expect("open");
@@ -297,7 +297,7 @@ fn add_item(io: &Io) {
 }
 
 /// One request on `driver` in `io`, its result as `check` gives it (a typed refusal kept).
-fn checked_on(io: &Io, driver: Driver) -> Result<engine_check::Checked, CliError> {
+fn checked_on(io: &Io, driver: Option<Driver>) -> Result<engine_check::Checked, CliError> {
     let mut options = opts(io, 4, false);
     options.driver = driver;
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -333,7 +333,7 @@ fn checked_on(io: &Io, driver: Driver) -> Result<engine_check::Checked, CliError
 fn no_world_is_made_under_a_standing_graph_but_by_need() {
     use crate::engine_units::{PLAN_PLANT, PlanPlant};
     const CRATES: usize = 8;
-    for driver in [Driver::Phases, Driver::Ready] {
+    for driver in [Some(Driver::Phases), Some(Driver::Ready)] {
         let io = cold_traced(CRATES);
         let mark = trace_mark(&io);
         let body = edited(&io, 1, driver, CommitPlant::None);
@@ -354,7 +354,7 @@ fn no_world_is_made_under_a_standing_graph_but_by_need() {
     let io = cold_traced(CRATES);
     let mark = trace_mark(&io);
     add_item(&io);
-    let added = checked_on(&io, Driver::Phases).unwrap_or_else(|error| panic!("an item added on the phase path: {error:?}"));
+    let added = checked_on(&io, Some(Driver::Phases)).unwrap_or_else(|error| panic!("an item added on the phase path: {error:?}"));
     assert!(added.plan.stood, "an item added moves no layout row, so the graph stands");
     assert!(added.stages[blaze_engine::Stage::Names.index()].entered >= 1, "an item added enters its crate's names task");
     assert_eq!(worlds_since(&io, mark), (1, 1), "a request whose names task runs makes the world exactly once (makes, decodes)");
@@ -378,9 +378,9 @@ fn a_list_that_differs_from_its_world_is_refused_when_the_world_is_made() {
     PLAN_PLANT.with(|cell| cell.set(PlanPlant::SealsFlipped { flag: blaze_world::crate_list::PUBLIC }));
     let io = cold(CRATES);
     edit(&io, 1);
-    let body_edit = checked_on(&io, Driver::Phases).map(|checked| checked.plan.stood);
+    let body_edit = checked_on(&io, Some(Driver::Phases)).map(|checked| checked.plan.stood);
     add_item(&io);
-    let added = checked_on(&io, Driver::Phases);
+    let added = checked_on(&io, Some(Driver::Phases));
     PLAN_PLANT.with(|cell| cell.set(PlanPlant::Built));
     assert!(matches!(body_edit, Ok(true)), "a body edit on the planted list stands and makes no world, so it is not refused: {body_edit:?}");
     match added {
@@ -418,7 +418,7 @@ fn a_ready_edit_reads_no_layout_runs_no_units_stage_and_walks_no_file() {
     for crates in [8, 64] {
         let io = cold_traced(crates);
         let mark = trace_mark(&io);
-        let ready = edited(&io, 1, Driver::Ready, CommitPlant::None);
+        let ready = edited(&io, 1, Some(Driver::Ready), CommitPlant::None);
         let (taken, setups) = steps_since(&io, mark, steps);
         assert_eq!(taken, [0; 4], "{crates} crates: a ready edit opened a setup step of the phase path ({steps:?})");
         assert_eq!(setups, 1, "{crates} crates: a ready edit opens the ready setup once");
@@ -428,7 +428,7 @@ fn a_ready_edit_reads_no_layout_runs_no_units_stage_and_walks_no_file() {
         let io = cold_traced(crates);
         let mark = trace_mark(&io);
         PLAN_PLANT.with(|cell| cell.set(PlanPlant::ReadyLaysOut));
-        let planted = edited(&io, 1, Driver::Ready, CommitPlant::None);
+        let planted = edited(&io, 1, Some(Driver::Ready), CommitPlant::None);
         PLAN_PLANT.with(|cell| cell.set(PlanPlant::Built));
         let (taken, setups) = steps_since(&io, mark, steps);
         assert!(taken.iter().all(|opened| *opened >= 1), "{crates} crates: CONTROL: the planted setup must open every step ({steps:?}: {taken:?}), or the zeros above are blind");
@@ -466,9 +466,9 @@ fn cold_skipping(crates: usize) -> Io {
 fn a_ready_edit_carries_a_skipped_target_s_note() {
     const CRATES: usize = 8;
     let (turns, reference) = (cold_skipping(CRATES), cold_skipping(CRATES));
-    for (n, driver) in [(1, Driver::Ready), (2, Driver::Ready), (3, Driver::Phases)] {
+    for (n, driver) in [(1, Some(Driver::Ready)), (2, Some(Driver::Ready)), (3, Some(Driver::Phases))] {
         let turn = edited(&turns, n, driver, CommitPlant::None);
-        let phases = edited(&reference, n, Driver::Phases, CommitPlant::None);
+        let phases = edited(&reference, n, Some(Driver::Phases), CommitPlant::None);
         let notes = |lines: &[std::string::String]| lines.iter().filter(|line| line.contains(SKIPPED_NOTE)).count();
         assert_eq!(notes(&phases.lines[..]), 1, "edit {n}: the phase path prints the skipped target's note once: {:?}", phases.lines);
         assert_eq!(notes(&turn.lines[..]), 1,"edit {n} on {driver:?}: the skipped target's note printed once: {:?}", turn.lines);
@@ -498,7 +498,7 @@ fn cold_moduled(crates: usize) -> Io {
 /// The `n`th edit of `g{EDITED}`'s body in a [`cold_moduled`] world (its `mod m;` kept, so the
 /// module tree does not move), checked on `driver` with `plant`: the result as `check` gives it,
 /// and what it printed (its closing line dropped).
-fn moduled_on(io: &Io, n: u32, driver: Driver, plant: CommitPlant) -> (Result<engine_check::Checked, CliError>, std::vec::Vec<std::string::String>) {
+fn moduled_on(io: &Io, n: u32, driver: Option<Driver>, plant: CommitPlant) -> (Result<engine_check::Checked, CliError>, std::vec::Vec<std::string::String>) {
     write(io, &std::format!("c{EDITED}/src/lib.rs"), &lib_moduled(Some(n)));
     let mut options = opts(io, 4, false);
     options.driver = driver;
@@ -540,9 +540,9 @@ fn moduled_on(io: &Io, n: u32, driver: Driver, plant: CommitPlant) -> (Result<en
 fn the_ready_setup_reads_back_only_the_visited_members_outlines() {
     let mut bars = std::vec::Vec::new();
     for crates in [8, 64] {
-        let (phases, phases_lines) = moduled_on(&cold_moduled(crates), 1, Driver::Phases, CommitPlant::None);
+        let (phases, phases_lines) = moduled_on(&cold_moduled(crates), 1, Some(Driver::Phases), CommitPlant::None);
         let phases = phases.unwrap_or_else(|error| panic!("{crates} crates: the phase path's edit: {error:?}"));
-        let (ready, ready_lines) = moduled_on(&cold_moduled(crates), 1, Driver::Ready, CommitPlant::None);
+        let (ready, ready_lines) = moduled_on(&cold_moduled(crates), 1, Some(Driver::Ready), CommitPlant::None);
         let ready = ready.unwrap_or_else(|error| panic!("{crates} crates: the ready edit: {error:?}"));
         let (phases_keys, ready_keys) = (phases.stored.expect("the phase path's edit stored an answer"), ready.stored.expect("the ready edit stored an answer"));
         assert_eq!(ready_keys.root, phases_keys.root, "{crates} crates: the ready edit's root is the phase path's");
@@ -574,7 +574,7 @@ fn the_ready_setup_reads_back_only_the_visited_members_outlines() {
         assert!(cold.stored.is_some(), "cold cut-moduled stored");
         io
     };
-    let run_cut_edit = |io: &Io, driver: Driver, plant: CommitPlant| -> (Result<engine_check::Checked, CliError>, std::vec::Vec<std::string::String>) {
+    let run_cut_edit = |io: &Io, driver: Option<Driver>, plant: CommitPlant| -> (Result<engine_check::Checked, CliError>, std::vec::Vec<std::string::String>) {
         write(io, "b/src/lib.rs", "mod m;\npub fn dep_fn() -> u8 {\n    2\n}\n");
         let mut options = opts(io, 2, false);
         options.driver = driver;
@@ -598,16 +598,16 @@ fn the_ready_setup_reads_back_only_the_visited_members_outlines() {
         lines.pop();
         (checked, lines)
     };
-    let (cut_phases, cut_phases_lines) = run_cut_edit(&cold_cut_moduled(), Driver::Phases, CommitPlant::None);
+    let (cut_phases, cut_phases_lines) = run_cut_edit(&cold_cut_moduled(), Some(Driver::Phases), CommitPlant::None);
     let cut_phases = cut_phases.unwrap_or_else(|error| panic!("cut-moduled phases edit: {error:?}"));
-    let (cut_ready, cut_ready_lines) = run_cut_edit(&cold_cut_moduled(), Driver::Ready, CommitPlant::None);
+    let (cut_ready, cut_ready_lines) = run_cut_edit(&cold_cut_moduled(), Some(Driver::Ready), CommitPlant::None);
     let cut_ready = cut_ready.unwrap_or_else(|error| panic!("cut-moduled ready edit: {error:?}"));
     let (cp_keys, cr_keys) = (cut_phases.stored.expect("cut phases stored"), cut_ready.stored.expect("cut ready stored"));
     assert_eq!(cr_keys.root, cp_keys.root, "cut-moduled ready root equals phases");
     assert_eq!(cr_keys.pages, cp_keys.pages, "cut-moduled ready pages equal phases");
     assert_eq!(cut_ready_lines, cut_phases_lines, "cut-moduled ready lines equal phases");
     assert_eq!(cut_ready.files.read_back, 1, "visited CutScope member reads back its untouched submodule m.rs alone");
-    let (planted, _) = run_cut_edit(&cold_cut_moduled(), Driver::Ready, CommitPlant::ReadsNoVisitedTree);
+    let (planted, _) = run_cut_edit(&cold_cut_moduled(), Some(Driver::Ready), CommitPlant::ReadsNoVisitedTree);
     match planted {
         Err(CliError::EngineCheck(engine_check::EngineCheckError::Unoutlined(why))) => {
             assert_ne!(why.file, why.root, "CONTROL: the refusal names the submodule, not the edited root: {why}");
@@ -623,9 +623,9 @@ fn the_ready_setup_reads_back_only_the_visited_members_outlines() {
 fn the_drivers_in_turn_keep_the_phase_path_s_answer() {
     const CRATES: usize = 8;
     let (turns, reference) = (cold(CRATES), cold(CRATES));
-    for (n, driver) in [(1, Driver::Ready), (2, Driver::Phases), (3, Driver::Ready)] {
+    for (n, driver) in [(1, Some(Driver::Ready)), (2, Some(Driver::Phases)), (3, Some(Driver::Ready))] {
         let turn = edited(&turns, n, driver, CommitPlant::None);
-        let phases = edited(&reference, n, Driver::Phases, CommitPlant::None);
+        let phases = edited(&reference, n, Some(Driver::Phases), CommitPlant::None);
         assert_eq!(turn.stored.root, phases.stored.root, "edit {n} on {driver:?}: the root is the phase path's with the same history");
         assert_eq!(turn.stored.pages, phases.stored.pages, "edit {n} on {driver:?}: every page key equal");
         assert_eq!(turn.lines, phases.lines, "edit {n} on {driver:?}: one print");
@@ -641,7 +641,7 @@ fn lib_tested(n: u32) -> std::string::String {
 
 /// One request in `io` after `text` is written to `c{EDITED}/src/lib.rs`, on `driver` with
 /// `plant`: the result as `check` gives it (a typed refusal kept), and what it printed.
-fn written_on(io: &Io, text: &str, driver: Driver, plant: CommitPlant) -> (Result<engine_check::Checked, CliError>, std::vec::Vec<std::string::String>) {
+fn written_on(io: &Io, text: &str, driver: Option<Driver>, plant: CommitPlant) -> (Result<engine_check::Checked, CliError>, std::vec::Vec<std::string::String>) {
     write(io, &std::format!("c{EDITED}/src/lib.rs"), text);
     let mut options = opts(io, 4, false);
     options.driver = driver;
@@ -697,8 +697,8 @@ fn cold_tested(crates: usize) -> Io {
 fn a_file_two_units_hold_is_listed_under_the_unit_that_checks_its_body() {
     const CRATES: usize = 8;
     // 1. A body both units hold.
-    let phases = edited(&cold(CRATES), 1, Driver::Phases, CommitPlant::None);
-    let ready = edited(&cold(CRATES), 1, Driver::Ready, CommitPlant::None);
+    let phases = edited(&cold(CRATES), 1, Some(Driver::Phases), CommitPlant::None);
+    let ready = edited(&cold(CRATES), 1, Some(Driver::Ready), CommitPlant::None);
     assert_eq!(ready.stored.root, phases.stored.root, "a body two units hold: the ready edit's root is the phase path's");
     assert_eq!(ready.stored.pages, phases.stored.pages, "a body two units hold: every page key equal");
     assert_eq!(ready.lines, phases.lines, "a body two units hold: one print");
@@ -707,13 +707,13 @@ fn a_file_two_units_hold_is_listed_under_the_unit_that_checks_its_body() {
     assert_eq!(ready.checked.members_stood.1, 2, "a body two units hold: both members visited, each checks its row (D191) ({:?})", ready.checked.members_stood);
     // The text-keyed stand visits both units too: under D191 the visit count no longer tells
     // the two apart for a body both hold (the test-only body below keeps its control).
-    let text = edited(&cold(CRATES), 1, Driver::Ready, CommitPlant::HoldersKeyedByText);
+    let text = edited(&cold(CRATES), 1, Some(Driver::Ready), CommitPlant::HoldersKeyedByText);
     assert_eq!(text.checked.members_stood.1, 2, "holders compared by text visit both units, as every holder's row is checked (D191) ({:?})", text.checked.members_stood);
     assert_eq!(text.stored.root, phases.stored.root, "CONTROL: holders compared by text give the same answer, at a second visit");
     // 2. A body only the test unit holds.
-    let (phases, phases_lines) = written_on(&cold_tested(CRATES), &lib_tested(2), Driver::Phases, CommitPlant::None);
+    let (phases, phases_lines) = written_on(&cold_tested(CRATES), &lib_tested(2), Some(Driver::Phases), CommitPlant::None);
     let phases = phases.unwrap_or_else(|error| panic!("the phase path's edit of the test-only body: {error:?}"));
-    let (ready, ready_lines) = written_on(&cold_tested(CRATES), &lib_tested(2), Driver::Ready, CommitPlant::None);
+    let (ready, ready_lines) = written_on(&cold_tested(CRATES), &lib_tested(2), Some(Driver::Ready), CommitPlant::None);
     let ready = ready.unwrap_or_else(|error| panic!("the ready edit of the test-only body: {error:?}"));
     let phases_keys = phases.stored.expect("the phase path's edit stored an answer");
     let ready_keys = ready.stored.expect("the ready edit stored an answer");
@@ -724,7 +724,7 @@ fn a_file_two_units_hold_is_listed_under_the_unit_that_checks_its_body() {
     // `No` under its `test`": the lib unit plans no row of `tests::t` (its `#[cfg(test)]` is `No`
     // there), so the test unit, its one holder, is the one visited.
     assert_eq!(ready.members_stood.1, 1, "a test-only body: the test unit alone visited, the lib unit holding no row of it (D191 cfg-aware holders, engine_plan_cfg.rs) ({:?})", ready.members_stood);
-    let (never, _) = written_on(&cold_tested(CRATES), &lib_tested(2), Driver::Ready, CommitPlant::DeferredNeverVisited);
+    let (never, _) = written_on(&cold_tested(CRATES), &lib_tested(2), Some(Driver::Ready), CommitPlant::DeferredNeverVisited);
     match never {
         Ok(checked) => {
             let stored = checked.stored.expect("the planted edit stored an answer");
@@ -756,7 +756,7 @@ fn block_edited(io: &Io, plant: CommitPlant) -> crate::engine_member_rows::RowCo
     assert_ne!(blocked, before, "the edit writes a block into `g{EDITED}`'s body");
     write(io, &std::format!("c{EDITED}/src/lib.rs"), &blocked);
     let mut options = opts(io, 4, false);
-    options.driver = Driver::Phases;
+    options.driver = Some(Driver::Phases);
     options.ready_plant = plant;
     let (_, checked) = engine_opts(io, options);
     checked.member_rows
@@ -773,7 +773,7 @@ fn block_edited(io: &Io, plant: CommitPlant) -> crate::engine_member_rows::RowCo
 #[test]
 fn a_body_edit_reads_its_members_row() {
     const CRATES: usize = 8;
-    let ready = edited(&cold(CRATES), 1, Driver::Ready, CommitPlant::None);
+    let ready = edited(&cold(CRATES), 1, Some(Driver::Ready), CommitPlant::None);
     let rows = ready.checked.member_rows;
     assert!(rows.read > 0, "a body-only edit reads the edited member's row by key: {rows:?}");
     assert_eq!(rows.made, 0, "a body-only edit makes no member's row from its whole listing: {rows:?}");
@@ -785,76 +785,102 @@ fn a_body_edit_reads_its_members_row() {
     assert!(planted.unequal > 0, "CONTROL: rows keyed by their unit alone read a stale row after a block edit, and the oracle must see it: {planted:?}");
 }
 
-/// `Driver::Auto` (the default for `blaze check`): takes the fast `ready` path on body-only edits
-/// (0 header shards read, byte-equal root and pages to `Driver::Phases`), and cleanly routes
-/// cold checks, signature edits, item additions, and module-tree edits to `Phases` with zero
-/// refusals and byte-equal stored answers.
+/// The driver chosen up front (no `--driver`, the default for `blaze check`; engine_ready_edit.rs
+/// `choose_driver`, `decide_ready`): the `ready` driver on body-only edits (0 header shards read,
+/// byte-equal root and pages to the phase path), the phase path for cold checks, signature edits,
+/// item additions and module-tree edits, each named on the profile's `driver:` line with why,
+/// and byte-equal stored answers. A FORCED `--driver=ready` on the signature edit is the typed
+/// refusal, and the phases do not run in its place: the request prints nothing and leaves the
+/// stored answer as it was (the request after it, on the chosen driver, equals the reference).
 #[test]
-fn driver_auto_uses_ready_on_body_edits_and_falls_back_cleanly_to_phases() {
-    assert_eq!(Driver::parse("auto"), Some(Driver::Auto));
+fn the_driver_is_chosen_up_front_and_a_forced_ready_refuses() {
+    assert_eq!(Driver::parse("auto"), None, "`auto` is no driver: unset, the driver is chosen");
     assert_eq!(Driver::parse("ready"), Some(Driver::Ready));
     assert_eq!(Driver::parse("phases"), Some(Driver::Phases));
-    assert_eq!(crate::Flags::empty().driver, Driver::Auto);
+    assert_eq!(crate::Flags::empty().driver, None);
 
     const CRATES: usize = 8;
-    // 1. Cold check under `Driver::Auto` cleanly takes `Phases` (no `NoAnswer` refusal).
+    // 1. Cold check with no override: the phase path is chosen (no stored answer), no refusal.
     let auto_io = Io::simulated(SimWorld::new(77, Limits::USUAL));
     let ref_io = Io::simulated(SimWorld::new(77, Limits::USUAL));
     chain(&auto_io, CRATES);
     chain(&ref_io, CRATES);
     let mut cold_auto_opts = opts(&auto_io, 4, true);
-    cold_auto_opts.driver = Driver::Auto;
+    cold_auto_opts.driver = None;
     let (_, cold_auto) = engine_opts(&auto_io, cold_auto_opts);
     let (_, cold_ref) = engine_opts(&ref_io, opts(&ref_io, 4, true));
     assert_eq!(
         cold_auto.stored.expect("auto cold stored").root,
         cold_ref.stored.expect("ref cold stored").root,
-        "cold check under Driver::Auto equals Driver::Phases",
+        "cold check with no override equals --driver=phases",
     );
+    let cold_prof = profile(&auto_io);
+    assert!(cold_prof.contains("driver: phases (no stored answer)"), "the cold check's profile names the chosen driver and why:\n{cold_prof}");
 
-    // 2. Body-only edit under `Driver::Auto` takes `ready` (0 header shards read) and equals `Phases`.
-    let body_auto = edited(&auto_io, 1, Driver::Auto, CommitPlant::None);
-    let body_ref = edited(&ref_io, 1, Driver::Phases, CommitPlant::None);
-    assert_eq!(body_auto.stored.header_shards_read, 0, "Driver::Auto took ready on body-only edit");
-    assert_eq!(body_auto.stored.root, body_ref.stored.root, "Driver::Auto body edit root equals Phases");
-    assert_eq!(body_auto.stored.pages, body_ref.stored.pages, "Driver::Auto body edit pages equal Phases");
-    assert_eq!(body_auto.lines, body_ref.lines, "Driver::Auto body edit output equals Phases");
+    // 2. Body-only edit with no override: `ready` is chosen (0 header shards read), equal to the phases.
+    let body_auto = edited(&auto_io, 1, None, CommitPlant::None);
+    let body_ref = edited(&ref_io, 1, Some(Driver::Phases), CommitPlant::None);
+    assert_eq!(body_auto.stored.header_shards_read, 0, "the ready driver was chosen for a body-only edit");
+    assert!(profile(&auto_io).contains("driver: ready"), "the body edit's profile names the ready driver");
+    assert_eq!(body_auto.stored.root, body_ref.stored.root, "body edit root equals --driver=phases");
+    assert_eq!(body_auto.stored.pages, body_ref.stored.pages, "body edit pages equal --driver=phases");
+    assert_eq!(body_auto.lines, body_ref.lines, "body edit output equals --driver=phases");
 
-    // 3. Signature edit under `Driver::Auto` falls back cleanly from ready preflight to `Phases`.
+    // 3. Signature edit. FORCED `--driver=ready`: the typed refusal by kind, and the phases did
+    // not run in its place (nothing printed, the stored answer untouched: step 3's request on the
+    // chosen driver below equals the reference, which saw no refused request).
     let sig_moved = lib(EDITED, Some(1)).replacen(&std::format!("pub fn g{EDITED}() -> u8"), &std::format!("pub fn g{EDITED}() -> u16"), 1);
     write(&auto_io, &std::format!("c{EDITED}/src/lib.rs"), &sig_moved);
     write(&ref_io, &std::format!("c{EDITED}/src/lib.rs"), &sig_moved);
-    let sig_auto = checked_on(&auto_io, Driver::Auto).expect("Driver::Auto falls back cleanly on signature edit");
-    let sig_ref = checked_on(&ref_io, Driver::Phases).expect("Phases signature edit");
+    let printed_before = stdout(&auto_io).len();
+    match checked_on(&auto_io, Some(Driver::Ready)) {
+        Err(CliError::EngineCheck(engine_check::EngineCheckError::ReadyRefused(crate::engine_ready_edit::ReadyRefused::Kind { name }))) => {
+            assert!(!crate::engine_ready_edit::READY_KINDS.contains(&name.kind), "the refusal names a kind the ready path does not run: {name:?}");
+        }
+        Err(other) => panic!("a signature edit under a forced --driver=ready: expected the typed refusal by kind, got {other:?}"),
+        Ok(_) => panic!("a signature edit under a forced --driver=ready ran (the phases ran in its place, or a head kind was served without its task)"),
+    }
+    assert_eq!(stdout(&auto_io).len(), printed_before, "the refused forced request printed nothing: no driver ran the check");
+    // With no override: the preflight decides the phase path, by kind, named on the profile.
+    let sig_auto = checked_on(&auto_io, None).expect("the signature edit on the chosen driver");
+    let sig_prof = profile(&auto_io);
+    assert!(sig_prof.contains("driver: phases (the edit enters a "), "the profile names why the phase path was chosen:\n{sig_prof}");
+    let sig_ref = checked_on(&ref_io, Some(Driver::Phases)).expect("Phases signature edit");
     assert_eq!(
         sig_auto.stored.expect("sig auto stored").root,
         sig_ref.stored.expect("sig ref stored").root,
-        "Driver::Auto signature edit fallback equals Phases",
+        "signature edit on the chosen driver equals --driver=phases (the refused request before it wrote nothing)",
     );
 
-    // 4. Item added under `Driver::Auto` falls back cleanly to `Phases`.
+    // 4. Item added with no override: the phase path is chosen.
     add_item(&auto_io);
     add_item(&ref_io);
-    let item_auto = checked_on(&auto_io, Driver::Auto).expect("Driver::Auto falls back cleanly on added item");
-    let item_ref = checked_on(&ref_io, Driver::Phases).expect("Phases added item");
+    let item_auto = checked_on(&auto_io, None).expect("the added item on the chosen driver");
+    assert!(profile(&auto_io).contains("driver: phases ("), "the added item's profile names the phase path and why");
+    let item_ref = checked_on(&ref_io, Some(Driver::Phases)).expect("Phases added item");
     assert_eq!(
         item_auto.stored.expect("item auto stored").root,
         item_ref.stored.expect("item ref stored").root,
-        "Driver::Auto item-added fallback equals Phases",
+        "item added on the chosen driver equals --driver=phases",
     );
 
-    // 5. Module-tree edit (`mod extra;`) under `Driver::Auto` falls back cleanly to `Phases`.
+    // 5. A file added (`mod extra;`) with no override: the phase path, chosen before any task.
     let with_mod = std::format!("mod extra;\n{}", lib(EDITED, None));
     write(&auto_io, &std::format!("c{EDITED}/src/extra.rs"), "pub fn extra_val() -> u8 { 9 }\n");
     write(&auto_io, &std::format!("c{EDITED}/src/lib.rs"), &with_mod);
-    let mod_auto = checked_on(&auto_io, Driver::Auto).expect("Driver::Auto falls back cleanly on module-tree edit");
-    assert!(mod_auto.stored.is_some(), "Driver::Auto module-tree edit stored an answer");
+    let mod_auto = checked_on(&auto_io, None).expect("the module-tree edit on the chosen driver");
+    assert!(mod_auto.stored.is_some(), "the module-tree edit stored an answer");
+    let mod_prof = profile(&auto_io);
+    assert!(
+        mod_prof.contains("driver: phases (a source file came or went)") || mod_prof.contains("driver: phases (an edited file's module tree moved)"),
+        "the profile names why the phase path was chosen:\n{mod_prof}"
+    );
 
-    // 6. Follow-up body-only edit in the same file takes `ready` again!
+    // 6. Follow-up body-only edit in the same file: `ready` is chosen again.
     let with_mod_body = std::format!("mod extra;\n{}", lib(EDITED, Some(2)));
     write(&auto_io, &std::format!("c{EDITED}/src/lib.rs"), &with_mod_body);
-    let again_auto = checked_on(&auto_io, Driver::Auto).expect("Driver::Auto ready again after fallback");
-    assert_eq!(again_auto.stored.expect("again stored").header_shards_read, 0, "Driver::Auto resumed ready fast path");
+    let again_auto = checked_on(&auto_io, None).expect("a body edit after the module-tree edit");
+    assert_eq!(again_auto.stored.expect("again stored").header_shards_read, 0, "the ready driver is chosen again");
 }
 
 /// Static `ScriptRunner` that records a `file:pkg/data/in.txt` checkout read without leaking memory.
@@ -916,8 +942,8 @@ static SCRIPT_READ_RUNNER: StaticScriptReadRunner = StaticScriptReadRunner;
 /// contain 0 `Script` tasks stays on `Driver::Ready` and matches `Driver::Phases` byte-for-byte
 /// (both for a pure data-file edit and for a `.rs` body edit of a file that is ALSO read via
 /// `include_str!`, like Tempo's `crates/chainspec/src/spec.rs`). When a `Script` task wakes from
-/// the `Given`, `Driver::Ready` refuses with `PhasesWhy::ScriptRead` and `Driver::Auto` falls back
-/// cleanly to `Phases`.
+/// the `Given`, a forced `--driver=ready` refuses with `PhasesWhy::ScriptRead`, and with no
+/// override `choose_driver` chooses the phase path up front, named on the profile.
 #[test]
 fn given_edit_with_body_readers_stays_on_ready_and_script_reader_refuses_to_phases() {
     use crate::engine_ready_edit::{PhasesWhy, ReadyRefused};
@@ -945,8 +971,8 @@ fn given_edit_with_body_readers_stays_on_ready_and_script_reader_refuses_to_phas
     // 1. Pure `Given` data-file edit (`a/assets/g.json`): stays on `ready` and equals `Phases`.
     write(&ready_io, "a/assets/g.json", "{\"v\":2}\n");
     write(&phases_io, "a/assets/g.json", "{\"v\":2}\n");
-    let r1 = checked_on(&ready_io, Driver::Ready).expect("pure Given edit stays on ready");
-    let p1 = checked_on(&phases_io, Driver::Phases).expect("pure Given edit on phases");
+    let r1 = checked_on(&ready_io, Some(Driver::Ready)).expect("pure Given edit stays on ready");
+    let p1 = checked_on(&phases_io, Some(Driver::Phases)).expect("pure Given edit on phases");
     let r1_stored = r1.stored.expect("r1 stored");
     let p1_stored = p1.stored.expect("p1 stored");
     assert_eq!(r1_stored.header_shards_read, 0, "pure Given edit took ready");
@@ -960,8 +986,8 @@ fn given_edit_with_body_readers_stays_on_ready_and_script_reader_refuses_to_phas
     // 2. `.rs` body edit in `a/src/spec.rs` (both `Slot` AND `Given` move): stays on `ready`!
     write(&ready_io, "a/src/spec.rs", "pub fn spec_val() -> u32 {\n    2\n}\n");
     write(&phases_io, "a/src/spec.rs", "pub fn spec_val() -> u32 {\n    2\n}\n");
-    let r2 = checked_on(&ready_io, Driver::Ready).expect("Slot+Given body edit stays on ready");
-    let p2 = checked_on(&phases_io, Driver::Phases).expect("Slot+Given body edit on phases");
+    let r2 = checked_on(&ready_io, Some(Driver::Ready)).expect("Slot+Given body edit stays on ready");
+    let p2 = checked_on(&phases_io, Some(Driver::Phases)).expect("Slot+Given body edit on phases");
     let r2_stored = r2.stored.expect("r2 stored");
     let p2_stored = p2.stored.expect("p2 stored");
     assert_eq!(r2_stored.header_shards_read, 0, "Slot+Given body edit took ready");
@@ -972,7 +998,7 @@ fn given_edit_with_body_readers_stays_on_ready_and_script_reader_refuses_to_phas
     assert!(r2_prof.contains("1 FileItems") && r2_prof.contains("4 BodyCheck"), "dual-included spec.rs wakes via FileItems::DATA without a redundant Given:\n{r2_prof}");
 
     // Part B: `Given` read by a `Script` (build.rs) refuses `ready` with `PhasesWhy::ScriptRead`
-    // and falls back cleanly on `Driver::Auto`.
+    // when forced, and with no override the phase path is chosen before any task is planned.
     let setup_script_given = |seed: u64| -> Io {
         let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
         write(&io, "Cargo.toml", "[workspace]\nmembers = [\"pkg\", \"app\"]\nresolver = \"2\"\n");
@@ -994,24 +1020,24 @@ fn given_edit_with_body_readers_stays_on_ready_and_script_reader_refuses_to_phas
     write(&auto_io, "pkg/data/in.txt", "two\n");
     write(&ref_io, "pkg/data/in.txt", "two\n");
 
-    let refused = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&strict_io, Driver::Ready));
+    let refused = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&strict_io, Some(Driver::Ready)));
     match refused {
         Err(CliError::EngineCheck(engine_check::EngineCheckError::ReadyRefused(ReadyRefused::Root(PhasesWhy::ScriptRead)))) => {}
         Ok(_) => panic!("expected ReadyRefused::Root(PhasesWhy::ScriptRead) when Script reads Given, got Ok"),
         Err(other) => panic!("expected ReadyRefused::Root(PhasesWhy::ScriptRead) when Script reads Given, got Err: {other}"),
     }
 
-    let auto = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&auto_io, Driver::Auto))
-        .expect("Driver::Auto falls back cleanly when Script reads Given");
-    let phases = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&ref_io, Driver::Phases))
+    let auto = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&auto_io, None))
+        .expect("the phase path chosen when a Script reads the moved Given");
+    let phases = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&ref_io, Some(Driver::Phases)))
         .expect("Driver::Phases on Script-read Given");
     assert_eq!(
         auto.stored.expect("auto stored").root,
         phases.stored.expect("phases stored").root,
-        "Driver::Auto ScriptRead fallback equals Phases",
+        "the ScriptRead choice's answer equals --driver=phases",
     );
     let auto_prof = profile(&auto_io);
-    assert!(auto_prof.contains("driver: phases (a build script's read of the checkout moved"), "profile explains ScriptRead fallback:\n{auto_prof}");
+    assert!(auto_prof.contains("driver: phases (a build script's read of the checkout moved"), "the profile names why the phase path was chosen:\n{auto_prof}");
 }
 
 /// Monsters #1 & #2: multiple ready `BodyCheck` tasks execute cleanly with `workers > 1`, use
@@ -1047,8 +1073,8 @@ fn multiple_ready_bodies_execute_cleanly_in_parallel_and_match_phases() {
     write(&ready_io, "c5/src/lib.rs", edited_src);
     write(&phases_io, "c5/src/lib.rs", edited_src);
 
-    let ready = checked_on(&ready_io, Driver::Ready).expect("parallel ready bodies check cleanly");
-    let phases = checked_on(&phases_io, Driver::Phases).expect("phases reference");
+    let ready = checked_on(&ready_io, Some(Driver::Ready)).expect("parallel ready bodies check cleanly");
+    let phases = checked_on(&phases_io, Some(Driver::Phases)).expect("phases reference");
     let ready_stored = ready.stored.expect("ready stored");
     let phases_stored = phases.stored.expect("phases stored");
     assert_eq!(ready_stored.header_shards_read, 0, "took ready path");
@@ -1060,11 +1086,11 @@ fn multiple_ready_bodies_execute_cleanly_in_parallel_and_match_phases() {
     assert!(prof.contains("bodies memory: 8 bodies"), "every body ran exactly once:\n{prof}");
 }
 
-/// Monster #3: repeated `Driver::Ready` / `Driver::Auto` body edits in a multi-unit file that is
+/// Monster #3: repeated body edits (forced ready, or the driver chosen) in a multi-unit file that is
 /// BOTH read via a `Given` (`include_str!`) AND contains a body whose view row is absent/unchecked
 /// in another reaching unit (e.g. `#[cfg(not(test))] fn helper()` in a lib+test crate) must wake
 /// all planned view rows of the edited body, leave 0 owed tasks/cells, match `Driver::Phases`
-/// byte-for-byte, and keep edit #2 on `Driver::Ready` instead of falling back to `phases`.
+/// byte-for-byte, and keep edit #2 on `Driver::Ready` rather than the phase path being chosen.
 #[test]
 fn repeated_ready_body_edits_with_given_and_absent_view_row_leave_no_owed_tasks() {
     let setup = |seed: u64| -> Io {
@@ -1094,8 +1120,8 @@ fn repeated_ready_body_edits_with_given_and_absent_view_row_leave_no_owed_tasks(
     let edit1 = "pub fn shared() -> u32 {\n    10\n}\n\n#[cfg(not(test))]\nfn helper_only_in_lib() -> u32 {\n    2\n}\n";
     write(&ready_io, "a/src/spec.rs", edit1);
     write(&phases_io, "a/src/spec.rs", edit1);
-    let r1 = checked_on(&ready_io, Driver::Auto).expect("edit #1 stays on ready");
-    let p1 = checked_on(&phases_io, Driver::Phases).expect("edit #1 on phases");
+    let r1 = checked_on(&ready_io, None).expect("edit #1 stays on ready");
+    let p1 = checked_on(&phases_io, Some(Driver::Phases)).expect("edit #1 on phases");
     let r1_stored = r1.stored.expect("r1 stored");
     let p1_stored = p1.stored.expect("p1 stored");
     let r1_prof = profile(&ready_io);
@@ -1109,8 +1135,8 @@ fn repeated_ready_body_edits_with_given_and_absent_view_row_leave_no_owed_tasks(
     let edit2 = "pub fn shared() -> u32 {\n    10\n}\n\n#[cfg(not(test))]\nfn helper_only_in_lib() -> u32 {\n    3\n}\n";
     write(&ready_io, "a/src/spec.rs", edit2);
     write(&phases_io, "a/src/spec.rs", edit2);
-    let r2 = checked_on(&ready_io, Driver::Auto).expect("edit #2 stays on ready");
-    let p2 = checked_on(&phases_io, Driver::Phases).expect("edit #2 on phases");
+    let r2 = checked_on(&ready_io, None).expect("edit #2 stays on ready");
+    let p2 = checked_on(&phases_io, Some(Driver::Phases)).expect("edit #2 on phases");
     let r2_stored = r2.stored.expect("r2 stored");
     let p2_stored = p2.stored.expect("p2 stored");
     let r2_prof = profile(&ready_io);
@@ -1146,7 +1172,7 @@ fn ready_edit_succeeds_with_failed_and_cut_workspace_members_and_matches_phases(
         io
     };
 
-    let run_checked = |io: &Io, driver: Driver| -> (engine_check::Checked, std::vec::Vec<std::string::String>) {
+    let run_checked = |io: &Io, driver: Option<Driver>| -> (engine_check::Checked, std::vec::Vec<std::string::String>) {
         let mut options = opts(io, 2, false);
         options.driver = driver;
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -1175,8 +1201,8 @@ fn ready_edit_succeeds_with_failed_and_cut_workspace_members_and_matches_phases(
     for (n, body) in [(1, "pub fn work() -> u8 {\n    2\n}\n"), (2, "pub fn work() -> u8 {\n    3\n}\n")] {
         write(&ready2, "w/src/lib.rs", body);
         write(&phases2, "w/src/lib.rs", body);
-        let (r, r_lines) = run_checked(&ready2, Driver::Ready);
-        let (p, p_lines) = run_checked(&phases2, Driver::Phases);
+        let (r, r_lines) = run_checked(&ready2, Some(Driver::Ready));
+        let (p, p_lines) = run_checked(&phases2, Some(Driver::Phases));
         let (rs, ps) = (r.stored.expect("r stored"), p.stored.expect("p stored"));
         let prof = profile(&ready2);
         assert!(prof.contains("driver: ready"), "2-crate edit {n}: expected driver: ready:\n{prof}");
@@ -1194,8 +1220,8 @@ fn ready_edit_succeeds_with_failed_and_cut_workspace_members_and_matches_phases(
     let edit3 = "pub fn work() -> u8 {\n    42\n}\n";
     write(&ready3, "w/src/lib.rs", edit3);
     write(&phases3, "w/src/lib.rs", edit3);
-    let (r3, r3_lines) = run_checked(&ready3, Driver::Auto);
-    let (p3, p3_lines) = run_checked(&phases3, Driver::Phases);
+    let (r3, r3_lines) = run_checked(&ready3, None);
+    let (p3, p3_lines) = run_checked(&phases3, Some(Driver::Phases));
     let (rs3, ps3) = (r3.stored.expect("r3 stored"), p3.stored.expect("p3 stored"));
     let prof3 = profile(&ready3);
     assert!(prof3.contains("driver: ready"), "3-crate edit: expected driver: ready:\n{prof3}");
@@ -1231,7 +1257,7 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
         io
     };
 
-    let run_checked = |io: &Io, driver: Driver| -> (engine_check::Checked, std::vec::Vec<std::string::String>) {
+    let run_checked = |io: &Io, driver: Option<Driver>| -> (engine_check::Checked, std::vec::Vec<std::string::String>) {
         let mut options = opts(io, 2, false);
         options.driver = driver;
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -1261,8 +1287,8 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     let edit_w1 = "pub fn work() -> u8 {\n    7\n}\n";
     write(&ready, "w/src/lib.rs", edit_w1);
     write(&phases, "w/src/lib.rs", edit_w1);
-    let (r1, r1_lines) = run_checked(&ready, Driver::Auto);
-    let (p1, p1_lines) = run_checked(&phases, Driver::Phases);
+    let (r1, r1_lines) = run_checked(&ready, None);
+    let (p1, p1_lines) = run_checked(&phases, Some(Driver::Phases));
     let (rs1, ps1) = (r1.stored.expect("r1 stored"), p1.stored.expect("p1 stored"));
     let prof1 = profile(&ready);
     assert!(prof1.contains("driver: ready"), "step 1 must run driver: ready:\n{prof1}");
@@ -1278,8 +1304,8 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     let edit_b = "pub fn dep_fn() -> u8 {\n    2\n}\n";
     write(&ready, "b/src/lib.rs", edit_b);
     write(&phases, "b/src/lib.rs", edit_b);
-    let (r2, r2_lines) = run_checked(&ready, Driver::Auto);
-    let (p2, p2_lines) = run_checked(&phases, Driver::Phases);
+    let (r2, r2_lines) = run_checked(&ready, None);
+    let (p2, p2_lines) = run_checked(&phases, Some(Driver::Phases));
     let (rs2, ps2) = (r2.stored.expect("r2 stored"), p2.stored.expect("p2 stored"));
     let prof2 = profile(&ready);
     assert!(prof2.contains("driver: ready"), "step 2 must stay on driver: ready:\n{prof2}");
@@ -1293,8 +1319,8 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     let fixed_p = "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     write(&ready, "p/Cargo.toml", fixed_p);
     write(&phases, "p/Cargo.toml", fixed_p);
-    let (r3, r3_lines) = run_checked(&ready, Driver::Auto);
-    let (p3, p3_lines) = run_checked(&phases, Driver::Phases);
+    let (r3, r3_lines) = run_checked(&ready, None);
+    let (p3, p3_lines) = run_checked(&phases, Some(Driver::Phases));
     let (rs3, ps3) = (r3.stored.expect("r3 stored"), p3.stored.expect("p3 stored"));
     assert_eq!(r3.status, p3.status, "step 3: fixed status matches Phases");
     assert_eq!(rs3.root, ps3.root, "step 3: root equals Phases after fixing missing dep");
@@ -1306,8 +1332,8 @@ fn cut_scope_member_stands_on_ready_edit_and_invalidates_when_dep_fixed() {
     let edit_w2 = "pub fn work() -> u8 {\n    99\n}\n";
     write(&ready, "w/src/lib.rs", edit_w2);
     write(&phases, "w/src/lib.rs", edit_w2);
-    let (r4, r4_lines) = run_checked(&ready, Driver::Auto);
-    let (p4, p4_lines) = run_checked(&phases, Driver::Phases);
+    let (r4, r4_lines) = run_checked(&ready, None);
+    let (p4, p4_lines) = run_checked(&phases, Some(Driver::Phases));
     let (rs4, ps4) = (r4.stored.expect("r4 stored"), p4.stored.expect("p4 stored"));
     let prof4 = profile(&ready);
     assert!(prof4.contains("driver: ready"), "step 4 must run driver: ready:\n{prof4}");
@@ -1377,7 +1403,7 @@ fn test_fn_with_std_expr_macros_body_edit_stays_on_ready_and_matches_phases() {
         (io, tc)
     };
 
-    let run_checked = |io: &Io, tc: blaze_toolchain::ToolchainId, driver: Driver| -> (engine_check::Checked, std::vec::Vec<std::string::String>) {
+    let run_checked = |io: &Io, tc: blaze_toolchain::ToolchainId, driver: Option<Driver>| -> (engine_check::Checked, std::vec::Vec<std::string::String>) {
         let mut options = opts(io, 2, false);
         options.toolchain = tc;
         options.driver = driver;
@@ -1408,8 +1434,8 @@ fn test_fn_with_std_expr_macros_body_edit_stays_on_ready_and_matches_phases() {
     let edit1 = "use std::println;\n\npub fn helper(n: u32) -> u32 {\n    println!(\"helper\");\n    assert!(n < 100);\n    n + 1\n}\n\n#[test]\nfn test_19_9() {\n    let x = helper(1);\n    assert_eq!(x, 3);\n}\n";
     write(&ready_io, "a/src/lib.rs", edit1);
     write(&phases_io, "a/src/lib.rs", edit1);
-    let (r1, r1_lines) = run_checked(&ready_io, ready_tc, Driver::Ready);
-    let (p1, p1_lines) = run_checked(&phases_io, phases_tc, Driver::Phases);
+    let (r1, r1_lines) = run_checked(&ready_io, ready_tc, Some(Driver::Ready));
+    let (p1, p1_lines) = run_checked(&phases_io, phases_tc, Some(Driver::Phases));
     let (rs1, ps1) = (r1.stored.expect("r1 stored"), p1.stored.expect("p1 stored"));
     let prof1 = profile(&ready_io);
     assert!(prof1.contains("driver: ready"), "edit 1 must stay on driver: ready:\n{prof1}");
@@ -1427,8 +1453,8 @@ fn test_fn_with_std_expr_macros_body_edit_stays_on_ready_and_matches_phases() {
     let edit2 = "use std::println;\n\npub fn helper(n: u32) -> u32 {\n    println!(\"helper-v2\");\n    assert!(n < 200);\n    n + 1\n}\n\n#[test]\nfn test_19_9() {\n    let x = helper(1);\n    assert_eq!(x, 3);\n}\n";
     write(&ready_io, "a/src/lib.rs", edit2);
     write(&phases_io, "a/src/lib.rs", edit2);
-    let (r2, r2_lines) = run_checked(&ready_io, ready_tc, Driver::Ready);
-    let (p2, p2_lines) = run_checked(&phases_io, phases_tc, Driver::Phases);
+    let (r2, r2_lines) = run_checked(&ready_io, ready_tc, Some(Driver::Ready));
+    let (p2, p2_lines) = run_checked(&phases_io, phases_tc, Some(Driver::Phases));
     let (rs2, ps2) = (r2.stored.expect("r2 stored"), p2.stored.expect("p2 stored"));
     let prof2 = profile(&ready_io);
     assert!(prof2.contains("driver: ready"), "edit 2 must stay on driver: ready:\n{prof2}");
@@ -1443,8 +1469,8 @@ fn test_fn_with_std_expr_macros_body_edit_stays_on_ready_and_matches_phases() {
 
 /// SOTA-v8 soundness control (Rule 21): when a crate shadows a `STD_EXPR_MACROS` name with a local
 /// `macro_rules! assert_eq`, editing a body that calls `assert_eq!(...)` MUST wake `CrateScope`
-/// (`Driver::Ready` refuses with `ReadyRefused::Kind` for `CrateScope`, and `Driver::Auto` falls
-/// back cleanly to `Phases` and matches byte-for-byte).
+/// (a forced `--driver=ready` refuses with `ReadyRefused::Kind` for `CrateScope`, and with no
+/// override the preflight decides the phase path, whose answer matches byte-for-byte).
 #[test]
 fn shadowed_assert_eq_macro_invalidates_crate_scope_soundly() {
     use crate::engine_ready_edit::ReadyRefused;
@@ -1469,7 +1495,7 @@ fn shadowed_assert_eq_macro_invalidates_crate_scope_soundly() {
         (io, tc)
     };
 
-    let run_checked_res = |io: &Io, tc: blaze_toolchain::ToolchainId, driver: Driver| -> Result<(engine_check::Checked, std::vec::Vec<std::string::String>), CliError> {
+    let run_checked_res = |io: &Io, tc: blaze_toolchain::ToolchainId, driver: Option<Driver>| -> Result<(engine_check::Checked, std::vec::Vec<std::string::String>), CliError> {
         let mut options = opts(io, 2, false);
         options.toolchain = tc;
         options.driver = driver;
@@ -1499,7 +1525,7 @@ fn shadowed_assert_eq_macro_invalidates_crate_scope_soundly() {
     write(&auto_io, "a/src/lib.rs", edited);
     write(&phases_io, "a/src/lib.rs", edited);
 
-    let refused = run_checked_res(&strict_io, strict_tc, Driver::Ready);
+    let refused = run_checked_res(&strict_io, strict_tc, Some(Driver::Ready));
     match refused {
         Err(CliError::EngineCheck(engine_check::EngineCheckError::ReadyRefused(ReadyRefused::Kind { name })))
             if name.kind == blaze_drive::Kind::CrateScope => {}
@@ -1507,8 +1533,8 @@ fn shadowed_assert_eq_macro_invalidates_crate_scope_soundly() {
         Err(other) => panic!("expected ReadyRefused::Kind(CrateScope), got Err: {other}"),
     }
 
-    let (auto, auto_lines) = run_checked_res(&auto_io, auto_tc, Driver::Auto).expect("Driver::Auto falls back cleanly");
-    let (phases, phases_lines) = run_checked_res(&phases_io, phases_tc, Driver::Phases).expect("Driver::Phases succeeds");
+    let (auto, auto_lines) = run_checked_res(&auto_io, auto_tc, None).expect("the phase path decided by the preflight");
+    let (phases, phases_lines) = run_checked_res(&phases_io, phases_tc, Some(Driver::Phases)).expect("Driver::Phases succeeds");
     assert!(auto.stages[blaze_engine::Stage::Names.index()].entered >= 1, "shadowed assert_eq! edit must re-enter Stage::Names");
     assert_eq!(auto.stored.expect("auto stored").root, phases.stored.expect("phases stored").root, "Auto root equals Phases");
     assert_eq!(auto.stored.expect("auto stored").pages, phases.stored.expect("phases stored").pages, "Auto pages equal Phases");
