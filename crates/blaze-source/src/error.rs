@@ -1,7 +1,7 @@
 //! [`SourceError`]: why a source could not be named, each naming the text, URL or path it was
 //! about, in the words cargo 1.99.0 (5f94df4789) uses for the same refusal.
 
-use std::fmt;
+use core::fmt;
 use std::path::PathBuf;
 
 /// Why a [`SourceId`](crate::SourceId) or a [`CanonicalUrl`](crate::CanonicalUrl) could not be

@@ -4,18 +4,18 @@
 
 use blaze_ids::{ContentId, Domain, Interner, Shards, Sharded};
 use blaze_semver::{Limits, Version};
+use core::cmp::{self, Ordering};
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ptr;
 use std::alloc::Global;
-use std::cmp::{self, Ordering};
-use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::ptr;
 use url::Url;
 
 use crate::error::SourceError;
 use crate::interning::InternedString;
 
-type Result<T, E = SourceError> = std::result::Result<T, E>;
+type Result<T, E = SourceError> = core::result::Result<T, E>;
 
 /// The git index of crates.io, which is what `Cargo.lock` and package ids name crates.io by,
 /// whichever protocol fetches it.
@@ -43,7 +43,7 @@ pub enum SourceKind {
 
 impl Hash for SourceKind {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
+        core::mem::discriminant(self).hash(state);
         if let SourceKind::Git(git) = self {
             git.hash(state);
         }
@@ -343,7 +343,7 @@ pub fn file_url(path: impl AsRef<Path>) -> Result<Url, ()> {
 }
 
 /// [`Url::to_file_path`], naming a path on Windows as the daemon does ([`file_url`]'s inverse).
-pub fn url_file(url: &Url) -> Result<std::path::PathBuf, ()> {
+pub fn url_file(url: &Url) -> Result<PathBuf, ()> {
     if !cfg!(windows) || url.scheme() != "file" || url.host().is_some() {
         return url.to_file_path();
     }
@@ -719,7 +719,7 @@ impl SourceId {
 /// Sixteen hex digits of a hash of `value` that are the same on every platform and release, as
 /// cargo's `util::hex::short_hash`: the little-endian bytes of a 64-bit SipHash-1-3 of 128 bits.
 pub fn short_hash<H: Hash + ?Sized>(value: &H) -> String {
-    let mut hasher = rustc_stable_hash::StableSipHasher128::new();
+    let mut hasher = crate::stable_hash::StableSip128::new();
     value.hash(&mut hasher);
     Hasher::finish(&hasher).to_le_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -1023,7 +1023,7 @@ mod tests {
         // `gen_hash` of cargo's test: the source's `stable_hash`, which for these is its kind
         // and its URL as written, finished as a number.
         let stable = |id: SourceId| {
-            let mut hasher = rustc_stable_hash::StableSipHasher128::new();
+            let mut hasher = crate::stable_hash::StableSip128::new();
             id.kind().hash(&mut hasher);
             id.url().as_str().hash(&mut hasher);
             Hasher::finish(&hasher)

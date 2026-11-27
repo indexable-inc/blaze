@@ -9,6 +9,7 @@
 mod error;
 pub mod interning;
 pub mod source_id;
+pub mod stable_hash;
 
 /// Counts allocations so the interners' tests hold a hit to zero.
 #[cfg(all(test, not(blaze_check)))]
