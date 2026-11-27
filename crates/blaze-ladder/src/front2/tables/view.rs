@@ -445,6 +445,11 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.extern_abi(key)
     }
 
+    fn is_wasm_import(self, key: ItemKey) -> Option<bool> {
+        self.item(key);
+        self.records.is_wasm_import(key)
+    }
+
     fn kind_of_item(self, key: ItemKey) -> Option<ItemKind> {
         self.item(key);
         self.records.kind_of_item(key)
@@ -593,6 +598,13 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
     fn each_item(self, krate: usize, each: &mut dyn FnMut(ItemKey, ItemKey)) -> bool {
         self.whole(krate, Section::Items);
         self.records.each_item(krate, each)
+    }
+
+    fn each_export_candidate(self, krate: usize, alloc: Alloc<'_>, each: &mut dyn FnMut(ItemKey, Option<&'n str>, bool, bool)) -> bool {
+        if let Some(prefix) = self.prefix(krate) {
+            self.cell(NameCell::Exports { krate: prefix });
+        }
+        self.records.each_export_candidate(krate, alloc, each)
     }
 
     fn block_binding(self, module: ItemKey, ns: Namespace, name: &str) -> Option<Option<blaze_surface::Binding>> {
