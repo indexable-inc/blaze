@@ -65,7 +65,8 @@ impl<A: Allocator> Hash for GhRef<A> {
 
 /// Where it stands. A pull request is open, a draft, merged or closed; an issue open, closed (completed) or closed as not
 /// planned.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// `Debug` (derived, the blaze-text exception) for `assert_eq!` in the harness's GitHub tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GhState {
     Open,
     Draft,
@@ -77,7 +78,7 @@ names!(GhState { Open => "open", Draft => "draft", Merged => "merged", Closed =>
 
 /// A pull request's head commit's combined checks (GitHub's `statusCheckRollup`): `ERROR` reads as a failure, `EXPECTED`
 /// as pending.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GhCi {
     Success,
     Failure,
@@ -145,7 +146,7 @@ impl<A: Allocator + Clone> GhItem<A> {
 /// runs, then what waits; passed and skipped ones are counted, not listed. A check run's `CANCELLED`, `TIMED_OUT`,
 /// `ACTION_REQUIRED` and `STARTUP_FAILURE` read as failed, `NEUTRAL`, `SKIPPED` and `STALE` as skipped; a commit status's
 /// `ERROR` as failed, `PENDING` as running and `EXPECTED` as queued.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GhCheckState {
     Failed,
     Running,

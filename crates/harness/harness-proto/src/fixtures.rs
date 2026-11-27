@@ -24,10 +24,8 @@ fn list<T, const N: usize>(items: [T; N]) -> Vec<T, TestHeap> {
 }
 
 fn map(v: Value<TestHeap>) -> Map<TestHeap> {
-    match v {
-        Value::Map(m) => m,
-        _ => unreachable!("a fixture's open record is written as a map"),
-    }
+    // `Value` has a `Drop` (a drop without recursion), so the map is taken out with `into_map`.
+    v.into_map().expect("a fixture's open record is written as a map")
 }
 
 /// One fixture: its name, its bytes, its value (what the JSON file holds).
