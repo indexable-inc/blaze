@@ -148,7 +148,9 @@ mod tests {
         text_into(&mut drawn, &text, Caps { color: true, links: false, width: None }, &roots);
         assert!(!drawn.contains('`'), "{drawn:?}");
         assert!(drawn.contains("hello::add") && drawn.contains("src/main.rs"), "{drawn:?}");
-        let json = sonic_rs::to_string(&text).unwrap();
+        let alloc = blaze_own::testing::heap().alloc();
+        let json = blaze_json::to_string_of_in(&text, blaze_json::WriteOptions::COMPACT, alloc).unwrap();
+        let json = json.as_str();
         assert!(json.contains(r#"{"Code":"hello::add"}"#), "{json}");
         assert!(json.contains(r#"{"Command":"blaze explain why:input"}"#), "{json}");
         assert!(json.contains(r#"{"Took":700000000}"#), "{json}");

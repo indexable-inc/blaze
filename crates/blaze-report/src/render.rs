@@ -11,6 +11,10 @@
 
 use std::borrow::Cow;
 
+use blaze_data::{ToValue, Value};
+use blaze_json::{BytesAs, KeyOrder, WriteOptions};
+use blaze_own::{AString, Alloc};
+
 use crate::{Report, Severity, Span, Text};
 
 const RESET: &str = "\x1b[0m";
@@ -82,22 +86,31 @@ pub fn render_into(out: &mut String, report: &Report, caps: Caps, roots: &Roots<
     body(out, report, caps, roots, 0);
 }
 
-/// `report` as one line of JSON, without its newline: every field, nothing shortened.
-pub fn json(report: &Report) -> String {
-    // A report keys no map by anything but text and holds no float: it always has JSON.
-    sonic_rs::to_string(report).expect("a report has a JSON rendering")
+/// How a report is written as JSON: one line, each map's keys in the order its type declares
+/// them (crate::data), no bytes.
+const JSON: WriteOptions =
+    WriteOptions { style: blaze_json::Style::Compact, keys: KeyOrder::Insertion, bytes: BytesAs::Refuse };
+
+/// `report` as one line of JSON in `alloc`, without its newline: every field, nothing
+/// shortened.
+pub fn json<'a>(report: &Report, alloc: Alloc<'a>) -> AString<'a> {
+    match blaze_json::to_string_of_in(report, JSON, alloc) {
+        Ok(text) => text,
+        Err(error) => unreachable!("a report holds no bytes and no float, so JSON says all of it: {error}"),
+    }
 }
 
-/// `report` as a `--message-format=json` line, without its newline:
+/// `report` as a `--message-format=json` line in `alloc`, without its newline:
 /// `{"reason":"blaze-report","report":{...}}`.
-pub fn json_message(report: &Report) -> String {
-    #[derive(serde::Serialize)]
-    struct Message<'a> {
-        reason: &'static str,
-        report: &'a Report,
+pub fn json_message<'a>(report: &Report, alloc: Alloc<'a>) -> AString<'a> {
+    let message = crate::data::map_of(
+        [("reason", Value::Text(AString::from_str_in("blaze-report", alloc))), ("report", report.to_value(alloc))],
+        alloc,
+    );
+    match blaze_json::to_string_in(&message, JSON, alloc) {
+        Ok(text) => text,
+        Err(error) => unreachable!("a report holds no bytes and no float, so JSON says all of it: {error}"),
     }
-    sonic_rs::to_string(&Message { reason: "blaze-report", report })
-        .expect("a report has a JSON rendering")
 }
 
 /// The headline, its rule in brackets, and the newline.
