@@ -948,6 +948,21 @@ impl Cx {
         self.placed().here
     }
 
+    /// Which worker of its pool this context's task runs on, which it keeps to its end (std.md,
+    /// "Layouts"); [`crate::task::PoolWorker::thread_name`] is its thread's name. Off the pool
+    /// (the entry's thread, an `Inline` root and what is under it, a joiner that runs a task
+    /// itself) it is [`crate::task::NotAWorker::Outside`] naming the span, never a made-up
+    /// index. Free: one read of the task's placement.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn worker_id(&self) -> Result<crate::task::PoolWorker, crate::task::NotAWorker> {
+        match self.here() {
+            Here::Worker(at) => Ok(crate::task::PoolWorker::new(at)),
+            Here::Outside => Err(crate::task::NotAWorker::Outside { span: self.span }),
+        }
+    }
+
     /// How many workers its scopes run tasks on: the pool's count, one under `Inline`. What a
     /// [`crate::task::PerWorker`] is made with.
     #[blaze::nopanic]
