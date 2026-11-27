@@ -43,8 +43,8 @@
 //!    - [`Io::Send`]: write all of the bytes, then [`Completion::Sent`] or
 //!      [`Completion::Broken`]. At most one send per connection is in flight.
 //!    - [`Io::Recv`]: read what the peer sent, up to any amount the driver picks ([`driver`]
-//!      reads at most [`driver::RECV_MOST`]), then [`Completion::Received`] (empty
-//!      when the peer closed) or [`Completion::Broken`]. At most one receive per connection is
+//!      reads at most [`driver::RECV_MOST`]), then [`Client::received`] with the bytes lent
+//!      (empty when the peer closed) or [`Completion::Broken`]. At most one receive per connection is
 //!      in flight. The core keeps one asked of every idle connection, so it hears when a
 //!      server closes one.
 //!    - [`Io::Close`]: drop the connection, abandoning what is in flight on it. No completion;
