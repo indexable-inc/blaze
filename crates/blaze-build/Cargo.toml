@@ -22,7 +22,7 @@ blaze-lir.workspace = true
 blaze-own.workspace = true
 # `Identity`: the flow layer's table of identities a coroutine's state is keyed by (ASYNC.md P8).
 blaze-flow-lower.workspace = true
-# `ContentId` and `Hasher`: an instance's key. By path: the workspace entry turns on serde adapters.
+# `ContentId` and `Hasher`: an instance's key.
 blaze-ids.workspace = true
 # `tls`: the thread-local descriptor, row and table forms (one home with the emitter and the
 # launcher's run mode).
@@ -46,6 +46,8 @@ blaze-sim.workspace = true
 # Thread-locals' two-thread test: the getter emitted and run for real.
 blaze-emit.workspace = true
 blaze-inproc.workspace = true
+# `Tier`, `Arch`, `Os`, `TierError`: the x86-64 emit test's tier seam (src/tests/become_refusals.rs).
+blaze-tier.workspace = true
 
 [lints]
 workspace = true
