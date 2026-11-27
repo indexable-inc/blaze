@@ -527,10 +527,16 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
             if first == "Self" || self.env.params.iter().any(|(n, _)| *n == Name::of(first)) {
                 return Ok(None);
             }
-            if !matches!(super::scope_table::value_prefix(
+            // A first segment the body's own items name (a row, a glob's): not the module's
+            // alias. A gap (a block `use` whose namespaces were not told) is the refusal, not
+            // "the body's item" (that converted it as written and lost the gap).
+            match super::scope_table::value_prefix(
                 &self.builder.resolver, self.locals, self.owner, self.env.module, Some(scope.0), first, texts.len() == 1, Ns::Value, view.mark_of_path(p)?, tys.alloc(),
-            ), Ok((None, None))) {
-                return Ok(None);
+            ) {
+                Ok((None, None)) => {}
+                Ok(_) => return Ok(None),
+                // As body.rs's path reading maps the same gap (its form, at the path).
+                Err(gap) => return Err(Why::Unsupported(gap.form, r)),
             }
         }
         // A path the names library does not resolve is the world's to answer, as before.

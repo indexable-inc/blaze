@@ -195,15 +195,18 @@ pub(super) fn direct_name_in<'a, 'n, S: super::source::NamesSource<'n>>(
 /// Whether a block `use` row resolves only in the type namespace (e.g. `use foo::bar::{self}`
 /// importing module `bar`, or importing a braced struct/trait/enum) and NOT in the value
 /// namespace. In Rust's namespaces a type-only `use` must not shadow an outer value binding
-/// (`fn bar()`) for a single-segment value path. `Err`: the names library could not say
-/// ([`crate::resolve::Paths::resolves_exact`]), never read as "binds a value".
+/// (`fn bar()`) for a single-segment value path. `Err`, never read as "binds a value": the
+/// names library could not say ([`crate::resolve::Paths::resolves_exact`], [`use_ns_gap`]), or
+/// the `use`'s first segment names a block item the library made no module for
+/// ([`super::locals::LocalKind::unplaced`]), the gap the world refuses the same `use` with
+/// (world_paths.rs, a `use` row's head).
 pub(super) fn use_is_type_only<'n, S: super::source::NamesSource<'n>>(
     paths: &crate::resolve::Paths<S>,
     locals: &super::locals::Locals<'_>,
     owner: blaze_typeck::ItemKey,
     module: LibKey,
     row: &super::locals::Row<'_>,
-) -> Result<bool, crate::resolve::ResolveError> {
+) -> Result<bool, super::locals::LocalGap> {
     let mut use_module = module;
     if let Some(&head) = row.path.first()
         && !row.abs
@@ -211,12 +214,12 @@ pub(super) fn use_is_type_only<'n, S: super::source::NamesSource<'n>>(
     {
         match item.module {
             Some(m) => use_module = m,
-            None => return Ok(false),
+            None => return Err(super::locals::LocalGap { item: item.key, form: item.kind.unplaced(), range: item.range }),
         }
     }
     let dollar = if row.abs { None } else { super::glob_uses::dollar_of(row.path.first().copied(), row.first_mark) };
-    Ok(!paths.resolves_exact(use_module, dollar, row.abs, row.path, crate::resolve::Ns::Value)?
-        && paths.resolves_exact(use_module, dollar, row.abs, row.path, crate::resolve::Ns::Type)?)
+    let exact = |ns| paths.resolves_exact(use_module, dollar, row.abs, row.path, ns).map_err(|error| use_ns_gap(row, &error));
+    Ok(!exact(crate::resolve::Ns::Value)? && exact(crate::resolve::Ns::Type)?)
 }
 
 /// [`value_prefix`]'s refusal of a block `use` whose namespaces the names library could not
@@ -266,8 +269,8 @@ pub(super) fn value_prefix<'n, 'l: 'a, 'a, S: super::source::NamesSource<'n>>(
             }
             match use_is_type_only(paths, locals, owner, module, r) {
                 Ok(type_only) => !type_only,
-                Err(error) => {
-                    unread = Some(use_ns_gap(r, &error));
+                Err(gap) => {
+                    unread = Some(gap);
                     false
                 }
             }
