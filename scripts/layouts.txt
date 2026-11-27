@@ -130,8 +130,6 @@ crates/blaze-format-core/src/verified.rs	SCHEMA	none
 crates/blaze-format-core/src/writer.rs	SCHEMA	none
 crates/blaze-format/src/lib.rs	SCHEMA	none
 crates/blaze-format/src/lib.rs	SPANS_SCHEMA	none
-crates/blaze-hashcons/src/persist.rs	PACK_SCHEMA	none
-crates/blaze-hashcons/src/persist.rs	SCHEMA	none
 crates/blaze-http/src/h3/config.rs	VERSION	none
 crates/blaze-keyed/src/kind.rs	LAYOUT	none
 crates/blaze-keyed/src/kind.rs	VERSION	none
@@ -170,7 +168,6 @@ crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
 crates/blaze-lower/src/form.rs	ROW_FORMAT	none
 crates/blaze-macro-run/src/call.rs	FORMAT	none
-crates/blaze-manifest/src/metadata.rs	VERSION	not persisted: cargo metadata's output, not blaze's
 crates/blaze-native/src/descriptor.rs	MAGIC	none
 crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none
 crates/blaze-native/src/descriptor.rs	MH_MAGIC_64	none
