@@ -882,14 +882,7 @@ fn encode_jsonl_lines(values: &[Value]) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = blaze_sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
+    blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

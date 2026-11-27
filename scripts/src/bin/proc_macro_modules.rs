@@ -258,12 +258,7 @@ fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), Failure> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    blaze_hex::Hex(bytes).to_string()
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -770,13 +765,9 @@ fn git_origin(args: &Args, wanted: &Wanted, source: &str, alloc: blaze_own::Allo
     let lock = args.checkout.join("Cargo.lock");
     let refuse = |why: String| Failure::Manifest { path: lock.clone(), why: format!("{} {}: {why}", wanted.name, wanted.version) };
     let commit = source.rsplit_once('#').map(|it| it.1).unwrap_or("");
-    let mut oid = [0u8; 20];
-    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let Ok(oid) = blaze_hex::decode_array::<20>(commit.as_bytes()) else {
         return Err(refuse(format!("the git source {source} pins no 40-digit commit")));
-    }
-    for (at, byte) in oid.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&commit[at * 2..at * 2 + 2], 16).map_err(|_| refuse(format!("the commit {commit} is not hex")))?;
-    }
+    };
     let store = args.fetch_store.as_ref().ok_or_else(|| refuse(format!("comes from git ({source}): the input names no \"fetch_store\" to read it from")))?;
     let id = blaze_fetch::SourceId::Git { commit: blaze_git_fetch::Oid(oid) };
     let record = store.join("records").join(hex(&id.key().0));

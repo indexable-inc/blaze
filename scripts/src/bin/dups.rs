@@ -528,11 +528,7 @@ fn is_prelude(s: &str) -> bool {
 }
 
 fn hex_short(digest: &[u8; 32], bytes: usize) -> String {
-    let mut out = String::with_capacity(bytes * 2);
-    for b in &digest[..bytes] {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    blaze_hex::Hex(&digest[..bytes]).to_string()
 }
 
 fn hash_token_strings(tokens: &[String]) -> [u8; 32] {

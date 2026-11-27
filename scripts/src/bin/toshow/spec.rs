@@ -138,9 +138,10 @@ fn unescape(body: &str) -> Option<String> {
             '\'' => out.push('\''),
             '"' => out.push('"'),
             'x' => {
-                let hi = chars.next()?.to_digit(16)?;
-                let lo = chars.next()?.to_digit(16)?;
-                let v = hi * 16 + lo;
+                let digit = |c: char| blaze_hex::nibble(u8::try_from(c).ok()?);
+                let hi = digit(chars.next()?)?;
+                let lo = digit(chars.next()?)?;
+                let v = hi << 4 | lo;
                 if v > 0x7f {
                     return None;
                 }
