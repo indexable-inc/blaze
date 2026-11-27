@@ -10,10 +10,10 @@
 //!
 //! **Provider.** Real, over [`Dir`], as [`Kv`]'s.
 
-use alloc::{string::ToString, vec::Vec};
 use core::fmt;
 
 use blaze_mem::Frame;
+use blaze_own::Vec;
 
 use crate::{
     Stopped,
@@ -62,8 +62,15 @@ impl BlobId {
 
     /// The key that spells it in hex.
     fn key(&self) -> Key {
-        // alloc: once per call, the id's hex.
-        Key::new(&self.to_string()).expect("64 hex digits are a key")
+        // The id's hex, on the stack: what `Display` writes.
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = [0u8; 64];
+        for (at, byte) in self.0.iter().enumerate() {
+            hex[2 * at] = DIGITS[usize::from(byte >> 4)];
+            hex[2 * at + 1] = DIGITS[usize::from(byte & 0xf)];
+        }
+        let text = core::str::from_utf8(&hex).expect("hex digits are UTF-8");
+        Key::new(text).expect("64 hex digits are a key")
     }
 }
 
