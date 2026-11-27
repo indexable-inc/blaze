@@ -115,7 +115,6 @@ std-allow-rust = [
     "blaze-ask",
     "blaze-audit",
     "blaze-base-tools",
-    "blaze-base64",
     "blaze-bitflags",
     "blaze-blake3",
     "blaze-body",
@@ -174,10 +173,8 @@ std-allow-rust = [
     "blaze-fmt",
     "blaze-format",
     "blaze-format-core",
-    "blaze-git",
     "blaze-git-fetch",
     "blaze-git-meta",
-    "blaze-glob",
     "blaze-graph",
     "blaze-h1",
     "blaze-h2",
@@ -191,7 +188,6 @@ std-allow-rust = [
     "blaze-impls",
     "blaze-inproc",
     "blaze-inproc-rt",
-    "blaze-int",
     "blaze-json",
     "blaze-keyed",
     "blaze-kit",
@@ -207,7 +203,6 @@ std-allow-rust = [
     "blaze-lower",
     "blaze-macro-run",
     "blaze-manifest",
-    "blaze-math",
     "blaze-mem",
     "blaze-memchr",
     "blaze-meter",
@@ -217,7 +212,6 @@ std-allow-rust = [
     "blaze-parquet",
     "blaze-pbr",
     "blaze-pg",
-    "blaze-phf",
     "blaze-pins",
     "blaze-preview",
     "blaze-proc-macro",
@@ -231,8 +225,6 @@ std-allow-rust = [
     "blaze-record",
     "blaze-remote",
     "blaze-report",
-    "blaze-rng",
-    "blaze-roots",
     "blaze-run",
     "blaze-rung-tiers",
     "blaze-rungs",
@@ -242,7 +234,6 @@ std-allow-rust = [
     "blaze-semver",
     "blaze-sh",
     "blaze-sha1",
-    "blaze-sha256",
     "blaze-shell",
     "blaze-shell-config",
     "blaze-sim",
@@ -263,7 +254,6 @@ std-allow-rust = [
     "blaze-swiss",
     "blaze-sys",
     "blaze-sysmon",
-    "blaze-tab",
     "blaze-tar",
     "blaze-term-api",
     "blaze-text",
@@ -278,9 +268,7 @@ std-allow-rust = [
     "blaze-typeck",
     "blaze-ui",
     "blaze-ui-wasm",
-    "blaze-unicode",
     "blaze-unit-graph",
-    "blaze-units",
     "blaze-url",
     "blaze-v2-proof",
     "blaze-vim",
@@ -288,7 +276,6 @@ std-allow-rust = [
     "blaze-wasi",
     "blaze-watch",
     "blaze-world",
-    "blaze-zstd",
     "const-ast",
     "edit-applier",
     "edition",
@@ -359,11 +346,6 @@ std-allow-rust = [
 pin = "pins/llvm.json"
 env = "LLVM_SYS_231_PREFIX"
 packages = ["llvm-sys", "blaze-stencil/llvm-stencils"]
-
-[workspace.metadata.blaze.sandbox]
-# harness-native-render's build script runs `xcrun metal`, which needs the Metal toolchain's mount and xcrun's cache
-# under /var/folders: neither is inside the sandbox.
-unsandboxed-build-scripts = ["harness-native-render"]
 
 [workspace.package]
 version = "0.0.0"
