@@ -166,7 +166,7 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
                 return Ok(());
             }
             let mut resp = OwnVec::new_in(alloc);
-            ReceivePackServer::handle_push(
+            let handled = ReceivePackServer::handle_push(
                 &req_all,
                 &mut store,
                 WireLimits::SHIPPED,
@@ -174,11 +174,16 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
                 &mut resp,
             )
             .map_err(|e| io::Error::other(format!("{e}")))?;
+            // The client gets git's one-line `unpack error ...` report; the server's log gets
+            // the typed cause.
+            if let Some(e) = handled.unpack_error {
+                writeln!(io::stderr(), "bgit receive-pack: pushed pack refused: {e}")?;
+            }
             store.flush()?;
             let mut out_sink = io::sink();
             let mut err_sink = io::stderr();
             let mut streams = crate::IoStreams { out: &mut out_sink, err: &mut err_sink };
-            let _ = crate::worktree_driver::sync_all_worktrees(
+            let synced = crate::worktree_driver::sync_all_worktrees(
                 repo_root,
                 None,
                 false,
@@ -187,9 +192,11 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
                 alloc,
                 &mut streams,
             );
+            // The refs are already updated, so the client is told what happened to them first;
+            // a worktree that failed to follow is then this command's error.
             stdout.write_all(&resp)?;
             stdout.flush()?;
-            Ok(())
+            synced
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
