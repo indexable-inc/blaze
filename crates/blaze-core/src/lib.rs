@@ -23,6 +23,18 @@
 //! driver of a kernel interface is one module allowed it below, as are `fs::mapped`,
 //! `process::spawn` and `raw`'s single calls; the rest of the crate, the threads driver and
 //! the simulation with it, is safe Rust.
+//!
+//! **Decision (2026-11-27): how the effect types leave the global heap.** One allocator
+//! parameter threads through the boundary: `Effect<A>`, `Done<A>`, `Completion<A>`,
+//! `FileName<A>` (over `blaze_own::Arc<str, A>`) and every payload buffer a
+//! `blaze_own::Vec<u8, A>`, with `A: Allocator + Clone + Send` (in practice the asker's
+//! `SharedAlloc` handle) and no default, so a driver and the simulation are generic over the
+//! asker's `A` and a buffer moves to its owner as it does today. Lost: payload handles into a
+//! caller-owned arena, which would make every completion borrow an arena across driver
+//! threads and lose the move of a filled buffer to its owner (`Done::Read` hands the bytes
+//! over). Not yet done: today's types are std's (`Vec`, `Box`, `std::sync::Arc<str>`), and
+//! the switch is one cross-crate batch (every driver, the simulation and the 27 dependents).
+//! [`IoFault`] is the typed failure `Done::Failed` is to carry in place of [`IoError`]'s text.
 
 #![deny(unsafe_code)]
 #![feature(allocator_api, allocator_ext)]
@@ -2150,6 +2162,90 @@ impl Done {
     pub(crate) fn unread(into: Vec<u8>, error: impl fmt::Display) -> Done {
         // alloc: an error path.
         Done::Broken { buffer: into, error: IoError(error.to_string()) }
+    }
+}
+
+/// Generates [`EffectKind`] and [`Effect::kind`] from one list of [`Effect`]'s variants.
+macro_rules! effect_kinds {
+    ($($variant:ident),* $(,)?) => {
+        /// Which [`Effect`] was asked, with nothing of its payload: the operation an
+        /// [`IoFault`] names.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum EffectKind {
+            $($variant),*
+        }
+
+        impl Effect {
+            /// Which variant this is ([`EffectKind`]).
+            pub fn kind(&self) -> EffectKind {
+                match self {
+                    $(Effect::$variant { .. } => EffectKind::$variant),*
+                }
+            }
+        }
+
+        impl EffectKind {
+            /// The variant's name, as `Effect`'s source spells it.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(EffectKind::$variant => stringify!($variant)),*
+                }
+            }
+        }
+    };
+}
+
+effect_kinds!(
+    ReadAll, Read, ReadInto, ReadMany, WriteFrom, ReadLink, Append, Sync, Barrier, WriteBack,
+    SyncDir, Truncate, Write, WriteUnsynced, List, WriteAt, Rename, RenameUnsynced, Mode, Seal,
+    Private, Times, Clone, CopyData, Prewarm, Link, Stat, Lstat, Remove, Lock, Unlock, Watch,
+    Journal, Unwatch, Stamp, Entries, Flush, Timer, Map, MapWrite, Spawn, Kill, Listen, Unlisten,
+    Connect, Recv, Send, Hangup, Pressure, Bind, SendTo, RecvFrom, Unbind, Resolve, ReadStdin,
+    WriteOut, Now, Random, Roots, MakeDir, RemoveDir, Ancestors, Above,
+);
+
+impl fmt::Display for EffectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A system's error number, as the kernel returned it (`errno` on Unix, a Win32 error code on
+/// Windows): the crate's own, as `blaze_sys::Errno` is not on every target blaze-core builds
+/// for (WASI).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct OsCode(pub i32);
+
+/// How an effect failed, typed: the operation, the system's code where the system gave one,
+/// and the file where the effect named one. What [`Done::Failed`] is to carry in place of
+/// [`IoError`]'s text (the decision at the top of this file); until then a driver that has one
+/// makes the text with `IoError::from`.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub struct IoFault {
+    pub op: EffectKind,
+    pub code: Option<OsCode>,
+    pub path: Option<FileName>,
+}
+
+impl fmt::Display for IoFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.op)?;
+        if let Some(path) = &self.path {
+            write!(f, " {path}")?;
+        }
+        match self.code {
+            Some(OsCode(code)) => write!(f, ": the system's error {code}"),
+            None => f.write_str(": failed"),
+        }
+    }
+}
+
+impl core::error::Error for IoFault {}
+
+impl From<IoFault> for IoError {
+    fn from(fault: IoFault) -> IoError {
+        // alloc: an error path; the old form's text.
+        IoError(fault.to_string())
     }
 }
 
