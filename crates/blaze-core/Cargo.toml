@@ -55,4 +55,6 @@ workspace = true
 [dev-dependencies]
 blaze-alloc-count.workspace = true
 blaze-ids.workspace = true
+# The tests' root allocator (`blaze_own::testing::TestHeap`), never `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
