@@ -256,6 +256,15 @@ impl Summary {
     }
 }
 
+/// The test failures `blaze ci` counts from a test run: its failed and unrun tests, and at
+/// least one when the run's own verdict (test_loop.rs `Status::passed`) is a failure without
+/// either (the filters matched no test, the check found errors): the one verdict, never a
+/// second sum beside it that misses a case.
+pub(crate) const fn test_failures_of(ts: &crate::test_loop::Status) -> u32 {
+    let counted = ts.failed.saturating_add(ts.not_run);
+    if ts.passed() { counted } else { counted.max(1) }
+}
+
 /// Compute 1-based `(line, col)` for byte offset `offset` in `text`.
 fn line_col(text: &str, offset: u32) -> (u32, u32) {
     let bytes = text.as_bytes();
@@ -1017,7 +1026,42 @@ pub(crate) fn run(
                         summary.tests_passed = ts.passed;
                         summary.tests_ignored = ts.ignored;
                         let tf = ts.failed.saturating_add(ts.not_run);
-                        summary.test_failures = tf;
+                        summary.test_failures = test_failures_of(&ts);
+                        if ts.matched_none {
+                            let item = TodoItem {
+                                kind: ItemKind::TestFailure,
+                                file: "",
+                                line: 0,
+                                col: 0,
+                                code: "test-matched-none",
+                                message: "the filters matched no test: nothing asked for ran",
+                                suggestion: None,
+                                command: Some("blaze test"),
+                            };
+                            if github_mode {
+                                let ann = format_github_annotation(&item, frame);
+                                out.line(cx, ann.as_str())?;
+                            }
+                            items.push(item);
+                        }
+                        if ts.check_errors > 0 && tf == 0 {
+                            let msg = format_in!(frame, "the test build's check found {} error(s)", ts.check_errors);
+                            let item = TodoItem {
+                                kind: ItemKind::TestFailure,
+                                file: "",
+                                line: 0,
+                                col: 0,
+                                code: "test-check-errors",
+                                message: frame.alloc_str(msg.as_str()),
+                                suggestion: None,
+                                command: Some("blaze test"),
+                            };
+                            if github_mode {
+                                let ann = format_github_annotation(&item, frame);
+                                out.line(cx, ann.as_str())?;
+                            }
+                            items.push(item);
+                        }
                         if ts.failed > 0 {
                             let msg = format_in!(frame, "{} test(s) failed", ts.failed);
                             let item = TodoItem {
@@ -1147,6 +1191,22 @@ mod tests {
             // Unreachable on any host with 4 MiB address space.
             loop {}
         })
+    }
+
+    /// `blaze ci`'s test verdict is the test run's own (`Status::passed`): a run whose filters
+    /// matched no test, or whose check found errors, fails though no test failed. Before, ci
+    /// summed `failed + not_run` and passed both; with `test_failures_of`'s `max(1)` removed,
+    /// the first two asserts fail.
+    #[test]
+    fn a_test_run_that_matched_nothing_or_found_errors_fails_ci() {
+        let none = crate::test_loop::Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: true };
+        assert_eq!(super::test_failures_of(&none), 1, "filters that matched no test fail ci");
+        let errors = crate::test_loop::Status { matched_none: false, check_errors: 2, ..none };
+        assert_eq!(super::test_failures_of(&errors), 1, "a check that found errors fails ci");
+        let clean = crate::test_loop::Status { passed: 3, check_errors: 0, ..errors };
+        assert_eq!(super::test_failures_of(&clean), 0, "a clean run passes");
+        let failed = crate::test_loop::Status { failed: 2, not_run: 1, ..clean };
+        assert_eq!(super::test_failures_of(&failed), 3, "failed and unrun tests are each counted");
     }
 
     #[test]

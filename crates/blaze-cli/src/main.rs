@@ -904,10 +904,10 @@ pub(crate) const UNCHECKED_ITEMS: Status = Status(4);
 /// one, `blaze explain` all.
 const STATUSES: [(u8, &str); 5] = [
     (0, "check: every stage `check` is defined to run ran and found nothing (run: the program's own status); clean: each folder it printed was removed, or it printed \"nothing to remove\""),
-    (1, "check: an error was found, a task failed, or blaze itself failed (its message says which); run: the program's own status; clean: a folder was not blaze's, or the disk refused (named), and nothing after it was removed"),
+    (1, "check: an error was found, a task failed, or blaze itself failed (its message says which); run: the program's own status; test: a test failed or was not run, the check found errors, or the filters matched no test; clean: a folder was not blaze's, or the disk refused (named), and nothing after it was removed"),
     (3, "check: incomplete: the stages that ran found nothing, but a stage `check` is defined to run is not built yet or did not run whole (a body's borrow check refused, say); the closing line's \"NOT checked\" names which, and a note before it why; not a pass"),
     (4, "check: blaze could not check some items (each named by its cause in the \"not checked because ..\" lines, counted in \"the check is incomplete: blaze could not check N items\"); the code it did check had no error; not a pass"),
-    (125, "run and test: blaze did not start the program (the manifest, a finding, a build or the start failed; its message says which); no program returned it"),
+    (125, "run and test: blaze did not start the program (the manifest, a finding, a build or the start failed; its message says which); no program returned it; test: blaze stopped serving the suite (its own fault); the summary of outcomes so far is printed above"),
 ];
 
 fn explain(cx: &Cx, asked: Option<&str>, out: &Out) -> Result<Status, CliError> {
