@@ -33,6 +33,9 @@ mod world_api;
 pub struct Grants {
     /// From `main`'s `Heap` grant (`bstd::mem::Heap::alloc`).
     pub alloc: blaze_own::Alloc<'static>,
+    /// The same heap as a value that crosses threads (`bstd::mem::Heap::shared`): what a terminal and the Ghostty config's
+    /// watch thread are made in.
+    pub shared: blaze_own::SharedAlloc<'static>,
     /// Read once from `main`'s `Env` grant ([`config::Config::read`]).
     pub config: config::Config,
 }

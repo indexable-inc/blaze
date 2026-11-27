@@ -309,9 +309,10 @@ impl App {
         let points_per_pixel = 1.0 / f64::from(self.grid.scale.max(0.5));
         let mut moving = false;
         {
+            let now = self.now_ns();
             let mut scroll = self.library.scroll.borrow_mut();
             for (i, name) in ["results", "preview"].into_iter().enumerate() {
-                if let Some(area) = body.part(name) { moving |= scroll[i].step(area.entity(), if i == 0 { line } else { None }, points_per_pixel); }
+                if let Some(area) = body.part(name) { moving |= scroll[i].step_at(now, area.entity(), if i == 0 { line } else { None }, points_per_pixel); }
             }
         }
         if moving { self.poke(); }
@@ -329,7 +330,7 @@ impl App {
             })
         }).is_some_and(|(i, area)| {
             let k = if ev.precise { 1.0 / z } else { 1.0 };
-            self.library.scroll.borrow_mut()[i].wheel(area.entity(), [ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum)
+            self.library.scroll.borrow_mut()[i].wheel_at(self.now_ns(), area.entity(), [ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum)
         });
         if took { self.poke(); }
         true
@@ -455,7 +456,7 @@ impl App {
                 if let PalGlyph::Kind(kind) = glyph { crate::look::kind_mark(w, icon.entity(), kind); }
             }
             if let Some(words) = row.part("words") {
-                if let Some(name) = words.part("name") { name.text(&library_title(title, &mut self.formulas.borrow_mut())); }
+                if let Some(name) = words.part("name") { name.text(&library_title(title, &self.forms, &mut self.formulas.borrow_mut())); }
                 if let Some(label) = words.part("meta") { label.text(meta); }
             }
             if let Some(hit) = self.library.hits.iter().find(|h| h.session.key == *key) {
@@ -472,7 +473,7 @@ impl App {
                 if let Some(source) = content.part("source") {
                     source.text(selected.map_or("Conversation preview", |row| row.3.as_str()));
                 }
-                if let Some(title) = content.part("title") { title.text(&selected.map_or_else(|| "Find a conversation".to_owned(), |row| library_title(&row.2, &mut self.formulas.borrow_mut()))); }
+                if let Some(title) = content.part("title") { title.text(&selected.map_or_else(|| "Find a conversation".to_owned(), |row| library_title(&row.2, &self.forms, &mut self.formulas.borrow_mut()))); }
                 if let Some(identity) = content.part("identity") { identity.text(hit.map_or("", |h| h.session.chat_id.as_str())); }
                 if let Some(excerpt) = content.part("excerpt") {
                     let text = hit.map_or_else(|| if selected.is_some() { "Open this chat to view its conversation." } else { "Search your Claude, Codex and Harness chats by title, ID, or anything said in the conversation." }, |h| h.snippet.as_str());
@@ -486,10 +487,14 @@ impl App {
 }
 
 /// Search titles are labels, not raw Markdown. A task's quoted name stands on its own; the full source stays in its tooltip.
-fn library_title(source: &str, formulas: &mut harness_native_render::math::Formulas<'static>) -> String {
+fn library_title(
+    source: &str,
+    forms: &harness_native_ui_inline::Forms,
+    formulas: &mut harness_native_render::math::Formulas<'static>,
+) -> String {
     let source = source.trim();
     let task = source.strip_prefix("Task:").map(str::trim);
     let source = task.and_then(|t| t.strip_prefix('"').and_then(|t| t.split_once('"').map(|(name, _)| name))).unwrap_or(source);
     let source = source.trim_start_matches('#').trim();
-    harness_native_render::markdown::inline(source, formulas).text.split_whitespace().collect::<Vec<_>>().join(" ")
+    harness_native_render::markdown::inline(source, forms, formulas).text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

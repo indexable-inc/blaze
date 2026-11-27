@@ -502,11 +502,19 @@ impl App {
         let Some(parser) = map.get_mut(&key) else { return };
         parser.set_scrollback(want);
         let shown = parser.scrollback();
-        let bar = parser.scrollbar().filter(|_| !parser.alternate_screen());
+        // The alternate screen has no history, so no scroller.
+        let bar = Some(parser.scrollbar()).filter(|_| !parser.alternate_screen());
         let history = if self.stats_shown() { parser.history() } else { 0 };
         let snap = term::snapshot(parser, &self.look.themes[usize::from(self.dark)]);
         parser.set_scrollback(0);
         drop(map);
+        let snap = match snap {
+            Ok(snap) => snap,
+            Err(e) => {
+                eprintln!("harness-native: terminal {t}: its screen could not be read: {}", blaze_text::Shown(&e));
+                return;
+            }
+        };
         self.stats_history(t, history);
         let moved = shown as i64 != st.shift;
         st.top = g.y;
@@ -894,13 +902,19 @@ impl App {
     }
 
     /// Screen row `s` of `t` (negative: history) as the terminal holds it.
-    fn row_at(&self, t: u64, s: i64) -> Option<harness_vt::Row> {
+    fn row_at(&self, t: u64, s: i64) -> Option<harness_vt::Row<'static>> {
         self.with_parser(t, |p| {
             p.set_scrollback(usize::try_from(-s).unwrap_or(0));
             let n = p.scrollback() as i64;
-            let (rows, _) = p.rows();
+            let read = p.rows();
             p.set_scrollback(0);
-            usize::try_from(s + n).ok().and_then(|i| rows.into_iter().nth(i))
+            match read {
+                Ok((rows, _)) => usize::try_from(s + n).ok().and_then(|i| rows.into_iter().nth(i)),
+                Err(e) => {
+                    eprintln!("harness-native: terminal {t}: row {s} could not be read: {}", blaze_text::Shown(&e));
+                    None
+                }
+            }
         })
         .flatten()
     }
@@ -1209,7 +1223,14 @@ impl App {
         }
         let t = self.focused_term()?;
         let sel = self.get::<TermSelection>(t).get()?;
-        let text = self.with_parser(t, |p| term::selection_text(p, sel.ordered())).filter(|s| !s.is_empty())?;
+        let text = match self.with_parser(t, |p| term::selection_text(p, sel.ordered()))? {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("harness-native: terminal {t}: the selection could not be read: {}", blaze_text::Shown(&e));
+                return None;
+            }
+        };
+        let text = Some(text).filter(|s| !s.is_empty())?;
         crate::audio::cue("copy");
         let pulse = harness_native_render::select::Look::of(self.world.world_ref()).kick();
         self.put(t, pulse);

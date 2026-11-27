@@ -242,7 +242,7 @@ impl App {
         let chip = self.archive_chip();
         let q = self.archive_query().to_lowercase();
         let q = q.trim();
-        let items: Vec<u64> = model::archived(w).into_iter().rev().collect();
+        let items: Vec<u64> = model::archived_in(w, self.alloc).iter().rev().copied().collect();
         let set: HashSet<u64> = items.iter().copied().collect();
         let is_session = |e: u64| w.entity_from_id(e).has(model::Object::id());
         let nested = q.is_empty() && chip <= 1;
@@ -532,7 +532,7 @@ impl App {
     /// The title bar's line under "Archive": how many objects it holds, and while a chip or a search narrows it, how
     /// many of them show.
     pub(super) fn archive_subtitle(&self) -> String {
-        let n = model::archived(self.world.world_ref()).len();
+        let n = model::archived_in(self.world.world_ref(), self.alloc).len();
         let all = format!("{n} archived");
         let chip = self.archive_chip();
         if chip == 0 && self.archive_query().trim().is_empty() {

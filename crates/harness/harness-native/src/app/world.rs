@@ -64,32 +64,36 @@ impl App {
             self.poke();
             return Ok(update.json());
         }
-        self::call(&self.world, &mut self.world_scripts, call)
+        self::call(&self.world, &mut self.world_scripts, call, self.alloc)
     }
 }
 
-/// One call against `world`; `scripts` counts the scripts run, each a script entity of its own.
+/// One call against `world`; `scripts` counts the scripts run, each a script entity of its own. What flecs writes is
+/// written in `alloc`.
 ///
 /// # Errors
 /// What refused it and why, naming the entity, component, token or script.
-pub(super) fn call(world: &World, scripts: &mut u32, call: Call) -> Result<Value, String> {
-    let parse = |what: &str, s: String| serde_json::from_str::<Value>(&s).map_err(|e| format!("{what}: flecs wrote JSON this app cannot read: {e}"));
+pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_own::Alloc<'static>) -> Result<Value, String> {
+    let parse = |what: &str, s: blaze_own::String<blaze_own::Alloc<'static>>| {
+        serde_json::from_str::<Value>(s.as_str()).map_err(|e| format!("{what}: flecs wrote JSON this app cannot read: {e}"))
+    };
     let w = world.world_ref();
     let no_var = |name: &str| format!("the scene has no variable `{name}` (scene/00-tokens.flecs)");
     match call {
         Call::Emotion { device, session, emotion, reason } => Ok(super::emotion::apply(w, &device, session, emotion, &reason)?.json()),
-        Call::Query { expr } => parse(&expr, w.query_json(&expr)?),
-        Call::Get { path } => parse(&path, w.entity_json(&path)?),
+        Call::Query { expr } => parse(&expr, w.query_json_in(&expr, alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?),
+        Call::Get { path } => parse(&path, w.entity_json_in(&path, alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?),
         Call::Set { path, component, value, save } => {
-            let now = parse(&path, w.set_json(&path, &component, &value.to_string())?)?;
+            let json = value.to_string();
+            let now = parse(&path, w.set_json_in(&path, &component, &json, alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?)?;
             if save {
                 world_api::keep(Call::Set { path, component, value: now.clone(), save: true })?;
             }
             Ok(now)
         }
-        Call::Token { name, value: None, .. } => parse(&name, w.var_json(&name).ok_or_else(|| no_var(&name))?),
+        Call::Token { name, value: None, .. } => parse(&name, w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?),
         Call::Token { name, value: Some(value), save } => {
-            let mut whole = parse(&name, w.var_json(&name).ok_or_else(|| no_var(&name))?)?;
+            let mut whole = parse(&name, w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?;
             world_api::merge(&mut whole, value);
             // A colour goes down every copy of it (ghostty.rs `retint`); anything else is the variable alone.
             let set = match ghostty::fill_of(&whole) {
@@ -99,7 +103,7 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call) -> Result<Value
             if !set {
                 return Err(format!("`{name}` did not take {whole}: only an `export mut` variable changes while the app runs, and the value must fit its type"));
             }
-            let now = parse(&name, w.var_json(&name).ok_or_else(|| no_var(&name))?)?;
+            let now = parse(&name, w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?;
             if save {
                 world_api::keep(Call::Token { name, value: Some(now.clone()), save: true })?;
             }
@@ -116,8 +120,8 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call) -> Result<Value
             }
             Ok(Value::Null)
         }
-        Call::Schema { component: None } => parse("the schema", w.schema_json()),
-        Call::Schema { component: Some(c) } => parse(&c, w.type_info_json(&c).ok_or_else(|| format!("the world has no component `{c}` with a type"))?),
+        Call::Schema { component: None } => parse("the schema", w.schema_json_in(alloc)),
+        Call::Schema { component: Some(c) } => parse(&c, w.type_info_json_in(&c, alloc).ok_or_else(|| format!("the world has no component `{c}` with a type"))?),
         Call::Saved => serde_json::to_value(world_api::journal()?).map_err(|e| format!("the journal: {e}")),
         Call::Forget { index } => Ok(serde_json::json!({"left": world_api::forget(index)?})),
     }
@@ -135,7 +139,7 @@ mod tests {
     fn world_calls_read_and_edit_the_live_world() {
         let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mut n = 0;
-        let mut ask = |c: Call| call(&world, &mut n, c);
+        let mut ask = |c: Call| call(&world, &mut n, c, blaze_own::testing::heap().alloc());
         let was = ask(Call::Token { name: "tone_accent".into(), value: None, save: false }).unwrap();
         let now = ask(Call::Token { name: "tone_accent".into(), value: Some(json!({"dark": {"r": 1.0, "g": 0.25, "b": 0.5}})), save: false })
             .unwrap();

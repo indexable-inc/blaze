@@ -229,6 +229,9 @@ pub struct App {
     unix_ms: i64,
     /// The formulas inline markdown has typeset (`markdown::inline`), remembered for the app's life in its heap.
     formulas: core::cell::RefCell<harness_native_render::math::Formulas<'static>>,
+    /// The inline components' vocabulary (`inline::forms`), made once from the scene at start: what `markdown::inline`
+    /// reads chips by. Read-only after; src/app/chat.rs borrows it as `&self.forms`.
+    forms: harness_native_ui_inline::Forms,
     /// Whether a chat shows every step of a turn (native.json `chat_steps` = `all`), read once at start.
     steps_all: bool,
     /// Fonts, glyph atlas, layouts and pictures, and the paint pass shared with harness-video (harness-native-render).
@@ -498,7 +501,7 @@ pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, Stri
 impl App {
     /// The app on `main`'s `grants` (its heap and the configuration it read), waking its host through `wake`.
     pub fn new(wake: Wake, grants: crate::Grants) -> Result<Self, String> {
-        let crate::Grants { alloc, config } = grants;
+        let crate::Grants { alloc, shared, config } = grants;
         let explorer = if config.is(crate::config::Var::Explorer, "1") {
             script::Explorer::On
         } else {
@@ -554,10 +557,12 @@ impl App {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "This Mac".into());
+        let look = ghostty::Look::new(wake.clone(), alloc, shared)?;
+        // The terminals start in the live Ghostty theme of the appearance the app starts in (dark, as `App::dark` does).
+        let term_look = model::TermLook { theme: look.live.config().theme(true), dark: true };
         let (terms, run_terms, chats) =
-            model::install(w, &host, &crate::link::sock().display().to_string(), rx);
+            model::install(w, &host, &crate::link::sock().display().to_string(), rx, shared, term_look);
         let key_file = keys::KeyFile::watch(config.harness_home(), wake.clone());
-        let look = ghostty::Look::new(wake.clone());
         let browser_wake = wake.clone();
         let link = Link::start(tx, wake);
         // The view's fixed frame: the window row, the sidebar (device row over the tree), the main card.
@@ -616,8 +621,11 @@ impl App {
             bar: bar.id(),
             row_menu: row_menu.id(),
         };
+        // The inline components' vocabulary, made once from the scene: the painter keeps a copy, the app the other.
+        let forms = harness_native_render::inline::forms(w);
         let mut paint = Painter::new(harness_native_render::paint::PainterOpts {
             look: TypeLook { code_scale: 1.0, ..TypeLook::default() },
+            forms: forms.clone(),
             alloc,
         });
         let grid = Grid::new(&mut paint.fonts, TERM_SIZE, 2.0, alloc);
@@ -637,6 +645,7 @@ impl App {
             home_dir,
             unix_ms: 0,
             formulas: core::cell::RefCell::new(harness_native_render::math::Formulas::new(alloc)),
+            forms,
             steps_all,
             paint: core::cell::RefCell::new(paint),
             terms,
@@ -746,6 +755,19 @@ impl App {
         &self.config
     }
 
+    /// The app's frame clock in nanoseconds (`App::time`, seconds since start, summed from each frame's `dt`): the one
+    /// monotonic clock the scrolls' springs and the Ghostty config's cadence are stepped on.
+    #[must_use]
+    pub(crate) fn now_ns(&self) -> u64 {
+        (f64::from(self.time) * 1e9) as u64
+    }
+
+    /// The wall clock in Unix milliseconds as this frame read it ([`App::frame`] sets it; 0 before the first frame).
+    #[must_use]
+    pub(crate) fn now_ms(&self) -> u64 {
+        u64::try_from(self.unix_ms).unwrap_or(0)
+    }
+
     pub fn zoom(&self) -> f32 {
         ZOOMS[self.zoom]
     }
@@ -783,7 +805,7 @@ impl App {
     // ---- model helpers ----
 
     fn objects(&self) -> Vec<u64> {
-        model::tree(self.world.world_ref()).into_iter().map(|(e, _)| e).collect()
+        model::tree_in(self.world.world_ref(), self.alloc).iter().map(|&(e, _)| e).collect()
     }
 
     fn selected(&self) -> Option<u64> {
@@ -954,7 +976,7 @@ impl App {
             .is_some_and(|t| *t.id() == *w.component_id::<model::Up>());
         self.sync_marks(up);
         let w = self.world.world_ref();
-        let rows = model::tree(w);
+        let rows = model::tree_in(w, self.alloc);
         // Learn's tutor is plumbing, never a row: a session by the name the app gives its tutor (app/learn.rs) is closed
         // out of the tree, running or ended.
         // Closed as cmd+W closes (in `closed`, which the marks are kept from every frame): a tag alone would be taken off
@@ -1093,7 +1115,7 @@ impl App {
         let tree = View::of(w.entity_from_id(self.ids.tree));
         let hint: HashMap<u64, usize> =
             rows.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
-        let info: Vec<(String, &str, model::Row)> = model::rows(w)
+        let info: Vec<(String, &str, model::Row)> = model::rows_in(w, self.now_ms(), self.alloc)
             .into_iter()
             // A chat nothing was ever asked in is no row: it says nothing a person would come back to (only the one in
             // front shows).
@@ -1601,7 +1623,7 @@ impl App {
             String::new(),
             Do::Select(view),
         ));
-        for e in model::archived(w).into_iter().rev() {
+        for e in model::archived_in(w, self.alloc).iter().rev().copied() {
             let o = w.entity_from_id(e);
             let name = o
                 .try_cloned::<&model::Name>()
@@ -2233,7 +2255,7 @@ impl App {
                 self.progress(0.0);
             }
         }
-        harness_native_ui_input::end_frame(self.world.world_ref());
+        harness_native_ui_input::end_frame_in(self.world.world_ref(), self.alloc);
         self.pointer.went_down = false;
         self.pointer.went_up = false;
         if self.world.try_get::<&Clock>(|c| c.moving).unwrap_or(false) {
@@ -2579,7 +2601,7 @@ impl App {
 
     fn emit(&mut self, main: &mut Draw, sc: f32, upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8])) {
         let held = self.world.lookup(APP).target(Pressed::id(), 0).map(|t| *t.id());
-        let painted = harness_native_ui_draw::painted(self.world.world_ref());
+        let painted = harness_native_ui_draw::painted_in(self.world.world_ref(), self.alloc);
         let dark = self.dark;
         // The windowed overlays' draws (src/app/floats.rs), by their node, in the order they first paint.
         let mut floats: Vec<(u64, Draw)> = Vec::new(); // alloc: none, or an overlay window's draw or two a frame
@@ -2742,7 +2764,7 @@ impl App {
     /// Command-[ / Command-]: the previous or next row the sidebar shows ([`model::rows`]); it stops at the ends, never wrapping round. Rows folded
     /// away (under a collapsed node, or a run that has finished and left) are not stepped to, as they cannot be seen.
     fn step_object(&mut self, by: i64) {
-        let objs: Vec<u64> = model::rows(self.world.world_ref()).into_iter().map(|r| r.e).collect();
+        let objs: Vec<u64> = model::rows_in(self.world.world_ref(), self.now_ms(), self.alloc).iter().map(|r| r.e).collect();
         if objs.is_empty() {
             return;
         }
@@ -3159,7 +3181,9 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
         let mut parts = Vec::new(); // alloc: a mood's or song's parts, read once
         m.each_child(|c| {
             let (Some(part), Some(inst)) = (c.try_cloned::<&crate::audio::Part>(), c.try_cloned::<&crate::audio::Instrument>()) else { return };
-            match inst.read(&c.path()).and_then(|i| part.read(c.name(), i, gain(c), &c.path())) {
+            // The part's path, named in what a refusal says (EntityPath writes it; this read-once table keeps std's String).
+            let path = c.path().to_string();
+            match inst.read(&path).and_then(|i| part.read(c.name(), i, gain(c), &path)) {
                 Ok(p) => parts.push(p),
                 Err(e) => *bad.borrow_mut() = Some(e),
             }
@@ -3170,7 +3194,7 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
     let mut songs = Vec::new(); // alloc: the scene's songs, read once
     at("hn::sound::song")?.each_child(|s| {
         let Some(song) = s.try_cloned::<&crate::audio::Song>() else { return };
-        match song.read(s.name(), parts_of(s), &s.path()) {
+        match song.read(s.name(), parts_of(s), &s.path().to_string()) {
             Ok(read) => songs.push(read),
             Err(e) => *bad.borrow_mut() = Some(e),
         }
@@ -3182,7 +3206,7 @@ fn scene_sound(w: WorldRef<'_>) -> Result<SceneSound, String> {
     at("hn::sound::mood")?.each_child(|m| {
         let Some(mood) = m.try_cloned::<&crate::audio::Mood>() else { return };
         let parts = parts_of(m);
-        match mood.read(parts, &m.path()) {
+        match mood.read(parts, &m.path().to_string()) {
             Ok(read) => _ = moods.insert(m.name(), read),
             Err(e) => *bad.borrow_mut() = Some(e),
         }
@@ -3241,13 +3265,14 @@ mod tests {
         let agent = w.entity().child_of(session).set(model::Object { id: 2 }).add((model::Kind::id(), model::Codex::id())).add((model::Status::id(), model::Running::id()));
         model::set_folded(w, *session.id(), false);
         model::select(w, Some(*agent.id()));
-        let rows = model::rows(w);
-        let inventory = model::tree(w);
+        let rows = model::rows_in(w, model::now_ms(), blaze_own::testing::heap().alloc());
+        let inventory = model::tree_in(w, blaze_own::testing::heap().alloc());
         assert_eq!(rows.iter().map(|r| r.e).collect::<Vec<_>>(), [*session.id(), *agent.id()]);
         assert!(!model::folded(local) && !model::folded(other), "device groups start expanded");
         model::set_folded(w, *local.id(), true);
-        assert!(model::rows(w).is_empty(), "the selected agent cannot escape its collapsed device");
-        assert_eq!(model::tree(w), inventory, "folding affects presentation, not inventory");
+        let a = blaze_own::testing::heap().alloc();
+        assert!(model::rows_in(w, model::now_ms(), a).is_empty(), "the selected agent cannot escape its collapsed device");
+        assert_eq!(model::tree_in(w, a)[..], inventory[..], "folding affects presentation, not inventory");
         assert_eq!(model::selected(w).map(|e| *e.id()), Some(*agent.id()));
         assert!(!model::folded(session), "the session's own disclosure stays open");
         for e in [session, agent] {
@@ -3255,9 +3280,9 @@ mod tests {
         }
         assert!(!model::folded(other));
         model::set_folded(w, *local.id(), false);
-        assert_eq!(model::rows(w), rows);
+        assert_eq!(model::rows_in(w, model::now_ms(), a)[..], rows[..]);
         model::set_folded(w, *other.id(), true);
-        assert_eq!(model::rows(w), rows, "another device's fold leaves this group alone");
+        assert_eq!(model::rows_in(w, model::now_ms(), a)[..], rows[..], "another device's fold leaves this group alone");
         assert!(!model::folded(local));
     }
 
@@ -3266,7 +3291,7 @@ mod tests {
     fn list_context_updates_every_agent_without_transcript_subscriptions() {
         let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail = model::Mailbox::default();
-        let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone());
+        let (_, _, chats) = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         let rows = |used: u64| vec![
             serde_json::json!({"id": 1, "kind": "claude", "mode": "chat", "status": "running", "context": {"used": used, "window": 200000, "updated_ms": 100}}),
             serde_json::json!({"id": 2, "kind": "codex", "mode": "chat", "status": "running", "context": {"used": 30000, "window": 160000, "updated_ms": 200}}),
@@ -3324,7 +3349,7 @@ mod tests {
     fn stalled_inbox_holds_one_tree() {
         let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail = model::Mailbox::default();
-        let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone());
+        let _ = model::install(world.world_ref(), "test", "/nonexistent", mail.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail.send(model::Msg::Link(model::LinkState::Up));
         let changes = 20 * 600;
         for n in 0..changes {
@@ -3347,7 +3372,7 @@ mod tests {
         // The same changes, a frame after each: the world ends with as many entities.
         let world2 = scene_world().unwrap_or_else(|e| panic!("{e}"));
         let mail2 = model::Mailbox::default();
-        let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone());
+        let _ = model::install(world2.world_ref(), "test", "/nonexistent", mail2.clone(), blaze_own::testing::heap().shared(), model::TermLook { theme: harness_vt::ghostty_config::builtin(), dark: true });
         mail2.send(model::Msg::Link(model::LinkState::Up));
         for n in 0..changes {
             let (sessions, runs) = tree(n);

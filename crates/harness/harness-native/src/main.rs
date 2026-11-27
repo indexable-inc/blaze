@@ -6,7 +6,7 @@ fn main(cx: &bstd::Cx, heap: bstd::mem::Heap, env: bstd::env::Env) -> Result<(),
     let _ = cx;
     let alloc = heap.alloc();
     let config = harness_native::config::Config::read(&env, alloc)?;
-    harness_native::main(harness_native::Grants { alloc, config });
+    harness_native::main(harness_native::Grants { alloc, shared: heap.shared(), config });
     Ok(())
 }
 

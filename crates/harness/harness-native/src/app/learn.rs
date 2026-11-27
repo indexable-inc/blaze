@@ -793,7 +793,7 @@ not the transcript.\n\nThe conversation:\n{}",
         }
         let z = self.zoom();
         let k = if ev.precise { 1.0 / z } else { 1.0 };
-        if self.learn_scroll.borrow_mut().wheel(e, [ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum) {
+        if self.learn_scroll.borrow_mut().wheel_at(self.now_ns(), e,[ev.dx * k, ev.dy * k], ev.precise, ev.phase, ev.momentum) {
             self.poke();
         }
         true
@@ -811,7 +811,7 @@ not the transcript.\n\nThe conversation:\n{}",
             return;
         }
         let points_per_pixel = 1.0 / f64::from(self.grid.scale.max(0.5));
-        if self.learn_scroll.borrow_mut().step(e, None, points_per_pixel) {
+        if self.learn_scroll.borrow_mut().step_at(self.now_ns(), e, None, points_per_pixel) {
             self.poke();
         }
     }
