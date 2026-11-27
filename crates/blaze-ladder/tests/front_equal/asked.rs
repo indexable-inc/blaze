@@ -309,6 +309,17 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
+    fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
+        let r = self.inner.fn_attrs(key);
+        self.note(format_args!("fn_attrs {key:?}"), |o| write!(o, "{r:?}"));
+        r
+    }
+
+    // A table of type names, not an answer to log (as `types`).
+    fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {
+        self.inner.type_names()
+    }
+
     fn track_caller(&self, key: ItemKey) -> Option<bool> {
         let r = self.inner.track_caller(key);
         self.note(format_args!("track_caller {key:?}"), |o| write!(o, "{r:?}"));

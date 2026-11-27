@@ -3846,6 +3846,41 @@ mod missing_record_retry_tests {
         }
         fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)> { FrontEnd::ctor_of(&self.inner, key) }
         fn code_of(&self, i: usize) -> ContentId { FrontEnd::code_of(&self.inner, i) }
+        // The rest forwarded to the inner program (the seam has no default answer to give: a
+        // double answering "none" would be the fallback the defaults were removed for).
+        fn specialized_row(&self, i: usize, args: &[PTy], ground: PTys<'_>) -> Option<usize> { FrontEnd::specialized_row(&self.inner, i, args, ground) }
+        fn specialize_inline_for(&mut self, i: usize, args: &[PTy], ground: PTys<'_>) -> Result<Option<(usize, Option<Checked<'static>>)>, RunError> {
+            FrontEnd::specialize_inline_for(&mut self.inner, i, args, ground)
+        }
+        fn soft_float_routines(&self, alloc: Alloc<'_>) -> crate::front2::builtins_shim::Builtins { FrontEnd::soft_float_routines(&self.inner, alloc) }
+        fn termination_report(&self) -> Option<ItemKey> { FrontEnd::termination_report(&self.inner) }
+        fn caller_site(&self, owner: ItemKey, expr: ExprId) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { FrontEnd::caller_site(&self.inner, owner, expr) }
+        fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> { FrontEnd::def_site(&self.inner, item) }
+        fn expr_site(&self, owner: ItemKey, expr: ExprId) -> Option<u32> { FrontEnd::expr_site(&self.inner, owner, expr) }
+        fn source_position(&self, item: ItemKey, site: u32) -> Result<(u32, u32), crate::seam::PositionGap> { FrontEnd::source_position(&self.inner, item, site) }
+        fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&blaze_flow_lower::state_recipe::StateRecipe<Global>, blaze_flow_lower::Refusal>> {
+            FrontEnd::coroutine_recipe(&self.inner, owner, ordinal)
+        }
+        fn opaque_of(&self, opaque: ItemKey) -> Option<(ItemKey, u32)> { FrontEnd::opaque_of(&self.inner, opaque) }
+        fn opaque_filed(&self, opaque: ItemKey) -> ItemKey { FrontEnd::opaque_filed(&self.inner, opaque) }
+        fn alias_definer(&self, alias: ItemKey) -> Result<ItemKey, crate::front2::tait::DefinerMiss> { FrontEnd::alias_definer(&self.inner, alias) }
+        fn last_projection(&self) -> Option<Box<str>> { FrontEnd::last_projection(&self.inner) }
+        fn const_record(&self, item: ItemKey) -> Option<&DataRecord<Global>> { FrontEnd::const_record(&self.inner, item) }
+        fn const_at(&mut self, need: crate::front2::const_at::ConstNeed, from: PTys<'_>, args: &[PTy], build: crate::front2::const_at::BuildFacts<'_>) -> Result<DataRecord<Global>, crate::front2::const_at::ConstAtWhy> {
+            FrontEnd::const_at(&mut self.inner, need, from, args, build)
+        }
+        fn const_fn_instance(&self, key: blaze_build::InstanceKey, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Option<Instance> {
+            FrontEnd::const_fn_instance(&self.inner, key, ground, scratch)
+        }
+        fn const_vtable_ref(&self, key: VtableKey, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Option<VtableRef> {
+            FrontEnd::const_vtable_ref(&self.inner, key, ground, scratch)
+        }
+        fn format_template(&self, owner: ItemKey, e: ExprId) -> Option<&[blaze_build::FmtPiece<'_>]> { FrontEnd::format_template(&self.inner, owner, e) }
+        fn fmt_argument_new(&self, trait_: blaze_typeck::FmtTrait) -> Option<ItemKey> { FrontEnd::fmt_argument_new(&self.inner, trait_) }
+        fn fmt_argument_adt(&self) -> Option<ItemKey> { FrontEnd::fmt_argument_adt(&self.inner) }
+        fn float_lit(&self, owner: ItemKey, e: ExprId) -> Option<(u64, u32)> { FrontEnd::float_lit(&self.inner, owner, e) }
+        fn float_pat(&self, owner: ItemKey, p: PatId) -> Option<(u64, u32)> { FrontEnd::float_pat(&self.inner, owner, p) }
+        fn str_pat(&self, owner: ItemKey, p: PatId) -> Option<&[u8]> { FrontEnd::str_pat(&self.inner, owner, p) }
     }
 
     /// A `#![no_core]` program (no toolchain crate) with a tuple struct, whose layout asks its
