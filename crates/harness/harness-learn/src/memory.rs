@@ -1,8 +1,19 @@
 //! What a person has learned, and when each piece is due again.
+//!
+//! [`Progress`] is what the host keeps between launches, as JSON in the shape its old derive gave it (the
+//! fixture tests below hold it byte for byte). It is read lossily ([`blaze_data::decode_lossy`]): a key it does not
+//! know is skipped and surfaced in [`blaze_data::Decoded::unknown`], a missing or null field defaults and is named in
+//! [`blaze_data::Decoded::defaulted`], and one entry of `checks` or `finished` that does not read is kept as it was in
+//! [`Progress::unread`] (named, with why) and written back unchanged, so one bad entry never loses the rest.
+#![blaze::sans_io]
+
+use core::alloc::Allocator;
+
+use blaze_data::{Cursor, Decoded, Fields, FromValue, FromValueLossy, Map, Shape, ShapeError, ToValue, Value};
+use blaze_own::{AllocFailure, BTreeMap, DefaultIn, FixedString, String, Vec};
+use blaze_text::{Writes, parse_all, text_in};
 
 use crate::course::{Course, Lesson, check_key};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// A day, as a count from any fixed epoch the host chooses (it only has to keep choosing the same one).
 pub type Day = u32;
@@ -19,7 +30,7 @@ pub const GAP_MAX: f32 = 120.0;
 pub const LEARNED_GAP: f32 = 6.0;
 
 /// One check's memory: how long it lasts and when it is due.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Memory {
     /// The gap, in days, the next recall is scheduled after.
     pub gap: f32,
@@ -61,7 +72,7 @@ impl Memory {
 }
 
 /// Days in a row with a finished run, and the last such day.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Streak {
     pub days: u32,
     pub last: Option<Day>,
@@ -87,46 +98,93 @@ impl Streak {
     }
 }
 
-/// Everything remembered about one person's learning. Plain data: the host reads and writes it as JSON.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Progress {
-    /// Each check's memory, by [`check_key`].
-    #[serde(default)]
-    pub checks: BTreeMap<String, Memory>,
-    /// The lessons finished, as `course/lesson`, and the day each was first finished.
-    #[serde(default)]
-    pub finished: BTreeMap<String, Day>,
-    #[serde(default)]
-    pub streak: Streak,
+/// One entry of a saved map that did not read: its key, the value as it was, and why. Written back unchanged.
+pub struct Unread<A: Allocator> {
+    pub key: String<A>,
+    pub raw: Value<A>,
+    pub error: ShapeError<A>,
 }
 
-impl Progress {
+/// The entries of [`Progress::checks`] and [`Progress::finished`] that did not read, in the order they were read.
+pub struct UnreadEntries<A: Allocator> {
+    pub checks: Vec<Unread<A>, A>,
+    pub finished: Vec<Unread<A>, A>,
+}
+
+impl<A: Allocator> UnreadEntries<A> {
+    pub fn is_empty(&self) -> bool {
+        self.checks.is_empty() && self.finished.is_empty()
+    }
+}
+
+/// Everything remembered about one person's learning. Plain data: the host reads and writes it as JSON.
+pub struct Progress<A: Allocator> {
+    /// Each check's memory, by [`check_key`].
+    pub checks: BTreeMap<String<A>, Memory, A>,
+    /// The lessons finished, as `course/lesson`, and the day each was first finished.
+    pub finished: BTreeMap<String<A>, Day, A>,
+    pub streak: Streak,
+    /// What did not read of the saved `checks` and `finished`, kept to be written back as it was (a newer answer to the
+    /// same check or lesson replaces it).
+    pub unread: UnreadEntries<A>,
+}
+
+impl<A: Allocator + Copy> DefaultIn<A> for Progress<A> {
+    fn try_default_in(alloc: A) -> Result<Progress<A>, AllocFailure> {
+        Ok(Progress {
+            checks: BTreeMap::new_in(alloc),
+            finished: BTreeMap::new_in(alloc),
+            streak: Streak::default(),
+            unread: UnreadEntries { checks: Vec::new_in(alloc), finished: Vec::new_in(alloc) },
+        })
+    }
+}
+
+/// `course/lesson`, a finished lesson's key.
+fn lesson_key<A: Allocator>(course: &str, lesson: &str, alloc: A) -> String<A> {
+    text_in(alloc, |o| o.str(course).char('/').str(lesson))
+}
+
+impl<A: Allocator + Copy> Progress<A> {
+    /// The allocator its maps live in: keys made for a lookup are made there too.
+    fn alloc(&self) -> A {
+        *self.checks.allocator()
+    }
+
     /// Record one answer to a check on `today`. Only a check's first answer in a run is recorded (the run says which).
     pub fn record(&mut self, key: &str, right: bool, today: Day) {
         let next = Memory::review(self.checks.get(key).copied(), right, today);
-        self.checks.insert(key.to_owned(), next);
+        self.unread.checks.retain(|u| u.key != key);
+        self.checks.insert(String::from_str_in(key, self.alloc()), next);
     }
 
     pub fn finish_lesson(&mut self, course: &str, lesson: &str, today: Day) {
-        self.finished.entry(format!("{course}/{lesson}")).or_insert(today);
+        let key = lesson_key(course, lesson, self.alloc());
+        self.unread.finished.retain(|u| u.key != key);
+        self.finished.entry(key).or_insert(today);
         self.streak = self.streak.after(today);
     }
 
     pub fn finished(&self, course: &str, lesson: &str) -> bool {
-        self.finished.contains_key(&format!("{course}/{lesson}"))
+        self.finished.contains_key(lesson_key(course, lesson, self.alloc()).as_str())
+    }
+
+    /// The memory of check `check` of `lesson` of `course`, if it was ever answered.
+    fn memory(&self, course: &str, lesson: &str, check: &str) -> Option<&Memory> {
+        self.checks.get(check_key(course, lesson, check, self.alloc()).as_str())
     }
 
     /// The first lesson of `course` not finished yet: where "Continue" goes. `None` once all are.
-    pub fn next_lesson<'c>(&self, course: &'c Course) -> Option<&'c Lesson> {
+    pub fn next_lesson<'c>(&self, course: &'c Course<A>) -> Option<&'c Lesson<A>> {
         course.lessons.iter().find(|l| !self.finished(&course.id, &l.id))
     }
 
     /// A lesson's mastery, 0 to 1: the mean strength of its checks (a check never answered counts as 0). A lesson whose
     /// steps are not written yet has none.
-    pub fn lesson_mastery(&self, course: &str, lesson: &Lesson) -> f32 {
+    pub fn lesson_mastery(&self, course: &str, lesson: &Lesson<A>) -> f32 {
         let (mut sum, mut n) = (0.0, 0);
         for id in lesson.checks() {
-            sum += self.checks.get(&check_key(course, &lesson.id, id)).map_or(0.0, Memory::strength);
+            sum += self.memory(course, &lesson.id, id).map_or(0.0, Memory::strength);
             n += 1;
         }
         if n == 0 { 0.0 } else { sum / n as f32 }
@@ -134,7 +192,7 @@ impl Progress {
 
     /// A course's mastery, 0 to 1: the share of its lessons finished, each weighted by how well its checks are held
     /// (a finished lesson counts half on finishing and half on its mastery, so progress shows at once and then deepens).
-    pub fn mastery(&self, course: &Course) -> f32 {
+    pub fn mastery(&self, course: &Course<A>) -> f32 {
         if course.lessons.is_empty() {
             return 0.0;
         }
@@ -148,42 +206,222 @@ impl Progress {
 
     /// The checks of `course` due on `today` or before, most overdue first: a review run's queue, as
     /// `(lesson id, check id)`. Only checks of finished lessons are due (a lesson in progress asks its own).
-    pub fn due<'c>(&self, course: &'c Course, today: Day) -> Vec<(&'c str, &'c str)> {
-        let mut due: Vec<(Day, &str, &str)> = Vec::new();
+    pub fn due<'c>(&self, course: &'c Course<A>, today: Day) -> Vec<(&'c str, &'c str), A> {
+        let mut due: Vec<(Day, &str, &str), A> = Vec::new_in(self.alloc());
         for l in course.lessons.iter().filter(|l| self.finished(&course.id, &l.id)) {
             for id in l.checks() {
-                if let Some(m) = self.checks.get(&check_key(&course.id, &l.id, id)) {
+                if let Some(m) = self.memory(&course.id, &l.id, id) {
                     if m.due <= today {
-                        due.push((m.due, &l.id, id));
+                        due.push((m.due, l.id.as_str(), id));
                     }
                 }
             }
         }
-        due.sort();
-        due.into_iter().map(|(_, l, c)| (l, c)).collect()
+        // Equal entries are the same check, so an unstable sort orders them as a stable one would.
+        due.sort_unstable();
+        let mut out = Vec::with_capacity_in(due.len(), self.alloc());
+        for &(_, l, c) in due.iter() {
+            out.push((l, c));
+        }
+        out
     }
 
     /// The checks of `course` the person missed more often than they recalled, weakest first: what a tutor is told when
     /// it writes the next lesson, so the course bends toward what is shaky.
-    pub fn shaky<'c>(&self, course: &'c Course) -> Vec<(&'c str, &'c str)> {
-        let mut shaky: Vec<(i64, &str, &str)> = Vec::new();
-        for l in &course.lessons {
+    pub fn shaky<'c>(&self, course: &'c Course<A>) -> Vec<(&'c str, &'c str), A> {
+        let mut shaky: Vec<(i64, &str, &str), A> = Vec::new_in(self.alloc());
+        for l in course.lessons.iter() {
             for id in l.checks() {
-                if let Some(m) = self.checks.get(&check_key(&course.id, &l.id, id)) {
+                if let Some(m) = self.memory(&course.id, &l.id, id) {
                     if m.missed > 0 && m.missed >= m.recalled {
-                        shaky.push((i64::from(m.recalled) - i64::from(m.missed), &l.id, id));
+                        shaky.push((i64::from(m.recalled) - i64::from(m.missed), l.id.as_str(), id));
                     }
                 }
             }
         }
-        shaky.sort();
-        shaky.into_iter().map(|(_, l, c)| (l, c)).collect()
+        shaky.sort_unstable();
+        let mut out = Vec::with_capacity_in(shaky.len(), self.alloc());
+        for &(_, l, c) in shaky.iter() {
+            out.push((l, c));
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------- the JSON shape
+
+/// `x` as the double whose shortest form is `x`'s own shortest form (`2.6f32` as `2.6`, not `2.5999999046325684`):
+/// the old JSON writer wrote an `f32` in its own shortest digits, and a JSON writer of doubles writes these the same.
+fn wide(x: f32) -> f64 {
+    let mut digits = FixedString::<32>::new();
+    digits.float_debug(x);
+    match parse_all::<f64>(digits.as_str()) {
+        Ok(w) => w,
+        Err(_) => unreachable!("a finite f32's shortest form reads as a double (every gap is finite: `narrow` refuses others)"),
+    }
+}
+
+/// The `f32` a double read from JSON stands for, as the old reader read it (the text's digits parsed as an `f32`, not the double
+/// rounded twice); `None` past `f32`'s range.
+fn narrow(x: f64) -> Option<f32> {
+    let mut digits = FixedString::<32>::new();
+    digits.float_debug(x);
+    parse_all::<f32>(digits.as_str()).ok().filter(|n| n.is_finite())
+}
+
+/// A map read as a struct, skipping keys it does not take, as the old derive skipped them.
+fn record<T, A: Allocator + Clone>(
+    c: &Cursor<'_, '_, A>,
+    read: impl FnOnce(&Fields<'_, '_, '_, A>) -> Result<T, ShapeError<A>>,
+) -> Result<T, ShapeError<A>> {
+    c.fields_allowing_extra(read).map(|(value, _skipped_as_before)| value)
+}
+
+/// One field into a map being written.
+fn put<A: Allocator + Clone, T: ToValue<A> + ?Sized>(map: &mut Map<A>, key: &str, v: &T, alloc: A) {
+    let value = v.to_value(alloc.clone());
+    map.insert(String::from_str_in(key, alloc), value);
+}
+
+impl<B: Allocator + Clone> ToValue<B> for Memory {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        let mut m = Map::new_in(alloc.clone());
+        m.insert(String::from_str_in("gap", alloc.clone()), Value::Float(wide(self.gap)));
+        put(&mut m, "due", &self.due, alloc.clone());
+        put(&mut m, "recalled", &self.recalled, alloc.clone());
+        put(&mut m, "missed", &self.missed, alloc);
+        Value::Map(m)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for Memory {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Memory, ShapeError<A>> {
+        record(c, |f| {
+            let gap = f.cursor("gap")?;
+            let wide = gap.f64_or_int()?;
+            Ok(Memory {
+                gap: narrow(wide).ok_or_else(|| gap.error(Shape::OutOfRange { ty: "f32" }))?,
+                due: f.take("due")?,
+                recalled: f.take("recalled")?,
+                missed: f.take("missed")?,
+            })
+        })
+    }
+}
+
+impl<B: Allocator + Clone> ToValue<B> for Streak {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        let mut m = Map::new_in(alloc.clone());
+        put(&mut m, "days", &self.days, alloc.clone());
+        put(&mut m, "last", &self.last, alloc);
+        Value::Map(m)
+    }
+}
+
+impl<A: Allocator + Clone> FromValue<A> for Streak {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Streak, ShapeError<A>> {
+        // The old derive read a missing `Option` as `None`.
+        record(c, |f| Ok(Streak { days: f.take("days")?, last: f.take_opt("last")? }))
+    }
+}
+
+/// A map of keys to `T` read entry by entry: the entries that read, and those that did not (with why, kept as they
+/// were). The map form of [`blaze_data::decode_list_isolated`], which blaze-data does not have yet.
+struct Isolated<T, A: Allocator> {
+    ok: BTreeMap<String<A>, T, A>,
+    unread: Vec<Unread<A>, A>,
+}
+
+impl<T, A: Allocator + Copy> Isolated<T, A> {
+    fn empty(alloc: A) -> Isolated<T, A> {
+        Isolated { ok: BTreeMap::new_in(alloc), unread: Vec::new_in(alloc) }
+    }
+}
+
+impl<T: FromValue<A>, A: Allocator + Copy> FromValue<A> for Isolated<T, A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Isolated<T, A>, ShapeError<A>> {
+        let alloc = *c.alloc();
+        let mut out = Isolated::empty(alloc);
+        c.entries(|key, entry| {
+            match entry.get::<T>() {
+                Ok(value) => _ = out.ok.insert(String::from_str_in(key, alloc), value),
+                Err(error) => {
+                    out.unread.push(Unread { key: String::from_str_in(key, alloc), raw: entry.value().copy_in(alloc), error });
+                }
+            }
+            Ok::<(), ShapeError<A>>(())
+        })?;
+        Ok(out)
+    }
+}
+
+/// `ok` and `unread` as one map in key order (the old derive wrote a `BTreeMap`'s keys sorted); an unread entry whose key
+/// `ok` has too is the older, and is left out.
+fn merged<T: ToValue<B>, A: Allocator, B: Allocator + Clone>(
+    ok: &BTreeMap<String<A>, T, A>,
+    unread: &[Unread<A>],
+    alloc: B,
+) -> Value<B> {
+    let mut sorted: BTreeMap<&str, Value<B>, B> = BTreeMap::new_in(alloc.clone());
+    for u in unread {
+        if !ok.contains_key(u.key.as_str()) {
+            sorted.insert(u.key.as_str(), u.raw.copy_in(alloc.clone()));
+        }
+    }
+    for (key, value) in ok.iter() {
+        sorted.insert(key.as_str(), value.to_value(alloc.clone()));
+    }
+    let mut m = Map::with_capacity_in(sorted.len(), alloc.clone());
+    for (key, value) in sorted {
+        m.insert(String::from_str_in(key, alloc.clone()), value);
+    }
+    Value::Map(m)
+}
+
+impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Progress<A> {
+    fn to_value(&self, alloc: B) -> Value<B> {
+        let mut m = Map::new_in(alloc.clone());
+        m.insert(String::from_str_in("checks", alloc.clone()), merged(&self.checks, &self.unread.checks, alloc.clone()));
+        m.insert(String::from_str_in("finished", alloc.clone()), merged(&self.finished, &self.unread.finished, alloc.clone()));
+        put(&mut m, "streak", &self.streak, alloc);
+        Value::Map(m)
+    }
+}
+
+/// The one reader: every field defaults when missing or null (the old derive's `default`), and is named in
+/// `defaulted`; the keys it does not take come back in `unknown`.
+impl<A: Allocator + Copy> FromValueLossy<A> for Progress<A> {
+    fn from_value_lossy(c: &Cursor<'_, '_, A>) -> Result<Decoded<Progress<A>, A>, ShapeError<A>> {
+        let alloc = *c.alloc();
+        c.fields_lossy(|f| {
+            let checks: Isolated<Memory, A> = f.opt_or_default("checks", || Isolated::empty(alloc))?;
+            let finished: Isolated<Day, A> = f.opt_or_default("finished", || Isolated::empty(alloc))?;
+            let streak = f.opt_or_default("streak", Streak::default)?;
+            Ok::<_, ShapeError<A>>(Progress {
+                checks: checks.ok,
+                finished: finished.ok,
+                streak,
+                unread: UnreadEntries { checks: checks.unread, finished: finished.unread },
+            })
+        })
+    }
+}
+
+/// [`FromValueLossy`]'s value, its unknown keys skipped as the old derive skipped them.
+impl<A: Allocator + Copy> FromValue<A> for Progress<A> {
+    fn from_value(c: &Cursor<'_, '_, A>) -> Result<Progress<A>, ShapeError<A>> {
+        Ok(Progress::from_value_lossy(c)?.value)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_data::decode_lossy;
+    use blaze_json::{KeyOrder, Limits, Style, WriteOptions};
+    use blaze_own::testing::TestHeap;
+
+    const H: TestHeap = TestHeap;
 
     #[test]
     fn recalls_on_time_space_out_and_a_miss_pulls_back() {
@@ -216,5 +454,66 @@ mod tests {
         assert_eq!(s.days, 2);
         assert_eq!((s.on(6), s.on(7), s.on(8)), (2, 2, 0));
         assert_eq!(s.after(9).days, 1);
+    }
+
+    fn read(text: &str) -> Decoded<Progress<TestHeap>, TestHeap> {
+        let value = match blaze_json::read_in(text.as_bytes(), Limits::SHIPPED, H) {
+            Ok(v) => v,
+            Err(e) => panic!("the fixture is JSON: {e}"),
+        };
+        match decode_lossy::<Progress<TestHeap>, TestHeap>(&Cursor::root(&value, H)) {
+            Ok(d) => d,
+            Err(e) => panic!("the fixture reads as progress: {e}"),
+        }
+    }
+
+    fn write(p: &Progress<TestHeap>, style: Style) -> String<TestHeap> {
+        let options = WriteOptions { style, keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
+        match blaze_json::to_string_of_in(p, options, H) {
+            Ok(text) => text,
+            Err(e) => panic!("progress has a JSON form: {e}"),
+        }
+    }
+
+    /// Progress as the old derive wrote it: maps by sorted key, every field, an `f32` in its own shortest digits.
+    const SAVED: &str = r#"{"checks":{"k/l/c":{"gap":2.6,"due":14,"recalled":2,"missed":0},"k/l/f":{"gap":0.35,"due":3,"recalled":0,"missed":1},"k-2/a/o":{"gap":1.0,"due":1,"recalled":1,"missed":0}},"finished":{"k/l":0},"streak":{"days":2,"last":11}}"#;
+
+    #[test]
+    fn saved_progress_reads_and_writes_in_its_old_shape() {
+        let d = read(SAVED);
+        assert!(d.is_exact(), "every key known, nothing defaulted");
+        let p = d.value;
+        assert!(p.unread.is_empty());
+        assert!(p.checks.get("k/l/c").is_some_and(|m| m.gap == 2.6 && m.due == 14));
+        assert!(p.finished("k", "l"));
+        // The old derive sorted the keys by bytes: "k-2/..." before "k/...".
+        let want = r#"{"checks":{"k-2/a/o":{"gap":1.0,"due":1,"recalled":1,"missed":0},"k/l/c":{"gap":2.6,"due":14,"recalled":2,"missed":0},"k/l/f":{"gap":0.35,"due":3,"recalled":0,"missed":1}},"finished":{"k/l":0},"streak":{"days":2,"last":11}}"#;
+        assert!(write(&p, Style::Compact) == want);
+    }
+
+    /// The old pretty writer's layout, which the app writes learn.json in: two spaces, `": "`, empty maps `{}`.
+    #[test]
+    fn empty_progress_writes_as_the_old_pretty_writer_wrote_it() {
+        let p = Progress::default_in(H);
+        let want = "{\n  \"checks\": {},\n  \"finished\": {},\n  \"streak\": {\n    \"days\": 0,\n    \"last\": null\n  }\n}";
+        assert!(write(&p, Style::Pretty { indent: 2 }) == want);
+    }
+
+    #[test]
+    fn one_bad_entry_is_kept_and_named_and_the_rest_reads() {
+        let text = r#"{"checks":{"a/b/c":{"gap":"soon","due":1,"recalled":0,"missed":0},"a/b/d":{"gap":1,"due":2,"recalled":1,"missed":0}},"finished":{"a/b":-1,"a/x":4},"theme":"dark"}"#;
+        let d = read(text);
+        assert!(d.has_unknown() && d.unknown.contains_key("theme"));
+        assert!(d.defaulted.len() == 1 && d.defaulted[0] == "streak");
+        let mut p = d.value;
+        assert!(p.checks.get("a/b/d").is_some_and(|m| m.gap == 1.0), "an integer gap reads as the float it is");
+        assert!(p.unread.checks.len() == 1 && p.unread.checks[0].key == "a/b/c" && p.unread.checks[0].error.path == "checks.\"a/b/c\".gap");
+        assert!(p.unread.finished.len() == 1 && p.unread.finished[0].key == "a/b" && p.finished("a", "x"));
+        // Written back, the bad entries are there as they were, in key order.
+        let want = r#"{"checks":{"a/b/c":{"gap":"soon","due":1,"recalled":0,"missed":0},"a/b/d":{"gap":1.0,"due":2,"recalled":1,"missed":0}},"finished":{"a/b":-1,"a/x":4},"streak":{"days":0,"last":null}}"#;
+        assert!(write(&p, Style::Compact) == want);
+        // A new answer to the bad check replaces it.
+        p.record("a/b/c", true, 5);
+        assert!(p.unread.checks.is_empty() && p.checks.get("a/b/c").is_some_and(|m| m.recalled == 1));
     }
 }
