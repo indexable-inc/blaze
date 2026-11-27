@@ -383,15 +383,17 @@ fn correct_vendored(vendor: &Path) -> Result<(), Failure> {
             .correct_crate(version, |file| texts.iter().find(|(path, _)| path == file).map(|(_, bytes)| bytes.as_slice()), blaze_lex_cpu(), blaze_own::Alloc::global())
             .map_err(|why| refuse(&dir, why.to_string()))?;
         let checksum_path = dir.join(".cargo-checksum.json");
-        let mut checksums: serde_json::Value = serde_json::from_str(&read(&checksum_path)?).map_err(|error| refuse(&checksum_path, error.to_string()))?;
+        // Read strictly (a key twice is refused) and written back compact in the file's key
+        // order: the bytes cargo's and the old writer's compact form are (no float in it).
+        let mut checksums = blaze_script::json::parse(&read(&checksum_path)?).map_err(|error| refuse(&checksum_path, error.to_string()))?;
         let mut count = 0;
         for (file, fixed) in corrected.iter() {
             write(&dir.join(file), fixed.text.as_str())?;
-            let entry = checksums.get_mut("files").and_then(|files| files.get_mut(*file)).ok_or_else(|| refuse(&checksum_path, format!("lists no {file}")))?;
-            *entry = serde_json::Value::String(sha256(fixed.text.as_str().as_bytes()));
+            let entry = checksums.get_mut("files").and_then(|files| files.get_mut(file)).ok_or_else(|| refuse(&checksum_path, format!("lists no {file}")))?;
+            *entry = blaze_script::json::text(&sha256(fixed.text.as_str().as_bytes()));
             count += fixed.replaced.len();
         }
-        write(&checksum_path, serde_json::to_string(&checksums).map_err(|error| refuse(&checksum_path, error.to_string()))?)?;
+        write(&checksum_path, blaze_script::json::to_string(&checksums))?;
         println!("corrected: {name} {version}: {count} predicates ({})", row.decision.as_str());
     }
     Ok(())
@@ -477,12 +479,14 @@ fn closure_lines(lock: &str, name: &str, version: &str) -> Result<Vec<String>, F
 fn artifacts_of(output: &str) -> (String, String) {
     let (mut compiled, mut readable) = (String::new(), String::new());
     for line in output.lines() {
-        let Ok(serde_json::Value::Object(message)) = serde_json::from_str::<serde_json::Value>(line) else {
+        // A line that is no JSON object (cargo's own words) is shown as it is.
+        let parsed = blaze_script::json::parse(line);
+        let Ok(blaze_script::Value::Map(message)) = &parsed else {
             readable.push_str(line);
             readable.push('\n');
             continue;
         };
-        let text = |key: &str| message.get(key).and_then(serde_json::Value::as_str).unwrap_or("");
+        let text = |key: &str| message.get(key).and_then(blaze_script::Value::as_str).unwrap_or("");
         match text("reason") {
             "compiler-artifact" => {
                 // `<source>#<name>@<version>`, or `<source>/<name>#<version>` where the
@@ -497,7 +501,7 @@ fn artifacts_of(output: &str) -> (String, String) {
                 compiled.push_str(&format!("{name} {version} {dir}\n"));
             }
             "compiler-message" => {
-                if let Some(rendered) = message.get("message").and_then(|it| it.get("rendered")).and_then(serde_json::Value::as_str) {
+                if let Some(rendered) = message.get("message").and_then(|it| it.get("rendered")).and_then(blaze_script::Value::as_str) {
                     readable.push_str(rendered);
                 }
             }

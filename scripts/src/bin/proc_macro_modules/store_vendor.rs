@@ -633,7 +633,9 @@ fn write_package(dir: &Path, view: &PackView<'_>, manifest: Option<&str>, checks
         if !files.is_empty() {
             files.push(',');
         }
-        let quoted = serde_json::to_string(entry.path).map_err(|error| Failure::Manifest { path: record.to_owned(), why: error.to_string() })?;
+        // A string as compact JSON writes it (`json::to_string`'s escapes are the ones this
+        // file always had), so the file is the same bytes.
+        let quoted = blaze_script::json::to_string(&blaze_script::json::text(entry.path));
         files.push_str(&format!("{quoted}:\"{}\"", sha256(bytes)));
     }
     write(&dir.join(".cargo-checksum.json"), format!("{{\"files\":{{{files}}},\"package\":\"{checksum}\"}}"))
