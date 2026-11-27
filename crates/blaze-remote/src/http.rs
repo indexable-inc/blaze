@@ -243,11 +243,12 @@ fn var<'e>(env: EnvView<'e>, name: &str) -> Option<&'e std::ffi::OsStr> {
     env.get(OsStr::from_text(name)).map(|it| std::ffi::OsStr::from_bytes(it.as_bytes()))
 }
 
-/// The bucket over HTTPS. Its answers are in the machines' allocator `'a`.
-pub struct HttpBucket<'a> {
+/// The bucket over HTTPS. Its answers are in the machines' allocator `'a`; it reads the
+/// caller's clock, borrowed for `'c` (shorter: the binary's entry holds it).
+pub struct HttpBucket<'a, 'c> {
     http: Handle,
     access: Access<'a>,
-    clock: Clock<'a>,
+    clock: Clock<'c>,
     /// What the client's requests are made in (it lives on the driver's thread).
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
@@ -264,11 +265,11 @@ pub struct HttpBucket<'a> {
     counts: Counts,
 }
 
-impl<'a> HttpBucket<'a> {
+impl<'a, 'c> HttpBucket<'a, 'c> {
     /// The bucket of `settings`; [`Failure::NotConfigured`] when the cache contacts nothing.
     /// The TLS roots and proxies are read from `env`, the time from `clock`; the client's
     /// requests and answers are made in `shared`, everything else in `alloc`.
-    pub fn new(settings: &Settings<'a>, env: EnvView<'_>, clock: Clock<'a>, shared: SharedAlloc<'static>, alloc: Alloc<'a>) -> Result<HttpBucket<'a>, Failure<'a>> {
+    pub fn new(settings: &Settings<'a>, env: EnvView<'_>, clock: Clock<'c>, shared: SharedAlloc<'static>, alloc: Alloc<'a>) -> Result<HttpBucket<'a, 'c>, Failure<'a>> {
         let Some(bucket) = settings.contacts() else {
             return Err(Failure::NotConfigured { missing: Vec::from_array_in([String::from_str_in("the cache is not configured or is disabled (remote.json)", alloc)], alloc) });
         };
@@ -314,7 +315,7 @@ impl<'a> HttpBucket<'a> {
     }
 }
 
-impl<'a> Bucket<'a> for HttpBucket<'a> {
+impl<'a> Bucket<'a> for HttpBucket<'a, '_> {
     fn now_ms(&mut self) -> u64 {
         (self.clock.since_start)().as_millis() as u64
     }
@@ -371,7 +372,7 @@ impl<'a> Bucket<'a> for HttpBucket<'a> {
     }
 }
 
-impl<'a> HttpBucket<'a> {
+impl<'a> HttpBucket<'a, '_> {
     /// Adds every answer ready to `out`, and counts what `out` holds as taken.
     fn taken(&mut self, out: &mut Replies<'a>) {
         out.append(&mut self.ready);
@@ -404,7 +405,7 @@ impl<'a> HttpBucket<'a> {
     }
 }
 
-impl<'a> http3::Ready<'a> for HttpBucket<'a> {
+impl<'a> http3::Ready<'a> for HttpBucket<'a, '_> {
     fn ready(&mut self) -> Replies<'a> {
         let mut out = Vec::new_in(self.alloc);
         self.taken(&mut out);
