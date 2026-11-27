@@ -24,6 +24,8 @@ blaze-deflate.workspace = true
 blaze-base64.workspace = true
 # The styles table's hash (FNV-1a, its one home).
 blaze-hash.workspace = true
+# Replies' and snapshots' hex digits, colours, XTGETTCAP keys, percent decoding: hex, its one home.
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # Property tests against the reference model, and planted-bug controls.
