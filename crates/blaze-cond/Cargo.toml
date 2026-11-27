@@ -20,9 +20,11 @@ blaze-int.workspace = true
 blaze-own.workspace = true
 
 [dev-dependencies]
-# `blaze_own::testing::heap()` for the tests and `Heap::process()` for the cost example's `main`.
+# `blaze_own::testing::heap()` for the tests.
 blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-sim.workspace = true
+# The cost example is a bstd program: output, clock, arguments, folder and heap are grants.
+blaze-std.workspace = true
 
 [lints]
 workspace = true
