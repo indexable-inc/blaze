@@ -121,3 +121,17 @@ Format for new entries:
 - **Kind**: `strictness/lint`
 - **Friction / Bug**: blaze-sql's test did `include_str!("../../../blaze-profile/sql/views.sql")`, so a crate's tests depended on another crate's files with no dependency edge to say so; the graph showed blaze-profile with no users while one existed. The smoke harness diagnosed a failed step with `blaze debug sql`, a command the CLI no longer has, so its diagnosis always failed; blaze-script's list of expected commands still names `debug sql` and `daemon`.
 - **Request**: A lint refuses `include_str!`/`include_bytes!` of a path outside the crate's own directory; a script's `blaze` subcommands are checked against blaze-cli's one command table at build time.
+
+### 2026-11-27 — An unknown `blaze::` attribute gets no advice since the old front end went
+
+- **Area**: `crates/blaze-surface/src/tool_attrs.rs` (`classify`, `KNOWN`), `crates/blaze-scope/src/task/lower.rs` (makes `blaze::` inert via `TOOLS`), `crates/blaze-ladder/src/front2`
+- **Kind**: `diagnostic` + `strictness/lint`
+- **Friction / Bug**: The old ladder front (`BlazeAttrs`, deleted 2026-11-27 with `run::findings`) gave `#[blaze::noaloc]` an advice finding `RefusalRule::UnknownBlazeAttribute` ("not an attribute this build of blaze knows; the nearest known is `blaze::noalloc`") and counted known-but-unchecked uses (`3 blaze:: attributes of 2 kinds are recorded but not checked`). Nothing calls `tool_attrs::classify` now outside blaze-surface's own tests: every `blaze::` path is inert, a typo included, so `#[blaze::noaloc]` silently checks nothing.
+- **Request**: The front end that reads attributes (blaze-scope's lowering or front2's heads) classifies each `blaze::` attribute once with `tool_attrs::classify`, files the unknown ones as the advice finding with the nearest known name, and `blaze check` prints the unchecked-count note; port the deleted test `blaze_attributes_are_inert_and_unknown_ones_advice` (blaze-ladder src/tests.rs at 9fc855e62f) onto it.
+
+### 2026-11-27 — `#[linkage = ".."]` other than `extern_weak` is accepted silently by front2
+
+- **Area**: `crates/blaze-ladder/src/front2/program.rs` (`symbols_of`, the `"linkage"` arm), `crates/blaze-ladder/src/front2/statics.rs` (`static_attrs_of`)
+- **Kind**: `strictness/lint` (correctness)
+- **Friction / Bug**: The old front refused every `#[linkage]` on a fn (test `linkage_extern_weak_refused_in_front`, deleted with front.rs's old body 2026-11-27). front2 refuses `extern_weak` on a fn (program/tabled.rs, program/lazy/fill.rs) and on a non-foreign static (statics.rs), but reads any OTHER value (`"weak"`, `"linkonce"`, `"external"`, `"internal"`, ..) as no attribute: such an item is built with ordinary strong linkage, a different program from the one rustc builds. No front2 test covers the fn refusal either.
+- **Request**: Each `#[linkage = "x"]` value front2 does not implement is a refusal naming the value and the item (rule 3), on fns and statics alike; a front2 test (one per item form) restores the deleted coverage with `#[link_name]` as its control.
