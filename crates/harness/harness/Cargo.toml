@@ -36,7 +36,7 @@ tokio = { workspace = true, features = ["full"] }
 tiktoken-rs.workspace = true
 harness-vt.workspace = true
 harness-chat.workspace = true
-harness-proto = { workspace = true, features = ["tokio"] }
+harness-proto.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }

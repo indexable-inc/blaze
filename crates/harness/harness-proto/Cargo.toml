@@ -18,13 +18,6 @@ blaze-json.workspace = true
 blaze-own.workspace = true
 blaze-std.workspace = true
 blaze-text.workspace = true
-ciborium.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util"], optional = true }
-
-[features]
-tokio = ["dep:tokio"]
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }

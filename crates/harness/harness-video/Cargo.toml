@@ -38,7 +38,6 @@ harness-native-ui-timeline-api.workspace = true
 harness-native-ui-timeline.workspace = true
 hyperion-ecs = { workspace = true, features = ["pipeline", "meta"] }
 hyperion-flecs-c = { workspace = true, features = ["prefab", "constraint_traits", "pipeline", "script", "script_input"] }
-png.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }

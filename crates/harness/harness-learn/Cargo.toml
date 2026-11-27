@@ -14,8 +14,6 @@ blaze-data.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
 blaze-text.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }

@@ -23,9 +23,6 @@ blaze-text.workspace = true
 harness-proto.workspace = true
 harness-mach.workspace = true
 libc.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-crossbeam-channel.workspace = true
 
 # macOS only, as the binary is (src/main.rs): cef-dll-sys has bindings for aarch64-apple-darwin alone
 # (vendor/SOURCE.md), and blaze's workspace is checked and tested on Linux too.
