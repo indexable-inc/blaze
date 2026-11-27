@@ -71,6 +71,7 @@
 //! | `trivial_clone` | `core::clone::TrivialClone`, the specialization trait of a type whose clone is a bitwise copy (every `#[derive(Clone, Copy)]` and core's `Copy` types), which the block copies specialize on |
 //! | `trusted_len` | `core::iter::TrustedLen`, the marker of an iterator whose `size_hint` is exact, which `extend` and `collect_in` specialize on; implemented for this crate's exact iterators |
 //! | `register_tool`, `custom_inner_attributes` | `#![blaze::trust]`, blaze's lint attribute; inert under rustc |
+//! | `default_field_values` | the tunables of an options struct (rule 83): [`spin::SpinMutexOpts`]'s and [`spin::OnceCellOpts`]'s `rounds` |
 //!
 //! Stable on the pinned nightly and used without a gate: `core::alloc::Allocator`,
 //! `AllocError`, `Layout::for_value_raw`, `core::mem::DropGuard`.
@@ -98,6 +99,8 @@
 #![allow(internal_features, reason = "`min_specialization`, within the subset std itself uses (`spec`)")]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
+// Rule 83's defaulted tunables in an options struct.
+#![feature(default_field_values)]
 #![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
@@ -156,6 +159,8 @@ pub mod segs;
 #[macro_use]
 pub mod soa;
 pub mod sorted;
+// Locks below every parking lock: `SpinMutex`, `OnceCell` (bounded, the yield handed in).
+pub mod spin;
 pub mod sorted_slice;
 pub mod spec;
 #[cfg(any(test, feature = "testing"))]
@@ -217,6 +222,7 @@ pub use pow2_table::{FixedTable, Pow2Array, Pow2Table, SlackSlice, low_u32, top_
 pub use raw::RawBuf;
 pub use rc::Rc;
 pub use soa::Soa;
+pub use spin::{OnceCell, OnceCellError, OnceCellOpts, SpinGuard, SpinMutex, SpinMutexOpts, Stuck, Yield};
 pub use sorted::{SortedMap, SortedSet};
 pub use sorted_slice::SortedSlice;
 pub use text::{FromUtf8Error, String};
