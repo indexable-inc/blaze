@@ -416,6 +416,8 @@ pub mod yaml;
 pub mod zip;
 /// Pure `#![no_std]` RFC 8878 Zstandard compression and decompression (`XXH64` checksums).
 pub use blaze_zstd as zstd;
+/// Pure `#![no_std]` bzip2 decoding: a sans-IO, bounded streaming decoder (decode only).
+pub use blaze_bzip2 as bzip2;
 /// A worker's state as a value the pool owns, in typed columns (D171): `Workers`, `Slot<T>`,
 /// `cx.on_worker`.
 #[expect(
