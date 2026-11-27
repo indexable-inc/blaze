@@ -289,7 +289,7 @@ pub struct Report {
 pub struct Remote<'b, 'a> {
     bucket: &'b mut dyn Bucket<'a>,
     alloc: Alloc<'a>,
-    ledger: &'a Ledger<'a>,
+    ledger: &'b Ledger<'a>,
     root_name: ObjectName,
     trusted: Trusted<'a>,
     cache: Cache<'a>,
@@ -303,7 +303,7 @@ pub struct Remote<'b, 'a> {
 impl<'b, 'a> Remote<'b, 'a> {
     /// The source over `bucket` reading the root `root_name`, trusting what `trusted` holds,
     /// counting its checks in `ledger`, keeping what it reads in `alloc`.
-    pub fn new(bucket: &'b mut dyn Bucket<'a>, root_name: &str, trusted: Trusted<'a>, ledger: &'a Ledger<'a>, alloc: Alloc<'a>) -> Remote<'b, 'a> {
+    pub fn new(bucket: &'b mut dyn Bucket<'a>, root_name: &str, trusted: Trusted<'a>, ledger: &'b Ledger<'a>, alloc: Alloc<'a>) -> Remote<'b, 'a> {
         Remote {
             bucket,
             alloc,
@@ -323,7 +323,7 @@ impl<'b, 'a> Remote<'b, 'a> {
     }
 
     /// Where this source counts its checks.
-    pub fn ledger(&self) -> &'a Ledger<'a> {
+    pub fn ledger(&self) -> &'b Ledger<'a> {
         self.ledger
     }
 

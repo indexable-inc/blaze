@@ -63,27 +63,28 @@ pub struct BundleOut<'a> {
     pub segments: Vec<SegmentId, Alloc<'a>>,
 }
 
-/// Everything a push needs.
-pub struct Plan<'a> {
+/// Everything a push needs: what it borrows at `'p`, what it owns in the allocator `'a` (kept
+/// apart because a [`Ledger`] and the bucket's types are invariant in `'a`).
+pub struct Plan<'p, 'a> {
     pub namespace: Namespace,
-    pub root_name: &'a str,
+    pub root_name: &'p str,
     pub tier: Tier,
-    pub signer: &'a Signer,
+    pub signer: &'p Signer,
     /// The key list to publish, signed by an anchor: it must list `signer`.
-    pub key_list: &'a [u8],
+    pub key_list: &'p [u8],
     /// The namespace's anchors and the toolchain pushed for.
     pub trusted: Trusted<'a>,
-    pub segments: &'a [&'a [u8]],
+    pub segments: &'p [&'p [u8]],
     pub bundles: Vec<BundleOut<'a>, Alloc<'a>>,
     /// (key, value digest) of a second, independent build: compared before anything is sent.
-    pub rebuilt: &'a [([u8; 32], ContentId)],
+    pub rebuilt: &'p [([u8; 32], ContentId)],
     /// Pushed keys checked against the bucket, per 1024.
     pub sample_per_1024: u32,
     /// Whether the bucket has compare-and-swap on puts.
     pub cas: bool,
     pub now_s: u64,
     /// Where every check of the push is counted.
-    pub ledger: &'a Ledger<'a>,
+    pub ledger: &'p Ledger<'a>,
     /// Where everything the push holds is kept.
     pub alloc: Alloc<'a>,
 }
@@ -150,18 +151,18 @@ struct Merging<'a> {
 type Upload<'a> = (String<Alloc<'a>>, Vec<Option<String<Alloc<'a>>>, Alloc<'a>>);
 
 /// The push machine.
-pub struct Push<'a> {
+pub struct Push<'p, 'a> {
     alloc: Alloc<'a>,
-    ledger: &'a Ledger<'a>,
+    ledger: &'p Ledger<'a>,
     namespace: Namespace,
     toolchain: Toolchain,
     root_name: ObjectName,
     root_object: ObjectName,
-    signer: &'a Signer,
+    signer: &'p Signer,
     tier: Tier,
-    key_list: &'a [u8],
+    key_list: &'p [u8],
     key_serial: u64,
-    segs: Vec<Seg<'a>, Alloc<'a>>,
+    segs: Vec<Seg<'p>, Alloc<'a>>,
     entries: Vec<Entry, Alloc<'a>>,
     bundles: Vec<Bundle<'a>, Alloc<'a>>,
     cas: bool,
@@ -192,9 +193,9 @@ fn refused<'a>(object: &str, key: Option<About>, why: Why) -> Failure<'a> {
     Failure::Refused(Refusal::new(object, key, why))
 }
 
-impl<'a> Push<'a> {
+impl<'p, 'a> Push<'p, 'a> {
     /// The push of `plan`, after the checks of step 1.
-    pub fn new(plan: Plan<'a>) -> Result<Push<'a>, Failure<'a>> {
+    pub fn new(plan: Plan<'p, 'a>) -> Result<Push<'p, 'a>, Failure<'a>> {
         let Plan { namespace, root_name, tier, signer, key_list, mut trusted, segments, bundles, rebuilt, sample_per_1024, cas, now_s, ledger, alloc } = plan;
         let toolchain = trusted.toolchain.clone();
         let bad = |it: BadName| refused(it.name.as_str(), None, Why::Name(it));
@@ -310,7 +311,7 @@ impl<'a> Push<'a> {
     /// The machine with segments past `over` bytes sent in parts of `part`: a test's, so a
     /// multipart upload runs against the simulation's bucket without 64 MiB segments.
     #[cfg(test)]
-    pub(crate) fn with_parts(mut self, over: u64, part: usize) -> Push<'a> {
+    pub(crate) fn with_parts(mut self, over: u64, part: usize) -> Push<'p, 'a> {
         assert!(part > 0, "a part of no bytes");
         self.multipart_over = over;
         self.part = part;
@@ -756,7 +757,7 @@ impl<'a> Push<'a> {
     }
 }
 
-impl<'a> Machine<'a> for Push<'a> {
+impl<'a> Machine<'a> for Push<'_, 'a> {
     type Out = Report;
     type Item = ();
 
