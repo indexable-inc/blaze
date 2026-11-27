@@ -9,8 +9,6 @@
 //! reads the same. With a width, the lines of the box wrap at words; a command never wraps,
 //! so it pastes whole.
 
-use std::borrow::Cow;
-
 use blaze_data::{ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, WriteOptions};
 use blaze_own::{AString, Alloc};
@@ -268,12 +266,12 @@ fn footer(out: &mut String, report: &Report, caps: Caps, roots: &Roots<'_>, inde
     }
     out.push('\n');
     spaces(out, indent + 2);
+    // Styled where there is colour; without, `styled` writes the words alone.
     let explain = |out: &mut String, name: &str| {
-        let command = format!("blaze explain {name}"); // alloc: a report's, once
-        match caps.color {
-            true => painted(out, caps, CODE, &command),
-            false => out.push_str(&command),
-        }
+        styled(out, caps, CODE, |out| {
+            out.push_str("blaze explain ");
+            out.push_str(name);
+        })
     };
     match (&report.log, more) {
         (Some(log), more) => {
@@ -346,18 +344,18 @@ fn piece(out: &mut String, span: &Span, caps: Caps, roots: &Roots<'_>) {
 
 /// A path as shown from `roots`, dim, and a link to the file where the terminal has links.
 fn path(out: &mut String, path: &str, caps: Caps, roots: &Roots<'_>) {
-    let shown = shown(path, roots);
-    let target = match (path.starts_with('/'), roots.workspace) {
-        (true, _) => Some(Cow::Borrowed(path)),
-        (false, Some(workspace)) => {
-            Some(Cow::Owned(format!("{}/{path}", workspace.trim_end_matches('/'))))
-        } // alloc: a report's, once
+    // The file a link names, in pieces written one after another: the path itself when it is
+    // absolute, else the path below the workspace's root; none for a relative path and no
+    // workspace.
+    let target: Option<[&str; 3]> = match (path.starts_with('/'), roots.workspace) {
+        (true, _) => Some(["", "", path]),
+        (false, Some(workspace)) => Some([workspace.trim_end_matches('/'), "/", path]),
         (false, None) => None,
     };
     let link = caps.links && target.is_some();
-    if let (true, Some(target)) = (link, &target) {
+    if let (true, Some(target)) = (link, target) {
         out.push_str("\x1b]8;;file://");
-        for byte in target.bytes() {
+        for byte in target.iter().flat_map(|piece| piece.bytes()) {
             match byte {
                 b'%' | b' ' | 0..=0x1f | 0x7f.. => {
                     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -370,24 +368,27 @@ fn path(out: &mut String, path: &str, caps: Caps, roots: &Roots<'_>) {
         }
         out.push_str("\x1b\\");
     }
-    painted(out, caps, DIM, &shown);
+    styled(out, caps, DIM, |out| shown_into(out, path, roots));
     if link {
         out.push_str("\x1b]8;;\x1b\\");
     }
 }
 
-/// `path` from the workspace's root (`.` for the root), else from home as `~/...`, else whole.
-pub(crate) fn shown<'p>(path: &'p str, roots: &Roots<'_>) -> Cow<'p, str> {
+/// `path` from the workspace's root (`.` for the root), else from home as `~/...`, else whole,
+/// at the end of `out`.
+fn shown_into(out: &mut String, path: &str, roots: &Roots<'_>) {
     if let Some(rest) = roots.workspace.and_then(|root| below(path, root)) {
-        return Cow::Borrowed(if rest.is_empty() { "." } else { rest });
+        return out.push_str(if rest.is_empty() { "." } else { rest });
     }
     if let Some(rest) = roots.home.and_then(|home| below(path, home)) {
-        return match rest.is_empty() {
-            true => Cow::Borrowed("~"),
-            false => Cow::Owned(format!("~/{rest}")), // alloc: a report's, once
-        };
+        out.push('~');
+        if !rest.is_empty() {
+            out.push('/');
+            out.push_str(rest);
+        }
+        return;
     }
-    Cow::Borrowed(path)
+    out.push_str(path);
 }
 
 /// What of `path` is below `dir`: `""` for `dir` itself, `None` for a path outside it.
