@@ -125,7 +125,7 @@ fn matching(text: &[u8], open: usize) -> Option<usize> {
 
 /// Every cfg predicate's text in the file: `#[cfg(..)]`, `#![cfg(..)]`, and `cfg_attr`'s first
 /// argument.
-fn predicates(text: &str, alloc: Alloc<'static>) -> AVec<'static, (&str, bool)> {
+fn predicates<'t>(text: &'t str, alloc: Alloc<'static>) -> AVec<'static, (&'t str, bool)> {
     let bytes = text.as_bytes();
     let mut out = AVec::new_in(alloc);
     for (needle, attr) in [("#[cfg(", false), ("#![cfg(", false), ("cfg_attr(", true)] {
