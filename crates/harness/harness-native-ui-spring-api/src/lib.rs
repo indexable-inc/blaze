@@ -7,7 +7,7 @@ pub struct Spring {
 }
 
 /// Stiffness (angular frequency, rad/s) and damping ratio, the two numbers a scene token carries.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Tune {
     pub omega: f32,
     pub zeta: f32,

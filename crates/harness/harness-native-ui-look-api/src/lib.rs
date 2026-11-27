@@ -17,14 +17,14 @@ pub struct Fill {
 }
 
 /// The ink a `Vector`'s outline is stroked in, per appearance (sRGB, drawn as given; alpha 0: no stroke).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Stroke {
     pub dark: Rgba,
     pub light: Rgba,
 }
 
 /// Border colour (panels), ring colour (orbs).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Edge {
     pub dark: Rgba,
     pub light: Rgba,
@@ -41,7 +41,7 @@ pub struct Shape {
 
 /// The shadow a floating panel casts: `blur` points of it at `alpha` strength, `dy` points lower than the panel. All
 /// zero (as Surface has) casts none.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Lift {
     pub blur: f32,
     pub alpha: f32,
@@ -52,7 +52,7 @@ pub struct Lift {
 /// `radius` points out (each doubling of it is one more halving of the backdrop, so it is rounded to a power of two
 /// in pixels), made `saturation` times as colourful (0 takes the tokens' `glass_saturation`) under the Fill's tint,
 /// and a hairline just inside the edge lit `sheen` bright (an alpha, 0 for none), most along the top.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Frost {
     pub radius: f32,
     pub saturation: f32,
@@ -62,7 +62,7 @@ pub struct Frost {
 /// Liquid glass over a Glass panel (os's backdrop glass): within `bevel` points of its edge the surface domes down,
 /// bending what is behind it inward by up to `magnify` times its slope (each colour channel `dispersion` apart), and
 /// the rim is lit by `rim`. The middle is frosted; `frost` is how frosted the bevel is (0 clear, 1 as the middle).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Lens {
     pub bevel: f32,
     pub magnify: f32,
@@ -72,7 +72,7 @@ pub struct Lens {
 }
 
 /// The ink of a control's words and glyph: `rest`, and `hover` under the pointer.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Inks {
     pub rest: Fill,
     pub hover: Fill,
@@ -80,7 +80,7 @@ pub struct Inks {
 
 /// How a control gives under a press, with no plate (an icon button): held, it scales to `scale` and its opacity to
 /// `dim`, easing there and springing back when let go on the spring `omega`, `zeta`.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct PressGive {
     pub scale: f32,
     pub dim: f32,
@@ -89,21 +89,21 @@ pub struct PressGive {
 }
 
 /// A control's plate while it is pressed (the colours of a Fill, per appearance).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct PressLook {
     pub dark: Rgba,
     pub light: Rgba,
 }
 
 /// What a control shows while it is on or has the keys (colours per appearance): a switch's track, a field's hairline.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct OnLook {
     pub dark: Rgba,
     pub light: Rgba,
 }
 
 /// How a node's words are set: `size` and `line` height in points, `bold`, the colour its Fill.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct TextStyle {
     pub size: f32,
     pub line: f32,
@@ -121,7 +121,7 @@ pub struct TextStyle {
 /// The inks a node takes under the pointer, mixed in by its `HoverAmt` (0 off it, 1 on it): its `Fill` (a plate's, a
 /// vector's, words') toward `fill` when `set` has [`HoverInk::FILL`], its outline (a plate's `Edge`, a vector's `Stroke`)
 /// toward `stroke` when it has [`HoverInk::STROKE`]. harness-native-render mixes them as it paints.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct HoverInk {
     pub fill: Fill,
     pub stroke: Fill,
@@ -135,7 +135,7 @@ impl HoverInk {
 
 /// A hover affordance: the overlay drawn over (or around, `pad`) the node while the pointer is on it, fading on a
 /// spring. `radius` < 0 keeps the node's own corner radius.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct HoverLook {
     pub dark: Rgba,
     pub light: Rgba,
@@ -193,7 +193,7 @@ impl CopyLook {
         if self.sweep <= 0.0 || !(0.0..self.sweep).contains(&age) {
             return None;
         }
-        let turn = std::f32::consts::PI * age / self.sweep;
+        let turn = core::f32::consts::PI * age / self.sweep;
         Some((0.5 - 0.5 * turn.cos(), turn.sin()))
     }
 
@@ -203,7 +203,7 @@ impl CopyLook {
         if self.secs <= 0.0 || !(0.0..self.secs).contains(&age) {
             return 0.0;
         }
-        (std::f32::consts::PI * age / self.secs).sin()
+        (core::f32::consts::PI * age / self.secs).sin()
     }
 }
 
@@ -219,7 +219,7 @@ impl CopyLook {
 /// never sweep in step. Under Reduce Motion nothing moves: every glyph takes `still` of `strength`, steady. A `strength`
 /// or `period` of 0 is no sheen ([`Sheen::live`]): how a template's re-run stops one (it cannot remove it), and such a
 /// node costs nothing to paint and keeps no frames coming. Colour glyphs (emoji) keep their own colours.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Sheen {
     pub period: f32,
     pub rest: f32,
@@ -270,7 +270,7 @@ impl Sheen {
         if u >= 1.0 {
             return None;
         }
-        let sine = 0.5 - 0.5 * (std::f32::consts::PI * u).cos();
+        let sine = 0.5 - 0.5 * (core::f32::consts::PI * u).cos();
         let across = u + (sine - u) * self.ease.clamp(0.0, 1.0);
         let band = self.band.max(1.0);
         Some(-band + (span.max(0.0) + 2.0 * band) * across)
@@ -319,7 +319,7 @@ pub struct CaretLook {
 /// Struck-through words' one look (`ui.strike` in prims.flecs; inline markdown's `~~struck~~`): a hairline `w` points
 /// thick (at least one device pixel), its middle `rise` of the words' size over their baseline (about the middle of the
 /// x-height), drawn over the glyphs in the text's own ink at `alpha` of it.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct StrikeLook {
     pub w: f32,
     pub rise: f32,
@@ -331,7 +331,7 @@ pub struct StrikeLook {
 /// Modern's x-height is smaller than Inter's, hence above 1), keeps `inline_pad` or `display_pad` points clear above and
 /// below in its line, and the typesetter's strokes (a bracket's curve, a stretchy arrow) are `stroke` ems thick, as KaTeX
 /// draws them.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct MathLook {
     pub inline_scale: f32,
     pub display_scale: f32,
@@ -344,7 +344,7 @@ pub struct MathLook {
 /// chunk in the next: its left end spans the height of `(RibbonFrom, a)`, its right end that of `(RibbonTo, b)`, and its edges
 /// ease between them. Drawn in the node's Fill, cut to the clip it sits in. An end shorter than `min` (a side with no lines
 /// there) is drawn `min` tall about its middle.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Ribbon {
     pub min: f32,
 }
@@ -353,16 +353,16 @@ pub struct Ribbon {
 /// Fill, Edge and look in it takes its `dark` half when `dark`, else its `light` half; the nearest ancestor's wins. A view
 /// on a ground of its own says which half reads on it (the chat pane sits on the terminal's ground, which is dark in both
 /// appearances unless the Ghostty theme says otherwise).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Scheme {
     pub dark: bool,
 }
 
 /// `(RibbonFrom, node)` and `(RibbonTo, node)` on a [`Ribbon`]: the nodes its ends span. Exclusive; deleting either node
 /// deletes the ribbon (it joins nothing then).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct RibbonFrom;
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct RibbonTo;
 
 /// How Kip (harness-native-kip, the `Kip` content) is seen and lit, on the scene's `ui.kip` (kip.flecs; den's
@@ -373,7 +373,7 @@ pub struct RibbonTo;
 /// several pixels across. His colours are `ui.kip`'s children's `Fill`s (`mascot_key_light`, `mascot_sky`,
 /// `mascot_ground`, `mascot_rim`, and `mascot_shadow` for the contact shadow, its alpha how dark), his inks the
 /// `MascotInk` children of `inks`. He comes and goes over `fade` seconds where a view shows and hides him.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct MascotLook {
     pub pitch: f32,
     pub yaw: f32,
@@ -432,7 +432,7 @@ pub struct MascotMotion {
 /// One of Kip's moods (a child of `ui.kip` named for it: idle, thinking, working, happy, confused, sleeping, wave): a
 /// change to it crossfades over `blend` seconds; it plays `speed` times as fast and moves `amount` as much as it was made
 /// to; a one-shot (happy, wave) lasts `length` seconds, and confused settles after it.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct MascotClip {
     pub blend: f32,
     pub speed: f32,
@@ -442,7 +442,7 @@ pub struct MascotClip {
 
 /// One of Kip's inks (a child of `ui.kip.inks` named `mascot_ink_<name>` for the ink his model names), coloured by its
 /// `Fill`: it glows by `glow` (0 to 1) while he does (thinking).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct MascotInk {
     pub glow: f32,
 }

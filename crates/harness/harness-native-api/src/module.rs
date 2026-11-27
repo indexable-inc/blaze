@@ -10,7 +10,7 @@
 //!   closures through the image that made them while it is still mapped. The module keeps no state of its own.
 //! - `den_module_take_panic_<name>(buf, cap) -> len`: a panic the image caught at an entry (init, a system), for the host's log.
 //!   After one the image is quarantined: every entry returns at once.
-use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ffi::{CStr, c_int, c_void};
 use harness_native_flecs::WorldRef;
 pub use hyperion_manifest_types::{DEP_REQUIRED, MANIFEST_MAGIC, MANIFEST_SCHEMA, Manifest, ManifestDep};
 
@@ -19,21 +19,6 @@ pub type TakePanicFn = hyperion_abi::TakePanicFn;
 
 /// `den_module_init_<name>` returns this after a panic (the message waits in `den_module_take_panic_<name>`).
 pub const INIT_PANICKED: c_int = 1;
-
-#[must_use]
-pub fn manifest_symbol(name: &str) -> String {
-    format!("den_module_manifest_{name}")
-}
-
-#[must_use]
-pub fn init_symbol(name: &str) -> String {
-    format!("den_module_init_{name}")
-}
-
-#[must_use]
-pub fn take_panic_symbol(name: &str) -> String {
-    format!("den_module_take_panic_{name}")
-}
 
 // ALLOW-STATE: per image, read only by this image's host through the manifest (`deps`).
 static DEPS: [ManifestDep; 1] = [ManifestDep { flags: DEP_REQUIRED, _pad: 0, layouts: &crate::API_LAYOUTS }];
@@ -73,6 +58,8 @@ pub const fn manifest_with_deps(name: &'static CStr, deps: &'static [ManifestDep
 /// `world` is the host's live world, used on the host's world thread outside `progress`.
 pub unsafe fn init(world: *mut c_void, install: fn(WorldRef<'_>)) -> c_int {
     hyperion_panic::enable_quarantine();
+    // Driver over std's panic hook: bstd has no panic-hook capability yet (listed in the harness-bstd report), so the
+    // location is noted through std's hook, boxed on the process heap std's hook API requires.
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if let Some(l) = info.location() {
@@ -134,18 +121,4 @@ macro_rules! module {
             unsafe { $crate::module::take_panic(buf, cap) }
         }
     };
-}
-
-/// The module's name as the manifest has it.
-///
-/// # Safety
-/// `m` is a manifest whose `name` is null or a NUL-terminated string that outlives it.
-#[must_use]
-pub unsafe fn name_of(m: &Manifest) -> String {
-    let p: *const c_char = m.name;
-    if p.is_null() {
-        return String::new();
-    }
-    // SAFETY: the caller's contract.
-    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }

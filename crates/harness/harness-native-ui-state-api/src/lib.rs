@@ -3,11 +3,11 @@
 use harness_native_flecs::prelude::*;
 
 /// `(On, Set)`: a Toggle is on.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct On;
 
 /// `(Selected, Set)`: a List row, tab or option is picked.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Selected;
 
 /// `(Open, Set)`: a Disclosure, menu or sheet is open.
@@ -19,7 +19,7 @@ pub struct Open;
 pub struct Set;
 
 /// A `List`'s data source: rows are instances of the row prefab, kept by key. `source` names a feature's collection.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct Repeat {
     pub source: ScriptString,
     pub key: ScriptString,

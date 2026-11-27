@@ -96,7 +96,7 @@ impl Painted {
 
 /// The draw pass's singleton: the frame number being painted, which the host advances before each `progress`. Nodes the pass
 /// stopped painting (hidden, removed from a tree) are told apart from the live ones by an older `Painted.frame`.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Paint {
     pub frame: u32,
 }

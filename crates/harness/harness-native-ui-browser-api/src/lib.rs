@@ -6,14 +6,14 @@
 use harness_native_flecs::prelude::*;
 
 /// Which harness browser view a node shows: `view` (the host's id, 0 for none yet) or the page `src` to open.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct BrowserView {
     pub view: u64,
     pub src: ScriptString,
 }
 
 /// The node whose view hears the keys, the input method and the pointer.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct BrowserFocus;
 
 hyperion_api_layouts::api_layouts! {
