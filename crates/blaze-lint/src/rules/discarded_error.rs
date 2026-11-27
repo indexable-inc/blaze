@@ -242,7 +242,7 @@ fn report_dropped_call(v: &View<'_>, start: usize, from: usize, sink: &mut Sink<
     if last < from || !v.punct(last, b')') || not_an_error(v, last) {
         return;
     }
-    sink.report(v.span(start, end), LET_UNDERSCORE);
+    sink.report(v.span(start, last), LET_UNDERSCORE);
 }
 
 /// `=` at `at` is an assignment: not `==` or `=>`.
