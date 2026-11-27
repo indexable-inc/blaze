@@ -75,7 +75,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// `capability` (sans-IO capability firewall, 2026-11-27), and `cost` (checked complexity
 /// contracts, 2026-11-27). A stage that starts to check one, or the verdict that removes one,
 /// changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 56] = {
+pub const KNOWN: [KnownAttr; 59] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -85,6 +85,9 @@ pub const KNOWN: [KnownAttr; 56] = {
         KnownAttr { name: "args", state: State::Checked(Syntax), planned: Syntax },
         known("attr", Comptime),
         known("bits", Syntax),
+        // `#![blaze::bound_root = "<why>"]`: a file that makes root allocators by design (the
+        // scheduler's task frames); blaze-lint `freestanding-bound` reads it (rules.rs FILE_MARKS).
+        known("bound_root", Effects),
         known("bounded_turn", Effects),
         known("cache", Comptime),
         known("canonical_cbor", Comptime),
@@ -110,6 +113,9 @@ pub const KNOWN: [KnownAttr; 56] = {
         known("expect", Effects),
         known("handles", Ownership),
         known("holds", Ownership),
+        // `#![blaze::host_glue]`: a file that selects the host's own system calls; blaze-lint
+        // `host-target-fact` reads it (rules.rs FILE_MARKS).
+        known("host_glue", Effects),
         known("invariant", Proofs),
         known("linear", Ownership),
         known("lock_checked", Effects),
@@ -141,6 +147,9 @@ pub const KNOWN: [KnownAttr; 56] = {
         known("simd", Codegen),
         known("specialization", Traits),
         known("specialization_trait", Traits),
+        // `#![blaze::spelling_table = "<why>"]`: a file of spellings the language itself defines;
+        // blaze-lint `path-by-spelling` reads it (rules.rs FILE_MARKS).
+        known("spelling_table", Syntax),
         known("theorem", Proofs),
         known("trust", Effects),
         known("uniq", Syntax),
