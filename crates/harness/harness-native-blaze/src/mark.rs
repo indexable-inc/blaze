@@ -289,7 +289,7 @@ impl Blaze {
         // On the way out the fire roars up as it eats the letters, then
         // starves once they are gone.
         let exit = self.exit.map(|at| since + IGNITE_AT - at);
-        let flare = exit.map_or(0.0, |e| (std::f32::consts::PI * (e / 1.6).clamp(0.0, 1.0)).sin());
+        let flare = exit.map_or(0.0, |e| (core::f32::consts::PI * (e / 1.6).clamp(0.0, 1.0)).sin());
         let fuel = exit.map_or(1.0, |e| 1.0 - ((e - 0.8) / 0.5).clamp(0.0, 1.0));
         let mut next = vec![0.0; w * h];
         for y in 0..h - 1 {
@@ -437,7 +437,7 @@ impl Blaze {
     /// Some letter cells throw one as they crumble. It floats up faster and
     /// faster, swaying, cools down the fire's colours, shrinks and flickers out.
     fn embers(&self, e: f32) -> Vec<(f32, f32, Rgb, f32)> {
-        use std::f32::consts::TAU;
+        use core::f32::consts::TAU;
         let mut out = Vec::new();
         for (i, &at) in self.burn_at.iter().enumerate() {
             let r = |seed: u64| hash(seed, i as u64, 0);
@@ -477,14 +477,14 @@ fn drop_offset(n: usize, t: f32, height: f32) -> Option<f32> {
     let since = t - start - DROP_DUR;
     if (0.0..HOP).contains(&since) {
         let q = since / HOP;
-        dy -= 0.8 * (std::f32::consts::PI * q).sin() * (1.0 - q);
+        dy -= 0.8 * (core::f32::consts::PI * q).sin() * (1.0 - q);
     }
     Some(dy)
 }
 
 /// How much the word shakes at `t`, in cells, from the letters landing.
 pub fn knock(t: f32) -> (f32, f32) {
-    use std::f32::consts::TAU;
+    use core::f32::consts::TAU;
     let (mut kx, mut ky) = (0.0, 0.0);
     for (i, &start) in DROP_START.iter().enumerate() {
         let since = t - start - DROP_DUR;
@@ -501,7 +501,7 @@ pub fn knock(t: f32) -> (f32, f32) {
 /// How hot the base of the flame over column `x` burns at step `t`: a few
 /// standing waves, so some columns feed tall tongues and the gaps breathe.
 fn source_heat(x: usize, t: u64) -> f32 {
-    use std::f32::consts::TAU;
+    use core::f32::consts::TAU;
     let p = TAU * (t % 32) as f32 / 32.0;
     let x = x as f32;
     let w = 0.55 * (TAU * x / 6.0 + 0.7).sin() * p.cos()
