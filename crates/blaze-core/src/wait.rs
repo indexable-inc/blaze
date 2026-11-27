@@ -500,7 +500,7 @@ impl parking::Futex for ThreadPark<'_> {
 #[cfg(target_os = "linux")]
 pub fn exited(
     what: &'static str,
-    pid: libc::pid_t,
+    pid: blaze_sys::posix::types::pid_t,
     deadline: Option<Deadline>,
     clock: &impl Clock,
 ) -> Result<Waited<()>, WaitError> {
@@ -516,10 +516,10 @@ pub fn exited(
 #[cfg(target_os = "linux")]
 pub(crate) fn reap(
     what: &'static str,
-    pid: libc::pid_t,
+    pid: blaze_sys::posix::types::pid_t,
     deadline: Option<Deadline>,
     clock: &impl Clock,
-) -> Result<Waited<(libc::c_int, libc::rusage)>, WaitError> {
+) -> Result<Waited<(core::ffi::c_int, libc::rusage)>, WaitError> {
     let plant = reaping::ReapPlant::None;
     match choice::chosen() {
         Waits::Ring => reaping::reap(what, &mut ring::Kids, pid, deadline, clock, plant),
@@ -536,10 +536,10 @@ pub(crate) fn reap(
 pub fn pollable(
     what: &'static str,
     fd: std::os::fd::RawFd,
-    events: libc::c_short,
+    events: core::ffi::c_short,
     deadline: Option<Deadline>,
     clock: &impl Clock,
-) -> Result<Waited<libc::c_short>, WaitError> {
+) -> Result<Waited<core::ffi::c_short>, WaitError> {
     match choice::chosen() {
         Waits::Ring => ring::poll(what, fd, events, deadline, clock),
         Waits::Direct => direct::poll(what, fd, events, deadline, clock),
