@@ -833,8 +833,10 @@ pub mod report {
 pub mod http {
     pub use blaze_h1 as h1;
     pub use blaze_http::{
-        Client, Completion, Config, ConnId, Error, Event, IDLE_FOR, IDLE_MOST, Io, Kind, Method,
-        Proxies, Proxy, ProxyError, ProxyKind, REDIRECTS, Range, Request, RequestId, Step, WINDOW,
+        Client, Completion, Config, ConfigOpts, ConnId, Error, Event, HeaderRefused, IDLE_FOR,
+        IDLE_MOST, Io, IoWhy, Kind, Method, Proxies, Proxy, ProxyError, ProxyKind, ProxyWhy,
+        REDIRECTS, Range, Request, RequestId, Retries, Step, TlsError, TunnelWhy, UrlRefused, Var,
+        WINDOW,
     };
 }
 
