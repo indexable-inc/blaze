@@ -25,18 +25,21 @@
 use blaze_build::{Adts, Instance};
 use blaze_typeck::{PNode, PortableTys, ResolveError};
 
+use crate::clone_shim::NoteError;
 use crate::seam::FrontEnd;
 
 /// `called` with its fn item self resolved to the body that runs (module doc); `called` itself
 /// when it is no fn item's `Fn*` method instance, or its item already names that body. In fn
-/// `caller`'s world, as a call in `caller`'s body is resolved.
+/// `caller`'s world, as a call in `caller`'s body is resolved. `Err`: the selection's refusal
+/// ([`NoteError::Resolve`]) or a shim instance whose arguments are past the ground table
+/// ([`NoteError::Build`], clone_shim.rs and fn_shim.rs), never "not a shim".
 pub(crate) fn resolved_shim_self<P: FrontEnd>(
     program: &P,
     adts: &dyn Adts,
     caller: usize,
     called: Instance,
     ground: &mut PortableTys<'_>,
-) -> Result<Instance, ResolveError> {
+) -> Result<Instance, NoteError> {
     shim_self_resolved_by(program, adts, caller, called, ground, |item, args, ground| program.resolve(caller, item, args, ground))
 }
 
@@ -51,12 +54,12 @@ fn resolve_fn_item<'g, P: FrontEnd>(
     target: Instance,
     ground: &mut PortableTys<'g>,
     resolve: impl FnOnce(blaze_typeck::ItemKey, blaze_typeck::List, &mut PortableTys<'g>) -> Result<(blaze_typeck::ItemKey, blaze_typeck::List), ResolveError>,
-) -> Result<(blaze_typeck::ItemKey, blaze_typeck::List), ResolveError> {
+) -> Result<(blaze_typeck::ItemKey, blaze_typeck::List), NoteError> {
     if program.ctor_of(target.item).is_some()
-        || crate::clone_shim::language_clone_unconditional(program, target, ground).is_some()
-        || crate::clone_shim::language_clone_from_unconditional(program, target, ground).is_some()
-        || crate::clone_shim::language_from(program, target, ground).is_some()
-        || crate::clone_shim::language_fn_ptr(program, target, ground).is_some()
+        || crate::clone_shim::language_clone_unconditional(program, target, ground)?.is_some()
+        || crate::clone_shim::language_clone_from_unconditional(program, target, ground)?.is_some()
+        || crate::clone_shim::language_from(program, target, ground)?.is_some()
+        || crate::clone_shim::language_fn_ptr(program, target, ground)?.is_some()
     {
         return Ok((target.item, target.args));
     }
@@ -68,10 +71,10 @@ fn resolve_fn_item<'g, P: FrontEnd>(
             {
                 Ok((target.item, target.args))
             } else {
-                Err(ResolveError::NoImpl { trait_, item: target.item })
+                Err(NoteError::Resolve(ResolveError::NoImpl { trait_, item: target.item }))
             }
         }
-        Err(error) => Err(error),
+        Err(error) => Err(NoteError::Resolve(error)),
     }
 }
 
@@ -85,7 +88,7 @@ pub(crate) fn shim_self_resolved_by<'g, P: FrontEnd>(
     called: Instance,
     ground: &mut PortableTys<'g>,
     resolve: impl FnOnce(blaze_typeck::ItemKey, blaze_typeck::List, &mut PortableTys<'g>) -> Result<(blaze_typeck::ItemKey, blaze_typeck::List), ResolveError>,
-) -> Result<Instance, ResolveError> {
+) -> Result<Instance, NoteError> {
     if blaze_build::vtable_shim_of(called, ground.view()).is_some() {
         return Ok(called);
     }
@@ -98,7 +101,7 @@ pub(crate) fn shim_self_resolved_by<'g, P: FrontEnd>(
         let list = ground.intern_list(&[callee]).map_err(ResolveError::Check)?;
         return Ok(Instance { item: blaze_build::REIFY_SHIM_ITEM, args: list });
     }
-    let Some(shim) = crate::fn_shim::fn_shim_of(adts, called, ground) else { return Ok(called) };
+    let Some(shim) = crate::fn_shim::fn_shim_of(adts, called, ground)? else { return Ok(called) };
     let Some((item, args)) = shim.item else { return Ok(called) };
     let (runs, runs_args) = resolve_fn_item(program, caller, Instance { item, args }, ground, resolve)?;
     if runs == item && runs_args == args {

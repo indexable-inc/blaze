@@ -242,12 +242,26 @@ pub(crate) fn language_fn_ptr<P: FrontEnd>(program: &P, called: Instance, ground
     Ok(matches!(ground.view().node(me).map_err(past_ground)?, PNode::FnPtr(..)).then_some(LanguageFnPtr { item: called.item }))
 }
 
-/// Why a builtin clone's `Self: Copy` has no answer: the solver's (a record it could not make),
-/// or a closure's environment that could not be grounded at its arguments.
+/// Why a builtin clone's `Self: Copy` has no answer, or a shim's fn item self was not resolved
+/// (fn_item_resolve.rs): the solver's (a record it could not make, a selection refused), or a
+/// build fact (a closure's environment that could not be grounded at its arguments, a shim
+/// instance's arguments past the ground table).
 #[derive(Debug)]
 pub(crate) enum NoteError {
     Resolve(ResolveError),
     Build(BuildError),
+}
+
+impl From<ResolveError> for NoteError {
+    fn from(e: ResolveError) -> Self {
+        NoteError::Resolve(e)
+    }
+}
+
+impl From<BuildError> for NoteError {
+    fn from(e: BuildError) -> Self {
+        NoteError::Build(e)
+    }
 }
 
 /// A `Clone::clone` instance whose `Self` is a type the language gives `Clone`.
