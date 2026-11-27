@@ -76,7 +76,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("types.rs", include_str!("../../blaze-ladder/src/front2/types.rs")),
     ("world_items.rs", include_str!("../../blaze-ladder/src/front2/world_items.rs")),
     ("world_paths.rs", include_str!("../../blaze-ladder/src/front2/world_paths.rs")),
-    ("front.rs", include_str!("../../blaze-ladder/src/front.rs")),
+    ("front_words.rs", include_str!("../../blaze-ladder/src/front_words.rs")),
 ];
 
 // ---------------------------------------------------------------------------------------------
