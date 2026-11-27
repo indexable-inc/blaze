@@ -228,29 +228,78 @@ impl Cgroup {
     }
 }
 
-impl Drop for Cgroup {
-    /// Kills what is left in it, waits until it is empty, removes it, and keeps its path for
-    /// the next one made.
-    fn drop(&mut self) {
-        _ = self.file("cgroup.kill", |it| write(it, b"1"));
+/// A cgroup its end could not remove ([`Cgroup::end`]): its directory, what was being done,
+/// and the kernel's answer. It stays in the cgroup file system, holding its processes' memory
+/// accounting, until something removes it.
+#[derive(Debug)]
+pub(crate) struct CgroupLeft {
+    pub(crate) dir: PathBuf,
+    pub(crate) doing: &'static str,
+    pub(crate) error: io::Error,
+}
+
+impl std::fmt::Display for CgroupLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the cgroup {} is left behind, {}: {}", self.dir.display(), self.doing, self.error)
+    }
+}
+
+/// How many cgroups this process's ends left behind ([`CgroupLeft`]), each also said under a
+/// span naming it.
+static LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// How many cgroups this process could not remove at their end: a report's row, and a test's
+/// check that a run left none.
+pub fn left_behind() -> u64 {
+    LEFT.load(Ordering::Relaxed)
+}
+
+impl Cgroup {
+    /// Kills what is left in it, waits (to [`EMPTYING`]) until it is empty, and removes it;
+    /// what was refused is the error, naming the cgroup.
+    fn end(&self) -> Result<(), CgroupLeft> {
+        // alloc: an error's path, made as it fails.
+        let left = |doing, error| CgroupLeft { dir: self.dir().to_path_buf(), doing, error };
+        let killed = self.file("cgroup.kill", |it| write(it, b"1"));
         let clock = crate::wait::Monotonic::new();
         let deadline = Deadline::after(clock.now(), EMPTYING);
         self.file("cgroup.events", |it| wait_empty(it, deadline, &clock));
         loop {
             match std::fs::remove_dir(self.dir()) {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 // Empty, but the kernel has not let go of it yet: a ring timeout, as nothing
                 // says when it does.
                 Err(_) if !deadline.passed(clock.now()) => {
                     let next = Deadline::after(clock.now(), Duration::from_millis(1)).min(deadline);
                     let what = "the kernel to let go of an emptied cgroup";
-                    if crate::wait::sleep_until(what, next, &clock).is_err() {
-                        break;
+                    if let Err(error) = crate::wait::sleep_until(what, next, &clock) {
+                        return Err(left(
+                            "waiting for the kernel to let go of it",
+                            io::Error::other(format!("{error:?}")),
+                        ));
                     }
                 }
-                Err(_) => break,
+                Err(error) => {
+                    return Err(match killed {
+                        Err(kill) => left("killing what was in it (cgroup.kill)", kill),
+                        Ok(()) => left("removing it, still refused 10 s (EMPTYING) after its kill", error),
+                    });
+                }
             }
+        }
+    }
+}
+
+impl Drop for Cgroup {
+    /// Ends it ([`Cgroup::end`]), saying a cgroup left behind under a span and in
+    /// [`left_behind`], and keeps its path for the next one made.
+    fn drop(&mut self) {
+        if let Err(left) = self.end() {
+            LEFT.fetch_add(1, Ordering::Relaxed);
+            // alloc: a cgroup left behind, said once.
+            let said = left.to_string();
+            crate::lock::io_wait("a cgroup its end could not remove", &said, || ());
         }
         let mut path = std::mem::take(&mut self.path);
         path.clear();
@@ -395,24 +444,89 @@ fn parent() -> io::Result<&'static Path> {
     Ok(PARENT.get_or_init(|| own).as_path())
 }
 
-/// The file whose memory pressure an [`crate::Effect::Pressure`] arms its PSI trigger on: the
-/// process's own cgroup's `memory.pressure` where the memory controller is delegated to it, so
-/// the pressure counted is the daemon's and its builds' (in cgroups below it), else the whole
-/// system's, `/proc/pressure/memory`. Read
-/// without readying the cgroup: watching pressure moves no process.
-pub(crate) fn pressure_file() -> PathBuf {
-    // alloc: the paths, once per watch of memory pressure (one per daemon).
-    let delegated = || -> Option<PathBuf> {
-        if let Some(own) = PARENT.get() {
-            return Some(own.join("memory.pressure"));
+/// Where this process's memory pressure is read from: decided once ([`pressure_file`]), from
+/// stated facts, and said once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PressureSource {
+    /// The process's own cgroup's `memory.pressure`: the memory controller is delegated to it,
+    /// so the pressure counted is the daemon's and its builds' (in cgroups below it).
+    Cgroup(PathBuf),
+    /// The whole system's, `/proc/pressure/memory`: why no cgroup's is (no cgroup v2, or the
+    /// memory controller not delegated to the process's own).
+    System { why: String },
+}
+
+impl PressureSource {
+    /// The file a PSI trigger is armed on.
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            PressureSource::Cgroup(path) => path,
+            PressureSource::System { .. } => Path::new("/proc/pressure/memory"),
         }
-        let cgroups = read(Path::new("/proc/self/cgroup")).ok()?;
-        let mountinfo = read(Path::new("/proc/self/mountinfo")).ok()?;
-        let own = own_dir(&cgroups, &mountinfo).ok()?;
-        let controllers = read(&own.join("cgroup.controllers")).ok()?;
-        listed(&controllers, "memory").then(|| own.join("memory.pressure"))
+    }
+}
+
+/// The source of the process's memory pressure, decided once and kept.
+static PRESSURE: OnceLock<PressureSource> = OnceLock::new();
+
+/// The file whose memory pressure an [`crate::Effect::Pressure`] arms its PSI trigger on, as
+/// [`PressureSource`] says: decided the first time, from the stated facts (a cgroup v2 this
+/// process is in, the memory controller listed in its `cgroup.controllers`), and said once
+/// under a span naming the source and why. Reading a file those facts are read from failing
+/// is the error, never the system's file in its place. Read without readying the cgroup:
+/// watching pressure moves no process.
+pub(crate) fn pressure_file() -> io::Result<PathBuf> {
+    if let Some(source) = PRESSURE.get() {
+        // alloc: the path, once per watch of memory pressure (one per daemon).
+        return Ok(source.path().to_path_buf());
+    }
+    let source = match PARENT.get() {
+        // alloc: the path, once per watch of memory pressure (one per daemon).
+        Some(own) => PressureSource::Cgroup(own.join("memory.pressure")),
+        None => {
+            let cgroups = read(Path::new("/proc/self/cgroup"))?;
+            let mountinfo = read(Path::new("/proc/self/mountinfo"))?;
+            pressure_source(&cgroups, &mountinfo, read)?
+        }
     };
-    delegated().unwrap_or_else(|| PathBuf::from("/proc/pressure/memory"))
+    let source = PRESSURE.get_or_init(|| source);
+    if crate::lock::installed().is_some() {
+        let said = match source {
+            PressureSource::Cgroup(path) => format!("{}", path.display()),
+            PressureSource::System { why } => format!("/proc/pressure/memory, the whole system's: {why}"),
+        };
+        crate::lock::io_wait("memory pressure read from", &said, || ());
+    }
+    // alloc: the path, once per watch of memory pressure (one per daemon).
+    Ok(source.path().to_path_buf())
+}
+
+/// The [`PressureSource`] of a process whose /proc/self/cgroup is `cgroups` and mountinfo
+/// `mountinfo`, reading its cgroup's controllers with `read`: the system's only where no cgroup
+/// v2 holds it or its own has no memory controller; a refused read of the controllers is the
+/// error.
+fn pressure_source(
+    cgroups: &str,
+    mountinfo: &str,
+    read: impl FnOnce(&Path) -> io::Result<String>,
+) -> io::Result<PressureSource> {
+    let own = match own_dir(cgroups, mountinfo) {
+        Ok(own) => own,
+        Err(why) => return Ok(PressureSource::System { why }),
+    };
+    // alloc: the paths, once per process.
+    let controllers = read(&own.join("cgroup.controllers"))?;
+    if listed(&controllers, "memory") {
+        return Ok(PressureSource::Cgroup(own.join("memory.pressure")));
+    }
+    Ok(PressureSource::System {
+        // alloc: the reason, once per process.
+        why: format!(
+            "the memory controller is not delegated to {} (its cgroup.controllers has {:?})",
+            own.display(),
+            controllers.trim()
+        ),
+    })
 }
 
 /// Readies `own`, this process's cgroup, to hold a cgroup per process with the memory
@@ -673,6 +787,36 @@ mod tests {
         assert!(own_dir("1:name=systemd:/x\n", MOUNTINFO).unwrap_err().contains("cgroup v1"));
         let no_cgroup2 = "28 1 259:2 / / rw - ext4 /dev/root rw\n";
         assert!(own_dir("0::/x\n", no_cgroup2).unwrap_err().contains("no cgroup2"));
+    }
+
+    /// The pressure source is decided from stated facts: the system's only with a reason (no
+    /// cgroup v2, no memory controller); a controllers file that cannot be read is the error,
+    /// never the system's file in its place. Fails with `pressure_source`'s `?` on the read
+    /// turned back into "the system's".
+    #[test]
+    fn the_pressure_source_is_decided_or_the_error() {
+        let cgroups = "0::/system.slice/blaze.service\n";
+        let own = PathBuf::from("/sys/fs/cgroup/system.slice/blaze.service");
+        let memory = |path: &Path| {
+            assert_eq!(path, own.join("cgroup.controllers"));
+            Ok("cpu io memory pids\n".to_owned())
+        };
+        assert_eq!(
+            pressure_source(cgroups, MOUNTINFO, memory).unwrap(),
+            PressureSource::Cgroup(own.join("memory.pressure"))
+        );
+        let no_memory = |_: &Path| Ok("cpu pids\n".to_owned());
+        match pressure_source(cgroups, MOUNTINFO, no_memory).unwrap() {
+            PressureSource::System { why } => assert!(why.contains("not delegated"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let v1 = pressure_source("1:name=systemd:/x\n", MOUNTINFO, |_: &Path| unreachable!()).unwrap();
+        assert!(matches!(&v1, PressureSource::System { why } if why.contains("cgroup v1")), "{v1:?}");
+        assert_eq!(v1.path(), Path::new("/proc/pressure/memory"));
+        let refused =
+            |_: &Path| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let error = pressure_source(cgroups, MOUNTINFO, refused).expect_err("a refused read");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
