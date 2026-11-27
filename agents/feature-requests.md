@@ -180,3 +180,31 @@ Format for new entries:
 - **Kind**: `stricter-is-better` (a check that refuses the right shape)
 - **Friction / Bug**: The first `blaze check` of dedup-1127 refused the new leaf crates `blaze-hex`, `blaze-leb128` and `blaze-sha1` with `error[std-not-bstd]`. They are `#![no_std]`, core-only, and bstd depends on them (it re-exports them), so the blaze edition, which makes `std` name bstd, would be a cycle: they have no way to comply. Every crate in that position (`blaze-sha256`, `blaze-base64`, `blaze-hash`, ...) sits in `std-allow-rust`, a list whose header says it only shrinks, so each new leaf battery has to grow it.
 - **Request**: The check exempts a member that is `#![no_std]`, names no `std`/`alloc`, and is in bstd's own dependency closure (a typed "below bstd" verdict from the unit graph, not a list), and refuses such a crate if it is in `std-allow-rust`, so the list holds only crates that still owe a migration.
+
+### 2026-11-27 — No real-path effect, so bstd has no `canonicalize` (and no stand-in for `current_dir`)
+
+- **Area**: `crates/blaze-core` (`Effect`, its native, sim, guest and layers arms, `disk.rs`), `crates/blaze-sys` (`getcwd`, `realpath` / `F_GETPATH`), `crates/blaze-std/src/fs.rs`, `crates/blaze-std/src/io.rs` (the effect matches near lines 2075-2198)
+- **Kind**: `bstd`
+- **Friction / Bug**: The tree has 77 `std::fs::canonicalize` lines, and `std::env::current_dir` is used across 147 files together with `temp_dir`, `args_os` and `var_os`. None of these can move. blaze-core has no effect that answers a directory's absolute path. std.md also has no current directory: the native root is `.`, made absolute only where a call needs it. So the no-std lane of 2026-11-27 built neither.
+- **Request**: Add `Effect::RealPath { dir, tag }`, answered with `Done::Read` holding the absolute bytes. Its arms are `fcntl(F_GETPATH)` on macOS, `/proc/self/fd/N` on Linux, and a fixed `/sim` root in the sim. Then add `Dir::canonicalize_in(cx, Option<&Path>, alloc) -> Result<Canonical<A>, FsError>`, where `Canonical::as_rooted() -> &RootedPath`, and `Fs::root_path_in(cx, alloc)` in place of `current_dir`.
+
+### 2026-11-27 — bstd `Args` holds only UTF-8, so `args_os` has no replacement
+
+- **Area**: `crates/blaze-std/src/args.rs`
+- **Kind**: `bstd`
+- **Friction / Bug**: `Args` checks every argument is UTF-8 at start and keeps only `&str`s. The OS form is therefore `args.each().map(OsStr::from_text)`, which cannot carry a non-UTF-8 argument.
+- **Request**: Keep the raw argument bytes at start and add `Args::each_os(&self) -> impl Iterator<Item = &OsStr>`. A UTF-8 failure then belongs to the caller who asks for text.
+
+### 2026-11-27 — `Out`'s failure is a `String` from `rt::write_out`, so `OutError` cannot be typed
+
+- **Area**: `crates/blaze-std/src/rt.rs` (`write_out`, `Backend::write_out`), `Io::put_out`, `Io::flush_out`, `crates/blaze-std/src/out.rs` (`OutWhy`)
+- **Kind**: `bstd` (typed errors)
+- **Friction / Bug**: `rt::write_out` returns `Result<_, String>`. The `Put` sink on `Out`'s `Writer` (2026-11-27) can therefore keep only that text, not a `Closed` or `Failed { stream, errno }` a caller could match on.
+- **Request**: Make `write_out` return `blaze_sys::Errno`, port `Backend::write_out`, `put_out` and `flush_out` in one batch, then give `OutWhy` `Closed` and `Failed { stream, errno }`.
+
+### 2026-11-27 — `Dir::txn_in(frame)` is asked for but has no design
+
+- **Area**: `crates/blaze-std/src/fs.rs`, `docs/v2/plan/design/std.md`
+- **Kind**: `bstd`
+- **Friction / Bug**: The no-std lane's brief asked for `Dir::txn_in(frame)`. std.md says nothing about a directory transaction: what it covers, how it commits, or how a crash is recovered. So it was not built. Per rule 43, a durable transaction also needs a DST before it lands.
+- **Request**: First a std.md section on what a `Dir` transaction is (a staged set of writes published by one rename, or a journal), then the API and a crash DST.
