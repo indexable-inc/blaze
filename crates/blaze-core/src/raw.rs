@@ -130,7 +130,7 @@ mod unix {
     /// through `crate::wait::readable` on a deadline made here, so an interrupted wait goes on
     /// for what is left of `ms`, never anew; a caller that waits again in a loop holds its own
     /// `Deadline` and calls `wait::readable` itself.
-    pub(crate) fn poll(fds: &mut [libc::pollfd], ms: c_int) -> io::Result<usize> {
+    pub(crate) fn poll(fds: &mut [sys_io::PollFd], ms: c_int) -> io::Result<usize> {
         use crate::wait::{self, Clock as _, Deadline, Monotonic, Waited};
         if ms == 0 {
             return ready_now(fds);
@@ -147,14 +147,9 @@ mod unix {
     }
 
     /// Which of `fds` are ready now: one `poll` with a timeout of 0, which never blocks.
-    fn ready_now(fds: &mut [libc::pollfd]) -> io::Result<usize> {
+    fn ready_now(fds: &mut [sys_io::PollFd]) -> io::Result<usize> {
         nfds_t::try_from(fds.len())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: both types are repr(C) pollfd with the same int, short, short fields.
-        // The cast keeps the exclusive borrow and length, including room to write revents.
-        let fds = unsafe {
-            core::slice::from_raw_parts_mut(fds.as_mut_ptr().cast::<sys_io::PollFd>(), fds.len())
-        };
         sys_io::poll(fds, Some(blaze_sys::Timespec::ZERO))
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
     }
@@ -534,11 +529,10 @@ mod tests {
         use std::os::fd::AsFd as _;
         let (reader, writer) = std::io::pipe().unwrap();
         assert_eq!(super::write(writer.as_fd(), b"blaze").unwrap(), 5);
-        let mut fds = [libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&reader),
-            events: blaze_sys::posix::io::PollEvents::IN.bits(),
-            revents: 0,
-        }];
+        let mut fds = [blaze_sys::posix::io::PollFd::new(
+            blaze_sys::Fd::new(std::os::fd::AsRawFd::as_raw_fd(&reader)),
+            blaze_sys::posix::io::PollEvents::IN,
+        )];
         assert_eq!(super::poll(&mut fds, 0).unwrap(), 1);
         let mut into = [0; 16];
         assert_eq!(super::read(reader.as_fd(), &mut into).unwrap(), 5);

@@ -22,10 +22,14 @@ use std::{
     os::fd::{AsFd, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd},
 };
 
-use libc::{
-    EAGAIN, ECONNRESET, EINTR, EPIPE, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SO_RCVBUF, SO_SNDBUF, SOL_SOCKET,
-    c_int, c_short, pollfd, setsockopt, socklen_t,
+use blaze_sys::{
+    Errno, Fd,
+    posix::{
+        io::{PollEvents, PollFd},
+        net::{AF_UNIX, MsgFlags, SO_RCVBUF, SO_SNDBUF, SOCK_STREAM, SOL_SOCKET, setsockopt_int},
+    },
 };
+use core::ffi::c_int;
 
 use crate::wait::{Clock, Deadline, Waited};
 
@@ -176,41 +180,23 @@ pub struct Channel {
 
 /// A connected pair: the parent's [`Channel`] and the [`ChildEnd`] to give as [`CHILD_FD`].
 pub fn pair() -> Result<(Channel, ChildEnd), ChannelError> {
-    let mut ends = [0; 2];
     #[cfg(target_os = "linux")]
-    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    let kind = SOCK_STREAM | blaze_sys::posix::net::SOCK_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
-    let kind = libc::SOCK_STREAM;
-    // SAFETY: two descriptors written by the call into a live local array.
-    if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, ends.as_mut_ptr()) } != 0 {
-        return Err(os(ChannelOp::Pair));
-    }
+    let kind = SOCK_STREAM;
+    let ends = blaze_sys::posix::net::socketpair(AF_UNIX, kind, 0).map_err(|errno| sys(ChannelOp::Pair, errno))?;
     // SAFETY: the call made both; each is owned once from here.
-    let parent = unsafe { OwnedFd::from_raw_fd(ends[0]) };
+    let parent = unsafe { OwnedFd::from_raw_fd(ends[0].raw()) };
     // SAFETY: as above.
-    let child = unsafe { OwnedFd::from_raw_fd(ends[1]) };
+    let child = unsafe { OwnedFd::from_raw_fd(ends[1].raw()) };
     #[cfg(not(target_os = "linux"))]
     {
         crate::net::set_cloexec(parent.as_raw_fd()).map_err(|error| io_os(ChannelOp::Flags, &error))?;
         crate::net::set_cloexec(child.as_raw_fd()).map_err(|error| io_os(ChannelOp::Flags, &error))?;
     }
     #[cfg(target_os = "macos")]
-    {
-        let on: libc::c_int = 1;
-        // SAFETY: the parent's end; an `int` read from a live local of its size.
-        let set = unsafe {
-            libc::setsockopt(
-                parent.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&raw const on).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if set != 0 {
-            return Err(os(ChannelOp::Flags));
-        }
-    }
+    setsockopt_int(Fd::new(parent.as_raw_fd()), SOL_SOCKET, blaze_sys::posix::net::SO_NOSIGPIPE, 1)
+        .map_err(|errno| sys(ChannelOp::Flags, errno))?;
     set_socket_buf(parent.as_raw_fd())?;
     set_socket_buf(child.as_raw_fd())?;
     let end = DeadlineFd::new(parent, "the run child's channel").map_err(|error| io_os(ChannelOp::Flags, &error))?;
@@ -220,15 +206,8 @@ pub fn pair() -> Result<(Channel, ChildEnd), ChannelError> {
 /// `SO_SNDBUF` and `SO_RCVBUF` of the Unix stream socket `fd` set to [`SOCKET_BUF`], once
 /// each: a refusal is the error ([`ChannelOp::Buffers`]), not a smaller size tried after.
 fn set_socket_buf(fd: c_int) -> Result<(), ChannelError> {
-    let size = SOCKET_BUF;
     for opt in [SO_SNDBUF, SO_RCVBUF] {
-        // SAFETY: valid open socket descriptor and a live `c_int` of its exact size.
-        let rc = unsafe {
-            setsockopt(fd, SOL_SOCKET, opt, (&raw const size).cast(), size_of::<c_int>() as socklen_t)
-        };
-        if rc != 0 {
-            return Err(os(ChannelOp::Buffers));
-        }
+        setsockopt_int(Fd::new(fd), SOL_SOCKET, opt, SOCKET_BUF).map_err(|errno| sys(ChannelOp::Buffers, errno))?;
     }
     Ok(())
 }
@@ -237,12 +216,8 @@ impl DeadlineFd {
     /// `fd` made non-blocking (and close-on-exec), read by deadline from here on; `what` names
     /// its waits.
     pub fn new(fd: OwnedFd, what: &'static str) -> io::Result<DeadlineFd> {
-        // SAFETY: no pointers; an open descriptor this owns.
-        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-        // SAFETY: as above.
-        if flags < 0 || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        blaze_sys::posix::io::set_nonblocking(Fd::new(fd.as_raw_fd()), true)
+            .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         crate::net::set_cloexec(fd.as_raw_fd())?;
         Ok(DeadlineFd { fd, what })
     }
@@ -250,38 +225,32 @@ impl DeadlineFd {
     /// Up to `into.len()` bytes by `deadline` on `clock`.
     pub fn read_some(&self, into: &mut [u8], deadline: Deadline, clock: &impl Clock) -> Result<Read, ChannelError> {
         loop {
-            // SAFETY: `into` is live and writable for its length; the descriptor is this one's.
-            let got = unsafe { libc::read(self.fd.as_raw_fd(), into.as_mut_ptr().cast(), into.len()) };
-            match got {
-                0 => return Ok(Read::Closed),
-                n if n > 0 => return Ok(Read::Bytes(n as usize)),
-                _ => {}
-            }
-            match io::Error::last_os_error().raw_os_error() {
-                Some(EINTR) => continue,
+            match blaze_sys::posix::io::read(Fd::new(self.fd.as_raw_fd()), into) {
+                Ok(0) => return Ok(Read::Closed),
+                Ok(n) => return Ok(Read::Bytes(n)),
+                Err(Errno::Intr) => continue,
                 // A Unix socket whose peer closed with bytes it never read (Linux), or a reset:
                 // the peer is gone, which is the end of what it sends.
-                Some(ECONNRESET) => return Ok(Read::Closed),
-                Some(EAGAIN) => {}
-                Some(code) => return Err(ChannelError::Os { op: ChannelOp::Read, os: code }),
-                None => return Err(ChannelError::Os { op: ChannelOp::Read, os: 0 }),
+                Err(Errno::ConnReset) => return Ok(Read::Closed),
+                Err(Errno::Again) => {}
+                Err(errno) => return Err(sys(ChannelOp::Read, errno)),
             }
             if deadline.passed(clock.now()) {
                 return Ok(Read::Deadline);
             }
-            if !self.ready(POLLIN, deadline, clock)? {
+            if !self.ready(PollEvents::IN, deadline, clock)? {
                 return Ok(Read::Deadline);
             }
         }
     }
 
-    /// Waits for `events` by `deadline`, returning the raw `revents` mask when ready or `None` on
+    /// Waits for `events` by `deadline`, returning the `revents` set when ready or `None` on
     /// deadline.
-    fn poll_events(&self, events: c_short, deadline: Deadline, clock: &impl Clock) -> Result<Option<c_short>, ChannelError> {
-        let mut poll = [pollfd { fd: self.fd.as_raw_fd(), events, revents: 0 }];
+    fn poll_events(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<Option<PollEvents>, ChannelError> {
+        let mut poll = [PollFd::new(Fd::new(self.fd.as_raw_fd()), events)];
         // wakes: the kernel, when the peer writes, reads or closes, or the deadline.
         match crate::wait::readable(self.what, &mut poll, deadline.finite(), clock) {
-            Ok(Waited::Ready(_)) => Ok(Some(poll[0].revents)),
+            Ok(Waited::Ready(_)) => Ok(Some(poll[0].found())),
             Ok(Waited::Deadline) => Ok(None),
             Err(error) => Err(ChannelError::Os {
                 op: ChannelOp::Wait,
@@ -292,7 +261,7 @@ impl DeadlineFd {
 
     /// Whether the descriptor became ready for `events` (or hung up, or failed: the next call
     /// says which) by `deadline`.
-    fn ready(&self, events: c_short, deadline: Deadline, clock: &impl Clock) -> Result<bool, ChannelError> {
+    fn ready(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<bool, ChannelError> {
         Ok(self.poll_events(events, deadline, clock)?.is_some())
     }
 }
@@ -374,26 +343,26 @@ impl Channel {
             && !rest.is_empty()
         {
             #[cfg(target_os = "linux")]
-            let flags = libc::MSG_NOSIGNAL;
+            let flags = MsgFlags::NO_SIGNAL;
             #[cfg(not(target_os = "linux"))]
-            let flags = 0;
-            // SAFETY: `rest` is live for its length; the socket is this end's.
-            let put = unsafe { libc::send(self.end.fd.as_raw_fd(), rest.as_ptr().cast(), rest.len(), flags) };
-            if put > 0 {
-                sent += put.cast_unsigned();
-                continue;
-            }
-            match io::Error::last_os_error().raw_os_error() {
-                Some(EINTR) => continue,
-                Some(EPIPE | ECONNRESET) => return Err(ChannelError::Hangup),
-                Some(EAGAIN) => {}
-                Some(code) => return Err(ChannelError::Os { op: ChannelOp::Write, os: code }),
-                None => return Err(ChannelError::Os { op: ChannelOp::Write, os: 0 }),
+            let flags = MsgFlags::NONE;
+            match blaze_sys::posix::net::send(Fd::new(self.end.fd.as_raw_fd()), rest, flags) {
+                // A send of a non-empty `rest` that took nothing and failed nothing: no room
+                // now, waited for as `EAGAIN` is (never a spin of sends).
+                Ok(0) => {}
+                Ok(put) => {
+                    sent += put;
+                    continue;
+                }
+                Err(Errno::Intr) => continue,
+                Err(Errno::Pipe | Errno::ConnReset) => return Err(ChannelError::Hangup),
+                Err(Errno::Again) => {}
+                Err(errno) => return Err(sys(ChannelOp::Write, errno)),
             }
             if sent > 0 {
                 return Ok(Write::Bytes(sent));
             }
-            if deadline.passed(clock.now()) || !self.end.ready(POLLOUT, deadline, clock)? {
+            if deadline.passed(clock.now()) || !self.end.ready(PollEvents::OUT, deadline, clock)? {
                 return Ok(Write::Deadline);
             }
         }
@@ -410,22 +379,22 @@ impl Channel {
         deadline: Deadline,
         clock: &impl Clock,
     ) -> Result<ChannelReady, ChannelError> {
-        let mut events: c_short = 0;
+        let mut events = PollEvents::NONE;
         if want_read {
-            events |= POLLIN;
+            events = events | PollEvents::IN;
         }
         if want_write {
-            events |= POLLOUT;
+            events = events | PollEvents::OUT;
         }
-        if events == 0 || deadline.passed(clock.now()) {
+        if events == PollEvents::NONE || deadline.passed(clock.now()) {
             return Ok(ChannelReady::default());
         }
         match self.end.poll_events(events, deadline, clock)? {
             Some(rev) => {
-                let hup = (rev & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+                let hup = rev.bits() & (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits() != 0;
                 Ok(ChannelReady {
-                    readable: want_read && ((rev & POLLIN) != 0 || hup),
-                    writable: want_write && ((rev & POLLOUT) != 0 || hup),
+                    readable: want_read && (rev.contains(PollEvents::IN) || hup),
+                    writable: want_write && (rev.contains(PollEvents::OUT) || hup),
                 })
             }
             None => Ok(ChannelReady::default()),
@@ -466,8 +435,8 @@ pub fn whole_messages(bytes: &[u8]) -> usize {
     at
 }
 
-fn os(op: ChannelOp) -> ChannelError {
-    ChannelError::Os { op, os: io::Error::last_os_error().raw_os_error().unwrap_or(0) }
+fn sys(op: ChannelOp, errno: Errno) -> ChannelError {
+    ChannelError::Os { op, os: i32::from(errno.raw()) }
 }
 
 fn io_os(op: ChannelOp, error: &io::Error) -> ChannelError {
@@ -488,9 +457,9 @@ mod tests {
     use crate::wait::Monotonic;
 
     fn raw_write(end: &ChildEnd, bytes: &[u8]) {
-        // SAFETY: the child's end, a blocking socket; `bytes` live for its length.
-        let put = unsafe { libc::write(end.0.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
-        assert_eq!(put, bytes.len() as isize, "the test's write went whole");
+        // The child's end, a blocking socket.
+        let put = blaze_sys::posix::io::write(Fd::new(end.0.as_raw_fd()), bytes);
+        assert_eq!(put, Ok(bytes.len()), "the test's write went whole");
     }
 
     /// A buffer size refused is [`ChannelOp::Buffers`]'s error naming the errno, not a smaller
@@ -498,14 +467,10 @@ mod tests {
     /// (`ENOTSOCK`). Fails with `set_socket_buf`'s `rc != 0` arm removed.
     #[test]
     fn a_refused_buffer_size_is_named() {
-        let mut ends = [0; 2];
-        // SAFETY: two descriptors written by the call into a live local array.
-        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0, "a pipe");
-        // SAFETY: the call made both; each is owned once from here.
-        let (read, write) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        let (read, write) = blaze_sys::posix::io::pipe().expect("a pipe");
         assert_eq!(
-            set_socket_buf(read.as_raw_fd()),
-            Err(ChannelError::Os { op: ChannelOp::Buffers, os: libc::ENOTSOCK })
+            set_socket_buf(read.fd().raw()),
+            Err(ChannelError::Os { op: ChannelOp::Buffers, os: i32::from(Errno::NotSock.raw()) })
         );
         drop(write);
         pair().expect("a socket pair takes its buffer size");
@@ -559,10 +524,7 @@ mod tests {
         let tiny: c_int = 8192;
         for fd in [parent.as_fd().as_raw_fd(), child.as_fd().as_raw_fd()] {
             for opt in [SO_SNDBUF, SO_RCVBUF] {
-                // SAFETY: valid open socket fd and live `c_int` of its size.
-                unsafe {
-                    setsockopt(fd, SOL_SOCKET, opt, (&raw const tiny).cast(), size_of::<c_int>() as socklen_t);
-                }
+                setsockopt_int(Fd::new(fd), SOL_SOCKET, opt, tiny).expect("an 8 KiB socket buffer");
             }
         }
 

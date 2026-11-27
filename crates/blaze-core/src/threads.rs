@@ -1914,21 +1914,21 @@ fn accept_until_stopped(
     listen: Id<Listening>,
     tag: Tag,
 ) -> Option<Done> {
-    use blaze_sys::posix::io::PollEvents;
+    use blaze_sys::{Fd, posix::io::{PollEvents, PollFd}};
     use std::os::fd::AsRawFd as _;
     // alloc: an error path.
     let failed = |error: io::Error| Some(Done::Failed(IoError(error.to_string())));
     loop {
         let mut fds = [
-            libc::pollfd { fd: listener.fd(), events: PollEvents::IN.bits(), revents: 0 },
-            libc::pollfd { fd: stop.as_raw_fd(), events: PollEvents::IN.bits(), revents: 0 },
+            PollFd::new(Fd::new(listener.fd()), PollEvents::IN),
+            PollFd::new(Fd::new(stop.as_raw_fd()), PollEvents::IN),
         ];
         match crate::raw::poll(&mut fds, -1) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return failed(error),
         }
-        if fds[1].revents != 0 {
+        if fds[1].found() != PollEvents::NONE {
             return Some(Done::Unlistened);
         }
         match listener.accept() {
@@ -1989,7 +1989,7 @@ struct Starting {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use blaze_sys::{Errno, linux::PollEvents};
+    use blaze_sys::{Errno, Fd, linux::{PollEvents, PollFd}};
     use std::{
         io,
         os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd},
@@ -2149,9 +2149,9 @@ mod linux {
         let (stop, wake) = (control.stop.as_raw_fd(), control.wake.as_raw_fd());
         loop {
             let mut fds = [
-                libc::pollfd { fd: tree.raw(), events: PollEvents::IN.bits(), revents: 0 },
-                libc::pollfd { fd: stop, events: PollEvents::IN.bits(), revents: 0 },
-                libc::pollfd { fd: wake, events: PollEvents::IN.bits(), revents: 0 },
+                PollFd::new(Fd::new(tree.raw()), PollEvents::IN),
+                PollFd::new(Fd::new(stop), PollEvents::IN),
+                PollFd::new(Fd::new(wake), PollEvents::IN),
             ];
             match crate::raw::poll(&mut fds, -1) {
                 Ok(_) => {}
@@ -2159,7 +2159,7 @@ mod linux {
                 // alloc: an error path.
                 Err(error) => return Some(Done::Failed(IoError(error.to_string()))),
             }
-            if fds[2].revents != 0 {
+            if fds[2].found() != PollEvents::NONE {
                 reset(control.wake.as_fd());
                 // Drained, not taken: both lists keep their room, so a flush allocates nothing.
                 room.taken.extend(lock(&control.state).flushes.drain(..));
@@ -2186,10 +2186,10 @@ mod linux {
                 }
                 continue;
             }
-            if fds[1].revents != 0 {
+            if fds[1].found() != PollEvents::NONE {
                 return Some(Done::Unwatched);
             }
-            if fds[0].revents != 0 {
+            if fds[0].found() != PollEvents::NONE {
                 let buffer = &mut room.buffer;
                 // A failed read is looked at again by the next poll, as one that read nothing.
                 if let Ok(n @ 1..) = tree.read(buffer) {

@@ -1340,11 +1340,7 @@ mod tests {
         let clock = crate::wait::Monotonic::new();
         let deadline = crate::wait::Deadline::after(clock.now(), Duration::from_secs(10));
         while !heard.contains(until) {
-            let mut fds = [libc::pollfd {
-                fd: watch.raw(),
-                events: linux::PollEvents::IN.bits(),
-                revents: 0,
-            }];
+            let mut fds = [linux::PollFd::new(Fd::new(watch.raw()), linux::PollEvents::IN)];
             let waited =
                 crate::wait::readable("a test's fanotify events", &mut fds, Some(deadline), &clock)
                     .unwrap();
@@ -1517,11 +1513,7 @@ mod tests {
             let deadline = crate::wait::Deadline::after(clock.now(), Duration::from_secs(10));
             let want = FileName::new(&format!("{deep}/lib.rs")).unwrap();
             while !heard.contains(&want) {
-                let mut fds = [libc::pollfd {
-                    fd: watch.raw(),
-                    events: linux::PollEvents::IN.bits(),
-                    revents: 0,
-                }];
+                let mut fds = [linux::PollFd::new(Fd::new(watch.raw()), linux::PollEvents::IN)];
                 // Until an event comes or the deadline passes; the watch reads nonblocking.
                 let waited = crate::wait::readable(
                     "the fanotify watch's events",
