@@ -717,6 +717,62 @@ fn path_head(text: &str, at: usize) -> Option<&str> {
     }
 }
 
+/// Whether the word at byte `at` of `text` (`std` or `alloc`, `after` the text past it trimmed)
+/// names Rust's crate of that name, the one rule of the `std` and `alloc` columns: it is a
+/// path's first segment ([`path_head`]: so `::std::..` in code, but not `use ::std::..`, a miss
+/// it reads as a path under `use`) and leads one (`alloc::vec::Vec`),
+/// or follows `use` or `extern crate`; inside a `use` tree (`use_from` the byte after its
+/// `use`), it must also be a root of the whole tree ([`use_root`]), so `alloc` in
+/// `use core::{alloc::Layout, fmt};` is `core::alloc` and no use of the crate.
+fn names_crate(text: &str, at: usize, after: &str, use_from: Option<usize>) -> bool {
+    let before = trailing_word(&text[..at]);
+    let leads = after.starts_with("::") || before == "use" || before == "crate";
+    // `use<..>` (in `impl Trait + use<'a>`) captures, and starts no tree.
+    let tree = use_from.filter(|from| !text[*from..].trim_start().starts_with('<'));
+    leads && path_head(text, at).is_none() && tree.is_none_or(|from| use_root(text, from, at))
+}
+
+/// Whether no segment of the `use` tree from byte `from` of `text` leads to byte `at`: the word
+/// there is a root of the tree (`use alloc::..`, `use ::alloc::..`, `use {alloc::.., core::..}`),
+/// not a segment under one (`use core::alloc::..`, `use core::{alloc::{..}}`). Comments in the
+/// tree are skipped.
+fn use_root(text: &str, from: usize, at: usize) -> bool {
+    let bytes = &text.as_bytes()[..at];
+    // `led`: some segment leads to the brace level the scan is in; `stack` holds the levels
+    // outside it; `path`: a segment came before in the level's current item.
+    let (mut led, mut path) = (false, false);
+    let mut stack: Vec<bool> = Vec::new();
+    let mut i = from;
+    // Bounded: every turn moves `i` forward, to `at` at most.
+    while i < bytes.len() {
+        let next = bytes.get(i + 1).copied();
+        i = match bytes[i] {
+            b'/' if next == Some(b'/') => text[i..at].find('\n').map_or(at, |n| i + n),
+            b'/' if next == Some(b'*') => comment_end(bytes, i),
+            b'{' => {
+                stack.push(led);
+                led = led || path;
+                path = false;
+                i + 1
+            }
+            b'}' => {
+                led = stack.pop().unwrap_or(false);
+                i + 1
+            }
+            b',' => {
+                path = false;
+                i + 1
+            }
+            b if is_ident(b) => {
+                path = true;
+                i + ident_len(&bytes[i..])
+            }
+            _ => i + 1,
+        };
+    }
+    !led && !path
+}
+
 /// The sites of `text`, test code included ([`scan_file`] takes it out): each line (from 1) in
 /// each column it holds, by line and then column. Comments, strings and characters are skipped
 /// as [`item_end`] skips them.
@@ -771,11 +827,8 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
                 let was_defining = std::mem::replace(&mut defining, DEFINING.contains(&word));
                 match word {
                     "use" if use_from.is_none() => use_from = Some(end),
-                    "std" | "alloc" if path_head(text, at).is_none() => {
-                        let before = trailing_word(&text[..at]);
-                        if after.starts_with("::") || before == "use" || before == "crate" {
-                            sites.insert((line, if word == "std" { Kind::Std } else { Kind::Alloc }));
-                        }
+                    "std" | "alloc" if names_crate(text, at, after, use_from) => {
+                        sites.insert((line, if word == "std" { Kind::Std } else { Kind::Alloc }));
                     }
                     _ if COLLECTIONS.contains(&word) && use_from.is_none() && !was_defining => {
                         let shaped = word == TEXT || after.starts_with('<') || after.starts_with("::");
@@ -1533,6 +1586,18 @@ fn selftest() {
     expect(glob.is_empty(), &format!("a glob of blaze-own: {glob:?}"));
     let glob = code_sites(&GLOB_FIXTURE.replace("blaze_own", "std::collections"));
     expect(glob == [(1, Kind::Std), (2, Kind::VecBox)], &format!("a glob of std: {glob:?}"));
+    // The head of the whole `use` tree decides: `alloc` (or `std`) nested under `core::` is a
+    // module of `core`, no use of the crate; a root of the tree is, braced or not.
+    let nested = code_sites("use core::{\n    alloc::{Allocator, Layout},\n    fmt,\n};\nuse core::{std::x};\n");
+    expect(nested.is_empty(), &format!("`alloc` and `std` nested under `core::` count 0: {nested:?}"));
+    let rooted = code_sites("use alloc::vec::Vec;\n");
+    expect(rooted == [(1, Kind::Alloc)], &format!("`use alloc::vec::Vec;` counts 1: {rooted:?}"));
+    let both = code_sites("use core::{alloc::Layout}; extern crate alloc;\n");
+    expect(both == [(1, Kind::Alloc)], &format!("`use core::{{alloc::Layout}}; extern crate alloc;` counts 1: {both:?}"));
+    let captures = code_sites("fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { alloc::vec::Vec::<u8>::new() }\n");
+    expect(captures.contains(&(1, Kind::Alloc)), &format!("`use<..>` starts no tree: {captures:?}"));
+    let braced = code_sites("use {alloc::boxed, core::fmt};\nuse self::alloc::x;\n");
+    expect(braced == [(1, Kind::Alloc)], &format!("a root of a braced tree counts, a module under `self` not: {braced:?}"));
     let defines = code_sites(DEFINES_FIXTURE);
     expect(defines == [(3, Kind::VecBox)], &format!("a file that defines `Vec`: {defines:?}"));
 
