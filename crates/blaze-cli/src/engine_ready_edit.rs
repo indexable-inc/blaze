@@ -511,6 +511,8 @@ pub(crate) fn wakes_script(
     moved.sort_unstable_by_key(|one| one.id);
     let mut scripts: SVec<'_, Name> = SVec::new_in(alloc);
     for item in moved.iter() {
+        // No readers page for the cell's slot: the stored answer holds no reader of it, so it
+        // wakes no script (a page the root names but the store lacks is the `?`'s error).
         let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&item.id), blaze_engine::Ask::Readers)? else {
             continue;
         };
@@ -522,6 +524,10 @@ pub(crate) fn wakes_script(
     scripts.sort_unstable();
     scripts.dedup();
     for &script in scripts.iter() {
+        // A reader the readers section names with no row: [`forward`] enters it neither (it is
+        // no keyed part) and counts it (`Forward::no_row`, the `wake:` line's "woken with no
+        // row") when the ready path this answer chooses runs. Skipped here as there, so this
+        // short-circuit and the wake decide alike; it is said on that line, not dropped.
         let Some(row) = page_for(stored, script, blaze_engine::Ask::Row)?.and_then(|page| page.row(script)) else {
             continue;
         };
