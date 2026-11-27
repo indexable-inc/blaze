@@ -1,0 +1,5 @@
+# The bindings that hide a capability parameter, test code too, by crate (its directory under
+# crates/): blaze-lint's `capability-shadowed` findings (identity-not-spelling.md). Only
+# shrinks; a crate with no row is held to 0. Written by scripts/src/bin/spelling.rs
+# (`{"command": "write"}`), checked in CI.
+# crate	sites

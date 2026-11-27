@@ -32,7 +32,7 @@ pub struct RootMarks {
     /// The rules whose lint the file denies or forbids, as [`Rule::bit`]s.
     denied: u128,
     /// The file marks of the module rules (rules.rs `FILE_MARKS`): `#![blaze::host_glue]`,
-    /// `#![blaze::spelling_table = "<why>"]`.
+    /// `#![blaze::spelling_table = "<why>"]`. The file's own only ([`RootMarks::join`]).
     pub file_marks: FileMarks,
 }
 
@@ -76,7 +76,9 @@ impl RootMarks {
             trust_unsafe: self.trust_unsafe || file.trust_unsafe,
             uniq: self.uniq || file.uniq,
             denied: self.denied | file.denied,
-            file_marks: self.file_marks.union(file.file_marks),
+            // A file mark is the file's own: a crate root's escapes the root file alone, never
+            // the whole crate (an escape hatch is one counted file).
+            file_marks: file.file_marks,
         }
     }
 
