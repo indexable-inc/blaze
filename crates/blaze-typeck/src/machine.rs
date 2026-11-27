@@ -2886,6 +2886,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(got)
     }
 
+    /// What the value path or ctor at expression `x` resolved to, if the walk recorded it
+    /// (`defs`, the last row for `x`).
+    pub(crate) fn expr_def(&self, x: ExprId) -> Option<Def> {
+        self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, d)| d)
+    }
+
     /// Records `DiagCode::MissingLangItem` naming `item` at `at`. The body is tainted.
     pub(crate) fn missing_lang(&mut self, item: LangItem, at: At) {
         self.errors += 1;

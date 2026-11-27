@@ -8,7 +8,8 @@
 //! After the walk, in that order: select where possible; the diverging fallback (a variable a
 //! `!` value flowed into and nothing else decided is `!`, in every edition: the pinned rustc
 //! 1.100 made it so, where earlier ones gave `()` before edition 2024); then every integer
-//! variable left is `i32` and every float `f64`; select; the deferred casts; select; closure
+//! variable left is `i32` and every float `f64`; select; the array repeats' `Copy` bounds
+//! (rules/adt.rs `check_repeat_exprs`); the deferred casts; select; closure
 //! analysis; select all (ambiguity is E0282 when there is no other error); then writeback.
 //!
 //! Fallback does not look at whether the body has errors: as in Relax's port, a variable left
@@ -51,6 +52,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// Everything after the walk up to writeback, in rustc's order.
     pub(crate) fn end_sequence(&mut self) -> Result<(), Stop> {
         self.fallback()?;
+        // Each `[x; N]`'s `Copy` bound (rules/adt.rs): its length is as known as it will be.
+        self.check_repeat_exprs()?;
         self.check_casts()?;
         self.check_asms()?;
         self.select()?;

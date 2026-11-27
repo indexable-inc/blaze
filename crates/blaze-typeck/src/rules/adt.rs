@@ -13,19 +13,21 @@
 //! coerces each field to its declared type (E0560 for a name the variant lacks), checks the base
 //! of `..base` as the struct's type, and without a base reports missing fields (E0063).
 //!
-//! Omitted for now: the `Copy` requirement of `[x; N]` with `N > 1` (rustc defers it and allows
-//! constants), the `Sized` obligation of the struct, union single-field rules, and
+//! A repeat's operand must be `Copy` unless its length is 0 or 1 or it is a constant: checked
+//! once after the walk and fallback ([`Machine::check_repeat_exprs`], rules/fallback.rs).
+//!
+//! Omitted for now: the `Sized` obligation of the struct, union single-field rules, and
 //! `#[non_exhaustive]` construction from other crates.
 
 use blaze_own::Alloc;
 
-use crate::body::Segment;
+use crate::body::{Expr, Segment};
 use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Stop};
-use crate::ids::{ExprId, ItemKey, List, Name, PathIdx, RecordSchema};
+use crate::ids::{ExprId, ItemKey, LangItem, List, Mutbl, Name, PathIdx, RecordSchema};
 use crate::machine::{Expectation, FieldNameSet, Flow, Frame, Lower, Machine, Then};
 use crate::portable::PTy;
-use crate::ty::{Ty, TyList, TyView, TypeCtx};
+use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx, Var, VarKind};
 use crate::world::{AdtKind, Def, PathRes, World};
 
 /// The segment `Self` (the Reference, "Paths", "`Self`").
@@ -135,6 +137,69 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let len = self.lower_len(len, At::Expr(e))?;
         Ok(Flow::Done(self.mk(TyView::Array(f.t, len))?))
+    }
+
+    /// The `Copy` requirement of every array repeat `[x; N]` of the body, after the walk and
+    /// fallback (rustc defers it the same way, `check_repeat_exprs`), so a length `_` a later
+    /// use fixed is known by then.
+    ///
+    /// The Reference, "Array expressions": "If the length operand has a value greater than 1
+    /// then this requires the type of the repeat operand to be `Copy` or that it must be a path
+    /// to a constant item." So `x: Copy` is registered at the operand (E0277 when unmet) unless:
+    /// the length is the value 0 (no element is made) or 1 (the one element is the operand,
+    /// moved); or the operand is a constant, evaluated afresh for each element: a path to a
+    /// `const` item or an associated const, or an inline `const { .. }` (rustc's own reading,
+    /// `enforce_repeat_element_needs_copy_bound`), through parentheses. A length that is a
+    /// generic parameter, or a variable still open, may be more than 1: the bound is required.
+    ///
+    /// Nothing after the checker asks again: the builder stores the one value `N` times
+    /// bitwise (blaze-build walk.rs `repeat`) and the borrow lowering moves it once
+    /// (blaze-flow-lower `Expr::Repeat`), so a `[String::new(); 2]` admitted here frees one
+    /// buffer twice.
+    pub(crate) fn check_repeat_exprs(&mut self) -> Result<(), Stop> {
+        let body = self.body;
+        // The `Copy` lang item, read only when a repeat needs it.
+        let mut copy: Option<Option<ItemKey>> = None;
+        for (ix, &node) in body.exprs.iter().enumerate() {
+            let Expr::Repeat { elem, .. } = node else { continue };
+            let TyView::Array(elem_ty, len) = self.view(self.expr_ty[ix]) else { continue };
+            let len = self.ty.shallow_resolve(len);
+            if matches!(self.len_of(len), Some(0 | 1)) || self.repeat_operand_is_const(elem)? {
+                continue;
+            }
+            let elem_ty = self.ty.shallow_resolve(elem_ty);
+            if language_copy(self.view(elem_ty)) || self.is_err(elem_ty) {
+                continue;
+            }
+            let tr = match copy {
+                Some(known) => known,
+                None => {
+                    let got = self.need_lang(LangItem::Copy, At::Expr(elem))?;
+                    copy = Some(got);
+                    got
+                }
+            };
+            // `need_lang` filed the one finding naming the lang item; the body is tainted.
+            let Some(tr) = tr else { return Ok(()) };
+            let args = self.mk_list(&[elem_ty])?;
+            self.register_trait(tr, args, Cause::Expr(elem))?;
+        }
+        Ok(())
+    }
+
+    /// Whether a repeat operand is a constant re-evaluated per element: a path to a `const`
+    /// item or associated const, or an inline `const { .. }`, under any parentheses.
+    fn repeat_operand_is_const(&self, mut x: ExprId) -> Result<bool, Stop> {
+        // Each step goes to a child: a body of `n` expressions has at most `n` of them.
+        for _ in 0..=self.body.exprs.len() {
+            match self.body.expr(x)? {
+                Expr::Paren(inner) => x = inner,
+                Expr::ConstBlock { .. } => return Ok(true),
+                Expr::Path(_) => return Ok(matches!(self.expr_def(x), Some(Def::Const(_)))),
+                _ => return Ok(false),
+            }
+        }
+        Err(CheckError::Malformed(crate::error::Malformed::Expr(x)).into())
     }
 
     /// `check_struct_path`: the ADT, the variant and its arguments, or `None` after a
@@ -833,6 +898,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         Ok(())
     }
+}
+
+/// Whether a type is `Copy` by the language, with no impl to select (the Reference, "Special
+/// types and traits", "`Copy`": the numeric types, `char`, `bool`, `!`, shared references,
+/// raw pointers, fn items and fn pointers; an integer or float variable is one of the numeric
+/// types whatever it becomes). Every other type asks the solver.
+fn language_copy(v: TyView) -> bool {
+    matches!(
+        v,
+        TyView::Bool
+            | TyView::Char
+            | TyView::Int(_)
+            | TyView::Uint(_)
+            | TyView::Float(_)
+            | TyView::Never
+            | TyView::Ref(Mutbl::Not, _)
+            | TyView::Ptr(..)
+            | TyView::FnDef(..)
+            | TyView::FnPtr(..)
+            | TyView::Infer(Var { kind: VarKind::Int | VarKind::Float, .. })
+    )
 }
 
 #[cfg(test)]
