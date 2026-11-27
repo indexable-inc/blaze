@@ -631,6 +631,10 @@ blaze-remote = { path = "crates/blaze-remote" }
 # The request certificate, its slot and the client's own check, with no compiler in it.
 blaze-rng = { path = "crates/blaze-rng" }
 blaze-sha256 = { path = "crates/blaze-sha256" }
+# The one home of each small codec (tools/homes.txt): SHA-1 and HMAC-SHA-1, hex, LEB128.
+blaze-sha1 = { path = "crates/blaze-sha1" }
+blaze-hex = { path = "crates/blaze-hex" }
+blaze-leb128 = { path = "crates/blaze-leb128" }
 # blaze's own DEFLATE, zlib and gzip, in place of flate2 and miniz_oxide: no_std, sans-IO, bounded.
 blaze-deflate = { path = "crates/blaze-deflate" }
 # blaze's own tar reader (ustar, pax, GNU long names; every escape refused) and deterministic writer.
