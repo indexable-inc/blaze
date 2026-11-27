@@ -43,13 +43,9 @@ pub mod producer;
 pub use blaze_radix as radix;
 pub use blaze_rng as rng;
 mod std_hash;
-// blaze-data's forms of the IDs (`ToValue`, `FromValue`): one byte string each.
+// blaze-data's forms of the IDs (`ToValue`, `FromValue`): one byte string each, the IDs' only
+// persisted form.
 mod data;
-// serde's forms of the IDs, for the crates above that persist them with serde: behind the
-// `serde` feature, which they turn on (the root manifest's entry), so this crate depends on no
-// crate from outside the workspace (docs/v2/plan/design/bottom.md, "Also decided on 2026-11-15").
-#[cfg(feature = "serde")]
-mod wire;
 
 pub use blaze_hash::fixed_width_writes;
 

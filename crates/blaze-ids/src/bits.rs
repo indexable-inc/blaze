@@ -21,13 +21,7 @@
 //! members compare equal when they have as many words, which every caller keeps by sizing
 //! the sets of one domain alike.
 
-use std::{alloc::Allocator, fmt, hash, iter::FusedIterator, marker::PhantomData, ops::Range};
-
-// The storage and persistence of crates from outside the workspace, each behind the feature
-// of its name, which the crates above that use them turn on (the root manifest's entry): this
-// crate itself depends on none (docs/v2/plan/design/bottom.md, "Also decided on 2026-11-15").
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use core::{alloc::Allocator, fmt, hash, iter::FusedIterator, marker::PhantomData, ops::Range};
 
 use blaze_swiss::sync::atomic::{AtomicU64, Ordering};
 
@@ -672,21 +666,6 @@ impl<S: Default, I> Default for Bits<S, I> {
 impl<S: Words, I> fmt::Debug for Bits<S, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_set().entries(Ones::<usize>::new(self.words.words())).finish()
-    }
-}
-
-/// Its words, as `S` writes them: a `Vec` set persists as the `Vec`.
-#[cfg(feature = "serde")]
-impl<S: Serialize, I> Serialize for Bits<S, I> {
-    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        self.words.serialize(serializer)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de, S: Deserialize<'de>, I> Deserialize<'de> for Bits<S, I> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        S::deserialize(deserializer).map(Bits::from_words)
     }
 }
 
