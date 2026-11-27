@@ -310,7 +310,75 @@ impl FileName {
     pub fn is_under(&self, dir: &FileName) -> bool {
         self.0 == dir.0 || self.0.strip_prefix(&*dir.0).is_some_and(|rest| rest.starts_with('/'))
     }
+
+    /// The most bytes a joined name holds: Linux's `PATH_MAX`. A name relative to a driver's
+    /// root past it can't be opened on any system blaze runs on, so [`FileName::join`] refuses
+    /// it by name rather than leaving the open to fail.
+    pub const JOINED_MOST: usize = 4096;
+
+    /// `rest` beneath `self`: `self/rest`. Both are names already (relative, no `.` or `..`),
+    /// so only a result past [`FileName::JOINED_MOST`] is refused.
+    pub fn join(&self, rest: &FileName) -> Result<FileName, JoinError> {
+        self.join_text(rest.as_str())
+    }
+
+    /// `rest`, text a caller was given (bstd's `Path::join`, a `beneath()` of fs), beneath
+    /// `self`. Refused by name: an absolute `rest`, a `..` in it (it would climb out of
+    /// `self`), an empty part or `.`, a NUL, and a result past [`FileName::JOINED_MOST`].
+    pub fn join_text(&self, rest: &str) -> Result<FileName, JoinError> {
+        if rest.starts_with('/') {
+            return Err(JoinError::Absolute);
+        }
+        if rest.contains('\0') {
+            return Err(JoinError::Nul);
+        }
+        for part in rest.split('/') {
+            match part {
+                ".." => return Err(JoinError::Parent),
+                "" | "." => return Err(JoinError::EmptyPart),
+                _ => {}
+            }
+        }
+        let len = self.0.len() + 1 + rest.len();
+        if len > FileName::JOINED_MOST {
+            return Err(JoinError::TooLong { len, most: FileName::JOINED_MOST });
+        }
+        // alloc: once per name made, as `FileName::new`.
+        let joined = format!("{}/{rest}", self.0);
+        Ok(FileName(joined.into()))
+    }
 }
+
+/// Why [`FileName::join`] or [`FileName::join_text`] made no name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JoinError {
+    /// The rest starts with `/`: a name is relative to the driver's root.
+    Absolute,
+    /// A part of the rest is `..`, which would leave the name it is joined to.
+    Parent,
+    /// A part of the rest is empty (`a//b`, a trailing `/`) or `.`.
+    EmptyPart,
+    /// The rest holds a NUL, which no system call takes in a name.
+    Nul,
+    /// The joined name is `len` bytes, past `most` ([`FileName::JOINED_MOST`]).
+    TooLong { len: usize, most: usize },
+}
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JoinError::Absolute => f.write_str("FileName::join: the rest is absolute (starts with `/`); a name is relative to the driver's root"),
+            JoinError::Parent => f.write_str("FileName::join: a part of the rest is `..`, which would climb out of the name it is joined to"),
+            JoinError::EmptyPart => f.write_str("FileName::join: a part of the rest is empty or `.`"),
+            JoinError::Nul => f.write_str("FileName::join: the rest holds a NUL"),
+            JoinError::TooLong { len, most } => {
+                write!(f, "FileName::join: the joined name is {len} bytes, past the {most} a name may hold")
+            }
+        }
+    }
+}
+
+impl core::error::Error for JoinError {}
 
 impl fmt::Display for FileName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
