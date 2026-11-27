@@ -213,14 +213,9 @@ stage 0; "equal" is standard output, standard error and the exit status, byte fo
 the row says otherwise. `state`: `written` (the Rust is in the tree, not yet compared), `agreed`
 (compared, equal), `switched` (the Python is deleted, its callers run the Rust).
 
-| script | state | Python | Rust | must be equal |
-|---|---|---|---|---|
-| lean_gate | written | `uv run --frozen python harness/v2/lean_gate.py selftest` | `R lean_gate -- selftest` | output (`lean_gate.py selftest: ok`), status 0 |
-| lean_gate | written | `... lean_gate.py '{"command": "sources"}'`, and with `"out": "/tmp/lg-py.json"` | `R lean_gate -- <the same>` with `"out": "/tmp/lg-rs.json"` | clean tree: `lean_gate.py: ok: sources hold`, status 0, the two out files the same bytes. Planted one at a time: `sorry` in a proof of `lean/`; `-- sorry` (passes); a theorem of lean/theorems.json renamed; one listed twice; an `allow` entry whose file does not say its word; lean/analysis/lean-toolchain changed; `rev` in lean/analysis/lakefile.toml changed; the manifest deleted; docs/v2/plan/proofs.md edited: the same lines, status 1, and the out files the same bytes |
-| lean_gate | written | `... lean_gate.py '{"command": "write"}'` | `R lean_gate -- '{"command": "write"}'` | `git status --short` empty after each on a clean tree; with a theorem's `says` changed, proofs.md the same bytes from both |
-| lean_gate | written | `... lean_gate.py '{"command": "check", "out": "/tmp/lg-py.json"}'` (needs the pinned Lean under `~/.elan`) | `R lean_gate -- <the same>` with `/tmp/lg-rs.json` | the same `lake` commands in the same directories (the lines `lean_gate.py: \`<args>\` in <dir>: exit <n>, <s> s` but their seconds), the same table, final line and status; the out files the same bytes. `{"command": "check", "lake": "lake"}`: `mir_semantics.py: \`lake\` is \`lake\`: ...`, status 1, from both |
-| nostd | written | `uv run --frozen python harness/v2/nostd.py selftest` | `R nostd -- selftest` | output (`nostd.py selftest: ok`), status 0 |
-| nostd | written | `... nostd.py '{"command": "check"}'`, `"progress"`, `"list"`, and `"list"` with `"root": "."` | `R nostd -- <the same>` | output and status on a clean tree. Then with ban lists of the wrong shape (`banned` missing, `sys` a string) and one listing a path twice and a path that names nothing (`check`, `progress`); then planted together, a crate named blaze-core-x (after `blaze-core` by parts, before it by text) with a `std::{fs, time::Instant, net}` group, a CRLF file with a byte that is not UTF-8, a test module, a `tests/` file, `extern crate std` with `libc::`, and `extern crate std` under its `target/`: the same lines and status for `check`, `progress`, `list`. `{}`, `{"command": "lst"}`, `"bans": 3`, an unknown field, `[]`, no argument, two arguments: the same lines, status 1. A ban list that is not there: status 1 from both, the Python's a traceback |
+No port is in flight. The last two, lean_gate and nostd, were switched on 2026-11-27 with
+their rows still at `written`: the Python was deleted before the two were compared (the rows
+are in git: `git show 761b34dbf4:docs/v2/plan/design/scripts.md`).
 
 Switched (the Python deleted, its callers on the Rust): docs, invariants, changed,
 gate_changes, domains, rustcsites, lean_gate, nostd.

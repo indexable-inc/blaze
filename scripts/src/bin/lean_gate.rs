@@ -1,4 +1,4 @@
-//! lean_gate: blaze's Lean proofs, held by the gate. The port of `harness/v2/lean_gate.py`, line
+//! lean_gate: blaze's Lean proofs, held by the gate. The port of the deleted `lean_gate.py`, line
 //! for line: the same one JSON argument, `selftest`, text printed, exit status and bytes written
 //! (docs/v2/plan/design/scripts.md, "Ports and their parity"); it runs the same `lake` commands.
 //! `DOC` below is the Python's docstring, which its usage error prints.
@@ -10,7 +10,7 @@
 //! The Python is deleted; `docs/v2/plan/proofs.md` names this file as its generator. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
 //! the Python's `lake_of` (imported from mir_semantics.py) printed it.
 
-/// harness/v2/lean_gate.py's docstring, as its usage error prints it.
+/// The deleted lean_gate.py's docstring, as its usage error prints it.
 const DOC: &str = r#"lean_gate.py: blaze's Lean proofs, held by the gate (rule verified-compiler;
 docs/v2/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
 Lake packages with the pinned Lean, asks Lean which axioms each named theorem rests on, and holds
