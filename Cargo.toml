@@ -224,6 +224,7 @@ std-allow-rust = [
     "blaze-proc-macro",
     "blaze-producers",
     "blaze-protocol",
+    "blaze-query",
     "blaze-queue",
     "blaze-radix",
     "blaze-real",
@@ -663,6 +664,7 @@ blaze-fmt = { path = "crates/blaze-fmt" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-graph = { path = "crates/blaze-graph" }
 blaze-protocol = { path = "crates/blaze-protocol" }
+blaze-query = { path = "crates/blaze-query" }
 blaze-report = { path = "crates/blaze-report" }
 blaze-screen = { path = "crates/blaze-screen" }
 blaze-script = { path = "crates/blaze-script" }
