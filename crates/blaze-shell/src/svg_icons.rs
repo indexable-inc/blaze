@@ -1,12 +1,19 @@
 //! Open-source IntelliJ New UI file icons (`crates/harness/harness-native-render/icons/files/`)
 //! and the two-tone macOS blue folder icon (`site/static/logos/folder.svg`), parsed directly
 //! from SVG and rasterized on demand at native Retina resolution into an RGBA8 Metal icon atlas.
+//!
+//! Two halves: the SVG reader ([`parse_svg`], [`icon_name_for_file`]) is sans-IO logic on
+//! blaze-own with the allocator handed in and a typed [`SvgError`]; [`IconAtlas`] is the macOS
+//! driver that rasterizes with CoreGraphics (objc2 framework calls, the app's driver boundary).
 
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
-use std::sync::OnceLock;
+
+use blaze_own::{AVec, Alloc, AllocFailure};
+use blaze_text::{Put, Quoted, Show, Writes};
 
 /// One absolute SVG path segment (user coordinates, y down).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Seg {
     Move([f64; 2]),
     Line([f64; 2]),
@@ -16,19 +23,100 @@ pub enum Seg {
 }
 
 /// One painted vector layer of an SVG icon.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Layer {
-    pub segs: Vec<Seg>,
+pub struct Layer<'a> {
+    pub segs: AVec<'a, Seg>,
     pub fill: Option<[f32; 4]>,
     pub even_odd: bool,
     pub stroke: Option<([f32; 4], f64)>,
 }
 
 /// Parsed multi-layer vector icon with its SVG viewBox.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SvgArt {
+pub struct SvgArt<'a> {
     pub view: [f64; 4],
-    pub layers: Vec<Layer>,
+    pub layers: AVec<'a, Layer<'a>>,
+}
+
+/// Why an SVG did not parse, naming the element, attribute or byte offset. `'s` is the SVG
+/// text's: the error quotes the offending piece of it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SvgError<'s> {
+    /// A comment, processing instruction or closing tag opened by `open` and never closed.
+    Unclosed { open: &'static str },
+    /// A `<` with no `>` after it.
+    UnclosedTag,
+    /// `<title>` with no `</title>` after it.
+    UnclosedTitle,
+    /// `<tag attr="value">` where the attribute must be a number.
+    NotANumber { tag: &'s str, attr: &'s str, value: &'s str },
+    /// The `<svg>` element has no `viewBox`.
+    NoViewBox,
+    /// A `viewBox` token that is not a number.
+    ViewBoxNumber { token: &'s str },
+    /// A `viewBox` with other than four numbers (`found` of them; 5 means "more than four").
+    ViewBoxCount { found: usize },
+    /// A `<path>` with no `d`.
+    PathWithoutD,
+    /// A `points` token of `<polyline>`/`<polygon>` that is not a number.
+    PointNumber { token: &'s str },
+    /// An attribute with no `=`: the rest of the tag from there.
+    AttrWithoutEquals { rest: &'s str },
+    /// An attribute value not in quotes.
+    AttrUnquoted { name: &'s str },
+    /// An attribute value whose closing quote is missing.
+    AttrUnclosed { name: &'s str },
+    /// A `#rgb`/`#rrggbb`/`#rrggbbaa` colour with a byte that is not hex.
+    BadHex { color: &'s str },
+    /// A colour that is neither hex nor one of the names read (`none`, `white`, `black`, ..).
+    UnsupportedColor { color: &'s str },
+    /// Path data with a malformed number at byte `at` of `d`.
+    PathNumber { at: usize },
+    /// Path data with an arc flag other than `0`/`1` at byte `at` of `d`.
+    ArcFlag { at: usize },
+    /// Path data that does not start with a command.
+    PathWithoutCommand,
+    /// A path command letter this reader does not know.
+    PathCommand { command: char },
+    /// A byte at `at` of `d` that is neither a number nor a command.
+    PathStrayByte { at: usize },
+    /// No `<svg>` element at all.
+    NoSvg,
+    /// The allocator refused memory for the parsed geometry.
+    Alloc(AllocFailure),
+}
+
+impl Show for SvgError<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            SvgError::Unclosed { open } => _ = out.str("unclosed ").str(open),
+            SvgError::UnclosedTag => _ = out.str("unclosed tag"),
+            SvgError::UnclosedTitle => _ = out.str("<title> not closed"),
+            SvgError::NotANumber { tag, attr, value } => {
+                _ = out.str("<").str(tag).str("> ").str(attr).str("=").show(&Quoted(value)).str(" is not a number")
+            }
+            SvgError::NoViewBox => _ = out.str("<svg> has no viewBox"),
+            SvgError::ViewBoxNumber { token } => _ = out.str("bad viewBox number ").show(&Quoted(token)),
+            SvgError::ViewBoxCount { found } => _ = out.str("viewBox has ").int(found).str(" numbers, not 4"),
+            SvgError::PathWithoutD => _ = out.str("<path> missing d"),
+            SvgError::PointNumber { token } => _ = out.str("bad point ").show(&Quoted(token)),
+            SvgError::AttrWithoutEquals { rest } => _ = out.str("attr ").show(&Quoted(rest)).str(" has no ="),
+            SvgError::AttrUnquoted { name } => _ = out.str("attr ").str(name).str(" is unquoted"),
+            SvgError::AttrUnclosed { name } => _ = out.str("attr ").str(name).str(" is unclosed"),
+            SvgError::BadHex { color } => _ = out.str("bad hex colour ").show(&Quoted(color)),
+            SvgError::UnsupportedColor { color } => _ = out.str("unsupported colour ").show(&Quoted(color)),
+            SvgError::PathNumber { at } => _ = out.str("bad path number at byte ").int(at),
+            SvgError::ArcFlag { at } => _ = out.str("bad arc flag at byte ").int(at),
+            SvgError::PathWithoutCommand => _ = out.str("path missing command"),
+            SvgError::PathCommand { command } => _ = out.str("unknown path command '").char(command).str("'"),
+            SvgError::PathStrayByte { at } => _ = out.str("stray path byte at ").int(at),
+            SvgError::NoSvg => _ = out.str("no <svg>"),
+            SvgError::Alloc(why) => _ = out.str("the allocator refused memory for `").str(why.what()).str("`"),
+        }
+    }
+}
+
+/// `try_push` with the refusal as an [`SvgError`].
+fn push<T>(into: &mut AVec<'_, T>, value: T) -> Result<(), SvgError<'static>> {
+    into.try_push(value).map_err(|refused| SvgError::Alloc(refused.why))
 }
 
 /// Authentic two-tone macOS Finder blue folder SVG (matching `ix.dev/blaze`'s `target/`).
@@ -180,26 +268,11 @@ pub const SVG_SOURCES: &[(&str, &str)] = intellij_dark![
     "yaml_dark",
 ];
 
-fn all_parsed() -> &'static [(&'static str, SvgArt)] {
-    static ALL: OnceLock<Vec<(&'static str, SvgArt)>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        SVG_SOURCES
-            .iter()
-            .map(|&(name, svg)| {
-                let art = parse_svg(svg)
-                    .unwrap_or_else(|e| panic!("vendored SVG icon `{name}` failed to parse: {e}"));
-                (name, art)
-            })
-            .collect()
-    })
-}
-
-/// Look up a parsed SVG icon by canonical name.
-pub fn get_svg(name: &str) -> Option<&'static SvgArt> {
-    all_parsed()
-        .iter()
-        .find(|(k, _)| *k == name)
-        .map(|(_, art)| art)
+/// Parse the vendored SVG icon called `name` into `alloc`; `None` when no icon has that name.
+/// Each call parses (no process-wide table): the atlas parses an icon once, when it first
+/// rasterizes it, and keeps only the pixels.
+pub fn parse_vendored_svg<'a>(name: &str, alloc: Alloc<'a>) -> Option<Result<SvgArt<'a>, SvgError<'static>>> {
+    SVG_SOURCES.iter().find(|(k, _)| *k == name).map(|&(_, svg)| parse_svg(svg, alloc))
 }
 
 /// Map a file or folder name + optional `ls` type (`"dir"`, `"file"`, `"symlink"`) to its
@@ -216,100 +289,191 @@ pub fn icon_name_for_file(path: &str, kind: Option<&str>) -> &'static str {
             _ => "folder_macos",
         };
     }
-    let base = base_raw.to_ascii_lowercase();
-    match base.as_str() {
-        ".git" => return "gitignore",
-        "cargo.toml" => return "cargo_toml",
-        "cargo.lock" => return "cargo_lock",
-        "blaze.lock" => return "blaze_lock",
-        "flake.nix" | "default.nix" | "shell.nix" => return "nix_dark",
-        "flake.lock"
-        | "package-lock.json"
-        | "yarn.lock"
-        | "bun.lock"
-        | "bun.lockb"
-        | "pnpm-lock.yaml"
-        | "uv.lock"
-        | "poetry.lock"
-        | "gemfile.lock"
-        | "go.sum" => return "lockFile_dark",
-        ".gitignore"
-        | ".gitattributes"
-        | ".gitmodules"
-        | ".gitkeep"
-        | ".ignore"
-        | ".dockerignore"
-        | ".npmignore"
-        | ".prettierignore" => return "gitignore",
-        ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".zshenv" | ".envrc" => {
-            return "shell_dark";
-        }
-        "dockerfile"
-        | "containerfile"
-        | "docker-compose.yml"
-        | "docker-compose.yaml"
-        | "compose.yml"
-        | "compose.yaml" => return "docker_dark",
-        ".editorconfig" => return "editorConfig_dark",
-        "makefile"
-        | "gnumakefile"
-        | "justfile"
-        | ".env"
-        | ".npmrc"
-        | ".clang-format"
-        | "rustfmt.toml"
-        | ".rustfmt.toml" => return "config_dark",
-        "gemfile" | "rakefile" => return "ruby_dark",
-        _ => {}
+    // Every comparison ignores ASCII case, in place: no lowercased copy of the name.
+    let base = base_raw;
+    if let Some(&(_, icon)) = FILE_NAME_ICONS.iter().find(|(n, _)| n.eq_ignore_ascii_case(base)) {
+        return icon;
     }
-    if ["license", "licence", "copying", "notice"]
-        .iter()
-        .any(|l| base.strip_prefix(l).is_some_and(|r| r.is_empty() || r.starts_with(['-', '.'])))
-    {
+    let has_prefix = |p: &str| base.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    let has_suffix = |s: &str| {
+        base.len() >= s.len() && base.get(base.len() - s.len()..).is_some_and(|t| t.eq_ignore_ascii_case(s))
+    };
+    if ["license", "licence", "copying", "notice"].iter().any(|l| {
+        has_prefix(l) && base.get(l.len()..).is_some_and(|r| r.is_empty() || r.starts_with(['-', '.']))
+    }) {
         return "text_dark";
     }
-    if base.starts_with("dockerfile.") || base.ends_with(".dockerfile") {
+    if has_prefix("dockerfile.") || has_suffix(".dockerfile") {
         return "docker_dark";
     }
     let ext = base.rsplit_once('.').map_or("", |(_, e)| e);
-    match ext {
-        "rs" => "rust_dark",
-        "ts" | "mts" | "cts" | "tsx" => "typeScript_dark",
-        "js" | "mjs" | "cjs" | "jsx" => "javaScript_dark",
-        "json" | "jsonc" | "json5" | "jsonl" | "ndjson" => "json_dark",
-        "toml" => "toml_dark",
-        "yaml" | "yml" => "yaml_dark",
-        "md" | "mdx" | "markdown" => "markdown_dark",
-        "nix" => "nix_dark",
-        "sh" | "bash" | "zsh" | "fish" | "nu" => "shell_dark",
-        "py" | "pyi" => "python_dark",
-        "go" => "go_dark",
-        "html" | "htm" => "html_dark",
-        "css" | "scss" | "sass" | "less" => "css_dark",
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "tiff" | "avif"
-        | "heic" => "image_dark",
-        "lock" => "lockFile_dark",
-        "c" => "c_dark",
-        "cc" | "cpp" | "cxx" | "c++" | "mm" => "cpp_dark",
-        "h" | "hh" | "hpp" | "hxx" => "h_dark",
-        "java" => "java_dark",
-        "kt" | "kts" => "kotlin_dark",
-        "rb" => "ruby_dark",
-        "swift" => "swiftLang_dark",
-        "sql" => "sql_dark",
-        "xml" | "plist" | "xhtml" => "xml_dark",
-        "csv" | "tsv" => "csv_dark",
-        "graphql" | "gql" => "graphql_dark",
-        "tf" | "tfvars" | "hcl" => "terraform_dark",
-        "zip" | "tar" | "gz" | "xz" | "zst" | "bz2" | "7z" | "rar" => "archive_dark",
-        "ttf" | "otf" | "woff" | "woff2" => "font_dark",
-        "wasm" | "bin" | "o" | "a" | "dylib" | "so" | "dll" | "exe" | "parquet" => "binaryData_dark",
-        "ini" | "cfg" | "conf" | "env" => "config_dark",
-        "bak" | "backup" | "orig" | "old" | "swp" | "swo" | "tmp" => "backup_dark",
-        _ if base_raw.ends_with('~') => "backup_dark",
-        _ => "text_dark",
+    if let Some(&(_, icon)) = EXTENSION_ICONS.iter().find(|(e, _)| e.eq_ignore_ascii_case(ext)) {
+        return icon;
     }
+    if base_raw.ends_with('~') { "backup_dark" } else { "text_dark" }
 }
+
+/// Whole file names (compared ignoring ASCII case) and their icons, read before extensions.
+const FILE_NAME_ICONS: &[(&str, &str)] = &[
+    (".git", "gitignore"),
+    ("cargo.toml", "cargo_toml"),
+    ("cargo.lock", "cargo_lock"),
+    ("blaze.lock", "blaze_lock"),
+    ("flake.nix", "nix_dark"),
+    ("default.nix", "nix_dark"),
+    ("shell.nix", "nix_dark"),
+    ("flake.lock", "lockFile_dark"),
+    ("package-lock.json", "lockFile_dark"),
+    ("yarn.lock", "lockFile_dark"),
+    ("bun.lock", "lockFile_dark"),
+    ("bun.lockb", "lockFile_dark"),
+    ("pnpm-lock.yaml", "lockFile_dark"),
+    ("uv.lock", "lockFile_dark"),
+    ("poetry.lock", "lockFile_dark"),
+    ("gemfile.lock", "lockFile_dark"),
+    ("go.sum", "lockFile_dark"),
+    (".gitignore", "gitignore"),
+    (".gitattributes", "gitignore"),
+    (".gitmodules", "gitignore"),
+    (".gitkeep", "gitignore"),
+    (".ignore", "gitignore"),
+    (".dockerignore", "gitignore"),
+    (".npmignore", "gitignore"),
+    (".prettierignore", "gitignore"),
+    (".bashrc", "shell_dark"),
+    (".zshrc", "shell_dark"),
+    (".profile", "shell_dark"),
+    (".bash_profile", "shell_dark"),
+    (".zprofile", "shell_dark"),
+    (".zshenv", "shell_dark"),
+    (".envrc", "shell_dark"),
+    ("dockerfile", "docker_dark"),
+    ("containerfile", "docker_dark"),
+    ("docker-compose.yml", "docker_dark"),
+    ("docker-compose.yaml", "docker_dark"),
+    ("compose.yml", "docker_dark"),
+    ("compose.yaml", "docker_dark"),
+    (".editorconfig", "editorConfig_dark"),
+    ("makefile", "config_dark"),
+    ("gnumakefile", "config_dark"),
+    ("justfile", "config_dark"),
+    (".env", "config_dark"),
+    (".npmrc", "config_dark"),
+    (".clang-format", "config_dark"),
+    ("rustfmt.toml", "config_dark"),
+    (".rustfmt.toml", "config_dark"),
+    ("gemfile", "ruby_dark"),
+    ("rakefile", "ruby_dark"),
+];
+
+/// File extensions (compared ignoring ASCII case) and their icons.
+const EXTENSION_ICONS: &[(&str, &str)] = &[
+    ("rs", "rust_dark"),
+    ("ts", "typeScript_dark"),
+    ("mts", "typeScript_dark"),
+    ("cts", "typeScript_dark"),
+    ("tsx", "typeScript_dark"),
+    ("js", "javaScript_dark"),
+    ("mjs", "javaScript_dark"),
+    ("cjs", "javaScript_dark"),
+    ("jsx", "javaScript_dark"),
+    ("json", "json_dark"),
+    ("jsonc", "json_dark"),
+    ("json5", "json_dark"),
+    ("jsonl", "json_dark"),
+    ("ndjson", "json_dark"),
+    ("toml", "toml_dark"),
+    ("yaml", "yaml_dark"),
+    ("yml", "yaml_dark"),
+    ("md", "markdown_dark"),
+    ("mdx", "markdown_dark"),
+    ("markdown", "markdown_dark"),
+    ("nix", "nix_dark"),
+    ("sh", "shell_dark"),
+    ("bash", "shell_dark"),
+    ("zsh", "shell_dark"),
+    ("fish", "shell_dark"),
+    ("nu", "shell_dark"),
+    ("py", "python_dark"),
+    ("pyi", "python_dark"),
+    ("go", "go_dark"),
+    ("html", "html_dark"),
+    ("htm", "html_dark"),
+    ("css", "css_dark"),
+    ("scss", "css_dark"),
+    ("sass", "css_dark"),
+    ("less", "css_dark"),
+    ("png", "image_dark"),
+    ("jpg", "image_dark"),
+    ("jpeg", "image_dark"),
+    ("gif", "image_dark"),
+    ("webp", "image_dark"),
+    ("svg", "image_dark"),
+    ("ico", "image_dark"),
+    ("bmp", "image_dark"),
+    ("tiff", "image_dark"),
+    ("avif", "image_dark"),
+    ("heic", "image_dark"),
+    ("lock", "lockFile_dark"),
+    ("c", "c_dark"),
+    ("cc", "cpp_dark"),
+    ("cpp", "cpp_dark"),
+    ("cxx", "cpp_dark"),
+    ("c++", "cpp_dark"),
+    ("mm", "cpp_dark"),
+    ("h", "h_dark"),
+    ("hh", "h_dark"),
+    ("hpp", "h_dark"),
+    ("hxx", "h_dark"),
+    ("java", "java_dark"),
+    ("kt", "kotlin_dark"),
+    ("kts", "kotlin_dark"),
+    ("rb", "ruby_dark"),
+    ("swift", "swiftLang_dark"),
+    ("sql", "sql_dark"),
+    ("xml", "xml_dark"),
+    ("plist", "xml_dark"),
+    ("xhtml", "xml_dark"),
+    ("csv", "csv_dark"),
+    ("tsv", "csv_dark"),
+    ("graphql", "graphql_dark"),
+    ("gql", "graphql_dark"),
+    ("tf", "terraform_dark"),
+    ("tfvars", "terraform_dark"),
+    ("hcl", "terraform_dark"),
+    ("zip", "archive_dark"),
+    ("tar", "archive_dark"),
+    ("gz", "archive_dark"),
+    ("xz", "archive_dark"),
+    ("zst", "archive_dark"),
+    ("bz2", "archive_dark"),
+    ("7z", "archive_dark"),
+    ("rar", "archive_dark"),
+    ("ttf", "font_dark"),
+    ("otf", "font_dark"),
+    ("woff", "font_dark"),
+    ("woff2", "font_dark"),
+    ("wasm", "binaryData_dark"),
+    ("bin", "binaryData_dark"),
+    ("o", "binaryData_dark"),
+    ("a", "binaryData_dark"),
+    ("dylib", "binaryData_dark"),
+    ("so", "binaryData_dark"),
+    ("dll", "binaryData_dark"),
+    ("exe", "binaryData_dark"),
+    ("parquet", "binaryData_dark"),
+    ("ini", "config_dark"),
+    ("cfg", "config_dark"),
+    ("conf", "config_dark"),
+    ("env", "config_dark"),
+    ("bak", "backup_dark"),
+    ("backup", "backup_dark"),
+    ("orig", "backup_dark"),
+    ("old", "backup_dark"),
+    ("swp", "backup_dark"),
+    ("swo", "backup_dark"),
+    ("tmp", "backup_dark"),
+];
 
 // =============================================================================
 // Pure-Rust SVG & Path Parser (identical subset to harness-native-render)
@@ -317,107 +481,145 @@ pub fn icon_name_for_file(path: &str, kind: Option<&str>) -> &'static str {
 
 const KAPPA: f64 = 0.552_284_749_830_793_4;
 
-pub fn parse_svg(svg: &str) -> Result<SvgArt, String> {
+/// Parse the SVG subset these icons are written in (`<svg viewBox>`, `<path>`, `<rect>`,
+/// `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, fills, strokes, opacities)
+/// into `alloc`. Other elements are skipped; a malformed one is an [`SvgError`] naming it.
+pub fn parse_svg<'s, 'a>(svg: &'s str, alloc: Alloc<'a>) -> Result<SvgArt<'a>, SvgError<'s>> {
     let mut view = None;
     let mut root_fill = Some([0.0, 0.0, 0.0, 1.0]);
-    let mut layers = Vec::new();
+    let mut layers = AVec::new_in(alloc);
     let mut rest = svg;
     while let Some(at) = rest.find('<') {
         rest = &rest[at..];
         if let Some((open, close)) =
             [("<!--", "-->"), ("<?", "?>"), ("</", ">")].into_iter().find(|(o, _)| rest.starts_with(o))
         {
-            let end = rest.find(close).ok_or_else(|| format!("unclosed {open}"))?;
+            let end = rest.find(close).ok_or(SvgError::Unclosed { open })?;
             rest = &rest[end + close.len()..];
             continue;
         }
-        let end = tag_end(rest).ok_or("unclosed tag")?;
+        let end = tag_end(rest).ok_or(SvgError::UnclosedTag)?;
         let (tag, after) = (&rest[1..end], &rest[end + 1..]);
         rest = after;
         let tag = tag.strip_suffix('/').unwrap_or(tag);
         let name_end = tag.find(|c: char| c.is_ascii_whitespace()).unwrap_or(tag.len());
-        let (name, attrs) = (&tag[..name_end], attributes(&tag[name_end..])?);
-        let attr = |k: &str| attrs.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
-        let num = |k: &str| -> Result<f64, String> {
-            attr(k).map_or(Ok(0.0), |v| {
-                v.trim()
-                    .parse::<f64>()
-                    .map_err(|_| format!("<{name}> {k}=\"{v}\" is not a number"))
-            })
+        let (name, attrs) = (&tag[..name_end], &tag[name_end..]);
+        // A tag's attributes are read where asked for: a walk of the tag's text, no list.
+        let attr = |k: &str| -> Result<Option<&'s str>, SvgError<'s>> {
+            for found in (Attributes { rest: attrs }) {
+                let (n, v) = found?;
+                if n == k {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
         };
+        let num = |k: &str| -> Result<f64, SvgError<'s>> {
+            match attr(k)? {
+                None => Ok(0.0),
+                Some(value) => value.trim().parse::<f64>().map_err(|_| SvgError::NotANumber {
+                    tag: name,
+                    attr: attr_name(attrs, k),
+                    value,
+                }),
+            }
+        };
+        // Every attribute is checked once, so a malformed one is refused even when no rule
+        // below asks for it.
+        for found in (Attributes { rest: attrs }) {
+            found?;
+        }
         if name == "title" {
-            let close = rest.find("</title>").ok_or("<title> not closed")?;
+            let close = rest.find("</title>").ok_or(SvgError::UnclosedTitle)?;
             rest = &rest[close + "</title>".len()..];
             continue;
         }
         if name == "svg" {
-            let v: Vec<f64> = attr("viewBox")
-                .ok_or("<svg> has no viewBox")?
+            let mut v = [0.0f64; 4];
+            let mut found = 0usize;
+            for token in attr("viewBox")?
+                .ok_or(SvgError::NoViewBox)?
                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
                 .filter(|t| !t.is_empty())
-                .map(|t| t.parse::<f64>().map_err(|_| format!("bad viewBox number {t:?}")))
-                .collect::<Result<_, _>>()?;
-            let [x, y, w, h] = v[..] else {
-                return Err(format!("viewBox has {} numbers", v.len()));
-            };
-            view = Some([x, y, w, h]);
-            if let Some(f) = attr("fill") {
+            {
+                let n = token.parse::<f64>().map_err(|_| SvgError::ViewBoxNumber { token })?;
+                if found == 4 {
+                    return Err(SvgError::ViewBoxCount { found: 5 });
+                }
+                v[found] = n;
+                found += 1;
+            }
+            if found != 4 {
+                return Err(SvgError::ViewBoxCount { found });
+            }
+            view = Some(v);
+            if let Some(f) = attr("fill")? {
                 root_fill = parse_color(f)?;
             }
             continue;
         }
-        let segs = match name {
-            "path" => parse_path_d(attr("d").ok_or("<path> missing d")?)?,
+        let mut segs = AVec::new_in(alloc);
+        match name {
+            "path" => parse_path_d(attr("d")?.ok_or(SvgError::PathWithoutD)?, &mut segs)?,
             "rect" => {
-                let rx = attr("rx").map(|_| num("rx")).transpose()?;
-                let ry = attr("ry").map(|_| num("ry")).transpose()?;
+                let rx = attr("rx")?.map(|_| num("rx")).transpose()?;
+                let ry = attr("ry")?.map(|_| num("ry")).transpose()?;
                 rect_segs(
-                    num("x")?,
-                    num("y")?,
-                    num("width")?,
-                    num("height")?,
-                    rx.or(ry).unwrap_or(0.0),
-                    ry.or(rx).unwrap_or(0.0),
-                )
+                    [num("x")?, num("y")?, num("width")?, num("height")?],
+                    [rx.or(ry).unwrap_or(0.0), ry.or(rx).unwrap_or(0.0)],
+                    &mut segs,
+                )?;
             }
-            "circle" => ellipse_segs(num("cx")?, num("cy")?, num("r")?, num("r")?),
-            "ellipse" => ellipse_segs(num("cx")?, num("cy")?, num("rx")?, num("ry")?),
-            "line" => vec![Seg::Move([num("x1")?, num("y1")?]), Seg::Line([num("x2")?, num("y2")?])],
+            "circle" => ellipse_segs([num("cx")?, num("cy")?], [num("r")?, num("r")?], &mut segs)?,
+            "ellipse" => ellipse_segs([num("cx")?, num("cy")?], [num("rx")?, num("ry")?], &mut segs)?,
+            "line" => {
+                push(&mut segs, Seg::Move([num("x1")?, num("y1")?]))?;
+                push(&mut segs, Seg::Line([num("x2")?, num("y2")?]))?;
+            }
             "polyline" | "polygon" => {
-                let n: Vec<f64> = attr("points")
+                let mut held: Option<f64> = None;
+                for token in attr("points")?
                     .unwrap_or("")
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
                     .filter(|t| !t.is_empty())
-                    .map(|t| t.parse::<f64>().map_err(|_| format!("bad point {t:?}")))
-                    .collect::<Result<_, _>>()?;
-                let mut segs: Vec<Seg> = n
-                    .chunks_exact(2)
-                    .enumerate()
-                    .map(|(i, p)| if i == 0 { Seg::Move([p[0], p[1]]) } else { Seg::Line([p[0], p[1]]) })
-                    .collect();
-                if name == "polygon" {
-                    segs.push(Seg::Close);
+                {
+                    let n = token.parse::<f64>().map_err(|_| SvgError::PointNumber { token })?;
+                    match held.take() {
+                        None => held = Some(n),
+                        Some(x) => {
+                            let p = [x, n];
+                            let seg = if segs.is_empty() { Seg::Move(p) } else { Seg::Line(p) };
+                            push(&mut segs, seg)?;
+                        }
+                    }
                 }
-                segs
+                if name == "polygon" {
+                    push(&mut segs, Seg::Close)?;
+                }
             }
             _ => continue,
-        };
-        let opacity = attr("opacity").map(|_| num("opacity")).transpose()?.unwrap_or(1.0);
-        let faded = |ink: Option<[f32; 4]>, k: &str| -> Result<Option<[f32; 4]>, String> {
-            let a = attr(k).map(|_| num(k)).transpose()?.unwrap_or(1.0) * opacity;
+        }
+        let opacity = attr("opacity")?.map(|_| num("opacity")).transpose()?.unwrap_or(1.0);
+        let faded = |ink: Option<[f32; 4]>, k: &str| -> Result<Option<[f32; 4]>, SvgError<'s>> {
+            let a = attr(k)?.map(|_| num(k)).transpose()?.unwrap_or(1.0) * opacity;
             Ok(ink.map(|c| [c[0], c[1], c[2], c[3] * a as f32]).filter(|c| c[3] > 0.0))
         };
-        let fill = match attr("fill") {
+        let fill = match attr("fill")? {
             Some(f) => parse_color(f)?,
             None => root_fill,
         };
-        let stroke = attr("stroke").map(parse_color).transpose()?.flatten();
-        let width = attr("stroke-width").map(|_| num("stroke-width")).transpose()?.unwrap_or(1.0);
-        let even_odd = matches!(attr("fill-rule"), Some("evenodd"));
+        let stroke = attr("stroke")?.map(parse_color).transpose()?.flatten();
+        let width = attr("stroke-width")?.map(|_| num("stroke-width")).transpose()?.unwrap_or(1.0);
+        let even_odd = matches!(attr("fill-rule")?, Some("evenodd"));
         let stroke = faded(stroke, "stroke-opacity")?.filter(|_| width > 0.0).map(|c| (c, width));
-        layers.push(Layer { segs, fill: faded(fill, "fill-opacity")?, even_odd, stroke });
+        push(&mut layers, Layer { segs, fill: faded(fill, "fill-opacity")?, even_odd, stroke })?;
     }
-    Ok(SvgArt { view: view.ok_or("no <svg>")?, layers })
+    Ok(SvgArt { view: view.ok_or(SvgError::NoSvg)?, layers })
+}
+
+/// The attribute name `k` as the tag's own text spells it (so an error borrows only the SVG).
+fn attr_name<'s>(attrs: &'s str, k: &str) -> &'s str {
+    Attributes { rest: attrs }.flatten().find(|(n, _)| *n == k).map_or("", |(n, _)| n)
 }
 
 fn tag_end(s: &str) -> Option<usize> {
@@ -433,30 +635,43 @@ fn tag_end(s: &str) -> Option<usize> {
     None
 }
 
-fn attributes(mut s: &str) -> Result<Vec<(&str, &str)>, String> {
-    let mut out = Vec::new();
-    loop {
-        s = s.trim_start();
+/// A tag's attributes in order, `name="value"` or `name='value'`, read from its text after
+/// the element name; the first malformed one ends the walk with its error.
+struct Attributes<'s> {
+    rest: &'s str,
+}
+
+impl<'s> Iterator for Attributes<'s> {
+    type Item = Result<(&'s str, &'s str), SvgError<'s>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let s = self.rest.trim_start();
         if s.is_empty() {
-            return Ok(out);
+            self.rest = s;
+            return None;
         }
-        let eq = s.find('=').ok_or_else(|| format!("attr {s:?} has no ="))?;
+        // Each error ends the walk: nothing after a malformed attribute is read as one.
+        self.rest = "";
+        let Some(eq) = s.find('=') else {
+            return Some(Err(SvgError::AttrWithoutEquals { rest: s }));
+        };
         let name = s[..eq].trim();
         let v = s[eq + 1..].trim_start();
-        let q = v.chars().next().filter(|c| matches!(c, '"' | '\'')).ok_or("unquoted attr")?;
-        let end = v[1..].find(q).ok_or("unclosed attr")?;
-        out.push((name, &v[1..1 + end]));
-        s = &v[end + 2..];
+        let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            return Some(Err(SvgError::AttrUnquoted { name }));
+        };
+        let Some(end) = v[1..].find(q) else {
+            return Some(Err(SvgError::AttrUnclosed { name }));
+        };
+        self.rest = &v[end + 2..];
+        Some(Ok((name, &v[1..1 + end])))
     }
 }
 
-fn parse_color(v: &str) -> Result<Option<[f32; 4]>, String> {
+fn parse_color<'s>(v: &'s str) -> Result<Option<[f32; 4]>, SvgError<'s>> {
     let v = v.trim();
-    let hex = |s: &str| {
-        u8::from_str_radix(s, 16)
-            .map(|b| f32::from(b) / 255.0)
-            .map_err(|_| format!("bad hex {v:?}"))
-    };
+    let byte = |s: &str| u8::from_str_radix(s, 16).map_err(|_| SvgError::BadHex { color: v });
+    let hex = |s: &str| byte(s).map(|b| f32::from(b) / 255.0);
     Ok(Some(match v {
         "none" | "transparent" => return Ok(None),
         "white" | "currentColor" | "currentcolor" => [1.0, 1.0, 1.0, 1.0],
@@ -467,22 +682,24 @@ fn parse_color(v: &str) -> Result<Option<[f32; 4]>, String> {
             }
             Some(h) if h.len() == 6 && h.is_ascii() => [hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?, 1.0],
             Some(h) if h.len() == 3 && h.is_ascii() => {
-                let d = |i: usize| hex(&h[i..=i].repeat(2));
+                // `#abc` is `#aabbcc`: one hex digit `d` is the byte `d * 17`.
+                let d = |i: usize| byte(&h[i..=i]).map(|one| f32::from(one * 17) / 255.0);
                 [d(0)?, d(1)?, d(2)?, 1.0]
             }
-            _ => return Err(format!("unsupported color {v:?}")),
+            _ => return Err(SvgError::UnsupportedColor { color: v }),
         },
     }))
 }
 
-fn rect_segs(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Seg> {
+fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut AVec<'_, Seg>) -> Result<(), SvgError<'static>> {
     let (rx, ry) = (rx.clamp(0.0, w * 0.5), ry.clamp(0.0, h * 0.5));
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let (r, b) = (x + w, y + h);
     if rx == 0.0 || ry == 0.0 {
-        return vec![Seg::Move([x, y]), Seg::Line([r, y]), Seg::Line([r, b]), Seg::Line([x, b]), Seg::Close];
+        let square = [Seg::Move([x, y]), Seg::Line([r, y]), Seg::Line([r, b]), Seg::Line([x, b]), Seg::Close];
+        return out.try_extend_from_slice(&square).map_err(SvgError::Alloc);
     }
-    vec![
+    let rounded = [
         Seg::Move([x + rx, y]),
         Seg::Line([r - rx, y]),
         Seg::Cubic([r - rx + kx, y], [r, y + ry - ky], [r, y + ry]),
@@ -493,19 +710,21 @@ fn rect_segs(x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) -> Vec<Seg> {
         Seg::Line([x, y + ry]),
         Seg::Cubic([x, y + ry - ky], [x + rx - kx, y], [x + rx, y]),
         Seg::Close,
-    ]
+    ];
+    out.try_extend_from_slice(&rounded).map_err(SvgError::Alloc)
 }
 
-fn ellipse_segs(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Seg> {
+fn ellipse_segs([cx, cy]: [f64; 2], [rx, ry]: [f64; 2], out: &mut AVec<'_, Seg>) -> Result<(), SvgError<'static>> {
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
-    vec![
+    let ellipse = [
         Seg::Move([cx + rx, cy]),
         Seg::Cubic([cx + rx, cy + ky], [cx + kx, cy + ry], [cx, cy + ry]),
         Seg::Cubic([cx - kx, cy + ry], [cx - rx, cy + ky], [cx - rx, cy]),
         Seg::Cubic([cx - rx, cy - ky], [cx - kx, cy - ry], [cx, cy - ry]),
         Seg::Cubic([cx + kx, cy - ry], [cx + rx, cy - ky], [cx + rx, cy]),
         Seg::Close,
-    ]
+    ];
+    out.try_extend_from_slice(&ellipse).map_err(SvgError::Alloc)
 }
 
 struct PathLex<'a> {
@@ -534,7 +753,7 @@ impl PathLex<'_> {
         self.s.get(self.i).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.'))
     }
 
-    fn number(&mut self) -> Result<f64, String> {
+    fn number(&mut self) -> Result<f64, SvgError<'static>> {
         self.skip();
         let start = self.i;
         let at = |i: usize| self.s.get(i).copied().unwrap_or(0);
@@ -560,35 +779,35 @@ impl PathLex<'_> {
         core::str::from_utf8(&self.s[start..i])
             .ok()
             .and_then(|t| t.parse().ok())
-            .ok_or_else(|| format!("bad path number at {start}"))
+            .ok_or(SvgError::PathNumber { at: start })
     }
 
-    fn flag(&mut self) -> Result<bool, String> {
+    fn flag(&mut self) -> Result<bool, SvgError<'static>> {
         self.skip();
         let c = self.s.get(self.i).copied();
         self.i += 1;
         match c {
             Some(b'0') => Ok(false),
             Some(b'1') => Ok(true),
-            _ => Err(format!("bad arc flag at {}", self.i - 1)),
+            _ => Err(SvgError::ArcFlag { at: self.i - 1 }),
         }
     }
 }
 
-fn parse_path_d(d: &str) -> Result<Vec<Seg>, String> {
+/// Path data `d` as absolute segments, pushed onto `out`.
+fn parse_path_d(d: &str, out: &mut AVec<'_, Seg>) -> Result<(), SvgError<'static>> {
     let mut lx = PathLex { s: d.as_bytes(), i: 0 };
-    let mut out = Vec::new();
     if d.trim().is_empty() {
-        return Ok(out);
+        return Ok(());
     }
     let (mut cur, mut start) = ([0.0f64; 2], [0.0f64; 2]);
     let mut last_c: Option<(u8, [f64; 2])> = None;
-    let mut cmd = lx.command().ok_or("path missing command")?;
+    let mut cmd = lx.command().ok_or(SvgError::PathWithoutCommand)?;
     loop {
         let rel = cmd.is_ascii_lowercase();
         let up = cmd.to_ascii_uppercase();
         let base = if rel { cur } else { [0.0, 0.0] };
-        let pt = |lx: &mut PathLex<'_>| -> Result<[f64; 2], String> {
+        let pt = |lx: &mut PathLex<'_>| -> Result<[f64; 2], SvgError<'static>> {
             Ok([base[0] + lx.number()?, base[1] + lx.number()?])
         };
         let reflect = |kind: u8| match last_c {
@@ -598,7 +817,7 @@ fn parse_path_d(d: &str) -> Result<Vec<Seg>, String> {
         match up {
             b'M' => {
                 let p = pt(&mut lx)?;
-                out.push(Seg::Move(p));
+                push(out, Seg::Move(p))?;
                 (cur, start) = (p, p);
                 last_c = None;
                 cmd = if rel { b'l' } else { b'L' };
@@ -608,34 +827,34 @@ fn parse_path_d(d: &str) -> Result<Vec<Seg>, String> {
             }
             b'L' => {
                 let p = pt(&mut lx)?;
-                out.push(Seg::Line(p));
+                push(out, Seg::Line(p))?;
                 cur = p;
                 last_c = None;
             }
             b'H' => {
                 let x = lx.number()? + if rel { cur[0] } else { 0.0 };
                 cur = [x, cur[1]];
-                out.push(Seg::Line(cur));
+                push(out, Seg::Line(cur))?;
                 last_c = None;
             }
             b'V' => {
                 let y = lx.number()? + if rel { cur[1] } else { 0.0 };
                 cur = [cur[0], y];
-                out.push(Seg::Line(cur));
+                push(out, Seg::Line(cur))?;
                 last_c = None;
             }
             b'C' | b'S' => {
                 let c1 = if up == b'C' { pt(&mut lx)? } else { reflect(b'C') };
                 let c2 = pt(&mut lx)?;
                 let p = pt(&mut lx)?;
-                out.push(Seg::Cubic(c1, c2, p));
+                push(out, Seg::Cubic(c1, c2, p))?;
                 cur = p;
                 last_c = Some((b'C', c2));
             }
             b'Q' | b'T' => {
                 let c = if up == b'Q' { pt(&mut lx)? } else { reflect(b'Q') };
                 let p = pt(&mut lx)?;
-                out.push(Seg::Quad(c, p));
+                push(out, Seg::Quad(c, p))?;
                 cur = p;
                 last_c = Some((b'Q', c));
             }
@@ -643,18 +862,16 @@ fn parse_path_d(d: &str) -> Result<Vec<Seg>, String> {
                 let (rx, ry, rot) = (lx.number()?, lx.number()?, lx.number()?);
                 let (large, sweep) = (lx.flag()?, lx.flag()?);
                 let p = pt(&mut lx)?;
-                for [c1, c2, e] in arc_cubics(cur, [rx, ry], rot, large, sweep, p) {
-                    out.push(Seg::Cubic(c1, c2, e));
-                }
+                arc_cubics(cur, [rx, ry], rot, [large, sweep], p, out)?;
                 cur = p;
                 last_c = None;
             }
             b'Z' => {
-                out.push(Seg::Close);
+                push(out, Seg::Close)?;
                 cur = start;
                 last_c = None;
             }
-            _ => return Err(format!("unknown path command {:?}", cmd as char)),
+            _ => return Err(SvgError::PathCommand { command: char::from(cmd) }),
         }
         if up != b'Z' && lx.more() {
             continue;
@@ -662,26 +879,28 @@ fn parse_path_d(d: &str) -> Result<Vec<Seg>, String> {
         match lx.command() {
             Some(c) => cmd = c,
             None if lx.i >= lx.s.len() => break,
-            None => return Err(format!("stray path byte at {}", lx.i)),
+            None => return Err(SvgError::PathStrayByte { at: lx.i }),
         }
     }
-    Ok(out)
+    Ok(())
 }
 
+/// The elliptical arc from `a` to `b` (SVG `A`: radii `r`, x-axis rotation, `[large, sweep]`
+/// flags) as cubic segments of at most a quarter turn each, pushed onto `out`.
 fn arc_cubics(
     a: [f64; 2],
     r: [f64; 2],
     rot_deg: f64,
-    large: bool,
-    sweep: bool,
+    [large, sweep]: [bool; 2],
     b: [f64; 2],
-) -> Vec<[[f64; 2]; 3]> {
+    out: &mut AVec<'_, Seg>,
+) -> Result<(), SvgError<'static>> {
     let (mut rx, mut ry) = (r[0].abs(), r[1].abs());
     if a == b {
-        return Vec::new();
+        return Ok(());
     }
     if rx == 0.0 || ry == 0.0 {
-        return vec![[a, b, b]];
+        return push(out, Seg::Cubic(a, b, b));
     }
     let (sn, cs) = rot_deg.to_radians().sin_cos();
     let (hx, hy) = ((a[0] - b[0]) * 0.5, (a[1] - b[1]) * 0.5);
@@ -720,20 +939,19 @@ fn arc_cubics(
         let (s, c) = t.sin_cos();
         [-rx * s * cs - ry * c * sn, -rx * s * sn + ry * c * cs]
     };
-    let mut out = Vec::with_capacity(n);
+    out.try_reserve(n).map_err(SvgError::Alloc)?;
     let mut p0 = a;
     for i in 0..n {
         let (ta, tb) = (t1 + step * i as f64, t1 + step * (i + 1) as f64);
         let p3 = if i + 1 == n { b } else { at(tb) };
         let (da, db) = (dir(ta), dir(tb));
-        out.push([
-            [p0[0] + k * da[0], p0[1] + k * da[1]],
-            [p3[0] - k * db[0], p3[1] - k * db[1]],
-            p3,
-        ]);
+        push(
+            out,
+            Seg::Cubic([p0[0] + k * da[0], p0[1] + k * da[1]], [p3[0] - k * db[0], p3[1] - k * db[1]], p3),
+        )?;
         p0 = p3;
     }
-    out
+    Ok(())
 }
 
 // =============================================================================
@@ -761,11 +979,14 @@ pub struct IconAtlas {
     row_h: usize,
     /// Newly rasterized `(slot, straight RGBA8 bytes)` waiting for Metal upload.
     pub pending: Vec<(IconSlot, Vec<u8>)>,
+    /// Where an icon's SVG is parsed while it is rasterized (the parse is dropped after).
+    alloc: Alloc<'static>,
 }
 
 #[cfg(target_os = "macos")]
 impl IconAtlas {
-    pub fn new(scale: f64) -> Self {
+    /// An empty atlas for a backing `scale`, parsing icons in `alloc` as they are first drawn.
+    pub fn new(scale: f64, alloc: Alloc<'static>) -> Self {
         let cell_px = (16.0 * scale.max(1.0)).round().clamp(16.0, 64.0) as usize;
         Self {
             cell_px,
@@ -776,7 +997,14 @@ impl IconAtlas {
             next_y: 0,
             row_h: 0,
             pending: Vec::new(),
+            alloc,
         }
+    }
+
+    /// Start over at a new backing `scale` (a display change or a zoom): every slot is
+    /// rasterized again when next drawn, in the same allocator.
+    pub fn rescale(&mut self, scale: f64) {
+        *self = IconAtlas::new(scale, self.alloc);
     }
 
     pub fn rasterize_quads(
@@ -886,7 +1114,9 @@ impl IconAtlas {
             return cached;
         }
         let rgba = match &sym.source {
-            crate::term_server::SymbolSourceSnapshot::Svg { markup, monochrome } => parse_svg(markup)
+            // A symbol's SVG that does not parse draws nothing here; it is refused, with its
+            // `SvgError`, where the Terminal API registers it (term_server, not yet: listed).
+            crate::term_server::SymbolSourceSnapshot::Svg { markup, monochrome } => parse_svg(markup, self.alloc)
                 .ok()
                 .and_then(|art| rasterize_svg_art_rgba(&art, w_px, h_px, *monochrome)),
             crate::term_server::SymbolSourceSnapshot::FontGlyph {
@@ -966,9 +1196,14 @@ impl IconAtlas {
     }
 
     fn rasterize(&mut self, name: &'static str) -> Option<IconSlot> {
-        let art = get_svg(name)?;
+        let art = match parse_vendored_svg(name, self.alloc)? {
+            Ok(art) => art,
+            // The binary's own icons: `vendored_svg_icons_parse_and_grid_toggles_to_table`
+            // parses every one, so this is a bug in the vendored data and fails the frame.
+            Err(e) => panic!("vendored SVG icon `{name}` failed to parse: {}", blaze_text::Shown(e)),
+        };
         let sz = self.cell_px;
-        let buf = rasterize_svg_art_rgba(art, sz, sz, false)?;
+        let buf = rasterize_svg_art_rgba(&art, sz, sz, false)?;
         let slot = self.alloc_rect(sz, sz)?;
         self.pending.push((slot, buf));
         Some(slot)
@@ -980,7 +1215,7 @@ impl IconAtlas {
 /// preserving layer alpha so Metal's `GlyphInst.color` tints it on the GPU.
 #[cfg(target_os = "macos")]
 fn rasterize_svg_art_rgba(
-    art: &SvgArt,
+    art: &SvgArt<'_>,
     w_px: usize,
     h_px: usize,
     monochrome: bool,
@@ -1093,4 +1328,66 @@ fn rasterize_svg_art_rgba(
 #[cfg(target_os = "macos")]
 fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> Option<Vec<u8>> {
     crate::image_atlas::rasterize_coretext_rgba(text, w_px, h_px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(svg: &str) -> SvgError<'_> {
+        match parse_svg(svg, blaze_own::testing::heap().alloc()) {
+            Ok(_) => panic!("parsed, wanted a refusal: {svg}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn each_malformed_piece_is_named() {
+        assert!(refused("<svg>") == SvgError::NoViewBox);
+        assert!(refused(r#"<svg viewBox="0 0 16">"#) == SvgError::ViewBoxCount { found: 3 });
+        assert!(refused(r#"<svg viewBox="0 0 16 16 1">"#) == SvgError::ViewBoxCount { found: 5 });
+        assert!(refused(r#"<svg viewBox="0 0 x 16">"#) == SvgError::ViewBoxNumber { token: "x" });
+        assert!(refused(r#"<svg viewBox="0 0 16 16"><path/>"#) == SvgError::PathWithoutD);
+        assert!(refused(r#"<svg viewBox="0 0 16 16"><path d="M1 1 X2"/>"#) == SvgError::PathCommand { command: 'X' });
+        assert!(
+            refused(r#"<svg viewBox="0 0 16 16"><rect width="w"/>"#)
+                == SvgError::NotANumber { tag: "rect", attr: "width", value: "w" }
+        );
+        assert!(refused(r#"<svg viewBox="0 0 16 16" fill="#12">"#) == SvgError::UnsupportedColor { color: "#12" });
+        assert!(refused(r#"<svg viewBox="0 0 16 16"><rect x=1/>"#) == SvgError::AttrUnquoted { name: "x" });
+        assert!(refused("<!-- open") == SvgError::Unclosed { open: "<!--" });
+        assert!(refused(r#"<svg viewBox="0 0 16 16"><path"#) == SvgError::UnclosedTag);
+        assert!(refused("") == SvgError::NoSvg);
+    }
+
+    #[test]
+    fn short_hex_is_the_doubled_long_form_and_names_ignore_case() {
+        assert!(parse_color("#abc") == parse_color("#aabbcc"));
+        assert!(parse_color("#ABC") == parse_color("#aabbcc"));
+        assert_eq!(icon_name_for_file("CARGO.TOML", Some("file")), "cargo_toml");
+        assert_eq!(icon_name_for_file("Main.RS", Some("file")), "rust_dark");
+        assert_eq!(icon_name_for_file("LICENSE-MIT", Some("file")), "text_dark");
+        assert_eq!(icon_name_for_file("Dockerfile.dev", Some("file")), "docker_dark");
+        assert_eq!(icon_name_for_file("notes~", Some("file")), "backup_dark");
+        assert_eq!(icon_name_for_file("README", Some("file")), "text_dark");
+    }
+
+    #[test]
+    fn arcs_and_shapes_become_segments() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let svg = r#"<svg viewBox="0 0 16 16"><path d="M2 8 A6 6 0 1 1 14 8 Z"/><circle cx="8" cy="8" r="2"/></svg>"#;
+        let art = match parse_svg(svg, alloc) {
+            Ok(art) => art,
+            Err(e) => panic!("{}", blaze_text::Shown(e)),
+        };
+        assert_eq!(art.layers.len(), 2);
+        // A half turn is two or three cubics (rounding at the quarter-turn split) between the
+        // move and the close.
+        let arc = &art.layers[0].segs;
+        assert!(arc.len() == 4 || arc.len() == 5, "{} segments", arc.len());
+        assert!(arc[0] == Seg::Move([2.0, 8.0]));
+        assert!(arc[arc.len() - 1] == Seg::Close);
+        assert!(arc[1..arc.len() - 1].iter().all(|s| matches!(s, Seg::Cubic(..))));
+        assert_eq!(art.layers[1].segs.len(), 6);
+    }
 }

@@ -2767,7 +2767,7 @@ mod macos_app {
                 if (new_scale - *scale).abs() > f64::EPSILON {
                     *scale = new_scale;
                     *fonts = Fonts::new(font_points, *scale);
-                    *icon_atlas = IconAtlas::new(*scale * (font_points / FONT_POINTS));
+                    icon_atlas.rescale(*scale * (font_points / FONT_POINTS));
                     image_atlas.set_scale(*scale);
                 }
                 *size = new_size;
@@ -2983,7 +2983,8 @@ mod macos_app {
         let mut scale = window.backingScaleFactor().max(1.0);
         let mut font_points: f64 = FONT_POINTS;
         let mut fonts = Fonts::new(font_points, scale);
-        let mut icon_atlas = IconAtlas::new(scale);
+        // The heap grant's allocator once `main` takes `heap: Heap` (listed); ambient until then.
+        let mut icon_atlas = IconAtlas::new(scale, Alloc::global());
         let mut image_atlas = ImageAtlas::new(scale);
         let mut size = view.bounds().size;
         layer.setContentsScale(scale);
@@ -6850,7 +6851,7 @@ mod macos_app {
                 if (new_scale - scale).abs() > f64::EPSILON || zoom_changed {
                     scale = new_scale;
                     fonts = Fonts::new(font_points, scale);
-                    icon_atlas = IconAtlas::new(scale * (font_points / FONT_POINTS));
+                    icon_atlas.rescale(scale * (font_points / FONT_POINTS));
                     image_atlas.set_scale(scale);
                     layer.setContentsScale(scale);
                     zoom_changed = false;

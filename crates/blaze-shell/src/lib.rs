@@ -418,12 +418,17 @@ mod tests {
     #[test]
     fn vendored_svg_icons_parse_and_grid_toggles_to_table() {
         use blaze_sh::ColDisplay;
-        use crate::svg_icons::{SVG_SOURCES, get_svg, icon_name_for_file};
+        use crate::svg_icons::{SVG_SOURCES, icon_name_for_file, parse_vendored_svg};
 
         // Every embedded macOS folder + IntelliJ New UI dark SVG must parse into non-empty geometry.
         assert!(SVG_SOURCES.len() >= 35);
+        let svg_alloc = blaze_own::testing::heap().alloc();
         for &(name, _) in SVG_SOURCES {
-            let art = get_svg(name).unwrap_or_else(|| panic!("missing parsed svg `{name}`"));
+            let art = match parse_vendored_svg(name, svg_alloc) {
+                Some(Ok(art)) => art,
+                Some(Err(e)) => panic!("vendored svg `{name}` does not parse: {}", blaze_text::Shown(e)),
+                None => panic!("missing vendored svg `{name}`"),
+            };
             assert!(art.view[2] > 0.0 && art.view[3] > 0.0, "empty viewBox for `{name}`");
             assert!(!art.layers.is_empty(), "no vector layers parsed for `{name}`");
         }
