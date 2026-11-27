@@ -417,7 +417,7 @@ impl fmt::Debug for Many {
 }
 "#;
 
-const B_LIB: &str = r#"mod text;
+const B_LIB: &str = r##"mod text;
 
 use core::fmt;
 
@@ -436,10 +436,10 @@ impl fmt::Display for Tag {
         f.pad(self.0)
     }
 }
-"#;
+"##;
 
 /// C's one file: B's `Id` alone.
-const C_LIB: &str = r#"mod text;
+const C_LIB: &str = r##"mod text;
 
 use core::fmt;
 
@@ -450,9 +450,9 @@ impl fmt::Display for Id {
         write!(f, "#{}", self.0)
     }
 }
-"#;
+"##;
 
-const B_LIB_DISPLAY: &str = r#"mod text;
+const B_LIB_DISPLAY: &str = r##"mod text;
 
 use blaze_text::{Put, Show, Shown, Writes as _};
 use core::fmt;
@@ -486,7 +486,7 @@ impl fmt::Display for Tag {
         fmt::Display::fmt(&Shown(self), f)
     }
 }
-"#;
+"##;
 
 const B_TEXT: &str = r#"use blaze_own::Alloc;
 use blaze_text::Put;
