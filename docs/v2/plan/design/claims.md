@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: A promise in a doc comment is derived by the compiler, checked by an attribute, or points at what proves it; never only asserted. The one written form (`# Guarantees` / `# Invariants` items ending in `Evidence:` or `Unverified:`), the six lints that would enforce it (declared in blaze-lint-defs, not built), and the ledger in scripts/src/bin/invariants.rs (built) that lists every claim with its evidence and level and that the gate holds.
+summary: A promise in a doc comment is derived by the compiler, checked by an attribute, or points at what proves it; never only asserted. The one written form (`# Guarantees` / `# Invariants` items ending in `Evidence:` or `Unverified:`), the six lints that would enforce it (not built, and their names declared nowhere since blaze-lint-defs, which nothing read, was deleted on 2026-11-27), and the ledger in scripts/src/bin/invariants.rs (built) that lists every claim with its evidence and level and that the gate holds.
 date: 2026-11-13
 ---
 # Claims
@@ -36,9 +36,10 @@ and a doc the facts refute, are findings.
   cannot drift from the evidence.
 - `# Safety` stays the caller's obligation (a precondition; its checked home is `requires`).
 
-## The lints (declared in crates/blaze-lint-defs/src/lints.rs, not built)
+## The lints (not built)
 
-The six names are registered at `allow`; no checker implements them yet.
+The six names were registered at `allow` in blaze-lint-defs, deleted on 2026-11-27 with nothing
+reading it; no crate declares them now and no checker implements them.
 
 | lint | blaze's level | fix |
 | --- | --- | --- |

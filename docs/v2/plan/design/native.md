@@ -139,6 +139,9 @@ machine already made in the machine's own store.
 
 ### 3. The loader (not built)
 
+A first `blaze-native-load` with the two calls below was deleted as unreached
+([parked.md](../parked.md)); nothing in the tree loads an image in place now.
+
 The image is laid by `blaze_native::layout::lay` as today. Then, instead of writing a dylib
 and calling `dlopen`:
 

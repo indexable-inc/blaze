@@ -91,7 +91,6 @@ a file under `crates/` that names SipHash, `DefaultHasher`, `RandomState`, `FxHa
 | `crates/blaze-lint/src/dup.rs` | FNV-1a, 64 bits | probe | duplicate-code lint rolling token hash (`token_kind_code`); token windows compared after |
 | `crates/blaze-lint/src/sequences.rs` | `RandomState`, `DefaultHasher` | names | lint word list banning non-deterministic hashers |
 | `crates/blaze-lint/src/variants.rs` | FNV-1a, 64 bits | probe | in-memory module path hash for the variant-count lint |
-| `crates/blaze-memo/src/lib.rs` | FNV-1a, 64 bits | probe | compile-time `Kind` hash for in-memory memo lookup |
 | `crates/blaze-scope/examples/pipeline.rs` | `DefaultHasher` | unaudited | example measurement driver, not the compiler |
 | `crates/blaze-shell/src/sysmon_driver.rs` | FNV-1a, 64 bits | unaudited | macOS shell app `.app` icon filename hash, not the compiler |
 | `crates/blaze-solve/src/facts.rs` | FNV-1a, 64 bits | probe | in-memory lang-item answer digest (`lang_digest`) inside the trait solver |

@@ -119,8 +119,8 @@ Each P1 that is S-size is taken with the P0 in its file.
 ## Lints, before types where a lint exists (rule 73)
 
 `blaze::held_across_wait`, `blaze::thread_local_in_waiting_fn` and `blaze::lock_across_wait`
-exist and are set to `Allow` (blaze-lint-defs lints.rs:58, :212, :319): they are turned on,
-their findings fixed. New lints with fixes: an error variant used as "cannot happen" (`Unseen`,
+are to be built and turned on (their names were registered at `Allow` in blaze-lint-defs, deleted
+on 2026-11-27), their findings fixed. New lints with fixes: an error variant used as "cannot happen" (`Unseen`,
 35 sites in blaze-cli) outside its documented arm; `.expect("checked ..")` on bytes a proof type
 exists for; a `pub` field on a type this document lists.
 

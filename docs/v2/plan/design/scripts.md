@@ -71,9 +71,8 @@ time, N jobs at once (`concurrent`, 13), and the table and report printer (`repo
   editors and cargo read it (rule useful-not-parity: no syntax of blaze's own); blaze's gates
   are the `[package.metadata.blaze]` keys a `Cargo.toml` already takes. What the tree has: the
   lexer and parser accept the shebang and the front matter (`crates/parser/src/frontmatter.rs`,
-  cargo's parser copied; the `frontmatter` feature gate is diagnosed), and the command line
-  finds an embedded manifest (`crates/blaze-cargo/src/cli/place.rs`) but only under `-Zscript`,
-  after which `crates/blaze-manifest/src/manifest.rs` refuses it ("requires `-Zscript`"):
+  cargo's parser copied; the `frontmatter` feature gate is diagnosed), and
+  `crates/blaze-manifest/src/manifest.rs` refuses an embedded manifest ("requires `-Zscript`"):
   there is no manifest synthesis and no `blaze run file.rs`. To build: the manifest from the
   front matter with cargo's defaults (name from the file, one `bin` at the file, no build
   script, no auto targets, a workspace of its own), on by default with no flag; the script's
@@ -221,10 +220,10 @@ the row says otherwise. `state`: `written` (the Rust is in the tree, not yet com
 | lean_gate | written | `... lean_gate.py '{"command": "write"}'` | `R lean_gate -- '{"command": "write"}'` | `git status --short` empty after each on a clean tree; with a theorem's `says` changed, proofs.md the same bytes from both |
 | lean_gate | written | `... lean_gate.py '{"command": "check", "out": "/tmp/lg-py.json"}'` (needs the pinned Lean under `~/.elan`) | `R lean_gate -- <the same>` with `/tmp/lg-rs.json` | the same `lake` commands in the same directories (the lines `lean_gate.py: \`<args>\` in <dir>: exit <n>, <s> s` but their seconds), the same table, final line and status; the out files the same bytes. `{"command": "check", "lake": "lake"}`: `mir_semantics.py: \`lake\` is \`lake\`: ...`, status 1, from both |
 | nostd | written | `uv run --frozen python harness/v2/nostd.py selftest` | `R nostd -- selftest` | output (`nostd.py selftest: ok`), status 0 |
-| nostd | written | `... nostd.py '{"command": "check"}'`, `"progress"`, `"list"`, and `"list"` with `"root": "."` | `R nostd -- <the same>` | output and status on a clean tree. Then with ban lists of the wrong shape (`banned` missing, `sys` a string) and one listing a path twice and a path that names nothing (`check`, `progress`); then planted together, a crate `crates/blaze-core-x` (after `blaze-core` by parts, before it by text) with a `std::{fs, time::Instant, net}` group, a CRLF file with a byte that is not UTF-8, a test module, a `tests/` file, `extern crate std` with `libc::`, and `extern crate std` under its `target/`: the same lines and status for `check`, `progress`, `list`. `{}`, `{"command": "lst"}`, `"bans": 3`, an unknown field, `[]`, no argument, two arguments: the same lines, status 1. A ban list that is not there: status 1 from both, the Python's a traceback |
+| nostd | written | `... nostd.py '{"command": "check"}'`, `"progress"`, `"list"`, and `"list"` with `"root": "."` | `R nostd -- <the same>` | output and status on a clean tree. Then with ban lists of the wrong shape (`banned` missing, `sys` a string) and one listing a path twice and a path that names nothing (`check`, `progress`); then planted together, a crate named blaze-core-x (after `blaze-core` by parts, before it by text) with a `std::{fs, time::Instant, net}` group, a CRLF file with a byte that is not UTF-8, a test module, a `tests/` file, `extern crate std` with `libc::`, and `extern crate std` under its `target/`: the same lines and status for `check`, `progress`, `list`. `{}`, `{"command": "lst"}`, `"bans": 3`, an unknown field, `[]`, no argument, two arguments: the same lines, status 1. A ban list that is not there: status 1 from both, the Python's a traceback |
 
 Switched (the Python deleted, its callers on the Rust): docs, invariants, changed,
-gate_changes, domains, rustcsites.
+gate_changes, domains, rustcsites, lean_gate, nostd.
 
 Known differences, on purpose: the words of a JSON syntax error are serde_json's, and a TOML
 syntax error is in blaze-script's words. `nostd` ends with a line where the Python raised on a

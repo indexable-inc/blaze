@@ -36,7 +36,7 @@ pads — resolves teardown against the live lexical environment before falling b
 error:
 
 1. **Uniqueness search.** At a drop of a live `#[blaze::linear]` place of type `T: DropWith<C>`,
-   the front end (`hir-ty-linear` + MIR drop elaboration) searches all live, initialized, unborrowed
+   the front end (the linear check + MIR drop elaboration) searches all live, initialized, unborrowed
    bindings in enclosing lexical scopes for a binding that can produce `C` (either by copy/reborrow
    `&*b` when `C = &X`, or by exclusive reborrow `&uniq *b` when `C = &uniq X`).
 2. **Exact match succeeds.** If **exactly one** candidate binding matches `C`, the compiler

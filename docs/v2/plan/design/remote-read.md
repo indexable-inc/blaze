@@ -164,7 +164,7 @@ secret key must be constant-time and resist side channels, which verification ne
 signer of our own would add that risk for no speed the edit loop sees. So `Signer` (a builder's
 or an anchor's seed), the encoders of signed objects, pushing and `read::publish` use `ring`
 0.17, and blaze-remote links it only under its `sign` feature (`bucket` turns it on, as SigV4's
-SHA-256 and HMAC are `ring`'s until they move to `crates/blaze-sha2`). The `blaze` binary takes
+SHA-256 and HMAC are `ring`'s until they move to `crates/blaze-sha256`). The `blaze` binary takes
 blaze-remote without default features, so it verifies with blaze-ed25519 and links no `ring`.
 
 ## Proof
@@ -414,9 +414,7 @@ must be refused). Then blaze-http's `tls.rs` and `Session` are deleted with its 
    simulation runs sockets (blaze-core/src/sim.rs:2966 `Listen`, :2995 `Connect`).
 2. blaze-h1 is the one HTTP/1.1 core, sans-IO, `no_std`: `write_request`, `Response` fed in
    pieces under `Limits`, `Response::ranged` (the `Content-Range` check), `Follow`/`Redirects`.
-3. Its drivers over bstd `Net`: blaze-h1-net `Client::send` (one request a connection, ranges
-   checked, redirects by policy, `Tls` seam with `NoTls`; no caller before this leg) and bstd
-   `requests::Http::over` (blaze-std/src/requests.rs:306, behind bstd's `net` feature; one
+3. Its driver over bstd `Net`: bstd `requests::Http::over` (blaze-std/src/requests.rs:306, behind bstd's `net` feature; one
    request a connection, no redirects, no ranges, `https` refused).
 4. blaze-http `Client` (client.rs) is a second machine ABOVE blaze-h1 (client.rs:42, :61 use
    `blaze_h1::Response`, `write_request`): pool, keep-alive, redirects, gzip, proxies, rustls
@@ -432,48 +430,8 @@ must be refused). Then blaze-http's `tls.rs` and `Session` are deleted with its 
    not in the binary, not live from the command. The read path's `Origin` had one live form,
    the folder (blaze-cli store.rs `FolderOrigin`).
 
-**The duplicate (for the coordinator; nothing deleted).** One parser already (blaze-h1); the
-duplication is three drivers of it: blaze-h1-net (newest, 2026-11-15; on `Net`; checks ranges;
-TLS a seam, none written), bstd `Http::over` (on `Net`; a capability with sim/handler
-providers; no ranges/redirects), blaze-http `Client`+`driver` (oldest, 2026-11-04; has pool,
-gzip, proxies, rustls TLS, a byte-level test suite; no range check; own thread off bstd).
-Proposed one home: blaze-http's `Client` machine (it has what a real fetch needs: TLS, pool,
-redirects) gains the `ranged` check and is run by ONE driver on bstd `Net` (the `Http::over`
-provider), its `Handle::spawn` thread and blaze-h1-net deleted; until then the origin rides
-blaze-h1-net, the only driver on `Net` with ranges.
-
-**Built here: the origin over HTTP is an adapter.** blaze-cli store.rs `HttpOrigin` implements
-`Origin` with blaze-h1-net `Client::send`: a ranged GET of `<base>/<digest-hex name>` per ask,
-`Limits.most_body` the ask's length, redirects `most: 0` (a 3xx is `RedirectsOver`), the
-ask's deadline as `cx.until`, `Net::connect_only(origin)`; `--origin http://host:port/prefix`
-(`https://` refused by name: blaze-h1-net has `NoTls` only). main.rs passes `io.net()`.
-
-**Handing on (third runner, ~11:00).** Written, compiles (`lanecheck blaze-h1-net`: "check ok
-(all targets)"): the adapter above; blaze-h1-net's planted bug (`plant.rs`, the `ranged` call
-skipped) and its simulation `tests.rs` (eight servers: honest in tape-drawn pieces, stalls,
-closes early, wrong range, wrong length, longer than promised, redirect, 404, each refused by
-the name its oracle says). NOT PASSING: "0 passed, 2 failed": in `Io::sim` a `may_overlap`
-server task does not run while the main lane blocks (its accept never completes; listening
-inside the task gives the client "nothing listens there"). `Client::send` is one blocking call,
-so the test needs either the sim's tasks to interleave (ask the effect-layer owner how bstd's
-sim runs a task beside a blocked lane) or `send` split into begin/finish as bstd
-`Http::over`'s `Exchange` is (its test, blaze-std/src/tests/requests.rs, interleaves by hand).
-Same blocker for `crates/blaze-cli/src/store_http_tests.rs` (folder vs HTTP byte-equality and
-the lying server), written and NOT wired: its `mod` line was taken out of store.rs to keep
-blaze-cli's suite green; put back `#[cfg(test)] #[path = "store_http_tests.rs"] mod
-http_tests;` once the server can run. blaze-cli's check: blaze-typeck (another lane) was red
-under it; on the green mix: "mixcheck blaze-cli: check ok (all targets) at 10:53; tree
-1d76b82d5a". Not done: step 4 (measure: exp2.sh e3/e4, then
-the HTTP origin cold run) and the TLS proposal; for TLS the facts: blaze-http's `Client` speaks
-rustls sans-IO with roots from `blaze_core::trust::system`; blaze-h1-net has the `Tls` seam
-only; bstd `Net::roots` gives `blaze_core::trust::Roots`. Moving blaze-fetch: replace blaze-cli
-fetch.rs:418-571 (`Handle::spawn`, `mailbox::block_on`) with the one driver on `Net` once the
-coordinator picks the home above.
-
-**Stage one of D63 built (fourth runner, 2026-11-16; supersedes the two paragraphs above where
-they differ).** The home is bstd's `Http` (D63), and blaze-h1-net is DELETED (its folder
-`crates/blaze-h1-net/` with Cargo.toml, src/{lib,client,plant,tests,tls}.rs, and its
-`[workspace.dependencies]` line). bstd `requests.rs` gained, all by blaze-h1's functions:
+**Stage one of D63 built (2026-11-16).** The home is bstd's `Http` (D63); blaze-h1-net, a
+third driver of blaze-h1, was deleted. bstd `requests.rs` gained, all by blaze-h1's functions:
 `Request::range` (sent as `Range`; the answer must be a 206 of exactly it, `Response::ranged`,
 checked as the head ends, also before a head the body bound refuses); the body held to
 `Wire::body_most` or the range's length, whichever is less, by `Limits` before a byte past it;
@@ -715,7 +673,7 @@ names and scopes across its rebuilds) and across builders of one commit; the flo
 | 9 | per-record last use | none (this doc, "Shared across worktrees": owed) | `used` log |
 | 10 | collection by producer, use and cap | compact.rs `compaction` (pack count, duplicate share); store.rs `merge` drops only duplicates | collector, helper, DST |
 | 11 | records equal across hosts, checked | not found by search | CI comparison of public records |
-| 12 | code ids on the new layer (world b) | the new layer has an item's code id (blaze-facts `Fact::CodeId`); `fn_info(f).code_id` in code is comptime phase 2, behind `#![feature(blaze_comptime)]`, not complete (blaze-lint-defs ready.rs) | `fn_info` finished |
+| 12 | code ids on the new layer (world b) | the new layer has an item's code id in blaze-facts (`Fact::CodeId`), a crate no other crate or command calls; `fn_info(f).code_id` in code is comptime phase 2, behind `#![feature(blaze_comptime)]`, not complete | `fn_info` finished |
 
 ### 6. Pieces (one writer each, none compiles)
 

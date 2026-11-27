@@ -183,8 +183,9 @@ finished.
   form and is not switched on. With D157's "written as tasks merge" it is the only stored form.
 - **Leaks.** 122 leaks in blaze-cli to get `'static`; with results as records a phase arena's
   `keep(T) -> &'phase T` replaces them, and a lint bans `leak` outside blaze-mem.
-- Dead and going: blaze-vfs, blaze-gc, blaze-storemodel, blaze-llvm, blaze-native-load, the
-  pack store, about 250,000 lines off the live path in all.
+- Dead: blaze-vfs, blaze-gc, blaze-storemodel, blaze-llvm and blaze-native-load are deleted
+  ([parked.md](../parked.md)); the pack store goes with them, about 250,000 lines off the live
+  path in all.
 
 ## The second audit (2026-11-20): six classes, six mechanisms
 
@@ -510,8 +511,7 @@ nothing to remember.
   vendored cryptography and QUIC (rustls, ring, quinn-proto with bytes), which stay behind thin
   drivers and are not edited: an own TLS is a security decision of its own, not a cleanup.
   serde, serde_json, url, imbl, sonic-rs, tracing, stacker and rustc-stable-hash go, each
-  replaced by the tree's own crate; `blaze-serde` and `blaze-serde-derive` go with their last
-  user; libc calls move behind blaze-sys; objc2 moves out of bstd into the application crate
+  replaced by the tree's own crate (blaze-serde and blaze-serde-derive are already deleted); libc calls move behind blaze-sys; objc2 moves out of bstd into the application crate
   that needs it.
 - CODE NOTHING REACHED CALLS: what is plainly dead is deleted (stdx, `Screen`, the legacy
   `Report`, blaze-protocol's `follow.rs` and its serde CBOR, `HashCons`, blaze-launch-rt's
@@ -757,8 +757,8 @@ our crates, and each brings a closure:
 | ring | blaze-remote | 45 | the remote is built, off unless chosen; `ring` stays under its `sign` feature and leaves the `blaze` binary |
 | stacker | stdx | 37 | stdx is deleted (D172); deep recursion is a frame with a stated bound |
 | url, serde_json, imbl, rustc-stable-hash | blaze-manifest, blaze-resolve, blaze-source | 36, 15, 10, 1 | the cargo layer is parked (D172); manifests are read by blaze-toml and typed paths |
-| windows-sys | blaze-core, blaze-mem, blaze-check (blaze-graph named it unused) | 10 | blaze-sys declares the Windows imports itself (`windows/`, `raw-dylib`, no import library), the seam that keeps Windows's place while it is out of scope (sys.md "Windows") |
-| serde | nine crates | 7 | records are blaze-format and CBOR; the derives go with blaze-serde |
+| windows-sys | blaze-core, blaze-mem, blaze-check | 10 | blaze-sys declares the Windows imports itself (`windows/`, `raw-dylib`, no import library), the seam that keeps Windows's place while it is out of scope (sys.md "Windows") |
+| serde | nine crates | 7 | records are blaze-format and CBOR; the derives go with it |
 | libc | nine crates | 1 | blaze-sys is the one home of kernel calls (D170) |
 | tracing | blaze-proc-macro | 4 | spans are bstd's (D178) |
 

@@ -22,7 +22,7 @@ Built on the new layer:
 - The attribute is a known tool attribute (crates/blaze-surface/src/tool_attrs.rs).
 - The derives treat a bits struct as `packed`, so they copy fields out
   (crates/blaze-expand/src/adt.rs).
-- The lint `blaze::packable` suggests the attribute (crates/blaze-lint-defs/src/lints.rs).
+- The lint `blaze::packable` is not built (its name was in blaze-lint-defs, deleted on 2026-11-27).
 - The fixture crates/blaze-real/extensions/b_bits.rs (expects accept, size 1).
 
 Not built:

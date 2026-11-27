@@ -188,7 +188,7 @@ no kind counts for purity); mutating memory it owns or was given `&mut`, `Cell`,
 `RefCell` and atomics on that memory included; formatting, hashing with a fixed seed and sorting;
 foreign functions known to be deterministic (the allocator shims, `memcpy memmove memset memcmp
 bcmp strlen`, libm, LLVM intrinsics other than the machine-state ones); trusted functions
-(`blaze_graph::par`'s ordered combinators are meant to carry `trusted = "results come back in item
+(bstd `par`'s ordered combinators are meant to carry `trusted = "results come back in item
 order"`; the closure given them is walked).
 
 **Refused**, each with its rule:
@@ -234,7 +234,7 @@ code key (rule 21).
 **`#[blaze::cache]`** asks this check plus its own argument rule (what a key can serialize) and
 keeps only the cache. Still to decide on the item layer: the `RandomState` exemption inside std's
 maps and their in-order rows conditioned on the hasher; refusing `Rc`/`Arc`/`Weak` counts only when
-a root argument holds one; marking `blaze_graph::par`'s ordered combinators trusted.
+a root argument holds one; marking bstd `par`'s ordered combinators trusted.
 
 ## `diverge`: what "returns" means, and which loops end
 
@@ -404,12 +404,11 @@ Marked with the old spellings, before the list existed, after reading the code (
 the rules above; the lints hold them from here on; `negative_effect` rewrites them when their
 crates come under the gate):
 
-- `blaze_graph::sched::Place::{pick, take_own, steal_for, steal_half, nearest_parked,
-  search_parked}`: `#[blaze::nonblocking]`. A free core's pick and steal, the path every pool
-  thread takes between two jobs; the scheduler is a sans-IO core (rule 12) and must never wait.
-  They allocate (their queues grow), so not `noalloc`.
-- `blaze_graph::sched::cores::first_from`: `#[blaze::noalloc]`, `#[blaze::nonblocking]`. The
-  bitmap scan under every steal and wake.
+- blaze-sql's checker (`crates/blaze-sql/src/`: `lex.rs`, `infer.rs`, `desc.rs` and the rest),
+  blaze-sim's search and shrink (`crates/blaze-sim/src/search.rs`, `shape.rs`, `observe.rs`),
+  blaze-sqlite's driver and blaze-ids' `crc32c.rs`: `#[blaze::nopanic]`, `noalloc` and
+  `nonblocking` on pure functions. blaze-graph's scheduler, the first user (its free core's pick
+  and steal), was deleted on 2026-11-27.
 
 ## Tests
 

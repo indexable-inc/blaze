@@ -183,8 +183,8 @@ The ratchet (`scripts/src/bin/ambient/sansio.rs`): a column `locks_constructed` 
 those calls in shipped code by the same rule as the lint, and `locks_without_reason` beside it.
 `locks_constructed` may only fall; `locks_without_reason` falls to 0 and is then held there.
 
-The hold-time lint `blaze::lock_held_across_slow` (not built; its name is registered in
-blaze-lint-defs): a `blaze_core::lock` guard, or a raw one, live across IO (`std::fs`,
+The hold-time lint `blaze::lock_held_across_slow` (not built; its name was registered in
+blaze-lint-defs, deleted on 2026-11-27): a `blaze_core::lock` guard, or a raw one, live across IO (`std::fs`,
 `std::net`, `std::process`, `std::io::{Read, Write}`, blaze-core effects submitted and awaited)
 or across a call that allocates, is a finding. `blaze::held_across_wait` covers a guard held
 across a wait.
@@ -211,13 +211,11 @@ given.
 | `core.host.resolve_answer` | one answer handed from a resolver thread | PUBLISHED |
 | `core.footprint.entries`, `core.cgroup.readying`, `core.process.children`, `core.reaped.labels` | the footprint sampler's table; making a cgroup ready; children to reap; labels of reaped children | footprint and reaped: GATHERED; cgroup readying: CLAIMED (made once by the first asker); children: Lock (tried GATHERED: the reaper and spawners share one set the kernel's waits key) |
 | `wait.parker.thread` (unrecorded) | the parked thread's handle | PUBLISHED (set once, when the thread parks first) |
-| `graph.pool.inject`, `graph.pool.scope_waiters`, `sched.domain.core`, `sched.fiber.driver`, `sched.ids.free`, `sched.ids.domain_slot`, `sched.flights.index`, `graph.flights.shard`, `graph.runs.bucket_latch`, `graph.runs.grow`, `graph.exec.spare_pools` | blaze-graph's scheduler: injection, scope waiters, a domain's core, the fiber driver, free ids, flight indexes, run buckets | injection: crossbeam's `Injector`; free ids: GATHERED (a free list per worker); flight indexes and shards: CLAIMED (the claim table); `bucket_latch`: PUBLISHED; `grow`: Lock (tried CLAIMED: growing a table is one writer while readers continue, kept until the table is the claim table); `sched.domain.core`, `sched.fiber.driver`, `scope_waiters`, `spare_pools`: Lock until blaze-graph is replaced by bstd's pool, which deletes them |
 | `store.plain.writer`, `store.plain.lane` and the store's `SharedMap`s (`table`, `lanes`, `by_thread`) | the store's one writer, its lanes, its key table | PUBLISHED records, GATHERED segment writers a worker, one owner for the head's flip (D159); `table`: CLAIMED |
 | engine `SharedMap`s (`engine.heads...`, `engine.dependency heads...`, `engine.member heads...`, `engine.frozen heads`), `ladder.goals` | heads read or made once a request, their failures; the solver's goals | CLAIMED, each value PUBLISHED |
 | `engine.status.at_end`, `.phase_mem`, `.slot` (an array), `.park`, `.failed`; `engine.bodies.largest`; `engine.names.output`; `scripts.completed-worker`; `run.line` | the status line's tables and slots; the largest body; a name task's output; a finished script; the run's output line | status tables and `largest`: GATHERED (merged at the tick, D157); `failed`, `names.output`, `completed-worker`: PUBLISHED; `run.line`: Lock (tried GATHERED: one terminal written by whoever finishes, becomes a queue to the line's owner) |
 | `scripts.jobserver`, `a crate's proc-macro results of this command` (blaze-proc-macro) | the jobserver's tokens and running count; a crate's pending results | jobserver: an atomic count and the pipe (not a lock); pending results: GATHERED |
-| `intern.arena.insert`, `hashcons.shard.writer` | inserting into an interner; a hash-cons shard's writer | CLAIMED (a value interned once, by whoever meets it first) |
-| `memo.ids`, `memo.alone.held`, `memo.arena.drops` | memo ids; a single-flight's held set; deferred drops | ids: CLAIMED; held: CLAIMED; drops: GATHERED |
+| `hashcons.shard.writer` | a hash-cons shard's writer | CLAIMED (a value interned once, by whoever meets it first) |
 | `h3.tickets`, `http.mailbox.latch` | TLS session tickets; one reply handed over | tickets: Lock (tried GATHERED: a ticket taken by one connection must leave every worker's view; small and rare); mailbox: PUBLISHED |
 | `world.checkout.files`, `scope` `tables`/`made` (`RwLock`) | a checkout's files; the resolver's tables | checkout: GATHERED; resolver tables: CLAIMED, each table PUBLISHED |
 | `stdx.assert.sites` | assertion sites seen | GATHERED |
@@ -236,7 +234,8 @@ given.
 - **The proc-macro host's state is a jobserver and a results table, not a condition variable.**
   The jobserver becomes an atomic count; the table is GATHERED.
 - **Not named in D179, and the most locks:** blaze-graph's scheduler (pool injection, domains,
-  free ids, flight indexes); it is deleted when the engine runs on bstd's pool, and until then
-  injection and free ids move as the table says.
-- **Interners are locks for insert today** (`intern.arena.insert`, `hashcons.shard.writer`):
+  free ids, flight indexes), deleted on 2026-11-27 with blaze-graph; blaze-memo's ids, held set
+  and deferred drops went with blaze-memo the same day.
+- **Interners are locks for insert today** (`hashcons.shard.writer`; the `intern` crate's
+  `intern.arena.insert` went with it on 2026-11-27):
   CLAIMED is their end, through the claim table.

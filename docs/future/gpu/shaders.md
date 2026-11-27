@@ -165,7 +165,7 @@ through naga's `spv-in`, validator and `msl-out`, rather than SPIRV-Cross. That 
 three reasons.
 
 1. **There is no MIR to LLVM IR lowering to reuse.** blaze's LLVM backend lowers Cranelift IR
-   after ABI lowering: in `crates/hir-ty-codegen/llvm/lower.rs`'s words, "every local is a stack
+   after ABI lowering: in the words of the old front end's LLVM lowering (hir-ty-codegen, deleted), "every local is a stack
    slot and every address is an `i64`". Vulkan's logical SPIR-V has neither integer addresses nor
    memory-backed locals, so a shader can't go through that path; plan.md's "MIR to LLVM IR with
    GPU address spaces, reusing the native lowering" needs a new lowering from MIR in any case. A new
@@ -275,7 +275,7 @@ There is no MIR-to-naga device build. What exists:
 
 ## Compute kernels and inline ray query (phase 3b)
 
-The first user is orrery's light pass (indexable-inc/orrery, `crates/orrery-web/shaders/light.slang`):
+The first user is orrery's light pass (indexable-inc/orrery, its crates/orrery-web/shaders/light.slang):
 a compute kernel, one thread a device pixel, that casts an orthographic ray per pixel with an inline
 ray query, picks a window light by resampled importance, casts a shadow ray, and keeps a running
 mean per pixel as packed halves in a read-write buffer. It runs on Metal through wgpu's MSL

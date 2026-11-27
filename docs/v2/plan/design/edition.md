@@ -222,8 +222,9 @@ the replacement its help names is in the tree, and is `allow` until then with a 
 the replacement is planned. `proc_macro_fn_like` warns now (`const fn` is Rust's);
 `proc_macro_derive` and `proc_macro_attribute` wait for change 9
 (`REFLECTION_REPLACES_MACROS`), and `build_script_ambient` for [bstd](std.md)
-(`CAPABILITIES_FOR_BUILD_SCRIPTS`); both switches are constants of
-`crates/blaze-lint-defs/src/ready.rs`. A use of another crate's macro is not linted:
+(`CAPABILITIES_FOR_BUILD_SCRIPTS`); both switches were constants of
+blaze-lint-defs' `ready.rs`, deleted on 2026-11-27 with nothing reading it, and are to be made
+again where the lints are built. A use of another crate's macro is not linted:
 `derivable_by_reflection` is the lint for a derive on a type, once reflection covers it.
 
 The first three need nothing new and are built first. `as_cast` is one lint with one message in

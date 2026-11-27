@@ -87,7 +87,7 @@ needs no `#![feature]` and gets no feature-gate warning.
 
 ## Modes
 
-`hir_ty::specialization_mode(db, krate)`:
+A crate's mode (the old front end's `hir_ty::specialization_mode`; not built on the new layer):
 
 | crate says | mode | checked by | may specialize |
 |---|---|---|---|

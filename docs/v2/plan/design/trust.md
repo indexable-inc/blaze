@@ -95,7 +95,7 @@ is cheap. The fix, when a profile shows it, is incremental reachability (a per-i
 `#![blaze::trust(unsafe, reason = "..")]`). The rest is not:
 
 1. The walk's capability facts and the `dependency_*` and `trust_grant_unused` checks (their
-   names and defaults are declared in blaze-lint-defs `lints.rs`).
+   names and defaults were in blaze-lint-defs, deleted on 2026-11-27; none is declared now).
 2. The driver: `blaze check`/`blaze build` read the root manifest's table into `Conf::trust`
    (`Grants::of_metadata`), and blaze's own root manifest gets its table first, from `blaze
    audit grants`, or every blaze build fails.

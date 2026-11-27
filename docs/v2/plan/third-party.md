@@ -34,12 +34,11 @@ Sizes are guesses: lines of Rust, not counting generated tables.
 
 | Package | Users | What for | Replacement |
 |---|---|---|---|
-| serde | fmt, graph, ids, manifest, protocol, report, resolve, screen, source | (de)serialization traits | delete: records are blaze-format and CBOR (D180); the derives go with them |
-| serde_json, sonic-rs | astlog, fmt, graph, ids, manifest, protocol, resolve, screen, script, scripts; sonic-rs in report | JSON in and out | write: one JSON reader and writer, about 800; sonic-rs goes with the legacy report |
+| serde | fmt, ids, manifest, protocol, report, resolve, screen, source | (de)serialization traits | delete: records are blaze-format and CBOR (D180); the derives go with them |
+| serde_json, sonic-rs | astlog, fmt, ids, manifest, protocol, resolve, screen, script, scripts; sonic-rs in report | JSON in and out | write: one JSON reader and writer, about 800; sonic-rs goes with the legacy report |
 | tracing | proc-macro, trace | spans and events | ours: blaze-trace for its users, then spans are bstd's (D178) |
-| crossbeam-deque, corosensei | graph | work stealing, stack switching | delete: blaze-graph's fiber scheduler is not the engine's (D157) |
 | parking_lot | inproc-rt | locks | ours: `blaze_core::lock` |
-| libc | cas, check, core, graph, inproc, inproc-rt, ladder, launch-rt, launcher, mem, proc-macro, stdx, sys | syscalls | ours: blaze-sys, the one home of kernel calls (D170) |
+| libc | cas, check, core, inproc, inproc-rt, ladder, launch-rt, launcher, mem, proc-macro, stdx, sys | syscalls | ours: blaze-sys, the one home of kernel calls (D170) |
 | foldhash | hash | hashing | write: blaze-hash's own hasher |
 | blake3 | ids; dev in blake3 | content hashes | ours: blaze-blake3 |
 | rustc-stable-hash | source | SipHasher128 | delete: the cargo layer is parked (D172) |
@@ -55,10 +54,8 @@ Sizes are guesses: lines of Rust, not counting generated tables.
 | tar | tar | `.crate` files | write: a ustar reader in blaze-tar, about 300 |
 | annotate-snippets, diff | fmt | diagnostic rendering, text diffs | write: into blaze-report, about 400; one Myers diff, about 300 |
 | *dissimilar* | dev in test-utils | text diffs | write: the same Myers diff |
-| la-arena | memo | typed arenas | ours: blaze-ids typed ids over a vector |
 | *postcard* | dev in ids | test encoding | ours: blaze-cbor |
 | pathdiff | new | path helpers | write: under 100 |
-| proc-macro2, quote, syn | memo-macros | proc macros | ours: blaze-serde-derive's token reader; better still, replace the macros with compile-time reflection (rule 56) |
 | ra-ap-rustc_hashes, ra-ap-rustc_index | rustc_abi | rustc's types | write: copy them into crates/, as rustc_abi was |
 | *rustc_apfloat* | dev in syntax | soft floats | write: blaze's const evaluator needs its own soft floats anyway; put them in a crate |
 | tree-sitter, tree-sitter-python, tree-sitter-rust, tree-sitter-toml-ng | ast-merge-langs, astlog-core | astlog's other languages | hard: see below |
