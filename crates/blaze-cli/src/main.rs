@@ -214,6 +214,9 @@ pub enum CliError {
     Leaves(WireError),
     /// A file the outline cannot read: not UTF-8, or past 4 GiB.
     Text { what: &'static str },
+    /// `blaze-fact-shim` beside blaze is there but could not be read to digest it, while the
+    /// sweep followed a native build-script probe (sweep.rs): the OS's reason kept.
+    FactShim { kind: std::io::ErrorKind },
     /// SDK resolution failed while following a saved `cc-probe` read, preserving the full
     /// `SdkRefused` diagnostic (path, xcrun status, or underlying I/O error).
     Sdk(blaze_own::String<blaze_own::SharedAlloc<'static>>),
@@ -350,6 +353,7 @@ impl fmt::Display for CliError {
             CliError::MacroFiles(error) => write!(f, "{error}"),
             CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of .blaze/v2/at), of this build's form, is malformed: {error}"),
             CliError::Text { what } => write!(f, "{what}"),
+            CliError::FactShim { kind } => write!(f, "cannot read blaze-fact-shim beside blaze while following a native build-script probe: {kind} (sweep.rs)"),
             CliError::Sdk(why) => write!(f, "{why}"),
             CliError::Program(error) => write!(f, "the program: {error}"),
             CliError::Ran { command, error } => write!(f, "blaze {command}: {error}"),

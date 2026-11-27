@@ -238,7 +238,7 @@ impl<'a> FactFiles<'a> {
             return match blaze_proc_macro::native_facts::image_digest(&shim) {
                 Ok(digest) => Ok(digest),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(crate::engine_script_reads::NONE),
-                Err(_) => Err(CliError::Text { what: "cannot read blaze-fact-shim beside blaze while following a native build-script probe" }),
+                Err(error) => Err(CliError::FactShim { kind: error.kind() }),
             };
         }
         use blaze_proc_macro::fact_pins::{FactNow, command_spawn_setting, fact_now};
