@@ -14,7 +14,8 @@
 //! invalidated (field order: [`Live`] drops first), after which VideoToolbox calls no more.
 
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::{alloc::Allocator, ffi::c_void, ptr::NonNull};
+use core::alloc::Allocator;
+use core::{ffi::c_void, ptr::NonNull};
 
 use blaze_core::lock::Lock;
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};

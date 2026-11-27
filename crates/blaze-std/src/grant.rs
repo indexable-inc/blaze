@@ -31,7 +31,8 @@
 //!   are printed at once, each with the line that fixes it, and the program exits
 //!   [`Status::REFUSED`] without starting `main`. Nothing prompts.
 
-use core::{alloc::Allocator, fmt};
+use core::alloc::Allocator;
+use core::fmt;
 
 use blaze_data::{Int, Map, Value};
 use blaze_json::WriteOptions;
