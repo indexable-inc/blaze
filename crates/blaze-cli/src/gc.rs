@@ -1376,7 +1376,7 @@ pub(crate) trait RunsFolder {
 struct RunsOnDisk<'a> {
     cx: &'a Cx,
     blaze_dir: &'a Dir<ReadWrite>,
-    meta_buf: core::cell::RefCell<bstd::mem::Bytes<&'a bstd::mem::Frame>>,
+    meta_buf: core::cell::RefCell<bstd::mem::Bytes<'a>>,
 }
 
 impl RunsOnDisk<'_> {
