@@ -75,7 +75,7 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// `capability` (sans-IO capability firewall, 2026-11-27), and `cost` (checked complexity
 /// contracts, 2026-11-27). A stage that starts to check one, or the verdict that removes one,
 /// changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 54] = {
+pub const KNOWN: [KnownAttr; 56] = {
     use Stage::*;
     [
         known("answers_request", Effects),
