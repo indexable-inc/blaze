@@ -67,7 +67,8 @@ use blaze_script::{
     TempDir, exit, expect, fail,
     input::{self, Fields, Input, InputError},
 };
-use serde_json::{Map, Number, Value};
+// `json` names both the module and the `json!` macro.
+use blaze_script::{Map, Value, json};
 
 const SCRIPT: &str = "scripts/src/bin/kb.rs";
 const KB_DIR: &str = "agents/kb";
@@ -375,14 +376,14 @@ fn parse_path_hashes_map(
             Ok(BTreeMap::new())
         };
     };
-    let Value::Object(obj) = val else {
+    let Value::Map(obj) = val else {
         return Err(InputError(format!("{} must be a JSON object mapping path to sha256 hex", f.at(name))));
     };
     let mut out = BTreeMap::new();
-    for (k, v) in obj {
+    for (k, v) in obj.iter() {
         let norm_key = normalize_rel_path(k)
             .map_err(|msg| InputError(format!("{}.{k}: {msg}", f.at(name))))?;
-        let Value::String(hex) = v else {
+        let Some(hex) = v.as_str() else {
             return Err(InputError(format!("{}.{k} must be a sha256 hex string", f.at(name))));
         };
         if !is_sha256_hex(hex) {
@@ -391,7 +392,7 @@ fn parse_path_hashes_map(
                 f.at(name)
             )));
         }
-        out.insert(norm_key, hex.clone());
+        out.insert(norm_key, hex.to_owned());
     }
     Ok(out)
 }
@@ -400,10 +401,11 @@ fn parse_finite_f64(f: &Fields<'_>, name: &str, non_negative: bool) -> Result<f6
     let Some(val) = f.get(name) else {
         return Err(InputError(format!("field {} is required", f.at(name))));
     };
-    let Value::Number(num) = val else {
+    if !matches!(val, Value::Int(_) | Value::Float(_)) {
         return Err(InputError(format!("{} must be a finite number", f.at(name))));
-    };
-    let Some(v) = num.as_f64() else {
+    }
+    // An integer a float does not hold exactly (past 2^53) is refused, never rounded.
+    let Some(v) = val.as_f64() else {
         return Err(InputError(format!("{} is out of f64 range", f.at(name))));
     };
     if !v.is_finite() {
@@ -419,10 +421,7 @@ fn parse_positive_u64(f: &Fields<'_>, name: &str) -> Result<u64, InputError> {
     let Some(val) = f.get(name) else {
         return Err(InputError(format!("field {} is required", f.at(name))));
     };
-    let Value::Number(num) = val else {
-        return Err(InputError(format!("{} must be a positive integer", f.at(name))));
-    };
-    let Some(v) = num.as_u64() else {
+    let Some(v) = val.as_u64() else {
         return Err(InputError(format!("{} must be a positive integer", f.at(name))));
     };
     if v == 0 {
@@ -763,16 +762,16 @@ impl Input for MigrateArgs {
 }
 
 fn parse_command_value(value: &Value) -> Result<Command, InputError> {
-    let Value::Object(obj) = value else {
-        return Err(InputError(format!("the input is a JSON object, not {value}")));
+    let Value::Map(obj) = value else {
+        return Err(InputError(format!("the input is a JSON object, not {}", json::to_string(value))));
     };
     let Some(cmd_val) = obj.get("command") else {
         return Err(InputError("field command is required".to_owned()));
     };
-    let Value::String(cmd) = cmd_val else {
-        return Err(InputError(format!("command must be a string, not {cmd_val}")));
+    let Some(cmd) = cmd_val.as_str() else {
+        return Err(InputError(format!("command must be a string, not {}", json::to_string(cmd_val))));
     };
-    match cmd.as_str() {
+    match cmd {
         "query" => input::of::<QueryArgs>(value, "").map(|a| Command::Query(Box::new(a))),
         "add" => input::of::<AddArgs>(value, "").map(|a| Command::Add(Box::new(a))),
         "refresh" => input::of::<RefreshArgs>(value, "").map(Command::Refresh),
@@ -790,54 +789,51 @@ fn parse_command_value(value: &Value) -> Result<Command, InputError> {
 // ---------------------------------------------------------------------------
 
 fn string_array(items: &[String]) -> Value {
-    Value::Array(items.iter().map(|s| Value::String(s.clone())).collect())
+    json::of(items)
 }
 
 fn sorted_object(fields: BTreeMap<&str, Value>) -> Value {
-    let mut map = Map::new();
-    for (k, v) in fields {
-        map.insert(k.to_owned(), v);
-    }
-    Value::Object(map)
+    json::object(fields)
 }
 
+/// A float as the tables hold it. blaze-json writes it as Rust's `{:?}`, the bytes the old
+/// writer (ryu) wrote for every float but `1e-5 <= |x| < 1e-4` (`1e-5` against `0.00001`); no
+/// baseline in agents/kb holds one there (2026-11-27), and `check` would name a line that did.
 fn finite_json_number(value: f64, label: &str) -> Result<Value, String> {
-    Number::from_f64(value)
-        .map(Value::Number)
-        .ok_or_else(|| format!("{label} is not representable in JSON: {value}"))
+    if !value.is_finite() {
+        return Err(format!("{label} is not representable in JSON: {value}"));
+    }
+    Ok(Value::Float(value))
 }
 
 fn fact_to_value(entry: &FactEntry) -> Value {
-    let mut hashes = Map::new();
-    for (k, v) in &entry.path_hashes {
-        hashes.insert(k.clone(), Value::String(v.clone()));
-    }
+    let hashes = json::object(entry.path_hashes.iter().map(|(k, v)| (k, json::text(v))));
     let mut fields = BTreeMap::new();
     fields.insert("crates", string_array(&entry.crates));
-    fields.insert("detail", Value::String(entry.detail.clone()));
-    fields.insert("id", Value::String(entry.id.clone()));
-    fields.insert("kind", Value::String(entry.kind.clone()));
-    fields.insert("path_hashes", Value::Object(hashes));
+    fields.insert("detail", json::text(&entry.detail));
+    fields.insert("id", json::text(&entry.id));
+    fields.insert("kind", json::text(&entry.kind));
+    fields.insert("path_hashes", hashes);
     fields.insert("paths", string_array(&entry.paths));
-    fields.insert("summary", Value::String(entry.summary.clone()));
+    fields.insert("summary", json::text(&entry.summary));
     fields.insert("symbols", string_array(&entry.symbols));
-    fields.insert("verified_commit", Value::String(entry.verified_commit.clone()));
-    fields.insert("verified_date", Value::String(entry.verified_date.clone()));
+    fields.insert("verified_commit", json::text(&entry.verified_commit));
+    fields.insert("verified_date", json::text(&entry.verified_date));
     sorted_object(fields)
 }
 
 fn dead_end_to_value(entry: &DeadEndEntry) -> Value {
     let mut fields = BTreeMap::new();
-    fields.insert("class", Value::String(entry.class.clone()));
-    fields.insert("commit", Value::String(entry.commit.clone()));
+    fields.insert("class", json::text(&entry.class));
+    fields.insert("commit", json::text(&entry.commit));
     fields.insert("crates", string_array(&entry.crates));
-    fields.insert("date", Value::String(entry.date.clone()));
-    fields.insert("id", Value::String(entry.id.clone()));
-    fields.insert("measured_effect", Value::String(entry.measured_effect.clone()));
+    fields.insert("date", json::text(&entry.date));
+    fields.insert("id", json::text(&entry.id));
+    fields.insert("measured_effect", json::text(&entry.measured_effect));
     fields.insert("paths", string_array(&entry.paths));
-    fields.insert("root_cause", Value::String(entry.root_cause.clone()));
+    fields.insert("root_cause", json::text(&entry.root_cause));
     fields.insert("symbols", string_array(&entry.symbols));
-    fields.insert("tried", Value::String(entry.tried.clone()));
+    fields.insert("tried", json::text(&entry.tried));
     sorted_object(fields)
 }
 
@@ -845,22 +841,22 @@ fn baseline_to_value(entry: &BaselineEntry) -> Result<Value, String> {
     let mut breakdown = Vec::with_capacity(entry.breakdown.len());
     for item in &entry.breakdown {
         let mut item_fields = BTreeMap::new();
-        item_fields.insert("component", Value::String(item.component.clone()));
-        item_fields.insert("unit", Value::String(item.unit.clone()));
+        item_fields.insert("component", json::text(&item.component));
+        item_fields.insert("unit", json::text(&item.unit));
         item_fields.insert("value", finite_json_number(item.value, "breakdown.value")?);
         breakdown.push(sorted_object(item_fields));
     }
     let mut fields = BTreeMap::new();
-    fields.insert("breakdown", Value::Array(breakdown));
-    fields.insert("commit", Value::String(entry.commit.clone()));
-    fields.insert("cores", Value::Number(Number::from(entry.cores)));
-    fields.insert("date", Value::String(entry.date.clone()));
-    fields.insert("floor_note", Value::String(entry.floor_note.clone()));
-    fields.insert("id", Value::String(entry.id.clone()));
-    fields.insert("machine", Value::String(entry.machine.clone()));
+    fields.insert("breakdown", json::list(breakdown));
+    fields.insert("commit", json::text(&entry.commit));
+    fields.insert("cores", json::of(&entry.cores));
+    fields.insert("date", json::text(&entry.date));
+    fields.insert("floor_note", json::text(&entry.floor_note));
+    fields.insert("id", json::text(&entry.id));
+    fields.insert("machine", json::text(&entry.machine));
     fields.insert("rss_mb", finite_json_number(entry.rss_mb, "rss_mb")?);
     fields.insert("wall_ms", finite_json_number(entry.wall_ms, "wall_ms")?);
-    fields.insert("workload", Value::String(entry.workload.clone()));
+    fields.insert("workload", json::text(&entry.workload));
     Ok(sorted_object(fields))
 }
 
@@ -875,9 +871,7 @@ fn entry_to_value(entry: &TableEntry) -> Result<Value, String> {
 fn encode_jsonl_lines(values: &[Value]) -> Result<String, String> {
     let mut out = String::new();
     for val in values {
-        let line = serde_json::to_string(val)
-            .map_err(|e| format!("failed to serialize JSONL line: {e}"))?;
-        out.push_str(&line);
+        out.push_str(&json::to_string(val));
         out.push('\n');
     }
     Ok(out)
@@ -1039,7 +1033,8 @@ fn load_jsonl_table<T>(
             errors.push(format!("{table_name}:{line_no}: empty line is not allowed in JSONL"));
             continue;
         }
-        let value: Value = match serde_json::from_str(line) {
+        // Strict (blaze-json): a repeated key or an integer past u64 is refused here.
+        let value = match json::parse(line) {
             Ok(v) => v,
             Err(err) => {
                 errors.push(format!("{table_name}:{line_no}: invalid JSON: {err}"));
@@ -1547,17 +1542,16 @@ fn render_query_json(result: &QueryResult) -> Result<String, String> {
     for hit in &result.hits {
         let mut hit_fields = BTreeMap::new();
         hit_fields.insert("entry", entry_to_value(&hit.entry)?);
-        hit_fields.insert("score", Value::Number(Number::from(hit.score)));
+        hit_fields.insert("score", json::of(&hit.score));
         hit_fields.insert("stale", string_array(&hit.stale));
-        hit_fields.insert("table", Value::String(hit.entry.table().as_str().to_owned()));
+        hit_fields.insert("table", json::text(hit.entry.table().as_str()));
         hits_json.push(sorted_object(hit_fields));
     }
     let mut top = BTreeMap::new();
-    top.insert("hits", Value::Array(hits_json));
-    top.insert("total_matched", Value::Number(Number::from(result.total_matched)));
-    top.insert("total_scanned", Value::Number(Number::from(result.total_scanned)));
-    let mut rendered = serde_json::to_string_pretty(&sorted_object(top))
-        .map_err(|e| format!("failed to serialize query JSON: {e}"))?;
+    top.insert("hits", json::list(hits_json));
+    top.insert("total_matched", json::of(&result.total_matched));
+    top.insert("total_scanned", json::of(&result.total_scanned));
+    let mut rendered = json::to_string_pretty(&sorted_object(top));
     rendered.push('\n');
     Ok(rendered)
 }
@@ -1801,10 +1795,10 @@ impl MigrateSummary {
     }
 }
 
-fn json_field_text(obj: &Map<String, Value>, key: &str) -> String {
+fn json_field_text(obj: &Map, key: &str) -> String {
     match obj.get(key) {
-        Some(Value::String(s)) => s.trim().to_owned(),
-        Some(Value::Array(items)) => {
+        Some(Value::Text(s)) => s.as_str().trim().to_owned(),
+        Some(Value::List(items)) => {
             let parts: Vec<&str> = items
                 .iter()
                 .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
@@ -2008,7 +2002,7 @@ fn is_candidate_symbol(span: &str) -> bool {
     has_path_sep || has_underscore || has_upper_and_lower
 }
 
-fn looks_like_dead_end(obj: &Map<String, Value>, what: &str, cause: &str) -> bool {
+fn looks_like_dead_end(obj: &Map, what: &str, cause: &str) -> bool {
     if !json_field_text(obj, "tried").is_empty() {
         return true;
     }
@@ -2079,14 +2073,15 @@ fn run_migrate_annoyances(args: &MigrateArgs) -> Result<MigrateSummary, String> 
                 continue;
             }
         };
-        let value: Value = match serde_json::from_str(&raw_text) {
+        // Strict (blaze-json): a legacy file with a repeated key now counts as malformed.
+        let value = match json::parse(&raw_text) {
             Ok(v) => v,
             Err(_) => {
                 summary.skipped_malformed += 1;
                 continue;
             }
         };
-        let Some(obj) = value.as_object() else {
+        let Some(obj) = value.as_map() else {
             summary.skipped_malformed += 1;
             continue;
         };
@@ -2341,7 +2336,7 @@ fn selftest() {
     // 1. add + canonical sort + duplicate-ID refusal + overwrite: true + unknown field refusal.
     expect(
         SCRIPT,
-        parse_command_value(&serde_json::json!({
+        parse_command_value(&json!({
             "command": "add",
             "root": root_str,
             "table": "facts",
@@ -2359,7 +2354,7 @@ fn selftest() {
         "unknown field inside entry must be refused",
     );
 
-    let add_z = parse_add_ok(&serde_json::json!({
+    let add_z = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "facts",
@@ -2378,7 +2373,7 @@ fn selftest() {
     let res = run_add(&add_z).unwrap_or_else(|e| fail(SCRIPT, &format!("add z failed: {e}")));
     expect(SCRIPT, res.contains("added facts/z-cas-open"), "add z reports added");
 
-    let add_a = parse_add_ok(&serde_json::json!({
+    let add_a = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "facts",
@@ -2428,7 +2423,7 @@ fn selftest() {
     expect(SCRIPT, upd.contains("updated facts/a-cli-entry"), "overwrite reports updated");
 
     // Missing anchored path fails loud.
-    let add_missing = parse_add_ok(&serde_json::json!({
+    let add_missing = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "facts",
@@ -2450,7 +2445,7 @@ fn selftest() {
     );
 
     // Add a dead_end and a baseline for cross-table ranking tests.
-    let add_de = parse_add_ok(&serde_json::json!({
+    let add_de = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "dead_ends",
@@ -2469,7 +2464,7 @@ fn selftest() {
     }));
     let _ = run_add(&add_de).unwrap_or_else(|e| fail(SCRIPT, &format!("add dead_end failed: {e}")));
 
-    let add_crate_only = parse_add_ok(&serde_json::json!({
+    let add_crate_only = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "dead_ends",
@@ -2489,7 +2484,7 @@ fn selftest() {
     let _ = run_add(&add_crate_only)
         .unwrap_or_else(|e| fail(SCRIPT, &format!("add crate_only dead_end failed: {e}")));
 
-    let add_sym_only = parse_add_ok(&serde_json::json!({
+    let add_sym_only = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "dead_ends",
@@ -2509,7 +2504,7 @@ fn selftest() {
     let _ = run_add(&add_sym_only)
         .unwrap_or_else(|e| fail(SCRIPT, &format!("add sym_only dead_end failed: {e}")));
 
-    let add_bl = parse_add_ok(&serde_json::json!({
+    let add_bl = parse_add_ok(&json!({
         "command": "add",
         "root": root_str,
         "table": "baselines",
@@ -2532,7 +2527,7 @@ fn selftest() {
     let _ = run_add(&add_bl).unwrap_or_else(|e| fail(SCRIPT, &format!("add baseline failed: {e}")));
 
     // 2. query ranking: exact path (+100) > prefix path (+60) > crate (+50) > symbol (+40) > text (+20).
-    let q_rank = parse_query_ok(&serde_json::json!({
+    let q_rank = parse_query_ok(&json!({
         "command": "query",
         "root": root_str,
         "paths": ["crates/blaze-cli/src/main.rs"],
@@ -2558,8 +2553,45 @@ fn selftest() {
         .unwrap_or_else(|e| fail(SCRIPT, &format!("render_query_json failed: {e}")));
     expect(
         SCRIPT,
-        serde_json::from_str::<Value>(&q_json).is_ok(),
+        json::parse(&q_json).is_ok(),
         "query json output parses cleanly",
+    );
+
+    // An unknown field is refused naming it.
+    let unknown = parse_command_value(&json!({"command": "check", "root": root_str, "fail_on_stal": true}));
+    expect(
+        SCRIPT,
+        unknown.as_ref().is_err_and(|InputError(msg)| msg.contains("fail_on_stal")),
+        &format!("an unknown field is refused naming it: {:?}", unknown.err().map(|it| it.0)),
+    );
+
+    // A repeated key on disk is refused (blaze-json is strict; the old reader kept the last).
+    let repeated = json::parse("{\"id\":\"a\",\"id\":\"b\"}");
+    expect(SCRIPT, repeated.is_err(), "a repeated key in a JSONL line is refused");
+
+    // Golden: one table line's exact bytes (keys sorted, compact, floats as written before).
+    let golden = BaselineEntry {
+        id: "g".to_owned(),
+        machine: "m".to_owned(),
+        cores: 18,
+        commit: "c".to_owned(),
+        date: "2026-11-27".to_owned(),
+        workload: "w \"q\"".to_owned(),
+        wall_ms: 4.0,
+        rss_mb: 2000.8,
+        breakdown: vec![BreakdownItem { component: "dyld".to_owned(), value: 0.11, unit: "ms".to_owned() }],
+        floor_note: String::new(),
+    };
+    let golden_line = baseline_to_value(&golden)
+        .and_then(|it| encode_jsonl_lines(&[it]))
+        .unwrap_or_else(|e| fail(SCRIPT, &e));
+    expect(
+        SCRIPT,
+        golden_line
+            == "{\"breakdown\":[{\"component\":\"dyld\",\"unit\":\"ms\",\"value\":0.11}],\"commit\":\"c\",\
+                \"cores\":18,\"date\":\"2026-11-27\",\"floor_note\":\"\",\"id\":\"g\",\"machine\":\"m\",\
+                \"rss_mb\":2000.8,\"wall_ms\":4.0,\"workload\":\"w \\\"q\\\"\"}\n",
+        &format!("a baseline line is the bytes the old writer wrote: {golden_line}"),
     );
 
     // 3. SHA-256 staleness lifecycle: fresh -> edit -> stale -> refresh -> fresh -> delete -> missing.
@@ -2573,7 +2605,7 @@ fn selftest() {
 
     // Edit anchored file -> [STALE: changed ... since bbb2222].
     selftest_write(&cli_main, "fn main() { /* v2 modified */ }\n");
-    let q_stale_on = parse_query_ok(&serde_json::json!({
+    let q_stale_on = parse_query_ok(&json!({
         "command": "query",
         "root": root_str,
         "paths": ["crates/blaze-cli/src/main.rs"],
@@ -2612,7 +2644,7 @@ fn selftest() {
     );
 
     // Refresh updates path_hashes, commit, and date -> fresh again.
-    let refresh_cmd = parse_refresh_ok(&serde_json::json!({
+    let refresh_cmd = parse_refresh_ok(&json!({
         "command": "refresh",
         "root": root_str,
         "id": "a-cli-entry",
