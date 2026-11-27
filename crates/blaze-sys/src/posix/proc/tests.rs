@@ -365,3 +365,15 @@ fn stat_fd_is_libcs_fstat() {
     // SAFETY: the descriptor opened above, closed once.
     unsafe { libc::close(fd) };
 }
+
+/// The one-path `sched_yield` answers on both systems, and is the system layer's own item
+/// (the same function, not a second declaration).
+#[test]
+fn sched_yield_is_the_layers_own() {
+    assert_eq!(sched_yield(), Ok(()));
+    #[cfg(target_os = "linux")]
+    let layers: fn() -> Result<(), Errno> = crate::linux::sched_yield;
+    #[cfg(target_os = "macos")]
+    let layers: fn() -> Result<(), Errno> = crate::macos::sched_yield;
+    assert_eq!(sched_yield as fn() -> Result<(), Errno> as usize, layers as usize);
+}
