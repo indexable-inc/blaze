@@ -177,7 +177,7 @@ struct CwdDataFileEntry {
 }
 
 fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::time::SystemTime;
     struct Cache {
         cwd: String,
@@ -5440,7 +5440,7 @@ fn resolve_preview_path(cwd: &str, raw: &str, home: Option<&str>) -> PathBuf {
 }
 
 fn load_cached_open_preview(abs: &Path) -> Option<Value<'static>> {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::time::UNIX_EPOCH;
 
     const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
