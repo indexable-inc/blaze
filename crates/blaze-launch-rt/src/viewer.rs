@@ -42,6 +42,8 @@ use core::time::Duration;
 use std::{ffi::OsStr, fs, io::{self, Read, Write}, net::{Shutdown, SocketAddr, TcpListener, TcpStream}, os::{fd::AsRawFd, unix::ffi::OsStrExt}, path::{Path, PathBuf}, thread::{self, JoinHandle}, time::{SystemTime, UNIX_EPOCH}};
 
 use blaze_core::wait::{self, Clock, Deadline, Monotonic, WaitError, Waited};
+use blaze_sys::Fd;
+use blaze_sys::posix::io::{PollEvents, PollFd};
 use blaze_own::{AString, AVec, Alloc, Arc, Share, SharedAlloc};
 
 use crate::telemetry::{Event, MappedRing};
@@ -369,7 +371,7 @@ struct Loop<'a> {
     pump: Pump<'a, Mapped>,
     conns: AVec<'a, Conn<'a>>,
     next_conn: u64,
-    fds: AVec<'a, libc::pollfd>,
+    fds: AVec<'a, PollFd>,
     seen: AVec<'a, Seen>,
 }
 
@@ -410,15 +412,13 @@ impl<'a> Loop<'a> {
                 return Ended::Expired;
             }
             self.fds.clear();
-            self.fds.push(watch::pollin(self.listener.as_raw_fd()));
+            self.fds.push(watch::pollin(Fd::new(self.listener.as_raw_fd())));
             self.watch.poll_fds(&mut self.fds);
             let watched = self.fds.len();
             for conn in self.conns.iter() {
-                let mut events = libc::POLLIN;
-                if conn.sent < conn.outbox.len() {
-                    events |= libc::POLLOUT;
-                }
-                self.fds.push(libc::pollfd { fd: conn.stream.as_raw_fd(), events, revents: 0 });
+                let events =
+                    if conn.sent < conn.outbox.len() { PollEvents::IN | PollEvents::OUT } else { PollEvents::IN };
+                self.fds.push(PollFd::new(Fd::new(conn.stream.as_raw_fd()), events));
             }
             let deadline = if self.pump.has_actions() { Deadline::PASSED } else { Deadline::at(self.next_wake(now)) };
             match wait::readable(WAITING_FOR, &mut self.fds, Some(deadline), clock) {
@@ -622,7 +622,7 @@ impl<'a> Loop<'a> {
     /// reads and writes, then new connections. `watched` is where the connections' pollfds
     /// start.
     fn take_ready(&mut self, watched: usize, now: Duration) -> Option<Ended> {
-        let listener_ready = self.fds.first().is_some_and(|fd| fd.revents != 0);
+        let listener_ready = self.fds.first().is_some_and(|fd| fd.found() != PollEvents::NONE);
         if let Some(polled) = self.fds.get(1..watched) {
             self.seen.clear();
             if let Err(error) = self.watch.take(polled, &mut self.seen) {
@@ -638,17 +638,18 @@ impl<'a> Loop<'a> {
         }
         let polled = self.fds.get(watched..).unwrap_or(&[]);
         for (conn, fd) in self.conns.iter_mut().zip(polled) {
-            if fd.revents == 0 {
+            let found = fd.found();
+            if found == PollEvents::NONE {
                 continue;
             }
-            if fd.revents & libc::POLLNVAL != 0 {
+            if found.contains(PollEvents::NVAL) {
                 conn.gone = true;
                 continue;
             }
-            if fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if found.contains(PollEvents::IN) || found.contains(PollEvents::HUP) || found.contains(PollEvents::ERR) {
                 read_conn(conn, &mut self.pump, self.alloc, now);
             }
-            if fd.revents & libc::POLLOUT != 0 && !conn.gone {
+            if found.contains(PollEvents::OUT) && !conn.gone {
                 flush(conn);
             }
         }
