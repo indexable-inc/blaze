@@ -32,6 +32,8 @@ pub struct Course<A: Allocator> {
 }
 
 /// One sitting: a few ideas told and asked back.
+// `Debug` for the tests' `unwrap_err` (blaze-text: a `Debug` for `unwrap`/`assert_eq!` is the derived one).
+#[cfg_attr(test, derive(Debug))]
 pub struct Lesson<A: Allocator> {
     /// Stable within its course.
     pub id: String<A>,
@@ -43,6 +45,7 @@ pub struct Lesson<A: Allocator> {
 }
 
 /// One screen of a lesson.
+#[cfg_attr(test, derive(Debug))]
 pub enum Step<A: Allocator> {
     /// One small idea, told: a title and a few sentences of markdown (at most [`READ_WORDS_MAX`] words), with an
     /// optional block of code or a worked example under it.
