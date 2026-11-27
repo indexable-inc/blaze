@@ -33,6 +33,10 @@ pub enum Resolved<'d, 'a> {
     Def(MacroDefinition<'a>),
     /// A `macro_rules!` or `macro` the caller prepared once.
     Prepared(&'d Prepared<'d>),
+    /// A `macro_rules!` or `macro` whose rules did not compile, kept once with the compile's
+    /// error (blaze-scope's `Kept::Failed`): every call of it fails with `error`, never a
+    /// compile tried again at each call.
+    Failed { def: &'d MacroDefinition<'d>, error: blaze_expand::ExpandError },
 }
 
 /// What a call's path names for `kind` (a function-like call, an attribute or a derive), as
@@ -717,6 +721,8 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 let (def, prepared) = match &current.resolved {
                     Resolved::Def(def) => (def, None),
                     Resolved::Prepared(prepared) => (prepared.def(), Some(*prepared)),
+                    // The kept compile error, as a call whose expansion stopped reports it.
+                    Resolved::Failed { error, .. } => return Err(Refused::Failed(Failure::Expand(*error))),
                 };
                 let refs: AVec<'_, &TokenStream<'_>> = {
                     let mut refs = Vec::with_capacity_in(current.answers.len(), self.alloc);
@@ -795,6 +801,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                         let def_krate = match &current.resolved {
                             Resolved::Def(def) => def.site().krate,
                             Resolved::Prepared(prepared) => prepared.def().site().krate,
+                            Resolved::Failed { def, .. } => def.site().krate,
                         };
                         let non_local = self.local_site().is_some_and(|local| def_krate != local.krate);
                         return Ok((key, tokens, non_local));
@@ -1242,6 +1249,8 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         let own;
         let prepared = match resolved {
             Resolved::Prepared(prepared) => prepared,
+            // Its rules did not compile (the error kept once): the attribute's expansion failed.
+            Resolved::Failed { .. } => return Expansion::Failed,
             Resolved::Def(d) => {
                 def = d;
                 let Ok(p) = prepare(&def) else { return Expansion::Failed };
@@ -1285,7 +1294,7 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
         let def = match self.resolve(path, PathAt { mark: path_mark, written: None, block: None }, ProcKind::Derive) {
             Ok(Resolved::Def(def)) => def,
             // A `macro_rules!` is no derive.
-            Ok(Resolved::Prepared(_)) => return Expansion::Unresolved(Unresolved::NotADerive),
+            Ok(Resolved::Prepared(_) | Resolved::Failed { .. }) => return Expansion::Unresolved(Unresolved::NotADerive),
             Err(why) => return why.expansion(),
         };
         let site = CallSite { edition, panic_edition: edition, ctx: Ctx::root(edition) };

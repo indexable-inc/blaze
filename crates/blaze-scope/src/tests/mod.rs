@@ -38,6 +38,7 @@ mod macro_gen_dollar_crate;
 mod entry;
 mod failed_call;
 mod failed_record;
+mod failures_kept;
 mod implicit_main;
 mod main_call;
 mod include_data;
