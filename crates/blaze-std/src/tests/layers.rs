@@ -125,7 +125,7 @@ fn make(hosting: &Hosting, table: &HostTable, step: &Step) -> Answer {
             }
             Step::Clock { which } => (table.clock)(table.host, *which),
             Step::Escaped { effect } => {
-                let mut bytes = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+                let mut bytes = blaze_own::Vec::new_in(blaze_own::testing::heap().shared());
                 let (_, budget) = guest::codec::effect(&mut bytes, effect).expect("an effect the escape carries");
                 hosting.put(0, &bytes);
                 (table.effect)(table.host, 0, bytes.len(), budget)
