@@ -2655,7 +2655,7 @@ impl FreezeReset<'_, '_> {
     /// dropped before invoking this.
     pub fn reset_and_trim(&self) -> Option<(usize, usize)> {
         let mut frame = self.cell.borrow_mut();
-        let exhausted = frame.take_exhaustion().map(|used| (used, frame.reserved()));
+        let exhausted = frame.take_refusal().map(|full| (full.used, frame.reserved()));
         frame.reset();
         if frame.committed() > self.keep {
             frame.trim(self.keep);

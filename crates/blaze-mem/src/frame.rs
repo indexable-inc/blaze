@@ -544,13 +544,6 @@ impl Frame {
         self.exhaustion.take().map(|(used, wanted)| self.full(used, wanted))
     }
 
-    /// The use of [`Frame::take_refusal`]'s account alone: beside it until its callers
-    /// (blaze-ladder tables/head.rs, tables/task.rs; blaze-cli engine_bodies.rs) port, then
-    /// deleted.
-    pub fn take_exhaustion(&self) -> Option<usize> {
-        self.exhaustion.take().map(|(used, _)| used)
-    }
-
     fn full(&self, used: usize, wanted: usize) -> Full {
         Full { who: self.who(), bound: self.bound(), used, wanted }
     }

@@ -6632,7 +6632,7 @@ mod parallel_determinism_tests {
                 blaze_own::Vec::from_slice_in(&*items, h_alloc)
             }));
             assert!(par.map_calls.load(Ordering::Relaxed) >= 1, "the wave ran through `par.map`");
-            ran.map_err(|_| arena_box.root.refusal())
+            ran.map_err(|_| arena_box.root.refused_why())
         };
 
         match solve(1 << 20) {

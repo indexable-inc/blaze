@@ -146,7 +146,7 @@ pub const fn class_of(size: usize) -> Option<usize> {
     Some(SMALL_CLASSES + STEPS * (shift - SMALL_SHIFT) as usize + (step - 1))
 }
 
-/// Why a root refused a take (kept as [`Root::refusal`] says).
+/// Why a root refused a take (kept as [`Root::refused_why`] says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refused {
     /// The reservation has no room for `wanted` more bytes.
@@ -409,7 +409,7 @@ fn stuck(class: usize, tag: Tag) -> ! {
     )
 }
 
-/// Cold error-reporting slots for [`Root::refusal`], grouped on their own 128-byte cache line
+/// Cold error-reporting slots for [`Root::refused_why`], grouped on their own 128-byte cache line
 /// so cold refusal state never shares a line with hot allocation atomics or free lists.
 struct RefusalSlots {
     kind: AtomicU8,
@@ -440,7 +440,7 @@ pub struct Root {
     shared_mode: AtomicBool,
     /// The end of the carved part, an offset into the reservation (hot CAS on carve/uncarve).
     carved: Padded<AtomicUsize>,
-    /// The last refusal, for [`Root::refusal`]: its kind ([`Refused`]'s codes), the size it
+    /// The last refusal, for [`Root::refused_why`]: its kind ([`Refused`]'s codes), the size it
     /// named and the kernel's error number. Written by the refusing thread, read whole only by
     /// the caller it refused (another thread's refusal at once may mix the fields).
     refusal: Padded<RefusalSlots>,
@@ -639,13 +639,6 @@ impl Root {
         Some(why.error(self.region.tag(), self.region.reserved()))
     }
 
-    /// [`Root::refused_why`] under its old name, beside it until its last caller (blaze-scope
-    /// resolve.rs's parallel-arena test) ports; then deleted (rule 92: `refusal` is
-    /// `Describe::refusal`'s name, the [`Full`]).
-    pub fn refusal(&self) -> Option<MemError> {
-        self.refused_why()
-    }
-
     /// Where `ptr` is within the reservation, if it is in it: the same on every run of the same
     /// calls on one thread (see the module).
     pub fn offset_of(&self, ptr: NonNull<u8>) -> Option<usize> {
@@ -653,7 +646,7 @@ impl Root {
         (at < self.region.reserved()).then_some(at)
     }
 
-    /// Keeps `why` for [`Root::refusal`]; the allocator's error.
+    /// Keeps `why` for [`Root::refused_why`]; the allocator's error.
     #[cold]
     fn refuse(&self, why: Refused) -> AllocError {
         let (kind, wanted, errno) = match why {
