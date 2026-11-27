@@ -17,12 +17,19 @@
 //! the seed and the identity alone), and [`bytes`], the one byte comparison (where two byte
 //! strings first differ, by the CPU's SIMD). The invalidation oracle, `blaze-v2-proof`, uses
 //! both; it holds what compares two builds' records (`under`, `over`, `apart`).
+//!
+//! Everything here but [`bytes`]' detection of the CPU's paths is on `core`: a setting is read
+//! in the allocator its caller names, and a refusal borrows what it names from its input. The
+//! root is not `no_std` yet: [`bytes::fastest`] reads the CPU in place (see there).
 
 #![feature(allocator_api)]
 
 pub mod bytes;
 
-use std::{alloc::Global, fmt};
+use core::alloc::Allocator;
+use core::fmt;
+use core::num::ParseFloatError;
+use core::ops::Deref;
 
 use blaze_data::{Cursor, FromValue, ShapeError};
 use blaze_ids::{ContentId, Hasher};
@@ -53,24 +60,50 @@ impl<A: core::alloc::Allocator + Clone> FromValue<A> for Setting {
     }
 }
 
-/// A value of [`VAR`] that is no [`Setting`].
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct SettingError {
-    pub value: String,
-    pub why: String,
+/// A value of [`VAR`] that is no [`Setting`]: the value, borrowed, and why.
+pub enum SettingError<'v, A: Allocator> {
+    /// It begins as an object and is no JSON.
+    Json { value: &'v str, error: blaze_json::Error },
+    /// A JSON object that is no setting: an unknown field, no `rate`, a field of another kind.
+    Shape { value: &'v str, error: ShapeError<A> },
+    /// A bare value that is no number.
+    Rate { value: &'v str, error: ParseFloatError },
+    /// A rate that is not from 0 to 1.
+    OutOfRange { value: &'v str, rate: f64 },
 }
 
-impl fmt::Display for SettingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{VAR}={:?}: {}; it takes a rate from 0 to 1 (`0.01`) or `{{\"rate\": 0.01, \"seed\": 7}}`",
-            self.value, self.why
-        )
+impl<A: Allocator> SettingError<'_, A> {
+    /// The value of [`VAR`] refused.
+    pub fn value(&self) -> &str {
+        match self {
+            SettingError::Json { value, .. }
+            | SettingError::Shape { value, .. }
+            | SettingError::Rate { value, .. }
+            | SettingError::OutOfRange { value, .. } => value,
+        }
     }
 }
 
-impl std::error::Error for SettingError {}
+impl<A: Allocator> fmt::Display for SettingError<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{VAR}={:?}: ", self.value())?;
+        match self {
+            SettingError::Json { error, .. } => write!(f, "{error}")?,
+            SettingError::Shape { error, .. } => write!(f, "{error}")?,
+            SettingError::Rate { error, .. } => write!(f, "{error}")?,
+            SettingError::OutOfRange { rate, .. } => write!(f, "the rate {rate} is not from 0 to 1")?,
+        }
+        f.write_str("; it takes a rate from 0 to 1 (`0.01`) or `{\"rate\": 0.01, \"seed\": 7}`")
+    }
+}
+
+impl<A: Allocator> fmt::Debug for SettingError<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl<A: Allocator> core::error::Error for SettingError<'_, A> {}
 
 impl Default for Setting {
     fn default() -> Setting {
@@ -84,29 +117,33 @@ impl Setting {
     /// Every hit, seed 0.
     pub const ALL: Setting = Setting { rate: 1.0, seed: 0 };
 
-    /// The setting `value` spells.
-    pub fn parse(value: &str) -> Result<Setting, SettingError> {
-        let refused = |why: String| SettingError { value: value.to_owned(), why }; // alloc: an error
+    /// The setting `value` spells. An object form is read in `alloc`, and freed before this
+    /// returns; what a refusal holds of it is in `alloc` too.
+    pub fn parse<A: Allocator + Clone>(value: &str, alloc: A) -> Result<Setting, SettingError<'_, A>> {
         let trimmed = value.trim();
         let setting = if trimmed.starts_with('{') {
-            let object = blaze_json::read_in(trimmed.as_bytes(), blaze_json::Limits::DEFAULT, Global)
-                .map_err(|e| refused(e.to_string()))?;
-            Cursor::root(&object, Global).get::<Setting>().map_err(|e| refused(e.to_string()))?
+            let object = blaze_json::read_in(trimmed.as_bytes(), blaze_json::Limits::DEFAULT, alloc.clone())
+                .map_err(|error| SettingError::Json { value, error })?;
+            Cursor::root(&object, alloc).get::<Setting>().map_err(|error| SettingError::Shape { value, error })?
         } else {
-            let rate = trimmed.parse::<f64>().map_err(|e| refused(e.to_string()))?;
+            let rate = trimmed.parse::<f64>().map_err(|error| SettingError::Rate { value, error })?;
             Setting { rate, seed: 0 }
         };
         if !(0.0..=1.0).contains(&setting.rate) {
-            return Err(refused(format!("the rate {} is not from 0 to 1", setting.rate))); // alloc: an error
+            return Err(SettingError::OutOfRange { value, rate: setting.rate });
         }
         Ok(setting)
     }
 
-    /// The setting of a request whose environment is `env`: [`Setting::OFF`] when it names
-    /// no [`VAR`], the last one when it names it more than once (as a shell's does).
-    pub fn from_env(env: &[(String, String)]) -> Result<Setting, SettingError> {
-        match env.iter().rev().find(|(name, _)| name == VAR) {
-            Some((_, value)) => Setting::parse(value),
+    /// The setting of a request whose environment is `env` (each variable's name and value):
+    /// [`Setting::OFF`] when it names no [`VAR`], the last one when it names it more than once
+    /// (as a shell's does).
+    pub fn from_env<'v, A: Allocator + Clone>(
+        env: &[(&'v str, &'v str)],
+        alloc: A,
+    ) -> Result<Setting, SettingError<'v, A>> {
+        match env.iter().rev().find(|(name, _)| *name == VAR) {
+            Some(&(_, value)) => Setting::parse(value, alloc),
             None => Ok(Setting::OFF),
         }
     }
@@ -164,16 +201,21 @@ pub struct Hit<'a> {
 /// What a compute step implements to be checked: the value of `hit` computed again from its
 /// inputs, never read from the store or a memo. `Err` is why it could not be computed.
 pub trait Recompute {
-    fn recompute(&self, hit: &Hit<'_>) -> Result<Vec<u8>, String>;
+    /// The value's bytes, in whatever the step holds them in (its frame's vector, a mapping).
+    type Bytes: Deref<Target = [u8]>;
+    /// Why the step could not compute it: the step's own typed error.
+    type Error: fmt::Display;
+
+    fn recompute(&self, hit: &Hit<'_>) -> Result<Self::Bytes, Self::Error>;
 }
 
-/// A recomputed value that is not the stored one.
+/// A recomputed value that is not the stored one: what it names borrowed from the [`Hit`].
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Mismatch {
-    pub function: String,
+pub struct Mismatch<'a> {
+    pub function: &'a str,
     pub identity: ContentId,
-    /// The entry's reads, as `(what, hash)`.
-    pub reads: Vec<(String, ContentId)>,
+    /// The entry's reads.
+    pub reads: &'a [RecordedRead<'a>],
     /// The first byte offset at which they differ: the shorter's length when one is the
     /// other's prefix.
     pub at: usize,
@@ -196,7 +238,7 @@ impl fmt::Display for Byte {
     }
 }
 
-impl fmt::Display for Mismatch {
+impl fmt::Display for Mismatch<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -214,31 +256,31 @@ impl fmt::Display for Mismatch {
             return f.write_str("its entry recorded no reads (it is keyed by its whole content)");
         }
         f.write_str("its entry's reads: ")?;
-        for (n, (what, hash)) in self.reads.iter().enumerate() {
+        for (n, read) in self.reads.iter().enumerate() {
             if n > 0 {
                 f.write_str(", ")?;
             }
-            write!(f, "{what} = {hash}")?;
+            write!(f, "{} = {}", read.what, read.hash)?;
         }
         Ok(())
     }
 }
 
-impl std::error::Error for Mismatch {}
+impl core::error::Error for Mismatch<'_> {}
 
-/// Why a sampled hit failed its check.
+/// Why a sampled hit failed its check: `E` is the step's [`Recompute::Error`].
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum VerifyError {
-    Mismatch(Mismatch),
+pub enum VerifyError<'a, E> {
+    Mismatch(Mismatch<'a>),
     /// Computing it again failed, where the store had a value.
     Recompute {
-        function: String,
+        function: &'a str,
         identity: ContentId,
-        why: String,
+        why: E,
     },
 }
 
-impl fmt::Display for VerifyError {
+impl<E: fmt::Display> fmt::Display for VerifyError<'_, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VerifyError::Mismatch(it) => it.fmt(f),
@@ -250,16 +292,15 @@ impl fmt::Display for VerifyError {
     }
 }
 
-impl std::error::Error for VerifyError {}
+impl<E: fmt::Display + fmt::Debug> core::error::Error for VerifyError<'_, E> {}
 
 /// `Ok` when `recomputed` is the bytes `hit` holds, else the [`Mismatch`] naming where.
-pub fn compare(hit: &Hit<'_>, recomputed: &[u8]) -> Result<(), Mismatch> {
+pub fn compare<'a>(hit: &Hit<'a>, recomputed: &[u8]) -> Result<(), Mismatch<'a>> {
     let Some(at) = bytes::first_difference(hit.stored, recomputed) else { return Ok(()) };
     Err(Mismatch {
-        function: hit.function.to_owned(), // alloc: an error
+        function: hit.function,
         identity: hit.identity,
-        // alloc: an error
-        reads: hit.reads.iter().map(|it| (it.what.to_owned(), it.hash)).collect(),
+        reads: hit.reads,
         at,
         stored: hit.stored.get(at).copied(),
         recomputed: recomputed.get(at).copied(),
@@ -270,12 +311,12 @@ pub fn compare(hit: &Hit<'_>, recomputed: &[u8]) -> Result<(), Mismatch> {
 
 /// Checks `hit` when `setting` samples it: `Ok(false)` when it does not, `Ok(true)` when
 /// `step` computed it again to the same bytes.
-pub fn check(setting: &Setting, hit: &Hit<'_>, step: &impl Recompute) -> Result<bool, VerifyError> {
+pub fn check<'a, R: Recompute>(setting: &Setting, hit: &Hit<'a>, step: &R) -> Result<bool, VerifyError<'a, R::Error>> {
     if !setting.sampled(&hit.identity) {
         return Ok(false);
     }
     let recomputed = step.recompute(hit).map_err(|why| VerifyError::Recompute {
-        function: hit.function.to_owned(), // alloc: an error
+        function: hit.function,
         identity: hit.identity,
         why,
     })?;

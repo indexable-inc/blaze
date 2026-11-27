@@ -16,6 +16,12 @@
 //! and pays a call and a byte loop per difference: one pass more over up to a piece, and on
 //! short outputs, most of what the checks compare, the call and the byte loop are the whole
 //! cost. `scalar` is the reference every path is tested against (`tests.rs`).
+//!
+//! Still ambient (rule 75), and the one reason the crate is not `no_std`: [`available`] reads
+//! the CPU in place (`std::arch`'s detection macros) and [`fastest`] keeps its answer in a
+//! process-wide `OnceLock`. The end state takes the CPU's features as a value its driver found
+//! once (`blaze_sys::cpu::CpuFeatures::detect`), as a proof type only detection makes, so a
+//! vector path is never run on a value a caller made up; bstd hands no such grant yet.
 
 #![allow(unsafe_code)]
 
@@ -122,7 +128,7 @@ fn scalar(a: &[u8], b: &[u8], from: usize) -> Option<usize> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw")]
 unsafe fn avx512(a: &[u8], b: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::{
+    use core::arch::x86_64::{
         __m512i, _mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_maskz_loadu_epi8,
     };
     let (n, pa, pb) = (a.len(), a.as_ptr(), b.as_ptr());
@@ -200,7 +206,7 @@ unsafe fn avx512(a: &[u8], b: &[u8]) -> Option<usize> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn avx2(a: &[u8], b: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    use core::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
     let (n, pa, pb) = (a.len(), a.as_ptr(), b.as_ptr());
     /// A bit per byte, set where the bytes are equal.
     ///
@@ -274,7 +280,7 @@ unsafe fn avx2(a: &[u8], b: &[u8]) -> Option<usize> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
 unsafe fn sse2(a: &[u8], b: &[u8]) -> Option<usize> {
-    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+    use core::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
     let (n, pa, pb) = (a.len(), a.as_ptr(), b.as_ptr());
     /// A bit per byte in the low 16, set where the bytes are equal.
     ///
@@ -348,7 +354,7 @@ unsafe fn sse2(a: &[u8], b: &[u8]) -> Option<usize> {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn neon(a: &[u8], b: &[u8]) -> Option<usize> {
-    use std::arch::aarch64::{
+    use core::arch::aarch64::{
         uint8x16_t, vandq_u8, vceqq_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8,
         vreinterpretq_u16_u8, vshrn_n_u16,
     };

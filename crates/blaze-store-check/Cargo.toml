@@ -19,6 +19,8 @@ blaze-ids.workspace = true
 blaze-json.workspace = true
 
 [dev-dependencies]
+# A test's allocator (`blaze_own::testing::heap()`), in place of the global heap.
+blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 
 [lints]

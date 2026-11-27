@@ -69,12 +69,12 @@ fn a_mismatch_names_the_function_identity_reads_and_byte() {
 fn sampling_is_deterministic_and_near_the_rate() {
     let ids: Vec<ContentId> =
         (0..4000u32).map(|n| ContentId::of("blaze v2 verify test 1", &n.to_le_bytes())).collect();
-    let tenth = Setting::parse("0.1").unwrap();
+    let tenth = Setting::parse("0.1", heap()).unwrap();
     let taken: Vec<bool> = ids.iter().map(|it| tenth.sampled(it)).collect();
     assert_eq!(taken, ids.iter().map(|it| tenth.sampled(it)).collect::<Vec<_>>());
     let count = taken.iter().filter(|it| **it).count();
     assert!((300..500).contains(&count), "{count} of 4000 at a rate of 0.1");
-    let other = Setting::parse(r#"{"rate": 0.1, "seed": 3}"#).unwrap();
+    let other = Setting::parse(r#"{"rate": 0.1, "seed": 3}"#, heap()).unwrap();
     assert_ne!(taken, ids.iter().map(|it| other.sampled(it)).collect::<Vec<_>>());
     assert!(ids.iter().all(|it| Setting::ALL.sampled(it) && !Setting::OFF.sampled(it)));
 }
@@ -83,19 +83,27 @@ fn sampling_is_deterministic_and_near_the_rate() {
 #[test]
 fn a_bad_setting_is_refused() {
     for bad in ["", "yes", "1.5", "-0.1", r#"{"rate": 0.1, "sed": 3}"#, r#"{"seed": 3}"#] {
-        let why = Setting::parse(bad).unwrap_err().to_string();
+        let why = Setting::parse(bad, heap()).unwrap_err().to_string();
         assert!(why.starts_with(VAR), "{bad}: {why}");
     }
-    let env = |value: &str| vec![(VAR.to_owned(), value.to_owned())];
-    assert_eq!(Setting::from_env(&[]), Ok(Setting::OFF));
-    assert_eq!(Setting::from_env(&env("1")), Ok(Setting::ALL));
-    assert!(Setting::from_env(&env("x")).is_err());
+    let env = |value: &'static str| [(VAR, value)];
+    assert_eq!(Setting::from_env(&[], heap()).unwrap(), Setting::OFF);
+    assert_eq!(Setting::from_env(&env("1"), heap()).unwrap(), Setting::ALL);
+    assert!(Setting::from_env(&env("x"), heap()).is_err());
+}
+
+/// The test's allocator: blaze-own's test heap.
+fn heap() -> blaze_own::Alloc<'static> {
+    blaze_own::testing::heap().alloc()
 }
 
 struct Again(Vec<u8>);
 
 impl Recompute for Again {
-    fn recompute(&self, _: &Hit<'_>) -> Result<Vec<u8>, String> {
+    type Bytes = Vec<u8>;
+    type Error = core::convert::Infallible;
+
+    fn recompute(&self, _: &Hit<'_>) -> Result<Vec<u8>, core::convert::Infallible> {
         Ok(self.0.clone())
     }
 }
