@@ -20,7 +20,8 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let backing = cfg.parsed::<f32>(Var::ShotBacking).filter(|b| *b > 0.0).unwrap_or(2.0);
     let (w, h) = (1280.0_f32, 800.0_f32);
     let mut renderer =
-        Renderer::new(objc2_metal::MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, grants.alloc);
+        Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, grants.alloc)
+            .map_err(|e| format!("{}", blaze_text::Shown(&e)))?;
     let mut app = App::new(Arc::new(|| {}), grants)?;
     // The edits saved through the world api (src/world_api.rs), as a launch applies them.
     app.replay_world();
