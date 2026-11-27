@@ -5,8 +5,8 @@
 //!
 //! Times are nanoseconds since the build began and counts are integers: no floats.
 
+use core::fmt;
 use std::alloc::Global;
-use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 
 use blaze_kit::Heap4;
@@ -133,18 +133,72 @@ impl NodeOf<'_> {
     }
 }
 
-/// Why an [`Event::Nodes`] cannot be read: its columns disagree, or its nodes wait for each
-/// other in a cycle.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Malformed(pub String);
+/// How many of the nodes in a cycle [`Malformed::Cycle`] names; the rest it counts.
+pub const CYCLE_SHOWN: usize = 8;
 
-impl fmt::Display for Malformed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a record of nodes is malformed: {}", self.0)
+/// An offsets column of an [`Event::Nodes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    NameAt,
+    DepsAt,
+}
+
+impl Column {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Column::NameAt => "name_at",
+            Column::DepsAt => "deps_at",
+        }
     }
 }
 
-impl std::error::Error for Malformed {}
+/// Why an [`Event::Nodes`] cannot be read: its columns disagree, or its nodes wait for each
+/// other in a cycle. Each names the column, node or ids at fault; nothing is allocated for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Malformed {
+    /// `column` holds `offsets` offsets where `len` nodes into `end` entries need `len + 1`,
+    /// from 0 to `end`.
+    Offsets { column: Column, offsets: usize, len: usize, end: usize },
+    /// `column`'s offset for node `at + 1` is below the one for node `at`.
+    GoesBack { column: Column, at: usize },
+    /// `len` ids from `first` go past `u32::MAX`.
+    IdsPastU32 { len: usize, first: u32 },
+    /// `name_at` cuts a character of `names` at node `at`.
+    CutsCharacter { at: usize },
+    /// Nodes wait for each other: the first `shown_len` ids of them in `shown`, and `more`
+    /// beside those.
+    Cycle { shown: [u32; CYCLE_SHOWN], shown_len: u8, more: usize },
+}
+
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a record of nodes is malformed: ")?;
+        match *self {
+            Malformed::Offsets { column, offsets, len, end } => {
+                let column = column.name();
+                write!(f, "{column} of {offsets} offsets for {len} nodes and {end} entries")
+            }
+            Malformed::GoesBack { column, at } => write!(f, "{} goes back at node {at}", column.name()),
+            Malformed::IdsPastU32 { len, first } => write!(f, "{len} ids from {first} past u32"),
+            Malformed::CutsCharacter { at } => write!(f, "name_at cuts a character at node {at}"),
+            Malformed::Cycle { shown, shown_len, more } => {
+                f.write_str("nodes ")?;
+                for (i, id) in shown.iter().take(usize::from(shown_len)).enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{id}")?;
+                }
+                if more > 0 {
+                    write!(f, " and {more} more")?;
+                }
+                f.write_str(" wait for each other")
+            }
+        }
+    }
+}
+
+impl core::error::Error for Malformed {}
 
 /// What reads [`Event::Nodes`] records keeps from one to the next: the order of the last one
 /// read ([`Order::places`]) and the buffers that found it.
@@ -185,16 +239,12 @@ impl Order {
 
 /// `at` holds offsets for `len` nodes into `end` entries: `len + 1` of them, from 0 to `end`,
 /// never going back.
-fn offsets(column: &str, at: &[u32], len: usize, end: usize) -> Result<(), Malformed> {
+fn offsets(column: Column, at: &[u32], len: usize, end: usize) -> Result<(), Malformed> {
     if at.len() != len + 1 || at[0] != 0 || at[len] as usize != end {
-        let offsets = at.len();
-        // alloc: error path, a malformed record.
-        let why = format!("{column} of {offsets} offsets for {len} nodes and {end} entries");
-        return Err(Malformed(why));
+        return Err(Malformed::Offsets { column, offsets: at.len(), len, end });
     }
     match at.windows(2).position(|pair| pair[0] > pair[1]) {
-        // alloc: error path, a malformed record.
-        Some(i) => Err(Malformed(format!("{column} goes back at node {i}"))),
+        Some(i) => Err(Malformed::GoesBack { column, at: i }),
         None => Ok(()),
     }
 }
@@ -214,14 +264,12 @@ impl<'a> NodeBatch<'a> {
         order.places.clear();
         let len = kinds.len();
         if u32::try_from(len).ok().and_then(|it| first.checked_add(it)).is_none() {
-            // alloc: error path, a malformed record.
-            return Err(Malformed(format!("{len} ids from {first} past u32")));
+            return Err(Malformed::IdsPastU32 { len, first });
         }
-        offsets("name_at", name_at, len, names.len())?;
-        offsets("deps_at", deps_at, len, deps.len())?;
+        offsets(Column::NameAt, name_at, len, names.len())?;
+        offsets(Column::DepsAt, deps_at, len, deps.len())?;
         if let Some(i) = name_at.iter().position(|&at| !names.is_char_boundary(at as usize)) {
-            // alloc: error path, a malformed record.
-            return Err(Malformed(format!("name_at cuts a character at node {i}")));
+            return Err(Malformed::CutsCharacter { at: i });
         }
         let batch = NodeBatch { first, kinds, names, name_at, deps, deps_at };
         batch.order(order)?;
@@ -323,23 +371,15 @@ impl<'a> NodeBatch<'a> {
     /// Why the nodes still `waiting` cannot go: they wait for each other.
     #[cold]
     fn cycle(&self, waiting: &[u32]) -> Malformed {
-        const SHOWN: usize = 8;
         let mut stuck =
             (0..self.len()).filter(|&at| waiting[at] > 0).map(|at| self.first + at as u32);
-        // alloc: error path, a record of nodes that wait for each other.
-        let mut why = String::from("nodes ");
-        for (i, id) in stuck.by_ref().take(SHOWN).enumerate() {
-            if i > 0 {
-                why.push_str(", ");
-            }
-            let _ = write!(why, "{id}");
+        let mut shown = [0; CYCLE_SHOWN];
+        let mut shown_len = 0u8;
+        for (slot, id) in shown.iter_mut().zip(stuck.by_ref()) {
+            *slot = id;
+            shown_len += 1;
         }
-        let more = stuck.count();
-        if more > 0 {
-            let _ = write!(why, " and {more} more");
-        }
-        why.push_str(" wait for each other");
-        Malformed(why)
+        Malformed::Cycle { shown, shown_len, more: stuck.count() }
     }
 }
 

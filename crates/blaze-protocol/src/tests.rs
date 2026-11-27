@@ -575,12 +575,20 @@ fn a_malformed_record_of_nodes_is_refused() {
 /// message built from a list of the stuck ones did.
 #[test]
 fn a_long_cycle_names_eight_nodes() {
-    use crate::events::{NodeKind, Order};
+    use crate::events::{Malformed, NodeKind, Order};
     let deps: Vec<[u32; 1]> = (0..11).map(|at| [(at + 1) % 11]).collect();
     let nodes: Vec<(NodeKind, &str, &[u32])> =
         deps.iter().map(|dep| (NodeKind::Codegen, "n", &dep[..])).collect();
-    let why = nodes_record(0, &nodes).nodes(&mut Order::default()).unwrap().unwrap_err().0;
-    assert_eq!(why, "nodes 0, 1, 2, 3, 4, 5, 6, 7 and 3 more wait for each other");
+    let why = nodes_record(0, &nodes).nodes(&mut Order::default()).unwrap().unwrap_err();
+    assert_eq!(
+        why,
+        Malformed::Cycle { shown: [0, 1, 2, 3, 4, 5, 6, 7], shown_len: 8, more: 3 },
+        "{why}"
+    );
+    assert_eq!(
+        why.to_string(),
+        "a record of nodes is malformed: nodes 0, 1, 2, 3, 4, 5, 6, 7 and 3 more wait for each other"
+    );
 }
 
 /// `Cause::shown` writes what `Cause::short` says, each the words they said before.
