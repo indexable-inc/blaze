@@ -31,5 +31,6 @@ lines of Rust): blaze-cas is now `Key`, `Corrupt` and `plain`, and blaze-bench's
 reads the plain store. The method, the table and what was kept and why are in the notes'
 rounds/wave-1122-arch/DEAD-CRATES.md.
 
-Still excluded from the workspace and NOT deleted: `crates/harness` (the native app, its own
-build) and `crates/blaze-hvbox` (never in git).
+Since 2026-11-27 (decisions.json D223) nothing of blaze's own code is outside the one workspace:
+`crates/harness`'s crates, `crates/blaze-shell` and the site's wasm crates are members, and
+`crates/blaze-hvbox`, never in git, is not in this tree.
