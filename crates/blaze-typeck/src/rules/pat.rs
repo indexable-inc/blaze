@@ -16,19 +16,31 @@
 //! A pattern's children are pushed all at once, in reverse so they run left to right; the
 //! pattern's type needs no result of theirs.
 //!
+//! The alternatives of an or-pattern bind the same names, each with the same annotation and
+//! type (E0408, E0409, E0308: `unify_or_bindings`).
+//!
 //! Omitted for now: recording the peeled references (`pat_adjustments`, which MIR building
-//! reads), `box` and deref patterns, checking that every alternative binds the exact same set of
-//! names (E0408), and the 2024 rule's exact diagnostic split (one code here).
+//! reads), `box` and deref patterns, and the 2024 rule's exact diagnostic split (one code
+//! here).
 
 use blaze_own::{Alloc, Vec};
 
-use crate::body::{Lit, Pat};
+use crate::body::{BindAnn, Lit, Pat};
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
-use crate::ids::{Edition, Mutbl, PatId};
+use crate::error::{CheckError, Malformed, Stop};
+use crate::ids::{Edition, Mutbl, Name, PatId};
 use crate::machine::{FieldNameSet, Frame, Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
+
+/// One binding of an or-pattern's alternative ([`Machine::or_alt_bindings`]): its name, its
+/// annotation as written, and its pattern (whose type is `local_ty`'s row).
+#[derive(Clone, Copy)]
+struct OrBinding {
+    name: Name,
+    ann: BindAnn,
+    pat: PatId,
+}
 
 /// The mode code a `ref` default gives to a reference of mutability `m` (`peel_off_references`).
 fn peeled_mode(mode: u32, m: Mutbl) -> u32 {
@@ -502,9 +514,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(false)
     }
 
-    /// Unifies the binding types of every alternative of `Pat::Or` `p` against the first
-    /// alternative's bindings of the same name (rustc E0308 / inference across `(Err(e), _) |
-    /// (_, Err(e))`). Iterative worklist, bounded by `self.body.pats.len()`.
+    /// The bindings of the alternatives of `Pat::Or` `p` agree (the Reference, "Patterns",
+    /// "Or-patterns": "every binding in each pattern of an or-pattern must be bound in every
+    /// other pattern, with the same binding mode and type" — rustc's resolve
+    /// `check_consistent_bindings`, here where the patterns are):
+    /// - a name one alternative binds and another does not is E0408 at the alternative that
+    ///   lacks it (once per name and alternative). Without it the arm's body reads a local
+    ///   the matched alternative never wrote;
+    /// - a name bound with another annotation (`ref`, `ref mut`, `mut`, as written) than in the
+    ///   first alternative is E0409 at that binding;
+    /// - a name's type in each alternative is the first's (E0308 when they differ, and
+    ///   inference across `(Err(e), _) | (_, Err(e))`).
+    ///
+    /// Nested or-patterns check themselves; here each contributes every name any of its
+    /// alternatives binds.
     fn unify_or_bindings(&mut self, p: PatId) -> Result<(), Stop> {
         let Pat::Or { alts } = self.body.pat(p)? else {
             return Ok(());
@@ -516,22 +539,52 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if rest.is_empty() {
             return Ok(());
         }
-        let limit = self.body.pats.len().saturating_mul(2).saturating_add(16);
-        let mut first_binds: Vec<(crate::ids::Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut first_binds: Vec<OrBinding, Alloc<'a>> = Vec::new_in(self.alloc);
+        self.or_alt_bindings(first, &mut first_binds)?;
+        let mut alt_binds: Vec<OrBinding, Alloc<'a>> = Vec::new_in(self.alloc);
+        // The names reported missing from the first alternative, each once.
+        let mut missing_first: Vec<Name, Alloc<'a>> = Vec::new_in(self.alloc);
+        for &alt in rest {
+            alt_binds.clear();
+            self.or_alt_bindings(alt, &mut alt_binds)?;
+            for b in first_binds.iter().copied() {
+                let Some(a) = alt_binds.iter().copied().find(|a| a.name == b.name) else {
+                    self.diag(DiagCode::OrPatternUnbound, At::Pat(alt), About::name(b.name));
+                    continue;
+                };
+                if a.ann != b.ann {
+                    self.diag(DiagCode::OrPatternBindingMode, At::Pat(a.pat), About::name(b.name));
+                }
+                if let (Some(&first_ty), Some(&alt_ty)) = (self.local_ty.get(b.pat.ix()), self.local_ty.get(a.pat.ix())) {
+                    self.demand_eq(At::Pat(a.pat), first_ty, alt_ty)?;
+                }
+            }
+            for a in alt_binds.iter().copied() {
+                if !first_binds.iter().any(|b| b.name == a.name) && !missing_first.contains(&a.name) {
+                    missing_first.push(a.name);
+                    self.diag(DiagCode::OrPatternUnbound, At::Pat(first), About::name(a.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every binding of the pattern `alt` into `out`, each name once (its first binding),
+    /// through nested or-patterns' every alternative. A tree of the body's patterns visits
+    /// each pattern at most once: more steps than the body has patterns is a malformed body.
+    fn or_alt_bindings(&self, alt: PatId, out: &mut Vec<OrBinding, Alloc<'a>>) -> Result<(), Stop> {
         let mut work: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
-        work.push(first);
+        work.push(alt);
         let mut steps = 0usize;
         while let Some(cur) = work.pop() {
             steps += 1;
-            if steps > limit {
-                return Ok(());
+            if steps > self.body.pats.len() {
+                return Err(CheckError::Malformed(Malformed::Pat(cur)).into());
             }
             match self.body.pat(cur)? {
-                Pat::Bind { name, sub, .. } => {
-                    if let Some(&ty) = self.local_ty.get(cur.ix())
-                        && !first_binds.iter().any(|&(n, _)| n == name)
-                    {
-                        first_binds.push((name, ty));
+                Pat::Bind { ann, name, sub, .. } => {
+                    if !out.iter().any(|b| b.name == name) {
+                        out.push(OrBinding { name, ann, pat: cur });
                     }
                     if let Some(sub) = sub {
                         work.push(sub);
@@ -547,42 +600,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
-            }
-        }
-        if first_binds.is_empty() {
-            return Ok(());
-        }
-        for &alt in rest {
-            work.clear();
-            work.push(alt);
-            let mut alt_steps = 0usize;
-            while let Some(cur) = work.pop() {
-                alt_steps += 1;
-                if alt_steps > limit {
-                    break;
-                }
-                match self.body.pat(cur)? {
-                    Pat::Bind { name, sub, .. } => {
-                        if let Some(&(_, first_ty)) = first_binds.iter().find(|&&(n, _)| n == name)
-                            && let Some(&alt_ty) = self.local_ty.get(cur.ix())
-                        {
-                            self.demand_eq(At::Pat(cur), first_ty, alt_ty)?;
-                        }
-                        if let Some(sub) = sub {
-                            work.push(sub);
-                        }
-                    }
-                    Pat::Ref { inner, .. } => work.push(inner),
-                    Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
-                        work.extend_from_slice(self.body.pat_list(elems)?);
-                    }
-                    Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                        for fp in self.body.field_pat_list(fields)? {
-                            work.push(fp.pat);
-                        }
-                    }
-                    Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
-                }
             }
         }
         Ok(())

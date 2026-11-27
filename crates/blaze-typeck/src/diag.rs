@@ -177,6 +177,12 @@ pub enum DiagCode {
     RequiresUnsafe,
     /// E0784: a union's struct pattern that names other than exactly one field (rules/pat.rs).
     UnionPatternFields,
+    /// E0408: a name one alternative of an or-pattern binds and the alternative at the finding
+    /// does not (`name`; rules/pat.rs `unify_or_bindings`).
+    OrPatternUnbound,
+    /// E0409: a name an alternative of an or-pattern binds with another annotation (`ref`,
+    /// `ref mut`, `mut`) than the first alternative does (`name`; rules/pat.rs).
+    OrPatternBindingMode,
     /// E0271: an associated type resolves to a different type than a required equality.
     ProjectionMismatch,
     /// E0004: non-exhaustive patterns in a structural union `match`; `expected` names the first
@@ -264,6 +270,8 @@ impl DiagCode {
             DiagCode::AsmOperandType | DiagCode::AsmRegister => "E0000",
             DiagCode::RequiresUnsafe => "E0133",
             DiagCode::UnionPatternFields => "E0784",
+            DiagCode::OrPatternUnbound => "E0408",
+            DiagCode::OrPatternBindingMode => "E0409",
         }
     }
 }
