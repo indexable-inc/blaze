@@ -587,6 +587,15 @@ impl BloomIndex {
         self.mapping = Some(map);
     }
 
+    /// How many mapped records are marked [`STATE_CORRUPT`] (their CRC failed at a first probe,
+    /// by any reader): a read of the states alone, so the once-only mark each probe sets stays
+    /// as it is and nothing here is a second write.
+    pub(crate) fn corrupt(&self) -> u32 {
+        let Some(states) = self.states.as_ref() else { return 0 };
+        let marked = states.iter().filter(|state| state.load(Ordering::Relaxed) == STATE_CORRUPT).count();
+        u32::try_from(marked).unwrap_or(u32::MAX)
+    }
+
     /// Returns a shared handle to the mapped `bloom` file and verification states for `Snapshot`.
     pub(crate) fn shared_mapped(&self) -> Option<BloomMapped> {
         Some(BloomMapped { map: self.mapping.as_ref()?.share(), states: self.states.as_ref()?.share() })

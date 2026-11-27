@@ -193,6 +193,9 @@ pub struct Driven<D: Driver, A: Allocator + Clone> {
     own: Vec<Completion>,
     /// Each mapped segment opened once more for `pread` ([`Driven::get_into`]), native only.
     files: BTreeMap<FileName, std::fs::File>,
+    /// Commits whose targeted commit-root mapping did not settle in its four rounds and so
+    /// mapped every segment ([`Driven::unsettled_root_maps`]).
+    unsettled_root_maps: u32,
     /// The test's power cut ([`Driven::cut`]).
     #[cfg(test)]
     cut: Option<Cut>,
@@ -240,8 +243,9 @@ impl<A: Allocator + Clone> Driven<Native, A> {
             dir,
             tags: STORE_TAGS,
             cap_bytes: settings.cap_bytes(),
-            // No boot id known: every open checks every segment, never none.
-            boot: boot().unwrap_or(nonce),
+            // No boot id on this OS: every open checks every segment, never none. A boot id
+            // that could not be read is the open's error (`boot`).
+            boot: boot()?.unwrap_or(nonce),
             nonce,
             durable: settings.durable,
             // The store's own root, in the spelling it was opened by; the caller adds the
@@ -348,6 +352,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             done: Vec::new_in(Global),
             own: Vec::new_in(Global),
             files: BTreeMap::new(),
+            unsettled_root_maps: 0,
             #[cfg(test)]
             cut: None,
             #[cfg(test)]
@@ -509,6 +514,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     pub fn report(&self) -> &Report {
         self.core.report()
+    }
+
+    /// [`Plain::bloom_corrupt`]: the `bloom` records whose CRC failed, so their segments are
+    /// probed instead.
+    pub fn bloom_corrupt(&self) -> u32 {
+        self.core.bloom_corrupt()
     }
 
     /// The record under `key` in the namespaces read, found by [`Plain::find`]: a segment
@@ -754,7 +765,17 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 }
             }
         }
+        // Not settled in four rounds: the whole map is the slower route, taken as before, and
+        // said by a span of its own and a count (`--stats` can print it), never silently.
+        self.unsettled_root_maps = self.unsettled_root_maps.saturating_add(1);
+        let _span = blaze_trace::info_span!("plain.commit_roots_unsettled", rounds = 4u32).entered();
         self.map_all_par(par)
+    }
+
+    /// How many commits' targeted commit-root mapping did not settle in its four rounds, so
+    /// that the commit mapped every segment (slower; the result is the same).
+    pub fn unsettled_root_maps(&self) -> u32 {
+        self.unsettled_root_maps
     }
 
     /// [`Driven::commit_with`] with `records` lent where they lie (core.rs
@@ -1324,25 +1345,40 @@ fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// The machine's boot as a number: Linux's `boot_id`, macOS's `kern.bootsessionuuid`, hashed.
-fn boot() -> Option<u64> {
+///
+/// `Ok(None)` only where this OS has no boot id to give (no `/proc` boot id file on Linux, no
+/// `kern.bootsessionuuid` name on macOS, any other OS): the documented case for the per-process
+/// nonce, under which every earlier segment is checked whole. A read that fails for any other
+/// reason (EACCES, EIO) is the open's error, never that slower route taken silently.
+fn boot() -> Result<Option<u64>, StoreError> {
     #[cfg(target_os = "linux")]
-    let id: Option<Vec<u8>> = std::fs::read("/proc/sys/kernel/random/boot_id").ok();
+    let id: Option<Vec<u8>> = match std::fs::read("/proc/sys/kernel/random/boot_id") {
+        Ok(id) => Some(id),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(os("read", "the machine's boot id (/proc/sys/kernel/random/boot_id)", &error)),
+    };
     #[cfg(target_vendor = "apple")]
     let id: Option<Vec<u8>> = {
         let mut buf = [0u8; 64];
         let mut len = buf.len();
         // SAFETY: the name is NUL-terminated, `buf` is `len` bytes to write, no new value is set.
         let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
-        (rc == 0).then(|| {
+        if rc == 0 {
             let mut out = Vec::with_capacity_in(len, Global);
             out.extend_from_slice(&buf[..len]);
-            out
-        })
+            Some(out)
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                return Err(os("sysctlbyname(kern.bootsessionuuid)", "the machine's boot id", &error));
+            }
+            None
+        }
     };
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     let id: Option<Vec<u8>> = None;
-    let id = id?;
-    (!id.is_empty()).then(|| format::id_of("blaze plain store boot 1", &[&id]))
+    let Some(id) = id else { return Ok(None) };
+    Ok((!id.is_empty()).then(|| format::id_of("blaze plain store boot 1", &[&id])))
 }
 
 /// This process's: its pid, the wall clock and an address, hashed.

@@ -1006,6 +1006,17 @@ pub struct Report {
     /// committed after it, with no sync, a power cut may have taken with no trace to name
     /// (durable mode syncs so nothing is).
     pub whole: Option<u64>,
+    /// Flips whose `bloom` sidecar could not be staged before the lock (an IO error, ENOSPC):
+    /// each went on without it, as the sidecar is a rebuildable acceleration (the flip's
+    /// `BLOOM_STAGE` step), and the next open rebuilds it. Counted so the loss is said.
+    pub bloom_stage_failed: u32,
+    /// Flips whose `bloom` sidecar rename or append under the lock failed (the flip's
+    /// `BLOOM_WRITE` step): the generation flipped without it, as for `bloom_stage_failed`.
+    pub bloom_write_failed: u32,
+    // A `bloom` record whose CRC fails at its first probe is not counted here: that probe runs
+    // on a reader's shared handle (`BloomRef::may_contain`, any thread), which cannot reach this
+    // report. Its record's verification state is the once-only mark; [`Plain::bloom_corrupt`]
+    // counts the marks.
 }
 
 /// A completed commit, its list in the store's allocator.
@@ -3028,6 +3039,13 @@ impl<A: Allocator + Clone> Plain<A> {
 
     pub fn report(&self) -> &Report {
         &self.report
+    }
+
+    /// How many of the mapped `bloom` sidecar's records failed their CRC at a first probe so
+    /// far: each is marked corrupt once and its segment is probed instead (safe, slower), which
+    /// no error says; this count does, for the store line to print.
+    pub fn bloom_corrupt(&self) -> u32 {
+        self.bloom.corrupt()
     }
 
     pub fn dir(&self) -> &FileName {
@@ -8960,10 +8978,12 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             (BLOOM_STAGE, Phase::Flipping(flip)) if flip.bloom_staging => {
                 // `bloom` is a rebuildable acceleration sidecar: staging failure outside the lock
-                // never aborts the flip; fall through to acquiring `flip` with `bloom_staged = None`.
+                // never aborts the flip; fall through to acquiring `flip` with `bloom_staged = None`,
+                // the loss counted in the report (`Report::bloom_stage_failed`).
                 flip.bloom_staging = false;
                 if matches!(done, Done::Failed(_) | Done::Broken { .. }) {
                     flip.bloom_staged = None;
+                    self.report.bloom_stage_failed = self.report.bloom_stage_failed.saturating_add(1);
                 }
                 effects.push(Effect::Lock { file: self.flip.share(), mode: LockMode::Exclusive, tag: self.tag(LOCK, 0) });
                 Ok(())
@@ -9053,6 +9073,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     flip.bloom_staged = None;
                 } else if matches!(done, Done::Failed(_) | Done::Broken { .. }) {
                     flip.bloom_written = None;
+                    self.report.bloom_write_failed = self.report.bloom_write_failed.saturating_add(1);
                 }
                 self.write_slot(effects);
                 Ok(())
