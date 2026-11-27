@@ -333,13 +333,33 @@ pub fn translate(
 /// The writer for one placeholder: `.int(x)`, `.right(&x, 8)`, or the wall.
 fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, gates: Gates, needs: &mut BTreeSet<Need>) -> Result<String, Wall> {
     let none = || Err(Wall::NoEquivalent(String::new()));
-    if s.plus {
-        return none();
-    }
     let pin = e.pin;
     let numeric = matches!(pin.ty, Ty::Int | Ty::Float);
+    // Only the sign and the type: no column, no alternate form, no zeros, no precision.
+    let bare = width.is_none() && prec.is_none() && !s.alt && !s.zero;
+    if s.plus {
+        // `{:+}` of a pinned number; each writer takes its own kind only, so a wrong pin does
+        // not build.
+        return match (s.ty, pin.ty) {
+            (Trait::Display, Ty::Int) if bare => Ok(format!(".int_signed({})", e.v())),
+            (Trait::Display, Ty::Float) if bare => Ok(format!(".float_signed({})", e.v())),
+            _ => none(),
+        };
+    }
     match s.ty {
-        Trait::Pointer | Trait::Octal | Trait::LowerExp | Trait::UpperExp | Trait::DebugLowerHex | Trait::DebugUpperHex => none(),
+        Trait::DebugLowerHex | Trait::DebugUpperHex => none(),
+        // A float's exponent form; `.exp` takes a float only, so an unpinned integer does not
+        // build (an integer's `{:e}` has no writer).
+        Trait::LowerExp | Trait::UpperExp => match pin.ty {
+            Ty::Float | Ty::Other if bare => Ok(format!(".exp({}, {})", e.v(), s.ty == Trait::UpperExp)),
+            _ => none(),
+        },
+        // The pointer as written (a reference coerces); `.pointer` takes a thin pointer only.
+        Trait::Pointer if bare => Ok(match e.hoisted {
+            true => format!(".pointer(*{})", e.text),
+            false => format!(".pointer({})", e.text),
+        }),
+        Trait::Pointer => none(),
         Trait::Debug => {
             // The debug form has no alternate (pretty) layout and no columns: derived `Debug`
             // hands a width on to every field.
@@ -358,11 +378,12 @@ fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, 
                 Ty::Other => Ok(format!(".debug({})", e.r())),
             }
         }
-        Trait::LowerHex | Trait::UpperHex | Trait::Binary => {
+        Trait::LowerHex | Trait::UpperHex | Trait::Binary | Trait::Octal => {
             // A precision is ignored for an integer.
             let (prefix, plain, fixed) = match s.ty {
                 Trait::LowerHex => ("0x", "hex", "hex_fixed"),
                 Trait::UpperHex => ("0x", "hex_upper", "hex_upper_fixed"),
+                Trait::Octal => ("0o", "oct", "oct_fixed"),
                 _ => ("0b", "bin", "bin_fixed"),
             };
             let prefix = if s.alt { format!(".str(\"{prefix}\")") } else { String::new() };
@@ -384,7 +405,7 @@ fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, 
                     match s.align {
                         None | Some(Align::Right) => Ok(format!(".right(&{HEX}({}), {w})", e.v())),
                         Some(Align::Left) => Ok(format!(".left(&{HEX}({}), {w})", e.v())),
-                        Some(Align::Center) => none(),
+                        Some(Align::Center) => Ok(format!(".center(&{HEX}({}), {w})", e.v())),
                     }
                 }
                 _ => none(),
@@ -408,7 +429,7 @@ fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, 
                 return match s.align {
                     None | Some(Align::Right) => Ok(format!(".right(&{FIXED}({}, {p}), {w})", e.v())),
                     Some(Align::Left) => Ok(format!(".left(&{FIXED}({}, {p}), {w})", e.v())),
-                    Some(Align::Center) => none(),
+                    Some(Align::Center) => Ok(format!(".center(&{FIXED}({}, {p}), {w})", e.v())),
                 };
             }
             let Some(w) = width else {
@@ -445,6 +466,7 @@ fn writer(e: &Spell<'_>, s: &Spec, width: Option<String>, prec: Option<String>, 
             match (side, s.fill, pin.ty) {
                 (Align::Right, ' ', _) => Ok(format!(".right({}, {w})", e.r())),
                 (Align::Left, ' ', _) => Ok(format!(".left({}, {w})", e.r())),
+                (Align::Center, ' ', _) => Ok(format!(".center({}, {w})", e.r())),
                 (Align::Right, fill, Ty::Int) => Ok(format!(".int_padded({}, {w}, {})", e.v(), escape_char(fill))),
                 _ => none(),
             }

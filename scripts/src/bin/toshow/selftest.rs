@@ -103,7 +103,21 @@ fn units() {
     expect(c("{:1$}", &[arg("n", Ty::Int, false, true), arg("w", Ty::Int, false, true)]) == Ok(".int_padded(n, w, ' ')".to_owned()), "a width argument");
     expect(c("{:5}", &[arg("x", Ty::Other, false, true)]) == Err(Wall::TypeDependent), "`{:5}` of an unpinned value");
     expect(c("{:<5}", &[arg("x", Ty::Other, false, true)]) == Err(Wall::WidthOnUnknown), "`{:<5}` of an unpinned value");
-    for spec in ["{:^5}", "{:+}", "{:o}", "{:e}", "{:E}", "{:p}", "{:#?}", "{:5?}", "{:x?}"] {
+    // Octal, signs, exponents, centres, pointers.
+    expect(c("{:o}", &n()) == Ok(".oct(n)".to_owned()), "`{:o}`");
+    expect(c("{:#o}", &n()) == Ok(".str(\"0o\").oct(n)".to_owned()), "`{:#o}`");
+    expect(c("{:#010o}", &n()) == Ok(".str(\"0o\").oct_fixed(n, 8)".to_owned()), "`{:#010o}`: the width counts the prefix");
+    expect(c("{:+}", &n()) == Ok(".int_signed(n)".to_owned()), "`{:+}` of an integer");
+    expect(c("{:+}", &x()) == Ok(".float_signed(x)".to_owned()), "`{:+}` of a float");
+    expect(c("{:e}", &x()) == Ok(".exp(x, false)".to_owned()), "`{:e}` of a float");
+    expect(c("{:E}", &x()) == Ok(".exp(x, true)".to_owned()), "`{:E}` of a float");
+    expect(c("{:^5}", &[arg("7", Ty::Int, true, true)]) == Ok(".center(&7, 5)".to_owned()), "`{:^5}` of a pinned value");
+    expect(c("{:^8x}", &n()) == Ok(format!(".center(&{HEX}(n), 8)")), "`{:^8x}`");
+    expect(c("{:^7.1}", &x()) == Ok(format!(".center(&{FIXED}(x, 1), 7)")), "`{:^7.1}`");
+    expect(c("{:^5}", &[arg("x", Ty::Other, false, true)]) == Err(Wall::WidthOnUnknown), "`{:^5}` of an unpinned value");
+    expect(c("{:p}", &[arg("p", Ty::Other, false, true)]) == Ok(".pointer(p)".to_owned()), "`{:p}`");
+    expect(c("{:p}", &[arg("&x", Ty::Other, false, true)]) == Ok(".pointer(&x)".to_owned()), "`{:p}` of a reference");
+    for spec in ["{:e}", "{:E}", "{:+5}", "{:+e}", "{:#p}", "{:#?}", "{:5?}", "{:x?}"] {
         let got = c(spec, &[arg("7", Ty::Int, true, true)]);
         expect(got == Err(Wall::NoEquivalent(spec.to_owned())), &format!("`{spec}` has no writer: {got:?}"));
     }

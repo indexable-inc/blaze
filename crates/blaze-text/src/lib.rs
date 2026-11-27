@@ -31,6 +31,11 @@
 //! | `{x}` of an integer bound by reference (`x: &u32`) | `.int(x)`: `&I` is an [`Integer`] too |
 //! | `f.pad(s)` in a `Display`; `{:>8.3}` of a converted type where code is not yet moved | `.str(s)` in its `Show`, and the bridge `Shown(x)`, which cuts to a precision and pads to a width as `Formatter::pad` does |
 //! | `{x:?}` | `.debug(&x)` (`.float_debug(x)` for a float alone: `1.0`, `1e16`) |
+//! | `{x:o}`, `{x:#o}`, `{x:08o}` | `.oct(x)`, `.str("0o").oct(x)`, `.oct_fixed(x, 8)` |
+//! | `{x:+}` | `.int_signed(x)`; a float's `.float_signed(x)` (`+0`, `-0`, `NaN` unsigned) |
+//! | `{x:e}`, `{x:E}` of a float | `.exp(x, false)`, `.exp(x, true)` (`1e0`, `1.5E-7`) |
+//! | `{x:^8}` | `.center(&x, 8)` (an odd space after) |
+//! | `{p:p}` of a thin pointer or a reference | `.pointer(p)` |
 //! | `println!(..)` | bstd's `out.line_with(cx, \|o\| o.str(..))?` |
 //!
 //! # An error type: `impl Show`, and `Shown` at the border

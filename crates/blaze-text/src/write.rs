@@ -113,6 +113,55 @@ pub trait Writes: Put {
         self.radix(x, 1, false, width)
     }
 
+    /// Octal, as `{:o}` (two's complement for a negative value). `{:#o}` is
+    /// `.str("0o").oct(x)`, as `{:#x}` is `.str("0x").hex(x)`.
+    #[inline]
+    fn oct<I: Integer>(&mut self, x: I) -> &mut Self {
+        self.radix(x, 3, false, 1)
+    }
+
+    /// Octal zero-padded to `width` digits, as `{:0width$o}`.
+    #[inline]
+    fn oct_fixed<I: Integer>(&mut self, x: I, width: usize) -> &mut Self {
+        self.radix(x, 3, false, width)
+    }
+
+    /// Decimal with its sign always, as `{:+}`: `+0`, `+7`, `-7`.
+    #[inline]
+    fn int_signed<I: Integer>(&mut self, x: I) -> &mut Self {
+        if !x.negative() {
+            self.put_byte(b'+');
+        }
+        self.int(x)
+    }
+
+    /// [`Writes::float`] with its sign always, as `{:+}`: `+1.5`, `+0`, `-0`, `+inf`; `NaN`
+    /// takes no sign, as in `core`.
+    #[inline]
+    fn float_signed<F: Float>(&mut self, x: F) -> &mut Self {
+        if crate::float::plus_sign(x) {
+            self.put_byte(b'+');
+        }
+        self.float(x)
+    }
+
+    /// The shortest round-trip digits with an exponent always, as `{:e}` (`upper`: `{:E}`):
+    /// `1e0`, `1.5e-7`, `1.2345E3`, `0e0`, `-0e0`, `NaN`, `inf`.
+    #[inline]
+    fn exp<F: Float>(&mut self, x: F, upper: bool) -> &mut Self {
+        crate::float::exp(x, upper, self);
+        self
+    }
+
+    /// A thin pointer's address, as `{:p}`: `0x` and lowercase hex (`0x0` for null). A
+    /// reference coerces (`.pointer(&x)`). A wide pointer (`*const [T]`, `*const dyn T`), which
+    /// `{:p}` writes as `Pointer { addr: .., metadata: .. }`, has no writer: it does not build.
+    #[inline]
+    fn pointer<T: ?Sized + core::ptr::Pointee<Metadata = ()>>(&mut self, p: *const T) -> &mut Self {
+        self.put_str("0x");
+        self.hex(p.addr())
+    }
+
     #[doc(hidden)]
     #[inline]
     fn radix<I: Integer>(&mut self, x: I, shift: u32, upper: bool, width: usize) -> &mut Self {
@@ -263,6 +312,19 @@ pub trait Writes: Put {
         value.show(&mut count);
         self.repeat(' ', width.saturating_sub(count.chars));
         value.show(self);
+        self
+    }
+
+    /// `value` centred in a column of `width` characters, as `{:^width}`: an odd space goes
+    /// after it, as in `core`.
+    #[inline]
+    fn center<T: Show + ?Sized>(&mut self, value: &T, width: usize) -> &mut Self {
+        let mut count = Count::new();
+        value.show(&mut count);
+        let pad = width.saturating_sub(count.chars);
+        self.repeat(' ', pad / 2);
+        value.show(self);
+        self.repeat(' ', pad - pad / 2);
         self
     }
 

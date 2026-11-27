@@ -106,6 +106,12 @@ fn one_int<I: Integer + Show + Display + LowerHex + UpperHex + Binary>(
     same("full hex", &x, text(|o| _ = o.hex_full(x)), format!("{x:0full$x}"))?;
     same("fixed hex", &x, text(|o| _ = o.hex_fixed(x, 40)), format!("{x:040x}"))?;
     same("binary", &x, text(|o| _ = o.bin(x)), format!("{x:b}"))?;
+    same("octal", &x, text(|o| _ = o.oct(x)), format!("{x:o}"))?;
+    same("prefixed octal", &x, text(|o| _ = o.str("0o").oct(x)), format!("{x:#o}"))?;
+    same("fixed octal", &x, text(|o| _ = o.oct_fixed(x, 50)), format!("{x:050o}"))?;
+    same("signed decimal", &x, text(|o| _ = o.int_signed(x)), format!("{x:+}"))?;
+    same("centred column", &x, text(|o| _ = o.center(&x, 45)), format!("{x:^45}"))?;
+    same("centred column, odd", &x, text(|o| _ = o.center(&x, 46)), format!("{x:^46}"))?;
     same("padded decimal", &x, text(|o| _ = o.int_padded(x, 30, ' ')), format!("{x:>30}"))?;
     same("zero-padded decimal", &x, text(|o| _ = o.int_zeros(x, 12)), format!("{x:012}"))?;
     same("right column", &x, text(|o| _ = o.right(&x, 25)), format!("{x:>25}"))?;
@@ -126,8 +132,10 @@ macro_rules! from_bits {
 
 macro_rules! ints {
     ($tape:ident, $plant:ident; $($t:ident)*) => {$(
-        // The boundaries: MIN, MAX, and each power of ten and its neighbours.
-        for x in [$t::MIN, $t::MAX, $t::MIN.wrapping_add(1), $t::MAX.wrapping_sub(1)] {
+        // The boundaries: MIN, MAX, 0, 1, -1 (MAX for an unsigned type), and each power of ten
+        // and its neighbours.
+        let one = $t::try_from(1u8).unwrap_or($t::MAX);
+        for x in [$t::MIN, $t::MAX, $t::MIN.wrapping_add(1), $t::MAX.wrapping_sub(1), $t::MIN.wrapping_sub($t::MIN), one, one.wrapping_neg()] {
             one_int(x, $plant)?;
         }
         let ten = $t::try_from(10u8).unwrap_or($t::MAX);
@@ -218,6 +226,9 @@ fn check_f64(x: f64) -> Result<(), Broken<TextBroken>> {
     same("shortest f64", &x, debug_text(x), format!("{x:?}"))?;
     same("display f64", &x, display_text(x), format!("{x}"))?;
     same("Show f64", &x, text(|o| _ = o.show(&x)), format!("{x}"))?;
+    same("exp f64", &x, text(|o| _ = o.exp(x, false)), format!("{x:e}"))?;
+    same("upper exp f64", &x, text(|o| _ = o.exp(x, true)), format!("{x:E}"))?;
+    same("signed f64", &x, text(|o| _ = o.float_signed(x)), format!("{x:+}"))?;
     if x.is_finite() {
         for written in [display_text(x), debug_text(x)] {
             match parse_all::<f64>(&written) {
@@ -240,6 +251,9 @@ fn check_f32(x: f32) -> Result<(), Broken<TextBroken>> {
     same("shortest f32", &x, debug_text(x), format!("{x:?}"))?;
     same("display f32", &x, display_text(x), format!("{x}"))?;
     same("Show f32", &x, text(|o| _ = o.show(&x)), format!("{x}"))?;
+    same("exp f32", &x, text(|o| _ = o.exp(x, false)), format!("{x:e}"))?;
+    same("upper exp f32", &x, text(|o| _ = o.exp(x, true)), format!("{x:E}"))?;
+    same("signed f32", &x, text(|o| _ = o.float_signed(x)), format!("{x:+}"))?;
     if x.is_finite() {
         for written in [display_text(x), debug_text(x)] {
             match parse_all::<f32>(&written) {
@@ -283,6 +297,32 @@ fn hard_floats_match_core_fmt_and_read_back() {
     assert_eq!(text(|o| _ = o.float_fixed(0.375, 2)), "0.38");
     assert_eq!(text(|o| _ = o.float_fixed(1e300, 1)), format!("{:.1}", 1e300));
     assert_eq!(text(|o| _ = o.float_fixed(5e-324, 1100)), format!("{:.1100}", 5e-324));
+    // `{:e}`, `{:E}` and `{:+}` at the edges, the non-finite ones included (`check_f64` skips
+    // nothing, but these are named so a failure says which).
+    for x in [0.0f64, -0.0, 1.0, -1.0, 1e300, 1e-7, 1234.5, f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN, 5e-324] {
+        assert_eq!(text(|o| _ = o.exp(x, false)), format!("{x:e}"), "{{:e}} of {x:?}");
+        assert_eq!(text(|o| _ = o.exp(x, true)), format!("{x:E}"), "{{:E}} of {x:?}");
+        assert_eq!(text(|o| _ = o.float_signed(x)), format!("{x:+}"), "{{:+}} of {x:?}");
+    }
+    for x in [0.0f32, -0.0, 1.0, 1e30, 1e-7, f32::NAN, f32::INFINITY, f32::MIN] {
+        assert_eq!(text(|o| _ = o.exp(x, false)), format!("{x:e}"), "{{:e}} of {x:?}");
+        assert_eq!(text(|o| _ = o.float_signed(x)), format!("{x:+}"), "{{:+}} of {x:?}");
+    }
+}
+
+#[test]
+fn pointers_and_centred_columns_match_core_fmt() {
+    let v = 5u32;
+    let p = core::ptr::from_ref(&v);
+    assert_eq!(text(|o| _ = o.pointer(p)), format!("{p:p}"));
+    assert_eq!(text(|o| _ = o.pointer(&v)), format!("{:p}", &v));
+    let null = core::ptr::null::<u8>();
+    assert_eq!(text(|o| _ = o.pointer(null)), format!("{null:p}"));
+    for s in ["", "a", "ab", "héllo"] {
+        for w in [0usize, 1, 6, 7, 12] {
+            assert_eq!(text(|o| _ = o.center(&s, w)), format!("{s:^w$}"), "{s:?} centred in {w}");
+        }
+    }
 }
 
 #[test]
