@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use crate::hex::{hex_nibble, lower_nibble};
+use blaze_hex::{digit, nibble};
 
 /// A 128-bit Universally Unique Identifier (RFC 9562), stored in big-endian network byte order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -244,83 +244,49 @@ impl Uuid {
     pub const fn to_hyphenated_bytes(self) -> [u8; 36] {
         let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = self.0;
         [
-            lower_nibble(b0 >> 4),
-            lower_nibble(b0),
-            lower_nibble(b1 >> 4),
-            lower_nibble(b1),
-            lower_nibble(b2 >> 4),
-            lower_nibble(b2),
-            lower_nibble(b3 >> 4),
-            lower_nibble(b3),
+            digit(b0 >> 4),
+            digit(b0),
+            digit(b1 >> 4),
+            digit(b1),
+            digit(b2 >> 4),
+            digit(b2),
+            digit(b3 >> 4),
+            digit(b3),
             b'-',
-            lower_nibble(b4 >> 4),
-            lower_nibble(b4),
-            lower_nibble(b5 >> 4),
-            lower_nibble(b5),
+            digit(b4 >> 4),
+            digit(b4),
+            digit(b5 >> 4),
+            digit(b5),
             b'-',
-            lower_nibble(b6 >> 4),
-            lower_nibble(b6),
-            lower_nibble(b7 >> 4),
-            lower_nibble(b7),
+            digit(b6 >> 4),
+            digit(b6),
+            digit(b7 >> 4),
+            digit(b7),
             b'-',
-            lower_nibble(b8 >> 4),
-            lower_nibble(b8),
-            lower_nibble(b9 >> 4),
-            lower_nibble(b9),
+            digit(b8 >> 4),
+            digit(b8),
+            digit(b9 >> 4),
+            digit(b9),
             b'-',
-            lower_nibble(b10 >> 4),
-            lower_nibble(b10),
-            lower_nibble(b11 >> 4),
-            lower_nibble(b11),
-            lower_nibble(b12 >> 4),
-            lower_nibble(b12),
-            lower_nibble(b13 >> 4),
-            lower_nibble(b13),
-            lower_nibble(b14 >> 4),
-            lower_nibble(b14),
-            lower_nibble(b15 >> 4),
-            lower_nibble(b15),
+            digit(b10 >> 4),
+            digit(b10),
+            digit(b11 >> 4),
+            digit(b11),
+            digit(b12 >> 4),
+            digit(b12),
+            digit(b13 >> 4),
+            digit(b13),
+            digit(b14 >> 4),
+            digit(b14),
+            digit(b15 >> 4),
+            digit(b15),
         ]
     }
 
     /// Format as 32 lowercase hex ASCII bytes without hyphens (`xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`).
     #[must_use]
     pub const fn to_simple_bytes(self) -> [u8; 32] {
-        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = self.0;
-        [
-            lower_nibble(b0 >> 4),
-            lower_nibble(b0),
-            lower_nibble(b1 >> 4),
-            lower_nibble(b1),
-            lower_nibble(b2 >> 4),
-            lower_nibble(b2),
-            lower_nibble(b3 >> 4),
-            lower_nibble(b3),
-            lower_nibble(b4 >> 4),
-            lower_nibble(b4),
-            lower_nibble(b5 >> 4),
-            lower_nibble(b5),
-            lower_nibble(b6 >> 4),
-            lower_nibble(b6),
-            lower_nibble(b7 >> 4),
-            lower_nibble(b7),
-            lower_nibble(b8 >> 4),
-            lower_nibble(b8),
-            lower_nibble(b9 >> 4),
-            lower_nibble(b9),
-            lower_nibble(b10 >> 4),
-            lower_nibble(b10),
-            lower_nibble(b11 >> 4),
-            lower_nibble(b11),
-            lower_nibble(b12 >> 4),
-            lower_nibble(b12),
-            lower_nibble(b13 >> 4),
-            lower_nibble(b13),
-            lower_nibble(b14 >> 4),
-            lower_nibble(b14),
-            lower_nibble(b15 >> 4),
-            lower_nibble(b15),
-        ]
+        blaze_hex::encode_u128(self.as_u128())
     }
 
     /// Strictly parse a canonical 36-byte hyphenated UUID (`8-4-4-4-12`).
@@ -369,9 +335,9 @@ fn parse_hyphenated_with_base(bytes: &[u8], base: usize) -> Result<Uuid, UuidErr
     for (pos, slot) in GROUPS.iter().copied().zip(out.iter_mut()) {
         let hi_b = bytes.get(pos).copied().unwrap_or(0);
         let lo_b = bytes.get(pos + 1).copied().unwrap_or(0);
-        let hi = hex_nibble(hi_b).ok_or(UuidError::InvalidHexByte { offset: base + pos, byte: hi_b })?;
+        let hi = nibble(hi_b).ok_or(UuidError::InvalidHexByte { offset: base + pos, byte: hi_b })?;
         let lo =
-            hex_nibble(lo_b).ok_or(UuidError::InvalidHexByte { offset: base + pos + 1, byte: lo_b })?;
+            nibble(lo_b).ok_or(UuidError::InvalidHexByte { offset: base + pos + 1, byte: lo_b })?;
         *slot = (hi << 4) | lo;
     }
     Ok(Uuid(out))
@@ -385,9 +351,9 @@ fn parse_simple_with_base(bytes: &[u8], base: usize) -> Result<Uuid, UuidError> 
     for (i, (pair, slot)) in bytes.chunks_exact(2).zip(out.iter_mut()).enumerate() {
         let [hi_b, lo_b] = *pair else { continue };
         let pos = i * 2;
-        let hi = hex_nibble(hi_b).ok_or(UuidError::InvalidHexByte { offset: base + pos, byte: hi_b })?;
+        let hi = nibble(hi_b).ok_or(UuidError::InvalidHexByte { offset: base + pos, byte: hi_b })?;
         let lo =
-            hex_nibble(lo_b).ok_or(UuidError::InvalidHexByte { offset: base + pos + 1, byte: lo_b })?;
+            nibble(lo_b).ok_or(UuidError::InvalidHexByte { offset: base + pos + 1, byte: lo_b })?;
         *slot = (hi << 4) | lo;
     }
     Ok(Uuid(out))
