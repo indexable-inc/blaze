@@ -91,6 +91,10 @@ mod sip_key;
 /// (blaze-cas's plain store under the command), fenced to one directory.
 mod lend;
 pub use lend::LentDriver;
+/// Bytes read and written in order over bstd's streams (std's `io::{Read, Write, BufRead}`):
+/// [`ReadSome`], [`WriteAll`] and a [`BufReader`] over a buffer its caller lends.
+mod read_write;
+pub use read_write::{BufError, BufReader, BufReaderOpts, EmptyBuffer, FileAppend, FileCursor, ReadSome, Unread, Until, WriteAll};
 #[cfg(test)]
 mod tests;
 
