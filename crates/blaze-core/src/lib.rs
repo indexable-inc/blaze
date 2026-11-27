@@ -2006,6 +2006,53 @@ pub enum Done {
     Failed(IoError),
 }
 
+/// Generates [`DoneKind`] and [`Done::kind`] from one list of [`Done`]'s variants, so the two
+/// cannot drift: a variant added to `Done` and not here fails `kind`'s match.
+macro_rules! done_kinds {
+    ($($variant:ident),* $(,)?) => {
+        /// Which [`Done`] a completion is, with nothing of its payload: what an error "the
+        /// driver answered X where Y was asked" carries, so it names the answer without
+        /// formatting (or keeping) its buffers. `Debug` writes the variant's name.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum DoneKind {
+            $($variant),*
+        }
+
+        impl Done {
+            /// Which variant this is ([`DoneKind`]).
+            pub fn kind(&self) -> DoneKind {
+                match self {
+                    $(Done::$variant { .. } => DoneKind::$variant),*
+                }
+            }
+        }
+
+        impl DoneKind {
+            /// The variant's name, as `Done`'s source spells it.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(DoneKind::$variant => stringify!($variant)),*
+                }
+            }
+        }
+    };
+}
+
+done_kinds!(
+    Read, ReadInto, ReadMany, Appended, Synced, Ordered, WrittenBack, Truncated, Written, Listed,
+    Renamed, Moded, Private, Timed, Cloned, Copied, Prewarmed, Linked, Stat, Removed, Locked,
+    Contended, Unlocked, Changed, Journaled, Stamped, Entries, Unwatched, Pressed, Flushed, Fired,
+    Mapped, MappedWrite, Exited, Accepted, Connected, Unlistened, Sent, HungUp, Broken, Bound,
+    Datagrams, SentDatagrams, DatagramsFailed, Unbound, Resolved, Unresolved, Wall, Random, Roots,
+    Untrusted, MadeDir, RemovedDir, Ancestors, Failed,
+);
+
+impl fmt::Display for DoneKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 impl Done {
     /// [`Done::Broken`] of a send's `bytes`, cleared.
     pub(crate) fn unsent(mut bytes: Vec<u8>, error: impl fmt::Display) -> Done {
