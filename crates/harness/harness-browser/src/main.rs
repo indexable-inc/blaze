@@ -171,11 +171,19 @@ fn cef_path(p: &Path) -> Result<CefString, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn browser_main(args: &args::Args) -> Result<i32, String> {
-    let home = PathBuf::from(env("HARNESS_HOME")?);
+/// The browser process. `alloc` is the host's allocator for the process's life: PORT STATE, `main` does not yet hand
+/// it (it must come from bstd's `Heap` grant as `heap.shared()`; the report lists the entry as undone).
+fn browser_main(args: &args::Args, alloc: host::Al) -> Result<i32, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let home_text = env("HARNESS_HOME")?;
     let pid_text = env("HARNESS_DAEMON_PID")?;
     let daemon_pid: i32 = pid_text.parse().map_err(|e| format!("HARNESS_DAEMON_PID={pid_text:?} is not a pid: {e}"))?;
-    let dir = harness_proto::browser::dir(&home);
+    let home_bytes = blaze_own::HostPath::from_bytes(home_text.as_bytes());
+    let dir_bytes = harness_proto::browser::dir(home_bytes, alloc);
+    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(&dir_bytes));
+    let mut home = blaze_own::Vec::with_capacity_in(home_text.len(), alloc);
+    home.extend_from_slice(home_text.as_bytes());
+    let config = host::Config { home, dir: dir_bytes, daemon_pid, alloc };
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("chmod 0700 {}: {e}", dir.display()))?;
     let profile = dir.join("profile");
@@ -183,8 +191,7 @@ fn browser_main(args: &args::Args) -> Result<i32, String> {
 
     let exe = exe()?;
     let _loader = load_framework(&exe, false)?;
-    app_class::install()?;
-    host::configure(host::Config { home, dir: dir.clone(), daemon_pid })?;
+    app_class::install().map_err(|e| blaze_text::Shown(&e).to_string())?;
 
     let settings = Settings {
         no_sandbox: 0,
@@ -198,7 +205,8 @@ fn browser_main(args: &args::Args) -> Result<i32, String> {
         keychain_account_name: CefString::from("Harness Browser"),
         ..Default::default()
     };
-    let mut app = handlers::app();
+    // The process handler carries the configuration to `host::start` (OnContextInitialized).
+    let mut app = handlers::app(config);
     if initialize(Some(args.as_main_args()), Some(&settings), Some(&mut app), std::ptr::null_mut()) != 1 {
         return Err(format!("cef_initialize failed (its log: {})", dir.join("cef.log").display()));
     }
