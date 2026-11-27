@@ -157,7 +157,7 @@ impl Lanterns {
     /// After a frame: whether a lantern was painted in it (the host keeps drawing, at its calm rate). With none
     /// painted, what was known of them is let go.
     pub fn end_frame(&mut self) -> bool {
-        let live = std::mem::take(&mut self.live);
+        let live = core::mem::take(&mut self.live);
         if !live {
             self.seen.clear();
         }

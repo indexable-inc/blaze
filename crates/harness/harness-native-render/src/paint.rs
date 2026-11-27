@@ -148,7 +148,7 @@ const COPIED_ROW_DEPTH: usize = 6;
 /// The copied row (a node with a live `CopyFlash` over its whole rect: a table's row) that words node `e` sits in, with
 /// where that row is drawn this frame (view points: its `Painted` frame, as the host draws it, else its `Laid`).
 fn copied_row(e: EntityView<'_>) -> Option<([f32; 4], CopyFlash)> {
-    std::iter::successors(e.parent(), |n| n.parent()).take(COPIED_ROW_DEPTH).find_map(|n| {
+    core::iter::successors(e.parent(), |n| n.parent()).take(COPIED_ROW_DEPTH).find_map(|n| {
         let f = n.try_cloned::<&CopyFlash>().filter(|f| f.whole && f.live())?;
         let drawn = n.try_cloned::<&Painted>().filter(|p| p.w > 0.0 || p.h > 0.0).map(|p| [p.x, p.y, p.w, p.h]);
         let r = drawn.or_else(|| n.try_cloned::<&Laid>().map(|l| [l.x, l.y, l.w, l.h]))?;
@@ -528,7 +528,7 @@ impl Painter {
         let carets = self.carets.end_frame();
         self.gliding = carets.gliding;
         self.caret_blinking = carets.blinking;
-        self.shimmering = std::mem::take(&mut self.sheening);
+        self.shimmering = core::mem::take(&mut self.sheening);
         if self.cache.overflowed() {
             self.cache.clear();
             return true;
@@ -744,7 +744,7 @@ impl Painter {
                         None => (a, dy),
                     };
                     let hot = arrive.map_or([0.0; 4], |m| rgba(m.hot));
-                    let col = std::array::from_fn(|k| col[k] + (hot[k] - col[k]) * heat);
+                    let col = core::array::from_fn(|k| col[k] + (hot[k] - col[k]) * heat);
                     Some((col, p.alpha * a, dy))
                 };
                 // The selection, under the words: one joined shape over the rows it covers, pulsing after a copy, the

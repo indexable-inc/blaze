@@ -16,7 +16,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::collections::HashMap;
-use std::ptr::NonNull;
+use core::ptr::NonNull;
 
 mod bindings {
     include!(concat!(env!("OUT_DIR"), "/mascot_bindings.rs"));
@@ -69,7 +69,7 @@ fn slot(entry: &str, param: &str) -> usize {
     bindings::BINDINGS.iter().find(|b| b.0 == entry && b.1 == param).unwrap_or_else(|| panic!("no binding {entry}.{param}")).3 as usize
 }
 
-fn bytes<T: Pod>(v: &T) -> (NonNull<std::ffi::c_void>, usize) {
+fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
     let b = bytemuck::bytes_of(v);
     (NonNull::new(b.as_ptr().cast_mut().cast()).expect("live bytes"), b.len())
 }

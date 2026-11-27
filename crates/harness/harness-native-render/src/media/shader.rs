@@ -19,9 +19,9 @@
 //!
 //! Completion is polled: each prepare reads the in-flight command buffer's `status` (and its GPU start and end times once
 //! completed), so no completion block crosses threads.
-use std::cell::Cell;
+use core::cell::Cell;
 use std::collections::HashMap;
-use std::ptr::NonNull;
+use core::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};

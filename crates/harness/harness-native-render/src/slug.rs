@@ -173,7 +173,7 @@ impl PathBuilder {
     pub fn close(&mut self) {
         if !self.cur.is_empty() {
             self.line_to(self.start);
-            self.done.push(std::mem::take(&mut self.cur));
+            self.done.push(core::mem::take(&mut self.cur));
         }
         self.at = self.start;
     }

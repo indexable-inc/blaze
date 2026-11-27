@@ -124,7 +124,7 @@ thread_local! {
 #[must_use]
 pub fn thickness(fonts: &crate::text::Fonts, size: f32, scale: f32) -> u32 {
     let key = (size.to_bits(), scale.to_bits());
-    let (ks, kc, t) = THICK.with(std::cell::Cell::get);
+    let (ks, kc, t) = THICK.with(core::cell::Cell::get);
     if (ks, kc) == key {
         return t;
     }

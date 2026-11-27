@@ -16,7 +16,7 @@ use crate::atlas::Packer;
 use crate::math::{Katex, PathSeg};
 use font::{Font, FontSource};
 use shaper::{SetLine, Typesetter};
-use std::cell::{Cell, OnceCell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -1919,7 +1919,7 @@ impl Layout {
 
     /// The lines whose boxes reach into the band from `y0` to `y1` below the layout's top.
     #[must_use]
-    pub fn rows_within(&self, y0: f32, y1: f32) -> std::ops::Range<usize> {
+    pub fn rows_within(&self, y0: f32, y1: f32) -> core::ops::Range<usize> {
         let first = self.lines.partition_point(|l| l.top + l.height < y0);
         first..self.lines.partition_point(|l| l.top <= y1).max(first)
     }
@@ -2063,21 +2063,21 @@ mod wrap_tests {
         let t = std::time::Instant::now();
         for &w in &widths {
             for sh in &shaped {
-                std::hint::black_box(Layout::wrap(&mut fonts, sh, w));
+                core::hint::black_box(Layout::wrap(&mut fonts, sh, w));
             }
         }
         let first = per_width(t);
         let t = std::time::Instant::now();
         for &w in &widths {
             for sh in &shaped {
-                std::hint::black_box(Layout::wrap(&mut fonts, sh, w));
+                core::hint::black_box(Layout::wrap(&mut fonts, sh, w));
             }
         }
         let again = per_width(t);
         let t = std::time::Instant::now();
         for &w in &widths {
             for _ in 0..n {
-                std::hint::black_box(Layout::typeset(&mut fonts, PROSE, &BOLD, &[], &[], STYLE, 0.0, w));
+                core::hint::black_box(Layout::typeset(&mut fonts, PROSE, &BOLD, &[], &[], STYLE, 0.0, w));
             }
         }
         let typeset = per_width(t);
@@ -2109,7 +2109,7 @@ pub struct AtlasGlyph {
 #[derive(Default)]
 struct Quick(u64);
 
-impl std::hash::Hasher for Quick {
+impl core::hash::Hasher for Quick {
     fn finish(&self) -> u64 {
         // The multiply leaves its best bits at the top; the table picks a slot by the bottom ones.
         self.0 ^ (self.0 >> 32)
@@ -2137,7 +2137,7 @@ impl std::hash::Hasher for Quick {
 pub struct GlyphCache {
     pub size: u32,
     packer: Packer,
-    map: HashMap<(FontId, u16, u32, u32), Option<AtlasGlyph>, std::hash::BuildHasherDefault<Quick>>,
+    map: HashMap<(FontId, u16, u32, u32), Option<AtlasGlyph>, core::hash::BuildHasherDefault<Quick>>,
     /// A glyph found no room since the last [`GlyphCache::clear`]: it was left out, not remembered as missing.
     full: bool,
     /// Lookups found in the map and rasterised anew, since launch (F3's overlay, src/app/stats.rs, reads their rate).

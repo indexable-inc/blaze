@@ -400,7 +400,7 @@ mod tests {
             };
             rings.iter().map(|r| ring(&r.pts)).sum::<f64>().abs()
         };
-        let pi = std::f64::consts::PI;
+        let pi = core::f64::consts::PI;
         assert!((area(rect(0.0, 0.0, 10.0, 6.0, 0.0, 0.0)) - 60.0).abs() < 1e-3);
         assert!((area(rect(0.0, 0.0, 10.0, 6.0, 2.0, 2.0)) - (60.0 - 16.0 + 4.0 * pi)).abs() < 0.1);
         assert!((area(ellipse(5.0, 5.0, 3.0, 2.0)) - 6.0 * pi).abs() < 0.1);

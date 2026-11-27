@@ -17,9 +17,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::*;
 use objc2_quartz_core::CAMetalDrawable as _;
-use std::cell::RefCell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
+use core::cell::RefCell;
+use core::ffi::c_void;
+use core::ptr::NonNull;
 use std::rc::Rc;
 
 /// The one pixel format of the layer and every pipeline's colour attachment. Half floats: sRGB-encoded colour.
@@ -89,7 +89,7 @@ pub struct Renderer {
     sem: DispatchRetained<DispatchSemaphore>,
     /// The last finished command buffer's GPU time (GPUEndTime - GPUStartTime), milliseconds as f32 bits: two reads in
     /// the completion handler the frame already has. F3's overlay (src/app/stats.rs) reads it.
-    gpu_ms: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    gpu_ms: std::sync::Arc<core::sync::atomic::AtomicU32>,
     /// Shaders' and videos' live pictures (media/), shared with the host, which reads their status and states.
     media: Rc<RefCell<Media>>,
 }
@@ -151,7 +151,7 @@ impl Renderer {
                 .expect("outline buffer");
             // SAFETY: the buffer holds at least bytes.len() bytes of CPU-visible memory no GPU work uses yet.
             unsafe {
-                std::ptr::copy_nonoverlapping(
+                core::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
                     b.contents().as_ptr().cast::<u8>(),
                     bytes.len(),
@@ -192,7 +192,7 @@ impl Renderer {
     }
 
     /// Where the last frame's GPU time lands (milliseconds as f32 bits).
-    pub fn gpu_clock(&self) -> std::sync::Arc<std::sync::atomic::AtomicU32> {
+    pub fn gpu_clock(&self) -> std::sync::Arc<core::sync::atomic::AtomicU32> {
         self.gpu_ms.clone()
     }
 
@@ -272,7 +272,7 @@ impl Renderer {
         if self.rings.len() <= which {
             self.rings.resize_with(which + 1, || None);
         }
-        let need = std::mem::size_of_val(items).max(256);
+        let need = core::mem::size_of_val(items).max(256);
         if self.rings[which].as_ref().is_none_or(|r| r.cap < need) {
             let cap = need.next_power_of_two();
             let bufs = (0..FRAMES)
@@ -287,10 +287,10 @@ impl Renderer {
         let buf = self.rings[which].as_ref().unwrap().bufs[slot].clone();
         // SAFETY: the buffer holds at least `need` bytes of CPU-visible memory, and the semaphore guarantees the GPU is done with this slot.
         unsafe {
-            std::ptr::copy_nonoverlapping(
+            core::ptr::copy_nonoverlapping(
                 bytemuck::cast_slice::<T, u8>(items).as_ptr(),
                 buf.contents().as_ptr().cast::<u8>(),
-                std::mem::size_of_val(items),
+                core::mem::size_of_val(items),
             )
         };
         buf
@@ -329,7 +329,7 @@ impl Renderer {
         }
         let Some(cmd) = self.queue.commandBuffer() else {
             // Nothing of this frame reaches the GPU: what it marked sampled is free.
-            frames_done.fetch_max(serial, std::sync::atomic::Ordering::Release);
+            frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
             self.sem.signal();
             return;
         };
@@ -401,33 +401,33 @@ impl Renderer {
                     let (pso, vs, fs, buf, stride) = match sg.kind {
                         SegKind::Kip => continue,
                         SegKind::Panel => {
-                            (&self.panel, "panel_vs", "panel_fs", &pb, std::mem::size_of::<PanelInst>())
+                            (&self.panel, "panel_vs", "panel_fs", &pb, core::mem::size_of::<PanelInst>())
                         }
                         SegKind::Glyph => {
-                            (&self.glyph, "glyph_vs", "glyph_fs", &gb, std::mem::size_of::<GlyphInst>())
+                            (&self.glyph, "glyph_vs", "glyph_fs", &gb, core::mem::size_of::<GlyphInst>())
                         }
                         SegKind::Line => {
-                            (&self.line, "line_vs", "line_fs", &lb, std::mem::size_of::<LineInst>())
+                            (&self.line, "line_vs", "line_fs", &lb, core::mem::size_of::<LineInst>())
                         }
                         SegKind::Path => {
-                            (&self.path, "path_vs", "path_fs", &ab, std::mem::size_of::<PathInst>())
+                            (&self.path, "path_vs", "path_fs", &ab, core::mem::size_of::<PathInst>())
                         }
                         SegKind::Sprite => (
                             &self.sprite,
                             "sprite_vs",
                             "sprite_fs",
                             &sb,
-                            std::mem::size_of::<SpriteInst>(),
+                            core::mem::size_of::<SpriteInst>(),
                         ),
                         SegKind::Image => {
-                            (&self.image, "image_vs", "image_fs", &ib, std::mem::size_of::<ImageInst>())
+                            (&self.image, "image_vs", "image_fs", &ib, core::mem::size_of::<ImageInst>())
                         }
                         SegKind::Surface => (
                             &self.surface,
                             "surface_vs",
                             "surface_fs",
                             &fb_surf,
-                            std::mem::size_of::<SurfaceInst>(),
+                            core::mem::size_of::<SurfaceInst>(),
                         ),
                     };
                     // A Surface with nothing finished to show yet (a shader building or on its first render, a video before
@@ -542,9 +542,9 @@ impl Renderer {
             // SAFETY: Metal hands the completed command buffer, alive for the handler.
             let cb = unsafe { cb.as_ref() };
             let ms = ((cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0) as f32;
-            gpu_ms.store(ms.max(0.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+            gpu_ms.store(ms.max(0.0).to_bits(), core::sync::atomic::Ordering::Relaxed);
             // Media may now write over or let go what this frame sampled.
-            frames_done.fetch_max(serial, std::sync::atomic::Ordering::Release);
+            frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
             sem.signal();
         });
         // SAFETY: Metal copies the block.

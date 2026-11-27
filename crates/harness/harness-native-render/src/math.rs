@@ -10,7 +10,7 @@ use ratex_font::katex_ttf_glyph_char;
 use ratex_layout::{LayoutOptions, layout, to_display_list};
 use ratex_parser::parse;
 use ratex_types::{Color, DisplayItem, MathStyle, PathCommand};
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -116,7 +116,7 @@ fn build(tex: &str, display: bool) -> Result<Typeset, String> {
     if tex.is_empty() {
         return Err("nothing to typeset".to_owned());
     }
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let run = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         let nodes = parse(tex).map_err(|e| e.message)?;
         let options = LayoutOptions { style: if display { MathStyle::Display } else { MathStyle::Text }, ..LayoutOptions::default() };
         Ok::<_, String>(to_display_list(&layout(&nodes, &options)))

@@ -74,7 +74,7 @@ impl Lexer<'_> {
             }
         }
         self.i = i;
-        std::str::from_utf8(&self.s[start..i])
+        core::str::from_utf8(&self.s[start..i])
             .ok()
             .and_then(|t| t.parse().ok())
             .ok_or_else(|| format!("bad number at byte {start}"))
@@ -201,7 +201,7 @@ pub fn flatten(segs: &[Seg], to: impl Fn([f64; 2]) -> [f32; 2], tol: f32, max_pt
     let tol = f64::from(tol.max(0.01));
     let end = |cur: &mut Ring, rings: &mut Vec<Ring>| {
         if cur.pts.len() >= 2 {
-            rings.push(std::mem::take(cur));
+            rings.push(core::mem::take(cur));
         } else {
             cur.pts.clear();
             cur.closed = false;
@@ -317,11 +317,11 @@ fn arc_cubics(
     let t1 = angle(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
     let mut dt = angle((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
     if !sweep && dt > 0.0 {
-        dt -= std::f64::consts::TAU;
+        dt -= core::f64::consts::TAU;
     } else if sweep && dt < 0.0 {
-        dt += std::f64::consts::TAU;
+        dt += core::f64::consts::TAU;
     }
-    let n = (dt.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let n = (dt.abs() / core::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
     let step = dt / n as f64;
     let k = 4.0 / 3.0 * (step / 4.0).tan();
     // A point of the ellipse at parameter t, and its derivative.

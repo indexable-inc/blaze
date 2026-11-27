@@ -162,7 +162,7 @@ impl Inline {
         let mut out: Vec<Hole> = self
             .tags
             .iter()
-            .flat_map(|t| std::iter::once(hole(t.start, if t.tag.plain { 0.0 } else { REF_ICON_EM })).chain(t.mark().map(|m| hole(m, MARK_EM))))
+            .flat_map(|t| core::iter::once(hole(t.start, if t.tag.plain { 0.0 } else { REF_ICON_EM })).chain(t.mark().map(|m| hole(m, MARK_EM))))
             .chain(self.math.iter().map(|f| f.hole(size, look)))
             .collect();
         out.sort_by_key(|h| h.start);

@@ -384,7 +384,7 @@ fn shadow(c: &mut Canvas, lift: i32) {
 /// away through the first half, the new one rising in through the second).
 fn render(from: &str, to: &str, turn: f32, time: f32) -> Vec<u8> {
     let n = (time.max(0.0) * FPS) as usize;
-    let bob = i32::from((time * std::f32::consts::TAU / BOB).sin() > 0.3);
+    let bob = i32::from((time * core::f32::consts::TAU / BOB).sin() > 0.3);
     let mut c = Canvas::new();
     if turn >= 1.0 || from == to {
         shadow(&mut c, bob);
@@ -439,7 +439,7 @@ impl Blocks {
         let name = item(b.face.as_str());
         let turn = self.turns.entry(id).or_insert(Turn { from: name, to: name, began: time - b.turn.max(0.0) }); // alloc: one entry a block in view
         if turn.to != name {
-            turn.from = std::mem::replace(&mut turn.to, name);
+            turn.from = core::mem::replace(&mut turn.to, name);
             turn.began = time;
         }
         let p = if b.turn > 0.0 { ((time - turn.began) / b.turn).clamp(0.0, 1.0) } else { 1.0 };
@@ -465,7 +465,7 @@ impl Blocks {
     /// After a frame: whether a block was painted in it (it moves: the host keeps drawing, at its calm rate). Blocks no
     /// longer painted are forgotten.
     pub fn end_frame(&mut self) -> bool {
-        let live = std::mem::take(&mut self.live);
+        let live = core::mem::take(&mut self.live);
         if !live {
             self.turns.clear();
             self.last.clear();
