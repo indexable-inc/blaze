@@ -366,6 +366,27 @@ fn stat_fd_is_libcs_fstat() {
     unsafe { libc::close(fd) };
 }
 
+/// `posix::signal::abort` ends a child by `SIGABRT` even where the child ignored the signal
+/// first (the reset to the default before the second raise), and never as an exit.
+#[test]
+fn abort_ends_by_sigabrt_through_an_ignored_action() {
+    use crate::posix::signal::{SIG_IGN, SIGABRT, abort, set_handler};
+    // SAFETY: the child calls only `rt_sigaction`/`sigaction` and `abort`'s calls, all
+    // async-signal-safe.
+    let Some(child) = (unsafe { forked() }) else {
+        // SAFETY: `SIG_IGN` is no handler, so no handler contract applies.
+        let ignored = unsafe { set_handler(SIGABRT, SIG_IGN) };
+        if ignored.is_err() {
+            // SAFETY: the child ends here; 2 tells the parent the setup failed.
+            unsafe { libc::_exit(2) };
+        }
+        abort();
+    };
+    let (_, status) = wait_pid(child, WaitFlags::NONE).expect("waitpid").expect("a child");
+    assert_eq!(status.exit_code(), None, "the child exited instead of aborting");
+    assert_eq!(status.signal(), Some(SIGABRT));
+}
+
 /// The one-path `sched_yield` answers on both systems, and is the system layer's own item
 /// (the same function, not a second declaration).
 #[test]
