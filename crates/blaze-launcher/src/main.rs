@@ -97,25 +97,9 @@ enum Sidecar {
 /// Decodes an even-length hex string into a `PathBuf` using a stack buffer (used for `store_hex=`
 /// so arbitrary Unix paths containing newlines or non-UTF-8 bytes survive line-oriented sidecars).
 fn hex_path(hex: &str) -> Option<PathBuf> {
-    let digits = hex.as_bytes();
-    if !digits.len().is_multiple_of(2) {
-        return None;
-    }
-    let out_len = digits.len() / 2;
     let mut buf = [0u8; 4096];
-    let dst = buf.get_mut(..out_len)?;
-    let digit = |it: u8| match it {
-        b'0'..=b'9' => Some(it - b'0'),
-        b'a'..=b'f' => Some(it - b'a' + 10),
-        b'A'..=b'F' => Some(it - b'A' + 10),
-        _ => None,
-    };
-    for (slot, pair) in dst.iter_mut().zip(digits.chunks_exact(2)) {
-        let high = digit(pair[0])?;
-        let low = digit(pair[1])?;
-        *slot = (high << 4) | low;
-    }
-    Some(PathBuf::from(OsStr::from_bytes(dst)))
+    let len = blaze_hex::decode_into(hex.as_bytes(), &mut buf).ok()?;
+    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
 }
 
 /// Capacity of the in-binary stub configuration slot patched by `blaze test` when creating
@@ -249,33 +233,12 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
         return Ok(Sidecar::Run { socket, bin, owner, store, entry, native });
     }
     let hex = field("program")?;
-    let Some(id) = hex32(hex) else {
+    let Ok(id) = blaze_hex::decode_array::<32>(hex.as_bytes()) else {
         return Err(format!(
             "the sidecar {label} names program `{hex}`, which is no 64 hex digits: run the program with `blaze run`"
         ));
     };
     Ok(Sidecar::Daemon { socket, program: ProgramId(id) })
-}
-
-/// 64 hex digits as 32 bytes.
-fn hex32(hex: &str) -> Option<[u8; 32]> {
-    let mut id = [0u8; 32];
-    let digits = hex.as_bytes();
-    let digit = |it: u8| match it {
-        b'0'..=b'9' => Some(it - b'0'),
-        b'a'..=b'f' => Some(it - b'a' + 10),
-        b'A'..=b'F' => Some(it - b'A' + 10),
-        _ => None,
-    };
-    let whole = digits.len() == 64
-        && id.iter_mut().zip(digits.chunks(2)).all(|(byte, pair)| match (digit(pair[0]), digit(pair[1])) {
-            (Some(high), Some(low)) => {
-                *byte = high << 4 | low;
-                true
-            }
-            _ => false,
-        });
-    whole.then_some(id)
 }
 
 /// The path this process was started from, read once at its start: a new file may be placed
@@ -288,12 +251,7 @@ static STARTED_FROM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// preserving PID, environment, working directory, stdio, and process group. `blaze jit-exec` opens
 /// the pinned CAS answer and spawns `<self>` with `BLAZE_LAUNCH_FD=3`.
 fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut manifest_hex = Vec::with_capacity(raw_manifest.len() * 2);
-    for &b in raw_manifest.as_bytes() {
-        manifest_hex.push(HEX[usize::from(b >> 4)]);
-        manifest_hex.push(HEX[usize::from(b & 0x0f)]);
-    }
+    let manifest_hex = blaze_hex::Hex(raw_manifest.as_bytes()).to_string().into_bytes();
     let to_cstr = |label: &str, bytes: Vec<u8>| -> CString {
         CString::new(bytes).unwrap_or_else(|_| {
             stop(CANNOT_RUN, &format!("{} cannot boot JIT executable: {label} contains a NUL byte", exe.display()))

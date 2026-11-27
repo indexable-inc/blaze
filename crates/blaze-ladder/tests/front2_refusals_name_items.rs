@@ -76,7 +76,7 @@ fn a_nested_item_is_shown_by_its_path() {
     let by_lib = ItemShown::of_lib(&names, k).to_string();
     let by_checker = ItemShown::of(&names, &front.keys, checker_of(k)).to_string();
     println!("refusal names: deep: {by_lib}");
-    let tail: String = k.0.0[8..14].iter().map(|b| format!("{b:02x}")).collect();
+    let tail = blaze_hex::Hex(&k.0.0[8..14]);
     assert!(by_lib.ends_with(&format!("outer::inner::deep (key {tail})")), "{by_lib}");
     assert_eq!(by_lib, by_checker, "one item, one line, by either key");
 }

@@ -12,6 +12,7 @@ use core::fmt;
 use blaze_code::record::{Subject, Symbol, Target as CodeTarget, TrapKind, TrapSource};
 use blaze_emit::Isa;
 use blaze_hash::{FixedState, Map};
+use blaze_hex::Hex;
 use blaze_lir::{
     Block, BlockKind, Field, Flags, Layout, Op, Ty, VerifyError,
     func::{Conv, FnAttrs, Inline, ParamKind, RefId, RefKind, SigId, SigRec},
@@ -149,17 +150,6 @@ pub enum ExportLtoError {
     /// A post-LTO emitted body or vtable referenced a target neither in `Walk` nor in any LTO
     /// origin's declared tables (Rule 3: export never leaves a hole).
     MissingDeclared { from: [u8; 32], target: CodeTarget },
-}
-
-struct Hex<'a>(&'a [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0.iter() {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
 }
 
 impl fmt::Display for ExportLtoError {

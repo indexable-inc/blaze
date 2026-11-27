@@ -20,6 +20,7 @@ use blaze_export::wasm64::{
     HOST_IMPORT_COUNT, HOST_IMPORT_SIGS, HOST_MODULE, ValType, Wasm64Error, Wasm64Exported,
     Wasm64Opts,
 };
+use blaze_hex::Hex;
 use blaze_lir::builder::{Param, Variadic};
 use blaze_lir::func::{Conv, RefId, RefKind, SigId};
 use blaze_lir::ty::{Form, Scalar, Ty};
@@ -130,17 +131,6 @@ fn unresolved_import_hash(name_hash: [u8; 32], c_name: Option<&str>, what: &'sta
         name_len = len as u8;
     }
     Wasm64BuildError::UnresolvedImport { name_hash, name, name_len, what }
-}
-
-struct Hex<'a>(&'a [u8; 32]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0.iter() {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
 }
 
 impl fmt::Display for Wasm64BuildError {

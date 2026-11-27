@@ -86,6 +86,6 @@ fn a_variant_is_shown_by_its_path() {
     let k = found.whole(segments.len()).unwrap_or_else(|| panic!("`E::Two` not named")).key;
     let shown = ItemShown::of_lib(&names, k).to_string();
     println!("ROW PATH FORMS: variant shown: {shown}");
-    let tail: String = k.0.0[8..14].iter().map(|b| format!("{b:02x}")).collect();
+    let tail = blaze_hex::Hex(&k.0.0[8..14]);
     assert!(shown.ends_with(&format!("E::Two (key {tail})")), "{shown}");
 }

@@ -66,6 +66,16 @@ fn digits_bytes_and_integers() {
 }
 
 #[test]
+fn an_array_encodes_to_its_str_on_the_stack() {
+    let digest: [u8; 20] = core::array::from_fn(|at| (at * 13) as u8);
+    let mut place = [0u8; 40];
+    let text = encode_array_str(&digest, &mut place);
+    assert_eq!(text, reference(&digest));
+    let mut place = [0u8; 8];
+    assert_eq!(encode_array_str(&[0xde, 0xad, 0xbe, 0xef], &mut place), "deadbeef");
+}
+
+#[test]
 fn every_refusal_names_its_offset() {
     assert_eq!(decode_in(b"abc", heap()).map(|_| ()), Err(DecodeError::OddLength { len: 3 }));
     assert_eq!(
