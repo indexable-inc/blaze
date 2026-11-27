@@ -38,8 +38,8 @@
 //!
 //! A table of a `current` doc has no two rows with one key (`duplicate_rows`): the key is a row's
 //! first two cells in a table of three columns or more, its first cell in a narrower one. Two rows
-//! with one key are two answers to one question, and one of them is stale (agents.json A38: two
-//! rows for the gate's workflow stood one after the other and disagreed).
+//! with one key are two answers to one question, and one of them is stale (two rows for the
+//! gate's workflow once stood one after the other in docs/harness.md and disagreed).
 //!
 //! No new Python: tools/python-allowed.txt lists every `.py` file in the tree, a path a line.
 //! `check` fails for a `.py` file that is not listed and for a line whose file is gone; `write`
@@ -807,8 +807,8 @@ fn undocumented(read: &BTreeMap<String, String>, documented: &BTreeSet<&str>) ->
 
 fn check(root: &Path, p: &Patterns) -> Vec<String> {
     let (docs, mut errors) = load(root, p);
-    // A check of no doc holds nothing (agents.json A39, vacuous success): the wrong root, or a
-    // tree without docs/, is a failure and never an empty list of problems.
+    // A check of no doc holds nothing (vacuous success, agents/kb/facts.jsonl vac-2): the wrong
+    // root, or a tree without docs/, is a failure and never an empty list of problems.
     if docs.is_empty() {
         errors.push(format!("{}: no doc was found under docs/: nothing was checked", root.display()));
     }
@@ -1123,7 +1123,7 @@ fn selftest(p: &Patterns) {
             == ["d.md:4: front matter line is not `key: value`: 'bad'", "d.md: a plan doc needs `date: YYYY-MM-DD`"],
         "a bad line and a missing date are refused, naming the doc",
     );
-    // A table's key (agents.json A38).
+    // A table's key: two rows with one key are refused.
     let gate = "| workflow | event | what |\n|---|---|---|\n| `blaze.yaml` (`gate`) | pull request | every test |\n";
     expect(duplicate_rows("d.md", gate).is_empty(), "a table whose rows have their own keys holds");
     let twice = format!("{gate}| `blaze.yaml` (`gate`) | pull request | only the tests reached |\n");
@@ -1206,7 +1206,7 @@ mod tests {
         assert!(!delimits("| a | b |") && !delimits("---") && !delimits("| - | x |"));
     }
 
-    /// The instance (agents.json A38): docs/harness.md's workflow table held two rows for
+    /// The instance: docs/harness.md's workflow table held two rows for
     /// `blaze.yaml` (`gate`) on a pull request, one after the other, that disagreed. The rule
     /// refuses the second, naming the table and the key.
     #[test]

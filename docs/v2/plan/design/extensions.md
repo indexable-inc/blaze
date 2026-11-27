@@ -251,8 +251,8 @@ is not in the signature and not local.
 | policy, holds | 9, 2 | 9, 2 | 0 | 0 |
 | canonical_cbor | 1 | 0 | 0 | 1: blaze-report |
 
-What blocks a move: **no blaze crate is on the edition** (only harness/v2/smoke/edition and
-harness/v2/versus/bstd-hello are); three crates name bstd as a dependency. bstd itself is trusted code (261 lines naming `unsafe`):
+What blocks a move: **no blaze crate is on the edition** (only harness/v2/smoke/edition and test
+fixtures are); three crates name bstd as a dependency. bstd itself is trusted code (261 lines naming `unsafe`):
 the capability argument binds its *callers*, not its own bodies, so its 988 marks assert facts
 about a trusted implementation that its signatures already give its callers coarsely
 (`Cx::deadline(&self)` takes `&Cx`, so by signature it "may wait"). blaze-sys is below bstd (the

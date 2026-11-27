@@ -711,14 +711,14 @@ pub fn classify_domain(hint: &str) -> &'static str {
         | "blaze-semver" | "blaze-text" | "blaze-text-size" | "blaze-tokens" => return "data-and-formats",
         "blaze-cas" | "blaze-keyed" | "blaze-format" | "blaze-format-core" | "blaze-record" | "blaze-remote"
         | "blaze-fetch" | "blaze-cert" | "blaze-store-check" | "blaze-reclaim" | "blaze-roots" | "blaze-facts"
-        | "blaze-memo" | "blaze-memo-macros" | "blaze-id" | "blaze-ids" | "blaze-world" | "blaze-unit-graph"
+        | "blaze-id" | "blaze-ids" | "blaze-world" | "blaze-unit-graph"
         | "blaze-units" | "blaze-manifest" | "blaze-pins" | "blaze-toolchain" | "blaze-audit" | "blaze-resolve"
         | "blaze-source" | "blaze-new" | "blaze-producers" | "blaze-build-script" => return "storage-and-cache",
         "blaze-std" | "blaze-own" | "blaze-mem" | "blaze-columns" | "blaze-kit" | "blaze-swiss"
         | "blaze-hash" | "blaze-hashcons" | "blaze-radix" | "blaze-sort" | "blaze-memchr" | "blaze-int"
         | "blaze-bitflags" | "blaze-bytes" | "blaze-blake3" | "blaze-sha256" | "blaze-ed25519" | "blaze-rng"
         | "blaze-unicode" | "blaze-spin" | "blaze-queue" | "blaze-sys" | "blaze-apple-sdk" | "blaze-bstd-convert"
-        | "blaze-cast" | "blaze-cond" | "blaze-algebra" | "blaze-math" | "blaze-dbsp" | "blaze-glob" | "blaze-phf"
+        | "blaze-cast" | "blaze-cond" | "blaze-algebra" | "blaze-math" | "blaze-glob" | "blaze-phf"
         | "paths" | "stdx" => return "std-and-memory",
         "blaze-http" | "blaze-h1" | "blaze-h2" | "blaze-url" | "blaze-git" | "blaze-git-fetch" | "blaze-sql"
         | "blaze-sqlite" | "blaze-pg" | "blaze-protocol" => return "network-and-db",

@@ -55,5 +55,5 @@ nothing: the result is ordinary gotos and switches.
 - The same output with and without the attributes; a transition has no edge to the loop head;
   a live `Noisy` drops before the jump in plain-break order; a jump to `x @ 1..=3` and to `x`
   binds the new value; one test per refusal with rustc's message.
-- `harness/v2/frontend/cases/mir/054-loop-match-jumps-into-the-arm.rs`: a state machine run
-  under blaze prints what the plain loop prints.
+- A state machine run under blaze prints what the plain loop prints (the old front end's
+  fixture of it went with `harness/v2/frontend/`; none is written for the new layer).

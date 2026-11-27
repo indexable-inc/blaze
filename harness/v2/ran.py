@@ -1,7 +1,7 @@
 """ran.py: a check or a measurement counts only with proof that the thing ran.
 
-The class it closes is vacuous success (agents.json A39, A4): a timing row for a wrapper that
-failed before blaze started, a `no-op run 18 ms` reported without its exit status, a
+The class it closes is vacuous success (agents/kb/facts.jsonl vac-2): a timing row for a
+wrapper that failed before blaze started, a `no-op run 18 ms` reported without its exit status, a
 `cargo test <filter>` that matched no test and printed `test result: ok. 0 passed`, read as
 `pass 6, fail 0`. Each reported the absence of a failure. Here a result exists only as the
 presence of the thing:

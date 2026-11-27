@@ -23,8 +23,8 @@ blaze-cli, blaze-launcher, blaze-fmt, blaze-bench, blaze-lint-defs, scripts and 
 kind of dependency): blaze-vfs, blaze-host, blaze-solo, blaze-image, blaze-kernel,
 blaze-front-items, span, macros, blaze-gc, blaze-storemodel, blaze-llvm, blaze-native-load and
 blaze-program (79,298 lines of Rust), with blaze-build-script's unused `outputs4` record and its
-test, blaze-cli's dead `run_in_process`, and the stale nix unit graph `tools/nix/units/daemon.json`
-(read only by the flake's unused `daemon-units`, removed with it). A third pass removed the plain
+test, blaze-cli's dead `run_in_process`, and the stale nix unit graph of the daemon (read only
+by the flake's unused `daemon-units`, removed with it). A third pass removed the plain
 store's `Opened` and `Form` (a root opens only the plain store; a `store.json` naming `"form"` is
 refused) and then blaze-cas's old pack store, its tests, sims, fixtures and kept tapes (49,651
 lines of Rust): blaze-cas is now `Key`, `Corrupt` and `plain`, and blaze-bench's store bench

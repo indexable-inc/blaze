@@ -70,7 +70,7 @@ repository, and keep rust-analyzer's crate names. Edit them, build and test from
 commit like any other file. A plain clone builds:
 
     git clone https://github.com/indexable-inc/blaze && cd blaze
-    sh site/install.sh --version "$(cat .github/blaze-version)"   # the stage-0 blaze
+    sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with; .github/blaze-version is only fmt.yaml's
     blaze build --release -p blaze-cli
 
 `crates/rustc_abi` is rustc's `rustc_abi` at the pinned nightly's commit, patched in for

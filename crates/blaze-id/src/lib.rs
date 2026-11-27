@@ -48,18 +48,18 @@ pub use crate::carried::Carried;
 /// `usize` and `isize` are not `Portable`: their width is the target's, and a record written
 /// on one host is read on another.
 ///
-/// A refused id, with a stand-in for blaze-memo's `Gid` (this crate does not depend on
-/// blaze-memo):
+/// A refused id: an interned id over an in-memory arena handle, which means nothing in another
+/// process:
 ///
 /// ```compile_fail,E0277
 /// #![feature(allocator_api)]
 /// use std::alloc::Global;
 ///
-/// /// What blaze-memo's `Gid` is: an arena, its generation and a slot.
+/// /// An arena handle: an arena, its generation and a slot.
 /// #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 /// struct Gid { arena: u32, generation: u32, slot: u32 }
 ///
-/// /// An interned id, as `#[blaze_memo::interned]` makes one: a `Gid` inside.
+/// /// An interned id: a `Gid` inside.
 /// #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 /// struct FunctionId(Gid);
 ///

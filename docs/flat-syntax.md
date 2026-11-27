@@ -399,6 +399,6 @@ host (**read**).
 ## Not checked
 
 - bun: not run. Its workspace builds only after bun's own build has made its C and C++
-  (`harness/bunprep.py` under `nix develop .#bench-bun`), which the host did not have.
+  (`harness/bunprep.py` under `nix develop .#bench-bun`, a nix shell that no longer exists), which the host did not have.
 - Files being edited keep a flat tree too: the daemon has no editor's buffers, so nothing
   in blaze tells an edited file from another. `BLAZE_GREEN_TREES=1` makes every tree green.
