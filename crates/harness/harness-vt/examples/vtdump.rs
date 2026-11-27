@@ -5,7 +5,8 @@ use std::io::Read;
 use harness_vt::{Term, TermOpts};
 
 fn main() {
-    let heap = blaze_own::testing::heap();
+    // The program's entry: the one place that names the process heap.
+    let heap = blaze_own::Heap::process();
     let alloc = heap.alloc();
     let a: Vec<u16> = std::env::args().skip(1).map(|s| s.parse().expect("COLS ROWS")).collect();
     let theme = harness_ghostty_config::builtin();
