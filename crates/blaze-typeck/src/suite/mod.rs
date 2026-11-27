@@ -45,6 +45,9 @@ mod box_deref_capture;
 mod capability;
 mod cast_branch_expect;
 mod checked_record;
+/// The record's properties over generated types: one type from two arenas is one record, and
+/// a flipped bit is refused or decodes (blaze_sim, planted controls).
+mod checked_record_props;
 mod closure_identity;
 mod closures;
 mod const_args;
