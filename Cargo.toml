@@ -348,6 +348,13 @@ pin = "pins/llvm.json"
 env = "LLVM_SYS_231_PREFIX"
 packages = ["llvm-sys", "blaze-stencil/llvm-stencils"]
 
+# The CEF binary distribution harness-browser links: fetched, verified against the pin and
+# mounted read-only for cef-dll-sys's build script (docs/v2/plan/design/native-inputs.md, D232).
+[workspace.metadata.blaze.native.cef]
+pin = "pins/cef.json"
+env = "CEF_PATH"
+packages = ["cef-dll-sys"]
+
 [workspace.package]
 version = "0.0.0"
 rust-version = "1.101"
