@@ -1662,6 +1662,68 @@ fn sorted_map_entry_and_index() -> Result<(), Broke> {
     alloc.check()
 }
 
+/// One case of `vec_sort_stable_by_matches_std`.
+fn vec_stable_sort_matches_std(tape: &Tape) -> Result<(), Broke> {
+    let alloc = Counting::new();
+    let scratch = Counting::new();
+    // Up to 80 values over 5 keys: many ties (stability shows) and both the insertion and the
+    // merge path.
+    let len = tape.index(81, "len");
+    let mut ours: Vec<(u32, usize), &Counting> = Vec::new_in(&alloc);
+    let mut theirs = StdVec::new();
+    for seq in 0..len {
+        let key = tape.next_u32("key") % 5;
+        ours.push((key, seq));
+        theirs.push((key, seq));
+    }
+    ours.sort_stable_by(|a, b| a.0.cmp(&b.0), &scratch);
+    theirs.sort_by(|a, b| a.0.cmp(&b.0));
+    same("Vec::sort_stable_by", ours.iter().copied(), theirs.iter().copied())?;
+    scratch.check()?;
+    drop(ours);
+    alloc.check()
+}
+
+/// Against std's stable sort over random keys with many ties.
+#[test]
+fn vec_sort_stable_by_matches_std() {
+    blaze_sim::check(cases(200), vec_stable_sort_matches_std);
+}
+
+/// A refused scratch block is an error and the vector is as it was; a panic in `cmp` loses and
+/// doubles no value.
+#[test]
+fn vec_sort_stable_by_refused_and_panicking() -> Result<(), Broke> {
+    let alloc = Counting::new();
+    let scratch = Counting::new();
+    let mut v: Vec<u32, &Counting> = Vec::new_in(&alloc);
+    v.extend((0..40u32).rev());
+    scratch.refuse_after(0);
+    if v.try_sort_stable_by(|a, b| a.cmp(b), &scratch).is_ok() {
+        return Err(Broke::Oracle(String::from("a refused scratch block sorted")));
+    }
+    same("the vector after a refused sort", v.iter().copied(), (0..40u32).rev())?;
+    let mut calls = 0;
+    panics(|| {
+        v.sort_stable_by(
+            |a, b| {
+                calls += 1;
+                if calls == 50 {
+                    panic!("cmp panics");
+                }
+                a.cmp(b)
+            },
+            &scratch,
+        )
+    })?;
+    let mut seen: StdVec<u32> = v.iter().copied().collect();
+    seen.sort_unstable();
+    same("the values after a panicking sort", seen.into_iter(), 0..40u32)?;
+    scratch.check()?;
+    drop(v);
+    alloc.check()
+}
+
 #[test]
 fn vec_sorts_and_dedups_a_tail() -> Result<(), Broke> {
     tokens::fresh();
