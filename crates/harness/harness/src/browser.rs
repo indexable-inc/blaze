@@ -138,7 +138,7 @@ fn find_app() -> Result<PathBuf> {
     let said: Vec<String> = looked.iter().map(|p| p.display().to_string()).collect();
     bail!(
         "harness browser (embedded Chromium) is not built: HARNESS_BROWSER_APP is unset and there is no {APP} at {}; build harness-browser \
-         (cd crates/harness && cargo build --release -p harness-browser) and bundle it with {BUNDLE}",
+         (from the repository root: cargo build --release -p harness-browser) and bundle it with {BUNDLE}",
         said.join(" or ")
     )
 }
