@@ -5,7 +5,7 @@
 
 use core::fmt;
 use std::{
-    fmt::{Binary, Display, LowerHex, UpperHex},
+    fmt::{Binary, Display, LowerHex, Octal, UpperHex},
     format,
     string::{String as StdString, ToString},
     vec::Vec as StdVec,
@@ -90,7 +90,7 @@ fn same(what: &'static str, shown: &dyn Display, got: StdString, want: StdString
 
 // Integers.
 
-fn one_int<I: Integer + Show + Display + LowerHex + UpperHex + Binary>(
+fn one_int<I: Integer + Show + Display + LowerHex + UpperHex + Binary + Octal>(
     x: I,
     plant: impl Planted<TextPlant>,
 ) -> Result<(), Broken<TextBroken>> {
