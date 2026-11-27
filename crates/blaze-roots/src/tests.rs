@@ -277,4 +277,11 @@ fn globs_match_by_segments() {
     assert!(!g.reaches(path("other")));
     assert_eq!(Glob::new("a**"), Err(crate::GlobError::MixedDoubleStar));
     assert_eq!(Glob::new("../x"), Err(crate::GlobError::NotRelative));
+    // The language is blaze-glob's path patterns: a class, and a class never closed refused.
+    assert!(Glob::new("src/[ab].rs").unwrap().matches(path("src/b.rs")));
+    assert_eq!(
+        Glob::new("src/[ab.rs"),
+        Err(crate::GlobError::Pattern(blaze_glob::path::PathPatternError::UnclosedClass { at: 4 }))
+    );
+    assert_eq!(Glob::new(""), Err(crate::GlobError::Pattern(blaze_glob::path::PathPatternError::Empty)));
 }

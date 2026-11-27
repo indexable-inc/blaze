@@ -18,6 +18,8 @@ doctest = false
 blaze-own.workspace = true
 # The checked read list's digest and a listing's digest, in BLAKE3's key-derivation mode.
 blaze-blake3.workspace = true
+# `Glob`: a declared file pattern is a path pattern (`blaze_glob::path`, the one home).
+blaze-glob.workspace = true
 
 [dev-dependencies]
 # The simulation: drawn roots, drawn reads, planted-bug controls.
