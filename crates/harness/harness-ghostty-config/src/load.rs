@@ -43,7 +43,10 @@ pub enum Warning<'a> {
 
 impl Show for Warning<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        let path = |p: &PathBytes<'_>| HostPath::from_bytes(p);
+        // A fn, not a closure: a closure's inferred return cannot borrow from its argument.
+        fn path<'p>(p: &'p PathBytes<'_>) -> &'p HostPath {
+            HostPath::from_bytes(p)
+        }
         match self {
             Warning::MissingInclude { from, path: p } => {
                 out.str("harness-ghostty-config: ").show(path(from)).str(": config-file ").show(path(p)).str(" not found");
