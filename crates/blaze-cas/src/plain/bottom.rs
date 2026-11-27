@@ -1386,17 +1386,10 @@ impl Reader<'_> {
 
     fn name(&mut self) -> Option<FileName> {
         let len = u16::from_le_bytes(*self.take(2)?.first_chunk::<2>()?) as usize;
-        FileName::new(utf8(self.take(len)?)?)
+        // A slot's digest passed, so a name that is not UTF-8 is a slot OverBlock did not
+        // write: `decode` reads it as no head (its `None`), as every other malformed field.
+        FileName::new(super::utf8(self.take(len)?)?)
     }
-}
-
-/// `bytes` as a `str` when every byte of it is UTF-8, written without a `Result`: a slot's
-/// digest passed, so a name that is not UTF-8 is a slot [`OverBlock`] did not write and
-/// `decode` reads as no head (its `None`), as every other malformed field.
-fn utf8(bytes: &[u8]) -> Option<&str> {
-    let mut chunks = bytes.utf8_chunks();
-    let Some(first) = chunks.next() else { return Some("") };
-    (first.invalid().is_empty() && first.valid().len() == bytes.len()).then_some(first.valid())
 }
 
 fn put_name(slot: &mut Vec<u8>, name: &FileName) {
