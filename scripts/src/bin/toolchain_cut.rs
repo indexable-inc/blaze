@@ -183,7 +183,7 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
     for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
         let path = tree.join(rel);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        let data: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
         if let Some(target) = data.get("targets").and_then(|t| t.get(triple)) {
             found = Some((path, target.clone()));
             break;
@@ -197,7 +197,7 @@ fn target_desc(tree: &Path, triple: &str, alloc: Alloc<'static>) -> (TargetDesc<
         ))
     };
     let strs = |key: &str| -> Vec<String> {
-        target.get(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        target.get(key).and_then(|v| v.as_list()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
     let Some(panic) = target.get("panic").and_then(|p| p.as_str()) else { fail(&format!("{}: `{triple}` has no `panic`", path.display())) };
     let mut lines = strs("cfg");
@@ -231,11 +231,11 @@ fn recorded_targets(tree: &Path) -> Vec<String> {
     for rel in [blaze_pins::ANSWERS_PATH, blaze_pins::OWN_TARGETS_PATH] {
         let path = tree.join(rel);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        let data: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        let Some(targets) = data.get("targets").and_then(|t| t.as_object()) else {
+        let data = blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
+        let Some(targets) = data.get("targets").and_then(|t| t.as_map()) else {
             fail(&format!("{}: no `targets` object", path.display()))
         };
-        out.extend(targets.keys().cloned());
+        out.extend(targets.iter().map(|(triple, _)| triple.to_owned()));
     }
     out.sort();
     out.dedup();
@@ -723,19 +723,19 @@ fn place(shelf: &Path, digest: &[u8; 32], bytes: &[u8]) -> bool {
 /// have. Written to a temporary name and renamed; a helper already there is compared.
 fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let json = |path: &Path| -> serde_json::Value {
+    let json = |path: &Path| -> blaze_script::Value {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-        serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
+        blaze_script::json::parse(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())))
     };
     let marker = prefix.join("blaze-llvm.json");
     let built = json(&marker);
-    let Some(target) = built["target"].as_str() else {
+    let Some(target) = built.get("target").and_then(blaze_script::Value::as_str) else {
         fail(&format!("{}: no `target`: not a blaze LLVM prefix", marker.display()))
     };
     let pin_path = tree.join("pins/cfront.json");
     let pin = json(&pin_path);
-    let Some(member) = pin["member"].as_str() else { fail(&format!("{}: no `member`", pin_path.display())) };
-    let Some(want) = pin["targets"][target]["sha256"].as_str() else {
+    let Some(member) = pin.get("member").and_then(blaze_script::Value::as_str) else { fail(&format!("{}: no `member`", pin_path.display())) };
+    let Some(want) = pin.get("targets").and_then(|it| it.get(target)).and_then(|it| it.get("sha256")).and_then(blaze_script::Value::as_str) else {
         fail(&format!(
             "{} pins no helper for {target}: build the LLVM archive with the llvm workflow, then `llvm.py pin`",
             pin_path.display()
@@ -1009,6 +1009,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input field the cut does not take is refused by its name, before anything is read.
+    #[test]
+    fn an_unknown_field_is_refused_by_name() {
+        let given = blaze_script::json!({"tree": ".", "targets": ["x"], "shelf": "s", "shelves": "t"});
+        let said = input::of::<Args>(&given, "").err().expect("an unknown field is refused").0;
+        assert!(said.starts_with("no field shelves (the fields are "), "{said}");
+    }
 
     /// The tree's `library/` resolved as the cut resolves it, for `triple`, with `features`
     /// asked of `sysroot`: std's target library unit's dependency names, and every unit's
