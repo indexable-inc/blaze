@@ -1003,9 +1003,7 @@ fn unresolved<'a>(c: &blaze_scope::resolve::CrateNames<'a>, member: bool, waits:
                     message.extend_from_slice(file.path.trim_start_matches("/0/").as_bytes());
                     message.push(0x1F);
                     let chain = crate::work::item_chain(&file.outline, item, text);
-                    for shift in (0..16).rev() {
-                        message.push(b"0123456789abcdef"[((chain >> (shift * 4)) & 0xF) as usize]);
-                    }
+                    message.extend_from_slice(&blaze_hex::encode_u64(chain));
                 }
                 None => message.push(0x1F),
             }
@@ -1090,7 +1088,7 @@ pub(crate) fn place_pieces(message: &[u8]) -> Result<(Option<(&str, u64, blaze_s
         return Ok((None, words));
     }
     let path = core::str::from_utf8(path).map_err(|_| CliError::Text { what: "a path is not UTF-8" })?;
-    let chain = core::str::from_utf8(chain).ok().and_then(|hex| u64::from_str_radix(hex, 16).ok()).ok_or(CliError::Text { what: "an unresolved path's item digest is not hex" })?;
+    let chain = blaze_hex::decode_u64(chain).ok().ok_or(CliError::Text { what: "an unresolved path's item digest is not hex" })?;
     let edition = edition.first().and_then(|b| b.checked_sub(b'0')).and_then(blaze_surface::Edition::from_byte).ok_or(CliError::Text { what: "an unresolved path's finding holds no edition" })?;
     Ok((Some((path, chain, edition)), words))
 }

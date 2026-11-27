@@ -14,7 +14,7 @@ use bstd::test::BUDGET;
 use super::{
     AUX_EXPIRY_NS, AuxCaps, AuxLimits, AuxSweepPlant, CACHE_EXPIRY_NS, DEFAULT_BUDGET, GcError, GcOpts,
     ORPHAN_GRACE_NS, PidProbe, PidState, VIEWER_DEAD_GRACE_NS, parse_args, parse_budget_values,
-    parse_hex_32, parse_meta_pid, parse_native_work_pid, parse_pid_prefix, run_with, should_sweep_run,
+    parse_meta_pid, parse_native_work_pid, parse_pid_prefix, run_with, should_sweep_run,
     sweep_aux_for_budget, sweep_aux_with, sweep_aux_with_caps, sweep_aux_with_limits, sweep_toolchain_packs, try_acquire_gc_lock,
 };
 use crate::CliError;
@@ -399,8 +399,6 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
     let pinned_hex = hex_of(pinned.0);
     let active_hex = hex_of(active_pack);
     let stale_hex = hex_of(stale_pack);
-    assert_eq!(parse_hex_32(active_hex.as_str()), Some(active_pack));
-    assert_eq!(parse_hex_32("not-hex"), None);
 
     put(bstd::mem::format_in!(cx.frame(), "v2/toolchain/{}", pinned_hex.as_str()).as_str(), manifest.as_slice());
     put(bstd::mem::format_in!(cx.frame(), "v2/toolchain/{}", active_hex.as_str()).as_str(), &[0x11u8; 16]);

@@ -338,12 +338,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let cert = today.certificate.prefix();
         Some(bstd::mem::format_in!(
             frame,
-            "{}-{:02x}{:02x}{:02x}{:02x}",
+            "{}-{}",
             package,
-            cert[0],
-            cert[1],
-            cert[2],
-            cert[3],
+            blaze_hex::Hex(&cert[..4]),
         ))
     } else {
         None

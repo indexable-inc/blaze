@@ -96,7 +96,7 @@ fn wasm64_sysroot_dir_name<'a>(
     h.id(producers.get::<blaze_ids::producer::CodeBuilder>().id());
     h.id(producers.get::<blaze_ids::producer::Whole>().id());
     let key = h.finish();
-    let hex_buf = hex_bytes_buf(&key.0);
+    let hex_buf = blaze_hex::encode_array::<32, 64>(&key.0);
     let hex = hex_str(&hex_buf);
     bstd::mem::format_in!(alloc, "{tc_id}-{hex}")
 }
@@ -2745,7 +2745,7 @@ fn compile_unit_in<'a>(
                     && let Some(fresh) = fresh_sysroot.get(&krate)
                 {
                     let exp_bytes = encode_expansions_table(&e_map, &o_map);
-                    let key_hex_buf = hex_bytes_buf(&crates[krate].key.0.0);
+                    let key_hex_buf = blaze_hex::encode_array::<32, 64>(&crates[krate].key.0.0);
                     publish_sysroot_crate(&sysroot_dir, hex_str(&key_hex_buf), fresh, &exp_bytes).map_err(SelfCompileError::SysrootCache)?;
                 }
                 kept.expansions.push(e_map);
@@ -3165,7 +3165,7 @@ impl<'a> Wasm64SysrootKept<'a> {
                 loaded.push(None);
                 continue;
             }
-            loaded.push(Self::open_entry(sysroot_dir.join(hex_str(&hex_bytes_buf(&input.key.0.0))), bump)?);
+            loaded.push(Self::open_entry(sysroot_dir.join(hex_str(&blaze_hex::encode_array::<32, 64>(&input.key.0.0))), bump)?);
         }
         Ok(Self { tc_base, loaded, fresh: std::sync::Mutex::new(HashMap::new()) })
     }
@@ -3276,22 +3276,10 @@ fn classify_scope_resolve_error(
     }
 }
 
-/// The text of [`hex_bytes_buf`]'s digits. Harmless default: every byte is one of `HEX`'s
-/// sixteen ASCII digits, so the UTF-8 check cannot fail and the `""` is never reached.
+/// The text of `blaze_hex::encode_array`'s digits. Harmless default: every byte is one of
+/// blaze-hex's sixteen ASCII digits, so the UTF-8 check cannot fail and the `""` is never reached.
 fn hex_str(buf: &[u8; 64]) -> &str {
     core::str::from_utf8(buf).unwrap_or("")
-}
-
-fn hex_bytes_buf(bytes: &[u8; 32]) -> [u8; 64] {
-    const HEX: [u8; 16] = *b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (b, slot) in bytes.iter().zip(out.chunks_exact_mut(2)) {
-        if let [hi, lo] = slot {
-            *hi = HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0');
-            *lo = HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0');
-        }
-    }
-    out
 }
 
 fn encode_expansions_table(

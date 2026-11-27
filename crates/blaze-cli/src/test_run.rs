@@ -353,10 +353,7 @@ struct Short(TestId);
 
 impl fmt::Display for Short {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in &self.0.0[..6] {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0.0[..6]), f)
     }
 }
 

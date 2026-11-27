@@ -35,7 +35,7 @@ struct Inline {
 }
 
 fn short(id: &[u8; 32]) -> std::string::String {
-    id[..6].iter().map(|byte| std::format!("{byte:02x}")).collect()
+    std::format!("{}", blaze_hex::Hex(&id[..6]))
 }
 
 fn inline(out: &[u8]) -> Result<Inline, std::string::String> {

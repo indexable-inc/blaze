@@ -423,12 +423,7 @@ pub(crate) fn hold_mapping(mapping: blaze_core::Mapping, heap: Alloc<'static>) -
 
 /// The record file's name at `key`: its 64 hex digits.
 pub(crate) fn key_hex(key: &ContentId) -> [u8; 64] {
-    let mut hex = [0u8; 64];
-    for (i, byte) in key.0.iter().enumerate() {
-        hex[2 * i] = b"0123456789abcdef"[usize::from(byte >> 4)];
-        hex[2 * i + 1] = b"0123456789abcdef"[usize::from(byte & 15)];
-    }
-    hex
+    blaze_hex::encode_array(&key.0)
 }
 
 /// The path of the record at `key` in the sources store ([`sources_dir`]): its 64 hex digits.

@@ -356,10 +356,7 @@ pub(crate) enum How {
 
 impl fmt::Display for Taken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("published: set ")?;
-        for byte in &self.set.0[..6] {
-            write!(f, "{byte:02x}")?;
-        }
+        write!(f, "published: set {}", blaze_hex::Hex(&self.set.0[..6]))?;
         let ms = |ns: u64| ns as f64 / 1e6;
         match self.how {
             How::Took => write!(

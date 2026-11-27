@@ -82,6 +82,7 @@ use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_keyed::kind::ReservedTag;
 use blaze_core::Driver;
 use blaze_hash::ByHashSet;
+use blaze_hex::Hex;
 use blaze_ids::ContentId;
 use blaze_ladder::code_records::CodeKey;
 use blaze_ladder::run::special::{EntryForm, EntryLine, StartHead};
@@ -389,9 +390,7 @@ impl fmt::Display for CapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CapError::Full { symbol } => {
-                write!(f, "the start list holds at most {MOST_ROWS} rows, and the group of symbol ")?;
-                hex(f, &symbol.0)?;
-                f.write_str(" does not fit (run.md stage 7)")
+                write!(f, "the start list holds at most {MOST_ROWS} rows, and the group of symbol {} does not fit (run.md stage 7)", Hex(&symbol.0))
             }
         }
     }
@@ -649,18 +648,14 @@ impl fmt::Display for ReadError {
                 write!(f, "{what}'s personality word is {found}: 0 (none, its symbol all zero) or 1 (one) is read, nothing else")
             }
             ReadError::Twice { symbol } => {
-                write!(f, "{what} holds the symbol ")?;
-                hex(f, &symbol.0)?;
-                f.write_str(" in two code rows")
+                write!(f, "{what} holds the symbol {} in two code rows", Hex(&symbol.0))
             }
             ReadError::Kind { row, found } => write!(f, "{what}'s row {row} is of kind {found}: 0 (a code row), 1 (a datum row), 2 (a named row) or 3 (a values row) is read, nothing else"),
             ReadError::Padding { row } => write!(f, "{what}'s row {row} has bytes past its kind's words that are not zero"),
             ReadError::Order { row } => write!(f, "{what}'s row {row} is out of its group's order: data, then the statics named ascending, then the values, then the code row"),
             ReadError::ValuesLength { row, len } => write!(f, "{what}'s values row {row} says {len} bytes: 1 to {VALUES_ROW} is read, nothing else"),
             ReadError::DatumTwice { symbol } => {
-                write!(f, "{what} holds the datum of static ")?;
-                hex(f, &symbol.0)?;
-                f.write_str(" in two rows: each datum is sent once a run")
+                write!(f, "{what} holds the datum of static {} in two rows: each datum is sent once a run", Hex(&symbol.0))
             }
             ReadError::Dangling { rows } => write!(f, "{what} ends with {rows} data or named rows and no code row after them"),
         }
@@ -1087,13 +1082,6 @@ pub(crate) fn rooted_keys<D: Driver, A: Allocator + Clone, B: Allocator>(lent: &
     Ok(stale)
 }
 
-/// 32 bytes as 64 lowercase hex digits.
-fn hex(f: &mut fmt::Formatter<'_>, bytes: &[u8; 32]) -> fmt::Result {
-    for byte in bytes {
-        write!(f, "{byte:02x}")?;
-    }
-    Ok(())
-}
 
 /// Round trips, the cap, the certificate's two readings, typed refusals of bad bytes, and the
 /// store's write-nothing-when-equal.

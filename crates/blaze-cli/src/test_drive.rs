@@ -352,10 +352,7 @@ impl fmt::Display for InstanceName<'_> {
             Named::Path(path) => f.write_str(path)?,
             Named::Item(item) => write!(f, "fn {:#x}", item.0)?,
             Named::NoRow => {
-                f.write_str("symbol ")?;
-                for byte in self.1 {
-                    write!(f, "{byte:02x}")?;
-                }
+                write!(f, "symbol {}", blaze_hex::Hex(&self.1))?;
             }
         }
         Ok(())

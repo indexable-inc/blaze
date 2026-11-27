@@ -867,11 +867,10 @@ const fn default_local_durability(settings: &Settings) -> blaze_cas::plain::Comm
 pub fn old_home<D: Driver>(cx: &Cx, home: &Home, root: &Dir<ReadWrite>, checkout: &str, lent: &Lent<D, StoreAlloc>, err: &Out) -> Result<u32, CliError> {
     let mut checkout_root = std::string::String::with_capacity(OLD_CHECKOUT_LOOKED.len() + 16);
     checkout_root.push_str(OLD_CHECKOUT_LOOKED);
-    for byte in &ContentId::of("blaze-cli old packs look", checkout.as_bytes()).0[..8] {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        checkout_root.push(HEX[usize::from(byte >> 4)] as char);
-        checkout_root.push(HEX[usize::from(byte & 15)] as char);
-    }
+    let look = ContentId::of("blaze-cli old packs look", checkout.as_bytes());
+    let mut digits = [0u8; 16];
+    let Ok(digits) = blaze_hex::encode_into(&look.0[..8], &mut digits) else { unreachable!("16 digits hold 8 bytes") };
+    checkout_root.push_str(digits);
     let mut found = 0u32;
     let mut items: std::vec::Vec<std::string::String, Global> = std::vec::Vec::new_in(Global);
     if !lent.has_root(OLD_HOME_LOOKED) {
@@ -2220,13 +2219,8 @@ impl Remote<'_> {
             return Ok(());
         }
         self.said |= 1 << kind;
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut short = [0u8; 12];
-        for (at, byte) in key.0.0[..6].iter().enumerate() {
-            short[at * 2] = HEX[usize::from(byte >> 4)];
-            short[at * 2 + 1] = HEX[usize::from(byte & 15)];
-        }
-        let short = core::str::from_utf8(&short).map_err(|_| CliError::Text { what: "a key's hex" })?;
+        let short = blaze_hex::encode_into(&key.0.0[..6], &mut short).map_err(|_| CliError::Text { what: "a key's hex" })?;
         self.err.line(cx, format_args!("blaze: origin: record {short}… not fetched, computed here: {why}"))?;
         Ok(())
     }
