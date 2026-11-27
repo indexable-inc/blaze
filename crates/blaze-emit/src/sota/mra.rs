@@ -170,12 +170,46 @@ fn swap_remove_fast<T>(v: &mut Vec<T, Alloc<'_>>, idx: usize) {
     }
 }
 
-/// Binary-searches a `orig_inst`-sorted call-clobber table in O(log C).
-#[inline]
-fn lookup_call_clobbers_sorted(table: &[(u32, CallClobbers)], orig_inst: u32) -> CallClobbers {
-    match table.binary_search_by_key(&orig_inst, |&(idx, _)| idx) {
-        Ok(pos) => table[pos].1,
-        Err(_) => CallClobbers::C_ABI_ARM64,
+/// Proof that every call instruction reached through `func.block_order` has a row in an
+/// `orig_inst`-sorted call-clobber table. Built once by [`BoundCallClobbers::bind`]; every later
+/// phase reads clobbers through [`BoundCallClobbers::of`] and never re-checks (rule 74).
+///
+/// A call without a row is refused instead of being given `CallClobbers::C_ABI_ARM64`: guessing a
+/// convention keeps a live value in a register the callee may destroy.
+#[derive(Clone, Copy)]
+struct BoundCallClobbers<'t> {
+    table: &'t [(u32, CallClobbers)],
+}
+
+impl<'t> BoundCallClobbers<'t> {
+    /// Checks every `is_call_op` instruction in `func.block_order` against the sorted `table`.
+    fn bind(func: &MFunc<'_>, table: &'t [(u32, CallClobbers)]) -> Result<Self, MRaError> {
+        for &blk in func.block_order.iter() {
+            let (orig_s, orig_e) = slice_at(&func.block_insts, to_idx(blk.0), (0, 0));
+            for orig in to_idx(orig_s)..to_idx(orig_e) {
+                let Some(op) = func.ops.get(orig) else {
+                    continue;
+                };
+                if !is_call_op(op, slice_at(&func.flags, orig, MInstFlags::NONE)) {
+                    continue;
+                }
+                let orig_u32 = u32_of(orig).ok_or(MRaError::FunctionTooLarge)?;
+                if table.binary_search_by_key(&orig_u32, |&(idx, _)| idx).is_err() {
+                    return Err(MRaError::MissingCallClobbers { inst: MInst(orig_u32), block: blk });
+                }
+            }
+        }
+        Ok(Self { table })
+    }
+
+    /// The clobbers of the call at `orig_inst`, which [`Self::bind`] proved has a row.
+    #[inline]
+    fn of(self, orig_inst: u32) -> CallClobbers {
+        let pos = self
+            .table
+            .binary_search_by_key(&orig_inst, |&(idx, _)| idx)
+            .expect("BoundCallClobbers invariant: bind checked every call in block_order has a row");
+        self.table[pos].1
     }
 }
 
@@ -194,7 +228,9 @@ pub struct MRaOpts<'a> {
     /// Optional per-block execution weight (from `layout::BlockFreq` / PGO) for loop-weighted
     /// spilling & cold-exit detection.
     pub block_weights: &'a [u32],
-    /// Per-call-instruction clobber mask lookup (or empty slice => standard `CallClobbers::C_ABI_ARM64`).
+    /// Per-call-instruction clobber masks, one row per call instruction (keyed by `MInst` index).
+    /// A call without a row is refused with [`MRaError::MissingCallClobbers`]; there is no default
+    /// convention.
     pub call_clobbers: &'a [(u32, CallClobbers)],
     /// Base byte offset from `SP` where spill slots begin (16-byte aligned).
     pub spill_base_off: u32,
@@ -268,6 +304,9 @@ pub enum MRaError {
     UndefinedVReg { vreg: VReg },
     /// A spill slot was read without any store writing to that slot anywhere in the function.
     UninitializedSpillSlot { off: u32 },
+    /// A call instruction has no row in [`MRaOpts::call_clobbers`], so the registers its callee
+    /// destroys are unknown.
+    MissingCallClobbers { inst: MInst, block: MBlock },
 }
 
 impl fmt::Display for MRaError {
@@ -2955,6 +2994,8 @@ pub fn allocate_mfunc<'a>(
             call_clobbers_owned.sort_unstable_by_key(|&(idx, _)| idx);
             call_clobbers_owned.as_slice()
         };
+    // Every call must carry its callee's clobbers; refuse before any phase reads them.
+    let call_clobbers_bound = BoundCallClobbers::bind(func, call_clobbers_sorted)?;
 
     // Ensure CSR predecessor/successor tables are populated before dataflow.
     if func.block_succs_off.len() != n_blocks + 1 || func.block_preds_off.len() != n_blocks + 1 {
@@ -2997,7 +3038,7 @@ pub fn allocate_mfunc<'a>(
             let fl = slice_at(&func.flags, orig, MInstFlags::NONE);
             if is_call_op(op, fl) {
                 has_calls = true;
-                let clob = lookup_call_clobbers_sorted(call_clobbers_sorted, orig_u32);
+                let clob = call_clobbers_bound.of(orig_u32);
                 all_call_clobbers |= clob.clobbered.0;
                 let def_pt = lin_p
                     .checked_mul(2)
@@ -3072,7 +3113,7 @@ pub fn allocate_mfunc<'a>(
             let (_, pdefs) = explicit_phys_masks(op, &func.copy_pairs);
             phys_gen |= pdefs;
             if is_call_op(op, fl) {
-                let clob = lookup_call_clobbers_sorted(call_clobbers_sorted, orig_u32).clobbered.0;
+                let clob = call_clobbers_bound.of(orig_u32).clobbered.0;
                 phys_gen &= !clob;
                 kill |= clob;
             }
@@ -3129,7 +3170,7 @@ pub fn allocate_mfunc<'a>(
             let fl = slice_at(&func.flags, orig, MInstFlags::NONE);
             if is_call_op(op, fl) {
                 slice_set(&mut inst_impl_phys_uses, p, reach & CALL_ARG_PHYS_MASK);
-                let clob = lookup_call_clobbers_sorted(call_clobbers_sorted, orig_u32).clobbered.0;
+                let clob = call_clobbers_bound.of(orig_u32).clobbered.0;
                 reach &= !clob;
             } else if matches!(*op, MOp::Ret) {
                 slice_set(&mut inst_impl_phys_uses, p, reach & RET_VAL_PHYS_MASK & ret_allowed_mask);
@@ -3206,7 +3247,7 @@ pub fn allocate_mfunc<'a>(
             let total_pu = op_pu | slice_at(&inst_impl_phys_uses, p, 0);
             pu_acc |= total_pu & !pd_acc;
             if is_call_op(op, fl) {
-                op_pd |= lookup_call_clobbers_sorted(call_clobbers_sorted, orig_u32).clobbered.0;
+                op_pd |= call_clobbers_bound.of(orig_u32).clobbered.0;
                 op_pd |= 1u64 << 30; // `bl`/`blr` writes `LR` (`X30`).
             }
             pd_acc |= op_pd;
@@ -3403,7 +3444,7 @@ pub fn allocate_mfunc<'a>(
             // 1. Physical busy spans at `def_pt` and `use_pt` (excluding call clobbers handled via `call_sites`).
             let (op_pu, op_pd) = explicit_phys_masks(op, &func.copy_pairs);
             let call_clob = if is_call_op(op, fl) {
-                lookup_call_clobbers_sorted(call_clobbers_sorted, orig_u32).clobbered.0 | (1u64 << 30)
+                call_clobbers_bound.of(orig_u32).clobbered.0 | (1u64 << 30)
             } else {
                 0
             };
@@ -4567,8 +4608,8 @@ pub fn allocate_mfunc<'a>(
             let note = slice_at(&func.note_idx, orig, NO_NOTE);
 
             if is_call_op(&op, fl) {
-                let orig_u32 = u32_of(orig).unwrap_or(0);
-                let clob = lookup_call_clobbers_sorted(call_clobbers_sorted, orig_u32);
+                let orig_u32 = u32_of(orig).ok_or(MRaError::FunctionTooLarge)?;
+                let clob = call_clobbers_bound.of(orig_u32);
                 transitive_call_clobbers = transitive_call_clobbers
                     .union(clob.clobbered)
                     .with(Reg(30));
@@ -5714,6 +5755,38 @@ mod tests {
                 0x22 + (0x33 << 8) + (0x44 << 16) + (0x11 << 24)
             );
         }
+    }
+
+    /// A call with no clobber row is refused, naming the call and its block. Removing the
+    /// `MRaError::MissingCallClobbers` return in `BoundCallClobbers::bind` (the old route assumed
+    /// `CallClobbers::C_ABI_ARM64`) makes the first assertion fail; the second shows the same
+    /// function allocates once the row is given.
+    #[test]
+    fn mra_refuses_call_without_clobber_row() {
+        let alloc = test_alloc();
+        let build = || {
+            let mut f = new_ssa(Os::MacOs);
+            let b0 = f.new_block(false);
+            let v_live = f.alloc_vreg(VRegClass::Gpr64);
+            f.begin_block(b0);
+            f.push_inst(MOp::Mov { dst: MReg::V(v_live), src: MReg::p(PReg::X0), wide: true }, MInstFlags::NONE);
+            let bl = f.push_inst(MOp::Bl, MInstFlags::CALL);
+            f.push_inst(MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(v_live), wide: true }, MInstFlags::NONE);
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(b0);
+            (f, b0, bl)
+        };
+
+        let (mut f_missing, b0, bl) = build();
+        assert_eq!(
+            allocate_mfunc(&mut f_missing, MRaOpts::default(), alloc).map(|_| ()),
+            Err(super::MRaError::MissingCallClobbers { inst: bl, block: b0 }),
+        );
+
+        let (mut f_given, _, bl) = build();
+        let table = [(bl.0, CallClobbers::C_ABI_ARM64)];
+        allocate_mfunc(&mut f_given, MRaOpts { call_clobbers: &table, ..MRaOpts::default() }, alloc)
+            .expect("a call with a clobber row allocates");
     }
 
     #[test]
