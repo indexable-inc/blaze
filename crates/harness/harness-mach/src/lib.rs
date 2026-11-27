@@ -28,6 +28,13 @@
 //! [`SendError::Full`] (the host drops that frame) instead of stalling the sender's main thread. Each receive port's queue
 //! is [`QUEUE_LIMIT`] deep.
 #![cfg(target_vendor = "apple")]
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+
+#[cfg(test)]
+extern crate std;
+
 use core::ffi::{CStr, c_char, c_int, c_void};
 
 use blaze_own::{ABox, AVec, Alloc, AllocFailure, Box, FixedVec, OsStr, Vec};
