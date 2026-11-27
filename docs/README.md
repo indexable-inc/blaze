@@ -18,7 +18,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 - [release.md](release.md): Releases: what release.yaml builds and publishes, the R2 layout, the smoke corpus and installing a channel.
 - [remote-cache.md](remote-cache.md): The remote cache, an option that is off unless chosen: what crates/blaze-remote does today (the read path from a named origin, the published set and its publish, a bucket push and pull no command calls) and its settings.
 - [resolve.md](resolve.md): Reading Cargo.toml and .cargo/config.toml as cargo does (blaze-manifest), and the fixtures that hold it to cargo's output.
-- [terminal.md](terminal.md): What blaze shows while it works: the run line blaze-cli draws while `run` works, and the region and stable `blaze:` lines the sans-IO core blaze-screen makes from a build's events (built, not wired).
+- [terminal.md](terminal.md): What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).
 - [toolchain.md](toolchain.md): blaze's own pinned nightly: what it is, how it is fetched and checked, and how its pin moves.
 - [usage.md](usage.md): Getting started: using blaze on a project, in short.
 - [future/harness-chat-library.md](future/harness-chat-library.md): Open and search Harness, Claude and Codex conversations with Command-O.

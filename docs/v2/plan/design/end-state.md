@@ -517,7 +517,8 @@ nothing to remember.
   `Report`, blaze-protocol's `follow.rs` and its serde CBOR, `HashCons`, blaze-launch-rt's
   daemon path). What is a capability blaze will want again (the
   manifest's cargo layer, blaze-resolve, blaze-source: making and updating a lock file) leaves
-  the workspace and is recorded in parked.md with what would wire it, on these conventions.
+  the workspace and is recorded in parked.md with what would wire it, on these conventions
+  (done 2026-11-27 for the cargo layer, blaze-resolve and blaze-source: 2544cddab3).
 - ONE HTTP CLIENT: bstd's, as a sans-IO machine over the one `Effect` boundary; blaze-http keeps
   the protocol cores (h1, h2, QUIC) and loses its own client.
 - THE JOURNAL HELPER is built (D168, 4): it is the only way under a hundred milliseconds from a
@@ -752,13 +753,14 @@ our crates, and each brings a closure:
 | named directly | by | closure | how it goes |
 |---|---|---|---|
 | wasmtime | blaze-proc-macro, blaze-wasi | 115 | stays: it runs blaze's wasm64 modules (D175); blaze-wasi goes with the interim builder |
-| sonic-rs | blaze-report | 62 | the legacy report goes; JSON out by blaze's own writer |
+| sonic-rs | none (2026-11-27) | 62 | done: blaze-report writes JSON with blaze-json (ec6b8a2a32) |
 | quinn-proto, rustls, bytes | blaze-http | 62, 51, 1 | LAST: blaze's own TLS 1.3 and HTTP client; until then vendored and pinned (they are vendored today) |
 | ring | blaze-remote | 45 | the remote is built, off unless chosen; `ring` stays under its `sign` feature and leaves the `blaze` binary |
 | stacker | stdx | 37 | stdx is deleted (D172); deep recursion is a frame with a stated bound |
-| url, serde_json, imbl, rustc-stable-hash | blaze-manifest, blaze-resolve, blaze-source | 36, 15, 10, 1 | the cargo layer is parked (D172); manifests are read by blaze-toml and typed paths |
+| url, imbl, rustc-stable-hash | none (2026-11-27) | 36, 10, 1 | done: the cargo layer, blaze-resolve and blaze-source are parked (D172, 2544cddab3); manifests are read by blaze-toml and typed paths |
+| serde_json | blaze-script | 15 | one JSON reader and writer of the tree's own |
 | windows-sys | blaze-core, blaze-mem, blaze-check | 10 | blaze-sys declares the Windows imports itself (`windows/`, `raw-dylib`, no import library), the seam that keeps Windows's place while it is out of scope (sys.md "Windows") |
-| serde | nine crates | 7 | records are blaze-format and CBOR; the derives go with it |
+| serde | none (2026-11-27) | 7 | done: records are blaze-format and CBOR; the derives went with it |
 | libc | nine crates | 1 | blaze-sys is the one home of kernel calls (D170) |
 | tracing | blaze-proc-macro | 4 | spans are bstd's (D178) |
 

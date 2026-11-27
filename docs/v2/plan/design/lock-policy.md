@@ -219,7 +219,6 @@ given.
 | `intern.arena.insert`, `hashcons.shard.writer` | inserting into an interner; a hash-cons shard's writer | CLAIMED (a value interned once, by whoever meets it first) |
 | `h3.tickets`, `http.mailbox.latch` | TLS session tickets; one reply handed over | tickets: Lock (tried GATHERED: a ticket taken by one connection must leave every worker's view; small and rare); mailbox: PUBLISHED |
 | `world.checkout.files`, `scope` `tables`/`made` (`RwLock`) | a checkout's files; the resolver's tables | checkout: GATHERED; resolver tables: CLAIMED, each table PUBLISHED |
-| `stdx.assert.sites` | assertion sites seen | GATHERED |
 
 ### Corrections to D179's last paragraph, from reading the code
 

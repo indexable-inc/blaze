@@ -1,14 +1,17 @@
 ---
 status: current
-summary: What blaze shows while it works: the run line blaze-cli draws while `run` works, and the region and stable `blaze:` lines the sans-IO core blaze-screen makes from a build's events (built, not wired).
+summary: What blaze shows while it works: the run line blaze-cli draws while `run` works (built), and the design of the region, the stable `blaze:` lines and the footer, whose core was deleted unused (not built).
 ---
 # What a build shows
 
 A build's progress is not kept. While it runs, a terminal shows a region that is redrawn; when
 it ends the region is erased and at most one line stays, then the program runs on a clean
 terminal. Diagnostics, failures and warnings of wasted work stay. A pipe gets lines that stay
-and no escape byte. The region and the `blaze:` lines are built in blaze-screen, not wired:
-blaze-cli draws only the run line ([While `run` works](#while-run-works)).
+and no escape byte. Only the run line is built ([While `run` works](#while-run-works)). The
+region, the `blaze:` lines and the footer below are the design: their sans-IO core
+(blaze-screen's `Screen`, its events, frames, golden and transcript tests) was deleted with no
+caller in 8cf3e99eb2, and the build model it read (`blaze_protocol::now`) in 8048152fab; the
+tree before those commits holds them.
 
 ## On a terminal
 
@@ -21,8 +24,7 @@ blaze-cli draws only the run line ([While `run` works](#while-run-works)).
 | a failure | the diagnostics, then `✗ run failed in 0.14s · 1 error in hello (bin)` |
 | tests | each failure as it happens (name, executable, its last 40 lines of output), then `✗ 8 of 9 ran: 1 failed · 7 passed · 1 ignored · 0 filtered · 3 binaries · 31.8s` (how many of the tests selected ran comes first and is always said; `filtered` is what the filter left out) and `rerun: blaze test -p calc`; a run that ran none is refused, naming its filter |
 
-While a build runs (ripgrep from an empty store, 80 by 24; `tests/golden/` in blaze-screen has
-every size):
+While a build runs (ripgrep from an empty store, 80 by 24, as the deleted core drew it):
 
 ```text
  ▶ globset                     codegen    6.4s  ← 22 wait on it
@@ -161,8 +163,8 @@ Always when it did not end well; after a clean exit only for a run of a second o
 (`Options::footer_after_ms`; 0 is always) or `--stats`. A panic's words are the program's own
 and are not repeated. The footer starts on a line of its own when the program may have left
 the cursor mid-line (a mark and a line of blanks first, as a shell does before its prompt). A
-pipe gets nothing added. Built: the event, the footer and its tests. Not built: today `run`
-becomes the program (`exec`), so nobody waits for it and no `Ran` is ever sent; the launcher
+pipe gets nothing added. Not built: the event and the footer went with blaze-screen's core
+(8cf3e99eb2); and today `run` becomes the program (`exec`), so nobody waits for it; the launcher
 (or blaze-cli's `run`) has to start it as a child, wait with `wait4` (macOS:
 `proc_pid_rusage` for the footprint), restore the terminal modes it saved, exit with the
 program's code (128 plus the signal's number for a signal) and send the event; `--stats` and
@@ -196,8 +198,9 @@ defined to run is not built, `incomplete · NOT checked: <stages>` (exit 3, `bla
 never `ok` over a stage it did not run; `ok` (exit 0) only when every stage ran (and `blaze: hint fixable=2 run="blaze check --fix"` when warnings
 have a fix), `key=value` with a value quoted when it is not one word. No start
 line: it says nothing its reader did not type. stdout is the program's and the JSON messages',
-unchanged. Test executables write libtest's own output, and the run ends with its counts
-(`blaze_screen::tests_line`), so a pass says how many tests it is a pass of:
+unchanged. Test executables write libtest's own output, and the run is to end with its counts,
+so a pass says how many tests it is a pass of (not built: `blaze_screen::tests_line` went with
+the core):
 
 ```text
 blaze: tests ok selected=9 ran=8 passed=8 failed=0 ignored=1 measured=0 filtered_out=0 cached=0 binaries=3 unbuilt=0 elapsed_ms=31800
@@ -205,15 +208,12 @@ blaze: tests ok selected=9 ran=8 passed=8 failed=0 ignored=1 measured=0 filtered
 
 ## How it is built
 
-blaze-screen is the core (`#![blaze::sans_io]`, `no_std`): `Screen::take(Event)`,
-`advance_clock(ms)`, `frame() -> Option<Frame>`, `next_deadline()`. An `Event` is the build's
-model (`blaze_protocol::now::Now`), a unit started, lines that stay (a drawn diagnostic), what
-the build waits on, the build's end (`Built`) and its why, a test's start and end, the terminal
-resized, or `Clear` (what follows owns the terminal). A `Frame` is data: rows to erase, lines
-appended, the region, each span with its role and its link, the progress report. `encode` is
-the only place a frame becomes bytes, for one terminal's capabilities. Nothing of the terminal
-reaches a key.
+blaze-screen (`no_std`, allocating nothing) holds the run line's core (`RunStatus` over `Step`
+events, run_line.rs), its bytes (`encode_status`, encode.rs, the only place a frame becomes
+bytes, for one terminal's capabilities), the terminal's capabilities (caps.rs) and the command
+line's text (command.rs). blaze-cli drives the run line (`Watch`, `Step`; run_line.rs). Nothing
+of the terminal reaches a key.
 
-blaze-cli drives only the run line (`Watch`, `Step`; run_line.rs); no command of it drives
-`Screen`'s region yet. The tests replay recorded transcripts (`tests/transcripts`, one event a
-line as JSON) into a reference terminal.
+The region's core (`Screen::take(Event)`, `Frame`, the golden renderings and the recorded
+transcripts it was tested on) was deleted with no caller (8cf3e99eb2); a command that draws the
+region builds it again over the engine's events.
