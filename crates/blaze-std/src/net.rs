@@ -30,6 +30,9 @@ use blaze_core::{
 pub use blaze_core::dgram::{Batch, DgramError, Ecn, Head, Options as DgramOptions, Slots};
 pub use blaze_core::sockopt::{Ask, Linger, MulticastV4, Tcp, TcpOptions, UdpOptions};
 pub use datagrams::{Datagrams, DatagramsOrAccept, RecvArm};
+// An `Addr` from a `core::net::SocketAddr`, its IP written without `core::fmt`.
+mod socket_addr;
+pub use socket_addr::AddrOfError;
 
 use crate::{
     Plant, Stopped,
