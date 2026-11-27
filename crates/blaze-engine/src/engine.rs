@@ -867,17 +867,18 @@ impl<'a> Answer<'a> {
     }
 
     /// The rows with findings the scope runs, by name; a row outside it keeps its findings
-    /// unprinted (invariant 6).
-    pub fn prints<'p, S: Scope>(&self, scope: &S, alloc: Alloc<'p>) -> AVec<'p, (Name, u32)> {
+    /// unprinted (invariant 6). A row whose facts cannot be read fails the whole list (its
+    /// findings would otherwise go unprinted with nothing said).
+    pub fn prints<'p, S: Scope>(&self, scope: &S, alloc: Alloc<'p>) -> Result<AVec<'p, (Name, u32)>, LastError> {
         let mut out = Vec::new_in(alloc);
         for name in self.with_findings.iter() {
-            if let Ok(Some(row)) = self.row_facts(*name)
+            if let Some(row) = self.row_facts(*name)?
                 && (row.inline || scope.runs(&row.planned(*name)))
             {
                 out.push((*name, row.findings));
             }
         }
-        out
+        Ok(out)
     }
 }
 

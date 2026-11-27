@@ -87,17 +87,17 @@ impl HeaderShardJob<'_, '_, '_> {
             if from >= to {
                 return Ok(());
             }
-            let run = base_table.get(from * ENTRY..to * ENTRY).unwrap_or_default();
+            // `to <= base_count`, so the run is inside the table `open` checked.
+            let run = &base_table[from * ENTRY..to * ENTRY];
             if !has_payload {
                 table.extend_from_slice(run);
                 return Ok(());
             }
             for raw in run.chunks_exact(ENTRY) {
-                let old_start = usize::try_from(view::word(raw.get(ENTRY - 8..).unwrap_or_default())).unwrap_or(usize::MAX);
-                let old_len = usize::try_from(view::word(raw.get(ENTRY - 4..).unwrap_or_default())).unwrap_or(usize::MAX);
+                let (old, old_len) = base_extent(raw, base_payload, page)?;
                 let new_start = payload.len();
-                payload.extend_from_slice(base_payload.get(old_start..old_start.saturating_add(old_len)).unwrap_or_default());
-                table.extend_from_slice(raw.get(..ENTRY - 8).unwrap_or_default());
+                payload.extend_from_slice(old);
+                table.extend_from_slice(&raw[..ENTRY - 8]);
                 for field in [new_start, old_len] {
                     let offset = u32::try_from(field).map_err(|_| PagesError::Count { page, count: u32::MAX })?;
                     table.extend_from_slice(&offset.to_le_bytes());
@@ -137,13 +137,12 @@ impl HeaderShardJob<'_, '_, '_> {
                         continue;
                     };
                     bi += 1;
-                    let old_start = usize::try_from(view::word(raw.get(ENTRY - 8..).unwrap_or_default())).unwrap_or(usize::MAX);
-                    let old_len = usize::try_from(view::word(raw.get(ENTRY - 4..).unwrap_or_default())).unwrap_or(usize::MAX);
+                    let old_len = view::word(&raw[ENTRY - 4..]) as usize;
                     let new_start = payload.len();
                     if old_len > 0 {
-                        payload.extend_from_slice(base_payload.get(old_start..old_start.saturating_add(old_len)).unwrap_or_default());
+                        payload.extend_from_slice(base_extent(raw, base_payload, page)?.0);
                     }
-                    table.extend_from_slice(raw.get(..ROW_FIXED).unwrap_or_default());
+                    table.extend_from_slice(&raw[..ROW_FIXED]);
                     table.push(u8::from(record.is_some()));
                     put_id(&mut table, &record.unwrap_or_default().0);
                     for field in [new_start, old_len] {
@@ -169,6 +168,20 @@ impl HeaderShardJob<'_, '_, '_> {
         let bytes = if changed { table } else { SVec::new_in(alloc) };
         Ok(HeaderShardBuilt { index, key, bytes, changed })
     }
+}
+
+/// The payload bytes a base table entry `raw` (exactly [`ENTRY`] bytes) names, and their
+/// length. [`IndexedHeaders::open`] proves only the LAST entry's end, so an entry whose range
+/// leaves the payload (a writer's bug) is refused here, naming where it starts, rather than
+/// copied as empty bytes into the new durable shard.
+fn base_extent<'p>(raw: &[u8], payload: &'p [u8], page: u32) -> Result<(&'p [u8], usize), PagesError> {
+    let start = view::word(&raw[ENTRY - 8..]) as usize;
+    let len = view::word(&raw[ENTRY - 4..]) as usize;
+    let bytes = start
+        .checked_add(len)
+        .and_then(|end| payload.get(start..end))
+        .ok_or(PagesError::Short { page, at: u32::try_from(start).unwrap_or(u32::MAX) })?;
+    Ok((bytes, len))
 }
 
 struct EntryAt {
@@ -558,4 +571,29 @@ fn put_header(table: &mut SVec<'_, u8>, name: Name, header: Header, start: usize
         table.extend_from_slice(&offset.to_le_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod extent_tests {
+    use super::{ENTRY, base_extent};
+    use crate::pages::PagesError;
+
+    fn entry(start: u32, len: u32) -> [u8; ENTRY] {
+        let mut raw = [0u8; ENTRY];
+        raw[ENTRY - 8..ENTRY - 4].copy_from_slice(&start.to_le_bytes());
+        raw[ENTRY - 4..].copy_from_slice(&len.to_le_bytes());
+        raw
+    }
+
+    /// An entry of a base shard whose range leaves the payload (`open` checked only the last
+    /// one's end) is refused as `Short` at its start; TWIN: one inside is its bytes. Putting back
+    /// the `.get(..).unwrap_or_default()` this replaced makes the first case `Ok` with no bytes
+    /// (what was copied into the new shard) and this test fail.
+    #[test]
+    fn an_entry_past_the_payload_is_short_not_empty() {
+        let payload = [7u8; 16];
+        assert!(matches!(base_extent(&entry(12, 8), &payload, 3), Err(PagesError::Short { page: 3, at: 12 })));
+        assert!(matches!(base_extent(&entry(u32::MAX, 2), &payload, 3), Err(PagesError::Short { page: 3, .. })));
+        assert!(matches!(base_extent(&entry(4, 8), &payload, 3), Ok((bytes, 8)) if bytes == &payload[4..12]));
+    }
 }
