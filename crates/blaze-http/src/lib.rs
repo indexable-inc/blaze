@@ -115,9 +115,9 @@ mod tests;
 
 pub use blaze_h1::Range;
 pub use client::{
-    Client, Completion, Config, ConnId, Error, Event, IDLE_FOR, IDLE_MOST, Io, Kind, REDIRECTS,
-    Request, RequestId, Step, WINDOW,
+    Client, Completion, Config, ConfigOpts, ConnId, Error, Event, HeaderRefused, IDLE_FOR,
+    IDLE_MOST, Io, IoWhy, Kind, REDIRECTS, Request, RequestId, Retries, Step, UrlRefused, WINDOW,
 };
 pub use method::Method;
-pub use proxy::{Proxies, Proxy, ProxyError, ProxyKind};
-pub use tls::Tls;
+pub use proxy::{Proxies, Proxy, ProxyError, ProxyKind, ProxyWhy, TunnelWhy, Var};
+pub use tls::{Tls, TlsError};
