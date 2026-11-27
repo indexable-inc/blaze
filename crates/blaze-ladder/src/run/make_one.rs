@@ -1919,14 +1919,17 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     let MakerCore { checked, tables, work, .. } = &mut *core;
     work.needs.clear();
     let function = program.function(i);
+    // A shim reader's `Err` (the instance's arguments past the ground table) is this step's
+    // refusal, never "not this shim".
+    let shim_refused = |error| RunError::Build { function: function.named(), error, range: None };
     // A ctor's fn reads no constant: its fields in, its value out. Nor a builtin clone (a copy,
     // or its fields' own clones), nor a shim of a fn with no body.
     if (function.kind == FnKind::Ctor && function.body.is_none())
         || (function.body.is_none()
             && (instance.item != function.key
-                || crate::clone_shim::language_clone(&*program, instance, &work.ground).is_some()
-                || crate::clone_shim::language_from(&*program, instance, &work.ground).is_some()))
-        || (instance.item == function.key && crate::clone_shim::language_fn_ptr(&*program, instance, &work.ground).is_some())
+                || crate::clone_shim::language_clone(&*program, instance, &work.ground).map_err(shim_refused)?.is_some()
+                || crate::clone_shim::language_from(&*program, instance, &work.ground).map_err(shim_refused)?.is_some()))
+        || (instance.item == function.key && crate::clone_shim::language_fn_ptr(&*program, instance, &work.ground).map_err(shim_refused)?.is_some())
     {
         return Ok(PullStep::Done);
     }
@@ -1939,25 +1942,34 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     let view = body.view(program.body_types(i));
     let facts = CachedFront { front: FrontAdts(&*program, i, &[], &work.langs, &bodies), cache: &work.query_cache };
     // The arguments `build_one` reads the body at: the instance's own; a coroutine's
-    // function's or a closure's owner's; a `Fn*` shim reads no body.
-    let at = if instance.item == function.key {
-        Some(instance.args)
+    // function's or a closure's owner's; a `Fn*` shim reads no body. An `Err` (arguments past
+    // the ground table) is kept until the tables are put back, then returned.
+    let at: Result<Option<List>, RunError> = if instance.item == function.key {
+        Ok(Some(instance.args))
     } else if let Some((of, _)) = crate::front2::coroutines::part_of(&facts, instance, &work.ground) {
-        Some(of.owner_args)
-    } else if crate::fn_shim::fn_shim_of(&facts, instance, &work.ground).is_some()
-        || blaze_build::reify_shim_of(instance, work.ground.view()).is_some()
-        || blaze_build::vtable_shim_of(instance, work.ground.view()).is_some()
-        || blaze_build::test_report_shim_of(instance, work.ground.view()).is_some()
-    {
-        None
+        Ok(Some(of.owner_args))
     } else {
-        let first = work.ground.view().list(instance.args).ok().and_then(|a| a.first().copied());
-        first.and_then(|t| blaze_build::closure_of(work.ground.view(), t)).map(|of| of.owner_args)
+        match crate::fn_shim::fn_shim_of(&facts, instance, &work.ground) {
+            Err(error) => Err(shim_refused(error)),
+            Ok(shim)
+                if shim.is_some()
+                    || blaze_build::reify_shim_of(instance, work.ground.view()).is_some()
+                    || blaze_build::vtable_shim_of(instance, work.ground.view()).is_some()
+                    || blaze_build::test_report_shim_of(instance, work.ground.view()).is_some() =>
+            {
+                Ok(None)
+            }
+            Ok(_) => match work.ground.view().list(instance.args) {
+                Ok(a) => Ok(a.first().copied().and_then(|t| blaze_build::closure_of(work.ground.view(), t)).map(|of| of.owner_args)),
+                Err(e) => Err(malformed(e)),
+            },
+        }
     };
     let mut args: AVec<'_, PTy> = blaze_own::Vec::new_in(fn_alloc);
     let found = match at {
-        None => Ok(()),
-        Some(at) => match work.ground.view().list(at) {
+        Err(e) => Err(e),
+        Ok(None) => Ok(()),
+        Ok(Some(at)) => match work.ground.view().list(at) {
             Ok(list) => {
                 args.extend_from_slice(list);
                 crate::front2::const_at::needs_of(&view, done, &args, &mut work.ground, &facts, fn_alloc, &mut work.needs)
@@ -2207,7 +2219,7 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
     }
 
     /// `called` with its fn item self resolved (fn_item_resolve.rs), that resolution logged.
-    fn shim_self(&self, called: Instance, ground: &mut PortableTys<'static>, scratch: Alloc<'_>) -> Result<Instance, blaze_typeck::ResolveError> {
+    fn shim_self(&self, called: Instance, ground: &mut PortableTys<'static>, scratch: Alloc<'_>) -> Result<Instance, crate::clone_shim::NoteError> {
         let world = self.world();
         crate::fn_item_resolve::shim_self_resolved_by(self.front.front.0, &world, self.front.front.1, called, ground, |item, args, ground| {
             self.resolve(Instance { item, args }, ground, scratch)
@@ -2732,16 +2744,19 @@ fn build_lir_phase<'f, P: FrontEnd>(
         (FnKind::Ctor, None) => program.ctor_of(function.key).map(|(_, variant)| variant),
         _ => None,
     };
+    // A shim reader's `Err` (the instance's arguments past the ground table) is this
+    // instance's refusal, never "not this shim".
+    let shim_refused = |error| RunError::Build { function: name(), error, range: None };
     let builtin_clone = match function.body {
-        None if instance.item == function.key => crate::clone_shim::language_clone(program, instance, &work.ground),
+        None if instance.item == function.key => crate::clone_shim::language_clone(program, instance, &work.ground).map_err(shim_refused)?,
         _ => None,
     };
     let builtin_from = match function.body {
-        None if instance.item == function.key && builtin_clone.is_none() => crate::clone_shim::language_from(program, instance, &work.ground),
+        None if instance.item == function.key && builtin_clone.is_none() => crate::clone_shim::language_from(program, instance, &work.ground).map_err(shim_refused)?,
         _ => None,
     };
     let builtin_fn_ptr = if instance.item == function.key && builtin_clone.is_none() && builtin_from.is_none() {
-        crate::clone_shim::language_fn_ptr(program, instance, &work.ground)
+        crate::clone_shim::language_fn_ptr(program, instance, &work.ground).map_err(shim_refused)?
     } else {
         None
     };
@@ -2749,7 +2764,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
     let is_reify_shim = instance.item != function.key && blaze_build::reify_shim_of(instance, work.ground.view()).is_some();
     let is_test_report_shim = instance.item != function.key && blaze_build::test_report_shim_of(instance, work.ground.view()).is_some();
     let is_fn_shim = instance.item != function.key
-        && crate::fn_shim::fn_shim_of(&FrontAdts(program, i, &[], &work.langs, bodies), instance, &work.ground).is_some();
+        && crate::fn_shim::fn_shim_of(&FrontAdts(program, i, &[], &work.langs, bodies), instance, &work.ground).map_err(shim_refused)?.is_some();
     let checked = match (function.body, bodies.checked.get(i).and_then(Option::as_ref)) {
         (Some((body, _)), Some(done)) => Some((body, done)),
         _ if ctor_row.is_some()
@@ -2772,7 +2787,10 @@ fn build_lir_phase<'f, P: FrontEnd>(
     let vtable_shim = if instance.item == function.key {
         None
     } else {
-        blaze_build::vtable_shim_of(instance, work.ground.view()).map(|target| super::vtable_shim_plan(&adts, target, &work.ground))
+        blaze_build::vtable_shim_of(instance, work.ground.view())
+            .map(|target| super::vtable_shim_plan(&adts, target, &work.ground))
+            .transpose()
+            .map_err(shim_refused)?
     };
     let reify = if instance.item == function.key || vtable_shim.is_some() { None } else { blaze_build::reify_shim_of(instance, work.ground.view()) };
     let test_report = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() {
@@ -2788,7 +2806,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
     let shim = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || coroutine.is_some() {
         None
     } else {
-        crate::fn_shim::fn_shim_of(&adts, instance, &work.ground)
+        crate::fn_shim::fn_shim_of(&adts, instance, &work.ground).map_err(shim_refused)?
     };
     let closure = if instance.item == function.key || vtable_shim.is_some() || reify.is_some() || test_report.is_some() || shim.is_some() || coroutine.is_some() {
         None
@@ -3361,11 +3379,11 @@ fn name_ref<'p, 'f, P: FrontEnd>(
     // A fn item of a trait's method as an `Fn*` value: resolved first (fn_item_resolve.rs).
     let called = match asking.shim_self(called, ground, alloc) {
         Ok(c) => c,
-        Err(error) => {
-            let at = crate::callee_shown::self_shown(program, ground.view(), called.args);
-            return Err(RunError::Resolve { function: name(), callee: called.item, path: program.item_named(called.item), at, error });
-        }
+        Err(error) => return Err(note_refusal(program, ground, name(), called, error)),
     };
+    // A shim reader's `Err` (the call's arguments past the ground table) is this instance's
+    // refusal, never "not this shim".
+    let shim_refused = |error| RunError::Build { function: name(), error, range: None };
     // A callee whose name passes its cap (rustc's type-length limit) is this instance's
     // refusal, the callee shown by its head path and arguments (rule 19); the test's NOT RUN.
     let named = |e: crate::symbols::SymbolError, callee: Instance, ground: &PortableTys<'static>| match e {
@@ -3374,13 +3392,13 @@ fn name_ref<'p, 'f, P: FrontEnd>(
         }
         e => sym(e),
     };
-    if let Some(c) = language_owner(program, adts, called, ground, i) {
+    if let Some(c) = language_owner(program, adts, called, ground, i).map_err(shim_refused)? {
         return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
     }
     // A fn item's (or a closure's) `Fn*` method whose item no row tables yet: the fn item was
     // passed as a zero-sized value, named by no body's callees (fn_shim.rs `untabled_owner`).
     // Checked, which tables its row, then this instance made again: the shim is declared then.
-    if let Some(owner) = crate::fn_shim::untabled_owner(program, adts, called, ground) {
+    if let Some(owner) = crate::fn_shim::untabled_owner(program, adts, called, ground).map_err(shim_refused)? {
         let refusal = callee_refusal(program, name(), at, owner, crate::callee_shown::CalleeGap::NotTabled, ground.view());
         return Ok(Named1::Untabled(owner.item, refusal));
     }
@@ -3389,21 +3407,21 @@ fn name_ref<'p, 'f, P: FrontEnd>(
     // Config` cloning its `fn(..)` field, 30 tests NOT RUN; t1855d: the same `Config` cloning a
     // tuple field, 30 NOT RUN). Tabled at the trait's `clone` row; a tuple's field clones are
     // resolved in that row's world (world_items.rs `ctor_world`: its trait's).
-    if let Some(crate::clone_shim::LanguageClone { clone, .. }) = crate::clone_shim::language_clone_unconditional(program, called, ground) {
+    if let Some(crate::clone_shim::LanguageClone { clone, .. }) = crate::clone_shim::language_clone_unconditional(program, called, ground).map_err(shim_refused)? {
         let Some(c) = program.fn_index(clone) else {
             let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
             return Ok(Named1::Untabled(clone, refusal));
         };
         return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
     }
-    if let Some(crate::clone_shim::LanguageFrom { from }) = crate::clone_shim::language_from(program, called, ground) {
+    if let Some(crate::clone_shim::LanguageFrom { from }) = crate::clone_shim::language_from(program, called, ground).map_err(shim_refused)? {
         let Some(c) = program.fn_index(from) else {
             let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
             return Ok(Named1::Untabled(from, refusal));
         };
         return reach.declare(program.function(c).key, called, ground, alloc).map(Named1::Instance).map_err(|e| named(e, called, &*ground));
     }
-    if let Some(crate::clone_shim::LanguageFnPtr { item }) = crate::clone_shim::language_fn_ptr(program, called, ground) {
+    if let Some(crate::clone_shim::LanguageFnPtr { item }) = crate::clone_shim::language_fn_ptr(program, called, ground).map_err(shim_refused)? {
         let Some(c) = program.fn_index(item) else {
             let refusal = callee_refusal(program, name(), at, called, crate::callee_shown::CalleeGap::NotTabled, ground.view());
             return Ok(Named1::Untabled(item, refusal));
@@ -3414,7 +3432,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
     // Known by its ADT's head (`ctor_of`), whether or not a row tables it yet: a lazy front end
     // tables a body's CALLEES, and a ctor used as a value (`let p: fn(..) -> S = S`) is none.
     let is_ctor = program.ctor_of(called.item).is_some();
-    let is_lang_clone_from = crate::clone_shim::language_clone_from_unconditional(program, called, ground).is_some();
+    let is_lang_clone_from = crate::clone_shim::language_clone_from_unconditional(program, called, ground).map_err(shim_refused)?.is_some();
     let selected = match is_ctor || is_lang_clone_from {
         true => Ok((called.item, called.args)),
         false => asking.resolve(called, ground, alloc),
@@ -4198,12 +4216,12 @@ fn vtable_rows<'f, P: FrontEnd>(
             // to the body that runs, then what the language gives (`language_owner`).
             let f = match asking.shim_self(f, ground, alloc) {
                 Ok(f) => f,
-                Err(error) => {
-                    let at = crate::callee_shown::self_shown(program, ground.view(), f.args);
-                    return Err(RunError::Resolve { function: name(), callee: f.item, path: program.item_named(f.item), at, error });
-                }
+                Err(error) => return Err(note_refusal(program, ground, name(), f, error)),
             };
-            if let Some(c) = language_owner(program, adts, f, ground, i) {
+            // A shim reader's `Err` (the word's arguments past the ground table) is this
+            // instance's refusal, never "not this shim".
+            let shim_refused = |error| RunError::Build { function: name(), error, range: None };
+            if let Some(c) = language_owner(program, adts, f, ground, i).map_err(shim_refused)? {
                 let inst = match by_value_shim {
                     true => blaze_build::vtable_shim_instance(f, ground).map_err(|e| fail(VtableFail::Build(e)))?,
                     false => f,
@@ -4213,7 +4231,7 @@ fn vtable_rows<'f, P: FrontEnd>(
             }
             // A `dyn Fn*` made from a fn item (or a closure) whose item no row tables yet: as
             // `name_ref`'s, checked and the instance made again (fn_shim.rs `untabled_owner`).
-            if let Some(owner) = crate::fn_shim::untabled_owner(program, adts, f, ground) {
+            if let Some(owner) = crate::fn_shim::untabled_owner(program, adts, f, ground).map_err(shim_refused)? {
                 let refusal = callee_refusal(program, name(), at, owner, crate::callee_shown::CalleeGap::VtableWord, ground.view());
                 on_untabled(owner.item, refusal);
                 whole = false;
