@@ -35,7 +35,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use crate::wasm64::{
     HOST_IMPORT_COUNT, HOST_IMPORT_SIGS, HOST_MODULE, ValType, Wasm64Data, Wasm64Error,
     Wasm64ExportGlobal, Wasm64Exported, Wasm64Func, Wasm64Import, Wasm64Opts, Wasm64Program,
-    export_wasm64, push_i32_leb, push_i64_leb, push_u32_leb, push_u64_leb,
+    export_wasm64,
 };
 
 // ---- Public API -----------------------------------------------------------------------------
@@ -1428,12 +1428,12 @@ fn lower_func<'a, 'm, 'v>(
         // Dispatch on $pc.
         em.local_get(pc);
         em.op(OP_BR_TABLE);
-        push_u32_leb(&mut em.code, block_count as u32);
+        blaze_leb128::write_u64_in(&mut em.code, u64::from(block_count as u32));
         for b in 0..block_count {
-            push_u32_leb(&mut em.code, b as u32);
+            blaze_leb128::write_u64_in(&mut em.code, u64::from(b as u32));
         }
         // Default label (unreachable for valid $pc in 0..N).
-        push_u32_leb(&mut em.code, (block_count - 1) as u32);
+        blaze_leb128::write_u64_in(&mut em.code, u64::from((block_count - 1) as u32));
 
         for b in 0..block_count {
             em.op(OP_END); // closes $b_b
@@ -1477,49 +1477,49 @@ impl<'a, 'm, 'c, 'v> FuncEmitter<'a, 'm, 'c, 'v> {
     #[inline]
     fn fc_op(&mut self, sub: u32) {
         self.code.push(OP_PREFIX_FC);
-        push_u32_leb(&mut self.code, sub);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(sub));
     }
 
     #[inline]
     fn local_get(&mut self, idx: u32) {
         self.code.push(OP_LOCAL_GET);
-        push_u32_leb(&mut self.code, idx);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(idx));
     }
 
     #[inline]
     fn local_set(&mut self, idx: u32) {
         self.code.push(OP_LOCAL_SET);
-        push_u32_leb(&mut self.code, idx);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(idx));
     }
 
     #[inline]
     fn local_tee(&mut self, idx: u32) {
         self.code.push(OP_LOCAL_TEE);
-        push_u32_leb(&mut self.code, idx);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(idx));
     }
 
     #[inline]
     fn global_get(&mut self, idx: u32) {
         self.code.push(OP_GLOBAL_GET);
-        push_u32_leb(&mut self.code, idx);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(idx));
     }
 
     #[inline]
     fn global_set(&mut self, idx: u32) {
         self.code.push(OP_GLOBAL_SET);
-        push_u32_leb(&mut self.code, idx);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(idx));
     }
 
     #[inline]
     fn i32_const(&mut self, v: i32) {
         self.code.push(OP_I32_CONST);
-        push_i32_leb(&mut self.code, v);
+        blaze_leb128::write_i64_in(&mut self.code, i64::from(v));
     }
 
     #[inline]
     fn i64_const(&mut self, v: i64) {
         self.code.push(OP_I64_CONST);
-        push_i64_leb(&mut self.code, v);
+        blaze_leb128::write_i64_in(&mut self.code, v);
     }
 
     #[inline]
@@ -1537,19 +1537,19 @@ impl<'a, 'm, 'c, 'v> FuncEmitter<'a, 'm, 'c, 'v> {
     #[inline]
     fn br(&mut self, depth: u32) {
         self.code.push(OP_BR);
-        push_u32_leb(&mut self.code, depth);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(depth));
     }
 
     #[inline]
     fn br_if(&mut self, depth: u32) {
         self.code.push(OP_BR_IF);
-        push_u32_leb(&mut self.code, depth);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(depth));
     }
 
     #[inline]
     fn memarg(&mut self, align_log2: u32, offset: u64) {
-        push_u32_leb(&mut self.code, align_log2);
-        push_u64_leb(&mut self.code, offset);
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(align_log2));
+        blaze_leb128::write_u64_in(&mut self.code, offset);
     }
 
     fn alloc_local(&mut self, ty: ValType) -> u32 {
@@ -2714,7 +2714,7 @@ impl<'a, 'm, 'c, 'v> FuncEmitter<'a, 'm, 'c, 'v> {
         match target {
             CallTarget::Func(wasm_idx) => {
                 self.op(OP_CALL);
-                push_u32_leb(&mut self.code, wasm_idx);
+                blaze_leb128::write_u64_in(&mut self.code, u64::from(wasm_idx));
             }
             CallTarget::Intrinsic(Wasm64Intrinsic::MemoryGrow) => {
                 self.op(OP_MEMORY_GROW);
@@ -2876,8 +2876,8 @@ impl<'a, 'm, 'c, 'v> FuncEmitter<'a, 'm, 'c, 'v> {
         self.op(OP_SELECT);
 
         self.op(OP_CALL_INDIRECT);
-        push_u32_leb(&mut self.code, type_idx);
-        push_u32_leb(&mut self.code, 0); // table 0
+        blaze_leb128::write_u64_in(&mut self.code, u64::from(type_idx));
+        blaze_leb128::write_u64_in(&mut self.code, 0); // table 0
         self.pop_va_frame(va_frame);
         Ok(())
     }

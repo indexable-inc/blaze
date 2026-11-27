@@ -32,7 +32,6 @@ use core::marker::PhantomData;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use blaze_code::eh::{sleb, uleb};
 use blaze_own::{AVec, Alloc, Box, Vec};
 use blaze_run::InstanceKey;
 use blaze_tier::{Arch, InlineFrame, OUTERMOST, Position};
@@ -314,30 +313,30 @@ pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: All
         for &(at, place) in located.iter() {
             if at > pc {
                 line.push(c::DW_LNS_ADVANCE_PC);
-                uleb(&mut line, u64::from(at - pc));
+                blaze_leb128::write_u64_in(&mut line, u64::from(at - pc));
                 pc = at;
             }
             let index = files.binary_search(&place.file).map_err(|_| JitError::NoFile { file: place.file })? as u64 + 1;
             if index != file {
                 line.push(c::DW_LNS_SET_FILE);
-                uleb(&mut line, index);
+                blaze_leb128::write_u64_in(&mut line, index);
                 file = index;
             }
             if i64::from(place.line) != row {
                 line.push(c::DW_LNS_ADVANCE_LINE);
-                sleb(&mut line, i64::from(place.line) - row);
+                blaze_leb128::write_i64_in(&mut line, i64::from(place.line) - row);
                 row = i64::from(place.line);
             }
             if place.column != column {
                 line.push(c::DW_LNS_SET_COLUMN);
-                uleb(&mut line, u64::from(place.column));
+                blaze_leb128::write_u64_in(&mut line, u64::from(place.column));
                 column = place.column;
             }
             line.push(c::DW_LNS_COPY);
         }
         if code.len > pc {
             line.push(c::DW_LNS_ADVANCE_PC);
-            uleb(&mut line, u64::from(code.len - pc));
+            blaze_leb128::write_u64_in(&mut line, u64::from(code.len - pc));
         }
         line.extend_from_slice(&[0, 1, c::DW_LNE_END_SEQUENCE]);
         patch_len(&mut line, unit, ".debug_line unit")?;
@@ -348,7 +347,7 @@ pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: All
         u16le(&mut info, 4);
         u32le(&mut info, 0);
         info.push(8);
-        uleb(&mut info, 1);
+        blaze_leb128::write_u64_in(&mut info, 1);
         info.extend_from_slice(code.name);
         info.push(0);
         u32le(&mut info, stmt_list);

@@ -115,35 +115,6 @@ fn get32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-fn uleb(b: &[u8], at: &mut usize) -> u64 {
-    let (mut value, mut shift) = (0u64, 0u32);
-    loop {
-        let byte = b[*at];
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            return value;
-        }
-    }
-}
-
-fn sleb(b: &[u8], at: &mut usize) -> i64 {
-    let (mut value, mut shift) = (0i64, 0u32);
-    loop {
-        let byte = b[*at];
-        *at += 1;
-        value |= i64::from(byte & 0x7f) << shift;
-        shift += 7;
-        if byte & 0x80 == 0 {
-            if shift < 64 && byte & 0x40 != 0 {
-                value |= -1i64 << shift;
-            }
-            return value;
-        }
-    }
-}
-
 /// A `pcrel|sdata4` pointer at `at` of a section placed at image offset `section_at`.
 fn pcrel(b: &[u8], at: usize, section_at: u64) -> u64 {
     (section_at as i64 + at as i64 + i64::from(get32(b, at) as i32)) as u64
@@ -165,11 +136,11 @@ fn read_cie(b: &[u8], at: usize, section_at: u64) -> CieRead {
     }
     let aug_end = p;
     p += 1;
-    assert_eq!(uleb(b, &mut p), 4, "code alignment factor");
-    assert_eq!(sleb(b, &mut p), -8, "data alignment factor");
-    assert_eq!(uleb(b, &mut p), 30, "return address register x30");
+    assert_eq!(blaze_leb128::read_u64(b, &mut p), Ok(4), "code alignment factor");
+    assert_eq!(blaze_leb128::read_i64(b, &mut p), Ok(-8), "data alignment factor");
+    assert_eq!(blaze_leb128::read_u64(b, &mut p), Ok(30), "return address register x30");
     assert_eq!(b[aug_at], b'z', "augmentation starts with z");
-    let _len = uleb(b, &mut p);
+    let _len = blaze_leb128::read_u64(b, &mut p).unwrap();
     let mut cie = CieRead { personality: None, lsda: false };
     for k in aug_at + 1..aug_end {
         match b[k] {
@@ -218,7 +189,7 @@ fn read_eh_frame(b: &[u8], section_at: u64) -> AVec<'static, FdeRead> {
             let pc_begin = pcrel(b, at + 8, section_at);
             let pc_range = u64::from(get32(b, at + 12));
             let mut p = at + 16;
-            let aug = uleb(b, &mut p);
+            let aug = blaze_leb128::read_u64(b, &mut p).unwrap();
             let lsda = match cie.lsda {
                 true => {
                     assert_eq!(aug, 4, "an FDE with an LSDA has 4 bytes of augmentation");
@@ -242,19 +213,19 @@ fn read_lsda(b: &[u8], at: usize) -> AVec<'static, (u32, u32, u32, u64)> {
     p += 1;
     if b[p] != 0xff {
         p += 1;
-        let _types = uleb(b, &mut p);
+        let _types = blaze_leb128::read_u64(b, &mut p).unwrap();
     } else {
         p += 1;
     }
     assert_eq!(b[p], 0x03, "call sites in udata4");
     p += 1;
-    let table = uleb(b, &mut p) as usize;
+    let table = blaze_leb128::read_u64(b, &mut p).unwrap() as usize;
     let end = p + table;
     let mut rows = Vec::new_in(Alloc::global());
     while p < end {
         let (start, len, lpad) = (get32(b, p), get32(b, p + 4), get32(b, p + 8));
         p += 12;
-        let action = uleb(b, &mut p);
+        let action = blaze_leb128::read_u64(b, &mut p).unwrap();
         rows.push((start, len, lpad, action));
     }
     rows

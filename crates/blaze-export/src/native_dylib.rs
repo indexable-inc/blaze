@@ -445,15 +445,6 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
     Ok(())
 }
 
-fn uleb_len(mut value: u64) -> u64 {
-    let mut n = 1;
-    while value >= 0x80 {
-        value >>= 7;
-        n += 1;
-    }
-    n
-}
-
 /// One edge of the export trie: `label` (a piece of a name) leads to node `child`.
 #[derive(Clone, Copy)]
 struct Edge<'n> {
@@ -535,7 +526,7 @@ fn export_trie<'a, 'b>(image: &Image<'a>, thread_vars: &Placed, alloc: Alloc<'b>
             return Err(DylibError::TooLarge { what: "an export trie node's one-byte child count", len: node.edges.len() as u64 });
         }
     }
-    let info_len = |node: &Node<'_, '_>| node.terminal.map_or(0, |(flags, at)| uleb_len(flags) + uleb_len(at));
+    let info_len = |node: &Node<'_, '_>| node.terminal.map_or(0, |(flags, at)| blaze_leb128::len_u64(flags) as u64 + blaze_leb128::len_u64(at) as u64);
     let mut offset: AVec<'b, u64> = Vec::with_capacity_in(nodes.len(), alloc);
     offset.resize(nodes.len(), 0);
     let mut passes = 0;
@@ -553,9 +544,9 @@ fn export_trie<'a, 'b>(image: &Image<'a>, thread_vars: &Placed, alloc: Alloc<'b>
                 changed = true;
             }
             let info = info_len(node);
-            at += uleb_len(info) + info + 1;
+            at += blaze_leb128::len_u64(info) as u64 + info + 1;
             for e in node.edges.iter() {
-                at += e.label.len() as u64 + 1 + uleb_len(offset[e.child as usize]);
+                at += e.label.len() as u64 + 1 + blaze_leb128::len_u64(offset[e.child as usize]) as u64;
             }
         }
         if !changed {
@@ -567,16 +558,16 @@ fn export_trie<'a, 'b>(image: &Image<'a>, thread_vars: &Placed, alloc: Alloc<'b>
     trie.try_reserve(total as usize).map_err(|_| DylibError::Alloc)?;
     for &n in order.iter() {
         let node = &nodes[n as usize];
-        bytes::uleb(&mut trie, info_len(node));
+        blaze_leb128::write_u64_in(&mut trie, info_len(node));
         if let Some((flags, at)) = node.terminal {
-            bytes::uleb(&mut trie, flags);
-            bytes::uleb(&mut trie, at);
+            blaze_leb128::write_u64_in(&mut trie, flags);
+            blaze_leb128::write_u64_in(&mut trie, at);
         }
         trie.push(node.edges.len() as u8);
         for e in node.edges.iter() {
             trie.extend_from_slice(e.label);
             trie.push(0);
-            bytes::uleb(&mut trie, offset[e.child as usize]);
+            blaze_leb128::write_u64_in(&mut trie, offset[e.child as usize]);
         }
     }
     if trie.len() as u64 != total {

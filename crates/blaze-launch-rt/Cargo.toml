@@ -29,6 +29,8 @@ blaze-own.workspace = true
 # `code_unwind`: a code record's unwind entry (blaze-code eh.rs), registered before its slot's
 # word is published.
 blaze-code.workspace = true
+# LEB128 of the JIT's DWARF line program (jit_debug.rs): the one home.
+blaze-leb128.workspace = true
 # `native_lib`: the native library record's descriptor (BNL2), whose one home is blaze-native's
 # descriptor.rs (sans-IO, no_std).
 blaze-native.workspace = true
