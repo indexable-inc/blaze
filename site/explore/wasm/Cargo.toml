@@ -14,6 +14,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 blaze-lex.workspace = true
+# A JSON `\uXXXX` escape's four digits: hex, its one home.
+blaze-hex.workspace = true
 
 # Not the root's `[workspace.lints]`: this crate had only `unexpected_cfgs = "allow"`, and the root's deny-level lints
 # (clippy `correctness`, `perf`; `unsafe_op_in_unsafe_fn`) were never run over it.
