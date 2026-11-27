@@ -1,6 +1,6 @@
 //! Every shape of a CONSTANT'S VALUE HOLDING A FN POINTER, on the path `blaze run` takes: the
 //! lazy program over NAMES RECORDS that makes each fn on its first call (run/make_one.rs
-//! `Maker`, walked as tests/d106_records.rs walks it), then built and run whole (`run_with`) for
+//! `Maker`, walked as tests/d106_records.rs walks it), then built and run whole (`run::run`) for
 //! its status. One `#![no_core]` program per row; each returns a status computed THROUGH the
 //! pointer, so a pointer to the wrong instance gives a wrong status.
 //!
@@ -292,7 +292,7 @@ fn walk_into(f: &Fixture, store: &mut MemoryStore) -> Result<Counts, String> {
 fn run_whole(text: &str) -> Result<u8, String> {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
 }
 
 /// The row `name`: `HEAD` + `tail` walked over names records (every instance made, the gap's

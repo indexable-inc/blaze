@@ -14,7 +14,7 @@
 //! - auto-deref method call on `&dyn Sub` / `&dyn SubStr`.
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::NewFront;
 
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
 
@@ -240,8 +240,8 @@ fn auto_deref_method(r: &dyn SubPair) -> u32 {
 fn run(main: &str) -> u8 {
     let text = [HEAD, main].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }, SourceFile { path: "src/prelude.rs", text: PRELUDE }];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
-        .unwrap_or_else(|e| panic!("run_with failed: {e}"))
+    blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
+        .unwrap_or_else(|e| panic!("the run failed: {e}"))
 }
 
 /// Supertrait `trait Sub: Deref<Target = u32>` called via `**r` and `***rr` on `&dyn Sub` for

@@ -1,5 +1,5 @@
-//! A run that starts although a reached function cannot be built (`run::run_program`,
-//! `run::build_stubbed`): the function's slot holds a stub (src/stub.rs), a program that never
+//! A run that starts although a reached function cannot be built (`run::build_stubbed`, then
+//! `run::ran_built`; this file's `stubbed`): the function's slot holds a stub (src/stub.rs), a program that never
 //! calls it runs to its own status, and one that calls it is stopped at that call with the
 //! function's refusal by name. docs/v2/plan/design/bottom.md, section 11: "a function not yet
 //! compiled is a stub". It needs no toolchain: the programs are `#![no_core]`.
@@ -12,7 +12,25 @@
 #![feature(allocator_api)]
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, RunError, run_program, run_with};
+use blaze_ladder::crates::Inputs;
+use blaze_ladder::program_texts::ProgramTexts;
+use blaze_ladder::run::{NewFront, Ran, RunError, build_stubbed, ran_built, run};
+
+/// The stub run of `files` (root `src/main.rs`, package [`NEW`]) in this process, as the
+/// in-process run reads a program (run.rs `build_new`: inputs Unwind, code built Abort), with
+/// a reached function that cannot be built left behind a stub.
+fn stubbed(files: &[SourceFile<'_>]) -> Result<Ran, RunError> {
+    let heap = blaze_own::testing::heap();
+    let panic = blaze_build::Panic::Unwind;
+    let tc = blaze_ladder::library_set::toolchain_for(files, "src/main.rs", NEW, panic, heap.alloc())?;
+    let texts = ProgramTexts::new(files, "src/main.rs", NEW, &tc, panic)?;
+    let user = texts.user();
+    let inputs = Inputs::new(&user, &tc).map_err(RunError::Crates)?;
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).map_err(|e| RunError::Names { shown: format!("{e}").into_boxed_str() })?;
+    let built = build_stubbed(&names, files, &texts, heap.alloc())?;
+    ran_built(built, None, heap.shared())
+}
 
 /// The lang items a `#![no_core]` program declares, and `half`, which the builder refuses.
 const HEAD: &str = "#![feature(no_core, lang_items, f16)]
@@ -96,14 +114,14 @@ mod entry {
 #[test]
 fn a_no_mangle_fn_in_a_module_is_the_entry() {
     let files = [SourceFile { path: "src/main.rs", text: ENTRY_IN_A_MODULE }];
-    let status = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("NO_MANGLE ENTRY: refused: {e}"));
+    let status = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("NO_MANGLE ENTRY: refused: {e}"));
     println!("NO_MANGLE ENTRY: status {status}");
     assert_eq!(status, 42);
 }
 
 /// A reached function that is not built and never called costs a count, not the run: the
 /// program ends with its own status (3), and the answer says 1 of its 2 reached functions is
-/// not built. The strict path (`run_with`, every reached function built or the build stops)
+/// not built. The strict path (`run`, every reached function built or the build stops)
 /// refuses the same program before it starts: the line this test fails with without the stub
 /// build.
 ///
@@ -114,10 +132,10 @@ fn a_no_mangle_fn_in_a_module_is_the_entry() {
 fn a_function_not_built_and_never_called_costs_a_count() {
     let text = [HEAD, NEVER_CALLED].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    let ran = run_program(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("the stub run stopped: {e}"));
+    let ran = stubbed(&files).unwrap_or_else(|e| panic!("the stub run stopped: {e}"));
     println!("STUB RUN: status {}; {} of {} reachable functions are not built; none was called", ran.status, ran.not_built, ran.reached);
     assert_eq!((ran.status, ran.not_built, ran.reached), (3, 1, 2));
-    let strict = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared());
+    let strict = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared());
     let refused = match strict {
         Err(e) => format!("{e}"),
         Ok(status) => panic!("the strict run built `half` (status {status}): this test needs a form the builder refuses"),
@@ -136,7 +154,7 @@ fn a_function_not_built_and_never_called_costs_a_count() {
 fn a_called_function_that_is_not_built_stops_the_program_by_name() {
     let text = [HEAD, CALLED].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    let stopped = match run_program(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
+    let stopped = match stubbed(&files) {
         Err(e) => e,
         Ok(ran) => panic!("the program ran to status {} through a function that is not built", ran.status),
     };
@@ -203,18 +221,18 @@ fn a_raised_unwind_stops_the_run_by_name() {
     let program = |go: &str| [RAISES, "\nmod entry {\n    #[unsafe(no_mangle)]\n    pub extern \"C\" fn main() -> i32 {\n        super::main(", go, ")\n    }\n}\n"].concat();
     let quiet = program("0");
     let files = [SourceFile { path: "src/main.rs", text: &quiet }];
-    let ran = run_program(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("the raise was never called, yet the run stopped: {e}"));
+    let ran = stubbed(&files).unwrap_or_else(|e| panic!("the raise was never called, yet the run stopped: {e}"));
     assert_eq!((ran.status, ran.not_built), (3, 0), "a raise not called changes nothing and is not counted");
     let raising = program("1");
     let files = [SourceFile { path: "src/main.rs", text: &raising }];
-    let stopped = match run_program(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
+    let stopped = match stubbed(&files) {
         Err(e) => e,
         Ok(ran) => panic!("the raise ran to status {}", ran.status),
     };
     println!("RAISE: stopped: {stopped}");
     let RunError::UnwindRaised { function } = &stopped else { panic!("not `UnwindRaised`: {stopped}") };
     assert!(format!("{function}").contains("raise"), "the stop names `raise`: {function}");
-    let strict = match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    let strict = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => e,
         Ok(status) => panic!("the strict run's raise ran to status {status}"),
     };
@@ -247,8 +265,8 @@ fn a_static_of_fn_pointers_calls_through_its_words() {
     // edit that adds the `+` adds its lang fn too.
     text.push_str("\n#[lang = \"panic_const_add_overflow\"]\nfn panic_const_add_overflow() -> ! {\n    loop {}\n}\n");
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    let strict = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("STATIC FN POINTERS (strict): {e}"));
-    let ran = run_program(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("STATIC FN POINTERS: {e}"));
+    let strict = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("STATIC FN POINTERS (strict): {e}"));
+    let ran = stubbed(&files).unwrap_or_else(|e| panic!("STATIC FN POINTERS: {e}"));
     println!("STATIC FN POINTERS: status {strict} (strict), status {}, {} not built", ran.status, ran.not_built);
     assert_eq!((strict, ran.status, ran.not_built), (42, 42, 0));
 }
@@ -288,8 +306,8 @@ pub extern \"C\" fn main() -> i32 {
 }
 ";
     let files = [SourceFile { path: "src/main.rs", text }];
-    let strict = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("CONST FN POINTER (strict): {e}"));
-    let ran = run_program(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("CONST FN POINTER: {e}"));
+    let strict = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()).unwrap_or_else(|e| panic!("CONST FN POINTER (strict): {e}"));
+    let ran = stubbed(&files).unwrap_or_else(|e| panic!("CONST FN POINTER: {e}"));
     println!("CONST FN POINTER: status {strict} (strict), status {}, {} not built", ran.status, ran.not_built);
     assert_eq!((strict, ran.status, ran.not_built), (7, 7, 0));
 }

@@ -53,7 +53,7 @@ use blaze_ladder::crates::library::Library;
 use blaze_ladder::crates::{CratesError, DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, RunError, build_over, run_built, run_with};
+use blaze_ladder::run::{NewFront, RunError, build_over, run_built};
 use blaze_scope::apart::ApartError;
 use rungs::x;
 
@@ -278,7 +278,7 @@ fn library_of(tc: &'static Toolchain, edition: &str, _alloc: blaze_own::Alloc<'s
     Ok(kept(library))
 }
 
-/// One program built and run over `library` (IN A CHILD: see the module doc): `run_with`'s
+/// One program built and run over `library` (IN A CHILD: see the module doc): `run::run`'s
 /// stages, the names resolved for the program's crate alone.
 fn run_over(library: &'static Library<'static>, views: &[SourceFile<'_>], new: NewFront<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
     let texts = kept(ProgramTexts::new(views, x::ROOT, new, library.toolchain(), blaze_build::Panic::Unwind)?);
@@ -370,7 +370,7 @@ fn run(heap: &'static blaze_own::Heap) -> Result<i32, Stop> {
             match libraries.iter().find(|(e, _)| e == new.edition) {
             Some((_, library)) if new.shelf.is_some() => run_over(*library, views, new, heap.shared()),
             // A `no_core` twin: no toolchain crate, nothing shared.
-            _ => run_with(views, x::ROOT, None, FrontChoice::New(new), heap.shared()),
+            _ => blaze_ladder::run::run(views, x::ROOT, None, new, heap.shared()),
             }
         });
         x::verdict_line(&dir, verdict)

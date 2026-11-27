@@ -21,7 +21,7 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::item_shown::ItemShown;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
@@ -56,7 +56,7 @@ fn main() { let _ = E::Two(2); }
 #[test]
 fn a_variant_ctor_has_a_row_path() {
     let files = [SourceFile { path: "src/main.rs", text: A_VARIANT_CTOR }];
-    let said = match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    let said = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => format!("{e}"),
         Ok(status) => format!("ran to status {status}"),
     };

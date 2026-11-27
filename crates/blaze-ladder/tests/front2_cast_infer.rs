@@ -48,7 +48,7 @@
 //! another's helpers), with the allocator a frame made at the top of the test, and the macro
 //! expansions of the solve kept as the loader serves them (tests/const_fn_pointers.rs `Kept`),
 //! in that frame. The walk makes every body's code records; running `main` for its status is
-//! not done here (see the rows' `want`): the run (`run::run_with`) takes a `SharedAlloc`, which
+//! not done here (see the rows' `want`): the run (`run::run`) takes a `SharedAlloc`, which
 //! no frame gives.
 
 #![feature(allocator_api)]

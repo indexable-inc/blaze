@@ -1,7 +1,7 @@
 //! Every ENUM LAYOUT a `match` reads, on both paths `blaze run` has: the lazy program over
 //! NAMES RECORDS that makes each fn on its first call (run/make_one.rs `walk_records`, as
 //! tests/const_fn_pointers.rs `walk_into` walks it), and the program built and run whole
-//! (`run_with`, as tests/d106_callables.rs runs it) for its status.
+//! (`run::run`, as tests/d106_callables.rs runs it) for its status.
 //!
 //! The class (hello world on the real std, 2026-11-17): the program stopped on `brk #0xff02`,
 //! an `unreachable` reached, in std's formatting: a `match` whose scrutinee's discriminant was
@@ -433,7 +433,7 @@ fn walk_into(f: &Fixture, store: &mut MemoryStore) -> Result<Counts, String> {
 fn run_whole(text: &str) -> Result<u8, String> {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
 }
 
 /// The row: its program walked over names records (the lazy path, every instance made), then

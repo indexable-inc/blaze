@@ -180,7 +180,7 @@ const unsafe fn transmute<Src, Dst>(src: Src) -> Dst;
 fn run_local_no_core(body: &str) -> Result<u8, String> {
     let text = [LOCAL_HEAD, body].concat();
     let files = [SourceFile { path: "src/main.rs", text: &text }, SourceFile { path: "src/prelude.rs", text: LOCAL_PRELUDE }];
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(LOCAL_NEW), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, LOCAL_NEW, blaze_own::testing::heap().shared())
         .map_err(|e| format!("{e}").replace('\n', " "))
 }
 

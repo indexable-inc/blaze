@@ -215,7 +215,7 @@ fn try_walk(f: &Fixture) -> Result<String, String> {
 fn run_whole(text: &str) -> u8 {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"))
 }
 
@@ -294,7 +294,7 @@ fn runs_to_three(label: &str, items: &str, ret: &str) {
 
 /// [`runs_to_three`] without the whole-program run: walked over the records with no refusal
 /// and nothing filed. For a program whose fact the whole-program walk cannot reach by design:
-/// that walk (`run_with` over `Front2Program::new`, run.rs `build_from`) checks only what it
+/// that walk (`run::run` over `Front2Program::new`, run.rs `build_from`) checks only what it
 /// foresees from `main`'s bodies, and no binary runs it (`blaze run` and `blaze test` make
 /// each fn on demand, run/make_one.rs); D159 and D197 (8) delete it (audit F12), and D197
 /// refuses a fix that adds a planner's scan to it. The record walk builds the same fns, so a

@@ -1,6 +1,6 @@
 //! The rule of front2/intrinsic_rule.rs on a real run over NAMES RECORDS (the lazy program
 //! `blaze run` builds each fn with on its first call: run/make_one.rs `Maker`, as
-//! tests/d106_records.rs walks it), and whole through the new front end (`run_with`).
+//! tests/d106_records.rs walks it), and whole through the new front end (`run::run`).
 //!
 //! The intrinsic is core's own `is_val_statically_known<T: Copy>(_arg: T) -> bool`, declared
 //! here as the pinned core declares it (library/core/src/intrinsics/mod.rs, its fallback body
@@ -237,7 +237,7 @@ fn walk_text(text: &str) -> Result<String, String> {
 fn run_whole(text: &str) -> Result<u8, String> {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
 }
 
 /// The test's premise: the table does not name the intrinsic (else rule 1, not rule 2, decides).

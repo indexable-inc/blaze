@@ -26,7 +26,7 @@ use blaze_ladder::front2::program::{Front2Program, lazy::LazyProgram};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::NewFront;
 use blaze_ladder::seam::{FrontEnd, PositionGap};
 use blaze_mem::Frame;
 use blaze_own::Erased;
@@ -606,7 +606,7 @@ struct S;
 fn run_status(main: &str) -> u8 {
     let text = format!("{RUN_HEAD}\n#[unsafe(no_mangle)]\npub extern \"C\" fn main() -> i32 {{ {main} as i32 }}\n");
     let files = [SourceFile { path: ROOT, text: &text }];
-    run_with(&files, ROOT, None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, ROOT, None, NEW, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("TRACK CALLER EXPANSIONS: refused: {e}"))
 }
 
@@ -689,7 +689,7 @@ struct T;
         let text = format!("{head}\n#[unsafe(no_mangle)]\npub extern \"C\" fn main() -> i32 {{ {expr} as i32 }}\n");
         let files = [SourceFile { path: ROOT, text: &text }];
         u32::from(
-            run_with(&files, ROOT, None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+            blaze_ladder::run::run(&files, ROOT, None, NEW, blaze_own::testing::heap().shared())
                 .unwrap_or_else(|e| panic!("TRACK CALLER EXPANSIONS ({expr}): refused: {e}")),
         )
     };

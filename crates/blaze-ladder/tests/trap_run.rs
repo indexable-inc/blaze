@@ -25,7 +25,7 @@
 #![feature(allocator_api)]
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{NewFront, RunError, run_program};
+use blaze_ladder::run::{NewFront, RunError, run};
 use blaze_ladder::trap::{PROGRAM_TRAPPED, TrapCode};
 
 const PROGRAM: &str = "#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
@@ -67,9 +67,9 @@ const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", sh
 #[test]
 fn a_trap_in_placed_code_names_its_function_and_caller() {
     let files = [SourceFile { path: "src/main.rs", text: PROGRAM }];
-    let ended = match run_program(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
+    let ended = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => e,
-        Ok(ran) => panic!("the program returned status {} past an `unreachable`", ran.status),
+        Ok(status) => panic!("the program returned status {status} past an `unreachable`"),
     };
     let RunError::Trapped { trap } = &ended else { panic!("not `Trapped`: {ended}") };
     let line = trap.line();

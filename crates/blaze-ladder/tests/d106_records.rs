@@ -1555,7 +1555,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
 /// the build of `main` finds it (`fmt_argument_new`); all five instances are made (`main` and
 /// the three constructors at `u32`), a second walk makes none. Controls: a trait no placeholder
 /// asks (`{:o}`) has no constructor answered (no fallback), and the same program run through
-/// the whole program (`run_with`, the new front) exits 42: the three constructors were called
+/// the whole program (`run::run`) exits 42: the three constructors were called
 /// in order with the arguments' own bytes. Before the fix the lazy walk stopped at `main`:
 /// "`main`: expression ..: needs the `new_display` lang item fn, which the program does not
 /// declare" (hello world's stop at g104400).
@@ -1578,7 +1578,7 @@ fn format_args_constructors_are_found_over_names_records() {
     assert_eq!((again.reached, again.found, again.make_calls()), (4, 4, 0), "a second walk makes none: {again}");
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text: FMT }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    let status = blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    let status = blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"));
     assert_eq!(status, 42, "each placeholder's entry made by its own constructor, from the argument's own bytes");
     println!("d106 fmt over names records: first {first}; again {again}; run status {status}");
@@ -2240,7 +2240,7 @@ fn walk_and_run(text: &str) -> (String, u8) {
 fn run_whole(text: &str) -> u8 {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"))
 }
 
@@ -2455,7 +2455,7 @@ fn a_block_use_whose_cfg_is_false_is_not_read() {
     };
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text: &text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    let status = blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    let status = blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"));
     assert_eq!(status, 3);
     println!("d106 cfg'd-out block use: {counts}; run status {status}");
@@ -2478,7 +2478,7 @@ fn a_local_generic_union_is_made_over_names_records() {
     assert_eq!((again.found, again.make_calls()), (again.reached, 0), "a second walk makes none: {again}");
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text: CATCH }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    let status = blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared())
+    let status = blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("the whole program's run: {e}"));
     assert_eq!(status, 5);
     println!("d106 local union: first {first}; again {again}; run status {status}");

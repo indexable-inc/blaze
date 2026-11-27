@@ -15,7 +15,7 @@
 #![feature(allocator_api)]
 
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, build_new, run_with};
+use blaze_ladder::run::{NewFront, build_new, run};
 
 const HEAD: &str = "#![feature(no_core, lang_items, intrinsics, rustc_attrs)]
 #![no_core]
@@ -64,7 +64,7 @@ fn call_line(text: &str) -> u8 {
 /// `main`'s status and its code record (slot 0, the entry's) when the file is `text`.
 fn run_and_record(text: &str) -> (u8, blaze_launch::wire::RecordId, Vec<u8>) {
     let files = [SourceFile { path: "src/main.rs", text }];
-    let status = run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+    let status = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("TRACK CALLER: refused: {e}"));
     let built = build_new(&files, "src/main.rs", NEW, blaze_own::testing::heap().shared().local())
         .unwrap_or_else(|e| panic!("TRACK CALLER: not built: {e}"));
@@ -104,7 +104,7 @@ fn line_col_of(text: &str, needle: &str) -> (u32, u32) {
 /// Runs `text` through the whole-program builder/JIT and returns its exit code.
 fn run_status(text: &str) -> u8 {
     let files = [SourceFile { path: "src/main.rs", text }];
-    run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared())
+    run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("TRACK CALLER REIFY: refused: {e}"))
 }
 
