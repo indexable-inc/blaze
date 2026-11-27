@@ -1031,7 +1031,27 @@ fn try_run_in_process_bgit(
     }
     let arg_refs: Vec<&str> = args.iter().map(AString::as_str).collect();
     let cwd_path = Path::new(cwd);
-    let _ = bgit::ensure_fsmonitor_watching(cwd_path);
+    if let Err(error) = bgit::ensure_fsmonitor_watching(cwd_path) {
+        // The command fails with the monitor's error, as a failed external command reports
+        // (exit 1, the message on stderr); nothing runs without the monitor (rule 3).
+        let message = format!("blaze-shell: {prog_base}: the fsmonitor of {cwd} did not start: {error}\n");
+        let mut stderr = AVec::with_capacity_in(message.len(), alloc);
+        stderr.extend_from_slice(message.as_bytes());
+        let mut chunks = AVec::new_in(alloc);
+        chunks.push(OutputChunk {
+            at: Nanos(0),
+            stream: OutputStream::Stderr,
+            bytes: Rc::from_slice_in(message.as_bytes(), alloc),
+        });
+        return Some(ExternalResult {
+            exit_code: 1,
+            duration_ns: 0,
+            stdout: AVec::new_in(alloc),
+            stderr,
+            chunks,
+            interactive: false,
+        });
+    }
     let started = Instant::now();
 
     let exec = if prog_base == "bgit" {

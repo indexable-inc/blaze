@@ -1653,7 +1653,10 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             ) =>
         {
             let cwd_path = Path::new(cwd);
-            let _ = bgit::ensure_fsmonitor_watching(cwd_path);
+            if let Err(error) = bgit::ensure_fsmonitor_watching(cwd_path) {
+                eprintln!("blaze-shell: the fsmonitor of {cwd} did not start: {error}");
+                return None;
+            }
             let staged = rest.iter().any(|&a| matches!(a, "--staged" | "--cached"));
             let rows = bgit::query_diff_stat(cwd_path, staged, alloc).ok()??;
             if rows.is_empty() {
