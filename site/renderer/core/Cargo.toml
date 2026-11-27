@@ -1,10 +1,14 @@
 [package]
 name = "site-render"
 description = "The blaze site's renderer: a Flecs world of pages in, one page's HTML out. Sans-IO: no files, clock or globals."
+publish = false
+
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+# Not the root's rust-version (1.101): build.py builds this with Rust 1.99.0 (rust-toolchain.toml), still cargo.
 
 [features]
 # Run the content scripts in a Flecs world (flecs-opinionated, Flecs's C) and snapshot it. Native build time only:
@@ -12,7 +16,9 @@ publish.workspace = true
 scripts = ["dep:flecs-snapshot"]
 
 [dependencies]
-ipld-core.workspace = true
-serde_ipld_dagcbor.workspace = true
-regex-lite.workspace = true
-flecs-snapshot = { workspace = true, optional = true }
+ipld-core = "0.4"
+serde_ipld_dagcbor = "0.7"
+regex-lite = "0.1"
+# Pinned to a commit of indexable-inc/flecs-opinionated (public; cargo fetches its vendor/flecs submodule), so CI and
+# dev hosts build the same thing.
+flecs-snapshot = { git = "https://github.com/indexable-inc/flecs-opinionated", rev = "959ccd42741ec72d075563b0161945fae80cdb88", optional = true }
