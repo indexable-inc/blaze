@@ -1242,8 +1242,8 @@ fn skill_head_from(id: &str, skills: &[Skill], rules: &[Rule<'_>]) -> Result<Str
     if sections.is_empty() {
         return Err(format!("skill {id} has no rules"));
     }
-    let description = serde_json::to_string(skill.description)
-        .map_err(|e| format!("skill {id} description: {e}"))?;
+    // A JSON string (compact escapes, non-ASCII kept): the bytes the skill files have.
+    let description = blaze_script::json::to_string(&blaze_script::json::text(skill.description));
     Ok(format!(
         "---\nname: {id}\ndescription: {description}\n---\n\n# {}\n\n<!-- {GENERATED_NOTE}, down to the end marker; edit the rules there. AGENTS.md carries each rule as one line. -->\n\n{}\n\n{END_MARKER}\n",
         skill.title,
@@ -1463,15 +1463,21 @@ fn selftest() {
     );
 
     // 4. Typed JSON input parsing.
-    let parsed: Args = input::of(&serde_json::json!({"command": "check"}), "")
+    let parsed: Args = input::of(&blaze_script::json!({"command": "check"}), "")
         .unwrap_or_else(|e| fail(SCRIPT, &format!("selftest parse check: {}", e.0)));
     expect(parsed.command == "check" && parsed.root == ".", "default root is '.'");
-    let parsed_root: Args = input::of(&serde_json::json!({"command": "write", "root": "some/dir"}), "")
+    let parsed_root: Args = input::of(&blaze_script::json!({"command": "write", "root": "some/dir"}), "")
         .unwrap_or_else(|e| fail(SCRIPT, &format!("selftest parse write+root: {}", e.0)));
     expect(parsed_root.command == "write" && parsed_root.root == "some/dir", "explicit root parses");
+    let refused = input::of::<Args>(&blaze_script::json!({"command": "check", "extra": 1}), "").err().map(|e| e.0);
     expect(
-        input::of::<Args>(&serde_json::json!({"command": "check", "extra": 1}), "").is_err(),
-        "unknown field is refused",
+        refused.as_deref().is_some_and(|it| it.starts_with("no field extra (the fields are ")),
+        &format!("unknown field is refused by name: {refused:?}"),
+    );
+    // The skill file's description line: a JSON string, its exact bytes.
+    expect(
+        blaze_script::json::to_string(&blaze_script::json::text("a \"b\"\tc é")) == "\"a \\\"b\\\"\\tc é\"",
+        "a description is written as a compact JSON string",
     );
 
     // 5. write + check round-trip preserving hand-written skill tails after END_MARKER.
