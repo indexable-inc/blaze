@@ -347,6 +347,12 @@ pub(crate) fn run<'b>(
                 {
                     message.str("; before the network: ").str(tried);
                 }
+                // The LAN race, once off, is said beside every unit that fails after it.
+                if let fetch_task::Made::Failed { message, .. } = &mut made
+                    && let Some(off) = net.peer_off()
+                {
+                    _ = core::fmt::Write::write_fmt(message, format_args!("; {off}"));
+                }
                 made
             }
             Err(untrusted) => {
@@ -354,6 +360,9 @@ pub(crate) fn run<'b>(
                 words.show(unit);
                 if let Some(tried) = net.tried(at) {
                     words.str(" (before the network: ").str(tried).str(")");
+                }
+                if let Some(off) = net.peer_off() {
+                    _ = core::fmt::Write::write_fmt(&mut words, format_args!(" ({off})"));
                 }
                 let words = bstd::mem::format_in!(held, "{}: {untrusted}", words.as_str());
                 return Ok(Did::Hole(TaskFailure { name, why: Why::Refused { what: "its sources were not fetched now; the next command asks again", rule: "fetch_task::made" } }, held_str(words.as_str(), held)));
@@ -1130,10 +1139,10 @@ mod net {
     use blaze_fetch::peer::{HAVE_MAX_BYTES, MULTICAST_GROUP, decode_has, encode_have};
     use blaze_fetch::plan::Unit;
     use blaze_fetch::{FetchIo, Limits, Machine, Method, NetFailure, Reply, Reserved, StoreFailure, Woke};
-    use blaze_http::driver::{FetchEvent, Fetched, Handle, PeerDriver};
-    use blaze_http::{Kind, Proxies, Request, Step, mailbox};
+    use blaze_http::driver::{FetchEvent, Fetched, Handle, PeerDriver, ProbeStopped, SpawnError, UdpBindWhy};
+    use blaze_http::{ConfigOpts, Kind, Proxies, Request, Step, mailbox};
     use blaze_ids::ContentId;
-    use blaze_own::Alloc;
+    use blaze_own::{Alloc, SharedAlloc};
     use bstd::cx::Cx;
     use bstd::fs::{Dir, FsKind, ReadWrite};
 
@@ -1167,6 +1176,29 @@ mod net {
             match self {
                 Untrusted::Tls(why) => write!(f, "HTTPS could not be set up: {why}"),
                 Untrusted::Driver(why) => write!(f, "blaze-http's driver thread did not start: {why}"),
+            }
+        }
+    }
+
+    /// Why the LAN peer race is off for the rest of the command: decided once, at the first
+    /// that happens, and reported (the span's event, and the words of every unit that fails
+    /// after it, [`Net::peer_off`]). The race is an optimisation beside the registry, which
+    /// stays the source of every unit, so going on without it is the design, never a fallback
+    /// to a second way of getting the same unit (blaze-cli take.rs `PeerUse`, the same rule).
+    #[derive(Clone, Debug)] // clone: an error, kept once and read by each unit's words
+    pub(super) enum PeerOff {
+        /// The probe socket could not be bound at `at`: the driver was started again once with
+        /// no probe socket (`udp_bind: None`).
+        Bind { at: SocketAddr, why: UdpBindWhy },
+        /// The probe socket failed later, as blaze-http's driver told once.
+        Stopped(ProbeStopped),
+    }
+
+    impl core::fmt::Display for PeerOff {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                PeerOff::Bind { at, why } => write!(f, "LAN peer: off (its probe socket could not be bound at {at}: {why}; fetched from the registry alone)"),
+                PeerOff::Stopped(why) => write!(f, "LAN peer: off ({why}; fetched from the registry alone from then on)"),
             }
         }
     }
@@ -1218,9 +1250,15 @@ mod net {
                     cert_file: env.cert_file.map(std::ffi::OsString::from),
                     cert_dir: env.cert_dir.map(std::ffi::OsString::from),
                     tried: blaze_own::Vec::new_in(alloc),
+                    peer_off: None,
                 },
                 steps: 0,
             }
+        }
+
+        /// Why the LAN peer race was turned off in this command, once it was ([`PeerOff`]).
+        pub(super) fn peer_off(&self) -> Option<&PeerOff> {
+            self.io.peer_off.as_ref()
         }
 
         /// Wants unit `at` (nothing done when it is wanted already).
@@ -1277,10 +1315,11 @@ mod net {
         answers: blaze_core::chan::Receiver<FetchEvent>,
         lan: LanPeerConfig,
         heap: &'static blaze_own::Heap,
-        /// The answer the last wait gave: its unit and body.
-        last: Option<(u32, std::vec::Vec<u8>)>,
+        /// The answer the last wait gave: its unit and body, in the client's allocator (the
+        /// driver's thread made it).
+        last: Option<(u32, blaze_own::Vec<u8, SharedAlloc<'static>>)>,
         /// Answers kept for a reservation, by unit, until it is made.
-        kept: HashMap<u32, std::vec::Vec<u8>>,
+        kept: HashMap<u32, blaze_own::Vec<u8, SharedAlloc<'static>>>,
         /// The records' driver for reservations, made at the first.
         disk: Option<blaze_core::Native>,
         /// The sources store's folder as the machine names it (`<home>/.blaze/v2/sources`).
@@ -1291,10 +1330,12 @@ mod net {
         /// For each unit whose `lookup` found it on no place of this machine: the places tried
         /// and what each gave, in words, for its finding if the network does not give it either.
         tried: blaze_own::Vec<(u32, blaze_own::String<Alloc<'static>>), Alloc<'static>>,
+        /// Why the LAN peer race is off, once it was turned off ([`PeerOff`]).
+        peer_off: Option<PeerOff>,
     }
 
     impl Io {
-        fn ensure_client(&mut self) -> Option<&Handle> {
+        fn ensure_client(&mut self, cx: &Cx) -> Option<&Handle> {
             if self.client.is_none() {
                 let to = self.to.take();
                 let made = match to {
@@ -1306,9 +1347,30 @@ mod net {
                     ),
                     None => Err(Untrusted::Driver("fetch event sender already taken".into())),
                 };
+                let made = match made {
+                    Ok((handle, Some(off))) => {
+                        self.peer_turned_off(cx, off);
+                        Ok(handle)
+                    }
+                    Ok((handle, None)) => Ok(handle),
+                    Err(untrusted) => Err(untrusted),
+                };
                 self.client = Some(made);
             }
             self.client.as_ref().and_then(|res| res.as_ref().ok())
+        }
+
+        /// Turns the LAN peer race off for the rest of the command, once, saying so: the span's
+        /// event now, and `off` kept for the words of every unit that fails after it.
+        fn peer_turned_off(&mut self, cx: &Cx, off: PeerOff) {
+            self.lan.enabled = false;
+            if self.peer_off.is_none() {
+                cx.event(match off {
+                    PeerOff::Bind { .. } => "fetch: LAN peer off: its probe socket could not be bound (registry alone)",
+                    PeerOff::Stopped(_) => "fetch: LAN peer off: its probe socket failed (registry alone from then on)",
+                });
+                self.peer_off = Some(off);
+            }
         }
     }
 
@@ -1381,15 +1443,21 @@ mod net {
 
         fn send(&mut self, ask: Ask, method: Method, url: &str, headers: &[(&str, &str)], body: &[u8], most: u64, deadline_ns: u64) {
             let within = Duration::from_nanos(deadline_ns.saturating_sub(self.now()));
-            let Some(handle) = self.io.ensure_client() else { return };
+            // The request's text in the client's allocator: the driver's thread owns it.
+            let alloc = self.io.heap.shared();
+            let Some(handle) = self.io.ensure_client(self.cx) else { return };
+            let mut fields = blaze_own::Vec::new_in(alloc);
+            for (name, value) in headers {
+                fields.push((blaze_own::String::from_str_in(name, alloc), blaze_own::String::from_str_in(value, alloc)));
+            }
             let request = Request {
                 method: match method {
                     Method::Get => blaze_http::Method::Get,
                     Method::Post => blaze_http::Method::Post,
                 },
-                url: url.to_owned(),
-                headers: headers.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect(),
-                body: body.to_vec(),
+                url: blaze_own::String::from_str_in(url, alloc),
+                headers: fields,
+                body: blaze_own::Vec::from_slice_in(body, alloc),
                 gzip: false,
                 most,
                 https_only: true,
@@ -1402,8 +1470,16 @@ mod net {
             if !self.io.lan.enabled {
                 return;
             }
+            if self.io.ensure_client(self.cx).is_none() {
+                return;
+            }
+            // Read after the client is made: its start may have turned the race off
+            // ([`PeerOff::Bind`]).
             let lan = self.io.lan;
-            let Some(handle) = self.io.ensure_client() else { return };
+            if !lan.enabled {
+                return;
+            }
+            let Some(Ok(handle)) = self.io.client.as_ref() else { return };
             let mut wire = [0u8; HAVE_MAX_BYTES];
             let Some(len) = encode_have(nonce, hashes, &mut wire) else { return };
             let Some(payload) = wire.get(..len) else { return };
@@ -1423,12 +1499,17 @@ mod net {
                 return;
             }
             let within = Duration::from_nanos(deadline_ns.saturating_sub(self.now()));
-            let Some(handle) = self.io.ensure_client() else { return };
+            if self.io.ensure_client(self.cx).is_none() || !self.io.lan.enabled {
+                // No client, or its start turned the race off ([`PeerOff::Bind`]).
+                return;
+            }
+            let Some(Ok(handle)) = self.io.client.as_ref() else { return };
+            let alloc = self.io.heap.shared();
             let request = Request {
                 method: blaze_http::Method::Get,
-                url: url.into(),
-                headers: Default::default(),
-                body: Default::default(),
+                url: blaze_own::String::from_str_in(url, alloc),
+                headers: blaze_own::Vec::new_in(alloc),
+                body: blaze_own::Vec::new_in(alloc),
                 gzip: false,
                 most,
                 https_only: false,
@@ -1466,6 +1547,12 @@ mod net {
                     Some(has) => Woke::PeerReply { peer: from, has },
                     None => Woke::Other,
                 },
+                // Told once by the driver: the race is off from now on, and said so.
+                Ok(Some(FetchEvent::ProbeStopped { why })) => {
+                    let cx = self.cx;
+                    self.io.peer_turned_off(cx, PeerOff::Stopped(why));
+                    Woke::Other
+                }
                 // The channel's sender is held here or by the driver thread.
                 Ok(None) => Woke::Other,
                 Err(_due) => Woke::Due,
@@ -1489,7 +1576,10 @@ mod net {
         ) -> Reserved {
             // Harmless: no body is kept for a local archive's reserve (blaze-fetch drive.rs
             // `Effect::Local`), whose `write` ignores this one and copies the archive's bytes.
-            let body = self.io.kept.remove(&unit).unwrap_or_default();
+            let body = match self.io.kept.remove(&unit) {
+                Some(body) => body,
+                None => blaze_own::Vec::new_in(self.io.heap.shared()),
+            };
             let made = match &mut self.io.disk {
                 Some(disk) => Ok(disk),
                 _ if self.io.sources.is_empty() => Err(()),
@@ -1552,13 +1642,15 @@ mod net {
 
     /// The HTTPS + optional LAN peer client, made at the first request (never at start, and never
     /// when every unit's record stands): reads the machine's roots once and shares the single
-    /// `blaze_http::driver::Handle` driver thread with the non-blocking UDP probe socket.
+    /// `blaze_http::driver::Handle` driver thread with the non-blocking UDP probe socket. A probe
+    /// socket that cannot be bound turns the LAN race off ([`PeerOff::Bind`], given back for the
+    /// caller to say): the driver is started again exactly once, with no probe socket.
     fn client(
         places: blaze_http::roots::Places<'_>,
         lan: LanPeerConfig,
         events: blaze_core::chan::Sender<FetchEvent>,
         heap: &'static blaze_own::Heap,
-    ) -> Result<Handle, Untrusted> {
+    ) -> Result<(Handle, Option<PeerOff>), Untrusted> {
         #[cfg(test)]
         if !super::NETWORK.get() {
             return Err(Untrusted::Driver(std::string::String::from("no network in this test (fetch.rs `NETWORK`)")));
@@ -1566,15 +1658,39 @@ mod net {
         fn tls_err(setup: impl core::fmt::Display) -> Untrusted {
             Untrusted::Tls(setup.to_string())
         }
-        let tls = blaze_http::roots::system(places).map_err(tls_err)?;
-        let wan = blaze_http::Client::new(blaze_http::Config::new(tls, USER_AGENT, Duration::from_secs(60)));
+        fn driver_err(error: SpawnError) -> Untrusted {
+            Untrusted::Driver(error.to_string())
+        }
+        // Everything the clients keep and hand out, and the roots as read, on the process's
+        // heap (`FetchEnv::heap`): the clients move to the driver's thread.
+        let alloc: SharedAlloc<'static> = heap.shared();
+        let tls = blaze_http::roots::system(places, heap.alloc()).map_err(tls_err)?;
         // LAN peer client: empty root store (plain HTTP only), 0 redirects (SSRF protection),
         // no HTTP/SOCKS proxies, shorter stall timeout.
         let peer_tls = blaze_http::roots::with_roots(blaze_http::roots::empty_roots()).map_err(tls_err)?;
-        let mut peer_cfg = blaze_http::Config::new(peer_tls, USER_AGENT, Duration::from_secs(15));
-        peer_cfg.redirects = 0;
-        peer_cfg.proxies = Proxies::none();
-        let peer_client = blaze_http::Client::new(peer_cfg);
+        // The two clients and the thread, made again only for the one start with no probe
+        // socket below.
+        let spawn = |udp_bind: Option<SocketAddr>, events: blaze_core::chan::Sender<FetchEvent>| {
+            let wan_cfg = blaze_http::Config::new(ConfigOpts {
+                tls: tls.clone(), // clone: a refcount on rustls's config, one per client
+                user_agent: USER_AGENT,
+                timeout: Duration::from_secs(60),
+                alloc,
+            });
+            let mut peer_cfg = blaze_http::Config::new(ConfigOpts {
+                tls: peer_tls.clone(), // clone: a refcount on rustls's config, one per client
+                user_agent: USER_AGENT,
+                timeout: Duration::from_secs(15),
+                alloc,
+            });
+            peer_cfg.redirects = 0;
+            peer_cfg.proxies = Proxies::none(alloc);
+            Handle::spawn_with_peer(
+                blaze_http::Client::new(wan_cfg),
+                Limits::REAL.in_flight_most as usize,
+                PeerDriver { client: blaze_http::Client::new(peer_cfg), udp_bind, events },
+            )
+        };
         let udp_bind = if lan.enabled {
             let bind_ip = match lan.unicast_target {
                 Some(SocketAddr::V4(v4)) if v4.ip().is_loopback() => Ipv4Addr::LOCALHOST,
@@ -1584,12 +1700,15 @@ mod net {
         } else {
             None
         };
-        Handle::spawn_with_peer(
-            wan,
-            Limits::REAL.in_flight_most as usize,
-            PeerDriver { client: peer_client, udp_bind, events, heap },
-        )
-        .map_err(|error| Untrusted::Driver(error.to_string()))
+        // clone: the channel's second sender, for the one start again with no probe socket.
+        match spawn(udp_bind, events.clone()) {
+            Ok(handle) => Ok((handle, None)),
+            Err(SpawnError::UdpBind { at, why }) => match spawn(None, events) {
+                Ok(handle) => Ok((handle, Some(PeerOff::Bind { at, why }))),
+                Err(error) => Err(driver_err(error)),
+            },
+            Err(error) => Err(driver_err(error)),
+        }
     }
 
     fn key_of(ask: Ask) -> u64 {
@@ -1598,7 +1717,7 @@ mod net {
 
     /// What a blaze-http error is to the machine: only no connection, a broken one and no
     /// answer in time are transient.
-    fn failure(kind: &Kind) -> NetFailure {
+    fn failure(kind: &Kind<'_>) -> NetFailure {
         match kind {
             Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
             Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,
