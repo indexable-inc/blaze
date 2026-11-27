@@ -8,6 +8,9 @@ mod index;
 mod metadata;
 mod source;
 
-pub use index::{Hit, Index};
-pub use metadata::{SessionMetadata, apply_metadata, metadata};
-pub use source::{Parsed, Roots, Session, Source, discover, parse, read, read_session};
+pub use index::{Doing, Failed, Hit, Index, IndexError, IndexWhy};
+pub use metadata::{Metadata, MetadataError, MetadataWhy, SessionMetadata, Sql, apply_metadata, metadata};
+pub use source::{
+    Os, ParseError, ParseWhy, Parsed, Place, Provider, RootVars, Roots, RootsError, Session, Source, SourceError, SourceWhy, discover, parse,
+    read, read_session,
+};
