@@ -4,6 +4,7 @@
 pub mod plant;
 
 mod auto_copy_pub;
+mod canon_keys;
 mod cost;
 mod dyn_undecided;
 mod for_fields;
