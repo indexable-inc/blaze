@@ -12,6 +12,10 @@
 //! uses (the terminal, its render state, iterators, the key encoder and the callbacks' shared state) and is only ever
 //! touched by one thread at a time when callers keep it behind a `Mutex`, which is how Ghostty itself shares its
 //! terminal between its IO and renderer threads. So it is `Send`.
+//!
+//! Apple only: libghostty-vt is a dependency on Apple targets alone (Cargo.toml), so blaze's workspace check and
+//! tests on Linux see an empty crate.
+#![cfg(target_vendor = "apple")]
 use libghostty_vt::{
     fmt::{Format, Formatter, FormatterOptions},
     key,

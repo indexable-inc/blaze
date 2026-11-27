@@ -16,24 +16,47 @@
 //! The scene is loaded into the app's own world (`harness_native::scene::world`: the app's tokens, the `ui.*` prims with
 //! the `cue.*` moves and `voice.*` voices, and the `hn.*` widgets), so a video names the same tokens and is made of the
 //! same parts as the app, and declares only what is its own. Its directory holds the media its `Picture`s name.
+//!
+//! macOS only (Metal, VideoToolbox): every item is gated on it, and off macOS the binary is the stub `main` below, so
+//! blaze's workspace check and tests on Linux pass over it.
+#[cfg(target_os = "macos")]
 mod encode;
+#[cfg(target_os = "macos")]
 mod hdr;
 
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
 use harness_native_api::Clock;
+#[cfg(target_os = "macos")]
 use harness_native_flecs::prelude::*;
+#[cfg(target_os = "macos")]
 use harness_native_render::draw::Draw;
+#[cfg(target_os = "macos")]
 use harness_native_render::gpu::{Dest, Renderer};
+#[cfg(target_os = "macos")]
 use harness_native_render::pack::Frame;
+#[cfg(target_os = "macos")]
 use harness_native_render::paint::Painter;
+#[cfg(target_os = "macos")]
 use harness_native_render::text::TypeLook;
+#[cfg(target_os = "macos")]
 use harness_native_ui_draw_api::Paint;
+#[cfg(target_os = "macos")]
 use harness_native_ui_layout_api::Viewport;
+#[cfg(target_os = "macos")]
 use harness_native_ui_node_api::Laid;
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("harness-video: videos are rendered with Metal and VideoToolbox, on macOS only (README.md)");
+    std::process::exit(1)
+}
 
 /// A scene's video: the root node it is on is the frame, `width` by `height` points drawn at `scale` device pixels a
 /// point, `fps` frames a second for `seconds`.
+#[cfg(target_os = "macos")]
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Video {
     pub width: f32,
@@ -44,6 +67,7 @@ pub struct Video {
 }
 
 /// The world with the scene loaded, its painter, and the Video it found.
+#[cfg(target_os = "macos")]
 struct Stage {
     world: World,
     painter: Painter,
@@ -52,6 +76,7 @@ struct Stage {
     root: u64,
 }
 
+#[cfg(target_os = "macos")]
 impl Stage {
     fn load(scene: &Path) -> Result<Self, String> {
         // The app's own world (its tokens, the prims and the `hn.*` widgets), so a video is made of what the app is.
@@ -250,6 +275,7 @@ impl Stage {
 }
 
 /// What the command line asked for.
+#[cfg(target_os = "macos")]
 enum Out {
     Video(PathBuf),
     Still(PathBuf, f32),
@@ -257,6 +283,7 @@ enum Out {
     Audio(PathBuf),
 }
 
+#[cfg(target_os = "macos")]
 fn parse(args: &[String]) -> Result<(PathBuf, Out), String> {
     let usage = "usage: harness-video SCENE.flecs OUT.mp4 | OUT.png AT | DIR/ EVERY | OUT.wav";
     let num = |s: &String| s.parse::<f32>().map_err(|e| format!("{s:?}: {e}; {usage}"));
@@ -274,12 +301,14 @@ fn parse(args: &[String]) -> Result<(PathBuf, Out), String> {
 }
 
 /// RGBA8 as read back, over black (the video has no alpha).
+#[cfg(target_os = "macos")]
 fn opaque(px: &mut [u8]) {
     for c in px.chunks_exact_mut(4) {
         c[3] = 255;
     }
 }
 
+#[cfg(target_os = "macos")]
 fn write_png(path: &Path, px: &[u8], (w, h): (u32, u32)) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
@@ -290,6 +319,7 @@ fn write_png(path: &Path, px: &[u8], (w, h): (u32, u32)) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+#[cfg(target_os = "macos")]
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (scene, out) = parse(&args)?;
@@ -391,6 +421,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn main() {
     if let Err(e) = run() {
         eprintln!("harness-video: {e}");
@@ -398,7 +429,7 @@ fn main() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

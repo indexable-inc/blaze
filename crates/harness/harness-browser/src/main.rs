@@ -14,27 +14,56 @@
 //! - manage: the Chrome-style manage window.
 //! - app_class: the NSApplication subclass CEF requires on macOS.
 //! - parent: the kqueue watch on the daemon's pid.
+//!
+//! macOS only: every item is gated on it, and off macOS the binary is the stub `main` below, so blaze's workspace
+//! check and tests on Linux pass over it (CEF and its bindings are macOS dependencies alone, Cargo.toml).
+#[cfg(target_os = "macos")]
 mod app_class;
+#[cfg(target_os = "macos")]
 mod app_link;
+#[cfg(target_os = "macos")]
 mod cdp_ids;
+#[cfg(target_os = "macos")]
 mod extensions;
+#[cfg(target_os = "macos")]
 mod handlers;
+#[cfg(target_os = "macos")]
 mod host;
+#[cfg(target_os = "macos")]
 mod kernel;
+#[cfg(target_os = "macos")]
 mod keys;
+#[cfg(target_os = "macos")]
 mod location;
+#[cfg(target_os = "macos")]
 mod manage;
+#[cfg(target_os = "macos")]
 mod parent;
+#[cfg(target_os = "macos")]
 mod places;
+#[cfg(target_os = "macos")]
 mod ring;
+#[cfg(target_os = "macos")]
 mod slots;
+#[cfg(target_os = "macos")]
 mod ui;
 
+#[cfg(target_os = "macos")]
 use cef::*;
+#[cfg(target_os = "macos")]
 use std::ffi::{CString, c_char, c_int, c_void};
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("harness-browser: the harness's embedded browser runs on macOS only (crates/harness/README.md)");
+    std::process::exit(1)
+}
+
+#[cfg(target_os = "macos")]
 fn main() {
     let args = args::Args::new();
     let helper = std::env::args().skip(1).any(|a| a.starts_with("--type="));
@@ -54,12 +83,14 @@ fn main() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("finding this executable's path: {e}"))
 }
 
 /// Load the framework at `rel` from the executable's directory, checking it is there first (cef-rs's loader panics on
 /// a path that does not resolve).
+#[cfg(target_os = "macos")]
 fn load_framework(exe: &Path, helper: bool) -> Result<library_loader::LibraryLoader, String> {
     let rel = if helper { "../../.." } else { "../Frameworks" };
     let dir = exe.parent().ok_or_else(|| format!("{} has no parent directory", exe.display()))?;
@@ -83,11 +114,13 @@ fn load_framework(exe: &Path, helper: bool) -> Result<library_loader::LibraryLoa
 // ---------------------------------------------------------------- helpers
 
 /// The helper's sandbox context (`cef_sandbox_initialize`'s), kept for the process's life.
+#[cfg(target_os = "macos")]
 struct Sandbox {
     _ctx: *mut c_void,
 }
 
 /// Initialise the macOS sandbox before the framework loads, with `libcef_sandbox.dylib` beside the framework.
+#[cfg(target_os = "macos")]
 fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, String> {
     let dir = exe.parent().ok_or_else(|| format!("{} has no parent directory", exe.display()))?;
     let lib = dir.join("../../../Chromium Embedded Framework.framework/Libraries/libcef_sandbox.dylib");
@@ -113,6 +146,7 @@ fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, String> {
     Ok(Sandbox { _ctx: ctx })
 }
 
+#[cfg(target_os = "macos")]
 fn helper_main(args: &args::Args) -> Result<i32, String> {
     let exe = exe()?;
     let _sandbox = sandbox(&exe, args.as_main_args())?;
@@ -126,14 +160,17 @@ fn helper_main(args: &args::Args) -> Result<i32, String> {
 
 // ---------------------------------------------------------------- the browser process
 
+#[cfg(target_os = "macos")]
 fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|e| format!("{name} is not set ({e}); the harness daemon starts this host with it"))
 }
 
+#[cfg(target_os = "macos")]
 fn cef_path(p: &Path) -> Result<CefString, String> {
     p.to_str().map(CefString::from).ok_or_else(|| format!("{} is not UTF-8, which CEF's settings cannot carry", p.display()))
 }
 
+#[cfg(target_os = "macos")]
 fn browser_main(args: &args::Args) -> Result<i32, String> {
     let home = PathBuf::from(env("HARNESS_HOME")?);
     let pid_text = env("HARNESS_DAEMON_PID")?;

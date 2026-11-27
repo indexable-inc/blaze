@@ -2,6 +2,9 @@
 //! A library so that other hosts stand on the same scene: [`scene::world`] is the app's world before anything runs in it
 //! (its tokens, the prims and the `hn.*` widgets), which harness-video loads a video's scene into. The binary
 //! (src/main.rs) is [`main`].
+//!
+//! Apple only (AppKit or UIKit, Metal): off Apple targets the crate is empty, and the binary says so.
+#![cfg(target_vendor = "apple")]
 mod app;
 mod audio;
 mod music;

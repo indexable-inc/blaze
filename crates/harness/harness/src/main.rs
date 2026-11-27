@@ -1,25 +1,55 @@
+//! The harness daemon and CLI (crates/harness/README.md). macOS only: every item is gated on it, and off macOS the
+//! binary is the stub `main` below, so blaze's workspace check and tests on Linux pass over it (harness-vt, which the
+//! daemon's sessions run on, is Apple only).
+#[cfg(target_os = "macos")]
 mod archive;
+#[cfg(target_os = "macos")]
 mod browser;
+#[cfg(target_os = "macos")]
 mod chat;
+#[cfg(target_os = "macos")]
 mod client;
+#[cfg(target_os = "macos")]
 mod db;
+#[cfg(target_os = "macos")]
 mod messages;
+#[cfg(target_os = "macos")]
 mod object;
+#[cfg(target_os = "macos")]
 mod daemon;
+#[cfg(target_os = "macos")]
 mod github;
+#[cfg(target_os = "macos")]
 mod inject;
+#[cfg(target_os = "macos")]
 mod page;
+#[cfg(target_os = "macos")]
 mod paths;
+#[cfg(target_os = "macos")]
 mod profiles;
+#[cfg(target_os = "macos")]
 mod queries;
+#[cfg(target_os = "macos")]
 mod runs;
+#[cfg(target_os = "macos")]
 mod instructions;
+#[cfg(target_os = "macos")]
 mod skills;
+#[cfg(target_os = "macos")]
 mod ui_feed;
 
+#[cfg(target_os = "macos")]
 use anyhow::{Result, bail};
+#[cfg(target_os = "macos")]
 use harness_proto::msg::{Reply, Request, RunReq};
 
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("harness: the harness daemon runs on macOS only (crates/harness/README.md)");
+    std::process::exit(1)
+}
+
+#[cfg(target_os = "macos")]
 const USAGE: &str = "\
 harness                       start the daemon if needed, open the native app, return
 harness claude|codex|cursor|shell [args...]
@@ -45,6 +75,7 @@ harness app                   open the native app
 harness daemon                run the daemon in the foreground (normally started automatically)
 harness stop                  stop the daemon and every session";
 
+#[cfg(target_os = "macos")]
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -182,6 +213,7 @@ async fn main() -> Result<()> {
 
 /// Open the native app (harness-native, built next to this binary), selecting a session if given. It connects to the
 /// daemon itself; this returns at once.
+#[cfg(target_os = "macos")]
 fn open_app(session: Option<u64>) -> Result<()> {
     if std::env::var_os("HARNESS_NO_OPEN").is_some() {
         return Ok(());
@@ -201,6 +233,7 @@ fn open_app(session: Option<u64>) -> Result<()> {
 }
 
 /// `harness run`: start the command in the daemon, stream its caller-visible stdout/stderr, return its exit code.
+#[cfg(target_os = "macos")]
 async fn run_cmd(cmd: String) -> Result<i32> {
     use std::io::{IsTerminal, Write};
     let cwd = std::env::current_dir()?.display().to_string();
@@ -269,6 +302,7 @@ async fn run_cmd(cmd: String) -> Result<i32> {
 
 /// `harness log <id>`: chat `s<id>`'s log (or the log at a path), one event per line as JSON on stdout, in the order it
 /// was recorded; a record that is not an event and a torn tail are reported on stderr, naming where.
+#[cfg(target_os = "macos")]
 fn print_log(what: &str) -> Result<()> {
     use std::io::Write;
     if what.is_empty() {
