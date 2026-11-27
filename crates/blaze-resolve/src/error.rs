@@ -61,6 +61,9 @@ pub enum ResolveError {
 
     // Package id specs.
     SpecLooksLikePath { spec: String, url: Option<Url> },
+    /// A spec written like a path (`a/b`), whose path could not be made absolute because the
+    /// process's working directory could not be read.
+    SpecCurrentDir { spec: String, cause: std::io::Error },
     SpecQueryString { url: Url },
     SpecPathScheme { scheme: String },
     SpecProtocol { kind: String },
@@ -253,6 +256,10 @@ impl fmt::Display for ResolveError {
                     None => f.write_str("a file:// URL"),
                 }
             }
+            E::SpecCurrentDir { spec, .. } => write!(
+                f,
+                "package ID specification `{spec}` may be a file path, and the current directory to resolve it against could not be read"
+            ),
             E::SpecQueryString { url } => write!(f, "cannot have a query string in a pkgid: {url}"),
             E::SpecPathScheme { scheme } => write!(
                 f,
@@ -558,6 +565,7 @@ impl core::error::Error for ResolveError {
             E::Version { error, .. } | E::DependencyReq { error, .. } => Some(error),
             E::LockfileToml { error, .. } => Some(error),
             E::LockfileSource { error, .. } => Some(error),
+            E::SpecCurrentDir { cause, .. } => Some(cause),
             E::InvalidSpec { cause, .. }
             | E::LockfileChecksumKey { cause, .. }
             | E::DependencyQuery { cause, .. }

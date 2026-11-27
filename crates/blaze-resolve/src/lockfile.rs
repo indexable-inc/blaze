@@ -467,21 +467,28 @@ pub fn into_resolve(
             .insert(id.source_id(), *id);
     }
 
-    let mut lookup_id = |enc_id: &TomlLockfilePackageId| -> Option<PackageId> {
-        let by_version = map.get(enc_id.name.as_str())?;
+    // `Ok(None)`: no live package is that id (a bad merge of the lock file, ignored as cargo
+    // ignores it). A source written that is no source URL is the error cargo gives (its
+    // `EncodablePackageId` parses the source as it reads the file, encode.rs), never read as
+    // "no such package", which would leave the edge out and resolve the package unlocked.
+    let mut lookup_id = |enc_id: &TomlLockfilePackageId| -> Result<Option<PackageId>> {
+        let Some(by_version) = map.get(enc_id.name.as_str()) else { return Ok(None) };
         let by_source = match &enc_id.version {
-            Some(version) => by_version.get(version)?,
+            Some(version) => match by_version.get(version) {
+                Some(by_source) => by_source,
+                None => return Ok(None),
+            },
             None => {
                 version = version.max(ResolveVersion::V2);
                 if by_version.len() == 1 {
                     by_version.values().next().unwrap()
                 } else {
-                    return None;
+                    return Ok(None);
                 }
             }
         };
-        match &enc_id.source {
-            Some(source) => by_source.get(&SourceId::from_url(source.source_str()).ok()?).cloned(),
+        Ok(match &enc_id.source {
+            Some(source) => by_source.get(&SourceId::from_url(source.source_str())?).cloned(),
             None => {
                 // A path package is never written with a source; otherwise a single
                 // package of this name and version is encoding 2. Anything else is a bad merge
@@ -489,7 +496,7 @@ pub fn into_resolve(
                 let mut path_packages = by_source.values().filter(|p| p.source_id().is_path());
                 if let Some(path) = path_packages.next() {
                     if path_packages.next().is_some() {
-                        return None;
+                        return Ok(None);
                     }
                     Some(*path)
                 } else if by_source.len() == 1 {
@@ -500,7 +507,7 @@ pub fn into_resolve(
                     None
                 }
             }
-        }
+        })
     };
 
     let mut g = Graph::new();
@@ -510,7 +517,7 @@ pub fn into_resolve(
     for &(ref id, pkg) in live_pkgs.values() {
         let Some(ref deps) = pkg.dependencies else { continue };
         for edge in deps.iter() {
-            if let Some(to_depend_on) = lookup_id(edge) {
+            if let Some(to_depend_on) = lookup_id(edge)? {
                 g.link(*id, to_depend_on);
             }
         }
@@ -521,7 +528,7 @@ pub fn into_resolve(
         for &(ref id, pkg) in live_pkgs.values() {
             if let Some(ref replace) = pkg.replace {
                 assert!(pkg.dependencies.is_none());
-                if let Some(replace_id) = lookup_id(replace) {
+                if let Some(replace_id) = lookup_id(replace)? {
                     replacements.insert(*id, replace_id);
                 }
             }
@@ -540,7 +547,7 @@ pub fn into_resolve(
         let enc_id: TomlLockfilePackageId = k.parse().map_err(|cause| {
             ResolveError::LockfileChecksumKey { key: k.to_owned(), cause: Box::new(cause) }
         })?;
-        let Some(id) = lookup_id(&enc_id) else { continue };
+        let Some(id) = lookup_id(&enc_id)? else { continue };
         let v = if v == "<none>" { None } else { Some(v.to_owned()) };
         checksums.insert(id, v);
     }

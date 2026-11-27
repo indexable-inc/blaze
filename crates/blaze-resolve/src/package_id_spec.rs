@@ -51,7 +51,12 @@ impl PackageIdSpec {
                 return PackageIdSpec::from_url(url);
             }
         } else if spec.contains('/') || spec.contains('\\') {
-            let abs = std::env::current_dir().unwrap_or_default().join(spec);
+            // The working directory is still read here (rule 75 wants it handed in: callers
+            // in blaze-manifest's schema.rs and the tests); a failure to read it is the
+            // spec's error, never a join against `""` that tests a relative path instead.
+            let cwd = std::env::current_dir()
+                .map_err(|cause| ResolveError::SpecCurrentDir { spec: spec.to_owned(), cause })?;
+            let abs = cwd.join(spec);
             if abs.exists() {
                 let url = blaze_source::file_url(abs).ok();
                 return Err(ResolveError::SpecLooksLikePath { spec: spec.to_owned(), url });
