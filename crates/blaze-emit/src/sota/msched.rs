@@ -992,38 +992,11 @@ impl<'a> HybridRegSet<'a> {
     }
 }
 
-/// Calls `f(succ_block)` for every CFG successor of `block`, preferring `func.block_succs` when
-/// populated and falling back to scanning internal branch targets + `block_order` fallthrough.
-fn for_each_block_succ(
-    func: &MFunc<'_>,
-    block: MBlock,
-    order_pos: &[usize],
-    mut f: impl FnMut(MBlock),
-) {
-    if !func.block_succs_off.is_empty() {
-        for &s in func.block_succs(block) {
-            f(s);
-        }
-        return;
-    }
-    let range = func.block_inst_range(block);
-    let end = range.end.min(func.ops.len());
-    let mut has_uncond = false;
-    for op in func.ops.get(range.start..end).unwrap_or(&[]) {
-        if let Some(target) = op.branch_target() {
-            f(target);
-        }
-        if op.is_unconditional_terminator() {
-            has_uncond = true;
-        }
-    }
-    if !has_uncond {
-        let b_idx = to_idx(block.0);
-        if let Some(&pos) = order_pos.get(b_idx)
-            && let Some(&next_blk) = pos.checked_add(1).and_then(|next| func.block_order.get(next))
-        {
-            f(next_blk);
-        }
+/// Calls `f(succ_block)` for every CFG successor of `block` from the `block_succs` CSR, which
+/// [`schedule_mfunc`] builds before any analysis runs (there is no terminator-scan stand-in).
+fn for_each_block_succ(func: &MFunc<'_>, block: MBlock, mut f: impl FnMut(MBlock)) {
+    for &s in func.block_succs(block) {
+        f(s);
     }
 }
 
@@ -1173,7 +1146,7 @@ fn analyze_loop_recurrences<'a>(
         if b_pos == usize::MAX {
             continue;
         }
-        for_each_block_succ(func, blk, &order_pos, |succ| {
+        for_each_block_succ(func, blk, |succ| {
             let h = to_idx(succ.0);
             if h < n_blocks && at(&order_pos, h, usize::MAX) <= b_pos {
                 backedges.push((b, h));
@@ -1191,7 +1164,6 @@ fn analyze_loop_recurrences<'a>(
 
     let num_vregs = func.vreg_class.len();
     let num_vwords = num_vregs.div_ceil(64);
-    let has_preds_csr = !func.block_preds_off.is_empty();
 
     // Reusable per-loop scratch buffers hoisted outside `headers` so mega-functions with
     // hundreds of loop headers never accumulate bump-arena allocations or scan all function
@@ -1227,14 +1199,9 @@ fn analyze_loop_recurrences<'a>(
         set(&mut block_to_slot, h, 0usize);
         loop_blocks.push(h);
 
-        let mut max_latch_pos = h_pos;
         for &(b, bh) in backedges.iter() {
             if bh != h {
                 continue;
-            }
-            let b_ord = at(&order_pos, b, 0usize);
-            if b_ord > max_latch_pos {
-                max_latch_pos = b_ord;
             }
             if at(&block_to_slot, b, usize::MAX) == usize::MAX {
                 let slot = loop_blocks.len();
@@ -1244,30 +1211,19 @@ fn analyze_loop_recurrences<'a>(
             }
         }
 
-        if has_preds_csr {
-            while let Some(cur) = worklist.pop() {
-                for &pred in func.block_preds(MBlock(u32_of(cur))) {
-                    let p = to_idx(pred.0);
-                    if p < n_blocks
-                        && at(&order_pos, p, usize::MAX) >= h_pos
-                        && at(&block_to_slot, p, usize::MAX) == usize::MAX
-                    {
-                        let slot = loop_blocks.len();
-                        set(&mut block_to_slot, p, slot);
-                        loop_blocks.push(p);
-                        worklist.push(p);
-                    }
-                }
-            }
-        } else {
-            // Fallback when `block_preds` CSR wasn't populated: include `block_order[h_pos..=max_latch_pos]`.
-            let end_pos = max_latch_pos.min(func.block_order.len().saturating_sub(1));
-            for &blk in func.block_order.get(h_pos..=end_pos).unwrap_or(&[]) {
-                let p = to_idx(blk.0);
-                if p < n_blocks && at(&block_to_slot, p, usize::MAX) == usize::MAX {
+        // Natural-loop body: walk predecessors back from each latch (the `block_preds` CSR is
+        // built by `schedule_mfunc` before this analysis runs).
+        while let Some(cur) = worklist.pop() {
+            for &pred in func.block_preds(MBlock(u32_of(cur))) {
+                let p = to_idx(pred.0);
+                if p < n_blocks
+                    && at(&order_pos, p, usize::MAX) >= h_pos
+                    && at(&block_to_slot, p, usize::MAX) == usize::MAX
+                {
                     let slot = loop_blocks.len();
                     set(&mut block_to_slot, p, slot);
                     loop_blocks.push(p);
+                    worklist.push(p);
                 }
             }
         }
@@ -1484,7 +1440,7 @@ fn analyze_loop_recurrences<'a>(
                     let mut out_gpr = 0u32;
                     let mut out_fp = 0u32;
 
-                    for_each_block_succ(func, MBlock(u32_of(b_idx)), &order_pos, |succ| {
+                    for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
                         let s = to_idx(succ.0);
                         if s < n_blocks {
                             let s_slot = at(&block_to_slot, s, usize::MAX);
@@ -1533,7 +1489,7 @@ fn analyze_loop_recurrences<'a>(
             consumed_later.clear();
 
             // Intersect union of in-loop successors' `live_in` with header `h`'s `live_in` (slot 0).
-            for_each_block_succ(func, MBlock(u32_of(b_idx)), &order_pos, |succ| {
+            for_each_block_succ(func, MBlock(u32_of(b_idx)), |succ| {
                 let s = to_idx(succ.0);
                 if s < n_blocks {
                     let s_slot = at(&block_to_slot, s, usize::MAX);
@@ -1699,14 +1655,6 @@ impl<'a> SsaLiveness<'a> {
             && total_vwords <= MAX_SSA_LIVENESS_WORDS
             && !func.block_order.is_empty()
         {
-            let mut order_pos = vec_filled(n_blocks, usize::MAX, alloc);
-            for (pos, &blk) in func.block_order.iter().enumerate() {
-                let b = to_idx(blk.0);
-                if b < n_blocks && at(&order_pos, b, usize::MAX) == usize::MAX {
-                    set(&mut order_pos, b, pos);
-                }
-            }
-
             let mut up_gpr = vec_filled(n_blocks, 0u32, alloc);
             let mut up_fp = vec_filled(n_blocks, 0u32, alloc);
             let mut up_v = vec_filled(total_vwords, 0u64, alloc);
@@ -1742,7 +1690,7 @@ impl<'a> SsaLiveness<'a> {
                         continue;
                     }
                     let vbase = b * num_vwords;
-                    for_each_block_succ(func, blk, &order_pos, |succ| {
+                    for_each_block_succ(func, blk, |succ| {
                         let s = to_idx(succ.0);
                         if s < n_blocks {
                             let svbase = s * num_vwords;
@@ -3319,6 +3267,13 @@ pub fn schedule_mfunc<'a>(
         return stats;
     }
 
+    // 0. Loop membership walks `block_preds` and liveness walks `block_succs`: build the CFG CSR
+    //    here when it is absent so every analysis takes the one CFG route. A present CSR is kept
+    //    as is (it may carry unwind edges `add_unwind_cfg_edges` added).
+    if func.block_succs_off.len() != n_blocks + 1 || func.block_preds_off.len() != n_blocks + 1 {
+        func.rebuild_cfg(alloc);
+    }
+
     // 1. Exact loop-carried recurrence & natural-loop analysis across all backedges `b -> h`.
     let loop_analysis = analyze_loop_recurrences(func, target, alloc);
     for &boosted in loop_analysis.is_recurrence.iter() {
@@ -3794,6 +3749,46 @@ mod tests {
             ops.len() - 2,
             "cmp must be locked immediately before b.lt for macro-op fusion"
         );
+    }
+
+    /// `schedule_mfunc` on a function with no CFG CSR builds it, and loop membership then comes
+    /// from predecessors: block `x` sits between header `h` and latch `l` in the layout but is
+    /// not in the loop. Removing the `rebuild_cfg` call in `schedule_mfunc` makes the first
+    /// assertion fail (and the analysis would see no successors, so no loop at all).
+    #[test]
+    fn msched_builds_cfg_and_takes_loop_membership_from_preds_not_layout() {
+        let alloc = test_alloc();
+        let mut func = new_ssa(Os::MacOs);
+        let v = func.alloc_vreg(VRegClass::Gpr64);
+        let b_h = func.new_block(true);
+        let b_x = func.new_block(false);
+        let b_l = func.new_block(false);
+        let b_exit = func.new_block(false);
+
+        func.begin_block(b_h);
+        func.push_inst(MOp::MovImm { dst: MReg::V(v), imm: 3, wide: true }, MInstFlags::REMATERIALIZABLE);
+        func.push_inst(MOp::Cbz { rt: MReg::V(v), target: b_l, wide: true }, MInstFlags::TERMINATOR);
+        func.push_inst(MOp::B { target: b_x }, MInstFlags::TERMINATOR);
+        func.end_block(b_h);
+
+        func.begin_block(b_x);
+        func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        func.end_block(b_x);
+
+        func.begin_block(b_l);
+        func.push_inst(MOp::Cbnz { rt: MReg::V(v), target: b_h, wide: true }, MInstFlags::TERMINATOR);
+        func.end_block(b_l);
+
+        func.begin_block(b_exit);
+        func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        func.end_block(b_exit);
+
+        assert!(func.block_preds_off.is_empty(), "the function starts with no CFG CSR");
+        let _ = schedule_mfunc(&mut func, TargetModel::APPLE_M5, alloc);
+        assert_eq!(func.block_preds_off.len(), 5, "schedule_mfunc builds the CFG CSR");
+
+        let loops = super::analyze_loop_recurrences(&func, TargetModel::APPLE_M5, alloc);
+        assert_eq!(loops.in_loop_block.as_slice(), &[true, false, true, false]);
     }
 
     #[test]
