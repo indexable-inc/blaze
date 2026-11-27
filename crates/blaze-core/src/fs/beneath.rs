@@ -1,6 +1,6 @@
 //! Kernel-enforced capability confinement (`openat` + `O_NOFOLLOW` component walk on Unix,
 //! `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux) and zero-memset uninitialized
-//! `pread` directly into a caller's `Vec<u8, A>`.
+//! `pread` directly into a caller's `blaze_own::Vec<u8, A>`.
 
 use core::{alloc::Allocator, mem::MaybeUninit};
 use std::{
@@ -232,7 +232,7 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
 /// `fstat` for length, `try_reserve(len + 1)` (NO zero-fill!), `pread` directly into spare
 /// capacity, and `set_len` once the full `stated` bytes land. On `NoRoom`, `Moved`, or `Err`,
 /// `into.len()` stays untouched.
-pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut Vec<u8, A>) -> io::Result<LentRead> {
+pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut blaze_own::Vec<u8, A>) -> io::Result<LentRead> {
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -270,7 +270,7 @@ pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut Vec<u8, A
 
 /// [`crate::Effect::ReadAll`] straight into `into`'s uninitialized spare capacity (zero
 /// `memset(0)`, zero intermediate `Vec`, zero copy). A missing file reads as 0 bytes.
-pub(crate) fn read_whole_into_vec<A: Allocator>(path: &Path, into: &mut Vec<u8, A>) -> io::Result<LentRead> {
+pub(crate) fn read_whole_into_vec<A: Allocator>(path: &Path, into: &mut blaze_own::Vec<u8, A>) -> io::Result<LentRead> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LentRead::Read { len: 0 }),
@@ -288,7 +288,7 @@ pub(crate) fn read_confined_into_vec<A: Allocator>(
     root: &Path,
     rel: &FileName,
     range: Option<(u64, usize)>,
-    into: &mut Vec<u8, A>,
+    into: &mut blaze_own::Vec<u8, A>,
 ) -> io::Result<LentRead> {
     let file = match open_beneath_readonly(root_dir, root, rel) {
         Ok(file) => file,
