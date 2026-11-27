@@ -3,8 +3,6 @@
 //! over-rects, popup overlays, popup glyphs), and offscreen PNG screenshot capture.
 
 use core::ffi::c_void;
-use std::fs;
-use std::path::Path;
 use core::ptr::NonNull;
 
 use blaze_ui::shaders::{ClipRectGpu, GlyphInst, RectInst, ViewportUniform};
@@ -29,7 +27,7 @@ type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 
 pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 
-/// Layers submitted to [`Renderer::draw`] / [`Renderer::render_to_png`].
+/// Layers submitted to [`Renderer::draw`] / [`Renderer::render_png`].
 pub struct FrameDraw<'a> {
     pub vp: ViewportUniform,
     pub clear: [f32; 3],
@@ -345,15 +343,10 @@ impl Renderer {
         }
     }
 
-    /// Render a frame directly into an offscreen CPU-readable Metal texture and write a PNG to
-    /// `path` (deterministic, zero Screen Recording permissions required).
-    pub fn render_to_png(
-        &self,
-        width_px: usize,
-        height_px: usize,
-        frame: &FrameDraw<'_>,
-        path: &Path,
-    ) -> Result<(), String> {
+    /// Render a frame directly into an offscreen CPU-readable Metal texture and return it
+    /// encoded as PNG (deterministic, zero Screen Recording permissions required). Writing the
+    /// file is the caller's: the renderer does no file IO.
+    pub fn render_png(&self, width_px: usize, height_px: usize, frame: &FrameDraw<'_>) -> Result<Vec<u8>, RenderError> {
         let w = width_px.max(1);
         let h = height_px.max(1);
         // SAFETY: valid 2D BGRA8Unorm descriptor of positive dimensions.
@@ -370,7 +363,7 @@ impl Renderer {
         let tex = self
             .dev
             .newTextureWithDescriptor(&td)
-            .ok_or_else(|| "failed to allocate offscreen Metal render target".to_owned())?;
+            .ok_or(RenderError::OffscreenTarget { width: w, height: h })?;
 
         let rpd = MTLRenderPassDescriptor::new();
         // SAFETY: color attachment 0 always exists.
@@ -388,10 +381,8 @@ impl Renderer {
         let cb = self
             .queue
             .commandBuffer()
-            .ok_or_else(|| "Metal commandBuffer failed".to_owned())?;
-        let enc = cb
-            .renderCommandEncoderWithDescriptor(&rpd)
-            .ok_or_else(|| "Metal renderCommandEncoder failed".to_owned())?;
+            .ok_or(RenderError::CommandBuffer)?;
+        let enc = cb.renderCommandEncoderWithDescriptor(&rpd).ok_or(RenderError::RenderEncoder)?;
         self.encode_frame(&enc, frame);
         enc.endEncoding();
         cb.commit();
@@ -422,8 +413,38 @@ impl Renderer {
             dst[3] = 0xff;
         }
 
-        let png = encode_png_rgba(w as u32, h as u32, &rgba);
-        fs::write(path, png).map_err(|e| format!("write png `{}`: {e}", path.display()))
+        Ok(encode_png_rgba(w as u32, h as u32, &rgba))
+    }
+}
+
+/// Why [`Renderer::render_png`] made no image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RenderError {
+    /// Metal refused the offscreen `width` x `height` BGRA8 render target.
+    OffscreenTarget { width: usize, height: usize },
+    /// The command queue gave no command buffer.
+    CommandBuffer,
+    /// The command buffer gave no render encoder for the offscreen pass.
+    RenderEncoder,
+}
+
+impl blaze_text::Show for RenderError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
+        match *self {
+            RenderError::OffscreenTarget { width, height } => {
+                _ = out.str("failed to allocate offscreen Metal render target of ").int(width).str("x").int(height)
+            }
+            RenderError::CommandBuffer => _ = out.str("Metal commandBuffer failed"),
+            RenderError::RenderEncoder => _ = out.str("Metal renderCommandEncoder failed"),
+        }
+    }
+}
+
+/// The bridge `{}` callers need: the text is `Show`'s.
+impl core::fmt::Display for RenderError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 

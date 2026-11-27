@@ -3119,8 +3119,15 @@ mod macos_app {
             };
             let w_px = (size.width * scale).round().max(1.0) as usize;
             let h_px = (size.height * scale).round().max(1.0) as usize;
-            if let Err(e) = renderer.render_to_png(w_px, h_px, &frame, &shot_path) {
-                eprintln!("blaze-shell screenshot failed: {e}");
+            let png = match renderer.render_png(w_px, h_px, &frame) {
+                Ok(png) => png,
+                Err(e) => {
+                    eprintln!("blaze-shell screenshot failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = std::fs::write(&shot_path, png) {
+                eprintln!("blaze-shell screenshot failed: write png `{}`: {e}", shot_path.display());
                 std::process::exit(1);
             }
             return;
