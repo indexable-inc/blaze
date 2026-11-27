@@ -22,7 +22,7 @@ directory, and fails naming `cef.py` when it is not there.
 ## Fetch, build, bundle
 
     uv run --frozen crates/harness/scripts/cef.py '{"op": "fetch"}'      # once per pin, ~135 MB
-    cd crates/harness && cargo build --release -p harness-browser -p harness -p harness-native
+    cargo build --release -p harness-browser -p harness -p harness-native   # from the repository root
     uv run --frozen crates/harness/scripts/cef.py '{"op": "bundle", "profile": "release"}'
 
 - `fetch` downloads the archive, checks both hashes, and extracts it to
