@@ -99,6 +99,14 @@ fn encode_append_pads_only_the_last_piece() {
     let n = STANDARD.encode_into(&input, &mut buf).unwrap();
     assert_eq!(enc(STANDARD, &input).as_bytes(), &buf[..n]);
     assert_eq!(STANDARD.padding(), Padding::Padded);
+    // The bytes form appends the same symbols after what the vector held.
+    for engine in [STANDARD, URL_SAFE_NO_PAD] {
+        let mut bytes = blaze_own::Vec::new_in(heap());
+        bytes.extend_from_slice(b"Basic ");
+        engine.encode_append_bytes(&input, &mut bytes);
+        assert_eq!(&bytes.as_slice()[..6], b"Basic ");
+        assert_eq!(&bytes.as_slice()[6..], enc(engine, &input).as_bytes());
+    }
 }
 
 const ENGINES: [Engine; 4] = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD];

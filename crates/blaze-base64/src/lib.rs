@@ -283,6 +283,26 @@ impl Engine {
         }
     }
 
+    /// Appends `input` encoded to `out`, bytes in the caller's allocator: [`Engine::encode_append`]
+    /// for a writer that builds a wire message (an HTTP header, a protocol frame) as bytes.
+    pub fn encode_append_bytes<A: Allocator>(&self, input: &[u8], out: &mut Vec<u8, A>) {
+        if let Some(need) = self.encoded_len(input.len()) {
+            out.reserve(need);
+        }
+        let mut buf = [0u8; 64];
+        let mut pieces = input.chunks(48).peekable();
+        while let Some(piece) = pieces.next() {
+            let engine = match pieces.peek() {
+                Some(_) => Engine { padding: Padding::Unpadded, ..*self },
+                None => *self,
+            };
+            match engine.encode_into(piece, &mut buf) {
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(small) => unreachable!("64 symbols hold 48 bytes: {small}"),
+            }
+        }
+    }
+
     /// The encoding of `input`, in `alloc`.
     pub fn encode_in<A: Allocator>(&self, input: &[u8], alloc: A) -> String<A> {
         let mut out = String::new_in(alloc);
