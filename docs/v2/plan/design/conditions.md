@@ -155,9 +155,9 @@ configurations no request has as don't-care, so a finding says `unix`, not a lis
 
 ## (v) The reachability lints (not built)
 
-The lints read a record's condition. Their names (`blaze::dead`,
-`blaze::test_only`, the group `blaze::reach` with `blaze::cfg_only`) were registered in
-blaze-lint-defs, deleted on 2026-11-27; nothing declares or emits them. For every item rustc's `dead_code` would report in some
+The lints read a record's condition. Their names are registered (`blaze::dead` and
+`blaze::test_only` in crates/blaze-lint-defs/src/lints.rs; the group `blaze::reach` with
+`blaze::cfg_only` in names.rs); nothing emits them. For every item rustc's `dead_code` would report in some
 configuration, they take the condition under which something uses it:
 
 | used under | lint | fix |

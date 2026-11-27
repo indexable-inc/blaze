@@ -107,9 +107,10 @@ anonymous parameter is an ordinary parameter, with its bounds proved at each use
   `Sized`, as `C<T>` already required.
 - `_` in a function's parameter types or an impl's header is no longer E0121.
 - The lint `blaze::implied_bound_written` reports a bound written again that the header
-  implies.
+  implies (`crates/blaze-lint-defs/src/lints.rs`).
 
 ## Built in
 
 - `library/core/src/blaze.rs`: `ImpliedBounds`, `AnonParams`, which carry the feature names.
+- `crates/blaze-lint-defs/src/lints.rs`: the lint's name and level; no rule implements it.
 - Fixtures: `crates/blaze-real/extensions/b_implied_bounds.rs`, `b_anon_params.rs`.

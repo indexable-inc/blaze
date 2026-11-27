@@ -673,7 +673,7 @@ names and scopes across its rebuilds) and across builders of one commit; the flo
 | 9 | per-record last use | none (this doc, "Shared across worktrees": owed) | `used` log |
 | 10 | collection by producer, use and cap | compact.rs `compaction` (pack count, duplicate share); store.rs `merge` drops only duplicates | collector, helper, DST |
 | 11 | records equal across hosts, checked | not found by search | CI comparison of public records |
-| 12 | code ids on the new layer (world b) | the new layer has an item's code id in blaze-facts (`Fact::CodeId`), a crate no other crate or command calls; `fn_info(f).code_id` in code is comptime phase 2, behind `#![feature(blaze_comptime)]`, not complete | `fn_info` finished |
+| 12 | code ids on the new layer (world b) | the new layer has an item's code id in blaze-facts (`Fact::CodeId`), a crate no other crate or command calls; `fn_info(f).code_id` in code is comptime phase 2, behind `#![feature(blaze_comptime)]`, not complete (blaze-lint-defs ready.rs) | `fn_info` finished |
 
 ### 6. Pieces (one writer each, none compiles)
 

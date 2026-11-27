@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: The verifier: blaze translates its own borrow-checked MIR to Lean 4 and the pinned Lean checks proofs of specs written once in blaze's extensions. v0 (safe Rust by functional translation) is not built on the new layer: its goldens (lean/BlazeModel) are in the tree, its first proof went with blaze-graph on 2026-11-27 and its translator is not built; built: the theorem gate (lean/theorems.json, lean_gate), the no_std Lean kernel checker in blaze-cert and #[blaze::theorem] proofs; lean/Blaze/Mir is the executable Lean semantics of MIR for a first subset that models, passes and the evaluator are held to, with its trusted base listed; the Verus tier was retired on 2026-11-10. Planned: v1 unsafe and interior mutability in an Iris-style logic, v2 atomics (SC, then RC11), v3 crashes on files and mmap (Perennial-style, sharing the DST's kernel model), v4 compiler correctness. A proof is extra evidence on top of the simulation test and never replaces it (rule 43; proofs-for-sans-io.md). A second package, lean/analysis, proves blaze-diff's derivative rules and fast_math rewrites over the reals with Mathlib, from the rule table the Rust differentiator runs (blaze-diff is not on main: commit d12e99d15a holds it).
+summary: The verifier: blaze translates its own borrow-checked MIR to Lean 4 and the pinned Lean checks proofs of specs written once in blaze's extensions. v0 (safe Rust by functional translation) is not built on the new layer: its goldens (lean/BlazeModel) and first proof are in the tree, its translator is not; built: the theorem gate (lean/theorems.json, lean_gate), the no_std Lean kernel checker in blaze-cert and #[blaze::theorem] proofs; lean/Blaze/Mir is the executable Lean semantics of MIR for a first subset that models, passes and the evaluator are held to, with its trusted base listed; the Verus tier was retired on 2026-11-10. Planned: v1 unsafe and interior mutability in an Iris-style logic, v2 atomics (SC, then RC11), v3 crashes on files and mmap (Perennial-style, sharing the DST's kernel model), v4 compiler correctness. A proof is extra evidence on top of the simulation test and never replaces it (rule 43; proofs-for-sans-io.md). A second package, lean/analysis, proves blaze-diff's derivative rules and fast_math rewrites over the reals with Mathlib, from the rule table the Rust differentiator runs (blaze-diff is not on main: commit d12e99d15a holds it).
 date: 2026-11-10
 unbuilt: [crates/blaze-diff, crates/blaze-diff-mir]
 ---
@@ -344,7 +344,7 @@ Second targets:
 
 The translator is not built on the new layer: its crate went with the old front end, and nothing translates the new layer's bodies to Lean. What is in the tree: `lean/Blaze`
 (the library), the golden models in `lean/BlazeModel` (what the old translator emitted, byte for
-byte), the pinned Lean in `lean/lean-toolchain`
+byte), the first proof in `crates/blaze-graph/lean/`, the pinned Lean in `lean/lean-toolchain`
 (4.35.0), `harness/v2/lean_differential.py`, and `lake build` in `lean/` checking all of it
 without blaze in the loop. A rebuilt translator makes the choices below, which the goldens hold.
 
@@ -417,7 +417,7 @@ out of fuel is allowed, so a function with a loop gets partial correctness.
   the translator emits, byte for byte, so `lake build` in `lean/` type-checks the
   translator's output and the proofs over it without blaze in the loop.
 - Proofs: `lean/` beside the crate's `src/`, one file per Rust module, each path segment in
-  upper camel case (`<crate>::ledger` is `crates/<crate>/lean/<Crate>/Ledger.lean`,
+  upper camel case (`blaze_graph::ledger` is `crates/blaze-graph/lean/BlazeGraph/Ledger.lean`,
   the crate's root `<Crate>/Lib.lean`). A proof file imports the model and gives
   `theorem <fn>.spec.proof : <fn>.spec.statement`. It never restates the statement, so there
   is nothing to re-bind: blaze's check module states
@@ -433,12 +433,10 @@ translator's version, the allowed axioms, the library, every model the proof can
 check module and the proof file. Lean is not run in blaze's sandbox, verdicts are not
 persisted, and `blaze check --verify` does not exist.
 
-**The first proof** went with blaze-graph, deleted on 2026-11-27 (in git:
-`git show 761b34dbf4:crates/blaze-graph/lean/BlazeGraph/Ledger.lean`); no proof of a blaze
-function's `ensures` is in the tree now. It was `blaze_graph::ledger::fnv1a_from`, the checksum
-of the memory ledger's file. blaze's own crates do not turn `blaze_verify` on yet, so its `ensures`
-is on a test fixture that reads the function's text from the tree. The proof file stated and
-proved: the loop never fails (no
+**The first proof.** `blaze_graph::ledger::fnv1a_from`, the checksum of the
+memory ledger's file. blaze's own crates do not turn `blaze_verify` on yet, so its `ensures`
+is on a test fixture that reads the function's text from the tree. The proof file
+`crates/blaze-graph/lean/BlazeGraph/Ledger.lean` states and proves: the loop never fails (no
 index out of bounds, no counter overflow), what it returns is FNV-1a's fold of the seed over
 the bytes, it returns with more fuel than bytes, and the generated statement follows. The
 test `fnv1a_from_is_the_fold_of_its_bytes` states the invariant as proved.

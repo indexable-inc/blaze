@@ -34,8 +34,8 @@ the prover does not follow, so it is always refused.
 
 ## Design
 
-Not built on the new layer: the lint's name and level were in blaze-lint-defs, deleted on
-2026-11-27, and the probe fixture `crates/blaze-real/extensions/a_implicit_overflow.rs` passes
+Not built on the new layer: only the lint's name and level exist (crates/blaze-lint-defs
+`lints.rs`), and the probe fixture `crates/blaze-real/extensions/a_implicit_overflow.rs` passes
 with its violation. One query per body runs the reach prover (the abstract interpretation behind
 `blaze::unreachable!()`) in a separate overflow mode. It covers the body and each closure's body.
 

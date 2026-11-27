@@ -5,8 +5,8 @@ date: 2026-11-02
 ---
 # Borrow-checker workarounds
 
-The two lints are not built: their names and levels were in blaze-lint-defs, deleted on
-2026-11-27 with nothing reading it.
+The two lints' names and levels are in `crates/blaze-lint-defs/src/lints.rs`; no rule implements
+them.
 
 blaze's borrow checker (`crates/blaze-borrow`, a polonius-shaped solver) is to accept NLL
 problem case #3: a loan whose region flows to the return on one branch and is

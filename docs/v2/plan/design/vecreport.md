@@ -32,8 +32,8 @@ a deterministic order, never an IR dump. With a profile, only hot loops are told
 - **gatlinnewhouse/bounds_analyzer**: searches a compiled binary for calls of
   `panic_bounds_check`, by address, not by loop or line.
 - In blaze: the lint ids `blaze::checkfree` (a marked function holds no check) and
-  `blaze::profile_hot` (function-level heat from the lint profile) were declared in
-  blaze-lint-defs, deleted on 2026-11-27 (nothing read it); no crate declares them now.
+  `blaze::profile_hot` (function-level heat from the lint profile) are declared in
+  blaze-lint-defs.
 
 What is new here: one report of both kinds of finding, read from the IR LLVM is about to emit,
 placed by blaze's own statement lines, filtered by the profile's loop counts, and kept with the

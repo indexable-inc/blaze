@@ -34,11 +34,12 @@ Sizes are guesses: lines of Rust, not counting generated tables.
 
 | Package | Users | What for | Replacement |
 |---|---|---|---|
-| serde | fmt, ids, manifest, protocol, report, resolve, screen, source | (de)serialization traits | delete: records are blaze-format and CBOR (D180); the derives go with them |
-| serde_json, sonic-rs | astlog, fmt, ids, manifest, protocol, resolve, screen, script, scripts; sonic-rs in report | JSON in and out | write: one JSON reader and writer, about 800; sonic-rs goes with the legacy report |
+| serde | fmt, graph, ids, manifest, protocol, report, resolve, screen, source | (de)serialization traits | delete: records are blaze-format and CBOR (D180); the derives go with them |
+| serde_json, sonic-rs | astlog, fmt, graph, ids, manifest, protocol, resolve, screen, script, scripts; sonic-rs in report | JSON in and out | write: one JSON reader and writer, about 800; sonic-rs goes with the legacy report |
 | tracing | proc-macro, trace | spans and events | ours: blaze-trace for its users, then spans are bstd's (D178) |
+| crossbeam-deque, corosensei | graph | work stealing, stack switching | delete: blaze-graph's fiber scheduler is not the engine's (D157) |
 | parking_lot | inproc-rt | locks | ours: `blaze_core::lock` |
-| libc | cas, check, core, inproc, inproc-rt, ladder, launch-rt, launcher, mem, proc-macro, stdx, sys | syscalls | ours: blaze-sys, the one home of kernel calls (D170) |
+| libc | cas, check, core, graph, inproc, inproc-rt, ladder, launch-rt, launcher, mem, proc-macro, stdx, sys | syscalls | ours: blaze-sys, the one home of kernel calls (D170) |
 | foldhash | hash | hashing | write: blaze-hash's own hasher |
 | blake3 | ids; dev in blake3 | content hashes | ours: blaze-blake3 |
 | rustc-stable-hash | source | SipHasher128 | delete: the cargo layer is parked (D172) |

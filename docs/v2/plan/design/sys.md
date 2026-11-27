@@ -137,7 +137,7 @@ What a Windows build would lack, by reading the tree on 2026-11-20 (none of it r
 - Third-party build scripts. blake3, psm, stacker and zstd-sys want a C compiler for msvc, so a
   Windows check from a Mac stops at them and cannot reach any crate above them. Those packages
   are on D180's list; until they are gone the Windows check covers blaze-sys, blaze-mem,
-  blaze-core, blaze-check and blaze-inproc-rt only.
+  blaze-core, blaze-check, blaze-graph and blaze-inproc-rt only.
 - The toolchain shelf. The pinned nightly's answers are recorded for `x86_64-pc-windows-msvc`
   and `aarch64-pc-windows-msvc` (blaze-toolchain `side.rs`), but no shelf entry, linker or CRT
   is fetched for a Windows host.

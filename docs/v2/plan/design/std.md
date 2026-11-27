@@ -270,7 +270,7 @@ What is about building Rust (the cargo graph, the store, codegen) stays out.
 | `mem` | allocators by lifetime: frames, arenas, pools, caches | `blaze-mem` |
 | `bytes`, `text` | held bytes and UTF-8 text, lent and never copied | `blaze-bytes` |
 | `map`, `set`, `hash` | the one hash map and set (fixed seed), the identity hasher | `blaze-hash` |
-| `id` | content ids (BLAKE3), dense `u32` indices, and the one interner | `blaze-ids`, `blaze-hashcons` merged |
+| `id` | content ids (BLAKE3), dense `u32` indices, and the one interner | `blaze-ids`, `intern`, `blaze-hashcons` merged |
 | `sync`, `cell` | named locks, `Shared`, `Atomic`, token cells, the bounded spin, reclamation at task ends | `blaze_core::lock`, `blaze-spin`, `blaze-reclaim` |
 | `chan` | the one queue and the one channel | the crossbeam types rule `standard-structures` names |
 | `sort`, `phf` | the stable radix sort; perfect hashes of fixed name sets | `blaze-radix`, `blaze-phf` |
@@ -1737,7 +1737,7 @@ Lints the second rule implies:
 
 | lint | refuses | exists |
 |---|---|---|
-| `blaze::undeclared_effect`, `unfulfilled_effect` (the four effects against `#[blaze::expect(..)]`); `blaze::nopanic`, `noalloc`, `nonblocking` | a function that reaches an effect its list or mark does not allow; a listed effect it is proved not to have | no: their names were in blaze-lint-defs, deleted on 2026-11-27; the walk that runs them is not on the new layer |
+| `blaze::undeclared_effect`, `unfulfilled_effect` (the four effects against `#[blaze::expect(..)]`); `blaze::nopanic`, `noalloc`, `nonblocking` | a function that reaches an effect its list or mark does not allow; a listed effect it is proved not to have | registered (blaze-lint-defs lints.rs); the walk that runs them is not on the new layer |
 | `blaze::linear` (the borrow check's `LINEAR`) | a `File<ReadWrite>`, `Buffered`, `Pending`, `Scope`, `Conn` left unfinished | yes |
 | `blaze::implicit_policy` | a public bstd function that reaches a cost its signature does not carry (below) | no: specified here. Not built with `default_policy` because the lints read no effect summary yet (`instance_effects` is the MIR walk's, with no query the lint pass can ask per function), and the `Sync` and `Write` kinds are not rows of `effect_attrs::ROWS` |
 | `blaze::default_policy` | `impl Default`, `#[derive(Default)]`, or a `new()` with no arguments, for a type with a field marked `#[blaze::policy]` (a cost or a guarantee) | no: not on the item layer (`crates/blaze-lint` has no such lint); `Limits`, `SimWorld::limits`, `Wire` and `MemoLimit` are marked |
@@ -1926,8 +1926,8 @@ batch, leaves first. S3 is met when that script reports no finding and every cra
 attribute. Only the renames are mechanical (`blaze check --fix` writes `bstd::sync::Shared`
 for `Arc`, and the like); taking a capability is a change of signatures, made by hand a layer
 at a time. The lint is `allow` until a crate has `#![blaze::capabilities]`; blaze's own
-workspace has it at `warn` from the day its switch (`BSTD_IN_TREE`, in blaze-lint-defs until that crate was deleted on
-2026-11-27, to be made again with the lint) is turned on, which is when S1 compiles on a stage-1 blaze and S3 starts.
+workspace has it at `warn` from the day `BSTD_IN_TREE` (`crates/blaze-lint-defs/src/ready.rs`)
+is turned on, which is when S1 compiles on a stage-1 blaze and S3 starts.
 
 Ordinary-edition dependencies stay usable: the walk proves, from source, that what the program
 reaches in them has neither effect. Most pure libraries pass unchanged; one that fails is refused
@@ -2081,7 +2081,7 @@ crate's cost example. "who" is the crate that owns the work.
 | operation | where | there now | missing | unobservable because | who |
 |---|---|---|---|---|---|
 | sort, sort by key, search, `==`, `cmp`, `is_sorted`, `dedup`, `min` | crates/blaze-sort | radix sorts for `RadixKey`, a stable radix sort by key for any `T`, branch-free search, vector `position`/`==`/`cmp` for `PlainKey`; measured in its crate notes | `RadixKey` for blaze-kit's `NonMax` and `id!` types | equal keys are one value; `==` is byte equality | blaze-sort (done) |
-| radix sort, twice | crates/blaze-radix and crates/blaze-sort | two LSD sorts: blaze-radix on std, parallel past 100,000 keys, used by blaze-core; blaze-sort `no_std`, serial, with the in-place sort and the specialized front doors | one home (rule 30): blaze-sort's kernels with blaze-radix's parallel passes and CSR; then ban the other name | same algorithm, same output | blaze-sort and blaze-radix lanes |
+| radix sort, twice | crates/blaze-radix and crates/blaze-sort | two LSD sorts: blaze-radix on std, parallel past 100,000 keys, used by blaze-core and blaze-graph; blaze-sort `no_std`, serial, with the in-place sort and the specialized front doors | one home (rule 30): blaze-sort's kernels with blaze-radix's parallel passes and CSR; then ban the other name | same algorithm, same output | blaze-sort and blaze-radix lanes |
 | `RawTable::clone` (every hash map and set) | blaze-hash/src/raw.rs:506 | each live slot cloned and its control word set one by one | control words and slots as two block copies when `T: TrivialClone` | `TrivialClone`; same slots, so same iteration order | blaze-hash |
 | fill: `resize`, `vec_in![x; n]` | blaze-own/src/vec.rs:463, :85 | a clone and a write each | a fill with no per-value count for `TrivialClone`; `allocate_zeroed` when the value's bytes are all zero and the vector is new | the bytes written are the same | blaze-own |
 | zeroed tables | blaze-kit/src/sparse.rs:94; blaze-swiss/src/lib.rs:286; blaze-own/src/lists.rs:84; blaze-kit/src/table.rs:509 | `resize(n, 0)`, `resize_with(n, empty)` | the fill row's `allocate_zeroed`: fresh pages are zero already | 0 (or `None` of a niche id, or an empty control word) is all-zero bytes | blaze-kit, blaze-swiss, blaze-own |

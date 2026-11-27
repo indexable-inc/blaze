@@ -13,7 +13,8 @@ seed and the schedule, which replay the failing execution exactly.
 
 `crates/blaze-check/`, a near-leaf: it depends only on `blaze-rng` (blaze's one SplitMix64, so a
 seed means the same in every crate), `blaze-sys` and `libc` on Unix (coroutine stacks), all
-leaves. It cannot depend on `blaze-core` (which uses `blaze-ids`, which has model tests): that is a cycle,
+leaves. It cannot depend on `blaze-core` (which uses `blaze-ids`, which has model tests) or live
+in `blaze-graph` (which depends on `blaze-reclaim`, which has model tests): either is a cycle,
 since dependency resolution ignores `cfg`. Every crate with lock-free code can depend on a leaf;
 nothing may be added to `blaze-check`'s dependencies.
 
@@ -199,6 +200,8 @@ sequential model. It is built, not wired: only blaze-check's own tests use it so
 |---|---|
 | `blaze-std` | `src/task/{ring,deque,idle,help,claim}.rs` |
 | `blaze-ids` | the `Sharded` interner (`src/lib.rs`) |
+| `intern` | `src/{intern,arena,intern_slice}.rs`, `src/table/model.rs` |
+| `blaze-graph` | `src/pump/model.rs` |
 | `blaze-own` | `src/segs.rs` |
 | `blaze-swiss` | `src/lib.rs` |
 | `blaze-launch-rt` | `src/stub_wait_model.rs`, `src/sample/ring_wait.rs` |

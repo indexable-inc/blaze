@@ -128,8 +128,8 @@ direct calls.
   wait region holding the absolute deadline and the signal mask); `wait::Parker`
   (`wait/parking.rs`) on `IORING_OP_FUTEX_WAIT`/`WAKE` for the pool's idle park; child exits on
   `IORING_OP_WAITID` (`wait/reaping.rs`); the direct driver (`wait/direct.rs`) and its choice
-  (`wait/choice.rs`). A pool whose park fails stopping with the error was blaze-graph's (`Broken`), deleted on
-  2026-11-27 with the pool.
+  (`wait/choice.rs`). A pool whose park fails stops with the error (`blaze-graph/src/pool.rs`,
+  `Broken`).
 - macOS: `mach_wait_until` for sleeps and `os_sync_wait_on_address_with_deadline` for the park
   (`wait/macos.rs`).
 - The `.clippy.toml` bans on `poll`, `ppoll`, `select`, `pselect`, `epoll_wait`, `epoll_pwait`,
@@ -169,10 +169,13 @@ wait's clock, and the same oracles and plants hold (`no_unpark_is_lost_through_t
 `every_reaped_child_is_reported_through_the_direct_driver`, and their `the_oracle_catches_...`
 controls). `wait/direct.rs`'s own tests run it on the real kernel: a park woken, one ended by
 its deadline, one interrupted by signals, a child waited for past a deadline and reaped, a
-poll, a sleep. The pool tests that ran a sandboxed process's workers with no io_uring, and a
-pool whose parks fail failing its scoped waiter within a bound, were blaze-graph's
-(`mod broken` of its `pool.rs`) and went with it on 2026-11-27; no test of today's tree runs a
-parked pool under a seccomp filter that refuses `io_uring_setup`.
+poll, a sleep. In `blaze-graph/src/pool.rs` (`mod broken`),
+`a_sandboxed_process_parks_its_workers_with_no_io_uring` runs the test binary again under a
+seccomp filter that refuses `io_uring_setup`, marked as the launcher marks it: its workers park
+and wake and a `par` loop runs on the process's pool; the control, unmarked, fails naming the
+ring (`the_oracle_catches_a_sandboxed_process_on_the_ring`). A pool whose parks fail fails its
+scoped waiter within a bound, and the planted worker that ends silently leaves it parked
+(`the_oracle_catches_a_worker_that_ends_silently`).
 
 The sampler: the existing `a_busy_thread_is_sampled_and_named` test, plus one that a sample
 names the span and fiber it was taken in on Linux (the property perf lacked), run in CI.

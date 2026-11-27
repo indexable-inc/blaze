@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: One interprocedural effect summary per monomorphized instance (effects.md's walk, extended with sync and lock kinds, the lock classes taken, held-while-taking edges and guards held across a block), and the lints on it - loop_turn_effects and sync_on_answer_path (deny, on marked functions), lock_order and lock_across_wait (internal, allowed). Not built - the four lints are declared nowhere (blaze-lint-defs, which held their names and nothing read, was deleted on 2026-11-27) and their attributes are known to blaze-surface, but no walk computes the summary and no checker reports them.
+summary: One interprocedural effect summary per monomorphized instance (effects.md's walk, extended with sync and lock kinds, the lock classes taken, held-while-taking edges and guards held across a block), and the lints on it - loop_turn_effects and sync_on_answer_path (deny, on marked functions), lock_order and lock_across_wait (internal, allowed). Not built - the four lints are declared in crates/blaze-lint-defs and their attributes are known to blaze-surface, but no walk computes the summary and no checker reports them.
 date: 2026-11-13
 ---
 # The effect summary, and the lints on it
@@ -9,8 +9,8 @@ Builds on effects.md (the walk, the seed tables) and named-locks.md (lock names)
 call on a loop's turn, an fsync on the answer path, two locks taken in opposite orders: each is a
 property of the call graph and is decidable before the code runs.
 
-**What exists.** No lint: the names and levels (`loop_turn_effects` and `sync_on_answer_path`
-Deny, `lock_order` and `lock_across_wait` Allow) were in blaze-lint-defs, deleted on 2026-11-27;
+**What exists.** The lints are declared in `crates/blaze-lint-defs/src/lints.rs`
+(`loop_turn_effects` and `sync_on_answer_path` Deny, `lock_order` and `lock_across_wait` Allow);
 `bounded_turn`, `answers_request` and `lock_checked` are known attributes
 (`crates/blaze-surface/src/tool_attrs.rs`); `crates/blaze-real/extensions/a_bounded_turn.rs` is a
 case a working layer refuses. No summary is computed and no checker reports any of the four, so a
