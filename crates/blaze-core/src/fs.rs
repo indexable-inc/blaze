@@ -89,7 +89,7 @@ fn writer() -> u64 {
 
 /// `f` of a NUL-terminated copy of `path`, made in the thread's byte buffer.
 #[cfg(unix)]
-fn with_c_path<R>(path: &Path, f: impl FnOnce(&std::ffi::CStr) -> io::Result<R>) -> io::Result<R> {
+fn with_c_path<R>(path: &Path, f: impl FnOnce(&core::ffi::CStr) -> io::Result<R>) -> io::Result<R> {
     use std::os::unix::ffi::OsStrExt as _;
     blaze_mem::scratch::with_bytes(|bytes| {
         bytes.extend_from_slice(path.as_os_str().as_bytes());

@@ -2547,7 +2547,7 @@ fn gone(conn: Conn) -> io::Error {
 /// again, so nothing else reads its descriptor: what is still queued on it is told first. While
 /// a grow of the watch is out or directories wait for one ([`crate::watch::Tree::pending`]),
 /// what it will find came before the flushes, so they wait for its merge ([`Uring::merge`]).
-fn flushed<A: std::alloc::Allocator + std::alloc::AllocatorNightly, B: std::alloc::Allocator>(
+fn flushed<A: core::alloc::Allocator + std::alloc::AllocatorNightly, B: core::alloc::Allocator>(
     ready: &mut Vec<Completion, B>,
     watch: Tag,
     tree: &mut crate::watch::Tree,
@@ -3724,7 +3724,7 @@ mod tests {
     ///   wildcard (`in_pcbbind`, `wild = 1`), which counts the connected socket, so its port is
     ///   never handed out. A socket bound and never listening would not do here: xnu finds it,
     ///   sees `TCPS_CLOSED` and drops the SYN with no reset, so the connect hangs to its timeout.
-    fn held_refusing_port() -> (std::net::SocketAddr, (std::net::TcpListener, std::net::TcpStream)) {
+    fn held_refusing_port() -> (core::net::SocketAddr, (std::net::TcpListener, std::net::TcpStream)) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let to = listener.local_addr().unwrap();
         // A loopback connect to a listener completes in the kernel at once; the bound says so.

@@ -159,7 +159,7 @@ pub(super) fn spawn_with(
 pub(super) fn spawn_with(
     program: &Program<'_>,
     input: bool,
-    procs: Option<&std::ffi::CStr>,
+    procs: Option<&core::ffi::CStr>,
     extra: &[(std::os::fd::RawFd, std::os::fd::RawFd)],
     group: bool,
 ) -> io::Result<Spawned> {
@@ -181,7 +181,7 @@ pub(super) fn spawn_with(
 pub(super) fn spawn(
     program: &Program<'_>,
     input: bool,
-    procs: Option<&std::ffi::CStr>,
+    procs: Option<&core::ffi::CStr>,
 ) -> io::Result<Spawned> {
     use std::process::Stdio;
     debug_assert!(procs.is_none(), "no cgroups here");

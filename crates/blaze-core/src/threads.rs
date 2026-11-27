@@ -631,7 +631,7 @@ impl Threads {
     /// The address the TCP listen `listen` was given (its port, where it asked for port 0);
     /// `None` for a Unix socket or a listen not in flight.
     #[cfg(unix)]
-    pub fn local_addr(&self, listen: Tag) -> Option<std::net::SocketAddr> {
+    pub fn local_addr(&self, listen: Tag) -> Option<core::net::SocketAddr> {
         self.listens.get(listen)?.local
     }
 
@@ -1570,7 +1570,7 @@ struct Connection {
 #[cfg(unix)]
 struct Listening {
     stop: std::os::fd::OwnedFd,
-    local: Option<std::net::SocketAddr>,
+    local: Option<core::net::SocketAddr>,
 }
 
 #[cfg(unix)]
