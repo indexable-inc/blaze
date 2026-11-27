@@ -41,6 +41,7 @@
 use std::alloc::Allocator;
 
 use blaze_core::Effect;
+use blaze_int::Int;
 use blaze_own::Share;
 use blaze_keyed::{
     kind::{Namespace, ReservedTag, Tag},
@@ -150,7 +151,7 @@ impl<A: Allocator + Clone> Plain<A> {
     pub fn count_get(&mut self, before: u64) {
         let this = self.probes.probes.saturating_sub(before);
         self.probes.gets += 1;
-        self.probes.most = self.probes.most.max(u32::try_from(this).unwrap_or(u32::MAX));
+        self.probes.most = self.probes.most.max(this.saturate::<u32>());
     }
 
     /// The probe order of this generation: its local rows not lost, largest (records) first,
