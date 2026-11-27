@@ -24,6 +24,8 @@ mod app_link;
 #[cfg(target_os = "macos")]
 mod cdp_ids;
 #[cfg(target_os = "macos")]
+mod disk;
+#[cfg(target_os = "macos")]
 mod extensions;
 #[cfg(target_os = "macos")]
 mod handlers;
