@@ -1,13 +1,10 @@
 //! Abstract Syntax Tree, layered on top of untyped `SyntaxNode`s
 
-pub mod edit;
 mod expr_ext;
 mod generated;
-pub mod make;
 mod node_ext;
 mod operators;
 pub mod prec;
-pub mod syntax_factory;
 mod token_ext;
 mod traits;
 

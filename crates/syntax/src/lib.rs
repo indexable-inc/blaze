@@ -51,7 +51,6 @@ pub mod builtin_attrs;
 pub mod fuzz;
 pub mod hacks;
 pub mod image;
-pub mod syntax_editor;
 pub mod utils;
 pub mod view;
 
