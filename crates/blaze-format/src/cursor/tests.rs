@@ -111,7 +111,7 @@ fn by_reference<'a>(bytes: &'a [u8], at: &mut usize, op: Op) -> Option<Value<'a>
 
 type Leb<T> = fn(&[u8], &mut usize) -> Result<T, LebError>;
 
-/// [`Reader`]'s LEB128 read against `leb`'s, from the start of `bytes`.
+/// [`Reader`]'s LEB128 read against blaze-leb128's, from the start of `bytes`.
 fn same_leb<T: PartialEq + std::fmt::Debug>(
     bytes: &[u8],
     theirs: Leb<T>,
@@ -232,11 +232,11 @@ fn reads_back_what_put_wrote() {
 fn lebs_read_as_leb_reads_them() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let bytes: Vec<u8> = tape.bytes(0..=15, "bytes");
-        same_leb(&bytes, leb::read_u64, |read: &mut Reader<'_>| read.uleb());
-        same_leb(&bytes, leb::read_i64, |read: &mut Reader<'_>| read.sleb());
-        same_leb(&bytes, leb::read_u32, |read: &mut Reader<'_>| read.uleb32());
-        same_leb(&bytes, leb::read_i32, |read: &mut Reader<'_>| read.sleb32());
-        same_leb(&bytes, leb::skip, |read: &mut Reader<'_>| read.skip_leb());
+        same_leb(&bytes, blaze_leb128::read_u64, |read: &mut Reader<'_>| read.uleb());
+        same_leb(&bytes, blaze_leb128::read_i64, |read: &mut Reader<'_>| read.sleb());
+        same_leb(&bytes, blaze_leb128::read_u32, |read: &mut Reader<'_>| read.uleb32());
+        same_leb(&bytes, blaze_leb128::read_i32, |read: &mut Reader<'_>| read.sleb32());
+        same_leb(&bytes, blaze_leb128::skip, |read: &mut Reader<'_>| read.skip_leb());
     });
 }
 
@@ -366,7 +366,7 @@ fn a_bad_leb_names_its_byte() {
     assert_eq!(read.at(), 1);
     let mut read = Reader::new(&[0xff; 11]);
     assert_eq!(read.uleb(), Err(Error { at: 0, wanted: Wanted::Leb(LebError::Overflow) }));
-    assert_eq!(read.uleb().unwrap_err().as_str(), LebError::Overflow.as_str());
+    assert_eq!(read.uleb().unwrap_err().as_str(), "a LEB128 past the bits of its type");
 }
 
 /// `blaze-link`'s Mach-O dylib reader's `uleb_limits`: the largest value reads back, and a 10th

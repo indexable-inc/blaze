@@ -5,7 +5,6 @@
 use core::alloc::Allocator;
 
 use super::Put;
-use crate::leb;
 
 impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
     #[inline]
@@ -55,12 +54,12 @@ impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
 
     #[inline]
     fn put_uleb(&mut self, value: u64) {
-        leb::write_u64_in(self, value);
+        blaze_leb128::write_u64_in(self, value);
     }
 
     #[inline]
     fn put_sleb(&mut self, value: i64) {
-        leb::write_i64_in(self, value);
+        blaze_leb128::write_i64_in(self, value);
     }
 
     #[inline]
@@ -83,7 +82,7 @@ impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
 
     #[inline]
     fn put_bytes_uleb(&mut self, bytes: &[u8]) {
-        leb::write_u64_in(self, bytes.len() as u64);
+        blaze_leb128::write_u64_in(self, bytes.len() as u64);
         self.extend_from_slice(bytes);
     }
 

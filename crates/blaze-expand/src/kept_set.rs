@@ -36,7 +36,6 @@
 //! sorted entries, whatever order the entries were made in; two entries of one key with
 //! different values are [`KeptError::TwoValues`] (rule 21).
 
-use blaze_format::leb;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{AVec, Alloc, Vec};
 
@@ -287,7 +286,7 @@ fn bad(column: RecordColumn, at: usize, what: &'static str) -> RecordError {
 
 fn leb_in(bytes: &[u8], at: &mut usize, column: RecordColumn) -> Result<u64, RecordError> {
     let start = *at;
-    leb::read_u64(bytes, at).map_err(|error| bad(column, start, error.as_str()))
+    blaze_leb128::read_u64(bytes, at).map_err(|error| RecordError::Leb { column, at: start, error })
 }
 
 impl<'k> SetEntry<'k> {
@@ -433,13 +432,13 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
             let (mut len_at, mut text_at, mut suffix_at) = (0usize, 0usize, 0usize);
             for word in words.chunks_exact(4) {
                 let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                let len = leb::read_u64(lens, &mut len_at).ok().and_then(|len| usize::try_from(len).ok());
+                let len = blaze_leb128::read_u64(lens, &mut len_at).ok().and_then(|len| usize::try_from(len).ok());
                 let end = len.and_then(|len| text_at.checked_add(len)).filter(|&end| end <= text.len());
                 let end = end.ok_or_else(|| bad("an entry's token texts"))?;
                 let token_text = core::str::from_utf8(&text[text_at..end]).map_err(|_| bad("an entry's token text that is not UTF-8"))?;
                 let mut kind = token_of(word).ok_or_else(|| bad("an entry's token word"))?;
                 if let TokenKind::Literal { kind: lit, spacing, .. } = kind {
-                    let suffix_len = leb::read_u64(suffixes, &mut suffix_at).ok().and_then(|len| u32::try_from(len).ok());
+                    let suffix_len = blaze_leb128::read_u64(suffixes, &mut suffix_at).ok().and_then(|len| u32::try_from(len).ok());
                     let suffix_len = suffix_len.ok_or_else(|| bad("an entry's literal suffixes"))?;
                     kind = TokenKind::Literal { kind: lit, suffix_len, spacing };
                 }
@@ -453,7 +452,7 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
             let contexts = columns[RecordColumn::Contexts as usize];
             let mut at = 0usize;
             while at < contexts.len() {
-                let parent = leb::read_u64(contexts, &mut at).map_err(|_| bad("an entry's contexts"))?;
+                let parent = blaze_leb128::read_u64(contexts, &mut at).map_err(|_| bad("an entry's contexts"))?;
                 let flags = *contexts.get(at).ok_or_else(|| bad("an entry's contexts cut off"))?;
                 at += 1;
                 uses.nodes.try_push((parent, flags)).map_err(oom)?;
@@ -486,12 +485,12 @@ fn gather<'s>(source: SetSource<'s>, index: usize, uses: &mut Uses<'_>) -> Resul
             let contexts = set.range(SetColumn::Contexts, entry.index);
             let mut at = 0usize;
             while at < contexts.len() {
-                let parent = leb::read_u64(contexts, &mut at).map_err(|_| bad("a kept entry's contexts"))?;
+                let parent = blaze_leb128::read_u64(contexts, &mut at).map_err(|_| bad("a kept entry's contexts"))?;
                 let flags = *contexts.get(at).ok_or_else(|| bad("a kept entry's contexts cut off"))?;
                 at += 1;
                 uses.nodes.try_push((parent, flags)).map_err(oom)?;
                 for _ in 0..keys_of(flags) {
-                    let id = leb::read_u64(contexts, &mut at).map_err(|_| bad("a kept entry's context key ids"))?;
+                    let id = blaze_leb128::read_u64(contexts, &mut at).map_err(|_| bad("a kept entry's context key ids"))?;
                     let key = set.id(id).ok_or_else(|| bad("a kept entry's context key id"))?;
                     uses.ids.try_push(key.0).map_err(oom)?;
                 }
@@ -589,9 +588,8 @@ fn put(out: &mut AVec<'_, u8>, bytes: &[u8]) -> Result<(), KeptError> {
 }
 
 fn put_leb(out: &mut AVec<'_, u8>, value: u64) -> Result<(), KeptError> {
-    let mut place = [0u8; leb::MAX_LEN];
-    let len = leb::put_u64(&mut place, value);
-    put(out, &place[..len])
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    put(out, &bytes[..len])
 }
 
 /// The set of `entries`, in `alloc` (the caller's frame; every growth fallible,

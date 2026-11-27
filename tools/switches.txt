@@ -26,7 +26,6 @@ crates/blaze-flow-lower	crates/blaze-body-flow	D119 (backend-next.md "One loweri
 crates/blaze-flow-lower	crates/blaze-body-lower	D119 (backend-next.md "One lowering", P7)	P7: the one lowering is blaze-body-lower; blaze-flow-lower deleted
 crates/blaze-flow-lower/src/lib.rs	crates/blaze-query	D225 (query-answers.md)	`Facts`' 27 Option and 13 bool facts (assoc_item, rpitit_opaque, impl_fn, trait_lifetimes, ..) answer blaze_query::Answer; the trait marked #[blaze::query]
 crates/blaze-format/src/hex.rs	crates/blaze-hex	rule 30: one home of hex text	every caller of blaze-format's hex ported to blaze-hex; hex.rs deleted
-crates/blaze-format/src/leb.rs	crates/blaze-leb128	rule 30: one home of LEB128	every caller of blaze-format's leb ported to blaze-leb128; leb.rs deleted
 crates/blaze-inproc	crates/blaze-launchdocs/v2/plan/design/launcher.md	dev runs and tests place code through blaze-launch; blaze-inproc's CodeMemory deleted
 crates/blaze-inproc	crates/blaze-launch-rt	docs/v2/plan/design/launcher.md	the launched program's side is blaze-launch-rt; blaze-inproc deleted
 crates/blaze-ladder/src/front2/program/lazy/shared.rs	crates/blaze-std/src/sync/memo.rs	D226 (shared-memo.md)	`SharedLazyFront`'s sharded `ReadLock` maps (puts dropped at the cap) become `bstd::sync::Memo`s; Records' remaining RefCell memos (marks, local_starts) move with the log per make; the Immutable bound replaces AssumedPure once &Records is a shared read-only view

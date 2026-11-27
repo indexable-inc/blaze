@@ -26,6 +26,8 @@ std = ["blaze-format-core/alloc"]
 # bring a third-party package.
 blaze-format-core.workspace = true
 blaze-ids.workspace = true
+# LEB128 for the cursor's `uleb`/`sleb` reads and `Put` writes: the one home.
+blaze-leb128.workspace = true
 # The own collections the `_in` forms write into (`blaze_own::Vec<u8, A>`, `String<A>`), in the
 # caller's allocator: the bstd move off `alloc`'s.
 blaze-own.workspace = true

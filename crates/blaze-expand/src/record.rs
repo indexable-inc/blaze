@@ -18,7 +18,8 @@ use core::mem::size_of;
 
 use blaze_own::{AVec, Alloc, Vec};
 
-use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, leb};
+use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts};
+use blaze_leb128::LebError;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_tokens::{OpenError, Tokens};
 
@@ -117,6 +118,8 @@ pub enum RecordError {
     Format(FormatError),
     /// The entry at byte `at` of `column` is not one this crate writes: `what` says why.
     Invalid { column: RecordColumn, at: usize, what: &'static str },
+    /// The LEB128 at byte `at` of `column` does not read.
+    Leb { column: RecordColumn, at: usize, error: LebError },
     /// The tokens or contexts do not make a stream (a context not yet in the table, a table
     /// past `u32::MAX`).
     Stream { column: RecordColumn, error: StreamError },
@@ -140,6 +143,9 @@ impl fmt::Display for RecordError {
             RecordError::Invalid { column, at, what } => {
                 write!(f, "an expansion record's {column:?} column, at byte {at}: {what}")
             }
+            RecordError::Leb { column, at, error } => {
+                write!(f, "an expansion record's {column:?} column, at byte {at}: {error}")
+            }
             RecordError::Stream { column, error } => {
                 write!(f, "an expansion record's {column:?} column: {error}")
             }
@@ -156,9 +162,8 @@ impl core::error::Error for RecordError {}
 
 /// Appends `value` as LEB128.
 fn leb(out: &mut AVec<'_, u8>, value: u64) {
-    let mut place = [0; leb::MAX_LEN];
-    let len = leb::put_u64(&mut place, value);
-    out.extend_from_slice(&place[..len]);
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 fn wide(value: usize) -> u64 {
@@ -622,10 +627,10 @@ impl<'b> Col<'b> {
 
     fn u64(&mut self) -> Result<u64, RecordError> {
         let start = self.at;
-        leb::read_u64(self.bytes, &mut self.at).map_err(|error| RecordError::Invalid {
+        blaze_leb128::read_u64(self.bytes, &mut self.at).map_err(|error| RecordError::Leb {
             column: self.column,
             at: start,
-            what: error.as_str(),
+            error,
         })
     }
 
