@@ -21,6 +21,10 @@ blaze-blake3.workspace = true
 blaze-data.workspace = true
 blaze-own.workspace = true
 blaze-hash.workspace = true
+# `Int::widen_to`: a length as the u64 a key part holds, with no `as` (src/key.rs).
+blaze-int.workspace = true
+# `RelPath`: the one path form a key part takes, root-relative (src/key.rs).
+blaze-roots.workspace = true
 # D169's meter: bytes hashed and digests made, on the thread that hashed them.
 blaze-meter.workspace = true
 blaze-radix.workspace = true
