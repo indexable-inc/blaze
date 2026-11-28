@@ -492,12 +492,12 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                             && let lf::Segment { kind: lf::SegKind::Ident, has_args: false, name: Some(n), .. } = lf::Segment::decode(*segment)?
                         {
                             let name = view.name_text(n)?;
-                            TypeMiss::of(names, name, *e, Range::new(0, name.len() as u32)).map(|miss| TypeMiss { at: *r, ..miss })
+                            TypeMiss::of(names, name, *e, Range::new(0, name.len() as u32), tys.alloc()).map(|miss| TypeMiss { at: *r, ..miss })
                         } else {
                             None
                         }
                     } else {
-                        TypeMiss::of(names, self.text, *e, *r)
+                        TypeMiss::of(names, self.text, *e, *r, tys.alloc())
                     };
                     if let Some(miss) = miss {
                         self.misses.push(miss);
