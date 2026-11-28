@@ -11,7 +11,7 @@
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::ffi::{CStr, c_char, c_int, c_void};
+    use core::ffi::{CStr, c_char, c_int, c_void};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};

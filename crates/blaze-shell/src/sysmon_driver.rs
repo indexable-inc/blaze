@@ -747,7 +747,7 @@ fn folder_proc_worker_loop() {
 #[allow(clashing_extern_declarations)]
 mod macos {
     use std::collections::HashMap;
-    use std::ffi::{c_char, c_void};
+    use core::ffi::{c_char, c_void};
     use std::fs;
     use core::mem::size_of;
     use std::path::Path;
