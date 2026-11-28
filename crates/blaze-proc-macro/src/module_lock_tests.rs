@@ -205,7 +205,7 @@ fn old_read(lock: &str) -> Vec<OldLocked<'_>> {
 
 /// The old closure, verbatim but for its error (a [`ClosureError`] where it had one, the
 /// dependency text where it named an unresolved one).
-fn old_closure(lock: &str, name: &str, version: &str, corrections: &Table<std::alloc::Global>) -> Result<String, Result<ClosureError, String>> {
+fn old_closure(lock: &str, name: &str, version: &str, corrections: &Table<blaze_own::Alloc<'_>>) -> Result<String, Result<ClosureError, String>> {
     let packages = old_read(lock);
     let root = packages
         .iter()
@@ -250,9 +250,10 @@ fn old_closure(lock: &str, name: &str, version: &str, corrections: &Table<std::a
 type Compared = Vec<(String, Result<String, Result<ClosureError, String>>, Result<String, ClosureError>)>;
 
 fn compare(old_text: &str, new_text: &str) -> Compared {
-    let table = Table::checked_in(std::alloc::Global);
-    let lock = Lock::read(new_text.as_bytes(), blaze_own::testing::heap().alloc()).expect("tempo's lock excerpt reads");
-    let locked = LockedPackages::of(&lock);
+    let alloc = blaze_own::testing::heap().alloc();
+    let table = Table::checked_in(alloc);
+    let lock = Lock::read(new_text.as_bytes(), alloc).expect("tempo's lock excerpt reads");
+    let locked = LockedPackages::of_in(&lock, alloc);
     let mut out = Vec::new();
     for package in lock.packages.iter() {
         let (name, version) = (package.name.as_str(), package.version.to_string());
@@ -344,8 +345,9 @@ dependencies = [
 name = "dev-only"
 version = "0.0.0"
 "#;
-    let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).expect("lock reads");
-    let locked = LockedPackages::of(&lock);
+    let alloc = blaze_own::testing::heap().alloc();
+    let lock = Lock::read(text.as_bytes(), alloc).expect("lock reads");
+    let locked = LockedPackages::of_in(&lock, alloc);
     let pm = lock.named("pm").next().expect("pm");
     let shared = lock.named("shared").next().expect("shared");
     let dev_only = lock.named("dev-only").next().expect("dev-only");

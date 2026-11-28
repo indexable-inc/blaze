@@ -80,22 +80,36 @@ impl core::fmt::Display for ClosureError {
 /// A lock's packages as blaze-manifest read them ([`Lock::read`], read once a command), under
 /// the source corrections: what [`LockedPackages::closure`] walks for every macro crate of the
 /// lock.
-pub struct LockedPackages<'l, 'a> {
+///
+/// `A` is the allocator the corrections table and each walk's scratch live in, the caller's
+/// ([`LockedPackages::of_in`]). The default `A` only keeps the old [`LockedPackages::of`]'s
+/// outside callers compiling until they name theirs (`tools/switches.txt`).
+pub struct LockedPackages<'l, 'a, A: core::alloc::Allocator + Copy = std::alloc::Global> {
     lock: &'l Lock<'a>,
     /// The source corrections (D58): a package a row corrects is pinned by its checksum and
     /// the row's digest.
-    corrections: blaze_fetch::correct::Table<std::alloc::Global>,
+    corrections: blaze_fetch::correct::Table<A>,
+    /// Where a walk's scratch (the seen bits, the stack, the lines) is made.
+    alloc: A,
 }
 
 impl<'l, 'a> LockedPackages<'l, 'a> {
-    /// The packages of `lock`, under the checked-in source corrections.
+    /// The packages of `lock`, under the checked-in source corrections, in `Global`. The old
+    /// form: its callers move to [`LockedPackages::of_in`] with their allocator, then it goes.
     pub fn of(lock: &'l Lock<'a>) -> LockedPackages<'l, 'a> {
-        LockedPackages::of_with(lock, blaze_fetch::correct::Table::checked_in(std::alloc::Global))
+        LockedPackages::of_in(lock, std::alloc::Global)
+    }
+}
+
+impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
+    /// The packages of `lock`, under the checked-in source corrections read into `alloc`.
+    pub fn of_in(lock: &'l Lock<'a>, alloc: A) -> LockedPackages<'l, 'a, A> {
+        LockedPackages::of_with(lock, blaze_fetch::correct::Table::checked_in(alloc), alloc)
     }
 
-    /// [`LockedPackages::of`] under another table of corrections (a test's edited row).
-    pub fn of_with(lock: &'l Lock<'a>, corrections: blaze_fetch::correct::Table<std::alloc::Global>) -> LockedPackages<'l, 'a> {
-        LockedPackages { lock, corrections }
+    /// [`LockedPackages::of_in`] under another table of corrections (a test's edited row).
+    pub fn of_with(lock: &'l Lock<'a>, corrections: blaze_fetch::correct::Table<A>, alloc: A) -> LockedPackages<'l, 'a, A> {
+        LockedPackages { lock, corrections, alloc }
     }
 
     /// The digest of the macro crate `name` `version`'s dependency closure as the lock pins it
@@ -130,7 +144,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
         else {
             return Ok(Err(ClosureError::NotLocked { name: name.to_owned(), version: version.to_owned() }));
         };
-        let alloc = std::alloc::Global;
+        let alloc = self.alloc;
         let mut seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
         seen.resize(lock.packages.len(), false);
         if let Some(slot) = seen.get_mut(root.index()) {
@@ -162,13 +176,13 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
     /// (`dep_packages`, excluding `root`) rather than walking `Cargo.lock`'s `dependencies` lists
     /// (which include `dev-dependencies` and inactive optional/target dependencies of workspace
     /// path packages).
-    pub fn closure_of_packages<D: AsRef<str>, E, A: core::alloc::Allocator + Copy>(
+    pub fn closure_of_packages<D: AsRef<str>, E, B: core::alloc::Allocator + Copy>(
         &self,
         root: blaze_manifest::lock::LockId,
         dep_packages: impl IntoIterator<Item = blaze_manifest::lock::LockId>,
         mut path_pin: impl FnMut(blaze_manifest::lock::LockId) -> Result<Option<D>, E>,
-        alloc: A,
-    ) -> Result<Result<blaze_own::String<A>, ClosureError>, E> {
+        alloc: B,
+    ) -> Result<Result<blaze_own::String<B>, ClosureError>, E> {
         use core::fmt::Write as _;
         let lock = self.lock;
         let mut seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), alloc);
@@ -178,7 +192,7 @@ impl<'l, 'a> LockedPackages<'l, 'a> {
                 *slot = true;
             }
         }
-        let mut lines = blaze_own::Vec::<blaze_own::String<A>, A>::new_in(alloc);
+        let mut lines = blaze_own::Vec::<blaze_own::String<B>, B>::new_in(alloc);
         let mut version = blaze_own::String::new_in(alloc);
         let mut owned_path_pin = blaze_own::String::new_in(alloc);
         for (at, package) in lock.packages.iter().enumerate() {

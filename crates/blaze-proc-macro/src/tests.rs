@@ -620,7 +620,7 @@ fn closure_keys(tape: &Tape, plant: ClosurePlant) -> Result<(), Broke> {
             ClosurePlant::None => {
                 let text = small_lock(syn, ident, other);
                 let lock = blaze_manifest::lock::Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).map_err(|e| harness(&e))?;
-                LockedPackages::of(&lock).closure("m", "1.0.0").map_err(|e| harness(&e))?
+                LockedPackages::of_in(&lock, blaze_own::testing::heap().alloc()).closure("m", "1.0.0").map_err(|e| harness(&e))?
             }
             ClosurePlant::ClosureLeftOut => String::new(),
         };
@@ -648,10 +648,11 @@ fn a_source_correction_row_is_in_the_module_key() {
     use blaze_fetch::correct::{TABLE, Table};
     let lock = "version = 4\n\n[[package]]\nname = \"asn1-rs-derive\"\nversion = \"0.6.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"a0\"\ndependencies = [\n \"synstructure\",\n]\n\n\
                 [[package]]\nname = \"synstructure\"\nversion = \"0.13.2\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2\"\n";
-    let read = |text: &str| Table::read(text, blaze_lex::Cpu::SCALAR, std::alloc::Global).expect("a table");
-    let lock = blaze_manifest::lock::Lock::read(lock.as_bytes(), blaze_own::testing::heap().alloc()).expect("the lock reads");
+    let alloc = blaze_own::testing::heap().alloc();
+    let read = |text: &str| Table::read(text, blaze_lex::Cpu::SCALAR, alloc).expect("a table");
+    let lock = blaze_manifest::lock::Lock::read(lock.as_bytes(), alloc).expect("the lock reads");
     let key = |table| {
-        let deps = crate::module::LockedPackages::of_with(&lock, table).closure("asn1-rs-derive", "0.6.0").expect("a closure");
+        let deps = crate::module::LockedPackages::of_with(&lock, table, alloc).closure("asn1-rs-derive", "0.6.0").expect("a closure");
         module_key(&CrateId { name: "asn1-rs-derive", version: "0.6.0", source: Source::Registry { checksum: "a0" }, deps: &deps, features: &["default"] })
     };
     let none = key(read("{\"rows\": []}"));
