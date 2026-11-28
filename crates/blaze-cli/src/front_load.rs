@@ -44,6 +44,23 @@ use crate::names::expansion_texts::ExpansionTexts;
 use crate::names::sections::{self, SectionsError};
 use crate::store::{Store, StoreSnapshot};
 
+/// Why front_load.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A crate's by-need open failed: its slot keeps the failure's words, one `&'static str`
+    /// handed to every asker of that crate (a `OnceLock` shared by the workers, so each later
+    /// ask gets the same refusal); the error is formatted into them and ended.
+    SaidInSlot,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInSlot => "said-in-slot: a crate's by-need open failed; its shared slot keeps the failure's words, returned to every asker of the crate, so nothing reads it as opened",
+        }
+    }
+}
+
 /// One crate's names and items sections, read from its `CrateScope` record, each 16-aligned.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CrateRecords<'n> {
@@ -573,7 +590,11 @@ impl<'r> ScopeRecords<'r> {
                 let module_cache = records.names_proof.new_module_cache(self.heap.shared());
                 OpenedCrate { records, module_cache }
             })
-            .map_err(|why| crate::engine_head_notes::leak(self.heap.alloc(), format_args!("{why}")))
+            .map_err(|why| {
+                let said = crate::engine_head_notes::leak(self.heap.alloc(), format_args!("{why}"));
+                bstd::error::ignored(why, Ignore::SaidInSlot);
+                said
+            })
         });
         opened
             .as_ref()
@@ -585,7 +606,7 @@ impl<'r> ScopeRecords<'r> {
     fn read(&self, one: &Unopened, counts: &mut crate::engine_records::ReadCounts) -> Result<CrateRecords<'r>, ByNeedError> {
         let name = one.input.name;
         let bytes = self.snapshot.get(one.input.at).map_err(|error| ByNeedError::Snapshot { name, at: one.input.at, error })?;
-        let bytes = bytes.ok_or(ByNeedError::Read(LoadError::NotInStore { name, at: one.input.at }.into()))?;
+        let bytes = bytes.ok_or_else(|| ByNeedError::Read(LoadError::NotInStore { name, at: one.input.at }.into()))?;
         let record = blaze_cas::plain::Aligned16::new(bytes).map_err(|why| ByNeedError::Read(crate::engine_records::ReadError::NotInPlace { name, why: blaze_cas::plain::NotInPlace::Misaligned(why) }))?;
         crate::engine_records::open_record::<crate::engine_records::InPlace>(name, record, one.key, counts, self.heap.alloc()).map_err(ByNeedError::Read)
     }

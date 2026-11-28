@@ -227,16 +227,42 @@ struct PrivateSocketDir {
 
 impl Drop for PrivateSocketDir {
     fn drop(&mut self) {
-        use blaze_sys::posix::io::CWD;
-        use blaze_sys::posix::proc::{Unlink, unlink_at};
-        let _ = with_cstr(self.socket.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::File);
-            Ok(())
-        });
-        let _ = with_cstr(self.dir.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-            Ok(())
-        });
+        use blaze_sys::posix::proc::Unlink;
+        remove_in_cleanup(self.socket.as_str(), Unlink::File, self.tables);
+        remove_in_cleanup(self.dir.as_str(), Unlink::Dir, self.tables);
+    }
+}
+
+/// Why test_bins.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A private `/tmp/bzb-<nonce>` path held by a cleanup guard could not be made a C string:
+    /// the guard's drop has no caller to give it to, and the path was made by this file and
+    /// opened through the same conversion, so it cannot fail here unless it already failed there.
+    CleanupPath,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::CleanupPath => "cleanup-path: a cleanup guard's own /tmp/bzb path could not be made a C string in its drop, which has no caller; the same conversion made the path",
+        }
+    }
+}
+
+/// Removes `path` (a file or an empty directory, `how`) from a cleanup guard's drop: best effort,
+/// as a drop has no caller to give a failure to. The kernel's refusal is lost the same way: a
+/// stale `/tmp/bzb-<nonce>` entry is named by its nonce and harms no later run.
+fn remove_in_cleanup(path: &str, how: blaze_sys::posix::proc::Unlink, tables: Alloc<'static>) {
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::unlink_at;
+    let removed = with_cstr(path, tables, |c| {
+        let _ = unlink_at(CWD, blaze_sys::Path::new(c), how);
+        Ok(())
+    });
+    match removed {
+        Ok(()) => {}
+        Err(why) => bstd::error::ignored(why, Ignore::CleanupPath),
     }
 }
 
@@ -259,24 +285,14 @@ impl PrivateBinsDir {
 
 impl Drop for PrivateBinsDir {
     fn drop(&mut self) {
-        use blaze_sys::posix::io::CWD;
-        use blaze_sys::posix::proc::{Unlink, unlink_at};
+        use blaze_sys::posix::proc::Unlink;
         for file in self.files.iter().rev() {
-            let _ = with_cstr(file.as_str(), self.tables, |c| {
-                let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::File);
-                Ok(())
-            });
+            remove_in_cleanup(file.as_str(), Unlink::File, self.tables);
         }
         for pkg in self.pkg_dirs.iter().rev() {
-            let _ = with_cstr(pkg.as_str(), self.tables, |c| {
-                let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-                Ok(())
-            });
+            remove_in_cleanup(pkg.as_str(), Unlink::Dir, self.tables);
         }
-        let _ = with_cstr(self.dir.as_str(), self.tables, |c| {
-            let _ = unlink_at(CWD, blaze_sys::Path::new(c), Unlink::Dir);
-            Ok(())
-        });
+        remove_in_cleanup(self.dir.as_str(), Unlink::Dir, self.tables);
     }
 }
 
@@ -1006,8 +1022,9 @@ impl<'a, 'h> BinServer<'a, 'h> {
         let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 128).map_err(|errno| {
             BinStubError::Socket { path: owned_text(sock_dir_guard.socket.as_str(), tables), errno }
         })?;
-        // Lock the socket node itself to owner read/write only (`0o600`) inside the `0o700` dir.
-        let _ = chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables);
+        // Lock the socket node itself to owner read/write only (`0o600`) inside the `0o700` dir:
+        // a refused chmod stops the suite, named, never serves on a wider socket.
+        chmod_path(sock_dir_guard.socket.as_str(), 0o600, tables)?;
 
         let mut store_hex = String::with_capacity_in(store.len().saturating_mul(2), alloc);
         blaze_hex::encode_append(store.as_bytes(), &mut store_hex);

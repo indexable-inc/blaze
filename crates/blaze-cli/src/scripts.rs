@@ -320,6 +320,23 @@ pub(crate) struct Scripts<'f> {
     setups_opened: u32,
 }
 
+/// Why scripts.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The shared setup's refusal (`ScriptSetupError`, which borrows the setup's inputs that end
+    /// here) is written into [`SetupError::Setting`]: words by design, handed to every `Script`
+    /// task, each of which fails with them.
+    SaidInSetup,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInSetup => "said-in-setup: the shared setup's refusal borrows inputs that end here; its words go into SetupError::Setting, with which every Script task fails",
+        }
+    }
+}
+
 /// Why the command's scripts could not be set up: every `Script` task fails with these
 /// words (a hole: a fact outside every key, asked again next command).
 #[derive(Debug)]
@@ -611,7 +628,11 @@ impl<'f> Scripts<'f> {
                 tool.0,
                 &mut features,
             )
-            .map_err(|error| SetupError::Setting(said(frame, format_args!("{error}"))))?
+            .map_err(|error| {
+                let words = said(frame, format_args!("{error}"));
+                bstd::error::ignored(error, Ignore::SaidInSetup);
+                SetupError::Setting(words)
+            })?
         };
         let blaze_world::script_setting::ScriptSetup { table, macro_table, spawn, native } = setup;
         // Held to the command's end; its jobserver is ended, its fifo removed, when `Scripts`

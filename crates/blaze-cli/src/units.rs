@@ -1235,6 +1235,22 @@ mod tests {
     use super::*;
     use crate::sweep::FromMeta;
 
+    /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        /// The layout's refusal is asserted by its words (`refused.contains("gone.toml")`): it is
+        /// formatted into the test's answer and ended.
+        AssertedByWords,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::AssertedByWords => "asserted-by-words: the test formats the layout's refusal into its answer and asserts the words",
+            }
+        }
+    }
+
     /// The owner's /Volumes/Projects/tmp/hello-world/Cargo.toml, as written.
     const HELLO: &str = "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nbstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-1112/crates/blaze-std\" }\n";
 
@@ -1443,7 +1459,11 @@ mod tests {
         }
         let erased = blaze_own::Erased::new(frame);
         let mut rows = Rows::new_in(frame);
-        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).map_err(|error| format!("{error:?}"))?;
+        let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).map_err(|error| {
+            let words = format!("{error:?}");
+            bstd::error::ignored(error, TestIgnore::AssertedByWords);
+            words
+        })?;
         let unit = blaze_manifest::rustflags::Unit { target_given: false, host_unit: true };
         let atoms = [("unix", None), ("target_vendor", Some("apple"))];
         let chosen = blaze_manifest::rustflags::choose(&laid.rustflags, blaze_manifest::rustflags::RustflagsEnv::default(), "aarch64-apple-darwin", &atoms, unit, blaze_own::testing::heap().alloc()).map_err(|error| error.to_string())?;

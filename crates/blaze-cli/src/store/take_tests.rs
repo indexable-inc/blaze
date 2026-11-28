@@ -38,12 +38,16 @@ use super::{FRESH_NS, How, SegmentWhy, TakeError, TakePlant, Taken, take_from};
 enum TestIgnore {
     /// A take a planted stop or failed sync may end either way, before the crash.
     CrashNext,
+    /// The error is the words of the oracle's finding: blaze-sim's `Broke::Oracle` holds text by
+    /// design (its shrunk case prints it), so the error is formatted into it and ended.
+    InOracleText,
 }
 
 impl bstd::error::Why for TestIgnore {
     fn id(self) -> &'static str {
         match self {
             TestIgnore::CrashNext => "crash-next: the take is stopped by the plant or a failed sync and the world crashes next; the oracle reads the store's root, not the take's answer",
+            TestIgnore::InOracleText => "in-oracle-text: the error is formatted into blaze-sim's Broke::Oracle, which holds text by design, and the case fails with it",
         }
     }
 }
@@ -133,7 +137,11 @@ pub(super) fn named_by_root(lent: &CommandLent, records: &Planted) -> Result<Opt
         return Ok(None);
     }
     let mut walked = std::vec::Vec::new_in(*lent.alloc());
-    published::walk_toolchain(lent, TOOLCHAIN, &mut walked).map_err(|why| Broke::Oracle(format!("the toolchain's root names what the store cannot give: {why}")))?;
+    published::walk_toolchain(lent, TOOLCHAIN, &mut walked).map_err(|why| {
+        let finding = format!("the toolchain's root names what the store cannot give: {why}");
+        bstd::error::ignored(why, TestIgnore::InOracleText);
+        Broke::Oracle(finding)
+    })?;
     for record in walked.iter() {
         let Some((_, want)) = records.public.iter().find(|(key, _)| *key == record.key) else {
             return Err(Broke::Oracle("the toolchain's root names a record the set does not hold".into()));
@@ -346,7 +354,11 @@ fn interrupted(tape: &Tape, root_each_segment: bool) -> Result<(), Broke> {
         Some(n) if n != N as usize => return Err(Broke::Oracle(format!("half a root: the toolchain's root names {n} of the set's {N} records"))),
         _ => {}
     }
-    let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| Broke::Oracle(format!("the next command did not finish the take: {why}")))?;
+    let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| {
+        let finding = format!("the next command did not finish the take: {why}");
+        bstd::error::ignored(why, TestIgnore::InOracleText);
+        Broke::Oracle(finding)
+    })?;
     if named_by_root(&lent, &world.records)? != Some(N as usize) {
         return Err(Broke::Oracle("after the next command the set is not whole".into()));
     }

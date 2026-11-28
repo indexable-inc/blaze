@@ -117,6 +117,9 @@ pub enum NamesError {
     Toolchain(String),
     /// The fetched sources could not be opened (their words).
     Sources(String),
+    /// The sources store's folder under the home could not be opened (fetch.rs `sources_dir`):
+    /// its error kept whole. Boxed in the process heap (`CliError` may hold a `NamesError`).
+    SourcesDir(blaze_own::Box<crate::CliError, blaze_own::Alloc<'static>>),
     /// The world could not be laid out (its words).
     World(String),
     /// The workspace's members were not matched to the lock this command (its finding is on
@@ -276,6 +279,7 @@ impl core::fmt::Display for NamesError {
             NamesError::Shelf(error) => write!(f, "{error}"),
             NamesError::Toolchain(words) => write!(f, "the pinned toolchain: {words}"),
             NamesError::Sources(words) => write!(f, "the fetched sources: {words}"),
+            NamesError::SourcesDir(error) => write!(f, "the fetched sources' folder (fetch.rs `sources_dir`): {}", &**error),
             NamesError::World(words) => write!(f, "the crates' inputs: {words}"),
             NamesError::NoMembers => f.write_str("the workspace's members were not matched to the lock this command: no member's directory is known"),
             NamesError::SharedDirectory { first, second, dir } => {
@@ -442,7 +446,7 @@ impl<'m> Folder<'m> {
     /// The sources store opened read only, with `checkout`'s context and any already-mapped
     /// source records from unit-graph discovery.
     fn of(checkout: &'static Reader, env: &FetchEnv<'_>, opened: &'static Opened, pre_mapped: &'m [(ContentId, &'static [u8])]) -> Result<Folder<'m>, NamesError> {
-        let sources = crate::fetch::sources_dir(checkout.cx, env).map_err(|error| NamesError::Sources(error.to_string()))?;
+        let sources = crate::fetch::sources_dir(checkout.cx, env).map_err(|error| NamesError::SourcesDir(blaze_own::Box::new_in(error, env.heap.alloc())))?;
         Ok(Folder { cx: checkout.cx, store: sources.read_only(), heap: env.heap.alloc(), opened, pre_mapped })
     }
 }

@@ -37,6 +37,26 @@ const DEFAULT_TODO_JSON: &str = ".blaze/ci/todo.json";
 const DEFAULT_REVIEW_JSON: &str = ".blaze/ci/github-review.json";
 const CI_FILE_FRAME: usize = 32 << 20;
 
+/// Why ci_command.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The test runner's error is written, in words, as a `test-runner-error` todo item and
+    /// counted as a test failure, so `blaze ci` fails and the todo file names it.
+    ShownAsTodo,
+    /// Writing to the command's output failed first: `blaze ci` stops with that error, and the
+    /// test runner's error found beside it has no output left to be shown on.
+    AfterOutputFailure,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::ShownAsTodo => "shown-as-todo: the test runner's error is the words of a test-runner-error todo item and counts as a test failure, so ci fails naming it",
+            Ignore::AfterOutputFailure => "after-output-failure: writing the command's output failed first and ci stops with that error; the test runner's error has no output left to be shown on",
+        }
+    }
+}
+
 /// Output presentation for `blaze ci`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum OutputStyle {
@@ -1027,9 +1047,18 @@ pub(crate) fn run(
                 let test_res = crate::engine_start::run_tests_status(
                     cx, standing, &packages, None, &launch, clock, rng, phases, &silent,
                 );
-                if github_mode {
-                    out.line(cx, "::endgroup::")?;
-                }
+                // The group is closed after `test_res` is taken apart, so a refused write never
+                // returns with the test result (and the error it may hold) still unhandled.
+                let endgroup = if github_mode { out.line(cx, "::endgroup::") } else { Ok(()) };
+                let test_res = match endgroup {
+                    Ok(()) => test_res,
+                    Err(write) => {
+                        if let Err(error) = test_res {
+                            bstd::error::ignored(error, Ignore::AfterOutputFailure);
+                        }
+                        return Err(CliError::from(write));
+                    }
+                };
                 match test_res {
                     Ok(ts) => {
                         summary.tests_ran = true;
@@ -1113,6 +1142,7 @@ pub(crate) fn run(
                         summary.tests_ran = true;
                         summary.test_failures = summary.test_failures.saturating_add(1);
                         let msg = format_in!(frame, "test runner error: {error}");
+                        bstd::error::ignored(error, Ignore::ShownAsTodo);
                         let item = TodoItem {
                             kind: ItemKind::TestFailure,
                             file: "",

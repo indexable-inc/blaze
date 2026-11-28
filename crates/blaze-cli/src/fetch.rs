@@ -1155,6 +1155,22 @@ mod net {
     /// resized ask past `most` at most twice.
     const STEPS_MOST: u64 = 4 * 120;
 
+    /// Why the fetch IO drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+    #[derive(Clone, Copy)]
+    enum Ignore {
+        /// A second tool error of one step: the step's caller returns the first
+        /// (`Scope::failed`), and the fetch stops with it.
+        AfterFirstToolError,
+    }
+
+    impl bstd::error::Why for Ignore {
+        fn id(self) -> &'static str {
+            match self {
+                Ignore::AfterFirstToolError => "after-first-tool-error: one fetch step met a second tool error; the step's caller returns the first and the fetch stops with it",
+            }
+        }
+    }
+
     /// Why HTTPS is not set up: each names what.
     #[derive(Clone, Debug)] // clone: an error's words, once a unit that needed them
     pub(super) enum Untrusted {
@@ -1385,6 +1401,17 @@ mod net {
         failed: Option<CliError>,
     }
 
+    impl Scope<'_, '_> {
+        /// Keeps `error` as the task's first tool error (`failed`), which the step's caller
+        /// returns after the step; a later one in the same step is ended by its reason.
+        fn keep_first(&mut self, error: CliError) {
+            match &self.failed {
+                None => self.failed = Some(error),
+                Some(_) => bstd::error::ignored(error, Ignore::AfterFirstToolError),
+            }
+        }
+    }
+
     impl FetchIo for Scope<'_, '_> {
         fn now(&self) -> u64 {
             self.io.clock.now().since_start().as_nanos() as u64
@@ -1404,7 +1431,7 @@ mod net {
                 Ok(true) => return true,
                 Ok(false) => {}
                 Err(error) => {
-                    self.failed.get_or_insert(error);
+                    self.keep_first(error);
                     return false;
                 }
             }
@@ -1421,14 +1448,22 @@ mod net {
                     false
                 }
                 Err(error) => {
-                    self.failed.get_or_insert(error);
+                    self.keep_first(error);
                     false
                 }
             }
         }
 
         fn put(&mut self, key: &ContentId, record: &[u8]) -> Result<(), StoreFailure> {
-            let path = record_path(key).map_err(|_| StoreFailure::Io)?;
+            // The machine's `StoreFailure` has no room for the cause: the tool's error is kept
+            // as the step's first (`failed`), which its caller returns, and the machine is told Io.
+            let path = match record_path(key) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.keep_first(error);
+                    return Err(StoreFailure::Io);
+                }
+            };
             match write_record(self.cx, self.root, &path, record) {
                 Ok(_) => Ok(()),
                 Err(error) if matches!(error.kind, FsKind::OverQuota(_)) => Err(StoreFailure::Full),

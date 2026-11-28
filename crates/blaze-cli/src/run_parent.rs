@@ -115,6 +115,23 @@ pub(crate) const HOW_NO_RECORD: &str = "unkeyed: no BodyCheck record, made and n
 pub(crate) const HOW_STALE: &str = "unkeyed: its BodyCheck record read a fact that moved, made and not put";
 pub(crate) const HOW_SPECIAL: &str = "special: the C entry shim or a thread-local routine";
 
+/// Why run_parent.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The names records could not be opened while only naming an item in a report (a fault, a
+    /// refusal): the report then shows the item's key, and the same failure stops the run where
+    /// the maker opens them (`maker`'s `self.names()?`).
+    NamingForReport,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::NamingForReport => "naming-for-report: the names records failed while only naming an item in a report, which shows its key instead; the maker's own open stops the run with the same failure",
+        }
+    }
+}
+
 
 /// Why `blaze run` could not start the program in a process of its own, or stopped serving it.
 /// Each names the thing.
@@ -1069,10 +1086,13 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
     /// files: [`Front::named`] asks the maker's program first).
     fn records_shown(&mut self, item: ItemKey) -> Option<blaze_ladder::front2::item_shown::ItemShown> {
         use blaze_ladder::front2::source::NamesSource;
-        // Harmless: this only names an item in a report (a fault, a refusal), which then shows
-        // its key; the names records' own failure stops the run where the maker opens them
-        // (`maker`'s `self.names()?`), never here.
-        let records = self.names().ok()?.records;
+        let records = match self.names() {
+            Ok(names) => names.records,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::NamingForReport);
+                return None;
+            }
+        };
         let lib = records.key_beginning(item.0.to_be_bytes())?;
         Some(blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib))
     }
@@ -1826,8 +1846,8 @@ fn ahead_of_step<'a>(row: usize, stepped: Stepped, scratch: &Scratch<'_>, alloc:
 
 /// Row `row` served once: gated and stepped now if it is waiting (under [`Codes::Serial`]; under
 /// `Pooled` the ready pass stepped it before, so a waiting row here is [`ParentError::NotReady`]),
-/// else taken from what its step ahead answered (`twice`: the refusal when it is neither, a row
-/// served already).
+/// else taken from what its step ahead answered (`twice`: makes the refusal when it is neither, a
+/// row served already; made only then, so no error is built on the ways that do not return it).
 #[expect(clippy::too_many_arguments, reason = "the resolver's parts, borrowed apart")]
 fn serve<'a, F: Front>(
     cx: &Cx,
@@ -1838,7 +1858,7 @@ fn serve<'a, F: Front>(
     codes: Codes,
     ahead: &mut AVec<'a, Ahead<'a>>,
     row: usize,
-    twice: ParentError,
+    twice: impl FnOnce() -> ParentError,
 ) -> Result<Served<'a>, ParentError> {
     if started.walk.how(row) == How::Waiting {
         if codes == Codes::Pooled {
@@ -1852,7 +1872,7 @@ fn serve<'a, F: Front>(
             Took::Begun => return Err(ParentError::NotReady { symbol: started.walk.symbol(row).0 }),
         });
     }
-    let Some(i) = ahead.iter().position(|one| one.row() == WalkRow(row)) else { return Err(twice) };
+    let Some(i) = ahead.iter().position(|one| one.row() == WalkRow(row)) else { return Err(twice()) };
     Ok(match ahead.swap_remove(i) {
         Ahead::Found { key, .. } => Served::Found(key),
         Ahead::Made { made, entry, .. } => Served::MadeAhead(made, entry),
@@ -2078,7 +2098,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         }
         // A row stepped ahead is served once, from what its step answered; any other row that is
         // not waiting was served already.
-        let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, row, ParentError::ResolvedTwice { symbol: symbol.0 })?;
+        let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, row, || ParentError::ResolvedTwice { symbol: symbol.0 })?;
         let entry = entry_of(&served, &**store, &started.scratch, symbol.0)?;
         let record = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: symbol.0, why })?;
         prepare_publication(&mut *front, started.start.head().personality, Some(started.walk.tabled(row)), symbol.0, record, values)?;
@@ -2112,7 +2132,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             let at = statics[next];
             next += 1;
             let static_ = started.walk.symbol(at).0;
-            let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, at, ParentError::StaticServed { symbol: static_ })?;
+            let served = serve(cx, front, started, &mut **store, &builder, codes, ahead, at, || ParentError::StaticServed { symbol: static_ })?;
             let entry = entry_of(&served, &**store, &started.scratch, static_)?;
             let datum = front.record_of(entry).map_err(|why| ParentError::Entry { symbol: static_, why })?;
             let filed = folder.file(datum)?;
@@ -2964,8 +2984,10 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let mut front = FromSource { view, at: Err(PositionGap::Unanswered), reads: 0 };
     let mut needs = Needs::new(alloc);
     let mut out = std::vec::Vec::new();
-    let error = needs.answer(Needed::Symbol(FUNCTION), &mut front, &mut out).expect_err("no resolver");
-    assert!(matches!(error, ParentError::Position { symbol, row, why: PositionGap::Unanswered } if symbol == FUNCTION.0 && row == line));
+    // Matched by variant, so the error is ended here (any other variant panics, shown).
+    let error = bstd::test::expect_err(needs.answer(Needed::Symbol(FUNCTION), &mut front, &mut out));
+    let ParentError::Position { symbol, row, why: PositionGap::Unanswered } = error else { panic!("no resolver: not the position refusal: {error:?}") };
+    assert!(symbol == FUNCTION.0 && row == line);
     assert!(out.is_empty() && needs.first().is_empty());
     std::println!("positions: (11, 7) then (14, 7); today's list replays (11, 7) with no lookup; another certificate's resolves (14, 7); missing source refused");
 }

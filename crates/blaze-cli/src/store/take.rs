@@ -826,11 +826,11 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
                     let at = index_at + idx * ENTRY;
                     let entry_at = u64::try_from(at).unwrap_or(u64::MAX);
                     let bad = |what| TakeError::Segment { object, why: SegmentWhy::Entry { what, at: entry_at } };
-                    let entry = segment.get(at..at + ENTRY).ok_or(bad("past the segment's end")).and_then(|b| Entry::decode(b).map_err(bad))?;
-                    let end = entry.at.checked_add(u64::from(entry.len)).filter(|end| entry.at >= u64::try_from(HEADER).unwrap_or(128) && *end <= described.index_at).ok_or(bad("its record is outside the payloads"))?;
+                    let entry = segment.get(at..at + ENTRY).ok_or_else(|| bad("past the segment's end")).and_then(|b| Entry::decode(b).map_err(bad))?;
+                    let end = entry.at.checked_add(u64::from(entry.len)).filter(|end| entry.at >= u64::try_from(HEADER).unwrap_or(128) && *end <= described.index_at).ok_or_else(|| bad("its record is outside the payloads"))?;
                     let start_u = usize::try_from(entry.at).map_err(|_| bad("offset overflow"))?;
                     let end_u = usize::try_from(end).map_err(|_| bad("end overflow"))?;
-                    let payload = segment.get(start_u..end_u).ok_or(bad("payload slice"))?;
+                    let payload = segment.get(start_u..end_u).ok_or_else(|| bad("payload slice"))?;
                     if plant.stop_after == Some(taken.records + taken.already) {
                         return Err(TakeError::Stopped);
                     }
