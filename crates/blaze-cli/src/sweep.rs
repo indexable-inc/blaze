@@ -268,34 +268,6 @@ impl<'a> FactFiles<'a> {
     }
 }
 
-/// Verifies every [`FACT_MOUNT`] leaf row in `leaves` against today's host shim image (under
-/// `exe_dir` when provided, else beside `current_exe`) and pinned userland facts. Returns `true`
-/// iff every `FACT_MOUNT` row matches its stored digest.
-pub(crate) fn verify_fact_leaves(leaves: &Leaves<'_>, exe_dir: Option<&str>, frame: &Frame) -> bool {
-    let erased = blaze_own::Erased::new(frame);
-    let mut fact_files = FactFiles {
-        setting: None,
-        exe_dir,
-        home: None,
-        home_path: None,
-        sdk_digest: None,
-        cached_sdk: None,
-        #[cfg(target_os = "linux")]
-        root_reader: None,
-    };
-    for i in 0..leaves.len() {
-        let row = leaves.row(i);
-        let path = leaves.path(i);
-        if row.kind == LeafKind::ScriptFile && path.starts_with(FACT_MOUNT) {
-            match fact_files.read(path, erased.handle()) {
-                Ok(id) if id == row.id => {}
-                _ => return false,
-            }
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 type TestFactInputs = (blaze_proc_macro::spawn_route::FactPins, Option<std::path::PathBuf>);
 #[cfg(test)]

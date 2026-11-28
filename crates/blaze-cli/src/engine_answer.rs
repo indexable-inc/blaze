@@ -4004,24 +4004,6 @@ pub(crate) fn push_reach_shards<'f, D: Driver, S: Sharing>(
     Ok(())
 }
 
-/// [`push_reach_shards`] directly through `PlainPlace` for the resident daemon's certified fast path.
-pub(crate) fn push_reach_shards_plain<'f, D: Driver>(
-    place: &crate::store::PlainPlace<'_, D>,
-    name: &str,
-    frame: &'f Frame,
-    out: &mut blaze_own::Vec<blaze_own::String<&'f Frame>, &'f Frame>,
-) {
-    let first = bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}.00");
-    if place.root(first.as_str()).ok().flatten().is_none() {
-        return;
-    }
-    out.push(first);
-    for shard in 1..REACH_SHARDS_MOST {
-        out.push(bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}.{shard:02x}"));
-    }
-    out.push(bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}.{REACH_DELTA_SUFFIX}"));
-}
-
 fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
     use crate::engine_answer_rows::PublishError;
     match error {
