@@ -161,7 +161,7 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
 
     /// The entry in live slot `index`.
     #[inline]
-    fn entry(&self, index: usize) -> &(K, V) {
+    fn slot_entry(&self, index: usize) -> &(K, V) {
         // SAFETY: the caller's index is a live slot (a probe's or a walk's since the last
         // change), whose entry is initialized.
         unsafe { &*self.slot_ptr(index) }
@@ -175,8 +175,21 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         }
         find(hash, live_tag(hash), self.groups as usize, |group| self.word(group), |at| {
             let index = at.index();
-            key.equivalent(&self.entry(index).0).then_some(index)
+            key.equivalent(&self.slot_entry(index).0).then_some(index)
         })
+    }
+
+    /// Puts the entry in the empty slot of `hash` that a probe found, with room for it.
+    #[inline]
+    fn put(&mut self, at: blaze_swiss::At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
+        debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
+        let index = at.index();
+        // SAFETY: slot `index` is in the block (a probe of this table with no change since)
+        // and EMPTY, holding no entry to overwrite.
+        unsafe { raw::fill(self.parts(), at, hash, entry) };
+        self.items += 1;
+        self.growth_left -= 1;
+        index
     }
 
     /// A walk of the live slots now.
@@ -327,19 +340,6 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         Ok(())
     }
 
-    /// Puts the entry in the empty slot of `hash` that a probe found, with room for it.
-    #[inline]
-    fn put(&mut self, at: blaze_swiss::At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
-        debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
-        let index = at.index();
-        // SAFETY: slot `index` is in the block (a probe of this table with no change since)
-        // and EMPTY, holding no entry to overwrite.
-        unsafe { raw::fill(self.parts(), at, hash, entry) };
-        self.items += 1;
-        self.growth_left -= 1;
-        index
-    }
-
     /// The slot `key` (of `hash`) is in, or else a slot made for it with room: one probe when
     /// there is room, a find and a growth first when there is not. A refused growth gives the
     /// key back.
@@ -347,7 +347,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         if self.growth_left > 0 {
             return Ok(find_or_vacant(hash, live_tag(hash), self.groups as usize, |group| self.word(group), |at| {
                 let index = at.index();
-                key.equivalent(&self.entry(index).0).then_some(index)
+                key.equivalent(&self.slot_entry(index).0).then_some(index)
             }));
         }
         if let Some(index) = self.find(hash, key) {
@@ -411,6 +411,36 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         }
     }
 
+    /// `key`'s entry, found or made room for in one probe: [`FrameEntry::Occupied`] when the map
+    /// holds `key`, else [`FrameEntry::Vacant`] with room for it already had, so nothing after
+    /// takes the arena (`map.entry(&arena, k).or_insert(v)`, `.and_modify(f).or_default()`). A
+    /// refused growth (only an absent key with no room left grows) gives the key back, the map
+    /// as it was.
+    pub fn try_entry<'m>(&'m mut self, arena: &Arena<'a>, key: K) -> Result<FrameEntry<'m, 'a, K, V, S>, Refused<K>> {
+        let hash = self.hash_of(&key);
+        // The planted bug of the entry control: a key the map holds taken as absent (the
+        // probe for it skipped), so it is put in a second slot.
+        #[cfg(test)]
+        if plant::on(plant::FrameMapPlant::EntryMissesHeld) && self.growth_left > 0 {
+            let at = vacant(hash, self.groups as usize, |group| self.word(group));
+            return Ok(FrameEntry::Vacant(VacantFrameEntry { map: self, at, hash, key }));
+        }
+        match self.slot_for(arena, hash, &key) {
+            Ok(Ok(index)) => Ok(FrameEntry::Occupied(OccupiedFrameEntry { map: self, index })),
+            Ok(Err(at)) => Ok(FrameEntry::Vacant(VacantFrameEntry { map: self, at, hash, key })),
+            Err(why) => Err(Refused { value: key, why }),
+        }
+    }
+
+    /// [`FrameMap::try_entry`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn entry<'m>(&'m mut self, arena: &Arena<'a>, key: K) -> FrameEntry<'m, 'a, K, V, S> {
+        match self.try_entry(arena, key) {
+            Ok(entry) => entry,
+            Err(refused) => arena.fail(refused.why),
+        }
+    }
+
     /// The live slot of `key`.
     #[inline]
     fn find_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<usize>
@@ -427,7 +457,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        self.find_key(key).map(|index| &self.entry(index).1)
+        self.find_key(key).map(|index| &self.slot_entry(index).1)
     }
 
     /// `key`'s value, to change.
@@ -448,7 +478,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         S: KeyHash<Q>,
     {
         self.find_key(key).map(|index| {
-            let (key, value) = self.entry(index);
+            let (key, value) = self.slot_entry(index);
             (key, value)
         })
     }
@@ -478,6 +508,187 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     {
         let index = self.find_key(key)?;
         Some(self.take(index))
+    }
+}
+
+/// A key's place in a [`FrameMap`] ([`FrameMap::entry`]): held, or not held with room for it
+/// already had, so no method here takes the arena. The map is borrowed for `'m`.
+pub enum FrameEntry<'m, 'a, K, V, S> {
+    Occupied(OccupiedFrameEntry<'m, 'a, K, V, S>),
+    Vacant(VacantFrameEntry<'m, 'a, K, V, S>),
+}
+
+/// A key the map holds: its live slot.
+pub struct OccupiedFrameEntry<'m, 'a, K, V, S> {
+    map: &'m mut FrameMap<'a, K, V, S>,
+    /// Live, found by the probe; the map unchanged since (it is borrowed here).
+    index: usize,
+}
+
+/// A key the map does not hold, and the empty slot the probe ended on, with room for it
+/// (`growth_left > 0`).
+pub struct VacantFrameEntry<'m, 'a, K, V, S> {
+    map: &'m mut FrameMap<'a, K, V, S>,
+    /// EMPTY, found by the probe of `hash`; the map unchanged since.
+    at: blaze_swiss::At<SLOTS>,
+    hash: u64,
+    key: K,
+}
+
+impl<'m, 'a, K, V, S> FrameEntry<'m, 'a, K, V, S> {
+    /// The key: the held one, or the one given.
+    #[inline]
+    pub fn key(&self) -> &K {
+        match self {
+            FrameEntry::Occupied(entry) => entry.key(),
+            FrameEntry::Vacant(entry) => entry.key(),
+        }
+    }
+
+    /// The held value, or `value` put in.
+    #[inline]
+    pub fn or_insert(self, value: V) -> &'m mut V {
+        match self {
+            FrameEntry::Occupied(entry) => entry.into_mut(),
+            FrameEntry::Vacant(entry) => entry.insert(value),
+        }
+    }
+
+    /// The held value, or `make()`'s put in (`make` runs only then).
+    #[inline]
+    pub fn or_insert_with(self, make: impl FnOnce() -> V) -> &'m mut V {
+        match self {
+            FrameEntry::Occupied(entry) => entry.into_mut(),
+            FrameEntry::Vacant(entry) => entry.insert(make()),
+        }
+    }
+
+    /// The held value, or `make(&key)`'s put in.
+    #[inline]
+    pub fn or_insert_with_key(self, make: impl FnOnce(&K) -> V) -> &'m mut V {
+        match self {
+            FrameEntry::Occupied(entry) => entry.into_mut(),
+            FrameEntry::Vacant(entry) => {
+                let value = make(&entry.key);
+                entry.insert(value)
+            }
+        }
+    }
+
+    /// The held value, or `V::default()` put in.
+    #[inline]
+    pub fn or_default(self) -> &'m mut V
+    where
+        V: Default,
+    {
+        self.or_insert_with(V::default)
+    }
+
+    /// `change` run on the held value; a vacant entry is left as it is.
+    #[inline]
+    pub fn and_modify(self, change: impl FnOnce(&mut V)) -> Self {
+        match self {
+            FrameEntry::Occupied(mut entry) => {
+                change(entry.get_mut());
+                FrameEntry::Occupied(entry)
+            }
+            vacant => vacant,
+        }
+    }
+
+    /// `value` as the key's value, held or not: the held entry's value replaced, or the entry
+    /// put in. The occupied entry it then is.
+    #[inline]
+    pub fn insert_entry(self, value: V) -> OccupiedFrameEntry<'m, 'a, K, V, S> {
+        match self {
+            FrameEntry::Occupied(mut entry) => {
+                entry.insert(value);
+                entry
+            }
+            FrameEntry::Vacant(entry) => entry.insert_entry(value),
+        }
+    }
+}
+
+impl<'m, 'a, K, V, S> OccupiedFrameEntry<'m, 'a, K, V, S> {
+    /// The held key.
+    #[inline]
+    pub fn key(&self) -> &K {
+        &self.map.slot_entry(self.index).0
+    }
+
+    #[inline]
+    pub fn get(&self) -> &V {
+        &self.map.slot_entry(self.index).1
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut V {
+        // SAFETY: `index` is live (the probe's, the map unchanged since), lent with `&mut self`.
+        unsafe { &mut (*self.map.slot_ptr(self.index)).1 }
+    }
+
+    /// The value, lent for as long as the map was.
+    #[inline]
+    pub fn into_mut(self) -> &'m mut V {
+        // SAFETY: as `get_mut`, for the map's borrow `'m`, which this entry gives up.
+        unsafe { &mut (*self.map.slot_ptr(self.index)).1 }
+    }
+
+    /// `value` in place of the held value, which it gives back.
+    #[inline]
+    pub fn insert(&mut self, value: V) -> V {
+        mem::replace(self.get_mut(), value)
+    }
+
+    /// Takes the entry out of the map, giving its value.
+    #[inline]
+    pub fn remove(self) -> V {
+        self.remove_entry().1
+    }
+
+    /// Takes the entry out of the map.
+    #[inline]
+    pub fn remove_entry(self) -> (K, V) {
+        self.map.take(self.index)
+    }
+}
+
+impl<'m, 'a, K, V, S> VacantFrameEntry<'m, 'a, K, V, S> {
+    /// The key given.
+    #[inline]
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// The key given back, nothing put in.
+    #[inline]
+    pub fn into_key(self) -> K {
+        self.key
+    }
+
+    /// Puts the key in with `value` (no probe again, no growth: the room was had), lending the
+    /// value for as long as the map was.
+    #[inline]
+    pub fn insert(self, value: V) -> &'m mut V {
+        self.insert_entry(value).into_mut()
+    }
+
+    /// Puts the key in with `value`; the occupied entry it is now.
+    #[inline]
+    pub fn insert_entry(self, value: V) -> OccupiedFrameEntry<'m, 'a, K, V, S> {
+        let VacantFrameEntry { map, at, hash, key } = self;
+        let index = map.put(at, hash, (key, value));
+        OccupiedFrameEntry { map, index }
+    }
+}
+
+impl<K: fmt::Debug, V: fmt::Debug, S> fmt::Debug for FrameEntry<'_, '_, K, V, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FrameEntry::Occupied(entry) => f.debug_tuple("Occupied").field(entry.key()).field(entry.get()).finish(),
+            FrameEntry::Vacant(entry) => f.debug_tuple("Vacant").field(entry.key()).finish(),
+        }
     }
 }
 
@@ -696,8 +907,9 @@ const _: () = {
     assert!(mem::size_of::<FrameSet<'static, u64>>() == 24);
 };
 
-/// The test-only plant of [`FrameMap`]'s oracle control (rule 53): a removal that always leaves
-/// its slot empty, so a probe stops short of an entry placed past a group that was full.
+/// The test-only plants of [`FrameMap`]'s oracle controls (rule 53): a removal that always
+/// leaves its slot empty, so a probe stops short of an entry placed past a group that was full;
+/// an entry that never finds a held key.
 #[cfg(test)]
 pub(crate) mod plant {
     use core::cell::Cell;
@@ -707,6 +919,9 @@ pub(crate) mod plant {
         Clean,
         /// `FrameMap::take` leaves `EMPTY` in a full group, where it must leave `DEAD`.
         RemoveLeavesEmpty,
+        /// `FrameMap::try_entry` skips the probe for a held key when there is room: a held key
+        /// comes back vacant and is put in a second slot.
+        EntryMissesHeld,
     }
 
     std::thread_local! {
@@ -738,7 +953,7 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{
-        FrameMap, FrameSet,
+        FrameEntry, FrameMap, FrameSet,
         plant::{self, FrameMapPlant},
     };
     use crate::{FixedState, raw_tests::Clustered};
@@ -837,6 +1052,91 @@ mod tests {
     fn the_oracle_catches_a_removal_that_leaves_a_full_group_empty() {
         let run = |tape: &Tape, p: FrameMapPlant| plant::with(p, || map_case::<Clustered>(tape));
         blaze_sim::control(cases(300), FrameMapPlant::Clean, FrameMapPlant::RemoveLeavesEmpty, "differs from the model", run);
+    }
+
+    /// The entry API against `BTreeMap`'s: `or_insert`, `or_insert_with`, `or_default`,
+    /// `and_modify`, an occupied entry's `insert` and `remove`, a vacant entry's `insert` and
+    /// `into_key`, and `key`, every key looked up after every step, over a counting arena.
+    fn entry_case(tape: &Tape) -> Result<(), Broke> {
+        let inline = Inline::<{ 1 << 16 }>::new();
+        let counted = Erased::new(CountingBump::new(&inline));
+        let arena = counted.arena();
+        let mut map: FrameMap<'_, u16, u32, Clustered> = FrameMap::default();
+        let mut model: BTreeMap<u16, u32> = BTreeMap::new();
+        let keys = 1 + tape.below(120, "keys") as u16;
+        for _ in 0..tape.index(150, "steps") {
+            let key = tape.below(u64::from(keys), "key") as u16;
+            let value = tape.below(1000, "value") as u32;
+            let (got, want) = match tape.below(8, "op") {
+                0 => (*map.entry(&arena, key).or_insert(value), *model.entry(key).or_insert(value)),
+                1 => (*map.entry(&arena, key).or_insert_with(|| value + 1), *model.entry(key).or_insert_with(|| value + 1)),
+                2 => (*map.entry(&arena, key).or_default(), *model.entry(key).or_default()),
+                3 => (
+                    *map.entry(&arena, key).and_modify(|held| *held += 7).or_insert(value),
+                    *model.entry(key).and_modify(|held| *held += 7).or_insert(value),
+                ),
+                4 => {
+                    let ours = match map.entry(&arena, key) {
+                        FrameEntry::Occupied(mut held) => held.insert(value),
+                        FrameEntry::Vacant(empty) => {
+                            if *empty.key() != key {
+                                return Err(Broke::Oracle(format!("a vacant entry's key {} for {key}", empty.key())));
+                            }
+                            *empty.insert(value) + 1_000_000
+                        }
+                    };
+                    let theirs = match model.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(mut held) => held.insert(value),
+                        std::collections::btree_map::Entry::Vacant(empty) => *empty.insert(value) + 1_000_000,
+                    };
+                    (ours, theirs)
+                }
+                5 => {
+                    let ours = match map.entry(&arena, key) {
+                        FrameEntry::Occupied(held) => held.remove(),
+                        FrameEntry::Vacant(empty) => u32::from(empty.into_key()) + 1_000_000,
+                    };
+                    let theirs = match model.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(held) => held.remove(),
+                        std::collections::btree_map::Entry::Vacant(empty) => u32::from(*empty.key()) + 1_000_000,
+                    };
+                    (ours, theirs)
+                }
+                6 => (u32::from(*map.entry(&arena, key).key()), u32::from(key)),
+                _ => {
+                    // Plain removals, so groups fill with dead slots and the probe must walk past
+                    // them.
+                    (map.remove(&key).unwrap_or(0), model.remove(&key).unwrap_or(0))
+                }
+            };
+            if got != want {
+                return Err(Broke::Oracle(format!("entry {key}: {got}, differs from the model's {want}")));
+            }
+            if map.len() != model.len() {
+                return Err(Broke::Oracle(format!("len {}: differs from the model's {}", map.len(), model.len())));
+            }
+            for probe in 0..keys {
+                if map.get(&probe) != model.get(&probe) {
+                    return Err(Broke::Oracle(format!("get {probe}: differs from the model")));
+                }
+            }
+        }
+        drop(map);
+        counted.inner().assert_never_freed();
+        Ok(())
+    }
+
+    /// The refinement: the entry API matches `BTreeMap`'s on a hasher that crowds keys together.
+    #[test]
+    fn frame_map_entries_match_a_btree_map() {
+        blaze_sim::check(cases(300), entry_case);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_map_entries_match_a_btree_map`")]
+    fn the_oracle_catches_an_entry_that_misses_a_held_key() {
+        let run = |tape: &Tape, p: FrameMapPlant| plant::with(p, || entry_case(tape));
+        blaze_sim::control(cases(300), FrameMapPlant::Clean, FrameMapPlant::EntryMissesHeld, "differs from the model", run);
     }
 
     #[test]
