@@ -812,15 +812,10 @@ fn map_exchange_error(
         blaze_machine::DriveError::Machine(HttpExchangeError::Silent { waited }) => {
             HttpKind::Silent { waited }
         }
-        blaze_machine::DriveError::Machine(HttpExchangeError::Transport(_)) => {
+        blaze_machine::DriveError::Machine(HttpExchangeError::Transport(failed)) => {
             match handler.take_net_error() {
                 Some(net_err) => HttpKind::Net(net_err),
-                None => HttpKind::Net(crate::net::error(
-                    crate::net::NetOp::Recv,
-                    conn.peer(),
-                    // alloc: an error's message.
-                    NetKind::Driver(String::from("http exchange transport failed")),
-                )),
+                None => HttpKind::Net(crate::net::error(crate::net::NetOp::Recv, conn.peer(), NetKind::Transport(failed))),
             }
         }
         blaze_machine::DriveError::Machine(HttpExchangeError::Stopped(stopped))

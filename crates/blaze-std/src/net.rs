@@ -176,6 +176,9 @@ pub enum NetKind {
     Stopped(Stopped),
     /// The driver failed it, saying this.
     Driver(String),
+    /// An HTTP exchange's handler reported this transport failure with no driver error of its
+    /// own captured (requests.rs `drive_exchange_over_net`).
+    Transport(crate::requests::TransportError),
     /// The driver answered with a completion of another kind: a driver's bug.
     Answered(String),
 }
@@ -224,6 +227,9 @@ impl fmt::Display for NetError {
             ),
             NetKind::Stopped(stopped) => write!(f, "bstd::net {op:?} to {addr}: {stopped}"),
             NetKind::Driver(said) => write!(f, "bstd::net {op:?} to {addr}: {said}"),
+            NetKind::Transport(failed) => {
+                write!(f, "bstd::net {op:?} to {addr}: the http exchange's transport: {failed} (no driver error captured)")
+            }
             NetKind::Answered(done) => {
                 write!(f, "bstd::net {op:?} to {addr}: the driver answered {done} (a driver's bug)")
             }
