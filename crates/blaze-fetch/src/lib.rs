@@ -56,7 +56,7 @@ pub mod unpack;
 mod tests;
 
 pub use crate::{
-    digest::{Algo, Blake3, Digest, DigestRefused, Hashed, Hashing},
+    digest::{Algo, Blake3, Digest, DigestRefused, Hashed, Hashing, WeakAlgo},
     drive::{FetchIo, Reserved, Woke},
     fetch::{Effect, Failed, Limits, Machine, Method, NetFailure, Outcome, Reply, StoreFailure, Why},
     pack::{Codec, File, FileBytes, FileEntry, Mode, PackRefused, PackView},
