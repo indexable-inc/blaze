@@ -201,7 +201,7 @@ pub fn link<W: Width, T: Embed>(l: &mut Linker<T>) -> wasmtime::Result<()> {
          out: W::Ptr| {
             call::<W, T, _>(&mut c, "path_readlink", |mem, sys| {
                 let target = sys.readlink(fd, mem.get(path.into(), len.into())?)?;
-                answered(target, |target| mem.put_link(&target, (buf.into(), buf_len.into()), out.into()))
+                answered(target, |target| mem.put_link(target,(buf.into(), buf_len.into()), out.into()))
             })
         },
     )?;
