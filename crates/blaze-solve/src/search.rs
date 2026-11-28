@@ -402,21 +402,22 @@ mod tests {
         inputs.push_provisional(mk(a, 2, PathKind::ForcedAmbiguity));
         inputs.push_provisional(mk(a, 3, PathKind::Inductive));
 
-        let chain = |inp: &Inputs<'_>, id: u32| -> std::vec::Vec<(u32, PathKind)> {
-            let mut out = std::vec::Vec::new();
+        // At most the four pushed above: a fixed-capacity scratch, no allocation.
+        let chain = |inp: &Inputs<'_>, id: u32| -> blaze_own::FixedVec<(u32, PathKind), 4> {
+            let mut out = blaze_own::FixedVec::new();
             let mut at = inp.prov_head(id);
             while at != NONE {
                 let p = inp.prov[at as usize];
                 assert_eq!(p.input, id);
-                out.push((p.highest, p.path));
+                out.push((p.highest, p.path)).expect("at most the four provisional entries pushed");
                 at = inp.prov_next(at);
             }
             out
         };
 
-        assert_eq!(chain(&inputs, a), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity), (3, PathKind::Inductive)]);
-        assert_eq!(chain(&inputs, b), [(3, PathKind::Unknown)]);
-        assert_eq!(chain(&inputs, c), []);
+        assert_eq!(chain(&inputs, a).as_slice(), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity), (3, PathKind::Inductive)]);
+        assert_eq!(chain(&inputs, b).as_slice(), [(3, PathKind::Unknown)]);
+        assert_eq!(chain(&inputs, c).as_slice(), []);
 
         // No-op drop above max highest.
         inputs.drop_provisional(4);
@@ -424,8 +425,8 @@ mod tests {
 
         // Drop highest >= 3: b disappears, a keeps (1, 2) in FIFO order.
         inputs.drop_provisional(3);
-        assert_eq!(chain(&inputs, a), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity)]);
-        assert_eq!(chain(&inputs, b), []);
+        assert_eq!(chain(&inputs, a).as_slice(), [(1, PathKind::Coinductive), (2, PathKind::ForcedAmbiguity)]);
+        assert_eq!(chain(&inputs, b).as_slice(), []);
 
         // Clear unlinks everything cleanly.
         inputs.clear_provisional();
