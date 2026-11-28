@@ -59,6 +59,55 @@ fn type_id_is_the_one_hash_in_a_constant() {
     std::println!("type_id::<u8>() = {u8_:#034x}, type_id::<(u8, u32)>() = {pair:#034x}");
 }
 
+/// A `TypeId` made by ONE evaluation and reflected on by ANOTHER: bstd's
+/// `const { assert!(is_flat::<T>()) }` (chan.rs `bounded`) reads `Q::ASK`, an associated
+/// constant whose value holds `TypeId::of::<dyn Address>()`, and asks `type_id_vtable` of it.
+/// `TID_U32` and `F1` are such constants (a type's id, a field's id); `U32_SIZE` and `F1_OFF`
+/// read them in evaluations of their own. The record of `TID_U32` names the id its bytes hold
+/// (`ConstRecord::type_ids`); `SIGNED`, which made an id but holds none, names none.
+///
+/// Controls: `FORGED` asks of bits no type made (a transmuted integer) and is still refused by
+/// name. With the learning loop taken out of machine.rs `decode` (or `type_ids_named`
+/// answering empty), `U32_SIZE` and `F1_OFF` are refused as `FORGED` is: the refusal
+/// blaze-std's `bstd::sync::chan::bounded` met (test-17 log, "a `TypeId` whose type was not
+/// produced in this constant evaluation").
+#[test]
+fn a_type_id_made_by_one_evaluation_is_reflected_on_in_another() {
+    let mut w = world();
+    w.strukt("Tid", &[("lo", "u64"), ("hi", "u64")]);
+    w.strukt("Pair", &[("a", "u64"), ("b", "u32")]);
+    w.enum_("OptUsize", None, &[("None", &[], None), ("Some", &["usize"], None)]);
+    let tid = w.ty("Tid");
+    let usize_ = w.ty("usize");
+    let bool_ = w.ty("bool");
+    let opt_usize = w.ty("OptUsize");
+    w.intrinsic("type_id", 1, &[], tid, Intrinsic::TypeId);
+    w.intrinsic("type_id_size_of", 0, &[tid], opt_usize, Intrinsic::TypeIdSizeOf);
+    w.intrinsic("type_id_is_signed", 0, &[tid], bool_, Intrinsic::TypeIdIsSigned);
+    w.intrinsic("type_id_field_representing_type", 0, &[tid, usize_, usize_], tid, Intrinsic::TypeIdFieldRepresentingType);
+    w.intrinsic("field_representing_type_offset", 0, &[tid], usize_, Intrinsic::FieldRepresentingTypeOffset);
+    w.konst("TID_U32", "Tid", "type_id::<u32>()");
+    w.konst("F1", "Tid", "type_id_field_representing_type(type_id::<Pair>(), 0, 1)");
+    w.konst("SIGNED", "bool", "type_id_is_signed(type_id::<i32>())");
+    w.konst("U32_SIZE", "usize", "match type_id_size_of(TID_U32) { OptUsize::Some(n) => n, OptUsize::None => 0 }");
+    w.konst("F1_OFF", "usize", "field_representing_type_offset(F1)");
+    w.konst("FORGED", "usize", "match type_id_size_of(transmute::<u128, Tid>(0x1234)) { OptUsize::Some(n) => n, OptUsize::None => 0 }");
+    w.build();
+    let [_, u32_bits, _] = expected();
+
+    let held = w.eval("TID_U32").expect("evaluates");
+    assert_eq!(held.type_ids.len(), 1, "the one id its bytes hold");
+    assert_eq!(held.type_ids[0].bits, u32_bits);
+    assert!(matches!(held.type_ids[0].target, crate::TypeIdTarget::Ty(_)));
+    let none = w.eval("SIGNED").expect("evaluates");
+    assert!(none.type_ids.is_empty(), "an id made but not held is not named");
+
+    assert_eq!(eval_int(&mut w, "U32_SIZE"), Ok(4), "the id read from `TID_U32`'s record");
+    assert_eq!(eval_int(&mut w, "F1_OFF"), Ok(8), "a field's id read from `F1`'s record");
+    let forged = super::refusal(&mut w, "FORGED");
+    assert!(forged.contains("neither made in this constant evaluation nor named by a record it read"), "{forged}");
+}
+
 /// Compile-time reflection intrinsics (`core::mem::type_info` + `field_representing_type_*`) and
 /// `write_bytes` in constants.
 #[test]

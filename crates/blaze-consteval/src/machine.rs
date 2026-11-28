@@ -25,7 +25,7 @@ use crate::arith::{int_bits, smax, smin, umax};
 use crate::error::{At, ConstError, Op as Arith, PanicPart, Refusal};
 use crate::layout::{self, IntRepr, Layout, LayoutCx};
 use crate::mem::{AllocId, Memory, Origin, PTR, Pointer, Scalar};
-use crate::record::{ConstFn, ConstRecord, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey};
+use crate::record::{ConstFn, ConstRecord, ConstTypeId, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey, TypeIdTarget, frt_hash};
 use crate::soft::Format;
 use crate::{ConstWorld, Intrinsic, Limits};
 
@@ -580,14 +580,6 @@ enum Flow {
 
 const _: () = assert!(core::mem::size_of::<Flow>() <= 8);
 
-/// What a `TypeId` produced during this constant evaluation identifies, for `#[rustc_comptime]`
-/// reflection intrinsics (`core::mem::type_info`).
-#[derive(Clone, Copy, Debug)]
-enum TypeIdTarget {
-    Ty(PTy),
-    Field { base: PTy, variant: u32, field: u32 },
-}
-
 /// The machine's working vectors, kept in [`Codes`] between evaluations of its unit and
 /// borrowed in place (`&mut Work`): each evaluation empties them and keeps their room, so
 /// after the first few nothing grows and nothing moves by value.
@@ -605,7 +597,9 @@ pub(crate) struct Work<K: Allocator + Copy> {
     strs: Vec<(u64, AllocId), K>,
     /// Cached `type_name::<T>()` allocations by ground `PTy`: `(ty, alloc, len)`.
     type_names: Vec<(PTy, AllocId, u64), K>,
-    /// Map of 128-bit `TypeId` values produced in this evaluation back to their ground type or field.
+    /// Map of 128-bit `TypeId` values back to their ground type or field: each made in this
+    /// evaluation (`record_type_id`, `type_id_field_representing_type`) or learned from a record
+    /// it decoded ([`ConstRecord::type_ids`], `decode`).
     type_ids: Vec<(u128, TypeIdTarget), K>,
     reads: Vec<ContentId, K>,
     entered: Vec<u32, K>,
@@ -724,7 +718,32 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         reads.extend_from_slice(&self.work.reads);
         let fns = self.fns_named(&data)?;
         let vtables = self.vtables_named(&data)?;
-        Ok(ConstRecord { key, data, reads, fns, vtables })
+        let type_ids = self.type_ids_named(&data);
+        Ok(ConstRecord { key, data, reads, fns, vtables, type_ids })
+    }
+
+    /// The `TypeId`s `data`'s bytes hold ([`ConstTypeId`]), sorted by bits, each once: every
+    /// id this evaluation made or learned whose 16 little-endian bytes (`write_type_id`'s
+    /// layout) appear at any offset of an allocation. A `TypeId` is plain bytes, not a
+    /// relocation, so the bytes are searched: an id found by a chance match of other bytes is
+    /// still the true id of its type (the bits are the type's hash), so naming it is never
+    /// wrong, only one row more.
+    fn type_ids_named(&self, data: &DataRecord<Alloc<'a>>) -> Vec<ConstTypeId, Alloc<'a>> {
+        let mut named: Vec<ConstTypeId, Alloc<'a>> = Vec::new_in(self.alloc);
+        if self.work.type_ids.is_empty() {
+            return named;
+        }
+        for a in data.allocs.iter() {
+            for window in a.bytes.windows(16) {
+                let Ok(arr) = <[u8; 16]>::try_from(window) else { continue };
+                let bits = u128::from_le_bytes(arr);
+                let Some(&(_, target)) = self.work.type_ids.iter().find(|&&(k, _)| k == bits) else { continue };
+                if let Err(at) = named.binary_search_by_key(&bits, |t| t.bits) {
+                    named.insert_shift(at, ConstTypeId { bits, target });
+                }
+            }
+        }
+        named
     }
 
     /// The instance of each fn word of `data` ([`ConstFn`]), sorted by key, each once: every
@@ -1743,6 +1762,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// `Consts::unit`, run.rs `eval_consts`).
     fn decode<A: core::alloc::Allocator>(&mut self, record: &ConstRecord<A>, root: Option<AllocId>) -> R<'a, AllocId> {
         let rec = &record.data;
+        // The `TypeId`s its bytes hold, learned: a reflection intrinsic asked of one resolves it
+        // here as if this evaluation had made it (the bits are the type's, in every evaluation).
+        for t in record.type_ids.iter() {
+            if !self.work.type_ids.iter().any(|&(k, _)| k == t.bits) {
+                self.work.type_ids.push((t.bits, t.target));
+            }
+        }
         let mut ids: Vec<AllocId, Alloc<'a>> = Vec::new_in(self.alloc);
         for (i, a) in rec.allocs.iter().enumerate() {
             let id = match (i, root) {
@@ -2719,7 +2745,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         match self.work.type_ids.iter().find(|&&(k, _)| k == bits).map(|&(_, v)| v) {
             Some(TypeIdTarget::Ty(ty)) => Ok(ty),
             Some(TypeIdTarget::Field { .. }) => Err(malformed("expected a type's `TypeId`, found a `FieldRepresentingType`")),
-            None => Err(unsupported("a `TypeId` whose type was not produced in this constant evaluation")),
+            None => Err(unsupported("a `TypeId` neither made in this constant evaluation nor named by a record it read (bits made from no type: a transmuted integer)")),
         }
     }
 
@@ -2727,7 +2753,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         match self.work.type_ids.iter().find(|&&(k, _)| k == bits).map(|&(_, v)| v) {
             Some(TypeIdTarget::Field { base, variant, field }) => Ok((base, variant, field)),
             Some(TypeIdTarget::Ty(_)) => Err(malformed("expected a `FieldRepresentingType` `TypeId`, found a type")),
-            None => Err(unsupported("a `FieldRepresentingType` `TypeId` not produced in this constant evaluation")),
+            None => Err(unsupported("a `FieldRepresentingType` `TypeId` neither made in this constant evaluation nor named by a record it read")),
         }
     }
 
@@ -3200,24 +3226,6 @@ pub(crate) fn value_of_planted<'a, W: ConstWorld, L: Layout, A: Allocator + Copy
         Err(Stop::Need(n)) => Ok(Answer::Need(n)),
         Err(Stop::Refused(refusal)) => Err(ConstError { constant: item, at, refusal }),
     }
-}
-
-/// Deterministic 128-bit identifier for a `FieldRepresentingType` `(base_type_id, variant, field)`
-/// during constant evaluation (`type_id_field_representing_type`).
-fn frt_hash(base: u128, variant: u32, field: u32) -> u128 {
-    let mix = |mut z: u64| -> u64 {
-        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = base.to_le_bytes();
-    let lo_in = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-    let hi_in = u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15]);
-    let vf = (u64::from(variant) << 32) | u64::from(field);
-    let lo = mix(lo_in ^ vf ^ 0x6672_745f_6c6f_3031);
-    let hi = mix(hi_in ^ lo ^ vf.rotate_left(17) ^ 0x6672_745f_6869_3032);
-    u128::from(lo) | (u128::from(hi) << 64)
 }
 
 /// `eval_discriminant` with a planted bug.
