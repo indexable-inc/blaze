@@ -431,14 +431,15 @@ impl<'a> ReadLog<'a> {
     /// The build's read list: each question named for good (its arguments interned in
     /// `ground` and named by `encode_instance`), sorted by its bytes, each once. A question
     /// asked twice with two answers is refused, as is a log that stopped.
-    pub fn seal<'a>(&self, ground: &mut PortableTys<'_>, scratch: Alloc<'a>) -> Result<ReadList<'a>, ReadsError> {
+    /// `'s` is the list's allocator's, apart from the log's own `'a`.
+    pub fn seal<'s>(&self, ground: &mut PortableTys<'_>, scratch: Alloc<'s>) -> Result<ReadList<'s>, ReadsError> {
         if let Some(error) = self.stopped.get() {
             return Err(error);
         }
         let buf = self.buf.borrow();
-        let mut bytes: AVec<'a, u8> = blaze_own::Vec::new_in(scratch);
-        let mut rows: AVec<'a, (u32, u32, ContentId, ReadKind, ItemKey)> = blaze_own::Vec::with_capacity_in(buf.asked.len(), scratch);
-        let mut name: AVec<'a, u8> = blaze_own::Vec::new_in(scratch);
+        let mut bytes: AVec<'s, u8> = blaze_own::Vec::new_in(scratch);
+        let mut rows: AVec<'s, (u32, u32, ContentId, ReadKind, ItemKey)> = blaze_own::Vec::with_capacity_in(buf.asked.len(), scratch);
+        let mut name: AVec<'s, u8> = blaze_own::Vec::new_in(scratch);
         for a in buf.asked.iter() {
             let start = a.args_start as usize;
             let end = start + a.args_len as usize;
@@ -457,7 +458,7 @@ impl<'a> ReadLog<'a> {
             let by = &bytes[y.0 as usize..y.0 as usize + y.1 as usize];
             bx.cmp(by)
         });
-        let mut out: AVec<'a, (u32, u32, ContentId)> = blaze_own::Vec::with_capacity_in(rows.len(), scratch);
+        let mut out: AVec<'s, (u32, u32, ContentId)> = blaze_own::Vec::with_capacity_in(rows.len(), scratch);
         for &(q_start, q_len, answer, kind, item) in rows.iter() {
             let q = &bytes[q_start as usize..q_start as usize + q_len as usize];
             match out.last() {
