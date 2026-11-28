@@ -453,7 +453,7 @@ pub extern "C" fn main() -> i32 {
 ///    aligned).
 #[test]
 fn promoted_mut_empty_array_and_const_deref_run() {
-    use blaze_ladder::run::{FrontChoice, run_with};
+    use blaze_ladder::run::run;
 
     const PROGRAM: &str = r#"#![feature(no_core, lang_items, rustc_attrs, auto_traits)]
 #![no_core]
@@ -537,7 +537,7 @@ pub extern "C" fn main() -> i32 {
     let heap = blaze_own::testing::heap();
     let files = [SourceFile { path: "src/main.rs", text: PROGRAM }];
     let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
-    let got = run_with(&files, "src/main.rs", None, FrontChoice::New(new), heap.shared())
+    let got = run(&files, "src/main.rs", None, new, heap.shared())
         .unwrap_or_else(|e| panic!("mut empty array + const deref JIT run failed: {e}"));
     assert_eq!(got, 42, "promoted `&mut []` and `&*TEST_DATA` must outlive stack frame and stay aligned");
 }
