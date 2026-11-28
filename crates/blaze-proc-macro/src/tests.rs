@@ -415,7 +415,7 @@ enum Plant {
 /// change, and every expansion is looked up again. The oracle: a record is found exactly
 /// when its one read is unchanged, and each run recorded exactly what it read.
 fn invalidation(setup: &Setup, tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let harness = |e: &dyn std::fmt::Debug| Broke::Harness(format!("{e:?}"));
+    let harness = |e: &dyn core::fmt::Debug| Broke::Harness(format!("{e:?}"));
     let root = folder("ws");
     let store = records_at(&folder("records"));
     let mut values = [0u8; 4];
@@ -612,7 +612,7 @@ fn small_lock(syn: u8, ident: u8, other: u8) -> String {
 /// oracle: the keys are equal exactly when `m`'s closure is (the same syn, the same
 /// `unicode-ident`); a change outside it (`other`) keeps the key.
 fn closure_keys(tape: &Tape, plant: ClosurePlant) -> Result<(), Broke> {
-    let harness = |e: &dyn std::fmt::Debug| Broke::Harness(format!("{e:?}"));
+    let harness = |e: &dyn core::fmt::Debug| Broke::Harness(format!("{e:?}"));
     let draw = |tape: &Tape| (tape.int_in(0u8..=1, "syn"), tape.int_in(0u8..=1, "ident"), tape.int_in(0u8..=1, "other"));
     let (first, second) = (draw(tape), draw(tape));
     let key = |(syn, ident, other): (u8, u8, u8)| -> Result<String, Broke> {

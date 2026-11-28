@@ -94,8 +94,8 @@ pub struct ScriptError {
     pub why: ScriptWhy,
 }
 
-impl std::fmt::Display for ScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let package = &self.package;
         match &self.why {
             ScriptWhy::Limit(limit, why) => write!(f, "the build script of {package} ran past its {limit:?} limit: {why}"),
@@ -113,7 +113,7 @@ impl std::fmt::Display for ScriptError {
     }
 }
 
-impl std::error::Error for ScriptError {}
+impl core::error::Error for ScriptError {}
 
 /// Why the runtime could not be made.
 #[derive(Debug)]
@@ -124,8 +124,8 @@ pub enum RuntimeError {
     Link(wasmtime::Error),
 }
 
-impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RuntimeError::Engine(error) => write!(f, "Wasmtime could not make the build-script engine: {error:#}"),
             RuntimeError::Link(error) => write!(f, "the build-script host's calls could not be linked: {error:#}"),
@@ -133,7 +133,7 @@ impl std::fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl core::error::Error for RuntimeError {}
 
 /// The engine and linker build scripts run in, and the store their compiled modules are kept in.
 pub struct ScriptRuntime {
@@ -378,7 +378,7 @@ fn imports<W: ScriptWidth>(l: &mut Linker<ScriptHost>) -> wasmtime::Result<()> {
 #[derive(Default)]
 struct Bytes(Vec<u8>);
 
-impl std::hash::Hasher for Bytes {
+impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
         let digest = blaze_sha256::digest(&self.0);
         let mut word = [0; 8];
@@ -516,7 +516,7 @@ impl ScriptRuntime {
             outputs.add_file(name, bytes, file_limits, alloc).map_err(|error| named(ScriptWhy::File { name: name.to_owned(), error }))?;
         }
         c_inputs(sandbox, &mut outputs, alloc);
-        let reads = std::mem::take(&mut host.sandbox.reads);
+        let reads = core::mem::take(&mut host.sandbox.reads);
         Ok(ScriptRun { outputs, base, reads, fuel, peak_memory: host.limiter.peak, spawns: host.sandbox.spawns })
     }
 }

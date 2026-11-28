@@ -80,8 +80,8 @@ pub enum AddWhy {
     Module(ModuleError),
 }
 
-impl std::fmt::Display for AddError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for AddError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match &self.why {
             AddWhy::Closure(e) => write!(f, "macro crate {} {}: its dependency closure: {e:?}", self.name, self.version),
             AddWhy::Module(e) => write!(f, "macro crate {} {}: {e}", self.name, self.version),
@@ -89,7 +89,7 @@ impl std::fmt::Display for AddError {
     }
 }
 
-impl std::error::Error for AddError {}
+impl core::error::Error for AddError {}
 
 /// The key a macro crate's definitions name it by: its module identity's key, hashed into the
 /// expander's crate key, so the same crate at the same identity is one crate everywhere.
@@ -119,8 +119,8 @@ pub enum Finding {
     PatchBug(crate::comptime_patch::PatchBug),
 }
 
-impl std::fmt::Display for Finding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Finding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Finding::MissingModule { why, .. } => write!(f, "{why}"),
             Finding::Unloadable { krate, error } => write!(f, "the proc-macro module of {krate} does not load: {error}"),
@@ -430,7 +430,7 @@ impl<'r> ProcMacros<'r> {
 
     /// The findings so far, taken, with the compiled records the runtime refused.
     pub fn take_findings(&self) -> Vec<Finding> {
-        let mut findings = std::mem::take(&mut *self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut findings = core::mem::take(&mut *self.findings.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         findings.extend(self.runtime.take_findings().into_iter().map(Finding::Compiled));
         findings
     }

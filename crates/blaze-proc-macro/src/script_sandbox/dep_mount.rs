@@ -309,7 +309,7 @@ impl fmt::Display for NativeMountError {
     }
 }
 
-impl std::error::Error for NativeMountError {}
+impl core::error::Error for NativeMountError {}
 
 /// A `links` dependency's metadata the reading script cannot be given, by name.
 #[derive(Clone, Debug, PartialEq, Eq)]

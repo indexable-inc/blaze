@@ -6,7 +6,7 @@
 //! `Excluded` 1 and `Unbounded` 2, each a byte. [`protocol`](crate::protocol)'s tests hold
 //! these to the pinned bridge's sources.
 
-use std::ops::Bound;
+use core::ops::Bound;
 
 use blaze_format::cursor::{self, Put as _};
 
@@ -23,8 +23,8 @@ pub enum Malformed {
     NotUtf8,
 }
 
-impl std::fmt::Display for Malformed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Malformed::Short(what) => write!(f, "a request cut short in {what}, which the pinned bridge never sends"),
             Malformed::Tag(what, value) => write!(f, "{what} {value}, which the pinned bridge never sends"),
@@ -92,7 +92,7 @@ impl<'a> Reader<'a> {
         let len = self.usize()?;
         let len = usize::try_from(len).map_err(|_| short("a string"))?;
         let bytes = self.bytes.take(len).map_err(|_| short("a string"))?;
-        std::str::from_utf8(bytes)
+        core::str::from_utf8(bytes)
             .map_err(|_| Malformed::NotUtf8)
     }
 

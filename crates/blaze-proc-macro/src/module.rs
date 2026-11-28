@@ -66,8 +66,8 @@ pub enum ClosureError {
     Unpinned { name: String, version: String },
 }
 
-impl std::fmt::Display for ClosureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ClosureError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ClosureError::NotLocked { name, version } => write!(f, "the lock has no package {name} {version}"),
             ClosureError::Unpinned { name, version } => {

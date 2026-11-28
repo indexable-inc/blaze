@@ -65,8 +65,8 @@ pub enum ProbeStoreError {
     Twice(ProbeKey),
 }
 
-impl std::fmt::Display for ProbeStoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ProbeStoreError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ProbeStoreError::Files(error) => write!(f, "the probe records: {error}"),
             ProbeStoreError::Twice(key) => write!(f, "another answer is already held under probe {:02x?} (rule 21)", &key.0.0[..8]),

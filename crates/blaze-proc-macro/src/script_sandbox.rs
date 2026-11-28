@@ -111,8 +111,8 @@ pub enum FetchedTreeError {
     SubmoduleUnlinked { path: String },
 }
 
-impl std::fmt::Display for FetchedTreeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for FetchedTreeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::RepoDir { dir } => write!(f, "{}", RepoDirError { dir: dir.as_str() }),
             Self::Decode { path, why } => write!(f, "`{path}` of the fetched record does not decode: {why:?}"),
@@ -125,7 +125,7 @@ impl std::fmt::Display for FetchedTreeError {
     }
 }
 
-impl std::error::Error for FetchedTreeError {}
+impl core::error::Error for FetchedTreeError {}
 
 /// A submodule's record, opened by its commit ([`blaze_fetch::PackView::open_source`] of
 /// `SourceId::Git { commit }`, which checked it is that commit's), at its full path in the
@@ -233,8 +233,8 @@ pub enum RootUnresolved {
     Io { path: PathBuf, error: std::io::Error },
 }
 
-impl std::fmt::Display for RootUnresolved {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RootUnresolved {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Relative(path) => write!(f, "the served tree's root `{}` is relative: a root is resolved from an absolute path only (script_sandbox.rs `RealRoot::resolve`)", path.display()),
             Self::Io { path, error } => write!(f, "cannot resolve the served tree's root `{}`: {error}", path.display()),
@@ -336,8 +336,8 @@ enum TreeFault {
     Io { path: PathBuf, op: &'static str, error: std::io::Error },
 }
 
-impl std::fmt::Display for TreeFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for TreeFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Outside(path) => write!(f, "`{}` is a link out of the served tree", path.display()),
             Self::Special(path) => write!(f, "`{}` in the served tree is neither a regular file nor a directory", path.display()),
@@ -728,8 +728,8 @@ pub enum Malformed {
     NoProgram,
 }
 
-impl std::fmt::Display for Malformed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Malformed::EndsAt(at) => write!(f, "it ends at byte {at}"),
             Malformed::NotUtf8(what) => write!(f, "{what} is not UTF-8"),
@@ -739,8 +739,8 @@ impl std::fmt::Display for Malformed {
     }
 }
 
-impl std::fmt::Display for SpawnRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for SpawnRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             SpawnRefusal::CannotAnswerYet { key, args, snippet, target } => {
                 let first = snippet.lines().next().unwrap_or("");
@@ -1112,7 +1112,7 @@ impl ScriptSandbox {
 
     /// Where `path` (from `/`, as wasi-libc passes it to the root's descriptor) is.
     fn place(&mut self, path: &[u8]) -> Result<Place, Stop> {
-        let Ok(text) = std::str::from_utf8(path) else {
+        let Ok(text) = core::str::from_utf8(path) else {
             return Err(self.refuse(Refusal::Path(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path)))));
         };
         let Some(parts) = parts(text) else {

@@ -11,7 +11,7 @@
 //! Prints "native fact shim: sw_vers -productVersion answered 27.0.1 from the pins, read
 //! listed; without pins exit 127, refused by name".
 
-use std::time::Duration;
+use core::time::Duration;
 
 use blaze_build_script::{
     Env,

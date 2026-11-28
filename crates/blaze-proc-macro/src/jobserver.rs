@@ -82,7 +82,7 @@ impl core::fmt::Display for JobserverError {
     }
 }
 
-impl std::error::Error for JobserverError {}
+impl core::error::Error for JobserverError {}
 
 struct State {
     /// The command's descriptor: read and write, non-blocking. `None` once ended.

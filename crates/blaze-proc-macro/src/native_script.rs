@@ -155,8 +155,8 @@ pub enum NativeScriptError {
     NotAFile { folder: std::string::String, name: std::string::String, kind: bstd::fs::EntryKind },
 }
 
-impl std::fmt::Display for NativeScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NativeScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeScriptError::Refused { program, fault: Fault::Stopped(stop) } => write!(
                 f,
@@ -203,7 +203,7 @@ impl std::fmt::Display for NativeScriptError {
     }
 }
 
-impl std::error::Error for NativeScriptError {}
+impl core::error::Error for NativeScriptError {}
 
 /// The name of `signal` on this host, for a killed script's message.
 fn signal_name(signal: i32) -> &'static str {

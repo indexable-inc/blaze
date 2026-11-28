@@ -161,8 +161,8 @@ pub enum RuntimeError {
     Wasm(crate::module::ModuleError),
 }
 
-impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RuntimeError::Engine(why) => write!(f, "Wasmtime could not make its engine: {why}"),
             RuntimeError::Linker(why) => write!(f, "the host's calls could not be linked: {why}"),
@@ -178,7 +178,7 @@ impl std::fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl core::error::Error for RuntimeError {}
 
 /// How long a worker waits for another worker of its runtime to load a module: about a
 /// hundred times the longest compile measured (a 1.6 MB module in about two seconds).
@@ -257,8 +257,8 @@ pub struct CompiledFinding {
     pub why: Refused,
 }
 
-impl std::fmt::Display for CompiledFinding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CompiledFinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let record = self.record.display();
         let module = &self.module;
         match &self.why {
@@ -319,7 +319,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Bytes(Vec<u8>);
 
-impl std::hash::Hasher for Bytes {
+impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
         let digest = blaze_sha256::digest(&self.0);
         let mut word = [0; 8];
@@ -448,7 +448,7 @@ impl Runtime {
 
     /// The compiled records refused so far, taken.
     pub fn take_findings(&self) -> Vec<CompiledFinding> {
-        std::mem::take(&mut *lock(&self.findings))
+        core::mem::take(&mut *lock(&self.findings))
     }
 
     /// `module` compiled for this host, loaded once per runtime: from its compiled record, or
@@ -830,7 +830,7 @@ fn imports<W: HostWidth>(l: &mut Linker<Host>) -> wasmtime::Result<()> {
     l.func_wrap(shim, "env_var", |mut c: Caller<'_, Host>, name: W::Ptr, len: W::Ptr, into: W::Ptr, capacity: W::Ptr| {
         with(&mut c, |mem, host| {
             let name = blaze_wasi::bytes(mem, name.into(), len.into())?;
-            let Ok(name) = std::str::from_utf8(name) else {
+            let Ok(name) = core::str::from_utf8(name) else {
                 return Err(Stop(format!("read the variable {:?}, whose name is not UTF-8", String::from_utf8_lossy(name))));
             };
             let name = name.to_owned();
@@ -986,8 +986,8 @@ impl CallError {
     }
 }
 
-impl std::fmt::Display for CallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for CallError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             // The sandbox's own refusal (rule 9): its words name the path as the macro named it.
             CallError::Limit { limit: ProcLimit::Paths, why } => write!(f, "was refused a path by its sandbox: {why}"),
@@ -1009,13 +1009,13 @@ pub struct ExpandError {
     pub error: CallError,
 }
 
-impl std::fmt::Display for ExpandError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ExpandError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "the proc macro `{}` of {} {}", self.name, self.krate, self.error)
     }
 }
 
-impl std::error::Error for ExpandError {}
+impl core::error::Error for ExpandError {}
 
 /// What one call gave, with what it spent.
 pub struct Ran<'a> {
@@ -1085,7 +1085,7 @@ impl Runtime {
         };
         mark.lap(Part::Outcome);
         // What it read: the sandbox's reads and the variables and paths it tracked.
-        for tracked in std::mem::take(&mut host.server.tracked) {
+        for tracked in core::mem::take(&mut host.server.tracked) {
             match tracked {
                 Tracked::Env(name) => {
                     if let Err(refused) = host.sandbox.var(&name) {

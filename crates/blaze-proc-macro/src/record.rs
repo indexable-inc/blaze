@@ -972,7 +972,7 @@ impl<'b> Cursor<'b> {
 
     fn str(&mut self, what: &'static str) -> Result<&'b str, Corrupt> {
         let len = self.u32(what)? as usize;
-        std::str::from_utf8(self.take(len, what)?).map_err(|_| Corrupt(what))
+        core::str::from_utf8(self.take(len, what)?).map_err(|_| Corrupt(what))
     }
 
     fn origin(&mut self) -> Result<TokenOrigin, Corrupt> {
@@ -1064,8 +1064,8 @@ pub enum RecordError {
     NoRoom { base: ContentId, bytes: usize },
 }
 
-impl std::fmt::Display for RecordError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RecordError::Corrupt { base, what } => write!(f, "the expansion record of base {base:x}: {what}"),
             RecordError::Unkeepable { base, read } => {
@@ -1087,7 +1087,7 @@ impl std::fmt::Display for RecordError {
     }
 }
 
-impl std::error::Error for RecordError {}
+impl core::error::Error for RecordError {}
 
 #[path = "table.rs"]
 pub mod table;

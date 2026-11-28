@@ -3816,7 +3816,7 @@ mod tests {
             }
 
             let k0_buf = rec0.stamp.record_key_hex();
-            let k0_str = std::str::from_utf8(&k0_buf).unwrap();
+            let k0_str = core::str::from_utf8(&k0_buf).unwrap();
             let k0 = bstd::path::Path::new(k0_str).map_err(|_| "k0")?;
 
             // Bit-flip -> EBADMSG (catches SkipChecksum).

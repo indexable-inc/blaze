@@ -71,8 +71,8 @@ pub enum NativeFactsError {
     Receipt { path: std::string::String, subject: std::string::String },
 }
 
-impl std::fmt::Display for NativeFactsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NativeFactsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeFactsError::NoShim { path, why } => {
                 write!(f, "{path}: no fact shim ({why}); a native build script's probes are answered only by it (D112, brief N7): build and install `{SHIM_NAME}` beside `blaze`")
@@ -85,7 +85,7 @@ impl std::fmt::Display for NativeFactsError {
     }
 }
 
-impl std::error::Error for NativeFactsError {}
+impl core::error::Error for NativeFactsError {}
 
 fn files(path: &str) -> impl FnOnce(std::io::Error) -> NativeFactsError + '_ {
     move |e| NativeFactsError::Files { path: path.to_owned(), why: e.to_string() }

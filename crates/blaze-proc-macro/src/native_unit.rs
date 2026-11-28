@@ -172,8 +172,8 @@ pub enum NativeUnitError {
     DepLinks { package: String, why: LayError },
 }
 
-impl std::fmt::Display for NativeUnitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NativeUnitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NativeUnitError::NoNativeSetting { package, because } => write!(
                 f,
@@ -206,7 +206,7 @@ impl std::fmt::Display for NativeUnitError {
     }
 }
 
-impl std::error::Error for NativeUnitError {}
+impl core::error::Error for NativeUnitError {}
 
 fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

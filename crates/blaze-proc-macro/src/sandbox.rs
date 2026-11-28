@@ -105,8 +105,8 @@ pub enum Files {
     Member { workspace: PathBuf, root: crate::script_sandbox::ScriptRoot },
 }
 
-impl std::fmt::Debug for Files {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Files {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Files::Folder(dir) => write!(f, "Folder({})", dir.display()),
             Files::Listed(files) => write!(f, "Listed({} files)", files.len()),
@@ -432,7 +432,7 @@ impl Sandbox {
     /// `path`, relative to the root `/`, as a path from the package's folder: `..` and `.`
     /// taken out; one outside [`PACKAGE`] is refused, naming it.
     fn resolve(&mut self, path: &[u8]) -> Result<String, Stop> {
-        let Ok(text) = std::str::from_utf8(path) else {
+        let Ok(text) = core::str::from_utf8(path) else {
             return Err(self.refuse(format!("named the path {:?}, which is not UTF-8", String::from_utf8_lossy(path))));
         };
         let mut parts: Vec<&str> = Vec::new();
