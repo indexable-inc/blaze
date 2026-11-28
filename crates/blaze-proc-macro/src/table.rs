@@ -602,7 +602,7 @@ impl Verdicts {
 /// (over `old`, the atoms of the table they were found in) are mapped onto the new table's
 /// atoms, which are sorted by content: the bytes do not depend on which rows were found and
 /// which were run, or in what order.
-fn file_of(krate: &ContentId, old: Option<&Atoms<'_>>, rows: &mut Vec<(&[u8], &[u8], Answer<'_>)>) -> Result<Vec<u8>, RecordError> {
+fn file_of(krate: &ContentId, old: Option<&Atoms<'_>>, rows: &mut Vec<(&[u8], &[u8], Answer<'_>)>, alloc: Alloc<'_>) -> Result<Vec<u8>, RecordError> {
     let mut lists: Vec<&[u8]> = rows.iter().map(|row| row.1).collect();
     lists.sort_unstable();
     lists.dedup();
@@ -610,9 +610,10 @@ fn file_of(krate: &ContentId, old: Option<&Atoms<'_>>, rows: &mut Vec<(&[u8], &[
     let too_large = |what: &'static str, count: usize| RecordError::TooLarge { krate: *krate, what, count };
     let word = |what: &'static str, count: usize| u32::try_from(count).map_err(|_| too_large(what, count));
     let (row_count, list_count) = (word("rows", rows.len())?, word("read lists", lists.len())?);
-    // DEBT: `Global` and a fixed seed named here: `keep`'s callers (other lanes' drivers) pass
-    // no allocator and no seed. No byte written depends on the seed: the atoms are sorted.
-    let mut builder = AtomsBuilder::new_in(Alloc::global(), 0);
+    // DEBT: a fixed seed named here: `keep`'s callers (other lanes' drivers) pass no seed. No
+    // byte written depends on the seed: the atoms are sorted. The interner's scratch is the
+    // caller's (`CrateResults`' allocator).
+    let mut builder = AtomsBuilder::new_in(alloc, 0);
     let mut remap: Vec<u32> = vec![u32::MAX; old.map_or(0, Atoms::len)];
     let (mut ids, mut made): (Vec<u32>, Vec<u8>) = (Vec::new(), Vec::new());
     let mut parts: Vec<Part<'_>> = Vec::with_capacity(rows.len());
@@ -909,7 +910,7 @@ impl CrateResults {
         for row in &pending.rows {
             rows.push((&row.key.0, row.list.as_slice(), Answer::Loose(row.answer.as_slice())));
         }
-        file_of(&self.krate, Some(&self.table.atoms()), &mut rows).map(Some)
+        file_of(&self.krate, Some(&self.table.atoms()), &mut rows, self.alloc.local()).map(Some)
     }
 
     /// Writes the crate's table when this command ran calls it did not hold: whole, under a
