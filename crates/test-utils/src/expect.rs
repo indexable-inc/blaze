@@ -13,12 +13,14 @@
 //! [`format_patch`], [`Patchwork`]), so `tests` checks the round trip from a text to a literal
 //! and back; only [`Expect::assert_eq`] and [`ExpectFile::assert_eq`] touch the disk.
 
-use std::{
-    fmt, fs,
+use core::{
+    fmt,
     ops::Range,
-    panic,
-    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+};
+use std::{
+    fs, panic,
+    path::{Path, PathBuf},
 };
 
 use blaze_core::lock::Lock;
@@ -394,13 +396,13 @@ impl Patchwork {
 #[cfg(test)]
 thread_local! {
     /// The planted bug of the round-trip control: one `#` fewer than a raw literal needs.
-    pub(crate) static TOO_FEW_HASHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static TOO_FEW_HASHES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// The `#` a raw literal of `patch` needs past the most that follow a `"` in it.
 fn hashes_past(most: usize) -> usize {
     #[cfg(test)]
-    if TOO_FEW_HASHES.with(std::cell::Cell::get) {
+    if TOO_FEW_HASHES.with(core::cell::Cell::get) {
         return most;
     }
     most + 1
@@ -427,7 +429,7 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
     let mut buf = String::new();
     if let StrLitKind::Raw(n) = kind {
         buf.push_str("[r");
-        buf.extend(std::iter::repeat_n('#', n));
+        buf.extend(core::iter::repeat_n('#', n));
     }
     buf.push('"');
     if is_multiline {
@@ -450,7 +452,7 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
     }
     buf.push('"');
     if let StrLitKind::Raw(n) = kind {
-        buf.extend(std::iter::repeat_n('#', n));
+        buf.extend(core::iter::repeat_n('#', n));
         buf.push(']');
     }
     buf
@@ -476,7 +478,7 @@ pub fn trim_indent(mut text: &str) -> String {
 /// The lines of `text`, each with its `\n`.
 fn lines_with_ends(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
-    std::iter::from_fn(move || {
+    core::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
