@@ -83,7 +83,7 @@ impl Corpus {
             if path.is_dir() {
                 collect_dir(path, &mut sources)?;
             } else {
-                let lang = ast_merge_langs::detect(path)
+                let lang = ast_merge_langs::detect(path_text(path)?)
                     .ok_or_else(|| SourceError::UnknownLanguage { path: path.clone() })?;
                 sources.push((path.clone(), lang));
             }
@@ -133,11 +133,17 @@ fn collect_dir(path: &Path, sources: &mut Vec<(PathBuf, Lang)>) -> Result<(), Er
     let mut files = Vec::new_in(Global);
     crate::walk::files(path, &mut files)?;
     for file in files {
-        if let Some(lang) = ast_merge_langs::detect(&file) {
+        if let Some(lang) = ast_merge_langs::detect(path_text(&file)?) {
             sources.push((file, lang));
         }
     }
     Ok(())
+}
+
+/// `path`'s text, which picks its grammar; a path that is not UTF-8 is refused by name, not
+/// skipped.
+fn path_text(path: &Path) -> Result<&str, Error> {
+    Ok(path.to_str().ok_or_else(|| SourceError::PathNotUtf8 { path: path.to_path_buf() })?)
 }
 
 fn load_file(

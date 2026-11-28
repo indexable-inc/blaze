@@ -18,6 +18,10 @@ pub enum SourceError {
 
     UnknownLanguage { path: PathBuf },
 
+    /// A source path whose text is not UTF-8: the grammar is picked from the path's text
+    /// (`ast_merge_langs::detect` takes a `&str`).
+    PathNotUtf8 { path: PathBuf },
+
     Language { path: PathBuf, source: tree_sitter::LanguageError },
 
     ParseFile { path: PathBuf },
@@ -50,6 +54,9 @@ impl fmt::Display for SourceError {
             Self::Walk { path, .. } => write!(f, "walk {}", path.display()),
             Self::UnknownLanguage { path } => {
                 write!(f, "no tree-sitter grammar for {}", path.display())
+            }
+            Self::PathNotUtf8 { path } => {
+                write!(f, "{} is not UTF-8, so no grammar can be picked from its name", path.display())
             }
             Self::Language { path, .. } => {
                 write!(f, "grammar rejected by tree-sitter for {}", path.display())
@@ -95,6 +102,7 @@ impl core::error::Error for SourceError {
             Self::Language { source, .. } => Some(source),
             Self::Query { source, .. } => Some(source),
             Self::UnknownLanguage { .. }
+            | Self::PathNotUtf8 { .. }
             | Self::ParseFile { .. }
             | Self::UnknownLangName { .. }
             | Self::PredicateUnsupported { .. }
