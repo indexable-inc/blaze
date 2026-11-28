@@ -146,6 +146,22 @@ pub(super) fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32))
     });
 }
 
+/// Hands `f` every value the instruction `inst` reads in its own operand positions and NOT the
+/// block arguments its targets pass (those are the target block's parameters' business). For
+/// a scan that by design asks only about operands: a data-dependence edge between two
+/// instructions of one block, an operand's type or width, a liveness mark that reaches a block
+/// argument through its parameter (as [`dead`] does). A scan that asks "is this value used
+/// anywhere / outside this loop / after this point" wants [`for_each_use`]: the name says which
+/// question a scan asks, so no reader has to notice a missing `match` arm. Outside this file
+/// no pass matches [`Item::Value`] from [`each`] by hand.
+pub(super) fn for_each_operand_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
+    each(view, inst, |item| {
+        if let Item::Value(v) = item {
+            f(v);
+        }
+    });
+}
+
 /// `len` copies of `item` in `alloc`.
 pub(super) fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
     Vec::from_elem_in(item, len, *alloc)
@@ -975,11 +991,9 @@ fn dead_inner<A: Allocator + Copy>(
             // A `jump` now: it reads only its target's arguments, live by their parameters.
             continue;
         }
-        each(&view, at, |item| {
-            if let Item::Value(used) = item {
-                mark(&mut live, &mut work, &mut live_count, used);
-            }
-        });
+        // Operands only, by design: a target's argument is live through its parameter (above),
+        // so an unused parameter's arguments stay dead and go with it.
+        for_each_operand_use(&view, at, |used| mark(&mut live, &mut work, &mut live_count, used));
     }
     let blocks = view.blocks();
     let mut merge_next = filled(blocks, NONE, &alloc);
