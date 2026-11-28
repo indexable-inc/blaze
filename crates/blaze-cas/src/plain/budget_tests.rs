@@ -1086,9 +1086,12 @@ fn retired_files_unlink_first_before_copy_and_plant_is_caught() {
 struct FateSeen {
     /// Groups with a live head and a dead member, or a live member and a dead head.
     split: u32,
-    /// Records a live head's own record names that no live root keeps (the CLI's "the stored
-    /// answer's page is not in the store").
+    /// Records a live head's own record names that no live root keeps.
     dangling: u32,
+    /// Records a live head's own record names that a read no longer finds: dangling and swept
+    /// (the CLI's "the stored answer's page is not in the store", run_ids.rs `workspace_of`'s
+    /// "a row whose record the store does not hold").
+    unreadable: u32,
     /// Groups evicted whole.
     evicted_whole: u32,
     /// Roots evicted.
@@ -1142,14 +1145,29 @@ fn fate_oracle(store: &Plain<&Frame>, now_ns: u64, groups: u32, seen: &mut FateS
             seen.evicted_whole += 1;
         }
         if head_live {
-            let Some(head_key) = store.root_named(head) else { continue };
-            let Some(got) = store.get(&head_key) else {
+            // The root's record is its key list ([`Plain::root_for`]); its one key is the head
+            // record, whose payload names the member's record by content (reach does not follow
+            // it: as an answer's pointer names its pages, kept by the `.reach*` roots alone).
+            let first_key = |record: &Key| store.get(record).and_then(|got| got.bytes.get(..32).and_then(|it| <[u8; 32]>::try_from(it).ok())).map(|raw| Key(ContentId(raw)));
+            let Some(list) = store.root_named(head) else { continue };
+            let Some(head_record) = first_key(&list) else {
                 seen.dangling += 1;
+                seen.unreadable += 1;
                 continue;
             };
-            let named = got.bytes.get(..32).and_then(|it| <[u8; 32]>::try_from(it).ok()).map(|raw| Key(ContentId(raw)));
-            if named.is_none_or(|it| !kept(&it) || store.get(&it).is_none()) {
-                seen.dangling += 1;
+            match first_key(&head_record) {
+                None => {
+                    seen.dangling += 1;
+                    seen.unreadable += 1;
+                }
+                Some(named) => {
+                    if !kept(&named) {
+                        seen.dangling += 1;
+                    }
+                    if store.get(&named).is_none() {
+                        seen.unreadable += 1;
+                    }
+                }
             }
         }
     }
@@ -1210,6 +1228,14 @@ fn run_fate_lru(plant: Plant, case: FateCase, root: &Frame) -> FateSeen {
     assert!(gc.over_budget(), "the scenario must be over budget: {} bytes", gc.bytes());
     let (_, evicted) = compact_until_clean(&mut sim, &mut gc, 32);
     seen.evicted_roots = evicted;
+    drop(gc);
+    // The sweep: past every lease and the grace, a later cleanup drops what no live root
+    // keeps, so a read through a live head that dangles fails (as `workspace_of`'s did).
+    sim.advance(Duration::from_nanos(LEASE_NS + GRACE_NS) + MINUTE);
+    let mut sweeper = open_whole(&mut sim, 32, 1, CAP, false, plant, root);
+    let (_, evicted_later) = compact_until_clean(&mut sim, &mut sweeper, 32);
+    seen.evicted_roots += evicted_later;
+    drop(sweeper);
     let check = open_whole(&mut sim, 31, 1, CAP, false, Plant::None, root);
     fate_oracle(&check, sim.wall_ns(), GROUPS, &mut seen);
     verify_surviving_roots(&check, sim.wall_ns(), &model, root);
@@ -1270,13 +1296,14 @@ fn an_evicted_group_goes_whole_and_its_head_never_dangles() {
         // One whole group goes: g1 (the oldest by its newest member) when g0 was saved again,
         // else g0 (the oldest).
         let lru = run_fate_lru(Plant::None, case, &root);
-        assert_eq!((lru.split, lru.dangling), (0, 0), "{case:?}: no group split, no live head naming a record no root keeps: {lru:?}");
+        assert_eq!((lru.split, lru.dangling, lru.unreadable), (0, 0, 0), "{case:?}: no group split, no live head naming a record no root keeps or a read misses: {lru:?}");
         assert_eq!((lru.evicted_whole, lru.evicted_roots), (1, 2), "{case:?}: one group evicted whole: {lru:?}");
 
         // Control: each root alone. Eviction takes g0's member (the oldest root, or the
         // name tie's first) and stops under the low watermark with g0's head kept.
         let control = run_fate_lru(Plant::FateSplit, case, &root);
         assert_eq!((control.split, control.dangling), (1, 1), "{case:?}: control FateSplit must split g0 and leave its head naming a record no root keeps: {control:?}");
+        assert_eq!(control.unreadable, 1, "{case:?}: control FateSplit: after the sweep a read through g0's live head must miss its member's record: {control:?}");
         assert_eq!((control.evicted_whole, control.evicted_roots), (0, 1), "{case:?}: control FateSplit evicts g0's member alone: {control:?}");
     }
 
