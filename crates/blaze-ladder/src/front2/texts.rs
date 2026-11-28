@@ -5,12 +5,15 @@
 //!
 //! The user's crate root is the caller's file as written (D104: nothing is appended; its
 //! `fn main` is `std::main`'s input), so every position the caller's file has is the same in it.
+//!
+//! The table is made once and never grows: its rows and its index are slices in the command's
+//! frame (the `Front2`'s), so it names no allocator of its own.
 
-use std::alloc::Global;
 use std::vec::Vec;
 
 use blaze_file_items::Outline;
-use blaze_hash::HashMap;
+use blaze_id::ItemKey as LibKey;
+use blaze_mem::Frame;
 use blaze_scope::resolve::{At, Names};
 
 use crate::refusal::SourceFile;
@@ -42,10 +45,21 @@ impl core::fmt::Display for TextsError {
     }
 }
 
-/// Every text, by index; and the index of each `(crate, At)`.
+/// A `(crate, At)` as an ordered key of the index: a file by its index, an expansion by its
+/// call's key (`At` itself has no order).
+type AtKey = (usize, Option<LibKey>, u32);
+
+fn at_key(krate: usize, at: At) -> AtKey {
+    match at {
+        At::File(i) => (krate, None, i),
+        At::Expansion(call) => (krate, Some(call), 0),
+    }
+}
+
+/// Every text, by index; and the index of each `(crate, At)`, sorted by [`AtKey`].
 pub struct Texts<'n> {
-    pub rows: Vec<Row<'n>, Global>,
-    by_at: HashMap<(usize, At), u32, Global>,
+    pub rows: &'n [Row<'n>],
+    by_at: &'n [(AtKey, u32)],
 }
 
 /// A path with its leading `/` and `./` taken off, as the caller and the library each write
@@ -60,15 +74,16 @@ impl<'n> Texts<'n> {
     /// outline, which no crate record holds (the file's own `FileItems` record does): filling
     /// this on demand over records is owed with that record's reader.
     pub fn empty() -> Texts<'n> {
-        Texts { rows: Vec::new_in(Global), by_at: HashMap::new_in(Global) }
+        Texts { rows: &[], by_at: &[] }
     }
 
     /// The table: `user` (the program's files, as the caller gave them) first, then every other
-    /// file and expansion of every crate in crate order.
-    pub fn new(names: &'n Names<'n>, user: &[SourceFile<'_>]) -> Result<Texts<'n>, TextsError> {
-        let mut rows: Vec<Option<Row<'n>>, Global> = Vec::new_in(Global);
+    /// file and expansion of every crate in crate order. Its rows, its index and the scratch
+    /// that makes them are in `frame` (the command's).
+    pub fn new(names: &'n Names<'n>, user: &[SourceFile<'_>], frame: &'n Frame) -> Result<Texts<'n>, TextsError> {
+        let mut rows: Vec<Option<Row<'n>>, &'n Frame> = Vec::new_in(frame);
         rows.resize(user.len(), None);
-        let mut rest = Vec::new_in(Global);
+        let mut rest = Vec::new_in(frame);
         for (krate, c) in names.crates().iter().enumerate() {
             for (i, f) in c.files.iter().enumerate() {
                 let row = Row { krate, at: At::File(i as u32), shown: f.shown, text: f.text, outline: &f.outline };
@@ -79,37 +94,39 @@ impl<'n> Texts<'n> {
                 }
             }
             // Expansions in key order: the table is a function of the names, not of map order.
-            let mut calls: Vec<_, Global> = Vec::new_in(Global);
+            // The keys are a map's, so unique: the unstable sort gives the one order.
+            let mut calls: Vec<_, &'n Frame> = Vec::new_in(frame);
             calls.extend(c.expansions.iter().filter_map(|(k, e)| e.made.map(|m| (*k, m))));
-            calls.sort_by_key(|(k, _)| *k);
+            calls.sort_unstable_by_key(|(k, _)| *k);
             for (call, made) in calls {
                 rest.push(Row { krate, at: At::Expansion(call), shown: c.name, text: made.text, outline: &made.outline });
             }
         }
-        let mut out = Vec::with_capacity_in(rows.len() + rest.len(), Global);
+        let mut out = Vec::with_capacity_in(rows.len() + rest.len(), frame);
         for (i, r) in rows.into_iter().enumerate() {
             out.push(r.ok_or_else(|| TextsError::NotRead { path: user[i].path.into() })?);
         }
         out.extend(rest);
-        let mut by_at = HashMap::new_in(Global);
-        for (i, r) in out.iter().enumerate() {
-            by_at.insert((r.krate, r.at), i as u32);
-        }
-        Ok(Texts { rows: out, by_at })
+        let rows: &'n [Row<'n>] = frame.alloc_slice_copy(&out);
+        // Each `(crate, At)` is one text of the library, so the keys are unique.
+        let by_at = frame.alloc_slice_fill_with(rows.len(), |i| (at_key(rows[i].krate, rows[i].at), i as u32));
+        by_at.sort_unstable_by_key(|(k, _)| *k);
+        Ok(Texts { rows, by_at })
     }
 
     /// The row of `at` in `krate`.
     pub fn index(&self, krate: usize, at: At) -> Option<u32> {
-        self.by_at.get(&(krate, at)).copied()
+        let key = at_key(krate, at);
+        self.by_at.binary_search_by_key(&key, |(k, _)| *k).ok().map(|i| self.by_at[i].1)
     }
 
     pub fn row(&self, i: u32) -> &Row<'n> {
         &self.rows[i as usize]
     }
 
-    /// The rows as the refusal printer's files.
-    pub fn files(&self) -> Vec<SourceFile<'n>, Global> {
-        let mut out = Vec::with_capacity_in(self.rows.len(), Global);
+    /// The rows as the refusal printer's files, in `alloc`.
+    pub fn files<A: core::alloc::Allocator>(&self, alloc: A) -> Vec<SourceFile<'n>, A> {
+        let mut out = Vec::with_capacity_in(self.rows.len(), alloc);
         out.extend(self.rows.iter().map(|r| SourceFile { path: r.shown, text: r.text }));
         out
     }

@@ -204,8 +204,8 @@ impl<'n> Front2<'n> {
     /// impl the library keys is filed in the key map here, so a clash stops the program before
     /// any item is lowered. `frame` is the caller's, alive for the command.
     pub fn for_program(names: &'n Names<'n>, frame: &'n blaze_mem::Frame, user: &[SourceFile<'_>], linked: &linked::Linked<'_>) -> Result<Front2<'n>, FrontError> {
-        let texts = texts::Texts::new(names, user).map_err(FrontError::Texts)?;
-        let index = index::Index::new(names, linked).map_err(FrontError::Lang)?;
+        let texts = texts::Texts::new(names, user, frame).map_err(FrontError::Texts)?;
+        let index = index::Index::new(names, linked, frame).map_err(FrontError::Lang)?;
         let keys = keys::Keys::new();
         for (krate, c) in names.crates().iter().enumerate() {
             for (key, _, _) in names.items(krate) {
@@ -242,7 +242,8 @@ impl<'n> Front2<'n, &'n source::Records<'n>> {
     /// A crate with no record, a record that does not read and a question no record answers
     /// are in `records.errors()` (see [`source`]): read it after each body.
     pub fn from_records(records: &'n source::Records<'n>, frame: &'n blaze_mem::Frame, lang_crates: &[usize]) -> Result<Front2<'n, &'n source::Records<'n>>, FrontError> {
-        let index = index::Index::from_source(records, lang_crates).map_err(FrontError::Lang)?;
+        let alloc: blaze_own::Alloc<'n> = frame.alloc(blaze_own::Erased::new(frame)).handle();
+        let index = index::Index::from_source_in(records, lang_crates, alloc).map_err(FrontError::Lang)?;
         // The same crates' records (opened just above) say which may write incoherent impls:
         // one fact for the whole graph, so no inherent question opens every crate's record.
         records.name_lang_crates(lang_crates);
