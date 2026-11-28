@@ -1134,6 +1134,9 @@ pub struct AdtRow {
     /// checked by `blaze::capability_in_sans_io` (`blaze-typeck` `rules/capability.rs`). Answered
     /// as [`tc::TypeAttrs::SANS_IO`].
     pub sans_io: bool,
+    /// Its `#[blaze::linear]`, `#[blaze::must_handle]` and `#[blaze::holds]` marks, read by the
+    /// linearity check (borrow_linear.rs).
+    pub linear: LinearMarks,
 }
 
 /// Reads one `#[rustc_layout_scalar_valid_range_start(n)]` or `..._end(n)` (its path `path` as
@@ -1164,6 +1167,62 @@ pub(crate) fn valid_range_of(path: &str, args: &str, kind: tc::AdtKind, out: &mu
     }
     *slot = Some(value);
     Ok(())
+}
+
+/// Whether an attribute's path, as written, is `blaze::<name>` (spaces around `::` allowed).
+fn is_blaze_attr(path: &str, name: &str) -> bool {
+    path.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == name)
+}
+
+/// An ADT's linearity marks, read off its tool attributes once when its head is made and kept
+/// in the head record (`docs/v2/plan/design/linear.md` rules 1 and 7,
+/// `errors-must-be-handled.md`): what the linearity check (front2 borrow_linear.rs) reads of an
+/// ADT, never its spelling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinearMarks(u8);
+
+impl LinearMarks {
+    const LINEAR: u8 = 1;
+    const MUST_HANDLE: u8 = 1 << 1;
+    const HOLDS: u8 = 1 << 2;
+
+    /// The mark `path` (an attribute's path as written) adds, if any.
+    fn attribute(&mut self, path: &str) {
+        if is_blaze_attr(path, "linear") {
+            self.0 |= Self::LINEAR;
+        }
+        if is_blaze_attr(path, "must_handle") {
+            self.0 |= Self::MUST_HANDLE;
+        }
+        if is_blaze_attr(path, "holds") {
+            self.0 |= Self::HOLDS;
+        }
+    }
+
+    /// `#[blaze::linear]`: a value of it may not be dropped implicitly.
+    pub fn linear(self) -> bool {
+        self.0 & Self::LINEAR != 0
+    }
+
+    /// `#[blaze::must_handle]`: an error that is propagated, matched by variant or moved, never
+    /// dropped.
+    pub fn must_handle(self) -> bool {
+        self.0 & Self::MUST_HANDLE != 0
+    }
+
+    /// `#[blaze::holds]`: a value of it holds a value of each of its type arguments although
+    /// no field does (linear.md rule 7).
+    pub fn holds(self) -> bool {
+        self.0 & Self::HOLDS != 0
+    }
+
+    pub(super) fn byte(self) -> u8 {
+        self.0
+    }
+
+    pub(super) fn from_byte(byte: u8) -> Option<Self> {
+        (byte & !(Self::LINEAR | Self::MUST_HANDLE | Self::HOLDS) == 0).then_some(Self(byte))
+    }
 }
 
 /// Whether an attribute's path, as written, is `blaze::args` (spaces around `::` allowed).
@@ -1306,19 +1365,22 @@ fn legacy_positions<A: core::alloc::Allocator>(args: &str, r: Range, out: &mut b
 
 /// The `const` qualifier and the cfg-expanded attributes used when typing and binding calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FnQualifiers(u8);
+pub struct FnQualifiers(u16);
 
 impl FnQualifiers {
     // Bit zero is free in the function subset of TypeAttrs.
     pub const CONST: Self = Self(1);
     const ATTRS: u32 = tc::TypeAttrs::PROMOTABLE | tc::TypeAttrs::INTRINSIC | tc::TypeAttrs::TARGET_FEATURE;
-    const INTERNAL_SYMBOL: u8 = 1 << 1;
-    const RENAMED_INTERNAL: u8 = 1 << 3;
-    const WRITES_LIFETIMES: u8 = 1 << 6;
-    const DEPRECATED_SAFE_2024: u8 = 1 << 7;
+    const INTERNAL_SYMBOL: u16 = 1 << 1;
+    const RENAMED_INTERNAL: u16 = 1 << 3;
+    const WRITES_LIFETIMES: u16 = 1 << 6;
+    const DEPRECATED_SAFE_2024: u16 = 1 << 7;
+    /// `#[blaze::consumes]` (docs/v2/plan/design/linear.md): the fn ends the linear values it
+    /// takes by value, so its by-value parameters are not linear in its body.
+    const CONSUMES: u16 = 1 << 8;
 
     fn of_flags(flags: u32) -> Self {
-        Self(u8::from(flags & sig::CONST != 0))
+        Self(u16::from(flags & sig::CONST != 0))
     }
 
     /// Whether the declaration writes a lifetime (including `'_`). This is the borrow
@@ -1339,14 +1401,20 @@ impl FnQualifiers {
     fn attribute(&mut self, path: &str) {
         use super::fn_attrs::{COMPTIME, DEPRECATED_SAFE_2024, INTRINSIC, PROMOTABLE, TARGET_FEATURE};
         self.0 |= match path {
-            PROMOTABLE => tc::TypeAttrs::PROMOTABLE as u8,
-            INTRINSIC => tc::TypeAttrs::INTRINSIC as u8,
-            TARGET_FEATURE => tc::TypeAttrs::TARGET_FEATURE as u8,
+            PROMOTABLE => tc::TypeAttrs::PROMOTABLE as u16,
+            INTRINSIC => tc::TypeAttrs::INTRINSIC as u16,
+            TARGET_FEATURE => tc::TypeAttrs::TARGET_FEATURE as u16,
             COMPTIME => Self::CONST.0,
             DEPRECATED_SAFE_2024 => Self::DEPRECATED_SAFE_2024,
             super::internal_symbol::ATTR => Self::INTERNAL_SYMBOL,
+            _ if is_blaze_attr(path, "consumes") => Self::CONSUMES,
             _ => 0,
         };
+    }
+
+    /// Marked `#[blaze::consumes]`: its by-value parameters are not linear in its body.
+    pub fn consumes(self) -> bool {
+        self.0 & Self::CONSUMES != 0
     }
 
     fn of(v: &View<'_>) -> Result<Self, Why> {
@@ -1357,13 +1425,13 @@ impl FnQualifiers {
         Ok(qualifiers)
     }
 
-    pub(super) fn from_byte(byte: u8) -> Option<Self> {
-        let allowed = Self::CONST.0 | Self::ATTRS as u8 | Self::INTERNAL_SYMBOL | Self::RENAMED_INTERNAL | Self::WRITES_LIFETIMES | Self::DEPRECATED_SAFE_2024;
-        let valid_rename = byte & Self::RENAMED_INTERNAL == 0 || byte & Self::INTERNAL_SYMBOL != 0;
-        (byte & !allowed == 0 && valid_rename).then_some(Self(byte))
+    pub(super) fn from_bits(bits: u16) -> Option<Self> {
+        let allowed = Self::CONST.0 | Self::ATTRS as u16 | Self::INTERNAL_SYMBOL | Self::RENAMED_INTERNAL | Self::WRITES_LIFETIMES | Self::DEPRECATED_SAFE_2024 | Self::CONSUMES;
+        let valid_rename = bits & Self::RENAMED_INTERNAL == 0 || bits & Self::INTERNAL_SYMBOL != 0;
+        (bits & !allowed == 0 && valid_rename).then_some(Self(bits))
     }
 
-    pub(super) fn byte(self) -> u8 {
+    pub(super) fn bits(self) -> u16 {
         self.0
     }
 
@@ -6114,6 +6182,7 @@ impl<'n> Store<'n> {
         let mut args = false;
         let mut capability = false;
         let mut sans_io = false;
+        let mut linear = LinearMarks::default();
         let coherence = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?.marks;
         let attrs = v.list(head::ATTRS);
         for (i, &n) in v.rows(attrs)?.iter().enumerate() {
@@ -6136,6 +6205,7 @@ impl<'n> Store<'n> {
             args |= is_args_attr(path);
             capability |= is_capability_attr(path);
             sans_io |= is_sans_io_attr(path);
+            linear.attribute(path);
         }
         sans_io |= names.in_sans_io_scope(key, module);
         let discrs = discriminants(&b, &mut self.tys, &env, v, repr, &written)?;
@@ -6144,7 +6214,7 @@ impl<'n> Store<'n> {
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.tys.alloc());
         let auto_copy = is_auto_copy_pub_view(names, key, module, kind, v)?;
         self.auto_copy_pub.insert(ck, auto_copy);
-        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, sans_io, marks: coherence, lifetimes, field_regions });
+        self.adts.insert(ck, AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, sans_io, linear, marks: coherence, lifetimes, field_regions });
         self.adt_life_from_view(names, keys, key, module, v);
         Ok(())
     }
