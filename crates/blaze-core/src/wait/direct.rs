@@ -36,7 +36,7 @@ use std::{
 };
 
 use super::{
-    Clock, Deadline, Once, WaitError, Waited,
+    CallError, Clock, Deadline, Once, WaitError, Waited,
     linux::WAITING_MASK,
     parking::Futex,
     reaping::Children,
@@ -167,8 +167,8 @@ pub(crate) fn word_wake(word: &AtomicU32, all: bool) {
 impl<S: ChildCalls> Children for Direct<'_, S> {
     type Reaped = S::Reaped;
 
-    fn reap_now(&mut self, pid: i32) -> io::Result<Option<Self::Reaped>> {
-        self.0.reap_now(pid)
+    fn reap_now(&mut self, pid: i32) -> Result<Option<Self::Reaped>, CallError> {
+        self.0.reap_now(pid).map_err(CallError::Os)
     }
 
     fn exited<C: Clock>(

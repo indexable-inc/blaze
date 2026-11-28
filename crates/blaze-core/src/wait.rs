@@ -48,6 +48,76 @@ pub use self::{
     retry::{Clock, Deadline, Once, WaitError, Waited},
 };
 
+/// How one system call of a wait failed, as the sans-IO cores carry it across their
+/// capabilities ([`retry::Kernel::once`], [`reaping::Children::reap_now`]) without naming the
+/// OS's error type: the drivers here wrap the OS's own error, and a world's kernel (a
+/// theorem's) says its refusal by name.
+#[derive(Debug)]
+pub(crate) enum CallError {
+    /// The system call's own error, its kind and OS code kept.
+    Os(std::io::Error),
+    /// A call about `pid`, which is no child of this process or one reaped already (a world's
+    /// `ECHILD`, `crate::world::children`).
+    NoChild { pid: i32 },
+}
+
+impl core::fmt::Display for CallError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            CallError::Os(error) => write!(f, "{error}"),
+            CallError::NoChild { pid } => write!(f, "process {pid} is no child of this process, or was reaped already"),
+        }
+    }
+}
+
+impl WaitError {
+    /// The wait's system call failed with `error`.
+    pub fn io(what: &'static str, error: std::io::Error) -> WaitError {
+        WaitError::call(what, CallError::Os(error))
+    }
+
+    /// The system call's error, where the OS's error is what ended the wait.
+    pub fn io_error(&self) -> Option<&std::io::Error> {
+        match &self.why {
+            retry::Why::Io(CallError::Os(error)) => Some(error),
+            retry::Why::Io(CallError::NoChild { .. }) | retry::Why::Stuck { .. } | retry::Why::Ran { .. } => None,
+        }
+    }
+}
+
+impl core::error::Error for WaitError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match &self.why {
+            retry::Why::Io(CallError::Os(error)) => Some(error),
+            retry::Why::Io(CallError::NoChild { .. }) | retry::Why::Stuck { .. } | retry::Why::Ran { .. } => None,
+        }
+    }
+}
+
+/// The system call's own error where it failed, so its kind and OS code stay what they were;
+/// a stuck clock, a child the kernel said exited and then had running, or a world's refusal, as
+/// an error of its own kind with the wait's message.
+impl From<WaitError> for std::io::Error {
+    fn from(error: WaitError) -> std::io::Error {
+        match error.why {
+            retry::Why::Io(CallError::Os(error)) => error,
+            retry::Why::Io(CallError::NoChild { .. }) | retry::Why::Stuck { .. } | retry::Why::Ran { .. } => std::io::Error::other(error),
+        }
+    }
+}
+
+/// A clock and a closure that makes one system call are one [`retry::Kernel`] ([`until`]): the
+/// closure's OS error is the call's ([`CallError::Os`]).
+impl<T, C: Clock, F: FnMut(Option<Duration>) -> std::io::Result<Once<T>>> retry::Kernel<T> for (&C, F) {
+    fn once(&mut self, left: Option<Duration>) -> Result<Once<T>, CallError> {
+        (self.1)(left).map_err(CallError::Os)
+    }
+
+    fn now(&self) -> Duration {
+        self.0.now()
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[expect(
     unsafe_code,
