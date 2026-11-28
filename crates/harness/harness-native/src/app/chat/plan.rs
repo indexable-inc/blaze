@@ -284,6 +284,7 @@ mod tests {
         let ws = shot_plan("5h=0.08,week=0.79", 1_000, a()).unwrap();
         assert_eq!(ws.iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(), [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]);
         assert!(shot_plan("week=1!", 0, a()).unwrap()[0].limited);
-        assert!(shot_plan("week", 0, a()).unwrap_err().contains("week"));
+        // `expect_err`, not `unwrap_err`: a list of `PlanWindow`s has no `Debug` (it prints by reflection).
+        assert!(bstd::test::expect_err(shot_plan("week", 0, a())).contains("week"));
     }
 }
