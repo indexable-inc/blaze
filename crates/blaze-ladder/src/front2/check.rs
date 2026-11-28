@@ -2655,7 +2655,7 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
             r.store.truncate_active_consts(active_before);
             (got, asked)
         }
-        Err(e) => (Err(e), Vec::new_in(Global)),
+        Err(e) => (Err(e), Vec::new_in(r.store.tys.alloc())),
     };
     // The other anonymous constants asked with it (an enum's other discriminants) are
     // evaluated in the same round.
