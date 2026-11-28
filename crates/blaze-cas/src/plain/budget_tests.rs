@@ -1155,23 +1155,38 @@ fn fate_oracle(store: &Plain<&Frame>, now_ns: u64, groups: u32, seen: &mut FateS
     }
 }
 
-/// Six groups, oldest `g1`..`g5`; `g0` set first, then its head rewritten last with its member
-/// only renewed (Fresh): by root alone `g0.reach.00` is the oldest root and `g0` the newest. Over
-/// budget, a gc process (no lease, nothing touched) compacts until clean under `plant`.
-fn run_fate_lru(plant: Plant, root: &Frame) -> FateSeen {
+/// How [`run_fate_lru`] makes `g0` the group the old per-root order splits.
+#[derive(Clone, Copy, Debug)]
+enum FateCase {
+    /// `g0`'s head is saved again last with its member only renewed in place (Fresh): by root
+    /// alone `g0.reach.00` keeps its first generation and expiry, the OLDEST root, and `g0` is
+    /// the newest (an answer's pointer rewritten by every save over unchanged reach shards).
+    Rewritten,
+    /// No save again: `g0` and `g0.reach.00` set in one commit, one generation and one expiry,
+    /// and the tie broken by name puts `g0.reach.00` after `g0`, so it is evicted FIRST
+    /// (`tool-base.X.reach` before `tool-base.X`).
+    NameTie,
+}
+
+/// Three groups, `g0` set first, each a 6000 B member and a 300 B head: ~19 KiB live over a
+/// 20 KiB budget (high 17,408 B, low 15,360 B). One member (6000 B) brings it under the low
+/// watermark, so the old per-root order stops INSIDE `g0` (its member taken, its head kept);
+/// by fate group one whole group goes. Every process runs `plant` (the expiry a flip shares
+/// is part of the fix: a writer of the old code shares none). A gc process (no lease, nothing
+/// touched) compacts until clean.
+fn run_fate_lru(plant: Plant, case: FateCase, root: &Frame) -> FateSeen {
     let mut sim = Sim::new(4401, Faults::default());
-    // 6 groups x ~3.5 KiB = ~21 KiB live over a 20 KiB budget (high 17 KiB, low 15 KiB):
-    // eviction must free ~6 KiB, two whole groups.
     const CAP: u64 = 20 << 10;
-    const GROUPS: u32 = 6;
+    const GROUPS: u32 = 3;
+    const MEMBER: usize = 6000;
     let mut model: Map<[u8; 32], (u32, usize), BuildKeyHasher, &Frame> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: root, capacity: None });
     for g in 0..GROUPS {
         sim.advance(HOUR);
-        let mut s = open_whole(&mut sim, u64::from(g) + 1, 1, CAP, false, Plant::None, root);
+        let mut s = open_whole(&mut sim, u64::from(g) + 1, 1, CAP, false, plant, root);
         let (head, member) = fate_names(g);
         let (k_member, k_head) = (key(1000 + g), key(3000 + g * 16));
-        model.insert(k_member.0.0, (1000 + g, 3200));
-        s.put(k_member, Namespace::LOCAL, TAG, &value(1000 + g, 3200, root)).expect("put member");
+        model.insert(k_member.0.0, (1000 + g, MEMBER));
+        s.put(k_member, Namespace::LOCAL, TAG, &value(1000 + g, MEMBER, root)).expect("put member");
         s.put(k_head, Namespace::LOCAL, TAG, &fate_head_value(g, 0, root)).expect("put head");
         s.root_for(member, &[k_member], ROOT_LIFE_NS).expect("member root");
         s.root_for(head, &[k_head], ROOT_LIFE_NS).expect("head root");
@@ -1180,8 +1195,8 @@ fn run_fate_lru(plant: Plant, root: &Frame) -> FateSeen {
     }
     // g0 saved again: a new head, the member unchanged and renewed in place.
     sim.advance(HOUR);
-    {
-        let mut s = open_whole(&mut sim, 20, 1, CAP, false, Plant::None, root);
+    if let FateCase::Rewritten = case {
+        let mut s = open_whole(&mut sim, 20, 1, CAP, false, plant, root);
         let k_head = key(3000 + 1);
         s.put(k_head, Namespace::LOCAL, TAG, &fate_head_value(0, 1, root)).expect("put head again");
         s.root_for("g0", &[k_head], ROOT_LIFE_NS).expect("head root again");
@@ -1208,7 +1223,7 @@ fn run_fate_expiry(plant: Plant, root: &Frame) -> FateSeen {
     let mut sim = Sim::new(4402, Faults::default());
     const CAP: u64 = 1 << 30;
     {
-        let mut s = open_whole(&mut sim, 1, 1, CAP, false, Plant::None, root);
+        let mut s = open_whole(&mut sim, 1, 1, CAP, false, plant, root);
         s.put(key(1000), Namespace::LOCAL, TAG, &value(1000, 512, root)).expect("put member");
         s.put(key(3000), Namespace::LOCAL, TAG, &fate_head_value(0, 0, root)).expect("put head");
         s.root_for("g0.reach.00", &[key(1000)], ROOT_LIFE_NS).expect("member root");
@@ -1251,18 +1266,22 @@ fn run_fate_expiry(plant: Plant, root: &Frame) -> FateSeen {
 #[test]
 fn an_evicted_group_goes_whole_and_its_head_never_dangles() {
     let root = test_root();
-    let lru = run_fate_lru(Plant::None, &root);
-    assert_eq!(lru.split, 0, "no group split by eviction: {lru:?}");
-    assert_eq!(lru.dangling, 0, "no live head names a record no root keeps: {lru:?}");
-    assert!(lru.evicted_whole >= 1 && lru.evicted_roots >= 2, "over budget, at least one group evicted whole: {lru:?}");
+    for case in [FateCase::Rewritten, FateCase::NameTie] {
+        // One whole group goes: g1 (the oldest by its newest member) when g0 was saved again,
+        // else g0 (the oldest).
+        let lru = run_fate_lru(Plant::None, case, &root);
+        assert_eq!((lru.split, lru.dangling), (0, 0), "{case:?}: no group split, no live head naming a record no root keeps: {lru:?}");
+        assert_eq!((lru.evicted_whole, lru.evicted_roots), (1, 2), "{case:?}: one group evicted whole: {lru:?}");
+
+        // Control: each root alone. Eviction takes g0's member (the oldest root, or the
+        // name tie's first) and stops under the low watermark with g0's head kept.
+        let control = run_fate_lru(Plant::FateSplit, case, &root);
+        assert_eq!((control.split, control.dangling), (1, 1), "{case:?}: control FateSplit must split g0 and leave its head naming a record no root keeps: {control:?}");
+        assert_eq!((control.evicted_whole, control.evicted_roots), (0, 1), "{case:?}: control FateSplit evicts g0's member alone: {control:?}");
+    }
 
     let expiry = run_fate_expiry(Plant::None, &root);
     assert_eq!((expiry.split, expiry.dangling, expiry.evicted_whole), (0, 0, 0), "the member lives as long as its head: {expiry:?}");
-
-    // Control: each root alone. Eviction takes g0's member (the oldest root) and keeps g0.
-    let control = run_fate_lru(Plant::FateSplit, &root);
-    assert!(control.split >= 1, "control FateSplit must split a group by eviction: {control:?}");
-    assert!(control.dangling >= 1, "control FateSplit must leave a live head naming a swept record: {control:?}");
     let control = run_fate_expiry(Plant::FateSplit, &root);
     assert_eq!((control.split, control.dangling), (1, 1), "control FateSplit must expire the member under a live head: {control:?}");
 }
