@@ -32,7 +32,7 @@ eval = []
 
 [dev-dependencies]
 blaze-sim.workspace = true
-# `Alloc::global()`, which legalize's tests name (blaze-own's `std` feature).
+# `blaze_own::testing`: `TestHeap` and `heap()`, every test's allocator (never `Global`).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 
 [lints]

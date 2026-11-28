@@ -5,7 +5,7 @@
 //! `another_target_intrinsic_is_refused` prints "refused: instruction 1 (`target_intrinsic`):
 //! the evaluator does not model a target intrinsic other than ...".
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use crate::builder::{Param, Variadic};
 use crate::eval::{EvalError, Outcome, Val, run_in};
@@ -15,8 +15,8 @@ use crate::{Builder, Full, Op, Ty};
 use super::NO_EFFECT;
 
 /// `f() = { <name>(imm); 7 }`.
-fn calling(name: &str, imm: u128) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn calling(name: &str, imm: u128) -> Func<TestHeap> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -37,7 +37,7 @@ fn every_barrier_and_hint_runs_as_no_effect() {
     for (name, imm) in NO_EFFECT.iter().zip([15u128, 11, 15, 1]) {
         let name = core::str::from_utf8(name).expect("ASCII names");
         let func = calling(name, imm);
-        let outcome = run_in(func.view(), &[], 100, Global).expect("a barrier or hint is modeled");
+        let outcome = run_in(func.view(), &[], 100, TestHeap).expect("a barrier or hint is modeled");
         assert!(matches!(&outcome, Outcome::Returned(values) if values[..] == [Val::Int(7)]), "{name}: {outcome:?}");
     }
     println!("{} target intrinsics ran as no effect", NO_EFFECT.len());
@@ -49,7 +49,7 @@ fn every_barrier_and_hint_runs_as_no_effect() {
 fn another_target_intrinsic_is_refused() {
     for name in ["llvm.x86.sse2.pause", "llvm.aarch64.neon.tbl1"] {
         let func = calling(name, 0);
-        let error = run_in(func.view(), &[], 100, Global).expect_err("not a modeled target intrinsic");
+        let error = run_in(func.view(), &[], 100, TestHeap).expect_err("not a modeled target intrinsic");
         assert!(matches!(error, EvalError::Unsupported { op: Op::TargetIntrinsic, .. }), "{name}: {error}");
         println!("refused: {error}");
     }

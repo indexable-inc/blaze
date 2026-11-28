@@ -5,7 +5,7 @@
 //! is spliced, a 17-instruction one is not (and a 16-instruction one is), a cycle ends, and
 //! `read` is exactly the spliced bodies, sorted.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use blaze_sim::{Broke, Config, Tape, control};
 
@@ -27,7 +27,7 @@ const FUEL: u64 = 1 << 20;
 
 /// Bodies by id, and which body each body's call reference names.
 struct Bank {
-    bodies: Vec<(BodyId, Func)>,
+    bodies: Vec<(BodyId, Func<TestHeap>)>,
     links: Vec<(BodyId, RefId, BodyId)>,
 }
 
@@ -44,16 +44,16 @@ fn id(n: u8) -> BodyId {
 }
 
 /// `(i64, i64) -> i64`, every function's signature here.
-fn two_to_one(b: &mut Builder<Global, Full>) -> SigId {
+fn two_to_one(b: &mut Builder<TestHeap, Full>) -> SigId {
     b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)])
 }
 
 /// A function `(x, y) -> body(x, y)`, `#[inline(always)]` if `always`.
 fn build(
     always: bool,
-    body: impl FnOnce(&mut Builder<Global, Full>, SigId, Value, Value) -> Value,
-) -> Result<Func, BuildError> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    body: impl FnOnce(&mut Builder<TestHeap, Full>, SigId, Value, Value) -> Value,
+) -> Result<Func<TestHeap>, BuildError> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = two_to_one(&mut b);
     b.set_signature(sig);
     if always {
@@ -68,7 +68,7 @@ fn build(
 }
 
 /// `acc = start; for _ in 0..trips { acc = op(acc, step) }`, as a loop of two blocks.
-fn counted_loop(b: &mut Builder<Global, Full>, op: Op, start: Value, step: Value, trips: u128) -> Value {
+fn counted_loop(b: &mut Builder<TestHeap, Full>, op: Op, start: Value, step: Value, trips: u128) -> Value {
     let (head, exit) = (b.create_block(BlockKind::Normal), b.create_block(BlockKind::Normal));
     let zero = b.iconst(Ty::I64, 0);
     b.jump((head, &[zero, start]));
@@ -88,7 +88,7 @@ fn calls_left(view: View<'_>) -> usize {
     (0..view.len()).filter(|&at| view.op(at) == Op::Call).count()
 }
 
-fn returned(outcome: Outcome<Global>) -> Vec<Val> {
+fn returned(outcome: Outcome<TestHeap>) -> Vec<Val, TestHeap> {
     match outcome {
         Outcome::Returned(values) => values,
         other => panic!("expected a return, got {other:?}"),
@@ -101,7 +101,7 @@ const OPS: [Op; 4] = [Op::Add, Op::Sub, Op::Mul, Op::Xor];
 
 struct Gen<'t> {
     t: &'t Tape,
-    b: Builder<Global, Full>,
+    b: Builder<TestHeap, Full>,
     sig: SigId,
     /// The values usable here: each dominates the current point.
     ints: Vec<Value>,
@@ -171,8 +171,8 @@ impl Gen<'_> {
 }
 
 /// Function `me` of `count`, and its calls.
-fn random_func(t: &Tape, me: usize, count: usize) -> Result<(Func, Vec<(RefId, usize)>), BuildError> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn random_func(t: &Tape, me: usize, count: usize) -> Result<(Func<TestHeap>, Vec<(RefId, usize)>), BuildError> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = two_to_one(&mut b);
     b.set_signature(sig);
     if t.one_in(3, "always") {
@@ -219,14 +219,14 @@ fn inline_agrees(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let bank = random_bank(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let (root_id, root) = (bank.bodies[0].0, bank.bodies[0].1.view());
     let args = [Val::Int(u128::from(t.below(1 << 20, "x"))), Val::Int(u128::from(t.below(1 << 20, "y")))];
-    let before = run_calls_in(root, root_id, &args, FUEL, &bank, Global)
+    let before = run_calls_in(root, root_id, &args, FUEL, &bank, TestHeap)
         .map_err(|e| Broke::Harness(format!("the caller does not run: {e:?}\n{}", print(root))))?;
     if !matches!(before, Outcome::Returned(_) | Outcome::Trapped(_)) {
         return Err(Broke::Harness(format!("the caller ends as {before:?}\n{}", print(root))));
     }
     let made = match plant {
-        Plant::None => inline_trivial(root, root_id, &bank, TRIVIAL, Global),
-        Plant::SwapArgs => inline_swapping_first_args(root, root_id, &bank, TRIVIAL, Global),
+        Plant::None => inline_trivial(root, root_id, &bank, TRIVIAL, TestHeap),
+        Plant::SwapArgs => inline_swapping_first_args(root, root_id, &bank, TRIVIAL, TestHeap),
     };
     let Inlined { func, read } = made.map_err(|e| Broke::Oracle(format!("the inliner failed: {e}\n{}", print(root))))?;
     let out = func.view();
@@ -235,8 +235,8 @@ fn inline_agrees(t: &Tape, plant: Plant) -> Result<(), Broke> {
         return Err(Broke::Oracle(format!("`read` is not sorted and unique: {read:?}")));
     }
     let after = match calls_left(out) {
-        0 => run_in(out, &args, FUEL, Global),
-        _ => run_calls_in(out, root_id, &args, FUEL, &bank, Global),
+        0 => run_in(out, &args, FUEL, TestHeap),
+        _ => run_calls_in(out, root_id, &args, FUEL, &bank, TestHeap),
     }
     .map_err(|e| Broke::Oracle(format!("{DIFFERS}: the output does not run: {e:?}\n{}", print(out))))?;
     if after != before {
@@ -270,17 +270,17 @@ fn an_always_callee_with_a_loop_is_spliced() {
     .expect("f builds");
     let bank = Bank { bodies: vec![(id(1), f), (id(2), g)], links: vec![(id(1), RefId(0), id(2))] };
     let root = bank.bodies[0].1.view();
-    let inlined = inline_trivial(root, id(1), &bank, TRIVIAL, Global).expect("f inlines");
+    let inlined = inline_trivial(root, id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
     assert_eq!(inlined.read[..], [id(2)]);
     let out = inlined.func.view();
     assert_eq!(calls_left(out), 0, "no call is left:\n{}", print(out));
-    let ran = run_in(out, &[Val::Int(5), Val::Int(7)], FUEL, Global).expect("the output runs");
+    let ran = run_in(out, &[Val::Int(5), Val::Int(7)], FUEL, TestHeap).expect("the output runs");
     assert_eq!(returned(ran)[..], [Val::Int(26)]);
 }
 
 /// `x + y + y + ..` with `adds` additions: `2 + adds + 1` instructions (two parameters, the
 /// additions, the return).
-fn chain(adds: usize) -> Func {
+fn chain(adds: usize) -> Func<TestHeap> {
     build(false, |b, _, x, y| {
         let mut acc = x;
         for _ in 0..adds {
@@ -291,7 +291,7 @@ fn chain(adds: usize) -> Func {
     .expect("the chain builds")
 }
 
-fn calling_place_zero() -> Func {
+fn calling_place_zero() -> Func<TestHeap> {
     build(false, |b, sig, x, y| {
         let reference = b.reference(RefKind::Func, 0);
         b.call(Flags::NONE, reference, sig, &[x, y])
@@ -306,14 +306,14 @@ fn a_seventeen_instruction_callee_is_not_spliced() {
     let big = chain(14);
     assert_eq!(big.view().len(), 17, "the callee has 17 instructions");
     let bank = Bank { bodies: vec![(id(1), calling_place_zero()), (id(2), big)], links: vec![(id(1), RefId(0), id(2))] };
-    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, Global).expect("f inlines");
+    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
     assert!(inlined.read.is_empty(), "nothing spliced: {:?}", inlined.read);
     assert_eq!(calls_left(inlined.func.view()), 1);
 
     let small = chain(13);
     assert_eq!(small.view().len(), 16, "the callee has 16 instructions");
     let bank = Bank { bodies: vec![(id(1), calling_place_zero()), (id(2), small)], links: vec![(id(1), RefId(0), id(2))] };
-    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, Global).expect("f inlines");
+    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
     assert_eq!(inlined.read[..], [id(2)]);
     assert_eq!(calls_left(inlined.func.view()), 0);
 }
@@ -337,7 +337,7 @@ fn a_cycle_ends() {
         bodies: vec![(id(1), f), (id(2), g)],
         links: vec![(id(1), RefId(0), id(2)), (id(2), RefId(0), id(1))],
     };
-    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, Global).expect("f inlines");
+    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
     assert!(inlined.read.is_empty(), "nothing spliced: {:?}", inlined.read);
     let out = inlined.func.view();
     verify(out).expect("the output is LIR");
@@ -369,13 +369,13 @@ fn read_is_exactly_the_spliced_bodies() {
         links: vec![(id(1), RefId(0), id(9)), (id(1), RefId(1), id(5)), (id(9), RefId(0), id(3))],
     };
     let root = bank.bodies[0].1.view();
-    let inlined = inline_trivial(root, id(1), &bank, TRIVIAL, Global).expect("f inlines");
+    let inlined = inline_trivial(root, id(1), &bank, TRIVIAL, TestHeap).expect("f inlines");
     assert_eq!(inlined.read[..], [id(3), id(9)]);
     let out = inlined.func.view();
     assert_eq!(calls_left(out), 1, "only the call of h is left:\n{}", print(out));
     let args = [Val::Int(11), Val::Int(4)];
-    let before = run_calls_in(root, id(1), &args, FUEL, &bank, Global).expect("f runs");
-    let after = run_calls_in(out, id(1), &args, FUEL, &bank, Global).expect("the output runs");
+    let before = run_calls_in(root, id(1), &args, FUEL, &bank, TestHeap).expect("f runs");
+    let after = run_calls_in(out, id(1), &args, FUEL, &bank, TestHeap).expect("the output runs");
     assert_eq!(after, before);
 }
 
@@ -384,7 +384,7 @@ fn read_is_exactly_the_spliced_bodies() {
 fn no_growth_splices_nothing() {
     let bank = Bank { bodies: vec![(id(1), calling_place_zero()), (id(2), chain(1))], links: vec![(id(1), RefId(0), id(2))] };
     let bound = Bound { growth: 0, ..TRIVIAL };
-    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, bound, Global).expect("f inlines");
+    let inlined = inline_trivial(bank.bodies[0].1.view(), id(1), &bank, bound, TestHeap).expect("f inlines");
     assert!(inlined.read.is_empty());
     assert_eq!(calls_left(inlined.func.view()), 1);
 }
@@ -396,15 +396,15 @@ fn fn_summary_and_guided_pgo_priority_and_external_refs() {
 
     // 1. FnSummary deterministic hash & loop detection.
     let pure = chain(4);
-    let s1 = FnSummary::compute(pure.view(), &Global);
-    let s2 = FnSummary::compute(pure.view(), &Global);
+    let s1 = FnSummary::compute(pure.view(), &TestHeap);
+    let s2 = FnSummary::compute(pure.view(), &TestHeap);
     assert_eq!(s1, s2);
     assert!(!s1.has_loops);
     assert!(s1.is_closed);
     assert!(s1.has_return);
 
     let looped = build(false, |b, _, x, y| counted_loop(b, Op::Add, x, y, 3)).expect("looped builds");
-    let sl = FnSummary::compute(looped.view(), &Global);
+    let sl = FnSummary::compute(looped.view(), &TestHeap);
     assert!(sl.has_loops);
     assert_ne!(s1.summary_hash, sl.summary_hash);
 
@@ -440,12 +440,12 @@ fn fn_summary_and_guided_pgo_priority_and_external_refs() {
     let root = bank.bodies[0].1.view();
     let policy = InlinePolicy { max_growth: 14, ..InlinePolicy::default() };
     let GuidedInlined { func, read, .. } =
-        inline_guided(root, id(1), &bank, &HotSecond(call_sites[1]), policy, Global).expect("guided inlines");
+        inline_guided(root, id(1), &bank, &HotSecond(call_sites[1]), policy, TestHeap).expect("guided inlines");
     // Hot second call (`id(3)`) was prioritized over cold first call (`id(2)`).
     assert_eq!(read[..], [id(3)], "expected hot callee id(3) to win tight budget, got {read:?}");
     let args = [Val::Int(5), Val::Int(3)];
-    let before = run_calls_in(root, id(1), &args, FUEL, &bank, Global).expect("before runs");
-    let after = run_calls_in(func.view(), id(1), &args, FUEL, &bank, Global).expect("after runs");
+    let before = run_calls_in(root, id(1), &args, FUEL, &bank, TestHeap).expect("before runs");
+    let after = run_calls_in(func.view(), id(1), &args, FUEL, &bank, TestHeap).expect("after runs");
     assert_eq!(after, before);
 
     // 3. Lifting CLOSED barrier: mid calls un-inlinable leaf (missing from bank or too large),
@@ -464,13 +464,13 @@ fn fn_summary_and_guided_pgo_priority_and_external_refs() {
     };
     let root2 = bank2.bodies[0].1.view();
     let GuidedInlined { func: out2, read: read2, imported_refs } =
-        inline_guided(root2, id(1), &bank2, &NoWeights, InlinePolicy { max_callee_insts: 32, allow_external_refs: true, ..InlinePolicy::default() }, Global)
+        inline_guided(root2, id(1), &bank2, &NoWeights, InlinePolicy { max_callee_insts: 32, allow_external_refs: true, ..InlinePolicy::default() }, TestHeap)
             .expect("open callee inlines");
     assert_eq!(read2[..], [id(2)], "mid should inline even though it calls un-inlined huge");
     assert!(!imported_refs.is_empty(), "external ref to huge should be imported");
     let adapted = WithImported { root: id(1), imported: &imported_refs, inner: &bank2 };
-    let before2 = run_calls_in(root2, id(1), &args, FUEL, &bank2, Global).expect("before2 runs");
-    let after2 = run_calls_in(out2.view(), id(1), &args, FUEL, &adapted, Global).expect("after2 runs");
+    let before2 = run_calls_in(root2, id(1), &args, FUEL, &bank2, TestHeap).expect("before2 runs");
+    let after2 = run_calls_in(out2.view(), id(1), &args, FUEL, &adapted, TestHeap).expect("after2 runs");
     assert_eq!(after2, before2);
 }
 
@@ -486,7 +486,7 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
     // 1. Tarjan SCC: 0 -> 1 -> {2 <-> 3}. Callee SCC {2, 3} comes first, then {1}, then {0}.
     let adj_offsets = [0u32, 1, 2, 3, 4];
     let adj = [1u32, 2, 3, 2];
-    let sccs = tarjan_sccs(4, &adj_offsets, &adj, Global);
+    let sccs = tarjan_sccs(4, &adj_offsets, &adj, TestHeap);
     assert_eq!(sccs.len(), 3);
     assert_eq!(sccs.component(0), &[2, 3]);
     assert_eq!(sccs.component(1), &[1]);
@@ -554,16 +554,16 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
             BodyWeight { body: id(3), weight: 5 },
         ],
         1,
-        Global,
+        TestHeap,
     );
 
-    let mut module = OwnVec::new_in(Global);
+    let mut module = OwnVec::new_in(TestHeap);
     module.push(ModuleBody { id: id(1), func: main_fn });
     module.push(ModuleBody { id: id(2), func: mid });
     module.push(ModuleBody { id: id(3), func: leaf });
     module.push(ModuleBody { id: id(4), func: hot_loop });
 
-    let lto = lto_optimize_module(module, &ref_bank, &pgo, InlinePolicy::default(), Global)
+    let lto = lto_optimize_module(module, &ref_bank, &pgo, InlinePolicy::default(), TestHeap)
         .expect("lto succeeds");
     assert_eq!(lto.scc_count, 4);
     assert!(lto.total_inlined_bodies >= 2, "expected leaf->mid and mid->main inlining");
@@ -576,15 +576,15 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
 
     for (a, b) in [(0u128, 0u128), (5, 3), (17, 42), (1000, 999), (u64::MAX as u128, 7)] {
         let args = [Val::Int(a), Val::Int(b)];
-        let expected = run_calls_in(ref_bank.bodies[0].1.view(), id(1), &args, FUEL, &ref_bank, Global)
+        let expected = run_calls_in(ref_bank.bodies[0].1.view(), id(1), &args, FUEL, &ref_bank, TestHeap)
             .expect("baseline runs");
-        let got = run_in(opt_main.func.view(), &args, FUEL, Global).expect("opt main runs");
+        let got = run_in(opt_main.func.view(), &args, FUEL, TestHeap).expect("opt main runs");
         assert_eq!(returned(got), returned(expected), "mismatch for ({a}, {b})");
     }
 
     // 3. JIT tier-up planner: `hot_loop` (weight 300 * 4x loop boost = 1200) ranks above `main` (500)
     // and `mid` (500 via call-site sum), while `leaf` (weight 5 < threshold 100) is excluded.
-    let tier_up = advise_jit_tier_up(&lto.bodies, &pgo, 100, Global);
+    let tier_up = advise_jit_tier_up(&lto.bodies, &pgo, 100, TestHeap);
     assert_eq!(tier_up.len(), 3);
     assert_eq!(tier_up[0].body, id(4));
     assert!(tier_up[0].has_loops);
@@ -594,8 +594,8 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
     assert!(!tier_up.iter().any(|c| c.body == id(3)), "cold leaf must be excluded");
 
     // 4. Cross-run BPG1 encode/decode round-trip + corruption refusal + exponential decay + static cold-start estimate.
-    let mut encoded = pgo.encode(Global);
-    let decoded = PgoSiteTable::decode(&encoded, Global).expect("valid BPG1 decodes");
+    let mut encoded = pgo.encode(TestHeap);
+    let decoded = PgoSiteTable::decode(&encoded, TestHeap).expect("valid BPG1 decodes");
     assert_eq!(decoded.site_entries(), pgo.site_entries());
     assert_eq!(decoded.body_entries(), pgo.body_entries());
     assert_eq!(decoded.tier_of(id(1)), crate::pgo::PgoTier::Hot);
@@ -603,18 +603,18 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
     assert_eq!(decoded.tier_of(id(99)), crate::pgo::PgoTier::Cold);
     // Single-bit corruption is refused by BLAKE3 digest check.
     encoded[10] ^= 0x01;
-    assert_eq!(PgoSiteTable::decode(&encoded, Global).err(), Some(crate::pgo::PgoRecordError::BadDigest));
+    assert_eq!(PgoSiteTable::decode(&encoded, TestHeap).err(), Some(crate::pgo::PgoRecordError::BadDigest));
 
     // Decayed cross-run merge: 50% of old (500 -> 250) + fresh (100) = 350.
-    let fresh = PgoSiteTable::new_in(&[], &[BodyWeight { body: id(1), weight: 100 }], 1, Global);
-    let merged = pgo.merge_decayed(&fresh, 1, 2, Global);
+    let fresh = PgoSiteTable::new_in(&[], &[BodyWeight { body: id(1), weight: 100 }], 1, TestHeap);
+    let merged = pgo.merge_decayed(&fresh, 1, 2, TestHeap);
     assert_eq!(merged.body_weight(id(1)), 350);
 
     // Cold-start static estimate assigns higher weight to looping bodies than straight-line bodies.
-    let mut est_mod = OwnVec::new_in(Global);
+    let mut est_mod = OwnVec::new_in(TestHeap);
     est_mod.push(ModuleBody { id: id(10), func: build(false, |b, _sig, x, y| b.binary(Op::Add, Flags::NONE, x, y)).unwrap() });
     est_mod.push(ModuleBody { id: id(11), func: build(false, |b, _sig, x, y| counted_loop(b, Op::Add, x, y, 4)).unwrap() });
-    let est = PgoSiteTable::estimate_static(&est_mod, Global);
+    let est = PgoSiteTable::estimate_static(&est_mod, TestHeap);
     assert!(est.body_weight(id(11)) > est.body_weight(id(10)));
     assert_eq!(est.tier_of(id(11)), crate::pgo::PgoTier::Hot);
 }

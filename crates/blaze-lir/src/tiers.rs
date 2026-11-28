@@ -13,9 +13,8 @@
 //! by zero traps and every tier must trap alike.
 
 use alloc::{format, string::String, string::ToString, vec, vec::Vec};
-use alloc::alloc::Global;
-
 use blaze_format::Aligned;
+use blaze_own::testing::TestHeap;
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::{
@@ -79,11 +78,11 @@ const MIX: u128 = 0x9E37_79B9_7F4A_7C15;
 /// One way to run a function: what a backend is, to the harness.
 trait Tier {
     fn name(&self) -> &'static str;
-    fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<Global>, String>;
+    fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<TestHeap>, String>;
 }
 
-fn evaluated(view: View<'_>, args: &[Val]) -> Result<Outcome<Global>, String> {
-    eval::run_in(view, args, FUEL, Global).map_err(|why| why.to_string())
+fn evaluated(view: View<'_>, args: &[Val]) -> Result<Outcome<TestHeap>, String> {
+    eval::run_in(view, args, FUEL, TestHeap).map_err(|why| why.to_string())
 }
 
 /// The function's record, written and read back in place.
@@ -94,7 +93,7 @@ impl Tier for Record {
         "the record read in place"
     }
 
-    fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<Global>, String> {
+    fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<TestHeap>, String> {
         let bytes = persist::to_bytes(&view);
         let aligned = Aligned::copy_from(&bytes);
         let read = persist::read(&aligned).map_err(|why| format!("{why:?}"))?;
@@ -110,8 +109,8 @@ impl Tier for Text {
         "the text form parsed back"
     }
 
-    fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<Global>, String> {
-        let func = parse(&print(view)).map_err(|why| format!("{why:?}"))?;
+    fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<TestHeap>, String> {
+        let func = parse::parse_in(&print(view), TestHeap).map_err(|why| format!("{why:?}"))?;
         evaluated(func.view(), args)
     }
 }
@@ -124,8 +123,8 @@ impl Tier for SubAsAdd {
         "a backend that emits the first `sub` as `add`"
     }
 
-    fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<Global>, String> {
-        let mut func = view.to_func_in(Global);
+    fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<TestHeap>, String> {
+        let mut func = view.to_func_in(TestHeap);
         if let Some(at) = func.ops.iter().position(|&it| it == Op::Sub as u8) {
             func.ops[at] = Op::Add as u8;
         }
@@ -141,7 +140,7 @@ enum Plant {
 
 /// Builds one random program.
 struct Gen {
-    b: Builder<Global, Full>,
+    b: Builder<TestHeap, Full>,
     blocks: Vec<Block>,
     block_params: Vec<Vec<Ty>>,
     /// Which blocks loop on themselves, by index.
@@ -410,10 +409,10 @@ impl Gen {
 
 /// A random program and the arguments of its run; valid by construction, so a refusal is the
 /// generator's bug.
-fn program(tape: &Tape) -> Result<(Func<Global>, Vec<Val>), BuildError> {
+fn program(tape: &Tape) -> Result<(Func<TestHeap>, Vec<Val>), BuildError> {
     let params: Vec<Ty> = tape.vec(0..=3, "parameters", |tape| ty(tape, "parameter"));
     let n = tape.int_in(1usize..=6, "blocks");
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig_params: Vec<Param> = params.iter().map(|&ty| Param::of(ty)).collect();
     let sig = b.sig(Conv::C, Variadic::No, &sig_params, &[Param::of(Ty::I64)]);
     b.set_signature(sig);
@@ -514,7 +513,7 @@ fn tiers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let (func, args) = program(tape)
         .map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
     let view = func.view();
-    let reference = eval::run_in(view, &args, FUEL, Global)
+    let reference = eval::run_in(view, &args, FUEL, TestHeap)
         .map_err(|why: EvalError| Broke::Harness(format!("the evaluator refused a generated program: {why}")))?;
     if let Outcome::Undefined { .. } = reference {
         return Err(Broke::Harness(format!("a generated program is undefined: {reference:?}")));
@@ -548,8 +547,8 @@ fn the_oracle_catches_a_miscompiled_sub() {
 }
 
 /// `f(params) = body(params)`, returning the one value `body` gives, of type `ret`.
-fn one(params: &[Ty], ret: Ty, body: impl FnOnce(&mut Builder<Global, Full>, &[Value]) -> Value) -> Func<Global> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn one(params: &[Ty], ret: Ty, body: impl FnOnce(&mut Builder<TestHeap, Full>, &[Value]) -> Value) -> Func<TestHeap> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig_params: Vec<Param> = params.iter().map(|&ty| Param::of(ty)).collect();
     let sig = b.sig(Conv::C, Variadic::No, &sig_params, &[Param::of(ret)]);
     b.set_signature(sig);
@@ -561,17 +560,17 @@ fn one(params: &[Ty], ret: Ty, body: impl FnOnce(&mut Builder<Global, Full>, &[V
     b.finish_checked().expect("a hand-built function builds")
 }
 
-fn ran(func: &Func<Global>, args: &[u128]) -> Outcome<Global> {
+fn ran(func: &Func<TestHeap>, args: &[u128]) -> Outcome<TestHeap> {
     let args: Vec<Val> = args.iter().map(|&it| Val::Int(it)).collect();
-    eval::run_in(func.view(), &args, FUEL, Global).expect("the evaluator runs it")
+    eval::run_in(func.view(), &args, FUEL, TestHeap).expect("the evaluator runs it")
 }
 
-fn returned(value: u128) -> Outcome<Global> {
-    Outcome::Returned(vec![Val::Int(value)])
+fn returned(value: u128) -> Outcome<TestHeap> {
+    Outcome::Returned(vals![Val::Int(value)])
 }
 
 /// `a op b` of type `ty`.
-fn binary(ty: Ty, op: Op, a: u128, b: u128) -> Outcome<Global> {
+fn binary(ty: Ty, op: Op, a: u128, b: u128) -> Outcome<TestHeap> {
     let func = one(&[ty, ty], ty, |b, v| b.binary(op, Flags::NONE, v[0], v[1]));
     ran(&func, &[a, b])
 }
@@ -579,8 +578,8 @@ fn binary(ty: Ty, op: Op, a: u128, b: u128) -> Outcome<Global> {
 #[test]
 fn the_evaluator_keeps_lirs_stated_semantics() {
     // Division by zero and `MIN / -1` trap; `MIN % -1` is 0.
-    assert_eq!(binary(Ty::I32, Op::Udiv, 7, 0), Outcome::<Global>::Trapped(Trap::DivByZero));
-    assert_eq!(binary(Ty::I8, Op::Sdiv, 0x80, 0xff), Outcome::<Global>::Trapped(Trap::DivOverflow));
+    assert_eq!(binary(Ty::I32, Op::Udiv, 7, 0), Outcome::<TestHeap>::Trapped(Trap::DivByZero));
+    assert_eq!(binary(Ty::I8, Op::Sdiv, 0x80, 0xff), Outcome::<TestHeap>::Trapped(Trap::DivOverflow));
     assert_eq!(binary(Ty::I8, Op::Srem, 0x80, 0xff), returned(0));
     assert_eq!(binary(Ty::I8, Op::Sdiv, 0xf9, 2), returned(0xfd), "-7 / 2 is -3");
     // A shift masks its amount.
@@ -623,7 +622,7 @@ fn the_evaluator_keeps_lirs_stated_semantics() {
 
 #[test]
 fn the_evaluator_follows_switches_and_counted_loops() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
     b.set_signature(sig);
     let [entry, looped, done, other] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
@@ -650,7 +649,7 @@ fn the_evaluator_follows_switches_and_counted_loops() {
     let func = b.finish_checked().expect("a hand-built function builds");
     assert_eq!(ran(&func, &[3]), returned(6), "3 + 2 + 1");
     assert_eq!(ran(&func, &[5]), returned(2));
-    assert_eq!(ran(&func, &[4]), Outcome::<Global>::Trapped(Trap::Code(7)));
-    let few = eval::run_in(func.view(), &[Val::Int(3)], 4, Global).expect("the evaluator runs it");
-    assert_eq!(few, Outcome::<Global>::OutOfFuel);
+    assert_eq!(ran(&func, &[4]), Outcome::<TestHeap>::Trapped(Trap::Code(7)));
+    let few = eval::run_in(func.view(), &[Val::Int(3)], 4, TestHeap).expect("the evaluator runs it");
+    assert_eq!(few, Outcome::<TestHeap>::OutOfFuel);
 }
