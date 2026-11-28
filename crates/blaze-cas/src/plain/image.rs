@@ -25,7 +25,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_ids::ContentId;
 use super::core::Placed;
@@ -56,8 +56,8 @@ impl<A: Allocator> PartialEq for StartupImage<A> {
     }
 }
 
-impl<A: Allocator> std::fmt::Debug for StartupImage<A> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<A: Allocator> core::fmt::Debug for StartupImage<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StartupImage").field("manifest", &self.manifest).field("placed", &&self.placed[..]).finish()
     }
 }
@@ -80,8 +80,8 @@ pub enum ImageError {
     Manifest { found: ContentId, wanted: ContentId },
 }
 
-impl std::fmt::Display for ImageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ImageError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ImageError::Short { len, wanted } => write!(f, "a startup image of {len} bytes, which needs {wanted}"),
             ImageError::Magic => write!(f, "a record under the startup image's tag that does not start with `BLSI`"),

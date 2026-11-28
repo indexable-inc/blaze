@@ -18,7 +18,7 @@
 
 use core::cell::RefCell;
 use core::fmt;
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_core::Driver;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};

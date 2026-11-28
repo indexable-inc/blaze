@@ -65,7 +65,7 @@
 //! index search.
 
 use core::fmt;
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_core::{Driver, Mapping};
 use blaze_own::Share;
