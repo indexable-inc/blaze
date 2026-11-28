@@ -3,8 +3,10 @@
 //! `main` reads the environment: a site that wants `HARNESS_NATIVE_SHOT_SECS` asks `config.get(Var::ShotSecs)`.
 //!
 //! A core: [`Config::from_lookup`] builds one from any lookup (a test's table, a shot's), and the value is plain text
-//! in the app's allocator. [`Config::read`] is the one line that touches the `Env` capability.
-use blaze_own::{Alloc, String};
+//! in the app's shared heap (a `SharedAlloc`: the link's thread holds a copy, src/link.rs `Link::start`, so the
+//! value must be `Send`; text in a frame or an `Alloc` is not). [`Config::read`] is the one line that touches the `Env`
+//! capability.
+use blaze_own::{SharedAlloc, String};
 use blaze_text::{Put, Show, Writes};
 
 /// Each variable the app reads, by what it is for. [`Var::name`] is its name in the environment.
@@ -252,14 +254,14 @@ impl core::fmt::Display for ConfigError {
 #[derive(Clone)]
 pub struct Config {
     /// Each variable's value by `var as usize`; `None` when it is unset.
-    values: [Option<String<Alloc<'static>>>; Var::COUNT],
+    values: [Option<String<SharedAlloc<'static>>>; Var::COUNT],
     /// The daemon's home, `$HARNESS_HOME` or `$HOME/.harness`, made once.
-    harness_home: String<Alloc<'static>>,
+    harness_home: String<SharedAlloc<'static>>,
 }
 
 impl Config {
     /// The configuration `lookup` gives for each variable's name (a test's table, a shot's), its text in `alloc`.
-    pub fn from_lookup<'v>(alloc: Alloc<'static>, mut lookup: impl FnMut(&'static str) -> Option<&'v str>) -> Config {
+    pub fn from_lookup<'v>(alloc: SharedAlloc<'static>, mut lookup: impl FnMut(&'static str) -> Option<&'v str>) -> Config {
         let mut values = [const { None }; Var::COUNT];
         for var in Var::ALL {
             values[var as usize] = lookup(var.name()).map(|v| String::from_str_in(v, alloc));
@@ -275,7 +277,7 @@ impl Config {
     }
 
     /// The configuration from `main`'s `Env` grant: each of [`Var::ALL`] asked for once, the text kept in `alloc`.
-    pub fn read(env: &bstd::env::Env, alloc: Alloc<'static>) -> Result<Config, ConfigError> {
+    pub fn read(env: &bstd::env::Env, alloc: SharedAlloc<'static>) -> Result<Config, ConfigError> {
         let mut refused = None;
         let config = Config::from_lookup(alloc, |name| {
             let var = Var::ALL.into_iter().find(|v| v.name() == name)?;
@@ -347,7 +349,7 @@ mod tests {
 
     #[test]
     fn harness_home_defaults_under_home() {
-        let alloc = blaze_own::testing::heap().alloc();
+        let alloc = blaze_own::testing::heap().shared();
         let c = Config::from_lookup(alloc, |name| (name == "HOME").then_some("/Users/k"));
         assert_eq!(c.harness_home(), "/Users/k/.harness");
         assert_eq!(c.home(), "/Users/k");

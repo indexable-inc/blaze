@@ -4,9 +4,9 @@
 #[bstd::main]
 fn main(cx: &bstd::Cx, heap: bstd::mem::Heap, env: bstd::env::Env) -> Result<(), harness_native::config::ConfigError> {
     let _ = cx;
-    let alloc = heap.alloc();
-    let config = harness_native::config::Config::read(&env, alloc)?;
-    harness_native::main(harness_native::Grants { alloc, shared: heap.shared(), config });
+    let (alloc, shared) = (heap.alloc(), heap.shared());
+    let config = harness_native::config::Config::read(&env, shared)?;
+    harness_native::main(harness_native::Grants { alloc, shared, config });
     Ok(())
 }
 
