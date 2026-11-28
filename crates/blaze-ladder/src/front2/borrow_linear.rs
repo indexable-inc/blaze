@@ -15,11 +15,12 @@
 //! the summary's digest (rule 21).
 //!
 //! **Callees.** A callee is `Forgets` when it is `core::mem::forget`, `core::mem::drop`,
-//! `ManuallyDrop::new` or `Box::leak`, `DiscardsError` when it is one of the methods of core's
-//! inherent `Result` impls that drop the `Err` (errors-must-be-handled.md phase 1's list), and
-//! `ErrorToClosure` for `unwrap_or_else` and `map_or_else`, which hand the `Err` to a callable
-//! (a closure expression there has its body checked, linear.md rule 8; anything else is a
-//! discard).
+//! `ManuallyDrop::new` or `Box::leak`; `MayDrop` with the parts it may drop, per method and per
+//! argument, for the methods of core's inherent `Option` and `Result` impls in
+//! [`OPTION_MAY_DROP`] and [`RESULT_MAY_DROP`]; `ErrorToClosure` for `Result`'s
+//! `unwrap_or_else` and `map_or_else`, which hand the `Err` to a callable (a closure expression
+//! there has its body checked, linear.md rule 8; anything else is a discard of the `Err`);
+//! `DropsHeld` for `Option::insert` and any inherent `truncate`/`clear`.
 //!
 //! **Not read.** An ADT whose head could not be made is no answer: the body is not checked
 //! (`FactUnread`), except in a body none of whose made ADTs carries a mark, where it is taken as
@@ -36,7 +37,7 @@
 //! **Asked past the gathering.** One the check asks about that has no answer is
 //! [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
-use blaze_flow_lower::linear::{Callee, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts, LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear};
+use blaze_flow_lower::linear::{Callee, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts, LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, Part, check_linear};
 use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
@@ -56,23 +57,68 @@ const MOST_STEPS: usize = 1 << 16;
 /// The most rounds of the summaries' fixed point (rule 18): each round adds a bit or stops.
 const MOST_ROUNDS: usize = 512;
 
-/// The methods of core's unmarked inherent `Result` impls that drop the `Err` when called on a
-/// `Result` by value (errors-must-be-handled.md phase 1, linear.md rule 4's list).
-const RESULT_DISCARDS: [&str; 6] = ["ok", "unwrap_or", "unwrap_or_default", "map_or", "or", "and"];
+/// Argument bit `j` of [`Callee::MayDrop`]'s `args` (argument 0 is the receiver).
+const fn arg(j: u8) -> u8 {
+    1 << j
+}
+
+/// Per method of core's inherent `Option` impls (its receiver by value, or `&mut self` for
+/// `get_or_insert*`): what it may drop without returning it, by the option's variant
+/// (`Callee::MayDrop`; linear.md rule 4, "Library callees"); every part not named is handed on.
+/// - `get_or_insert(v)`, `get_or_insert_with(f)`: `v`/`f` when `Some` (the receiver is a
+///   reference).
+/// - `ok_or(e)`: `e` when `Some`; the payload goes into the `Ok`.
+/// - `unwrap_or(d)`: `d` when `Some`; the payload is returned.
+/// - `map_or(d, f)`: `d` when `Some`, `f` (uncalled) when `None`; the payload goes to `f`.
+/// - `map_or_else(d, f)`: the callable not called; the payload goes to `f`.
+/// - `or(o)`: `o` when `Some`; the receiver is returned.
+/// - `and(o)`: the payload when `Some` (`o` is returned), `o` when `None`.
+/// - `xor(o)`, `zip(o)`: both payloads when both are `Some` (`xor`), the other when one is
+///   `None` (`zip`): the receiver and `o`.
+/// - `filter(p)`: the payload when `p` says no.
+const OPTION_MAY_DROP: [(&str, Part, u8); 11] = [
+    ("get_or_insert", Part::Nothing, arg(1)),
+    ("get_or_insert_with", Part::Nothing, arg(1)),
+    ("ok_or", Part::Nothing, arg(1)),
+    ("unwrap_or", Part::Nothing, arg(1)),
+    ("map_or", Part::Nothing, arg(1) | arg(2)),
+    ("map_or_else", Part::Nothing, arg(1) | arg(2)),
+    ("or", Part::Nothing, arg(1)),
+    ("and", Part::Whole, arg(1)),
+    ("xor", Part::Whole, arg(1)),
+    ("zip", Part::Whole, arg(1)),
+    ("filter", Part::Whole, 0),
+];
+/// Per method of core's inherent `Result` impls (receiver by value), the same
+/// (errors-must-be-handled.md phase 1's list, by part):
+/// - `ok()`, `unwrap_or_default()`: the `Err`.
+/// - `err()`: the `Ok` payload.
+/// - `unwrap_or(d)`: the `Err`, and `d` when `Ok`.
+/// - `map_or(d, f)`: the `Err`, `d` when `Ok`, `f` (uncalled) when `Err`; the `Ok` payload goes
+///   to `f`.
+/// - `or(o)`: the `Err` (`o` is returned), `o` when `Ok`.
+/// - `and(o)`: the `Ok` payload (`o` is returned), `o` when `Err`; the `Err` is returned.
+const RESULT_MAY_DROP: [(&str, Part, u8); 7] = [
+    ("ok", Part::Err, 0),
+    ("unwrap_or_default", Part::Err, 0),
+    ("err", Part::Ok, 0),
+    ("unwrap_or", Part::Err, arg(1)),
+    ("map_or", Part::Err, arg(1) | arg(2)),
+    ("or", Part::Err, arg(1)),
+    ("and", Part::Ok, arg(1)),
+];
 /// The methods of core's inherent `Result` impls that hand the `Err` to the callable in argument 1
 /// (`Callee::ErrorToClosure`): a closure there has its body checked (linear.md rule 8), so the
-/// error is its to handle; anything else there is taken as a discard.
+/// error is its to handle; anything else there is taken as a discard of the `Err`.
 const RESULT_TO_CLOSURE: [&str; 2] = ["unwrap_or_else", "map_or_else"];
-/// The methods of core's inherent `Option` impls that may drop a by-value argument (the
-/// receiver included) without returning it, by a state the check does not follow
-/// (`Callee::MayDropArgs`; linear.md rule 4, "Library callees"): `get_or_insert(v)` and
-/// `get_or_insert_with(f)` drop `v`/`f` when the option is `Some`, `ok_or(e)`, `unwrap_or(d)`,
-/// `map_or(d, f)` and `or(o)` drop the argument when it is `Some`, `and(o)` drops the payload
-/// or `o`, `xor(o)` and `zip(o)` drop both when both are `Some` (or one when the other is not).
-const OPTION_MAY_DROP: [&str; 9] = ["get_or_insert", "get_or_insert_with", "ok_or", "unwrap_or", "map_or", "or", "and", "xor", "zip"];
-/// The inherent methods, of any type, that drop what their `&mut` receiver holds
+/// The inherent methods, of any type, that drop elements behind their `&mut` receiver
 /// (`Callee::DropsHeld`): `truncate` and `clear` of every collection.
 const DROPS_HELD: [&str; 2] = ["truncate", "clear"];
+
+/// `name`'s row in `table`, as the call's [`Callee::MayDrop`].
+fn may_drop(table: &[(&str, Part, u8)], name: &str) -> Option<Callee> {
+    table.iter().find(|(n, _, _)| *n == name).map(|&(_, recv, args)| Callee::MayDrop { recv, args })
+}
 
 struct Node {
     key: tc::ItemKey,
@@ -498,6 +544,74 @@ impl<'a> Gather<'a> {
     }
 }
 
+/// The kinds `fixed` (`HOLDS_LINEAR`, `HOLDS_MUST_HANDLE`) names, as the dump writes them.
+fn held_word(fixed: u8) -> &'static str {
+    match (fixed & HOLDS_LINEAR != 0, fixed & HOLDS_MUST_HANDLE != 0) {
+        (false, false) => "-",
+        (true, false) => "L",
+        (false, true) => "M",
+        (true, true) => "LM",
+    }
+}
+
+/// The marked types the body reaches and the types that HOLD one, into `w` (the borrow
+/// check's `check_borrows_shown` sink): one line per such ADT, `marked <path>: mark <linear |
+/// must_handle | ->, holds <L|M|LM|->`, then why it holds: `#[blaze::holds]` (its type
+/// arguments), and each field that holds as `v<variant>.f<field>` with what it holds and the
+/// first marked or holding ADT its type names (`via v0.f2 L (blaze_std::fs::txn::Txn)`), or
+/// `args <bits>` for a field that holds a type parameter. An ADT with no answer (head not made)
+/// is `unread <path>`.
+fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), r: &Records<'_, 'n, S>, s: &Summaries<'_>, alloc: Alloc<'a>) -> core::fmt::Result {
+    writeln!(w, "linear marks of the types the body reaches ({} ADTs):", s.nodes.len())?;
+    let tys = r.store.tys.view();
+    let mut stack: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+    let mut keys: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+    for n in s.nodes.iter() {
+        let Some((vs, vn)) = n.variants else {
+            writeln!(w, "  unread {}", ItemShown::of_in(r.names, &*r.keys, &*r.store, n.key))?;
+            continue;
+        };
+        let held = n.adt.holds.fixed;
+        if n.adt.mark == Mark::None && held == 0 && !n.adt.holder {
+            continue;
+        }
+        let mark = match n.adt.mark {
+            Mark::None => "-",
+            Mark::Linear => "linear",
+            Mark::MustHandle => "must_handle",
+        };
+        write!(w, "  marked {}: mark {mark}, holds {}", ItemShown::of_in(r.names, &*r.keys, &*r.store, n.key), held_word(held))?;
+        if n.adt.holder {
+            write!(w, ", #[blaze::holds] (its type arguments)")?;
+        }
+        for v in vs..vs + vn {
+            let (fs, fnn) = s.variants[v as usize];
+            for f in fs..fs + fnn {
+                let (t, h) = s.fields[f as usize];
+                if h.fixed == 0 && h.args == 0 {
+                    continue;
+                }
+                write!(w, ", via v{}.f{}", v - vs, f - fs)?;
+                if h.fixed != 0 {
+                    write!(w, " {}", held_word(h.fixed))?;
+                }
+                if h.args != 0 {
+                    write!(w, " args {:#x}", h.args)?;
+                }
+                keys.clear();
+                let mut steps = 0usize;
+                if adts_in(tys, t, false, &mut stack, &mut keys, &mut steps).is_ok()
+                    && let Some(&k) = keys.iter().find(|&&k| s.node(k).is_some_and(|m| m.adt.mark != Mark::None || m.adt.holds.fixed != 0))
+                {
+                    write!(w, " ({})", ItemShown::of_in(r.names, &*r.keys, &*r.store, k))?;
+                }
+            }
+        }
+        writeln!(w)?;
+    }
+    Ok(())
+}
+
 /// One `BorrowAdt` read per reached ADT, detail [`LINEAR_DETAIL`]: its summary's digest, or no
 /// answer for an ADT whose head was not made.
 fn file_reads(s: &Summaries<'_>, reads: &mut AVec<'_, Read>) {
@@ -528,8 +642,8 @@ fn unmarked() -> LinearAdt {
 }
 
 /// What callee `k` does to a marked value it is given by value (linear.md rule 4, "Library
-/// callees"): `Forgets`, `DiscardsError`/`ErrorToClosure` (a `Result` method), `MayDropArgs`
-/// (an `Option` method of [`OPTION_MAY_DROP`]), `DropsHeld` (`Option::insert`, and any
+/// callees"): `Forgets`, `MayDrop` (a method of [`OPTION_MAY_DROP`] on an `Option`, of
+/// [`RESULT_MAY_DROP`] on a `Result`), `ErrorToClosure`, `DropsHeld` (`Option::insert`, and any
 /// inherent method of [`DROPS_HELD`]); every other callee is `Plain`: what it is given by
 /// value is taken as consumed. A member's impl head is made when the store lacks it; one that
 /// cannot be made is no answer (`Err`), never `Plain`.
@@ -544,18 +658,25 @@ fn callee_kind<'n, S: NamesSource<'n>>(
         Some(Origin::Member { container, name, .. }) => {
             let name: &str = name;
             let to_closure = RESULT_TO_CLOSURE.contains(&name);
-            let on_option = OPTION_MAY_DROP.contains(&name) || name == "insert";
-            Some((*container, name == "leak", name == "new", RESULT_DISCARDS.contains(&name) || to_closure, to_closure, on_option, DROPS_HELD.contains(&name), name == "insert"))
+            let on_result = if to_closure { Some(Callee::ErrorToClosure) } else { may_drop(&RESULT_MAY_DROP, name) };
+            let on_option = if name == "insert" { Some(Callee::DropsHeld) } else { may_drop(&OPTION_MAY_DROP, name) };
+            // `Option::is_none` / `is_some`: `Some(true)` when `true` means `None`.
+            let tests = match name {
+                "is_none" => Some(true),
+                "is_some" => Some(false),
+                _ => None,
+            };
+            Some((*container, name == "leak", name == "new", on_result, on_option, DROPS_HELD.contains(&name), tests))
         }
         _ => None,
     };
-    let Some((container, leak, new, discards, to_closure, on_option, drops_held, insert)) = member else {
+    let Some((container, leak, new, on_result, on_option, drops_held, tests)) = member else {
         return Ok(match ItemShown::of(r.names, &*r.keys, k).path() {
             Some("core::mem::forget" | "core::mem::drop") => Callee::Forgets,
             _ => Callee::Plain,
         });
     };
-    if !(leak || new || discards || on_option || drops_held) {
+    if !(leak || new || on_result.is_some() || on_option.is_some() || drops_held || tests.is_some()) {
         return Ok(Callee::Plain);
     }
     if !r.store.impls.contains_key(&container) {
@@ -585,7 +706,7 @@ fn callee_kind<'n, S: NamesSource<'n>>(
     if drops_held {
         return Ok(Callee::DropsHeld);
     }
-    if !(discards || on_option) {
+    if on_result.is_none() && on_option.is_none() && tests.is_none() {
         return Ok(Callee::Plain);
     }
     if !r.store.adts.contains_key(&self_adt) {
@@ -595,14 +716,28 @@ fn callee_kind<'n, S: NamesSource<'n>>(
         super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
     }
     let has = |v: Option<tc::ItemKey>| v.is_some_and(|key| r.store.adts.get(&self_adt).is_some_and(|row| row.variants.iter().any(|x| x.key == key)));
-    if has(some_variant) && on_option {
-        return Ok(if insert { Callee::DropsHeld } else { Callee::MayDropArgs });
+    // A variant test of a two-variant `Option`: the variant indices are read from its row, not
+    // assumed.
+    if let Some(none_if_true) = tests
+        && let Some(some) = some_variant
+        && let Some(row) = r.store.adts.get(&self_adt)
+        && row.variants.len() == 2
+        && let Some(s) = row.variants.iter().position(|x| x.key == some)
+    {
+        let (s, n) = (s as u32, 1 - s as u32);
+        return Ok(if none_if_true { Callee::Discriminates { on_true: n, on_false: s } } else { Callee::Discriminates { on_true: s, on_false: n } });
     }
-    Ok(match (has(ok_variant) && discards, to_closure) {
-        (true, true) => Callee::ErrorToClosure,
-        (true, false) => Callee::DiscardsError,
-        (false, _) => Callee::Plain,
-    })
+    if let Some(c) = on_option
+        && has(some_variant)
+    {
+        return Ok(c);
+    }
+    if let Some(c) = on_result
+        && has(ok_variant)
+    {
+        return Ok(c);
+    }
+    Ok(Callee::Plain)
 }
 
 fn words(kind: LinearKind, must_handle: bool) -> &'static str {
@@ -621,7 +756,7 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
             "a linear or must-handle value is given to `mem::forget`, `mem::drop`, `ManuallyDrop::new` or `Box::leak`, which drop or leak it on purpose; consume it"
         }
         (LinearKind::Discarded, _) => {
-            "a linear or must-handle value is given to a library method that may drop it without returning it: a `Result` method that discards the `Err` or its other argument (`ok`, `unwrap_or`, `unwrap_or_default`, `map_or`, `or`, `and`, or `unwrap_or_else`/`map_or_else` given no closure expression), an `Option` method that drops its argument by the option's state (`get_or_insert`, `get_or_insert_with`, `ok_or`, `unwrap_or`, `map_or`, `or`, `and`, `xor`, `zip`), or one that drops what its receiver holds (`Option::insert`'s old value, `truncate`, `clear`); test the state first (`if first.is_none()`, `ok_or_else`, `replace`), or drain and consume what the receiver holds (linear.md rule 4)"
+            "a linear or must-handle value is given to a library method that may drop it without returning it: a `Result` method that may drop the `Err`, the `Ok` payload or an argument by the result's variant (`ok`, `err`, `unwrap_or`, `unwrap_or_default`, `map_or`, `or`, `and`, or `unwrap_or_else`/`map_or_else` given no closure expression), an `Option` method that may drop an argument or the payload by the option's variant (`get_or_insert`, `get_or_insert_with`, `ok_or`, `unwrap_or`, `map_or`, `map_or_else`, `or`, `and`, `xor`, `zip`, `filter`), or one that drops elements behind its receiver (`Option::insert`'s old value, `truncate`, `clear`); test the state first (`if first.is_none()`, `ok_or_else`, `replace`), or drain and consume what the receiver holds (linear.md rule 4)"
         }
         (LinearKind::CopyMarked, _) => {
             "a linear or must-handle type is `Copy`: each read of it makes a second value, where nothing is moved, so no check can hold it to being ended once (`return Err(E::A)` leaves a copy behind); remove `Copy` (and a derived `Clone`, if nothing needs it) from the type's definition (linear.md \"Copy\")"
@@ -633,7 +768,7 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
             "a linear value is live at this `.await`: the future may be dropped here, where no code of the body runs to consume it (linear.md rule 5); consume it before the `.await`"
         }
         (LinearKind::InAsyncBlock, _) => {
-            "a linear or must-handle value is named in an `async` block nested in the body or an `async` closure: those bodies are not checked for linearity yet, so this is refused"
+            "a linear or must-handle value is named in an `async` closure: its body is not checked for linearity yet, so this is refused (an `async` block is checked as its own flow)"
         }
         (LinearKind::FromConst, _) => "a linear or must-handle value is read from a `const` or `static`: each read is a new value no code consumes",
     }
@@ -670,9 +805,15 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
             return;
         }
     };
+    let mut show = show;
+    if let Some(w) = show.as_deref_mut() {
+        // The dump is a view; a failed write loses only the view, never a finding.
+        let _ = show_marked(w, r, &s, alloc);
+    }
     let reader = r.store.regions.reader(alloc);
     // The owner's flow again, then each closure naming a marked value as its own flow (linear.rs
-    // rule 8); a nested async block's body is flagged by kind (`LinearKind::InAsyncBlock`).
+    // rule 8), and each nested async block naming one; an `async` closure's body is flagged
+    // by kind (`LinearKind::InAsyncBlock`).
     // `borrows_of` checks each nested body's borrows in this same verdict, so the lowering lays
     // their values instead of refusing the body (`Form::Closure { why: BodiesUnchecked }`: 1,031
     // bodies of check-13, and the one `Form::AsyncBlock`).

@@ -24,7 +24,11 @@
 //!   `or_binding` / `or_binding_wild` (an or-pattern that binds), `tuple_variants` /
 //!   `tuple_wild` (a tuple of results), `let_else_nested` / `let_else_wild`.
 //! - async: `async_handled` / `async_dropped` (`let _ = f();`), `async_consumed_first` /
-//!   `async_across_await` (`t.commit();` below the `.await`), `in_async_block` (refused by kind).
+//!   `async_across_await` (`t.commit();` below the `.await`), `in_async_block` (its own flow: a
+//!   `must_handle` finding).
+//! - nested async blocks as flows: `async_block_consumes_capture`, `async_block_error_passed_up`
+//!   (accepted) / `async_block_future_dropped`, `async_block_capture_unconsumed`,
+//!   `async_block_held_across_await` (`linear`).
 //! - a split temporary: `split_question` (`let (a, n, b) = pair()?;`), `split_match` (the same
 //!   through `match pair() { Ok(v) => v, .. }`), both accepted / `split_one_left` (refused):
 //!   `b.commit();` removed.
@@ -39,6 +43,13 @@
 //!   `inserted_over` (`Discarded`) / `kept_in_option`, `ok_or_lazy`, `replaced_over`
 //!   (accepted); a value stored through `&mut`: `stored_through_mut_dropped` (refused) /
 //!   `stored_through_mut_returned` (accepted).
+//! - `truncate` by element type: `truncated_plain_elements` (accepted) /
+//!   `truncated_marked_elements` (refused).
+//! - per-argument library callees: `finish_open`, `ok_payload_kept` (accepted) /
+//!   `map_or_default_marked`, `err_payload_dropped` (refused).
+//! - a place proved `None`: `set_if_none`, `set_if_not_some`, `set_if_let_none`,
+//!   `tuple_proved_none` (accepted) / `set_if_some`, `tuple_proved_some`, `set_after_a_write`,
+//!   `tuple_written_between` (refused).
 //! - a constructed error: `made_up_front` (refused) / `made_where_used` (accepted).
 //! - an awaited result: `awaited_then_returned`, `awaited_as_tail`, `linear_awaited_consumed`
 //!   (accepted) / `awaited_then_dropped` (refused).
@@ -314,6 +325,52 @@ fn in_async_block() {
     let _later = async {
         let _ = f();
     };
+}
+
+fn drive<T>(_future: T) {}
+
+fn async_block_consumes_capture() {
+    let t = Txn::open();
+    let fut = async move {
+        t.commit();
+        ready().await;
+        let u = Txn::open();
+        u.commit();
+    };
+    drive(fut);
+}
+
+fn async_block_future_dropped() {
+    let t = Txn::open();
+    let _fut = async move {
+        t.commit();
+    };
+}
+
+fn async_block_capture_unconsumed() {
+    let t = Txn::open();
+    let fut = async move {
+        let _keep = &t;
+    };
+    drive(fut);
+}
+
+fn async_block_held_across_await() {
+    let fut = async move {
+        let t = Txn::open();
+        ready().await;
+        t.commit();
+    };
+    drive(fut);
+}
+
+fn async_block_error_passed_up() {
+    let fut = async {
+        let v = f()?;
+        ready().await;
+        Ok::<u8, E>(v)
+    };
+    drive(fut);
 }
 
 fn plain(xs: &[u8], s: String) -> usize {
@@ -614,6 +671,138 @@ async fn linear_awaited_consumed() {
     t.commit();
 }
 
+#[blaze::linear]
+pub struct Pile<T> {
+    items: [Option<T>; 4],
+    len: usize,
+}
+
+impl<T> Pile<T> {
+    pub fn truncate(&mut self, n: usize) {
+        if n < self.len {
+            self.len = n;
+        }
+    }
+}
+
+fn truncated_plain_elements(p: &mut Pile<u64>) {
+    p.truncate(1);
+}
+
+fn truncated_marked_elements(p: &mut Pile<E>) {
+    p.truncate(1);
+}
+
+fn finish_open(open: &mut Option<Txn>) {
+    open.take().map_or((), |t| t.commit())
+}
+
+fn map_or_default_marked(o: Option<u8>) -> Txn {
+    o.map_or(Txn::open(), |_| Txn::open())
+}
+
+fn ok_payload_kept(r: Result<Txn, u8>) -> Option<Txn> {
+    r.ok()
+}
+
+fn err_payload_dropped(r: Result<Txn, u8>) -> Option<u8> {
+    r.err()
+}
+
+pub struct Slot {
+    pub err: Option<E>,
+    pub n: u32,
+}
+
+fn set_if_none(s: &mut Slot, e: E) -> Result<(), E> {
+    if s.err.is_none() {
+        s.err = Some(e);
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+fn set_if_not_some(s: &mut Slot, e: E) -> Result<(), E> {
+    if !s.err.is_some() {
+        s.err = Some(e);
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+fn set_if_some(s: &mut Slot, e: E) -> Result<(), E> {
+    if s.err.is_some() {
+        s.err = Some(e);
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+fn set_after_a_write(s: &mut Slot, e: E) -> Result<(), E> {
+    if s.err.is_none() {
+        s.err = None;
+        s.err = Some(e);
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+fn set_if_let_none(s: &mut Slot, e: E) -> Result<(), E> {
+    if let None = &s.err {
+        s.err = Some(e);
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+fn first_error(a: Result<u8, E>) -> Option<E> {
+    match a {
+        Err(e) => Some(e),
+        Ok(_) => None,
+    }
+}
+
+fn tuple_proved_none(a: Result<u8, E>, flag: bool, n: u32) -> Result<(), E> {
+    let mut due = first_error(a);
+    if let (None, false) = (&due, flag)
+        && n > 1
+    {
+        due = Some(E::Other(4));
+    }
+    match due {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn tuple_proved_some(a: Result<u8, E>, flag: bool) -> Result<(), E> {
+    let mut due = first_error(a);
+    if let (Some(_), false) = (&due, flag) {
+        due = Some(E::Other(4));
+    }
+    match due {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn tuple_written_between(a: Result<u8, E>, flag: bool) -> Result<(), E> {
+    let mut due = first_error(a);
+    if let (None, false) = (&due, flag) {
+        due = Some(E::Other(5));
+        due = Some(E::Other(4));
+    }
+    match due {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 fn main() {}
 "#;
 
@@ -708,6 +897,51 @@ fn verdicts_in(source: &'static str, names_wanted: &[&str], clean_types: bool) -
     out
 }
 
+/// The borrow check's dump (`check_borrows_shown`) of body `name` of [`SOURCE`].
+fn shown_for(name: &str) -> String {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let home = std::env::var("HOME").expect("HOME");
+    let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+    let root = "/linear/src/main.rs";
+    let files = [(root.to_owned(), SOURCE.to_owned())];
+    let user = UserCrate {
+        name: "linear",
+        dir: "/linear/",
+        root,
+        files: &files,
+        edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+        panic: blaze_build::Panic::Unwind,
+    };
+    let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
+    let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
+    let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect("fixture body");
+    let mut shown = String::new();
+    let (types, _) = world.check_borrows_shown(BodyRef::Free(key), &mut shown, alloc);
+    assert!(types.is_clean(), "{name}'s types: {types:?}");
+    shown
+}
+
+/// The dump of the marked types a body reaches and the types that hold one (borrow_linear.rs
+/// `show_marked`, through `check_borrows_shown`): `into_struct` reaches `Txn` (marked linear)
+/// and `Wrap` (unmarked, holding `L` through its field 0, of type `Txn`).
+#[test]
+fn the_marks_dump_names_marked_and_holding_types() {
+    let shown = shown_for("into_struct");
+    std::println!("{shown}");
+    assert!(shown.contains("linear marks of the types the body reaches"), "the dump's head: {shown}");
+    let line = |needle: &str| shown.lines().find(|l| l.contains("marked ") && l.contains(needle)).map(str::to_owned);
+    let txn = line("Txn:").expect("a line for `Txn`");
+    assert!(txn.contains("mark linear"), "`Txn` is marked linear: {txn}");
+    let wrap = line("Wrap:").expect("a line for `Wrap`");
+    assert!(wrap.contains("mark -") && wrap.contains("holds L"), "`Wrap` holds a linear value: {wrap}");
+    assert!(wrap.contains("via v0.f0 L") && wrap.contains("Txn"), "`Wrap` holds it through field 0, a `Txn`: {wrap}");
+}
+
 fn of<'r>(rows: &'r [(String, Verdict)], n: &str) -> &'r Verdict {
     &rows.iter().find(|r| r.0 == n).expect("checked above").1
 }
@@ -795,7 +1029,8 @@ fn patterns_narrow_by_their_whole_shape() {
 /// An `async fn`'s root block is checked as a flow (linear.rs, rule 5): a must-handle error
 /// passed up across an `.await` is fine, one dropped is not; a linear value consumed before the
 /// `.await` is fine, one live across it is not (`t.commit();` moved below the `.await` flips
-/// it). A nested `async` block is refused by kind.
+/// it). A nested `async` block is checked as its own flow (`in_async_block`: its dropped error
+/// is a `must_handle` finding).
 #[test]
 fn async_bodies_are_checked_as_flows() {
     let rows = verdicts(&["async_handled", "async_dropped", "async_consumed_first", "async_across_await", "in_async_block"]);
@@ -805,6 +1040,34 @@ fn async_bodies_are_checked_as_flows() {
     refused_by(&rows, "async_dropped", "must_handle");
     refused_by(&rows, "async_across_await", "linear");
     refused_by(&rows, "in_async_block", "must_handle");
+    let (_, refused, texts) = of(&rows, "in_async_block");
+    assert!(texts.iter().all(|t| !t.contains("`async` closure")), "`in_async_block`: found in the block's own flow, not refused by kind: {texts:?}");
+    assert!(refused.is_none(), "`in_async_block`: checked to its end: {refused:?}");
+}
+
+/// A1 (linear.rs "Async blocks nested in a body"): a nested `async` block is its own flow, its
+/// captures live on entry, its future holding what its by-value captures hold. Accepted:
+/// `async_block_consumes_capture` (the capture consumed before the `.await`, the future handed
+/// on) and `async_block_error_passed_up` (`?` and an `.await` in the block). CONTROLS, `linear`
+/// findings: `async_block_future_dropped` (a future holding a linear capture dropped unrun),
+/// `async_block_capture_unconsumed` (the block never consumes its capture) and
+/// `async_block_held_across_await` (rule 5 inside the block). Before this, all five were
+/// `InAsyncBlock` refusals by kind.
+#[test]
+fn a_nested_async_block_is_checked_as_its_own_flow() {
+    let rows = verdicts(&[
+        "async_block_consumes_capture",
+        "async_block_error_passed_up",
+        "async_block_future_dropped",
+        "async_block_capture_unconsumed",
+        "async_block_held_across_await",
+    ]);
+    for n in ["async_block_consumes_capture", "async_block_error_passed_up"] {
+        accepted(&rows, n);
+    }
+    for n in ["async_block_future_dropped", "async_block_capture_unconsumed", "async_block_held_across_await"] {
+        refused_by(&rows, n, "linear");
+    }
 }
 
 /// A value moved out of a row with no rows under it (`r?`'s `Continue` field, a `match` arm's
@@ -942,6 +1205,63 @@ fn a_library_method_that_may_drop_its_argument_is_a_discard() {
     refused_by(&rows, "stored_through_mut_dropped", "must_handle");
     for n in ["kept_in_option", "ok_or_lazy", "replaced_over", "stored_through_mut_returned"] {
         accepted(&rows, n);
+    }
+}
+
+/// P1 (linear.md "Library callees", `DropsHeld`): `truncate` drops the receiver's ELEMENTS, its
+/// type arguments, not the receiver: `truncated_plain_elements` (`Pile<u64>`, `Pile` itself
+/// linear, the frame_vec.rs 2506 shape) is accepted / CONTROL `truncated_marked_elements`
+/// (`Pile<E>`): a `must_handle` finding. Judging by the receiver's whole type flags both.
+#[test]
+fn truncate_is_judged_by_the_element_type() {
+    let rows = verdicts(&["truncated_plain_elements", "truncated_marked_elements"]);
+    accepted(&rows, "truncated_plain_elements");
+    found_saying(&rows, "truncated_marked_elements", "may drop it without returning it");
+    refused_by(&rows, "truncated_marked_elements", "must_handle");
+}
+
+/// P2 (linear.md "Library callees", the per-argument table): a method is charged only with the
+/// parts it may drop. `finish_open` (`open.take().map_or((), |t| t.commit())`: the payload goes
+/// to the closure, the requests_servers.rs 217/230 shape) and `ok_payload_kept` (`Result::ok`
+/// drops only the `Err`) are accepted / CONTROLS `map_or_default_marked` (`map_or`'s default
+/// holds a linear value, dropped when `Some`) and `err_payload_dropped` (`Result::err` drops a
+/// linear `Ok`): `linear` findings.
+#[test]
+fn a_library_method_is_charged_per_argument() {
+    let rows = verdicts(&["finish_open", "ok_payload_kept", "map_or_default_marked", "err_payload_dropped"]);
+    accepted(&rows, "finish_open");
+    accepted(&rows, "ok_payload_kept");
+    for n in ["map_or_default_marked", "err_payload_dropped"] {
+        found_saying(&rows, n, "may drop it without returning it");
+        refused_by(&rows, n, "linear");
+    }
+}
+
+/// P4 (linear.rs `OPEN`, `Pass::refs`, `Callee::Discriminates`): a place proved `None` is
+/// written without an overwrite. Accepted: `set_if_none` (`if s.err.is_none() { s.err =
+/// Some(e) }` behind `&mut`, the engine_body_record.rs 524/544 shape), `set_if_not_some` (`!`),
+/// `set_if_let_none` (`if let None = &s.err`), `tuple_proved_none` (`if let (None, false) =
+/// (&due, flag) && n > 1 { due = Some(..) }`, the test_run.rs 875 shape). CONTROLS, each a
+/// `must_handle` finding: `set_if_some` and `tuple_proved_some` (`Some` proved), and
+/// `set_after_a_write` and `tuple_written_between` (a write to the place between the test and
+/// the assignment).
+#[test]
+fn a_place_proved_none_is_written_without_an_overwrite() {
+    let rows = verdicts(&[
+        "set_if_none",
+        "set_if_not_some",
+        "set_if_let_none",
+        "tuple_proved_none",
+        "set_if_some",
+        "tuple_proved_some",
+        "set_after_a_write",
+        "tuple_written_between",
+    ]);
+    for n in ["set_if_none", "set_if_not_some", "set_if_let_none", "tuple_proved_none"] {
+        accepted(&rows, n);
+    }
+    for n in ["set_if_some", "tuple_proved_some", "set_after_a_write", "tuple_written_between"] {
+        refused_by(&rows, n, "must_handle");
     }
 }
 

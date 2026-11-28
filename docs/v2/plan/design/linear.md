@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 (an awaited result made at the resumption), 8 (closure bodies as their own flows) and 9 (`Copy` refused at the impl's head), rule 4's interim library-callee list (`Option::get_or_insert` and the like are discards), on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, nested async blocks and async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
+summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 (an awaited result made at the resumption), 8 (closure bodies and nested async blocks as their own flows) and 9 (`Copy` refused at the impl's head), rule 4's interim library-callee list (per method and argument), proved-`None` places behind a reference written without an overwrite, a dump of the marked and holding types, on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
 date: 2026-11-02
 ---
 # Lane linear: `#[blaze::linear]`
@@ -261,9 +261,15 @@ read list. The fixture `crates/blaze-real/extensions/a_linear.rs` expects a refu
    - `Result::unwrap_or_else` and `Result::map_or_else` hand the `Err` to argument 1: given a
      closure expression, whose body is checked, they hand the error on; given anything else
      (a path, a local), they are refused as discards (errors-must-be-handled.md).
-   - **Async.** A marked value named anywhere inside an `async` block nested in the body, or in
-     an `async` closure, is refused by kind (`InAsyncBlock`), a closure inside one included:
-     the block's own flow, which made the closure's captures, is not checked.
+   - **Async blocks** (2026-11-28 round 4, A1, uncompiled). An `async` block nested in the body
+     is a closure in the owner (an aggregate of its captures, blaze-flow-lower `closure_value`)
+     and a coroutine of its own: it is lowered again as its own flow (blaze-flow-lower
+     coroutine.rs `lower_async_linear` given the block's `ExprId`) and checked like a closure,
+     its captures live on entry (`Of::AsyncBlock`), rule 5 inside it; its future type
+     (`PNode::Future` or `PNode::Coroutine` of this owner, by ordinal) holds what its by-value
+     captures hold, so a future holding a linear capture dropped unrun is a finding. Still
+     refused by kind (`InAsyncBlock`): a marked value named in an `async` closure, whose body
+     the closure lowering does not lower as a coroutine yet.
 
 9. **Copy.** A `#[blaze::linear]` or `#[blaze::must_handle]` type must not be `Copy`. A copy is a
    second value made where nothing moves (`return Err(E::A)` leaves the temporary it copied
@@ -349,9 +355,27 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   `#[blaze::holds]` types hold every argument.
 - **Not built, stricter.** Rule 6 abandonment: `?` with a live value is an error (bstd `Task`,
   `ReadWrite`, and every guarded type alike). Rule 7: a linear type's own non-consuming methods
-  that move out of `self` are checked like any body. `async` blocks nested in a body and `async`
-  closures naming a marked value are refused by kind (`InAsyncBlock`). A bound past its limit
-  refuses the body by name.
+  that move out of `self` are checked like any body. `async` closures naming a marked value
+  are refused by kind (`InAsyncBlock`); nested `async` blocks are their own flows (rule 8). A
+  bound past its limit refuses the body by name.
+- **Proved-empty places behind a reference (P4; 2026-11-28 round 4, uncompiled).** A place
+  behind a reference (`self.err`, `*p`) has no row bits; it carries one OPEN byte per row in a
+  second half of the state (linear.rs `Pass::run`, width `2m`, joined by OR): set at entry, on
+  a cancel edge, after every call, `Drop`, `Suspend` and write through a reference, and under
+  a written tracked place; cleared by a proof. A write to a deref place whose OPEN byte is
+  clear is no `Overwritten`. Proofs: a switch edge whose pattern is an empty variant of the
+  place's own enum (`None`, a payload-free variant; `if let None = &self.x`, a tuple scrutinee
+  `(&due, ..)` through `Pass::refs`, a shared borrow or a tuple field of a once-written local),
+  and the `is_none()`/`is_some()` callees (`Callee::Discriminates`) whose result the switch
+  tests in the same block with nothing writing the place between (`Pass::tested`). So
+  `if self.x.is_none() { self.x = Some(e) }` and test_run.rs 875's `if let (None, ..) = (&due,
+  ..) { due = Some(e) }` are clean; `Some(_)` proved, or a write between, stays `Overwritten`.
+  The reference stays sound because borrowck forbids writes and moves while the shared loan
+  lives. Not proved: a test whose temporaries `Drop` between the call and the switch.
+- **Dump of marks (2026-11-28 round 4).** `check_borrows_shown` also writes, per body past the
+  gate, each reached ADT that is marked or holds a marked value, with the fields that hold
+  (borrow_linear.rs `show_marked`; test `front2_linear.rs`
+  `the_marks_dump_names_marked_and_holding_types`).
 - **Closures (rule 8; 2026-11-28, uncompiled).** Each closure whose range names a marked value
   (an expression or a parameter pattern of a holding type) is lowered again as its own flow
   (blaze-flow-lower closure.rs `lower_closure_linear`, its settled kind) and checked with its
@@ -366,15 +390,37 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   (borrow_linear.rs `callee_kind`):
   - `Forgets` (`Forgotten`): `core::mem::forget`, `core::mem::drop`, `ManuallyDrop::new`,
     `Box::leak`.
-  - `DiscardsError` (`Discarded`): `Result`'s `ok`, `unwrap_or`, `unwrap_or_default`, `map_or`,
-    `or`, `and`, and `unwrap_or_else`/`map_or_else` given no closure expression: the receiver's
-    `Err`, and any other by-value argument holding a marked value (`unwrap_or(d)` drops `d`
-    when `Ok`).
-  - `MayDropArgs` (`Discarded`): `Option`'s `get_or_insert`, `get_or_insert_with`, `ok_or`,
-    `unwrap_or`, `map_or`, `or`, `and`, `xor`, `zip`: each by-value argument, the receiver
-    included, that holds a marked value (each may drop it by the option's state).
+  - `MayDrop { recv, args }` (`Discarded`), per method and per argument (2026-11-28 round 4;
+    borrow_linear.rs `OPTION_MAY_DROP`, `RESULT_MAY_DROP`): only the parts a method may drop
+    by the variant it meets are named; what it hands on (returns, or gives to a callable whose
+    body is checked) is not a finding.
+
+    | method | receiver part dropped | arguments dropped |
+    |---|---|---|
+    | `Option::get_or_insert(v)`, `get_or_insert_with(f)` | (a reference) | `v`/`f` |
+    | `Option::ok_or(e)`, `unwrap_or(d)`, `or(o)` | none | the argument |
+    | `Option::map_or(d, f)`, `map_or_else(d, f)` | none (the payload goes to `f`) | `d`, `f` |
+    | `Option::and(o)`, `xor(o)`, `zip(o)` | the payload | `o` |
+    | `Option::filter(p)` | the payload | none |
+    | `Result::ok()`, `unwrap_or_default()` | the `Err` | none |
+    | `Result::err()` | the `Ok` payload | none |
+    | `Result::unwrap_or(d)`, `or(o)` | the `Err` | the argument |
+    | `Result::map_or(d, f)` | the `Err` | `d`, `f` |
+    | `Result::and(o)` | the `Ok` payload | `o` |
+
+    So `open.take().map_or(Ok(()), |conn| conn.finish(cx))` with a linear `conn` is clean: the
+    payload goes to the closure, whose body is checked (rule 8). A callable argument is dropped
+    uncalled by one variant, so a closure capturing a marked value there is a finding.
+  - `ErrorToClosure`: `Result`'s `unwrap_or_else`/`map_or_else` hand the `Err` to argument 1; a
+    closure expression there is `Plain` (its body is checked), anything else drops the `Err`.
   - `DropsHeld` (`Discarded`): `Option::insert` (the old value), and any inherent `truncate` or
-    `clear`: when the `&mut` receiver's pointee type holds a marked value.
+    `clear`, of any type: when the receiver's ELEMENT type holds a marked value. The elements are
+    the pointee ADT's type arguments (what a collection holds); the ADT's own mark and its other
+    fields (an allocator, a length, a linear index type) are not dropped by the method, so
+    `UnmanagedVec::<u64>::truncate` is clean though `UnmanagedVec` is linear (frame_vec.rs
+    2506). An unknown inherent `truncate`/`clear` takes the same rule, since a type with such a
+    method that is not a collection of its type arguments is not met; a pointee that is no ADT
+    (a slice, an array) is judged by its whole type.
   - Everything else (an unknown library callee, a trait method, a callee of this crate) is
     `Plain`: what it is given by value is consumed. `replace`, `take`, `push`, `pop` are fine
     under it (they return or keep the value). This is the hole.
@@ -385,7 +431,7 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   type can; one made by `None` holds nothing until such a call. Not followed: a `&mut` held in a
   local (`let r = &mut q; r.push(e)` lends through a `Deref`, untracked). A marked value passed
   as a constant operand (a unit variant `E::A` written as the argument) gives no content to the
-  call, so a `MayDropArgs` call of one is not found (follow-up). The end design is the pinned
+  call, so a `MayDrop` call of one is not found (follow-up). The end design is the pinned
   library's own marks (rule 4's per-impl admission): `get_or_insert` is then in no marked impl
   and refused for a marked payload, and the list goes.
 - **Not built, lenient (the one hole).** Rule 4: a marked value moved into any other call is
