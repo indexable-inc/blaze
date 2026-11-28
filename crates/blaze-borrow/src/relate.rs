@@ -2349,7 +2349,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                                     && let Ok((subj, _)) = self.kid(cur, &kids, rest, 0)
                                     && let Ok(Resolved::Side(raw_subj)) = self.resolve(subj)
                                 {
-                                    let subj = self.try_normalize_subject(raw_subj, d);
+                                    let subj = self.try_normalize_subject(raw_subj, d)?;
                                     if let Ok(PNode::Future(_, output, _)) = self.node(subj) {
                                         let out_side = self.future_output_side(cur.ty, subj, output)?;
                                         enter = Some((out_side, d + 1));
