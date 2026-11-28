@@ -19,7 +19,7 @@ use blaze_ctx::{
     outline_to_value, render_value, search, search_result_to_value,
 };
 use blaze_own::{AString, AVec, Alloc};
-use std::{
+use bstd::{
     Cx, Stopped,
     args::Args,
     clock::Clock,
@@ -39,7 +39,7 @@ const REPO_BYTES: usize = 4 << 30;
 /// The bounds of one walk of `docs/` or `agents/<kind>/`.
 const WALK: WalkLimits = WalkLimits { folders: 1 << 16, entries: 1 << 22, depth: 64 };
 
-#[std::main(root = dir("."))]
+#[bstd::main(root = dir("."))]
 fn main(
     cx: &Cx,
     args: Args,
@@ -249,7 +249,7 @@ impl Run<'_> {
         self.out.line(self.cx, text).map_err(CtxError::Out)
     }
 
-    fn arena(&self) -> Result<std::mem::Arena,CtxError<'static>> {
+    fn arena(&self) -> Result<bstd::mem::Arena, CtxError<'static>> {
         self.mem.arena("blaze-ctx repo", REPO_BYTES).map_err(CtxError::Memory)
     }
 
@@ -266,7 +266,7 @@ impl Run<'_> {
         let started = self.clock.now();
         let arena = self.arena()?;
         let frame = arena.alloc();
-        let cache_path = std::path!(".blaze/ctx-index.cbor");
+        let cache_path = bstd::path!(".blaze/ctx-index.cbor");
 
         // Load the existing cache if present; report & rebuild cleanly on schema version
         // mismatch (Rule 26). Any other unreadable cache is an error naming it.
@@ -349,7 +349,7 @@ impl Run<'_> {
     }
 
     fn load_index(&self, frame: &Frame) -> Result<CtxIndex<'static>, CtxError<'static>> {
-        let cache_path = std::path!(".blaze/ctx-index.cbor");
+        let cache_path = bstd::path!(".blaze/ctx-index.cbor");
         if self.root.stat(self.cx, &cache_path).map_err(CtxError::Fs)?.is_none() {
             return Err(CtxError::NoIndex { path: INDEX_REL_PATH });
         }
@@ -455,16 +455,16 @@ impl Run<'_> {
         let crates = self.collect_crates(frame)?;
         // Skip the generated doc index `docs/README.md` (not a primary design doc; avoids noisy
         // edges).
-        let docs = self.collect_files(frame, &std::path!("docs"), "md", &["upstream"], &["docs/README.md"])?;
-        let howtos = self.collect_files(frame, &std::path!("agents/howto"), "json", &[], &[])?;
-        let annoyances = self.collect_files(frame, &std::path!("agents/annoyances"), "json", &[], &[])?;
+        let docs = self.collect_files(frame, &bstd::path!("docs"), "md", &["upstream"], &["docs/README.md"])?;
+        let howtos = self.collect_files(frame, &bstd::path!("agents/howto"), "json", &[], &[])?;
+        let annoyances = self.collect_files(frame, &bstd::path!("agents/annoyances"), "json", &[], &[])?;
         Ok(OwnedRepo { excluded, crates, docs, howtos, annoyances })
     }
 
     /// `[workspace].exclude` of the root `Cargo.toml`; nothing when the root has no manifest.
     fn read_workspace_excludes(&self, frame: &Frame) -> Result<AVec<'static, AString<'static>>, CtxError<'static>> {
         let mut excluded = AVec::new_in(self.alloc);
-        let root_toml = std::path!("Cargo.toml");
+        let root_toml = bstd::path!("Cargo.toml");
         if self.root.stat(self.cx, &root_toml).map_err(CtxError::Fs)?.is_none() {
             return Ok(excluded);
         }
@@ -488,11 +488,11 @@ impl Run<'_> {
     /// are not followed), with its `src/lib.rs` or else `src/main.rs`.
     fn collect_crates<'f>(&self, frame: &'f Frame) -> Result<AVec<'static, OwnedCrate<'f>>, CtxError<'static>> {
         let mut out = AVec::new_in(self.alloc);
-        let Some(entries) = self.root.entries(self.cx, &std::path!("crates")).map_err(CtxError::Fs)? else {
+        let Some(entries) = self.root.entries(self.cx, &bstd::path!("crates")).map_err(CtxError::Fs)? else {
             return Ok(out);
         };
         let (cargo_leaf, lib_leaf, main_leaf) =
-            (std::path!("Cargo.toml"), std::path!("src/lib.rs"), std::path!("src/main.rs"));
+            (bstd::path!("Cargo.toml"), bstd::path!("src/lib.rs"), bstd::path!("src/main.rs"));
         for i in 0..entries.len() {
             if entries.kind(i) != EntryKind::Dir {
                 continue;

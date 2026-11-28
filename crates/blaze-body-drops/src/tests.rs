@@ -6,8 +6,7 @@
 //! Types are handles: t0 `()`, t1 `bool`, t2 a type with drop glue, t3 a struct of four t2
 //! fields, t4 `u32`, t5 a type parameter.
 
-// Rust's `alloc`: under the blaze edition `std` is bstd, which has no `format!`, `String` or
-// `Global`.
+// Rust's `alloc`, so the tests name no Rust `std` path (bstd's test surface is not built: S5b).
 use alloc::alloc::Global;
 use alloc::format;
 use alloc::string::String;

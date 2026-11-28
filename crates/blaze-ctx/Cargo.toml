@@ -5,10 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-# The blaze edition: `std` is bstd, given by the toolchain with no dependency line
-# (toolchain.md section 4: a line naming `bstd`/`blaze-std` is Cli rule 9's error). The library
-# stays `#![no_std]` on core and blaze-own; the CLI driver (src/bin) is a bstd program.
-edition = "blaze-2026.11"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -26,6 +23,8 @@ blaze-cbor.workspace = true
 blaze-data.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
+# The CLI driver (src/bin) is a bstd program; bstd does not depend on blaze-ctx.
+blaze-std.workspace = true
 blaze-tab.workspace = true
 blaze-toml.workspace = true
 

@@ -2,7 +2,7 @@
 //! hand from the specs, and round trips of the writer through the reader and the merge.
 
 // The tests' own scratch is Rust's `alloc` (the crate's `#[cfg(test)] extern crate alloc;`):
-// under the blaze edition `std` is bstd, which has no `vec!`, `format!` or `ToString`.
+// no Rust `std` path in the tests' library code (bstd's test surface is not built: S5b).
 use alloc::{
     borrow::ToOwned,
     format,

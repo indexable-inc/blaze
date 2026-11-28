@@ -5,12 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-# The blaze edition: `std` is bstd, given by the toolchain with no dependency line
-# (toolchain.md section 4: a line naming `bstd`/`blaze-std` is Cli rule 9's error). The library
-# stays `#![no_std]` on core and blaze-own; its tests take Rust's `alloc` for their own
-# collections; the examples are bstd programs (`std::main`; output, clock, arguments, folder and
-# heap are grants; `run` times its files on the pool with `par::reduce`).
-edition = "blaze-2026.11"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -43,6 +38,9 @@ blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # `outline`: a file's items, whose own bytes the tests and the examples lint one by one.
 blaze-file-items.workspace = true
+# The examples are bstd programs: output, clock, arguments, folder and heap are grants; `run`
+# times its files on the pool with `par::reduce`.
+blaze-std.workspace = true
 
 [lints]
 workspace = true
