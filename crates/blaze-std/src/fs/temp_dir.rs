@@ -209,7 +209,10 @@ mod tests {
         let Ok(fs) = io.need_fs() else { panic!("Io::sim offers fs") };
         let root = fs.root();
         for prefix in ["", "a/b", ".hidden"] {
-            assert!(matches!(root.temp_dir(&cx, prefix, Unsynced::No), Err(TempDirError::Prefix { .. })), "{prefix:?} is refused");
+            match crate::test::expect_err(root.temp_dir(&cx, prefix, Unsynced::No)) {
+                TempDirError::Prefix { .. } => {}
+                _ => panic!("{prefix:?} is refused for its prefix, not another reason"),
+            }
         }
     }
 }
