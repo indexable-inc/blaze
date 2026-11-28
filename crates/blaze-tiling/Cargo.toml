@@ -2,7 +2,9 @@
 name = "blaze-tiling"
 description = "Pure no_std, zero-unsafe, sans-IO binary-space-partitioning (BSP) workspace, tab, and pane tiling window manager on blaze-own explicit allocators"
 version = "0.0.0"
-edition = "2024"
+# The blaze edition: `std` is bstd, given by the toolchain with no dependency line
+# (toolchain.md section 4: a line naming `bstd`/`blaze-std` is Cli rule 9's error).
+edition = "blaze-2026.11"
 publish = false
 license = "MIT OR Apache-2.0"
 authors = ["blaze contributors"]
