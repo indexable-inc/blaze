@@ -55,7 +55,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Ignore::AfterStop => "after-stop: the Names wave already stops with an earlier error, which is returned; this one was met after it on the way out",
+            Ignore::AfterStop => "after-stop: the Names wave (or the Names and Scripts stages' drain) already stops with an earlier error, which is returned; this one was met after it on the way out",
             Ignore::CoarserRead => "coarser-read: a failed task names the reads it failed under; a dependency whose exports' record does not read from the snapshot is named by its whole cell, which every change of its exports also moves, so no change is missed; the failure itself is the task's answer",
             Ignore::FreshSnapshot => "fresh-snapshot: the kept snapshot refused the dependency's key, so a fresh snapshot is taken and the record read from it, where a refusal is returned or said",
             Ignore::SaidInRefusal => "said-in-refusal: the error's words are kept in the dependency's `Unreadable` row and the crate's refusal (\"the record of its dependency\"); the crate is refused, never checked as if it had read",
@@ -64,29 +64,22 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// The first of `stops` (in the order the wave meets them), the rest ignored by name: one error
-/// is returned and none is dropped unread.
-fn first_stop<const N: usize>(stops: [Option<CliError>; N]) -> Result<(), CliError> {
-    let mut first = None;
+/// The first error of `stops` (in the order the caller ranks them: the Names wave's end, the
+/// Names and Scripts stages' drain), the rest ignored by name: one error is returned and none is
+/// dropped unread (`a.and(b)` and a `?` per stop each dropped the later ones).
+pub(crate) fn first_stop<const N: usize>(stops: [Result<(), CliError>; N]) -> Result<(), CliError> {
+    let mut first = Ok(());
     for stop in stops {
-        match (stop, first.is_some()) {
-            (Some(later), true) => bstd::error::ignored(later, Ignore::AfterStop),
-            (Some(stop), false) => first = Some(stop),
-            (None, _) => {}
-        }
+        first = match (first, stop) {
+            (Err(first), Err(later)) => {
+                bstd::error::ignored(later, Ignore::AfterStop);
+                Err(first)
+            }
+            (Ok(()), stop) => stop,
+            (Err(first), Ok(())) => Err(first),
+        };
     }
-    match first {
-        Some(stop) => Err(stop),
-        None => Ok(()),
-    }
-}
-
-/// `result`'s error as a stop of [`first_stop`].
-fn stop_of(result: Result<(), CliError>) -> Option<CliError> {
-    match result {
-        Ok(()) => None,
-        Err(stop) => Some(stop),
-    }
+    first
 }
 
 /// Where the rule that refuses a crate on this path is.
@@ -966,7 +959,7 @@ impl<'f> NamesStage<'f> {
             // The first stop in this order is returned and the later ones ignored by name (each
             // `?` here dropped the ones after it).
             let joined = scope.join(&cx).map_err(CliError::Pool);
-            first_stop([stop_of(joined), stop_of(dispatch), stop_of(waited), stopped.map(CliError::Pool), error])?;
+            first_stop([joined, dispatch, waited, stopped.map_or(Ok(()), |why| Err(CliError::Pool(why))), error.map_or(Ok(()), Err)])?;
         }
         order_completions(&mut answered);
         for (i, answer) in answered {

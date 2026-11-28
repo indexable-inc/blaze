@@ -1223,7 +1223,15 @@ impl<'f> ScriptsStage<'f> {
                     });
                     queue.native_running += usize::from(lane == ScriptLane::Native);
                     queue.proc_running += usize::from(lane == ScriptLane::ProcLookup);
-                    queue.running.insert(name, Running { task, drive, finished, output, handle, lane });
+                    // A script runs once: it was just taken from `waiting`, so a running task under
+                    // its name is the queue's bug, and its handle is never overwritten (an
+                    // overwrite dropped the live task unjoined).
+                    match queue.running.entry(name) {
+                        blaze_own::btree::Entry::Vacant(slot) => {
+                            slot.insert(Running { task, drive, finished, output, handle, lane });
+                        }
+                        blaze_own::btree::Entry::Occupied(_) => panic!("Scripts dispatch: `{name:?}` is already running; a script leaves `waiting` once (engine_scripts.rs `dispatch`)"),
+                    }
                 }
             }
         }
@@ -2028,9 +2036,13 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     }
 
     pub(crate) fn drain(&mut self, cx: &Cx) -> Result<(), CliError> {
-        let stopped = self.names.wait_running(cx).and(self.scripts.wait_running(cx));
-        let joined = self.names.drain(cx).and(self.scripts.drain(cx));
-        joined.and(stopped)
+        let names_waited = self.names.wait_running(cx);
+        let scripts_waited = self.scripts.wait_running(cx);
+        let names_joined = self.names.drain(cx);
+        let scripts_joined = self.scripts.drain(cx);
+        // A join's stop first, then a wait's, each stage Names first (as `joined.and(stopped)`
+        // ranked them); the later ones ignored by name, never dropped unread.
+        crate::engine_names::first_stop([names_joined, scripts_joined, names_waited, scripts_waited])
     }
 }
 
