@@ -32,6 +32,7 @@
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/v2/plan/design/drop-with.md`) |
 //! | [`FrameVec`], [`UnmanagedVec`], [`LenIdx`] | branded unmanaged vectors (`16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) |
+//! | [`Arena`], [`FrameString`], [`FrameSink`], [`FrameDeque`] | arena-lived data that does not carry its allocator: the arena borrow as a one-word value whose lifetime is the brand (`put`, `put_slice`, `put_str`), a `16 B` string (`sink(&arena)` is its `Put`), a `24 B` ring; `blaze_hash::FrameMap`/`FrameSet` the maps (`UNMANAGED-RULES`) |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`], [`AVec`] and friends | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
@@ -68,6 +69,7 @@
 //! | `fn_traits`, `unboxed_closures` | `FnOnce`, `FnMut` and `Fn` for a [`Box`] of a [`CallOnce`] closure, so a boxed one-shot closure is called as `b(x)` |
 //! | `tuple_trait` | the `Tuple` bound on those impls' argument lists |
 //! | `min_specialization` | the fast paths of [`spec`]: a block copy for `TrivialClone` values, a byte search for bytes, one reservation for an iterator of known length; each impl in the sound subset (its notes) |
+//! | `rustc_attrs` | `#[rustc_unsafe_specialization_marker]` on [`BumpAlloc`], so an allocator's header table says whether it is a bump arena ([`Alloc::arena`]); its impls hold for every lifetime (its contract) |
 //! | `trivial_clone` | `core::clone::TrivialClone`, the specialization trait of a type whose clone is a bitwise copy (every `#[derive(Clone, Copy)]` and core's `Copy` types), which the block copies specialize on |
 //! | `trusted_len` | `core::iter::TrustedLen`, the marker of an iterator whose `size_hint` is exact, which `extend` and `collect_in` specialize on; implemented for this crate's exact iterators |
 //! | `register_tool`, `custom_inner_attributes` | `#![blaze::trust]`, blaze's lint attribute; inert under rustc |
@@ -96,7 +98,12 @@
 // The fast paths of `spec`: one block copy or one byte search where a generic method would go
 // element by element.
 #![feature(min_specialization, trusted_len, trivial_clone)]
-#![allow(internal_features, reason = "`min_specialization`, within the subset std itself uses (`spec`)")]
+// `BumpAlloc` as a specialization marker: `Alloc::arena`'s flag.
+#![feature(rustc_attrs)]
+#![allow(
+    internal_features,
+    reason = "`min_specialization`, within the subset std itself uses (`spec`); `rustc_attrs` for `BumpAlloc`'s marker"
+)]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 // Rule 83's defaulted tunables in an options struct.
@@ -145,6 +152,8 @@ mod error;
 pub mod fixed;
 // A lookup's answer across a crate: Known, Absent or Unknown (D193 point 5).
 pub mod found;
+pub mod frame_deque;
+pub mod frame_string;
 pub mod frame_vec;
 pub mod heap4;
 pub mod lists;
@@ -202,7 +211,9 @@ pub use archetypal::{ArchetypeHandle, MAX_ROWS_PER_VARIANT, MAX_VARIANTS};
 pub use arena_ptr::{ArenaBase, ArenaVec, Ref32};
 pub use bit_col::{BitCol, OnesIter, SmallTagCol};
 pub use boxed::{Box, CallOnce};
-pub use brand::{Brand, BrandedAlloc, BrandedBump, DropWith, with_brand};
+pub use brand::{Arena, Brand, BrandedAlloc, BrandedBump, DropWith, with_brand};
+pub use frame_deque::FrameDeque;
+pub use frame_string::{FrameSink, FrameString};
 pub use btree::{BTreeMap, BTreeSet};
 pub use byte_cursor::{
     ByteCursor, RevBitCursor, SeqExecCtx, SeqLeafResult, SeqOp, SliceWriter, common_prefix_len,
@@ -211,6 +222,7 @@ pub use frame_vec::{
     FrameVec, LargeFrameVec, LargeUnmanagedVec, LenIdx, SmallFrameVec, SmallUnmanagedVec,
     UnmanagedVec,
 };
+pub use frame_vec::Drain as FrameDrain;
 pub use lz77::{
     FseSeqEncTables, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, count_seq_symbols_fast,
     fse_pack_sequences_fast, huff_encode_stream_checked_raw, huff_encode_stream_raw,

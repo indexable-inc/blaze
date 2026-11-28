@@ -4,12 +4,19 @@
 //! See `docs/v2/plan/design/drop-with.md` for the full design.
 
 use core::{
+    alloc::{Allocator, Layout},
+    any::type_name,
     fmt,
     marker::PhantomData,
     mem::{DropGuard, size_of},
+    ptr::{self, NonNull},
 };
 
-use crate::BumpAlloc;
+use crate::{
+    Alloc, Bump, BumpAlloc, Headed,
+    error::{AllocFailure, fail_in},
+    vec::Refused,
+};
 
 /// Zero-sized invariant lifetime brand.
 ///
@@ -43,17 +50,17 @@ impl fmt::Debug for Brand<'_> {
 /// lifetimes `'id1` and `'id2` that can never be unified at compile time.
 ///
 /// ```compile_fail
-/// use blaze_own::{BrandedBump, FrameVec, Inline, with_brand};
+/// use blaze_own::{BrandedAlloc, Inline, UnmanagedVec, with_brand};
 ///
 /// let a = Inline::<256>::new();
 /// let b = Inline::<256>::new();
 /// with_brand(|id1| {
-///     let arena1 = BrandedBump::new(&a, id1);
-///     let mut v = FrameVec::<u64>::new();
-///     v.push(1, &arena1);
+///     let alloc1 = BrandedAlloc::new(&a, id1);
+///     let mut v = UnmanagedVec::<u64>::new();
+///     v.push(1, &alloc1);
 ///     with_brand(|id2| {
-///         let arena2 = BrandedBump::new(&b, id2);
-///         v.push(2, &arena2); // error: `'id1` and `'id2` cannot unify
+///         let alloc2 = BrandedAlloc::new(&b, id2);
+///         v.push(2, &alloc2); // error: `'id1` and `'id2` cannot unify
 ///     });
 /// });
 /// ```
@@ -113,30 +120,26 @@ impl<'id, A> BrandedAlloc<'id, A> {
     }
 }
 
-/// A bulk-reclaimed bump/frame arena `A` paired with a unique invariant [`Brand<'id>`].
+/// A bulk-reclaimed bump/frame arena `A` paired with an invariant [`Brand<'id>`]: the one value
+/// is [`Arena<'a>`] (`BrandedBump<'a, Bump<'a>>`), whose brand is the arena borrow's own
+/// lifetime (see [`Arena`] for why that is sound).
 ///
 /// Individual allocations made through a `BrandedBump` are never deallocated one by one: the
-/// arena reclaims all of them in O(1) when reset or dropped. Construction requires
-/// [`BumpAlloc`], preventing general-purpose heap allocators from being wrapped here and leaking
-/// old slices on growth.
+/// arena reclaims all of them in O(1) when reset or dropped. There is no public constructor:
+/// [`Arena::of`] and [`Arena::of_frame`] (and `Alloc::arena`) are the only ways to one, so a
+/// branded container's brand is always the lifetime its memory is borrowed for. (A generative
+/// `with_brand` brand paired with a bump handle let a `FrameVec<'id>` outlive the arena
+/// borrow, since `'id` was free of it; that constructor is gone.)
 #[derive(Clone, Copy, Debug)]
 pub struct BrandedBump<'id, A> {
     alloc: A,
     brand: Brand<'id>,
 }
 
-impl<'id, A: BumpAlloc> BrandedBump<'id, A> {
-    /// Pairs a bulk-reclaimed bump/frame allocator `alloc` with `brand`.
-    #[inline]
-    pub const fn new(alloc: A, brand: Brand<'id>) -> Self {
-        Self { alloc, brand }
-    }
-}
-
 impl<'id, A> BrandedBump<'id, A> {
-    /// The underlying bump/frame allocator.
+    /// The underlying bump/frame allocator, for this crate's containers to allocate through.
     #[inline]
-    pub const fn alloc(&self) -> &A {
+    pub(crate) const fn inner(&self) -> &A {
         &self.alloc
     }
 
@@ -144,12 +147,6 @@ impl<'id, A> BrandedBump<'id, A> {
     #[inline]
     pub const fn brand(&self) -> Brand<'id> {
         self.brand
-    }
-
-    /// Unwraps and returns the underlying bump/frame allocator.
-    #[inline]
-    pub fn into_inner(self) -> A {
-        self.alloc
     }
 }
 
@@ -192,3 +189,239 @@ impl<T: DropWith<C>, U: DropWith<C>, C: Copy> DropWith<C> for (T, U) {
         first.drop_with(cx);
     }
 }
+
+impl<'a> Brand<'a> {
+    /// The brand of an arena borrowed for `'a`: the borrow's own lifetime, not a generative
+    /// one. Crate-private: [`Arena::of`] is its one caller.
+    ///
+    /// # Safety
+    ///
+    /// The brand is paired with a [`Bump<'a>`], so every block allocated through it stays live
+    /// for all of `'a`. Why a lifetime brand is then sound for every arena container of this
+    /// crate ([`crate::FrameVec`], [`crate::FrameString`], [`crate::FrameDeque`], and
+    /// blaze-hash's `FrameMap`) is [`Arena`]'s documentation, point by point.
+    #[inline(always)]
+    pub(crate) const unsafe fn of_arena_borrow() -> Brand<'a> {
+        Brand(PhantomData)
+    }
+}
+
+/// A bump arena borrowed for `'a`, as a value: one word, `Copy`. What a function takes to build
+/// arena-lived collections (`fn lower<'a>(arena: Arena<'a>, ..) -> FrameVec<'a, Item<'a>>`),
+/// and what their growing methods take (`v.push(x, &arena)`, `s.push_str(&arena, "..")`).
+///
+/// # Why the brand is the borrow's lifetime
+///
+/// A [`FrameVec<'a, T>`](crate::FrameVec) (and every arena container built on it) may be grown
+/// through any `Arena<'a>`, not only the one that made its buffer. That is sound because:
+///
+/// 1. **An arena container never frees, grows in place or shrinks through the arena.** Growth
+///    allocates a fresh block and copies (`FrameVec::try_grow_cold`: `allocate`, then
+///    `copy_nonoverlapping`, no `deallocate`, `grow` or `shrink`); its `Drop` runs element
+///    destructors only. So a block is never handed back to an allocator other than the one that
+///    made it: none is ever handed back at all.
+/// 2. **A borrowed arena handle's blocks live for the borrow.** [`Bump<'a>`] is built only by
+///    `Bump::of(&'a T)` with `T: Headed + BumpAlloc` (`alloc_ref.rs`, the one constructor;
+///    `Erased::bump` and [`Alloc::arena`] call it or check the same), and [`BumpAlloc`]'s
+///    contract is that what a shared borrow of the arena hands out stays live while that borrow
+///    does. [`Arena::of_frame`] takes `&'a T`, never an owned arena, so `'a` is a borrow.
+/// 3. **Nothing reclaims through a shared borrow.** blaze-mem's `Frame::reset`, `reset_to` and
+///    `trim` take `&mut Frame` (frame.rs); `Frame::scope` runs its closure under a fresh
+///    higher-ranked borrow, so nothing allocated inside can be named after it rewinds;
+///    `trim_tail` frees only blocks past the one in use. blaze-mem's own `Arena` type (what an
+///    `ArenaLocal<'a>` borrows) resets through `&mut` (arena.rs, `reset`). A child frame (`Frame::child`, bound.rs) is an owned
+///    `Frame` of its own, borrowed like any other; its lease gives back budget, not memory. So
+///    while `'a` lasts no block of the arena is freed or reused.
+/// 4. **The brand is invariant** ([`Brand`] is `PhantomData<fn(&'a ()) -> &'a ()>`), so a
+///    container of `'a` is never coerced to a longer `'a`, and its `Drop` is not
+///    `#[may_dangle]` in `'a`: the container cannot outlive (or be dropped after) the borrow.
+///
+/// So a container of `'a` points only at blocks that live at least `'a`, and lives at most
+/// `'a`; [`FrameVec::into_slice`](crate::FrameVec::into_slice) may hand its buffer out as
+/// `&'a mut [T]`. A longer arena is passed where a shorter one is wanted by
+/// `Arena::of(arena.bump())` (a [`Bump`] is covariant). A generative [`with_brand`] brand stays
+/// what [`crate::UnmanagedVec`] and [`crate::ArenaBase`] use, where the identity of one
+/// allocator matters.
+///
+/// A container cannot outlive the arena it grew in:
+///
+/// ```compile_fail
+/// use blaze_own::{Arena, Erased, FrameVec, Inline};
+///
+/// let mut v = FrameVec::<u64>::new();
+/// {
+///     let inline = Inline::<256>::new();
+///     let erased = Erased::new(&inline);
+///     let arena = Arena::of_frame(&erased);
+///     v.push(1, &arena);
+/// } // error: `erased` and `inline` do not live long enough: `v` is dropped later
+/// ```
+///
+/// nor be frozen into a slice that does:
+///
+/// ```compile_fail
+/// use blaze_own::{Arena, Erased, FrameVec, Inline};
+///
+/// let frozen: &[u64] = {
+///     let inline = Inline::<256>::new();
+///     let erased = Erased::new(&inline);
+///     let arena = Arena::of_frame(&erased);
+///     let mut v = FrameVec::<u64>::new();
+///     v.push(1, &arena);
+///     v.into_slice()
+/// }; // error: `erased` does not live long enough
+/// assert_eq!(frozen, [1]);
+/// ```
+///
+/// while the same code with the arena outside the block compiles:
+///
+/// ```
+/// use blaze_own::{Arena, Erased, FrameVec, Inline};
+///
+/// let inline = Inline::<256>::new();
+/// let erased = Erased::new(&inline);
+/// let arena = Arena::of_frame(&erased);
+/// let frozen: &[u64] = {
+///     let mut v = FrameVec::<u64>::new();
+///     v.push(1, &arena);
+///     v.into_slice()
+/// };
+/// assert_eq!(frozen, [1]);
+/// ```
+pub type Arena<'a> = BrandedBump<'a, Bump<'a>>;
+
+impl<'a> BrandedBump<'a, Bump<'a>> {
+    /// The arena `bump` stands for; the brand is the borrow's lifetime (see [`Arena`]).
+    #[inline]
+    pub fn of(bump: Bump<'a>) -> Arena<'a> {
+        // SAFETY: `bump` is a `Bump<'a>`, whose blocks live for `'a` (`Arena`'s point 2); the
+        // brand is paired with it, its one use (`Brand::of_arena_borrow`'s contract).
+        BrandedBump { alloc: bump, brand: unsafe { Brand::of_arena_borrow() } }
+    }
+
+    /// The arena of a borrowed bump allocator that carries its own header: `of(Bump::of(arena))`.
+    /// A frame or `Inline` buffer without a header is wrapped first:
+    /// `Arena::of_frame(&Erased::new(&frame))`.
+    #[inline]
+    pub fn of_frame<T: Headed + BumpAlloc>(arena: &'a T) -> Arena<'a> {
+        Arena::of(Bump::of(arena))
+    }
+
+    /// The bump handle, for code that takes a [`Bump`].
+    #[inline]
+    pub fn bump(self) -> Bump<'a> {
+        self.alloc
+    }
+
+    /// The erased handle, to call code not yet converted: a downgrade, counted with the
+    /// [`Alloc::expect_arena`] bridges until signatures take an `Arena`.
+    #[inline]
+    pub fn alloc(self) -> Alloc<'a> {
+        self.alloc.alloc()
+    }
+
+    /// `value` moved into the arena, for `'a`: the arena's `Box`. Its destructor never runs
+    /// (the arena frees in bulk): give it only values whose drop does nothing that matters.
+    #[inline]
+    #[track_caller]
+    pub fn put<T>(self, value: T) -> &'a mut T {
+        match self.try_put(value) {
+            Ok(placed) => placed,
+            Err(refused) => fail_in(refused.why, &self.alloc),
+        }
+    }
+
+    /// [`Arena::put`], the value given back with why when the arena refuses.
+    #[inline]
+    pub fn try_put<T>(self, value: T) -> Result<&'a mut T, Refused<T>> {
+        let layout = Layout::new::<T>();
+        if layout.size() == 0 {
+            // SAFETY: a zero-sized `T` is read and written at any aligned non-null address,
+            // and `value` is moved there, so it is not dropped here.
+            return Ok(unsafe { place(NonNull::dangling(), value) });
+        }
+        match self.alloc.allocate(layout) {
+            // SAFETY: a fresh block of `layout`, so sized and aligned for one `T`, live for `'a`
+            // (`Arena`'s point 2) and handed out here only.
+            Ok(block) => Ok(unsafe { place(block.cast(), value) }),
+            Err(_) => Err(Refused { value, why: AllocFailure::Refused { what: type_name::<T>(), layout } }),
+        }
+    }
+
+    /// A copy of `items` in the arena, for `'a`.
+    #[inline]
+    #[track_caller]
+    pub fn put_slice<T: Copy>(self, items: &[T]) -> &'a mut [T] {
+        match self.try_put_slice(items) {
+            Ok(placed) => placed,
+            Err(why) => fail_in(why, &self.alloc),
+        }
+    }
+
+    /// [`Arena::put_slice`], with a refusal returned.
+    pub fn try_put_slice<T: Copy>(self, items: &[T]) -> Result<&'a mut [T], AllocFailure> {
+        let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len: 0, additional: items.len() };
+        let layout = Layout::array::<T>(items.len()).map_err(|_| overflow)?;
+        if layout.size() == 0 {
+            // SAFETY: zero bytes (no item, or items sized zero, `Copy` so they need no drop):
+            // any aligned non-null address holds `items.len()` of them.
+            return Ok(unsafe { core::slice::from_raw_parts_mut(NonNull::<T>::dangling().as_ptr(), items.len()) });
+        }
+        let block = self
+            .alloc
+            .allocate(layout)
+            .map_err(|_| AllocFailure::Refused { what: type_name::<T>(), layout })?;
+        let dst: NonNull<T> = block.cast();
+        // SAFETY: the block is fresh, sized and aligned for `items.len()` `T`s, so it does not
+        // overlap `items`; `T: Copy`, so a bitwise copy is a copy. It lives for `'a`
+        // (`Arena`'s point 2) and is handed out here only.
+        unsafe {
+            ptr::copy_nonoverlapping(items.as_ptr(), dst.as_ptr(), items.len());
+            Ok(core::slice::from_raw_parts_mut(dst.as_ptr(), items.len()))
+        }
+    }
+
+    /// A copy of `text` in the arena, for `'a`.
+    #[inline]
+    #[track_caller]
+    pub fn put_str(self, text: &str) -> &'a str {
+        match self.try_put_str(text) {
+            Ok(placed) => placed,
+            Err(why) => fail_in(why, &self.alloc),
+        }
+    }
+
+    /// [`Arena::put_str`], with a refusal returned.
+    #[inline]
+    pub fn try_put_str(self, text: &str) -> Result<&'a str, AllocFailure> {
+        let bytes = self.try_put_slice(text.as_bytes())?;
+        // SAFETY: the bytes are a copy of `text`'s, which are UTF-8.
+        Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
+    }
+
+    /// Stops with `failure`, naming this arena when it says why it was full
+    /// ([`crate::alloc_ref::Describe::refusal`]): the panic of every infallible arena method,
+    /// for arena containers outside this crate (blaze-hash's `FrameMap`).
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
+    pub fn fail(self, failure: AllocFailure) -> ! {
+        fail_in(failure, &self.alloc)
+    }
+}
+
+/// Moves `value` to `at` and lends it for `'a`.
+///
+/// # Safety
+///
+/// `at` is valid for writes of one `T`, aligned, live for `'a`, and lent nowhere else.
+#[inline(always)]
+unsafe fn place<'a, T>(at: NonNull<T>, value: T) -> &'a mut T {
+    // SAFETY: the caller's contract.
+    unsafe {
+        at.as_ptr().write(value);
+        &mut *at.as_ptr()
+    }
+}
+
+const _: () = assert!(size_of::<Arena<'static>>() == size_of::<usize>());

@@ -29,6 +29,13 @@ pub(crate) enum Plant {
     /// An `Alloc` handle's `grow` entry allocates a fresh block instead: the old bytes are lost
     /// and the old block is never freed.
     HandleGrowAllocates,
+    /// `FrameVec::remove` takes the last element into the hole (a `swap_remove`), so the order
+    /// after it changes.
+    FrameRemoveSwaps,
+    /// `FrameString::truncate` cuts nothing.
+    FrameStringTruncateKeepsLen,
+    /// `FrameDeque`'s growth copies a full ring as it lies in the block, as if it never wrapped.
+    FrameDequeGrowKeepsWrap,
 }
 
 std::thread_local! {

@@ -49,7 +49,7 @@ use core::{
 
 use crate::{
     Arc, BTreeMap, BTreeSet, Box, Lists, Paths, Rc, Soa, SortedMap, SortedSet, String, Texts, ThinArc, ThinArcSlice,
-    ThinStr, ThinVec, Vec, VecDeque,
+    ThinStr, ThinVec, Vec, VecDeque, brand::Arena,
 };
 #[cfg(test)]
 use crate::plant::{self, Plant};
@@ -72,6 +72,12 @@ pub struct Table {
     /// Why the allocator is full, if it is ([`Describe::refusal`]): what a handle's owner reads
     /// after a refused take, and what [`fail_in`](crate::error) prints.
     pub refusal: unsafe fn(header: NonNull<Header>) -> Option<Full>,
+    /// Whether the allocator is a bump arena ([`BumpAlloc`]): what [`Alloc::arena`] checks.
+    pub arena: fn() -> bool,
+    /// The allocator's type, for a message ([`Alloc::expect_arena`]'s).
+    pub type_name: fn() -> &'static str,
+    /// Who the allocator is, if it says ([`Describe::who`]).
+    pub who: unsafe fn(header: NonNull<Header>) -> Option<Who>,
 }
 
 /// Who an allocator is: the name it was given (its tag's, or the one a child's `ChildOpts` gives
@@ -129,11 +135,24 @@ pub trait Describe {
     /// Why its last take was refused for want of room, if one was; `None` when it was not, or
     /// when the allocator keeps no account.
     fn refusal(&self) -> Option<Full>;
+
+    /// Who it is (its name, where it was made, its parent), if it keeps that; `None` for an
+    /// allocator that does not (a test's, `Global`). What a message about it names.
+    fn who(&self) -> Option<Who> {
+        None
+    }
 }
 
 impl<A: Allocator + ?Sized> Describe for A {
     #[inline]
     default fn refusal(&self) -> Option<Full> {
+        None
+    }
+
+    // Written out as `default`, as `refusal` is: the handles below (and, once they say who they
+    // are, blaze-mem's `Frame`, `Root` and `SharedBump`) specialize it.
+    #[inline]
+    default fn who(&self) -> Option<Who> {
         None
     }
 }
@@ -175,10 +194,43 @@ pub unsafe trait Headed: Allocator {}
 ///
 /// # Safety
 ///
-/// Allocations handed out by `Self` stay live for as long as `Self` can be named (`Self: 'a`),
-/// and forgetting a container handle backed by `Self` does not leak memory beyond the arena's own
-/// lifetime (the arena reclaims its storage in bulk on drop/reset).
+/// What a shared borrow `&'b Self` allocates stays live, at its address, for all of `'b`:
+/// nothing reachable through `&Self` frees, rewinds or reuses a block that was handed out but
+/// the [`Allocator`] calls its owner makes on that one block (`deallocate`, `grow`, `shrink`,
+/// which an arena container never makes); a reset takes `&mut Self`, or runs a scope whose
+/// borrow cannot escape it. Forgetting a
+/// container backed by `Self` leaks nothing past the arena's own life (it reclaims in bulk on
+/// drop or reset). For a borrowing type (`&A`, `ArenaLocal<'x>`) the borrow it holds is the one
+/// meant. This is what makes [`crate::Arena`]'s brand the borrow's lifetime (its point 2).
+///
+/// The impl must hold for every lifetime in `Self` (never `impl BumpAlloc for Foo<'static>`
+/// alone): the trait is a specialization marker ([`Alloc::arena`]'s flag), and specialization
+/// cannot tell lifetimes apart.
+#[rustc_unsafe_specialization_marker]
 pub unsafe trait BumpAlloc: Allocator {}
+
+/// Whether a type is a bump arena: the flag of its header's table ([`Table::arena`]).
+trait IsArena {
+    fn is_arena() -> bool;
+}
+
+impl<T: Allocator + ?Sized> IsArena for T {
+    #[inline]
+    default fn is_arena() -> bool {
+        false
+    }
+}
+
+// Sound under `min_specialization`: `BumpAlloc` is a specialization marker with no items, and
+// its contract keeps every impl free of lifetime conditions (above), so the specialized answer
+// never depends on a lifetime codegen erases. `TrivialClone`, which `spec` specializes on, is
+// the same kind of marker.
+impl<T: BumpAlloc + ?Sized> IsArena for T {
+    #[inline]
+    fn is_arena() -> bool {
+        true
+    }
+}
 
 // SAFETY: delegating through a shared reference preserves the arena's bulk-reclamation contract.
 unsafe impl<A: BumpAlloc + ?Sized> BumpAlloc for &A {}
@@ -197,6 +249,9 @@ impl<T: Headed> Entries for T {
         grow_zeroed: grow_zeroed::<T>,
         shrink: shrink::<T>,
         refusal: refusal::<T>,
+        arena: <T as IsArena>::is_arena,
+        type_name: core::any::type_name::<T>,
+        who: who::<T>,
     };
 }
 
@@ -257,6 +312,11 @@ unsafe fn refusal<T: Headed>(header: NonNull<Header>) -> Option<Full> {
     Describe::refusal(unsafe { this::<T>(header) })
 }
 
+unsafe fn who<T: Headed>(header: NonNull<Header>) -> Option<Who> {
+    // SAFETY: the entries' contract, passed on.
+    Describe::who(unsafe { this::<T>(header) })
+}
+
 /// The allocator as a value: one word, `Copy`, borrowing the allocator it stands for for `'a`
 /// (see the module).
 #[derive(Clone, Copy)]
@@ -301,6 +361,51 @@ impl<'a> Alloc<'a> {
         // SAFETY: the header is live and not mutably borrowed while the handle exists
         // (invariant 3).
         unsafe { self.header.as_ref() }.table
+    }
+
+    /// The bridge for code that still holds the erased handle: `Some` exactly when this
+    /// allocator is a bump arena (its table's [`Table::arena`] flag, true for every
+    /// `T: Headed + BumpAlloc`, so for [`Bump::of`]'s and an [`Erased<A: BumpAlloc>`]'s
+    /// handle). Counted by a ratchet that only falls; deleted when signatures take an
+    /// [`Arena`].
+    #[inline]
+    pub fn arena(self) -> Option<Arena<'a>> {
+        if (self.table().arena)() {
+            // The handle heads a `T: Headed + BumpAlloc` its table was made for (invariant 1,
+            // and the flag is `T`'s) and borrows it for `'a` (invariant 3): what `Bump::of`
+            // would make of the `&'a T`.
+            Some(Arena::of(Bump { alloc: self }))
+        } else {
+            None
+        }
+    }
+
+    /// [`Alloc::arena`], or a panic naming the allocator (its [`Describe::who`] when it keeps
+    /// one, and its type) and the caller.
+    #[inline]
+    #[track_caller]
+    pub fn expect_arena(self) -> Arena<'a> {
+        match self.arena() {
+            Some(arena) => arena,
+            None => not_an_arena(self),
+        }
+    }
+}
+
+/// [`Alloc::expect_arena`]'s panic.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn not_an_arena(alloc: Alloc<'_>) -> ! {
+    let type_name = (alloc.table().type_name)();
+    match alloc.who() {
+        Some(who) => panic!(
+            "blaze_own: `Alloc::expect_arena`: `{}` (made at {}, a `{type_name}`) is not a bump arena: hand this code a frame's or an arena's handle",
+            who.name, who.at
+        ),
+        None => panic!(
+            "blaze_own: `Alloc::expect_arena`: the allocator, a `{type_name}`, is not a bump arena: hand this code a frame's or an arena's handle"
+        ),
     }
 }
 
@@ -479,6 +584,12 @@ impl Describe for Alloc<'_> {
         // SAFETY: the handle's invariants are the entry's contract.
         unsafe { (self.table().refusal)(self.header) }
     }
+
+    #[inline]
+    fn who(&self) -> Option<Who> {
+        // SAFETY: the handle's invariants are the entry's contract.
+        unsafe { (self.table().who)(self.header) }
+    }
 }
 
 // SAFETY: a copy is the same address, so the same allocator (invariant 3); copying or dropping
@@ -524,6 +635,11 @@ impl Describe for SharedAlloc<'_> {
     #[inline]
     fn refusal(&self) -> Option<Full> {
         self.alloc.refusal()
+    }
+
+    #[inline]
+    fn who(&self) -> Option<Who> {
+        self.alloc.who()
     }
 }
 
@@ -599,6 +715,11 @@ impl Describe for Bump<'_> {
     fn refusal(&self) -> Option<Full> {
         self.alloc.refusal()
     }
+
+    #[inline]
+    fn who(&self) -> Option<Who> {
+        self.alloc.who()
+    }
 }
 
 impl<'a> Bump<'a> {
@@ -614,22 +735,30 @@ impl<'a> Bump<'a> {
         self.alloc
     }
 
-    /// Moves `value` into this bump arena, returning a `&'a mut T` reclaimed when the arena drops.
+    /// Moves `value` into this bump arena, returning a `&'a mut T` reclaimed when the arena drops:
+    /// [`Arena::put`], the one home, under the old name for its callers.
     #[inline]
+    #[track_caller]
     pub fn alloc_val<T>(self, value: T) -> &'a mut T {
-        crate::Box::into_bump_ref(crate::Box::new_in(value, self))
+        Arena::of(self).put(value)
     }
 
-    /// Copies `values` into this bump arena, returning a slice reclaimed when the arena drops.
+    /// Copies `values` into this bump arena, returning a slice reclaimed when the arena drops:
+    /// [`Arena::put_slice`].
     #[inline]
+    #[track_caller]
     pub fn alloc_slice_copy<T: Copy>(self, values: &[T]) -> &'a mut [T] {
-        crate::Vec::from_slice_in(values, self).into_bump_slice()
+        Arena::of(self).put_slice(values)
     }
 
-    /// Copies `text` into this bump arena, returning a `&'a mut str` reclaimed when the arena drops.
+    /// Copies `text` into this bump arena, returning a `&'a mut str` reclaimed when the arena
+    /// drops: [`Arena::put_slice`] of its bytes.
     #[inline]
+    #[track_caller]
     pub fn alloc_str(self, text: &str) -> &'a mut str {
-        crate::String::from_str_in(text, self).into_bump_str()
+        let bytes = Arena::of(self).put_slice(text.as_bytes());
+        // SAFETY: the bytes are a copy of `text`'s, which are UTF-8.
+        unsafe { core::str::from_utf8_unchecked_mut(bytes) }
     }
 }
 
@@ -767,6 +896,16 @@ impl<A: Allocator> Erased<A> {
         Bump::of(self)
     }
 
+    /// The [`Arena`] of a bump allocator, borrowing `self`: `Arena::of_frame(self)`, the form
+    /// a test or a caller with a header-less frame (`Erased::new(&frame)`) writes.
+    #[inline]
+    pub fn arena(&self) -> Arena<'_>
+    where
+        A: BumpAlloc,
+    {
+        Arena::of(Bump::of(self))
+    }
+
     pub fn inner(&self) -> &A {
         &self.inner
     }
@@ -825,6 +964,11 @@ impl<A: Allocator> Describe for Erased<A> {
     #[inline]
     fn refusal(&self) -> Option<Full> {
         Describe::refusal(&self.inner)
+    }
+
+    #[inline]
+    fn who(&self) -> Option<Who> {
+        Describe::who(&self.inner)
     }
 }
 

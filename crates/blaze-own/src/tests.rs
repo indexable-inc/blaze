@@ -80,6 +80,9 @@ mod spec;
 mod shapes;
 // `Heap4` against a sorted vector, and its plant's typed control.
 mod heap4;
+// The arena containers that do not carry their allocator (`Arena`, `FrameVec`'s added methods,
+// `FrameString`, `FrameDeque`) against std's, never calling the arena back.
+mod arena;
 
 // ---------------------------------------------------------------------------------------------
 // The counting allocator.

@@ -133,6 +133,119 @@ pub fn bump() -> crate::Bump<'static> {
     BUMP.bump()
 }
 
+/// A `'static` [`Arena`](crate::Arena) over [`bump`]: what a test of arena-lived code passes
+/// (`UNMANAGED-RULES.md` section 3).
+pub fn arena() -> crate::Arena<'static> {
+    crate::Arena::of(bump())
+}
+
+/// A bump arena over another one that counts the calls an arena container must never make:
+/// `deallocate`, `grow` and `shrink` (none is passed on: a free is dropped, a resize is a fresh
+/// block and a copy). The evidence for [`Arena`](crate::Arena)'s point 1, for `FrameVec`,
+/// `FrameString`, `FrameDeque` and blaze-hash's `FrameMap`: a test runs a container over
+/// `Arena::of_frame(&Erased::new(CountingBump::new(&inline)))` and asserts
+/// [`CountingBump::assert_never_freed`]. Over an [`Inline`](crate::Inline) it also refuses when
+/// the buffer is full, for the failure paths.
+pub struct CountingBump<A> {
+    inner: A,
+    frees: AtomicUsize,
+    grows: AtomicUsize,
+    shrinks: AtomicUsize,
+}
+
+impl<A> CountingBump<A> {
+    /// Counts the calls made of `inner`, none yet.
+    pub const fn new(inner: A) -> CountingBump<A> {
+        CountingBump { inner, frees: AtomicUsize::new(0), grows: AtomicUsize::new(0), shrinks: AtomicUsize::new(0) }
+    }
+
+    /// The `deallocate` calls made.
+    pub fn frees(&self) -> usize {
+        self.frees.load(Relaxed)
+    }
+
+    /// The `grow` and `grow_zeroed` calls made.
+    pub fn grows(&self) -> usize {
+        self.grows.load(Relaxed)
+    }
+
+    /// The `shrink` calls made.
+    pub fn shrinks(&self) -> usize {
+        self.shrinks.load(Relaxed)
+    }
+
+    /// Panics, naming the count, unless no `deallocate`, `grow` or `shrink` was made.
+    #[track_caller]
+    pub fn assert_never_freed(&self) {
+        let (frees, grows, shrinks) = (self.frees(), self.grows(), self.shrinks());
+        assert!(
+            frees == 0 && grows == 0 && shrinks == 0,
+            "an arena container called the arena back: {frees} deallocate, {grows} grow, {shrinks} shrink"
+        );
+    }
+}
+
+impl<A> CountingBump<A> {
+    /// A fresh block of `new` with the first `old.size()` bytes of `ptr`'s block: a resize
+    /// without a free.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is a live block of `old` from this allocator and `new.size() >= copy`.
+    unsafe fn moved(&self, ptr: NonNull<u8>, copy: usize, new: Layout) -> Result<NonNull<[u8]>, AllocError>
+    where
+        A: Allocator,
+    {
+        let block = self.inner.allocate(new)?;
+        // SAFETY: the caller's contract: `copy` bytes of the old block are live, and the fresh
+        // block has room for them and does not overlap a live block.
+        unsafe { core::ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast::<u8>().as_ptr(), copy) };
+        Ok(block)
+    }
+}
+
+// SAFETY: a block is the inner allocator's, handed out once and never given back (a free is
+// counted and dropped), so blocks never overlap; a resize is a fresh block of the inner one
+// with the bytes copied, the old block left as it was.
+unsafe impl<A: Allocator> Allocator for CountingBump<A> {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.inner.allocate(layout)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
+        self.frees.fetch_add(1, Relaxed);
+    }
+
+    unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.grows.fetch_add(1, Relaxed);
+        // SAFETY: the caller's contract for `grow`: `new` is at least `old`.
+        unsafe { self.moved(ptr, old.size(), new) }
+    }
+
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.grows.fetch_add(1, Relaxed);
+        // SAFETY: as `grow`.
+        let block = unsafe { self.moved(ptr, old.size(), new)? };
+        // SAFETY: the bytes past `old.size()` are the fresh block's own.
+        unsafe { block.cast::<u8>().as_ptr().add(old.size()).write_bytes(0, block.len() - old.size()) };
+        Ok(block)
+    }
+
+    unsafe fn shrink(&self, ptr: NonNull<u8>, _old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.shrinks.fetch_add(1, Relaxed);
+        // SAFETY: the caller's contract for `shrink`: `new` is at most `old`, so its size of
+        // bytes are live.
+        unsafe { self.moved(ptr, new.size(), new) }
+    }
+}
+
+// SAFETY: nothing is given back to the inner arena (above), so a block lives as long as the
+// inner one keeps it: for a borrow of `self`, since `A: BumpAlloc` keeps it for the borrow of
+// `A` that `self` holds or is. Holds for every lifetime in `A`.
+unsafe impl<A: crate::BumpAlloc> crate::BumpAlloc for CountingBump<A> {}
+
 /// The byte a fresh block is filled with.
 pub const POISON: u8 = 0xA5;
 

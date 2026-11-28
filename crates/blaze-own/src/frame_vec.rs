@@ -20,16 +20,17 @@ use core::{
     borrow::{Borrow, BorrowMut},
     fmt,
     hash::{Hash, Hasher},
+    iter::FusedIterator,
     marker::PhantomData,
-    mem::{DropGuard, size_of},
-    ops::{Deref, DerefMut, Index, IndexMut},
+    mem::{DropGuard, ManuallyDrop, size_of},
+    ops::{Bound, Deref, DerefMut, Index, IndexMut, RangeBounds},
     ptr::{self, NonNull},
     slice::{self, SliceIndex},
 };
 
 use crate::{
     brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
-    error::{AllocFailure, fail},
+    error::{AllocFailure, fail, fail_in},
     spec::CloneSlice,
     vec::Refused,
 };
@@ -624,7 +625,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
         let (new_cap, new_layout) = self.raw.plan_grow(additional, exact)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
         // Allocate a fresh slice from the bump arena; never call `deallocate` on the old slice.
-        let block = arena.alloc().allocate(new_layout).map_err(|_| refused)?;
+        let block = arena.inner().allocate(new_layout).map_err(|_| refused)?;
         let new_ptr: NonNull<T> = block.cast();
         let len = self.raw.len();
         if len > 0 {
@@ -732,9 +733,12 @@ impl<'id, T, I: LenIdx> Default for FrameVec<'id, T, I> {
     }
 }
 
-// SAFETY (`may_dangle`): `Drop` drops only the owned `T` elements (which `RawParts::_owns:
-// PhantomData<T>` reports to dropck) and never reads `'id` or any allocator.
-unsafe impl<#[may_dangle] 'id, #[may_dangle] T, I: LenIdx> Drop for FrameVec<'id, T, I> {
+// SAFETY (`may_dangle` on `T` only): `Drop` drops only the owned `T` elements (which
+// `RawParts::_owns: PhantomData<T>` reports to dropck) and reads nothing a `T` borrows. NOT on
+// `'id`: the elements sit in the arena borrowed for `'id`, and dropping them reads that memory,
+// so `'id` must be live at the drop (else a vector declared before its frame would drop its
+// elements out of freed blocks: `Arena`'s point 4).
+unsafe impl<'id, #[may_dangle] T, I: LenIdx> Drop for FrameVec<'id, T, I> {
     #[inline]
     fn drop(&mut self) {
         let len = self.raw.len();
@@ -1362,6 +1366,466 @@ impl<T: Hash, I: LenIdx> Hash for UnmanagedVec<'_, T, I> {
     }
 }
 
+/// The rest of `Vec`'s surface, arena-lived (`UNMANAGED-RULES.md` section 2): what moving the
+/// tree's `AVec`s over needs. A method that may grow takes the arena first after `self`
+/// (`v.insert(&arena, i, x)`, `v.extend(&arena, iter)`); its `try_` twin returns the refusal
+/// and leaves the vector as it was (with every element pushed before the refusal, for
+/// `try_extend`). The methods that only move, drop or read (`remove`, `retain`, `dedup`,
+/// `drain`, `into_slice`) take no arena. A panic out of a caller's closure or an element's
+/// drop leaves the vector whole: every slot is counted once, never dropped twice (the guards
+/// below, `DropGuard`s as in `RawParts`).
+impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
+    /// Inserts `value` at `index`, shifting the rest right; a refused growth gives the value
+    /// back with why, the vector unchanged.
+    ///
+    /// # Panics
+    ///
+    /// When `index > len`.
+    #[track_caller]
+    pub fn try_insert<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        index: usize,
+        value: T,
+    ) -> Result<(), Refused<T>> {
+        let len = self.len();
+        assert!(index <= len, "insertion index (is {index}) should be <= len (is {len})");
+        if self.raw.len == self.raw.cap
+            && let Err(why) = self.try_grow_cold(1, false, arena)
+        {
+            return Err(Refused { value, why });
+        }
+        let base = self.raw.as_mut_ptr();
+        // SAFETY: `len < cap` now, so slots `index..=len` are in the block; the tail moves one
+        // right (an overlapping copy), then `value` is written into the slot it left.
+        unsafe {
+            let at = base.add(index);
+            ptr::copy(at, at.add(1), len - index);
+            at.write(value);
+        }
+        // SAFETY: `len < cap <= I::MAX_USIZE`, so `len + 1` fits in `I`.
+        self.raw.len = unsafe { I::from_usize(len + 1).unwrap_unchecked() };
+        Ok(())
+    }
+
+    /// [`FrameVec::try_insert`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn insert<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, index: usize, value: T) {
+        if let Err(refused) = self.try_insert(arena, index, value) {
+            fail_in(refused.why, arena.inner());
+        }
+    }
+
+    /// Removes and returns the element at `index`, shifting the rest left.
+    ///
+    /// # Panics
+    ///
+    /// When `index >= len`.
+    #[track_caller]
+    pub fn remove(&mut self, index: usize) -> T {
+        let len = self.len();
+        assert!(index < len, "removal index (is {index}) should be < len (is {len})");
+        #[cfg(test)]
+        if crate::plant::on(crate::plant::Plant::FrameRemoveSwaps) {
+            return self.raw.swap_remove(index);
+        }
+        let base = self.raw.as_mut_ptr();
+        // SAFETY: `index < len`, so the slot holds a value, read once; the slots after it move
+        // one left over it (an overlapping copy), and the length drops by one, so the old last
+        // slot is no longer counted.
+        unsafe {
+            let at = base.add(index);
+            let value = at.read();
+            ptr::copy(at.add(1), at, len - index - 1);
+            self.raw.len = I::from_usize(len - 1).unwrap_unchecked();
+            value
+        }
+    }
+
+    /// Keeps the elements `keep` accepts, in order, dropping the rest.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        self.retain_mut(|value| keep(value));
+    }
+
+    /// [`FrameVec::retain`], `keep` given each element to change.
+    pub fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        let original = self.len();
+        if original == 0 {
+            return;
+        }
+        let base = self.raw.as_mut_ptr();
+        // Counted empty while it runs: a `keep` or a drop that panics leaves the guard to close
+        // the gap and count what is kept, never a slot dropped twice or a hole counted.
+        self.raw.len = I::ZERO;
+        let mut walk =
+            DropGuard::new(Retain { len: &mut self.raw.len, processed: 0, deleted: 0, original }, |walk| {
+                walk.close(base);
+            });
+        while walk.processed < original {
+            // SAFETY: `processed < original`: the slot holds a value not yet looked at, lent
+            // alone (the guard holds only the length).
+            let cur: *mut T = unsafe { base.add(walk.processed) };
+            // SAFETY: as above.
+            if !keep(unsafe { &mut *cur }) {
+                walk.processed += 1;
+                walk.deleted += 1;
+                // SAFETY: counted processed and deleted first, so a panic in this drop leaves
+                // it to no one: dropped once.
+                unsafe { ptr::drop_in_place(cur) };
+                continue;
+            }
+            if walk.deleted > 0 {
+                // SAFETY: slot `processed - deleted` is a hole (moved down or dropped); the kept
+                // value moves there and its own slot becomes the next hole.
+                unsafe { ptr::copy_nonoverlapping(cur, base.add(walk.processed - walk.deleted), 1) };
+            }
+            walk.processed += 1;
+        }
+    }
+
+    /// Removes consecutive equal elements, keeping the first of each run.
+    pub fn dedup(&mut self)
+    where
+        T: PartialEq,
+    {
+        self.dedup_by(|a, b| a == b);
+    }
+
+    /// Removes consecutive elements of equal `key`, keeping the first of each run.
+    pub fn dedup_by_key<K: PartialEq>(&mut self, mut key: impl FnMut(&mut T) -> K) {
+        self.dedup_by(|a, b| key(a) == key(b));
+    }
+
+    /// Removes each element `same(it, the last kept)` accepts, keeping the first of each run.
+    pub fn dedup_by(&mut self, mut same: impl FnMut(&mut T, &mut T) -> bool) {
+        let original = self.len();
+        if original <= 1 {
+            return;
+        }
+        let base = self.raw.as_mut_ptr();
+        // As `retain_mut`: counted empty while it runs, the guard closes the gap.
+        self.raw.len = I::ZERO;
+        let mut gap = DropGuard::new(Dedup { len: &mut self.raw.len, read: 1, write: 1, original }, |gap| {
+            gap.close(base);
+        });
+        while gap.read < original {
+            // SAFETY: `read < original` holds a value not yet looked at; `write - 1 < read` is
+            // the last kept value: two distinct live slots, lent alone.
+            let (cur, kept): (*mut T, *mut T) = unsafe { (base.add(gap.read), base.add(gap.write - 1)) };
+            // SAFETY: as above.
+            if same(unsafe { &mut *cur }, unsafe { &mut *kept }) {
+                gap.read += 1;
+                // SAFETY: counted read first, so a panic in this drop never drops it again.
+                unsafe { ptr::drop_in_place(cur) };
+            } else {
+                if gap.write != gap.read {
+                    // SAFETY: `write < read`: slot `write` is a hole; the value moves there and
+                    // its own slot becomes one.
+                    unsafe { ptr::copy_nonoverlapping(cur, base.add(gap.write), 1) };
+                }
+                gap.write += 1;
+                gap.read += 1;
+            }
+        }
+    }
+
+    /// Appends every item of `items`; a refused growth is returned, the vector holding what
+    /// it held and every item pushed before (the item that did not fit and the rest of the
+    /// iterator are dropped).
+    pub fn try_extend<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        items: impl IntoIterator<Item = T>,
+    ) -> Result<(), AllocFailure> {
+        let mut items = items.into_iter();
+        self.try_reserve(items.size_hint().0, arena)?;
+        while let Some(value) = items.next() {
+            if self.raw.len == self.raw.cap {
+                let more = items.size_hint().0.saturating_add(1);
+                self.try_grow_cold(more, false, arena)?;
+            }
+            // SAFETY: `len < cap` now holds.
+            unsafe { self.raw.push_unchecked(value) };
+        }
+        Ok(())
+    }
+
+    /// [`FrameVec::try_extend`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn extend<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, items: impl IntoIterator<Item = T>) {
+        if let Err(failure) = self.try_extend(arena, items) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    /// A vector of `items` in `arena`.
+    pub fn try_from_iter_in<A: Allocator>(
+        arena: &BrandedBump<'id, A>,
+        items: impl IntoIterator<Item = T>,
+    ) -> Result<Self, AllocFailure> {
+        let mut vec = Self::new();
+        vec.try_extend(arena, items)?;
+        Ok(vec)
+    }
+
+    /// [`FrameVec::try_from_iter_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn from_iter_in<A: Allocator>(arena: &BrandedBump<'id, A>, items: impl IntoIterator<Item = T>) -> Self {
+        match Self::try_from_iter_in(arena, items) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
+    /// Takes the elements of `range` out, in order, as the iterator is walked; the elements
+    /// after it move down when the iterator is dropped. A drain that is leaked
+    /// (`mem::forget`) leaves the vector shortened to `range.start`: its tail is lost, never a
+    /// moved-out slot exposed.
+    ///
+    /// # Panics
+    ///
+    /// When the range starts after it ends or ends past `len`.
+    #[track_caller]
+    pub fn drain(&mut self, range: impl RangeBounds<usize>) -> Drain<'_, T, I> {
+        let len = self.len();
+        let (start, end) = bounds(&range, len);
+        // SAFETY: `start <= len <= I::MAX_USIZE`.
+        self.raw.len = unsafe { I::from_usize(start).unwrap_unchecked() };
+        Drain {
+            base: self.raw.ptr_non_null(),
+            next: start,
+            end,
+            tail: end,
+            tail_len: len - end,
+            len: &mut self.raw.len,
+            _owns: PhantomData,
+        }
+    }
+
+    /// The elements as a slice that lives as long as the arena borrow: the vector is
+    /// consumed, its block left to the arena (which frees it in bulk). For `T: Copy` only, so
+    /// no element has a drop to lose; a type whose drop matters stays in a `FrameVec`.
+    #[inline]
+    pub fn into_slice(self) -> &'id mut [T]
+    where
+        T: Copy,
+    {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: slots `0..len` hold initialized values; the block is the arena's, live for
+        // `'id` (`Arena`'s points 1 to 4: the vector grew only through an `Arena<'id>`, and no
+        // arena container frees), and the one owner is consumed here without its drop, which
+        // `T: Copy` does not need. An empty vector's pointer is dangling and aligned, a valid
+        // empty slice.
+        unsafe { slice::from_raw_parts_mut(this.raw.ptr_non_null().as_ptr(), this.raw.len()) }
+    }
+
+    /// Inserts `value` where the vector stays sorted by `Ord`, after the elements equal to it,
+    /// and returns its index: the vector must be sorted already. A refused growth gives the
+    /// value back with why, the vector unchanged. (A map's insert-or-replace looks first:
+    /// `binary_search_by_key`, then `v[i] = ..` or `insert(&arena, i, ..)`.)
+    pub fn try_sorted_insert<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, value: T) -> Result<usize, Refused<T>>
+    where
+        T: Ord,
+    {
+        let at = self.as_slice().partition_point(|held| *held <= value);
+        self.try_insert(arena, at, value)?;
+        Ok(at)
+    }
+
+    /// [`FrameVec::try_sorted_insert`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn sorted_insert<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, value: T) -> usize
+    where
+        T: Ord,
+    {
+        match self.try_sorted_insert(arena, value) {
+            Ok(at) => at,
+            Err(refused) => fail_in(refused.why, arena.inner()),
+        }
+    }
+
+    /// [`FrameVec::try_sorted_insert`] by `key`: the vector sorted by it, `value` after the
+    /// elements of an equal key.
+    pub fn try_sorted_insert_by_key<A: Allocator, K: Ord>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        value: T,
+        mut key: impl FnMut(&T) -> K,
+    ) -> Result<usize, Refused<T>> {
+        let wanted = key(&value);
+        let at = self.as_slice().partition_point(|held| key(held) <= wanted);
+        self.try_insert(arena, at, value)?;
+        Ok(at)
+    }
+
+    /// [`FrameVec::try_sorted_insert_by_key`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn sorted_insert_by_key<A: Allocator, K: Ord>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        value: T,
+        key: impl FnMut(&T) -> K,
+    ) -> usize {
+        match self.try_sorted_insert_by_key(arena, value, key) {
+            Ok(at) => at,
+            Err(refused) => fail_in(refused.why, arena.inner()),
+        }
+    }
+}
+
+/// The bounds of `range` in a vector of `len`, as `Vec::drain` checks them.
+#[track_caller]
+fn bounds(range: &impl RangeBounds<usize>, len: usize) -> (usize, usize) {
+    let start = match range.start_bound() {
+        Bound::Included(&start) => start,
+        Bound::Excluded(&start) => start.checked_add(1).expect("a range that starts after usize::MAX"),
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(&end) => end.checked_add(1).expect("a range that ends after usize::MAX"),
+        Bound::Excluded(&end) => end,
+        Bound::Unbounded => len,
+    };
+    assert!(start <= end, "range start (is {start}) should be <= end (is {end})");
+    assert!(end <= len, "range end (is {end}) should be <= len (is {len})");
+    (start, end)
+}
+
+/// [`FrameVec::retain_mut`]'s walk: `processed` slots looked at, `deleted` of them removed.
+struct Retain<'l, I: LenIdx> {
+    len: &'l mut I,
+    processed: usize,
+    deleted: usize,
+    original: usize,
+}
+
+impl<I: LenIdx> Retain<'_, I> {
+    /// Moves the slots not yet looked at down over the holes, and counts what is kept.
+    fn close<T>(self, base: *mut T) {
+        let rest = self.original - self.processed;
+        if self.deleted > 0 && rest > 0 {
+            // SAFETY: slots `processed..original` hold values not yet looked at; the `deleted`
+            // slots below them are holes: an overlapping move down.
+            unsafe { ptr::copy(base.add(self.processed), base.add(self.processed - self.deleted), rest) };
+        }
+        // SAFETY: `original - deleted <= original <= I::MAX_USIZE`.
+        *self.len = unsafe { I::from_usize(self.original - self.deleted).unwrap_unchecked() };
+    }
+}
+
+/// [`FrameVec::dedup_by`]'s walk: `read` slots looked at, the first `write` kept.
+struct Dedup<'l, I: LenIdx> {
+    len: &'l mut I,
+    read: usize,
+    write: usize,
+    original: usize,
+}
+
+impl<I: LenIdx> Dedup<'_, I> {
+    /// Moves the slots not yet looked at down to the last kept one, and counts what is kept.
+    fn close<T>(self, base: *mut T) {
+        let rest = self.original - self.read;
+        if rest > 0 && self.write != self.read {
+            // SAFETY: slots `read..original` hold values not yet looked at; `write..read` are
+            // holes: an overlapping move down.
+            unsafe { ptr::copy(base.add(self.read), base.add(self.write), rest) };
+        }
+        // SAFETY: `write + rest <= original <= I::MAX_USIZE`.
+        *self.len = unsafe { I::from_usize(self.write + rest).unwrap_unchecked() };
+    }
+}
+
+/// The elements of a range of a [`FrameVec`], taken by value ([`FrameVec::drain`]).
+pub struct Drain<'v, T, I: LenIdx = u32> {
+    /// The vector's length, `range.start` while the drain lives.
+    len: &'v mut I,
+    base: NonNull<T>,
+    /// The range's elements not yet taken: `next..end`.
+    next: usize,
+    end: usize,
+    /// The elements after the range: `tail..tail + tail_len`, moved down at the drop.
+    tail: usize,
+    tail_len: usize,
+    _owns: PhantomData<T>,
+}
+
+// SAFETY: a `Drain` owns the elements not yet taken and borrows the vector mutably, as a
+// `&mut FrameVec` would.
+unsafe impl<T: Send, I: LenIdx> Send for Drain<'_, T, I> {}
+// SAFETY: `&Drain` reaches only `&[T]` (`as_slice`).
+unsafe impl<T: Sync, I: LenIdx> Sync for Drain<'_, T, I> {}
+
+impl<T, I: LenIdx> Drain<'_, T, I> {
+    /// The elements not yet taken.
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: slots `next..end` hold values not yet taken.
+        unsafe { slice::from_raw_parts(self.base.as_ptr().add(self.next), self.end - self.next) }
+    }
+}
+
+impl<T, I: LenIdx> Iterator for Drain<'_, T, I> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if self.next == self.end {
+            return None;
+        }
+        // SAFETY: `next < end`: a value not yet taken, read once (`next` moves past it).
+        let value = unsafe { self.base.as_ptr().add(self.next).read() };
+        self.next += 1;
+        Some(value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.end - self.next;
+        (left, Some(left))
+    }
+}
+
+impl<T, I: LenIdx> DoubleEndedIterator for Drain<'_, T, I> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        if self.next == self.end {
+            return None;
+        }
+        self.end -= 1;
+        // SAFETY: the old `end - 1` is a value not yet taken, read once (`end` moves below it).
+        Some(unsafe { self.base.as_ptr().add(self.end).read() })
+    }
+}
+
+impl<T, I: LenIdx> ExactSizeIterator for Drain<'_, T, I> {}
+impl<T, I: LenIdx> FusedIterator for Drain<'_, T, I> {}
+
+impl<T: fmt::Debug, I: LenIdx> fmt::Debug for Drain<'_, T, I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Drain").field(&self.as_slice()).finish()
+    }
+}
+
+impl<T, I: LenIdx> Drop for Drain<'_, T, I> {
+    fn drop(&mut self) {
+        let (next, end) = (self.next, self.end);
+        self.next = self.end;
+        let (base, tail, tail_len) = (self.base, self.tail, self.tail_len);
+        // Moves the tail down however the drops below end.
+        let _tail = DropGuard::new(&mut *self.len, move |len| {
+            let start = len.to_usize();
+            if tail_len > 0 && tail != start {
+                // SAFETY: slots `tail..tail + tail_len` hold the tail; `start..tail` are taken
+                // or dropped: an overlapping move down.
+                unsafe { ptr::copy(base.as_ptr().add(tail), base.as_ptr().add(start), tail_len) };
+            }
+            // SAFETY: `start + tail_len` is at most the vector's length before the drain.
+            *len = unsafe { I::from_usize(start + tail_len).unwrap_unchecked() };
+        });
+        // SAFETY: slots `next..end` hold values not yet taken, dropped once here.
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(base.as_ptr().add(next), end - next)) };
+    }
+}
+
 // Compile-time hardware-floor layout proofs (64-bit targets).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -1396,9 +1860,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        BumpAlloc, Inline,
-        brand::{BrandedAlloc, BrandedBump, DropWith, with_brand},
-        testing::{Counting, TestHeap, every_failure},
+        BumpAlloc, Erased, Inline,
+        brand::{Arena, BrandedAlloc, DropWith, with_brand},
+        testing::{Counting, CountingBump, TestHeap, every_failure},
     };
 
     /// Bump allocator wrapper that panics if `deallocate` is ever called.
@@ -1453,8 +1917,9 @@ mod tests {
     #[test]
     fn frame_vec_growth_and_ops_without_dealloc() {
         let inline = Inline::<4096>::new();
-        with_brand(|brand| {
-            let arena = BrandedBump::new(NoDeallocBump(&inline), brand);
+        with_brand(|_| {
+            let erased = Erased::new(NoDeallocBump(&inline));
+            let arena = Arena::of_frame(&erased);
             let mut v = FrameVec::<u64>::new();
             assert!(v.is_empty());
             assert_eq!(v.len(), 0);
@@ -1503,8 +1968,9 @@ mod tests {
         let inline = Inline::<4096>::new();
         let drops = Cell::new(0usize);
 
-        with_brand(|brand| {
-            let arena = BrandedBump::new(NoDeallocBump(&inline), brand);
+        with_brand(|_| {
+            let erased = Erased::new(NoDeallocBump(&inline));
+            let arena = Arena::of_frame(&erased);
             let mut v = FrameVec::<_>::new();
             for id in 0..20u32 {
                 v.push(DropCounter { id, drops: &drops }, &arena);
@@ -1545,8 +2011,9 @@ mod tests {
     #[test]
     fn frame_vec_zst_and_small_index_overflow() {
         let inline = Inline::<64>::new();
-        with_brand(|brand| {
-            let arena = BrandedBump::new(NoDeallocBump(&inline), brand);
+        with_brand(|_| {
+            let erased = Erased::new(NoDeallocBump(&inline));
+            let arena = Arena::of_frame(&erased);
 
             // ZST never allocates even on a tiny arena.
             let mut zst = FrameVec::<()>::new();
@@ -1579,8 +2046,9 @@ mod tests {
     fn frame_vec_oom_preserves_contents() {
         // 32 bytes fits one initial slice of 4 u64s (32 B), then refuses growth to 8 u64s (64 B).
         let inline = Inline::<32>::new();
-        with_brand(|brand| {
-            let arena = BrandedBump::new(&inline, brand);
+        with_brand(|_| {
+            let erased = Erased::new(&inline);
+            let arena = Arena::of_frame(&erased);
             let mut v = FrameVec::<u64>::new();
             for i in 0..4u64 {
                 v.try_push(i, &arena).expect("fits in initial 32-byte slice");
