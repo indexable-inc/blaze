@@ -35,6 +35,7 @@ use std::vec::Vec;
 use blaze_build::StaticItem;
 use blaze_build::data::{DataAlloc, DataRecord, DataTarget};
 use blaze_lower::head;
+use blaze_own::Alloc;
 use blaze_typeck as tc;
 use blaze_typeck::{Checked, ItemKey};
 
@@ -83,7 +84,10 @@ impl Statics {
 /// `extern "C" { pub static secp256k1_context_no_precomp: *const Context; }` was evaluated
 /// as a Rust static and refused for its missing initializer (tempo t1855d).
 pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bodies: impl Iterator<Item = &'c Checked<'static>>) -> (Statics, Vec<(ItemKey, Box<str>), Global>) {
-    let mut todo: Vec<ItemKey, Global> = Vec::new_in(Global);
+    // The work list and the done set live across `ensure_want`, which may check bodies and so
+    // reset the per-body scratch (`work_alloc`): they take the store's own allocator.
+    let lists = r.store.tys.alloc();
+    let mut todo: Vec<ItemKey, Alloc<'static>> = Vec::new_in(lists);
     for c in bodies {
         todo.extend(c.expr_defs.column::<1>().iter().filter_map(|d| match d {
             tc::Def::Static(k, _) => Some(*k),
@@ -93,7 +97,7 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bod
     // Popped from the end: sorted descending, so the smallest key is evaluated first.
     todo.sort_unstable_by(|a, b| b.cmp(a));
     todo.dedup();
-    let mut done: Vec<ItemKey, Global> = Vec::new_in(Global);
+    let mut done: Vec<ItemKey, Alloc<'static>> = Vec::new_in(lists);
     let mut values: Vec<(ItemKey, DataRecord<Global>), Global> = Vec::new_in(Global);
     let mut kinds: Vec<(ItemKey, StaticItem), Global> = Vec::new_in(Global);
     let mut refused: Vec<(ItemKey, Box<str>), Global> = Vec::new_in(Global);
