@@ -49,8 +49,8 @@ rustc_lexer.workspace = true
 blaze-sim.workspace = true
 # The rules examples' baseline digests: 64-bit FNV-1a of each expansion's rendering.
 blaze-hash.workspace = true
-# `Alloc::global()`: the tests' handle.
-blaze-own = { workspace = true, features = ["std", "testing"] }
+# `blaze_own::testing::heap().alloc()`: the tests' root allocator.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
