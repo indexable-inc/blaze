@@ -3830,7 +3830,7 @@ mod wasm64_probe_table_tests {
         )
         .as_bytes();
 
-        let pack_of = |files: &[(&str, &[u8])]| -> std::vec::Vec<u8> {
+        let pack_of = |files: &[(&str, &[u8])]| -> OwnVec<u8, _> {
             let limits = blaze_fetch::pack::Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
             let mut builder = blaze_fetch::pack::Builder::new(
                 blaze_fetch::pack::Kind::Tree,
@@ -3843,14 +3843,17 @@ mod wasm64_probe_table_tests {
             for &(p, b) in files {
                 builder.file(p, blaze_fetch::Mode::File, b).expect("pack file");
             }
-            builder.finish().expect("pack finish").to_vec()
+            let finished = builder.finish().expect("pack finish");
+            let mut out = OwnVec::new_in(alloc);
+            out.extend_from_slice(&finished);
+            out
         };
         let core_bytes = pack_of(&[("src/lib.rs", core_src)]);
         let std_bytes = pack_of(&[("src/lib.rs", std_src)]);
         let core_pack = PackView::open_verified(&core_bytes).expect("core pack");
         let std_pack = PackView::open_verified(&std_bytes).expect("std pack");
 
-        let tc_units = std::vec![
+        let tc_units = [
             TcUnit {
                 name: "core",
                 edition: Edition::E2024,
@@ -3885,10 +3888,11 @@ mod wasm64_probe_table_tests {
 
         let feat_rows = scan_wasm64_feature_rows(WASM64_TARGET, &tc_units, &tc_at, &tc_cfg, &arena, alloc)
             .expect("scan wasm64 feature rows");
-        let mut table: std::vec::Vec<_> =
+        let mut table = OwnVec::new_in(alloc);
+        table.extend_from_slice(
             blaze_world::script_setting::pinned_table(WASM64_TARGET, ["core", "std"].into_iter(), alloc)
-                .as_slice()
-                .to_vec();
+                .as_slice(),
+        );
         table.extend_from_slice(feat_rows.as_slice());
         table.sort_unstable_by_key(|r| r.key);
 
@@ -3912,10 +3916,13 @@ mod wasm64_probe_table_tests {
 
         // If the host's pinned toolchain shelf is installed under `$HOME/.blaze/v2/toolchain`,
         // ALSO verify against the real pinned `wasm64-blaze-wasip1` `core`/`std` packs!
-        if let Ok(home) = std::env::var("HOME") {
-            let shelf_path = std::path::PathBuf::from(home).join(".blaze/v2/toolchain");
+        let probe_tmp = blaze_core::temp::TempDir::for_test("wasm64-probe-home-");
+        let native_io = bstd::test::native(probe_tmp.path()).expect("native io");
+        let home_var = bstd::env::VarName::new("HOME").expect("HOME");
+        if let Ok(Some(home)) = native_io.need_env().expect("env").get(&home_var) {
+            let shelf_path = super::PathBuf::from(home).join(".blaze/v2/toolchain");
             let tc_id = blaze_toolchain::PINNED;
-            if shelf_path.join(std::format!("{tc_id}")).is_file() {
+            if shelf_path.join(bstd::mem::format_in!(&frame, "{tc_id}").as_str()).is_file() {
                 let mut shelf = blaze_ladder::crates::DirShelf::new(shelf_path.to_string_lossy().into_owned());
                 let mf = blaze_toolchain::shelf::open_manifest(&mut shelf, tc_id).expect("real manifest");
                 let view = ToolchainView::open(mf.as_ref(), tc_id).expect("real view");
@@ -3996,7 +4003,7 @@ mod wasm64_probe_table_tests {
                 real_table.extend_from_slice(
                     blaze_world::script_setting::pinned_table(
                         WASM64_TARGET,
-                        real_names.iter().map(std::string::String::as_str),
+                        real_names.iter().map(|s| s.as_str()),
                         alloc,
                     )
                     .as_slice(),
@@ -4058,8 +4065,17 @@ mod tests {
         }
     }
 
-    fn make_graph<'a>(units: std::vec::Vec<Unit<'a>>, alloc: Alloc<'a>) -> UnitGraph<'a> {
-        let mut all = OwnVec::with_capacity_in(units.len(), alloc);
+    fn host_home_dir() -> Option<PathBuf> {
+        let tmp = blaze_core::temp::TempDir::for_test("wasm64-home-");
+        let io = bstd::test::native(tmp.path()).ok()?;
+        let var = bstd::env::VarName::new("HOME").ok()?;
+        let env = io.need_env().ok()?;
+        let home = env.get(&var).ok().flatten()?;
+        Some(PathBuf::from(home))
+    }
+
+    fn make_graph<'a, const N: usize>(units: [Unit<'a>; N], alloc: Alloc<'a>) -> UnitGraph<'a> {
+        let mut all = OwnVec::with_capacity_in(N, alloc);
         for u in units {
             all.push(u);
         }
@@ -4079,7 +4095,7 @@ mod tests {
 
         // Standard Rust build script + Rust lib dep -> false.
         let g_bs = make_graph(
-            std::vec![
+            [
                 make_unit(0, "ring", "build_script_build", UnitKind::BuildScript, "2024", &[("cc", 1)], a),
                 make_unit(1, "cc", "cc", UnitKind::Lib, "2021", &[], a),
             ],
@@ -4089,7 +4105,7 @@ mod tests {
 
         // Standard Rust proc macro + Rust lib dep -> false.
         let g_pm = make_graph(
-            std::vec![
+            [
                 make_unit(0, "serde_derive", "serde_derive", UnitKind::ProcMacro, "2021", &[("syn", 1)], a),
                 make_unit(1, "syn", "syn", UnitKind::Lib, "2021", &[], a),
             ],
@@ -4099,7 +4115,7 @@ mod tests {
 
         // Blaze-edition package's own BuildScript / ProcMacro are Rust units -> false.
         let g_blaze_host = make_graph(
-            std::vec![
+            [
                 make_unit(0, "blaze_pkg", "build_script_build", UnitKind::BuildScript, "blaze-2026.11", &[], a),
                 make_unit(1, "blaze_pm", "blaze_pm", UnitKind::ProcMacro, "blaze-2026.11", &[], a),
             ],
@@ -4110,7 +4126,7 @@ mod tests {
 
         // Build script with a blaze-edition Lib dependency -> true.
         let g_blaze_lib = make_graph(
-            std::vec![
+            [
                 make_unit(0, "app", "build_script_build", UnitKind::BuildScript, "2024", &[("helper", 1)], a),
                 make_unit(1, "helper", "helper", UnitKind::Lib, "blaze-2026.11", &[], a),
             ],
@@ -4121,7 +4137,7 @@ mod tests {
         // Negative control: renaming an unrelated crate (`package = "my-helper"`) to `dep.name = "bstd"`
         // or `"blaze_std"` must NOT pull in the toolchain's `bstd`.
         let g_alias_bstd = make_graph(
-            std::vec![
+            [
                 make_unit(0, "app", "build_script_build", UnitKind::BuildScript, "2024", &[("bstd", 1), ("blaze_std", 2)], a),
                 make_unit(1, "my-helper", "my_helper", UnitKind::Lib, "2024", &[], a),
                 make_unit(2, "other-helper", "other_helper", UnitKind::Lib, "2024", &[], a),
@@ -4132,7 +4148,7 @@ mod tests {
 
         // Resolved dependency whose target package is `"blaze-std"` (even under a renamed alias) -> true.
         let g_dep_blaze_std = make_graph(
-            std::vec![
+            [
                 make_unit(0, "app", "build_script_build", UnitKind::BuildScript, "2024", &[("my_alias", 1)], a),
                 make_unit(1, "blaze-std", "bstd", UnitKind::Lib, "2024", &[], a),
             ],
@@ -4143,7 +4159,7 @@ mod tests {
 
         // Unit whose package name is `"blaze-std"` -> true; unrelated package with `crate_name = "bstd"` -> false.
         let g_named = make_graph(
-            std::vec![
+            [
                 make_unit(0, "blaze-std", "bstd", UnitKind::Lib, "2024", &[], a),
                 make_unit(1, "unrelated-bstd", "bstd", UnitKind::Lib, "2024", &[], a),
             ],
@@ -4201,28 +4217,32 @@ mod tests {
         let tc_id = ToolchainView::id_of_bytes(bytes.as_slice());
         let tc_view = ToolchainView::open(bytes.as_slice(), tc_id).expect("open synthetic view");
         let sys = blaze_toolchain::sysroot(&tc_view, WASM64_TARGET, false).expect("synthetic sysroot");
-        let all_tc: std::vec::Vec<_> = tc_view.units(WASM64_TARGET).expect("synthetic units").collect();
+        let mut all_tc = OwnVec::new_in(a);
+        all_tc.extend(tc_view.units(WASM64_TARGET).expect("synthetic units"));
 
-        let kept_names = |needs_bstd: bool| -> std::vec::Vec<&str> {
-            let mut keep = std::vec![false; all_tc.len()];
+        let kept_names = |needs_bstd: bool| -> OwnVec<&str, _> {
+            let mut keep = OwnVec::new_in(a);
+            keep.resize(all_tc.len(), false);
             mark_wasm64_sysroot(&all_tc, sys, needs_bstd, &mut keep, a);
-            let mut names: std::vec::Vec<&str> = all_tc
-                .iter()
-                .enumerate()
-                .filter(|(u, row)| keep[*u] && (row.kind == TcUnitKind::ProcMacro || (row.kind == TcUnitKind::Lib && !row.for_host)))
-                .map(|(_, row)| tc_view.krate(row.krate).lib)
-                .collect();
+            let mut names: OwnVec<&str, _> = OwnVec::new_in(a);
+            names.extend(
+                all_tc
+                    .iter()
+                    .enumerate()
+                    .filter(|(u, row)| keep[*u] && (row.kind == TcUnitKind::ProcMacro || (row.kind == TcUnitKind::Lib && !row.for_host)))
+                    .map(|(_, row)| tc_view.krate(row.krate).lib),
+            );
             names.sort_unstable();
             names
         };
 
         assert_eq!(
-            kept_names(false),
+            kept_names(false).as_slice(),
             ["alloc", "compiler_builtins", "core", "proc_macro", "std"],
             "needs_bstd=false must keep only core/alloc/std/proc_macro closure and exclude bstd/blaze_data/sonic_rs/ref_cast_impl"
         );
         assert_eq!(
-            kept_names(true),
+            kept_names(true).as_slice(),
             ["alloc", "blaze_data", "bstd", "compiler_builtins", "core", "proc_macro", "ref_cast_impl", "sonic_rs", "std"],
             "needs_bstd=true must include bstd and its transitive closure"
         );
@@ -4231,8 +4251,8 @@ mod tests {
     #[test]
     #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
     fn wasm64_sysroot_closure_excludes_bstd_and_sonic_rs_without_needs_bstd() {
-        let home = std::env::var("HOME").expect("HOME must be set for installed toolchain test");
-        let shelf_dir = PathBuf::from(home).join(".blaze/v2/toolchain");
+        let home = host_home_dir().expect("HOME must be set for installed toolchain test");
+        let shelf_dir = home.join(".blaze/v2/toolchain");
         let tc_id = blaze_toolchain::PINNED;
         assert!(
             shelf_dir.join(tc_id.to_string()).exists(),
@@ -4243,21 +4263,26 @@ mod tests {
         let manifest_file = blaze_toolchain::shelf::open_manifest(&mut shelf, tc_id).expect("open manifest");
         let tc_view = ToolchainView::open(manifest_file.as_ref(), tc_id).expect("open view");
         let sys = blaze_toolchain::sysroot(&tc_view, WASM64_TARGET, false).expect("wasm64 sysroot");
-        let all_tc: std::vec::Vec<_> = tc_view.units(WASM64_TARGET).expect("wasm64 units").collect();
 
         let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
         let a = erased.handle();
+        let mut all_tc = OwnVec::new_in(a);
+        all_tc.extend(tc_view.units(WASM64_TARGET).expect("wasm64 units"));
 
-        let kept_names = |needs_bstd: bool| -> std::vec::Vec<std::string::String> {
-            let mut keep = std::vec![false; all_tc.len()];
+        let kept_names = |needs_bstd: bool| -> OwnVec<&str, _> {
+            let mut keep = OwnVec::new_in(a);
+            keep.resize(all_tc.len(), false);
             mark_wasm64_sysroot(&all_tc, sys, needs_bstd, &mut keep, a);
-            all_tc
-                .iter()
-                .enumerate()
-                .filter(|(u, row)| keep[*u] && (row.kind == TcUnitKind::ProcMacro || (row.kind == TcUnitKind::Lib && !row.for_host)))
-                .map(|(_, row)| tc_view.krate(row.krate).lib.to_owned())
-                .collect()
+            let mut out = OwnVec::new_in(a);
+            out.extend(
+                all_tc
+                    .iter()
+                    .enumerate()
+                    .filter(|(u, row)| keep[*u] && (row.kind == TcUnitKind::ProcMacro || (row.kind == TcUnitKind::Lib && !row.for_host)))
+                    .map(|(_, row)| tc_view.krate(row.krate).lib),
+            );
+            out
         };
 
         let rust_only = kept_names(false);
@@ -4265,14 +4290,16 @@ mod tests {
 
         for required in ["core", "alloc", "std", "proc_macro"] {
             assert!(
-                rust_only.iter().any(|n| n == required),
-                "minimal wasm64 sysroot must contain `{required}`, got {rust_only:?}"
+                rust_only.iter().any(|n| *n == required),
+                "minimal wasm64 sysroot must contain `{required}`, got {:?}",
+                rust_only.as_slice()
             );
         }
         for forbidden in ["bstd", "blaze_std", "blaze_data", "sonic_rs"] {
             assert!(
-                !rust_only.iter().any(|n| n == forbidden),
-                "minimal wasm64 sysroot must NOT contain `{forbidden}`, got {rust_only:?}"
+                !rust_only.iter().any(|n| *n == forbidden),
+                "minimal wasm64 sysroot must NOT contain `{forbidden}`, got {:?}",
+                rust_only.as_slice()
             );
         }
         assert!(
@@ -4282,13 +4309,14 @@ mod tests {
             rust_only.len()
         );
         assert!(
-            with_bstd.iter().any(|n| n == "bstd" || n == "blaze_std"),
-            "with_bstd closure should contain bstd/blaze_std, got {with_bstd:?}"
+            with_bstd.iter().any(|n| *n == "bstd" || *n == "blaze_std"),
+            "with_bstd closure should contain bstd/blaze_std, got {:?}",
+            with_bstd.as_slice()
         );
         eprintln!(
             "wasm64 sysroot counts: minimal_rust={} ({:?}), with_bstd={}",
             rust_only.len(),
-            rust_only,
+            rust_only.as_slice(),
             with_bstd.len()
         );
     }
@@ -4296,8 +4324,8 @@ mod tests {
     #[test]
     #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
     fn wasm64_compile_build_script_with_real_toolchain_excludes_bstd_and_emits_valid_wasm64() {
-        let home = std::env::var("HOME").expect("HOME must be set for installed toolchain test");
-        let real_shelf = PathBuf::from(home).join(".blaze/v2/toolchain");
+        let home = host_home_dir().expect("HOME must be set for installed toolchain test");
+        let real_shelf = home.join(".blaze/v2/toolchain");
         let tc_id = blaze_toolchain::PINNED;
         assert!(
             real_shelf.join(tc_id.to_string()).exists(),
@@ -4305,27 +4333,19 @@ mod tests {
             real_shelf.display()
         );
 
-        let tmp = std::env::temp_dir().join(std::format!(
-            "blaze-wasm64-no-ambient-bstd-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let checkout_dir = tmp.join("checkout");
-        let store_dir = tmp.join("store");
-        std::fs::create_dir_all(&checkout_dir).expect("checkout dir");
-        std::fs::create_dir_all(&store_dir).expect("store dir");
+        let scratch = ScratchDir::new("no-ambient-bstd");
+        let checkout_dir = scratch.mkdir("checkout");
+        let store_dir = scratch.mkdir("store");
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real_shelf, store_dir.join("toolchain")).expect("symlink toolchain");
-        std::fs::write(
-            checkout_dir.join("Cargo.toml"),
+        scratch.write(
+            "checkout/Cargo.toml",
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        )
-        .expect("write Cargo.toml");
-        std::fs::write(
-            checkout_dir.join("build.rs"),
+        );
+        scratch.write(
+            "checkout/build.rs",
             "fn main() {\n    println!(\"cargo:rustc-cfg=no_ambient_bstd_ok\");\n}\n",
-        )
-        .expect("write build.rs");
+        );
 
         let frame = Frame::with_reserve(16 << 20, Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
@@ -4334,7 +4354,7 @@ mod tests {
         let lock_text = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n";
         let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
         let graph = make_graph(
-            std::vec![make_unit(
+            [make_unit(
                 0,
                 "demo",
                 "build_script_build",
@@ -4380,20 +4400,16 @@ mod tests {
 
         // Verify the persisted sysroot cache contains ONLY the minimal Rust sysroot closure
         // (never bstd / sonic-rs) under its producer-keyed directory.
-        let sysroot_dir = store_dir
-            .join("wasm64-sysroot-v2")
-            .join(super::wasm64_sysroot_dir_name(tc_id, &producers, heap.alloc()).as_str());
-        let cached_count = std::fs::read_dir(&sysroot_dir)
-            .expect("read wasm64-sysroot-v2")
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-            .count();
+        let sysroot_rel = bstd::mem::format_in!(
+            &frame,
+            "store/wasm64-sysroot-v2/{}",
+            super::wasm64_sysroot_dir_name(tc_id, &producers, heap.alloc()).as_str()
+        );
+        let cached_count = scratch.count_subdirs(sysroot_rel.as_str());
         assert!(
             (4..30).contains(&cached_count),
             "expected minimal Rust sysroot cache (~15 crates, zero bstd/sonic-rs), got {cached_count}"
         );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -4532,7 +4548,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         //   2: demo BuildScript (host side, owned by unit 3)
         //   3: demo Lib (for_host = true, build_script = 2)
         let host_graph = make_graph(
-            std::vec![
+            [
                 make_bs(0, &[]),
                 make_lib(0, "demo", false, Some(0)),
                 make_bs(0, &[]),
@@ -4553,7 +4569,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let mut wasm_dep_a = make_lib(1, "dep_a", false, None);
         wasm_dep_a.name = blaze_own::String::from_str_in("dep-a", a);
         let wasm_graph = make_graph(
-            std::vec![
+            [
                 wasm_dep_b,
                 make_bs(0, &[("dep_b", 0)]),
                 make_lib(0, "demo", true, Some(1)),
@@ -4613,45 +4629,66 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
     }
 
     /// RAII scratch directory for unit tests in this module; removes its tree on drop.
-    struct ScratchDir(PathBuf);
+    struct ScratchDir {
+        io: bstd::io::Io,
+        dir: blaze_core::temp::TempDir,
+    }
 
     impl ScratchDir {
         fn new(tag: &str) -> Self {
             let frame = Frame::with_reserve(64 << 10, Tag::Other).expect("scratch frame");
-            let name = bstd::mem::format_in!(&frame, "blaze-wasm64-{tag}-{}", std::process::id());
-            let path = std::env::temp_dir().join(name.as_str());
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("create scratch dir");
-            Self(path)
+            let prefix = bstd::mem::format_in!(&frame, "blaze-wasm64-{tag}-");
+            let dir = blaze_core::temp::TempDir::for_test(prefix.as_str());
+            let io = bstd::test::native(dir.path()).expect("scratch native io");
+            Self { io, dir }
         }
 
         fn path(&self) -> &Path {
-            &self.0
+            self.dir.path()
         }
 
         fn join(&self, rel: &str) -> PathBuf {
-            self.0.join(rel)
+            self.dir.join(rel)
         }
 
         fn mkdir(&self, rel: &str) -> PathBuf {
-            let p = self.0.join(rel);
-            std::fs::create_dir_all(&p).expect("create scratch subdir");
-            p
+            let cx = self.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("scratch cx");
+            let root = self.io.need_fs().expect("scratch fs").root();
+            let mut cur = blaze_own::String::new_in(cx.frame());
+            for part in rel.split('/').filter(|s| !s.is_empty()) {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(part);
+                let p = bstd::path::Path::new(cur.as_str()).expect("scratch rel path");
+                match root.make_dir(&cx, &p, bstd::fs::Durable::No) {
+                    Ok(_) => {}
+                    Err(e) if e.kind == bstd::fs::FsKind::Exists => {}
+                    Err(e) => panic!("create scratch subdir {rel}: {e}"),
+                }
+            }
+            self.dir.join(rel)
         }
 
         fn write(&self, rel: &str, body: impl AsRef<[u8]>) -> PathBuf {
-            let p = self.0.join(rel);
-            if let Some(parent) = p.parent() {
-                std::fs::create_dir_all(parent).expect("create scratch parent");
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                self.mkdir(parent);
             }
-            std::fs::write(&p, body).expect("write scratch file");
-            p
+            let cx = self.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("scratch cx");
+            let root = self.io.need_fs().expect("scratch fs").root();
+            let p = bstd::path::Path::new(rel).expect("scratch rel path");
+            root.publish(&cx, &p, bstd::fs::Content::bytes(body.as_ref()), bstd::fs::Durable::No)
+                .expect("write scratch file");
+            self.dir.join(rel)
         }
-    }
 
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+        fn count_subdirs(&self, rel: &str) -> usize {
+            let cx = self.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("scratch cx");
+            let root = self.io.need_fs().expect("scratch fs").root();
+            let p = bstd::path::Path::new(rel).expect("scratch rel path");
+            root.entries(&cx, &p)
+                .expect("read scratch dir")
+                .map_or(0, |e| e.kinds().iter().filter(|&&k| k == bstd::fs::EntryKind::Dir).count())
         }
     }
 
@@ -4932,7 +4969,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         .expect("parse lock");
         let mut pm_unit = make_unit(0, "sqlx-macros", "sqlx_macros", UnitKind::ProcMacro, "2024", &[], a);
         pm_unit.version = Text::from_str_in("0.9.0", a);
-        let pm_graph = make_graph([pm_unit].into(), a);
+        let pm_graph = make_graph([pm_unit], a);
         let locked = blaze_proc_macro::module::LockedPackages::of(&lock);
         let git_folders = Default::default();
         let base_identity = blaze_world::procs::identify(
@@ -5316,8 +5353,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(4, "pm_plain", UnitKind::ProcMacro, None, &[("plain_lib", 0)]),
                 make_u(5, "pm_own_bs", UnitKind::ProcMacro, Some(1), &[("plain_lib", 0)]),
                 make_u(6, "pm_dep_ring", UnitKind::ProcMacro, None, &[("ring", 2)]),
-            ]
-            .into(),
+            ],
             a,
         );
 
@@ -5336,7 +5372,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
 
         // When a `wasm_graph` is supplied and does NOT contain the requested root unit,
         // `unit_has_dep_build_scripts` MUST return `Err(WasmRootMissing)` instead of falling back.
-        let empty_wasm_graph = make_graph([make_u(0, "plain_lib", UnitKind::Lib, None, &[])].into(), a);
+        let empty_wasm_graph = make_graph([make_u(0, "plain_lib", UnitKind::Lib, None, &[])], a);
         let bs_err = unit_has_dep_build_scripts(&graph, Some(&empty_wasm_graph), UnitId(4), false, shared)
             .expect_err("missing BuildScript root in wasm_graph must return Err");
         assert_eq!(bs_err.kind, crate::scripts::ProbeErrorKind::WasmRootMissing);
@@ -5378,8 +5414,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(1, "ring", UnitKind::Lib, Some(1), &[]),
                 make_u(2, "pm-plain", UnitKind::ProcMacro, None, &[("plain_lib", 0)]),
                 make_u(3, "pm-dep-ring", UnitKind::ProcMacro, None, &[("ring", 2)]),
-            ]
-            .into(),
+            ],
             a,
         );
         let target = blaze_unit_graph::TargetDesc::new(
@@ -5526,8 +5561,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(1, "ring", UnitKind::Lib, Some(1), &[], &[]),
                 make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["with-ring"], &[("ring", 2)]),
                 make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["plain"], &[("plain_lib", 0)]),
-            ]
-            .into(),
+            ],
             a,
         );
         let graph_plain_first = make_graph(
@@ -5537,8 +5571,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(1, "ring", UnitKind::Lib, Some(1), &[], &[]),
                 make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["plain"], &[("plain_lib", 0)]),
                 make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["with-ring"], &[("ring", 2)]),
-            ]
-            .into(),
+            ],
             a,
         );
 
@@ -5645,8 +5678,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(1, "ring", UnitKind::BuildScript, None, &[], &[]),
                 make_u(1, "ring", UnitKind::Lib, Some(1), &[], &[]),
                 make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["with-ring"], &[("ring", 2)]),
-            ]
-            .into(),
+            ],
             a,
         );
         let planned_err = crate::engine_scripts::classify_dep_probe_tags(
@@ -5701,8 +5733,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(1, "foo", UnitKind::BuildScript, true, None, &["std"]),
                 make_u(1, "foo", UnitKind::Lib, false, Some(0), &["std"]),
                 make_u(2, "my-macro", UnitKind::ProcMacro, true, None, &["macros"]),
-            ]
-            .into(),
+            ],
             a,
         );
 
@@ -5712,8 +5743,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(1, "foo", UnitKind::BuildScript, true, None, &["other"]),
                 make_u(1, "foo", UnitKind::Lib, false, Some(0), &["other"]),
                 make_u(2, "my-macro", UnitKind::ProcMacro, true, None, &[]),
-            ]
-            .into(),
+            ],
             a,
         );
         let bs_feat_err = locate_root_in_wasm_graph(&host_graph, &wg_wrong_feats, UnitId(0), CompileMode::BuildScript, a)
@@ -5735,8 +5765,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             [
                 make_u(1, "foo", UnitKind::BuildScript, true, None, &["std"]),
                 make_u(1, "foo", UnitKind::Lib, true, Some(0), &["std"]),
-            ]
-            .into(),
+            ],
             a,
         );
         let bs_side_err = locate_root_in_wasm_graph(&host_graph, &wg_wrong_side, UnitId(0), CompileMode::BuildScript, a)
@@ -6097,8 +6126,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(3, "bs_with_ring", UnitKind::BuildScript, None, &[("ring", 2)]),
                 make_u(4, "pm_plain", UnitKind::ProcMacro, None, &[("plain_lib", 0)]),
                 make_u(5, "pm_dep_ring", UnitKind::ProcMacro, None, &[("ring", 2)]),
-            ]
-            .into(),
+            ],
             a,
         );
         let pm_plain_subj = crate::macros::subject(&graph.units[5]);
@@ -6219,8 +6247,7 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
                 make_u(0, "ring", UnitKind::BuildScript, None, &[]),
                 make_u(0, "ring", UnitKind::Lib, Some(0), &[]),
                 make_u(1, "pm-dep-ring", UnitKind::ProcMacro, None, &[("ring", 1)]),
-            ]
-            .into(),
+            ],
             a,
         );
         let lock_text = b"version = 4\n\n\
@@ -6354,7 +6381,7 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
         let mut pm_unit = make_unit(0, "demo_pm", "demo_pm", UnitKind::ProcMacro, "2024", &[], a);
         pm_unit.root = Text::from_str_in("src/lib.rs", a);
-        let graph = make_graph([pm_unit].into(), a);
+        let graph = make_graph([pm_unit], a);
         let checkout = blaze_proc_macro::script_sandbox::RealRoot::of_start(
             &checkout_dir,
             blaze_own::planted::NoPlant,
@@ -6521,23 +6548,24 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
     #[test]
     fn path_pkg_files_digest_handles_non_utf8_paths_on_unix() {
         use std::ffi::OsStr;
+        use std::fs::{create_dir_all, write};
         use std::os::unix::ffi::OsStrExt as _;
-        let tmp = std::env::temp_dir().join(std::format!("blaze-non-utf8-pkg-digest-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let scratch = ScratchDir::new("non-utf8-pkg-digest");
+        let tmp = scratch.path();
         let pkg_dir = tmp.join("dep");
         let bad_dir = pkg_dir.join(OsStr::from_bytes(b"dir_\xfe"));
-        std::fs::create_dir_all(&bad_dir).expect("mkdir bad_dir");
+        create_dir_all(&bad_dir).expect("mkdir bad_dir");
         // Two distinct non-UTF-8 filenames that collapse to the same `to_string_lossy()` label
         // (`bad_\u{FFFD}.rs`), plus a nested non-UTF-8 directory/file.
         let bad_fe = pkg_dir.join(OsStr::from_bytes(b"bad_\xfe.rs"));
         let bad_ff = pkg_dir.join(OsStr::from_bytes(b"bad_\xff.rs"));
         let nested_file = bad_dir.join(OsStr::from_bytes(b"inner_\xfd.rs"));
-        std::fs::write(pkg_dir.join("Cargo.toml"), b"[package]\nname = \"dep\"\n").expect("Cargo.toml");
-        std::fs::write(&bad_ff, b"v1-non-utf8-ff").expect("write bad_ff");
-        std::fs::write(&bad_fe, b"v1-non-utf8-fe").expect("write bad_fe");
-        std::fs::write(&nested_file, b"v1-non-utf8-nested").expect("write nested_file");
+        write(pkg_dir.join("Cargo.toml"), b"[package]\nname = \"dep\"\n").expect("Cargo.toml");
+        write(&bad_ff, b"v1-non-utf8-ff").expect("write bad_ff");
+        write(&bad_fe, b"v1-non-utf8-fe").expect("write bad_fe");
+        write(&nested_file, b"v1-non-utf8-nested").expect("write nested_file");
 
-        let checkout = blaze_proc_macro::script_sandbox::RealRoot::resolve(&tmp).expect("RealRoot");
+        let checkout = blaze_proc_macro::script_sandbox::RealRoot::resolve(tmp).expect("RealRoot");
         let members = [(LockId(0), "dep", blaze_world::PathKind::Member)];
 
         let got_v1 = path_pkg_files_digest(&checkout, &members, LockId(0))
@@ -6548,7 +6576,7 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         assert_eq!(got_v1.as_str(), mod_v1.as_str(), "wasm64_compile must match blaze_proc_macro::module::package_files_digest_in");
 
         // Exact raw relative-path wire oracle (sorted strictly by raw encoded bytes).
-        let mut wire = std::vec::Vec::new();
+        let mut wire = OwnVec::new_in(alloc);
         for (rel, bytes) in [
             (&b"Cargo.toml"[..], &b"[package]\nname = \"dep\"\n"[..]),
             (&b"bad_\xfe.rs"[..], &b"v1-non-utf8-fe"[..]),
@@ -6562,11 +6590,9 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
         }
         assert_eq!(got_v1, blaze_proc_macro::module::sha256_hex(&wire));
 
-        std::fs::write(&bad_ff, b"v2-non-utf8-ff").expect("update bad_ff");
+        write(&bad_ff, b"v2-non-utf8-ff").expect("update bad_ff");
         let got_v2 = path_pkg_files_digest(&checkout, &members, LockId(0)).expect("digest v2");
         assert_ne!(got_v1, got_v2, "editing either colliding non-UTF-8 file must invalidate path_pkg_files_digest");
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -6714,7 +6740,8 @@ pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
             }
         }
 
-        let mut dep_a_src = std::string::String::from(
+        let src_frame = Frame::with_reserve(16 << 20, Tag::Other).expect("src frame");
+        let mut dep_a_src = blaze_own::String::from_str_in(
             "#![no_core]\n\
 pub trait Tag { fn id() -> u32; }\n\
 #[macro_export]\n\
@@ -6725,18 +6752,20 @@ macro_rules! make_items {\n\
         impl $name { pub fn get(&self) -> u32 { self.v } }\n\
     };\n\
 }\n",
+            &src_frame,
         );
         for i in 0..80u32 {
             let _ = writeln!(dep_a_src, "make_items!(DepA{i}, {i});");
         }
 
-        let mut dep_b_src = std::string::String::from("#![no_core]\npub use dep_a::Tag;\n");
+        let mut dep_b_src = blaze_own::String::from_str_in("#![no_core]\npub use dep_a::Tag;\n", &src_frame);
         for i in 0..80u32 {
             let _ = writeln!(dep_b_src, "dep_a::make_items!(DepB{i}, {i});");
         }
 
-        let mut root_src = std::string::String::from(
+        let mut root_src = blaze_own::String::from_str_in(
             "#![no_core]\npub use dep_a::Tag;\npub use dep_b::DepB0;\n",
+            &src_frame,
         );
         for i in 0..80u32 {
             let _ = writeln!(root_src, "dep_a::make_items!(RootItem{i}, {i});");
@@ -6795,14 +6824,19 @@ macro_rules! make_items {\n\
         ];
         let sources = MultiSources(&files);
 
-        type EncodedCrate = (
-            std::vec::Vec<u8>,
-            std::vec::Vec<u8>,
-            std::vec::Vec<u8>,
-            std::vec::Vec<u8>,
+        type EncodedCrate<'a> = (
+            OwnVec<u8, &'a Frame>,
+            OwnVec<u8, &'a Frame>,
+            OwnVec<u8, &'a Frame>,
+            OwnVec<u8, &'a Frame>,
             usize,
         );
-        let run_with = |par: &dyn Fn() -> (usize, std::vec::Vec<EncodedCrate>)| par();
+        let copy_in = |s: &[u8]| {
+            let mut v = OwnVec::with_capacity_in(s.len(), &src_frame);
+            v.extend_from_slice(s);
+            v
+        };
+        let run_with = |par: &dyn Fn() -> (usize, OwnVec<EncodedCrate<'_>, &Frame>)| par();
 
         let (control_peak, control_records) = run_with(&|| {
             let home = Frame::with_reserve(128 << 20, Tag::Other).expect("control home");
@@ -6816,16 +6850,16 @@ macro_rules! make_items {\n\
             let (solved, _) = resolve_kept(&crates, Sysroot::default(), &sources, &par, &ready, &NoCacheKept, bump)
                 .expect("control resolve_kept");
             let peak = home.peak();
-            let mut out = std::vec::Vec::new();
+            let mut out = OwnVec::new_in(&src_frame);
             for entry in solved.iter() {
                 let Solved::Solved(scope) = entry else { panic!("expected Solved"); };
                 let nr = names_record::encode(scope.names, alloc).expect("control names_record");
                 let ir = items_record::encode(scope.names, alloc).expect("control items_record");
                 out.push((
-                    scope.record.as_slice().to_vec(),
-                    scope.inner.as_slice().to_vec(),
-                    nr.as_slice().to_vec(),
-                    ir.as_slice().to_vec(),
+                    copy_in(scope.record.as_slice()),
+                    copy_in(scope.inner.as_slice()),
+                    copy_in(nr.as_slice()),
+                    copy_in(ir.as_slice()),
                     scope.names.tables.by_place.len(),
                 ));
             }
@@ -6847,16 +6881,16 @@ macro_rules! make_items {\n\
                 par.call_frame.borrow().committed() <= COMPILE_CALL_SCRATCH_KEEP,
                 "call_frame must stay bounded by COMPILE_CALL_SCRATCH_KEEP after resolve_kept"
             );
-            let mut out = std::vec::Vec::new();
+            let mut out = OwnVec::new_in(&src_frame);
             for entry in solved.iter() {
                 let Solved::Solved(scope) = entry else { panic!("expected Solved"); };
                 let nr = names_record::encode(scope.names, alloc).expect("fixed names_record");
                 let ir = items_record::encode(scope.names, alloc).expect("fixed items_record");
                 out.push((
-                    scope.record.as_slice().to_vec(),
-                    scope.inner.as_slice().to_vec(),
-                    nr.as_slice().to_vec(),
-                    ir.as_slice().to_vec(),
+                    copy_in(scope.record.as_slice()),
+                    copy_in(scope.inner.as_slice()),
+                    copy_in(nr.as_slice()),
+                    copy_in(ir.as_slice()),
                     scope.names.tables.by_place.len(),
                 ));
             }
@@ -6868,10 +6902,10 @@ macro_rules! make_items {\n\
         for (idx, (ctrl, fixed)) in control_records.iter().zip(fixed_records.iter()).enumerate() {
             assert!(ctrl.4 > 0, "negative control crate {idx} must populate Tables::by_place");
             assert_eq!(fixed.4, 0, "CompilePar crate {idx} must skip Tables::by_place");
-            assert_eq!(ctrl.0, fixed.0, "crate {idx} exports record must be byte-identical");
-            assert_eq!(ctrl.1, fixed.1, "crate {idx} inner record must be byte-identical");
-            assert_eq!(ctrl.2, fixed.2, "crate {idx} names_record must be byte-identical");
-            assert_eq!(ctrl.3, fixed.3, "crate {idx} items_record must be byte-identical");
+            assert_eq!(ctrl.0.as_slice(), fixed.0.as_slice(), "crate {idx} exports record must be byte-identical");
+            assert_eq!(ctrl.1.as_slice(), fixed.1.as_slice(), "crate {idx} inner record must be byte-identical");
+            assert_eq!(ctrl.2.as_slice(), fixed.2.as_slice(), "crate {idx} names_record must be byte-identical");
+            assert_eq!(ctrl.3.as_slice(), fixed.3.as_slice(), "crate {idx} items_record must be byte-identical");
         }
         assert!(
             fixed_peak < control_peak,

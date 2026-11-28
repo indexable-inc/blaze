@@ -2357,7 +2357,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // Bounded: each turn steps `j` back by one token toward 0.
         while j > 0 {
             j -= 1;
-            let tok = self.toks[j];
+            let Some(&tok) = self.toks.get(j) else {
+                break;
+            };
             match tok.k {
                 K::P(b'}') => depth += 1,
                 K::P(b'{') => {
@@ -2599,7 +2601,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // Bounded: each turn steps `j` back by one token toward 0.
         while j > 0 {
             j -= 1;
-            let tok = self.toks[j];
+            let Some(&tok) = self.toks.get(j) else {
+                break;
+            };
             match tok.k {
                 K::P(b'}') => depth += 1,
                 K::P(b'{') => {

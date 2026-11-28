@@ -695,29 +695,45 @@ mod store_root_tests {
     /// silently skipping it via `fs.root().stat(HOME)`.
     #[test]
     fn clean_store_from_subdirectory_checkout_removes_home_store() {
-        let base = std::env::temp_dir().join(std::format!(
-            "blaze-clean-store-subdir-{}",
-            std::process::id(),
-        ));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = blaze_core::temp::TempDir::for_test("blaze-clean-store-subdir-");
+        let setup_io = bstd::test::native(base.path()).expect("native setup world over temp dir");
+        let setup_cx = setup_io.cx(BUDGET, TASK_FRAME).expect("setup cx");
+        let setup_root = setup_io.need_fs().expect("setup fs").root();
+        let write_file = |rel: &str, bytes: &[u8]| {
+            for (at, _) in rel.match_indices('/') {
+                let folder = Path::new(&rel[..at]).expect("folder path");
+                if setup_root.stat(&setup_cx, &folder).expect("stat folder").is_none() {
+                    setup_root
+                        .make_dir(&setup_cx, &folder, bstd::fs::Durable::No)
+                        .expect("make folder");
+                }
+            }
+            setup_root
+                .publish(
+                    &setup_cx,
+                    &Path::new(rel).expect("file path"),
+                    bstd::fs::Content::bytes(bytes),
+                    bstd::fs::Durable::No,
+                )
+                .expect("write file");
+        };
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let own_head = bstd::mem::format_in!(&frame, "user_home/.blaze/{}/head", crate::store::plain_place::STORE_DIR);
+        write_file("nested/checkout/Cargo.toml", b"[package]\n");
+        write_file("nested/checkout/.blaze/v2/profile.txt", b"profile\n");
+        write_file(
+            "user_home/.blaze/v2/store/CACHEDIR.TAG",
+            blaze_cas::plain::CACHEDIR_SIGNATURE,
+        );
+        write_file(own_head.as_str(), b"head");
+        write_file("user_home/.blaze/v2/toolchain/abc/lib.rlib", b"toolchain");
+        drop((setup_root, setup_cx, setup_io));
+
         let checkout = base.join("nested").join("checkout");
         let home = base.join("user_home");
         let checkout_v2 = checkout.join(".blaze").join("v2");
         let home_store = home.join(".blaze").join("v2").join("store");
-        let home_store_own = home.join(".blaze").join(crate::store::plain_place::STORE_DIR);
         let home_toolchain = home.join(".blaze").join("v2").join("toolchain").join("abc");
-        std::fs::create_dir_all(&checkout_v2).expect("make checkout .blaze/v2");
-        std::fs::create_dir_all(&home_store_own).expect("make home store");
-        std::fs::create_dir_all(&home_toolchain).expect("make home toolchain");
-        std::fs::write(checkout.join("Cargo.toml"), "[package]\n").expect("write Cargo.toml");
-        std::fs::write(checkout_v2.join("profile.txt"), "profile\n").expect("write profile");
-        std::fs::write(
-            home_store.join(blaze_cas::plain::CACHEDIR_TAG),
-            blaze_cas::plain::CACHEDIR_SIGNATURE,
-        )
-        .expect("write CACHEDIR.TAG");
-        std::fs::write(home_store_own.join("head"), b"head").expect("write store head");
-        std::fs::write(home_toolchain.join("lib.rlib"), b"toolchain").expect("write toolchain");
 
         // Native world rooted at `checkout` (`fs.root() != "/"` and does NOT contain `home`).
         let io = bstd::test::native(&checkout).expect("native world over subdirectory checkout");
@@ -753,6 +769,6 @@ mod store_root_tests {
         assert!(matches!(status_missing, bstd::entry::Status::OK), "expected Status::OK");
 
         drop((out, fs, cx, io));
-        let _ = std::fs::remove_dir_all(&base);
+        drop(base);
     }
 }

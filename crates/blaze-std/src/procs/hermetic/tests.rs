@@ -428,9 +428,14 @@ fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_e
             super::Rule::BoundedProgress,
             "HostStopped belongs to Rule::BoundedProgress"
         );
-        let rendered = alloc::format!("{}", super::HermeticError::new("clang-23", fault));
-        assert!(rendered.contains("HostStopped"), "rendered error missing HostStopped: {rendered}");
-        assert!(rendered.contains("open elf inode record"), "rendered error missing call name: {rendered}");
+        let mut rendered = blaze_own::FixedString::<256>::new();
+        let _ = core::fmt::write(&mut rendered, format_args!("{}", super::HermeticError::new("clang-23", fault)));
+        assert!(rendered.as_str().contains("HostStopped"), "rendered error missing HostStopped: {}", rendered.as_str());
+        assert!(
+            rendered.as_str().contains("open elf inode record"),
+            "rendered error missing call name: {}",
+            rendered.as_str()
+        );
     }
 
     // Distinct Stopped reasons must remain distinguishable from each other.

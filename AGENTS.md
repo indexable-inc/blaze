@@ -73,7 +73,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 - **43. dst-not-review**: Concurrent, durable, recovering, billing and deleting code is proven by a DST, never by review.
 
 ### Speed and tracing (skill `perf-and-tracing`)
-- **16. slow-is-p0-traced**: Anything slow or large is P0 until traced; quote before and after per core, naming the core count.
+- **16. slow-is-p0-traced**: Slow/large is P0 until traced; name old vs new algorithm/complexity and before/after per core.
 - **60. incremental-first**: Judge the edit loop first. Earlier wins: incremental + lints, memory, cold, non-blocking GC, disk.
 - **88. sharpen-your-tools**: When iteration is slow or blind, stop and build the tool first: symbols, IR dumps, diff harnesses.
 
@@ -83,7 +83,7 @@ merged numbers points at the rule that absorbed it. To change a rule, edit
 
 ### Design and changing code (skill `changing-code`)
 - **24. whole-ports**: Delete replaced APIs completely, never deprecate; port all callers in one batch so it builds.
-- **30. one-concept-one-home**: One home per concept; for duplicated logic, a subagent extracts a shared crate and ports every copy.
+- **30. one-concept-one-home**: One home per concept; extract shared logic/primitives into a small leaf crate and port every copy.
 - **54. guard-the-cause**: For each problem find >=3 like cases, name the class, fix the class at its cause, sweep the tree.
 - **62. sota-first**: Build the end design first, within 10% of the oracle floor; stop at a 2nd fix to one mechanism.
 - **72. edit-rust-by-syntax**: Only the edit tools, astlog rules or `ast-grep`; never a heredoc, `sed` or a script.

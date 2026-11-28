@@ -1,4 +1,4 @@
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::{AString, AVec, Vec};
 use blaze_pins::CLANG_JSON as PIN;
 use blaze_unit_graph::UnitId;
 
@@ -53,12 +53,15 @@ fn linux_shelf_members_do_not_require_macos_only_files() {
 
 #[test]
 fn a_depfile_lists_what_the_compile_read() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let text = "out/a.o: /pkg/a.c /SDK/usr/include/stdio.h \\\n  /SDK/usr/include/a\\ b.h\n";
     let mut reads: AVec<'_, AString<'_>> = Vec::new_in(alloc);
     depfile_reads(text, &mut reads, alloc);
-    let reads: std::vec::Vec<&str> = reads.iter().map(|r| r.as_str()).collect();
-    assert_eq!(reads, ["/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h"]);
+    let mut actual: AVec<'_, &str> = Vec::new_in(alloc);
+    for r in &reads {
+        actual.push(r.as_str());
+    }
+    assert_eq!(actual.as_slice(), ["/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h"]);
 }
 
 /// The digest is of the set read, not of the order the compiles finished in.
@@ -126,20 +129,21 @@ fn the_mode_decides_the_runner() {
 
 #[test]
 fn nix_sysroot_candidates_parses_isystem_and_idirafter_flags() {
-    fn collect(flags: &str) -> std::vec::Vec<&str> {
-        let mut out = std::vec::Vec::new();
+    let alloc = blaze_own::testing::heap().alloc();
+    let collect = |flags: &'static str| -> AVec<'static, &'static str> {
+        let mut out = Vec::new_in(alloc);
         for_each_nix_sysroot_candidate(flags, |dir| out.push(dir));
         out
-    }
+    };
 
     // Real NixOS `nix-support/libc-cflags` shape (trailing space + -fmacro-prefix-map ignored).
     let libc_cflags = "-idirafter /nix/store/2gh2-glibc-2.44-57-dev/include -fmacro-prefix-map=/nix/store/2gh2-glibc-2.44-57-dev/include=/nix/store/eeee-glibc-2.44-57-dev/include ";
-    assert_eq!(collect(libc_cflags), ["/nix/store/2gh2-glibc-2.44-57-dev"]);
+    assert_eq!(collect(libc_cflags).as_slice(), ["/nix/store/2gh2-glibc-2.44-57-dev"]);
 
     // Joined, quoted, trailing-slash, and multiple flags in `NIX_CFLAGS_COMPILE`.
     let nix_cflags = r#"-O2 -isystem/nix/store/aaa-foo-dev/include -isystem "/nix/store/bbb-glibc-dev/include/" -idirafter '/nix/store/ccc-bar-dev/include' -idirafter/nix/store/ddd-baz-dev/include"#;
     assert_eq!(
-        collect(nix_cflags),
+        collect(nix_cflags).as_slice(),
         [
             "/nix/store/aaa-foo-dev",
             "/nix/store/bbb-glibc-dev",
@@ -155,18 +159,19 @@ fn nix_sysroot_candidates_parses_isystem_and_idirafter_flags() {
 
 #[test]
 fn nix_lib_candidates_parses_crt_and_library_flags() {
-    fn collect(flags: &str) -> std::vec::Vec<&str> {
-        let mut out = std::vec::Vec::new();
+    let alloc = blaze_own::testing::heap().alloc();
+    let collect = |flags: &'static str| -> AVec<'static, &'static str> {
+        let mut out = Vec::new_in(alloc);
         for_each_nix_lib_candidate(flags, |dir| out.push(dir));
         out
-    }
+    };
 
     assert_eq!(
-        collect("-B/nix/store/nhph-glibc-2.44-57/lib/ "),
+        collect("-B/nix/store/nhph-glibc-2.44-57/lib/ ").as_slice(),
         ["/nix/store/nhph-glibc-2.44-57/lib"]
     );
     assert_eq!(
-        collect(r#"-rpath /nix/store/x/lib -L /nix/store/a-glibc/lib/ -L"/nix/store/b-glibc/lib" -B '/nix/store/c-glibc/lib/'"#),
+        collect(r#"-rpath /nix/store/x/lib -L /nix/store/a-glibc/lib/ -L"/nix/store/b-glibc/lib" -B '/nix/store/c-glibc/lib/'"#).as_slice(),
         ["/nix/store/a-glibc/lib", "/nix/store/b-glibc/lib", "/nix/store/c-glibc/lib"]
     );
     // Negative controls: relative paths, bare `/`, unrelated flags, dangling `-L`.
@@ -175,11 +180,12 @@ fn nix_lib_candidates_parses_crt_and_library_flags() {
 
 #[test]
 fn nix_dynamic_linker_and_rpath_flags_parse_raw_ld_and_wl_forms() {
-    fn rpaths(flags: &str) -> std::vec::Vec<&str> {
-        let mut out = std::vec::Vec::new();
+    let alloc = blaze_own::testing::heap().alloc();
+    let rpaths = |flags: &'static str| -> AVec<'static, &'static str> {
+        let mut out = Vec::new_in(alloc);
         for_each_nix_rpath_in_flags(flags, |dir| out.push(dir));
         out
-    }
+    };
 
     assert_eq!(
         nix_dynamic_linker_in_flags("-dynamic-linker /nix/store/g-glibc/lib/ld-linux-aarch64.so.1 -rpath /nix/store/g-glibc/lib"),
@@ -196,7 +202,7 @@ fn nix_dynamic_linker_and_rpath_flags_parse_raw_ld_and_wl_forms() {
     assert_eq!(nix_dynamic_linker_in_flags("-dynamic-linker relative/ld.so -L/nix/store/g/lib"), None);
 
     assert_eq!(
-        rpaths("-rpath /nix/store/a/lib/ -Wl,-rpath,/nix/store/b/lib:/nix/store/c/lib -R/nix/store/d/lib --rpath=/nix/store/e/lib"),
+        rpaths("-rpath /nix/store/a/lib/ -Wl,-rpath,/nix/store/b/lib:/nix/store/c/lib -R/nix/store/d/lib --rpath=/nix/store/e/lib").as_slice(),
         ["/nix/store/a/lib", "/nix/store/b/lib", "/nix/store/c/lib", "/nix/store/d/lib", "/nix/store/e/lib"]
     );
     assert!(rpaths("-rpath relative/lib -Wl,-rpath,/ -L/nix/store/a/lib").is_empty());

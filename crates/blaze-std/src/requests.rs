@@ -258,6 +258,12 @@ pub enum HttpKind {
     MethodRedirect { status: u16 },
     /// A redirect's target is no URL.
     Location(UrlError),
+    /// Underlying transport failed before capturing a [`NetError`].
+    Transport(TransportError),
+    /// Machine handler rejected an HTTP step request.
+    Handler(NetHttpHandlerError),
+    /// HTTP exchange machine received an unexpected state transition.
+    InvalidState,
 }
 
 /// A request that failed: the call, the URL and how.
@@ -299,6 +305,9 @@ impl fmt::Display for HttpError {
                 write!(f, "a {status} redirect would change its method; not followed")
             }
             HttpKind::Location(why) => write!(f, "a redirect's Location is no URL: {why:?}"),
+            HttpKind::Transport(err) => write!(f, "{err}"),
+            HttpKind::Handler(err) => write!(f, "{err}"),
+            HttpKind::InvalidState => f.write_str("http exchange machine received an unexpected state transition"),
         }
     }
 }
@@ -579,26 +588,29 @@ impl<'a> Exchange<'a> {
             State::Handler(handler) => handler(cx, &request, into).map_err(HttpKind::Stopped),
             State::Host(io) => hosted(&io, cx, &request, into),
             State::Wire { conn, line, mut follow } => {
-                let answered = read_answer(cx, &conn, &request, &line, into);
-                // The answer, or why there is none, is the one told; the hangup's failure
-                // would say less.
-                let _ = conn.finish(cx);
-                let answer = match answered {
-                    Ok(answer) => answer,
-                    Err(kind) => {
-                        into.truncate(start);
-                        return Err(HttpError { op: HttpOp::Finish, url, kind });
+                let next = {
+                    let erased = blaze_own::Erased::new(cx.frame());
+                    let answered = read_answer(cx, &conn, &request, &line, into, erased.handle());
+                    // The answer, or why there is none, is the one told; the hangup's failure
+                    // would say less.
+                    let _ = conn.finish(cx);
+                    let answer = match answered {
+                        Ok(answer) => answer,
+                        Err(kind) => {
+                            into.truncate(start);
+                            return Err(HttpError { op: HttpOp::Finish, url, kind });
+                        }
+                    };
+                    if !blaze_h1::is_redirect(answer.status) {
+                        let body = into.len() - start;
+                        let response = Response { status: answer.status, body, range: answer.range, hops: follow.hops() };
+                        return Ok(Finished::Answered(response));
                     }
-                };
-                if !blaze_h1::is_redirect(answer.status) {
-                    let body = into.len() - start;
-                    let response = Response { status: answer.status, body, range: answer.range, hops: follow.hops() };
-                    return Ok(Finished::Answered(response));
-                }
-                into.truncate(start);
-                let next = match hop(&url, &mut follow, request.method, answer.status, answer.location.as_deref()) {
-                    Ok(next) => next,
-                    Err(kind) => return Err(HttpError { op: HttpOp::Finish, url, kind }),
+                    into.truncate(start);
+                    match hop(&url, &mut follow, request.method, answer.status, answer.location.as_deref()) {
+                        Ok(next) => next,
+                        Err(kind) => return Err(HttpError { op: HttpOp::Finish, url, kind }),
+                    }
                 };
                 return match send(cx, &line, &request, &next) {
                     Ok(conn) => Ok(Finished::Redirected(Exchange::made(request, next, State::Wire { conn, line, follow }))),
@@ -705,12 +717,17 @@ fn hosted(io: &Io, cx: &Cx, request: &Request<'_>, into: &mut Bytes<'_>) -> Resu
 /// receive, [`Wire::reads_most`] receives and [`Wire::body_most`] bytes of body (or the range's
 /// length, when less). A range asked is checked as soon as the head is whole, before any of the
 /// body is added to `into`.
-fn read_answer(cx: &Cx, conn: &Conn, request: &Request<'_>, line: &Line, into: &mut Bytes<'_>) -> Result<Answer, HttpKind> {
+fn read_answer<'a>(
+    cx: &Cx,
+    conn: &Conn,
+    request: &Request<'_>,
+    line: &Line,
+    into: &mut Bytes<'_>,
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<Answer<'a>, HttpKind> {
     let cx = cx.span("bstd::requests: an answer's bytes");
     let wire = line.wire;
     let handle = ConnHandle::new(0, core::num::NonZeroU32::MIN);
-    let erased = blaze_own::Erased::new(cx.frame());
-    let alloc = erased.handle();
     let machine = HttpExchangeMachine::for_connected_recv(
         HttpExchangeOpts {
             conn: handle,
@@ -736,9 +753,7 @@ fn read_answer(cx: &Cx, conn: &Conn, request: &Request<'_>, line: &Line, into: &
     ) {
         Ok(out) => {
             into.try_extend(out.body.as_slice())?;
-            // alloc: once per redirect, its `Location` as sent.
-            let location = out.location.map(|loc| loc.as_slice().to_vec());
-            Ok(Answer { status: out.status, range: out.range, location })
+            Ok(Answer { status: out.status, range: out.range, location: out.location })
         }
         Err(err) => Err(map_exchange_error(&cx, conn, wire, &mut handler, err)),
     }
@@ -777,15 +792,10 @@ fn map_exchange_error(
         blaze_machine::DriveError::Machine(HttpExchangeError::Silent { waited }) => {
             HttpKind::Silent { waited }
         }
-        blaze_machine::DriveError::Machine(HttpExchangeError::Transport(_)) => {
+        blaze_machine::DriveError::Machine(HttpExchangeError::Transport(transport_err)) => {
             match handler.take_net_error() {
                 Some(net_err) => HttpKind::Net(net_err),
-                None => HttpKind::Net(crate::net::error(
-                    crate::net::NetOp::Recv,
-                    conn.peer(),
-                    // alloc: an error's message.
-                    NetKind::Driver(String::from("http exchange transport failed")),
-                )),
+                None => HttpKind::Transport(transport_err),
             }
         }
         blaze_machine::DriveError::Machine(HttpExchangeError::Stopped(stopped))
@@ -793,21 +803,19 @@ fn map_exchange_error(
         blaze_machine::DriveError::Machine(HttpExchangeError::Alloc(failure)) => {
             HttpKind::Protocol(blaze_h1::Error { at: 0, why: blaze_h1::Why::Alloc(failure) })
         }
+        blaze_machine::DriveError::Machine(HttpExchangeError::InvalidState) => {
+            HttpKind::InvalidState
+        }
         blaze_machine::DriveError::StepBudgetExhausted { .. } => {
             HttpKind::Unending { reads: wire.reads_most }
         }
-        blaze_machine::DriveError::Handler(herr) => HttpKind::Net(crate::net::error(
-            crate::net::NetOp::Recv,
-            conn.peer(),
-            // alloc: an error's message.
-            NetKind::Driver(alloc::format!("{herr}")),
-        )),
+        blaze_machine::DriveError::Handler(herr) => HttpKind::Handler(herr),
     }
 }
 
 /// One answer read: its status, the range it holds when one was asked, and its `Location`.
-struct Answer {
+struct Answer<'a> {
     status: u16,
     range: Option<ContentRange>,
-    location: Option<Vec<u8>>,
+    location: Option<blaze_own::Vec<u8, blaze_own::Alloc<'a>>>,
 }

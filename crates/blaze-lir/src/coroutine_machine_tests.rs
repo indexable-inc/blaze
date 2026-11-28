@@ -1,7 +1,11 @@
 //! Unit tests and planted-bug controls for [`crate::coroutine_machine`], the zero-`Pin` sans-IO
 //! Machine ABI lowering and verification pass.
 
-use std::alloc::Global;
+#![cfg(test)]
+
+use core::fmt::Write as _;
+
+use blaze_own::{Alloc, FixedString, Vec};
 
 use crate::{
     Block, BlockKind, Builder, Flags, Full, Func, IntCond, Op, Ty, View,
@@ -21,7 +25,7 @@ const PENDING: u64 = 0;
 const READY: u64 = 1;
 
 /// `(state: ptr, cx: i64) -> (i64, i64)`: matches the standard coroutine poll/step signature.
-fn set_machine_sig(b: &mut Builder<Global, Full>) {
+fn set_machine_sig(b: &mut Builder<Alloc<'_>, Full>) {
     let sig = b.sig(
         Conv::C,
         Variadic::No,
@@ -33,8 +37,8 @@ fn set_machine_sig(b: &mut Builder<Global, Full>) {
 
 /// Builds a valid two-suspend `.do` body with an SSA value live across both suspends and zero
 /// stack-slot addresses escaping across any suspend.
-fn build_two_suspend_body() -> (Func<Global>, MachineShape) {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn build_two_suspend_body<'a>(alloc: Alloc<'a>) -> (Func<Alloc<'a>>, MachineShape) {
+    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
     set_machine_sig(&mut b);
     let observe_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
     let observe = b.reference(RefKind::Func, 0);
@@ -70,7 +74,7 @@ fn build_two_suspend_body() -> (Func<Global>, MachineShape) {
     b.begin(unresumed);
     b.cancelled();
 
-    let func = b.finish_checked().expect("two-suspend body is valid LIR");
+    let func = b.finish_checked().unwrap_or_else(|e| panic!("two-suspend body is valid LIR: {e}"));
     let shape = MachineShape {
         state_param: STATE,
         prefix_size: PREFIX,
@@ -83,8 +87,8 @@ fn build_two_suspend_body() -> (Func<Global>, MachineShape) {
 
 /// Builds a body where a local stack slot's address IS live across `Op::Suspend` (violating
 /// zero-`Pin`).
-fn build_escaping_slot_body() -> (Func<Global>, MachineShape, SlotId) {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn build_escaping_slot_body<'a>(alloc: Alloc<'a>) -> (Func<Alloc<'a>>, MachineShape, SlotId) {
+    let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
     set_machine_sig(&mut b);
     let [entry, resume, cancel, unresumed] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
     let slot = b.slot(8, 3, SlotKind::Named);
@@ -109,7 +113,7 @@ fn build_escaping_slot_body() -> (Func<Global>, MachineShape, SlotId) {
     b.begin(unresumed);
     b.cancelled();
 
-    let func = b.finish_checked().expect("escaping-slot body is valid LIR");
+    let func = b.finish_checked().unwrap_or_else(|e| panic!("escaping-slot body is valid LIR: {e}"));
     let shape = MachineShape {
         state_param: STATE,
         prefix_size: PREFIX,
@@ -121,8 +125,8 @@ fn build_escaping_slot_body() -> (Func<Global>, MachineShape, SlotId) {
 }
 
 /// Collects every constant tag value stored to `tag_offset` in `view`.
-fn tag_stores(view: View<'_>, tag_offset: u32) -> Vec<u32> {
-    let mut stored = Vec::new();
+fn tag_stores<'a>(view: View<'_>, tag_offset: u32, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
+    let mut stored = Vec::new_in(alloc);
     for inst in 0..view.len() {
         if view.op(inst) != Op::Store {
             continue;
@@ -131,7 +135,7 @@ fn tag_stores(view: View<'_>, tag_offset: u32) -> Vec<u32> {
         let value = o.value();
         let _ptr = o.value();
         let offset = o.offset();
-        if offset == tag_offset as i32 && view.op(value.index()) == Op::Iconst {
+        if i32::try_from(tag_offset).ok() == Some(offset) && view.op(value.index()) == Op::Iconst {
             let mut val_o = view.operands(value.index());
             stored.push(val_o.imm());
         }
@@ -140,23 +144,26 @@ fn tag_stores(view: View<'_>, tag_offset: u32) -> Vec<u32> {
 }
 
 /// Extracts `(tag, target_block)` pairs from the entry `Op::Switch` of `step`.
-fn entry_switch_cases(view: View<'_>) -> Vec<(u32, Block)> {
+fn entry_switch_cases<'a>(view: View<'_>, alloc: Alloc<'a>) -> Vec<(u32, Block), Alloc<'a>> {
     let term = view.terminator(Block(0));
     assert_eq!(view.op(term), Op::Switch, "step entry must dispatch on state tag");
     let mut o = view.operands(term);
     let scrutinee = o.value();
     let _default = o.target();
-    let mut cases = Vec::new();
+    let mut cases = Vec::new_in(alloc);
     for (words, target) in o.cases(scrutinee) {
-        cases.push((words[0], target.block));
+        if let Some(&tag) = words.first() {
+            cases.push((tag, target.block));
+        }
     }
     cases
 }
 
 #[test]
 fn valid_multi_suspend_machine_lowers_with_zero_pin_and_exact_graph() {
-    let (func, shape) = build_two_suspend_body();
-    let split = split_machine(func.view(), shape, Global).expect("valid two-suspend machine lowers");
+    let alloc = blaze_own::testing::heap().alloc();
+    let (func, shape) = build_two_suspend_body(alloc);
+    let split = split_machine(func.view(), shape, alloc).expect("valid two-suspend machine lowers");
 
     assert!(split.graph.zero_pin_proven);
     assert_eq!(split.graph.points, 2);
@@ -164,8 +171,8 @@ fn valid_multi_suspend_machine_lowers_with_zero_pin_and_exact_graph() {
     assert_eq!(split.graph.state_align, split.layout.align);
 
     // Both lowered functions must pass full LIR verification.
-    verify::verify(split.step.view()).expect("lowered step function is valid LIR");
-    verify::verify(split.on_cancel.view()).expect("lowered on_cancel function is valid LIR");
+    verify::verify_in(split.step.view(), alloc).expect("lowered step function is valid LIR");
+    verify::verify_in(split.on_cancel.view(), alloc).expect("lowered on_cancel function is valid LIR");
 
     // Zero stack slots should be saved in state (only SSA values cross suspends).
     assert!(
@@ -183,7 +190,7 @@ fn valid_multi_suspend_machine_lowers_with_zero_pin_and_exact_graph() {
         MachineEdge { from_point: Some(1), to_point: None, kind: MachineEdgeKind::Return },
         MachineEdge { from_point: Some(1), to_point: None, kind: MachineEdgeKind::Cancel },
     ];
-    assert_eq!(&split.graph.edges[..], &expected[..]);
+    assert_eq!(split.graph.edges.as_slice(), &expected[..]);
     assert!(split.graph.reaches_return());
     assert!(split.graph.has_cancel_edge(0));
     assert!(split.graph.has_cancel_edge(1));
@@ -192,7 +199,8 @@ fn valid_multi_suspend_machine_lowers_with_zero_pin_and_exact_graph() {
 
 #[test]
 fn slot_killed_before_suspend_is_allowed_and_zero_pin_proven() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut b = Builder::<Alloc<'_>, Full>::new_in(64, alloc);
     set_machine_sig(&mut b);
     let [entry, resume, cancel, unresumed] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
     let tmp = b.slot(8, 3, SlotKind::Temp);
@@ -228,12 +236,12 @@ fn slot_killed_before_suspend_is_allowed_and_zero_pin_proven() {
         grace_max_steps: 0,
     };
 
-    let split = split_machine(func.view(), shape, Global)
+    let split = split_machine(func.view(), shape, alloc)
         .expect("slot killed with SlotDead before Suspend must be allowed");
     assert!(split.graph.zero_pin_proven);
     assert_eq!(split.graph.points, 1);
-    verify::verify(split.step.view()).expect("step is valid LIR");
-    verify::verify(split.on_cancel.view()).expect("on_cancel is valid LIR");
+    verify::verify_in(split.step.view(), alloc).expect("step is valid LIR");
+    verify::verify_in(split.on_cancel.view(), alloc).expect("on_cancel is valid LIR");
     assert!(
         split.layout.fields.iter().all(|f| f.what != Saved::Slot(tmp)),
         "dead temp slot must not be kept in state layout"
@@ -242,14 +250,16 @@ fn slot_killed_before_suspend_is_allowed_and_zero_pin_proven() {
 
 #[test]
 fn live_slot_addr_across_suspend_is_rejected() {
-    let (func, shape, slot) = build_escaping_slot_body();
-    let err = split_machine(func.view(), shape, Global)
+    let alloc = blaze_own::testing::heap().alloc();
+    let (func, shape, slot) = build_escaping_slot_body(alloc);
+    let err = split_machine(func.view(), shape, alloc)
         .expect_err("live SlotAddr across Suspend must be rejected");
     match err {
         MachineError::LocalSlotAddrAcrossSuspend { slot: found, point, inst } => {
             assert_eq!(found, slot);
             assert_eq!(point, 0);
-            assert_eq!(func.view().op(inst as usize), Op::Suspend);
+            let inst_idx = usize::try_from(inst).unwrap_or(usize::MAX);
+            assert_eq!(func.view().op(inst_idx), Op::Suspend);
         }
         other => panic!("expected LocalSlotAddrAcrossSuspend, got {other:?}"),
     }
@@ -257,7 +267,8 @@ fn live_slot_addr_across_suspend_is_rejected() {
 
 #[test]
 fn partial_path_slot_addr_across_suspend_is_rejected() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut b = Builder::<Alloc<'_>, Full>::new_in(64, alloc);
     set_machine_sig(&mut b);
     let [entry, killed_branch, live_branch, merge, resume, cancel, unresumed] =
         [(); 7].map(|_| b.create_block(BlockKind::Normal));
@@ -304,7 +315,7 @@ fn partial_path_slot_addr_across_suspend_is_rejected() {
         grace_max_steps: 0,
     };
 
-    let err = split_machine(func.view(), shape, Global)
+    let err = split_machine(func.view(), shape, alloc)
         .expect_err("slot live on one path into Suspend must be rejected");
     assert!(
         matches!(err, MachineError::LocalSlotAddrAcrossSuspend { slot: found, point: 0, .. } if found == slot),
@@ -314,12 +325,13 @@ fn partial_path_slot_addr_across_suspend_is_rejected() {
 
 #[test]
 fn control_allow_escaped_slot_addr_plant_bypasses_zero_pin_check() {
-    let (func, shape, slot) = build_escaping_slot_body();
+    let alloc = blaze_own::testing::heap().alloc();
+    let (func, shape, slot) = build_escaping_slot_body(alloc);
     let split = split_machine_with_plant(
         func.view(),
         shape,
         MachinePlant::AllowEscapedSlotAddr,
-        Global,
+        alloc,
     )
     .expect("AllowEscapedSlotAddr plant must let escaping-slot body pass");
 
@@ -332,46 +344,47 @@ fn control_allow_escaped_slot_addr_plant_bypasses_zero_pin_check() {
 
 #[test]
 fn control_skip_tag_store_and_wrong_resume_target_diverge_in_emitted_lir() {
-    let (func, shape) = build_two_suspend_body();
-    let clean = split_machine_with_plant(func.view(), shape, MachinePlant::None, Global)
+    let alloc = blaze_own::testing::heap().alloc();
+    let (func, shape) = build_two_suspend_body(alloc);
+    let clean = split_machine_with_plant(func.view(), shape, MachinePlant::None, alloc)
         .expect("clean two-suspend machine lowers");
 
     // Control 1: SkipTagStore omits the FIRST_POINT + k tag stores before returning on Suspend.
-    let skip_tag = split_machine_with_plant(func.view(), shape, MachinePlant::SkipTagStore, Global)
+    let skip_tag = split_machine_with_plant(func.view(), shape, MachinePlant::SkipTagStore, alloc)
         .expect("SkipTagStore plant lowers");
-    verify::verify(skip_tag.step.view()).expect("SkipTagStore step is still structurally valid LIR");
+    verify::verify_in(skip_tag.step.view(), alloc).expect("SkipTagStore step is still structurally valid LIR");
 
-    let clean_tags = tag_stores(clean.step.view(), clean.layout.tag_offset);
-    let skipped_tags = tag_stores(skip_tag.step.view(), skip_tag.layout.tag_offset);
-    assert!(clean_tags.contains(&FIRST_POINT));
-    assert!(clean_tags.contains(&(FIRST_POINT + 1)));
-    assert!(clean_tags.contains(&RETURNED));
+    let clean_tags = tag_stores(clean.step.view(), clean.layout.tag_offset, alloc);
+    let skipped_tags = tag_stores(skip_tag.step.view(), skip_tag.layout.tag_offset, alloc);
+    assert!(clean_tags.as_slice().contains(&FIRST_POINT));
+    assert!(clean_tags.as_slice().contains(&(FIRST_POINT + 1)));
+    assert!(clean_tags.as_slice().contains(&RETURNED));
     assert!(
-        !skipped_tags.contains(&FIRST_POINT) && !skipped_tags.contains(&(FIRST_POINT + 1)),
+        !skipped_tags.as_slice().contains(&FIRST_POINT) && !skipped_tags.as_slice().contains(&(FIRST_POINT + 1)),
         "SkipTagStore must omit suspend tag stores; got {skipped_tags:?}"
     );
-    assert!(skipped_tags.contains(&RETURNED));
+    assert!(skipped_tags.as_slice().contains(&RETURNED));
 
     // Control 2: WrongResumeTarget swaps the entry Switch targets for tags FIRST_POINT and
     // FIRST_POINT + 1.
     let wrong_resume =
-        split_machine_with_plant(func.view(), shape, MachinePlant::WrongResumeTarget, Global)
+        split_machine_with_plant(func.view(), shape, MachinePlant::WrongResumeTarget, alloc)
             .expect("WrongResumeTarget plant lowers");
-    verify::verify(wrong_resume.step.view())
+    verify::verify_in(wrong_resume.step.view(), alloc)
         .expect("WrongResumeTarget step is still structurally valid LIR");
 
-    let clean_cases = entry_switch_cases(clean.step.view());
-    let wrong_cases = entry_switch_cases(wrong_resume.step.view());
+    let clean_cases = entry_switch_cases(clean.step.view(), alloc);
+    let wrong_cases = entry_switch_cases(wrong_resume.step.view(), alloc);
     let find_target = |cases: &[(u32, Block)], tag: u32| -> Block {
         cases
             .iter()
             .find_map(|&(t, blk)| (t == tag).then_some(blk))
             .expect("switch has case for suspend point tag")
     };
-    let clean_p0 = find_target(&clean_cases, FIRST_POINT);
-    let clean_p1 = find_target(&clean_cases, FIRST_POINT + 1);
-    let wrong_p0 = find_target(&wrong_cases, FIRST_POINT);
-    let wrong_p1 = find_target(&wrong_cases, FIRST_POINT + 1);
+    let clean_p0 = find_target(clean_cases.as_slice(), FIRST_POINT);
+    let clean_p1 = find_target(clean_cases.as_slice(), FIRST_POINT + 1);
+    let wrong_p0 = find_target(wrong_cases.as_slice(), FIRST_POINT);
+    let wrong_p1 = find_target(wrong_cases.as_slice(), FIRST_POINT + 1);
     assert_ne!(clean_p0, clean_p1);
     assert_eq!(wrong_p0, clean_p1, "WrongResumeTarget must misroute point 0 to point 1's resume");
     assert_eq!(wrong_p1, clean_p0, "WrongResumeTarget must misroute point 1 to point 0's resume");
@@ -379,7 +392,8 @@ fn control_skip_tag_store_and_wrong_resume_target_diverge_in_emitted_lir() {
 
 #[test]
 fn unreachable_suspend_block_reports_unreachable_resume() {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut b = Builder::<Alloc<'_>, Full>::new_in(64, alloc);
     set_machine_sig(&mut b);
     let [entry, dead_suspend, dead_resume, dead_cancel, unresumed] =
         [(); 5].map(|_| b.create_block(BlockKind::Normal));
@@ -412,14 +426,15 @@ fn unreachable_suspend_block_reports_unreachable_resume() {
         grace_max_steps: 0,
     };
 
-    let err = split_machine(func.view(), shape, Global)
+    let err = split_machine(func.view(), shape, alloc)
         .expect_err("unreachable suspend must be rejected");
     assert_eq!(err, MachineError::UnreachableResume { point: 9 });
 }
 
 #[test]
 fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
-    let (func, shape) = build_two_suspend_body();
+    let alloc = blaze_own::testing::heap().alloc();
+    let (func, shape) = build_two_suspend_body(alloc);
 
     // Tight 8-byte cap must reject the two-suspend machine whose prefix + live SSA values exceed 8 bytes.
     let err = split_machine_bounded(
@@ -427,7 +442,7 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
         shape,
         MachineBudget::max_bytes(8),
         MachinePlant::None,
-        Global,
+        alloc,
     )
     .expect_err("oversized suspended state must be rejected by tight MachineBudget");
 
@@ -445,11 +460,17 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
         other => panic!("expected StateSizeExceeded, got {other:?}"),
     };
 
-    let msg = format!("{err}");
-    assert!(msg.contains(&actual.to_string()), "display must name actual size: {msg}");
+    let mut msg = FixedString::<256>::new();
+    let _ = write!(&mut msg, "{err}");
+    let msg = msg.text().expect("error display fits in 256 bytes");
+    let mut actual_s = FixedString::<32>::new();
+    let _ = write!(&mut actual_s, "{actual}");
+    let mut largest_s = FixedString::<32>::new();
+    let _ = write!(&mut largest_s, "{largest_field_size}");
+    assert!(msg.contains(actual_s.text().unwrap_or("")), "display must name actual size: {msg}");
     assert!(msg.contains("8"), "display must name budget cap: {msg}");
     assert!(
-        msg.contains(&largest_field_size.to_string()),
+        msg.contains(largest_s.text().unwrap_or("")),
         "display must name largest spilled field: {msg}"
     );
 
@@ -459,7 +480,7 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
         shape,
         MachineBudget::max_bytes(actual),
         MachinePlant::None,
-        Global,
+        alloc,
     )
     .expect("exact MachineBudget::max_bytes(actual) must succeed");
 
@@ -475,7 +496,7 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
         shape,
         MachineBudget::UNBOUNDED,
         MachinePlant::None,
-        Global,
+        alloc,
     )
     .expect("MachineBudget::UNBOUNDED must succeed");
     assert_eq!(unbounded.layout.size, actual);
@@ -483,7 +504,8 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
 
 #[test]
 fn control_skip_state_size_check_plant_bypasses_budget() {
-    let (func, shape) = build_two_suspend_body();
+    let alloc = blaze_own::testing::heap().alloc();
+    let (func, shape) = build_two_suspend_body(alloc);
 
     // Planted-bug control: the same oversized body slips past the 8-byte budget when
     // SkipStateSizeCheck is selected.
@@ -492,13 +514,13 @@ fn control_skip_state_size_check_plant_bypasses_budget() {
         shape,
         MachineBudget::max_bytes(8),
         MachinePlant::SkipStateSizeCheck,
-        Global,
+        alloc,
     )
     .expect("SkipStateSizeCheck plant must bypass tight MachineBudget");
 
     assert!(split.layout.size > 8);
     assert!(split.graph.reaches_return());
     assert!(split.graph.has_cancel_edge(0));
-    verify::verify(split.step.view()).expect("lowered step is valid LIR");
-    verify::verify(split.on_cancel.view()).expect("lowered on_cancel is valid LIR");
+    verify::verify_in(split.step.view(), alloc).expect("lowered step is valid LIR");
+    verify::verify_in(split.on_cancel.view(), alloc).expect("lowered on_cancel is valid LIR");
 }

@@ -689,38 +689,57 @@ const fn build_process_name(version: &str, max_bytes: usize) -> [u8; 64] {
     let mut out = [0u8; 64];
     let limit = if max_bytes < 63 { max_bytes } else { 63 };
     let prefix = b"blaze-";
-    let v = version.as_bytes();
+    let mut v = version.as_bytes();
     // Strip leading `v` if present (`v0.20261128.0` -> `0.20261128.0`).
-    let mut v_start = 0usize;
-    if v.len() > 1 && v[0] == b'v' && v[1].is_ascii_digit() {
-        v_start = 1;
-    }
-    let v_len = v.len() - v_start;
-    if prefix.len() + v_len > limit
-        && v_len >= 5
-        && v[v_start] == b'0'
-        && v[v_start + 1] == b'.'
-        && v[v_start + 2] == b'2'
-        && v[v_start + 3] == b'0'
-        && v[v_start + 4].is_ascii_digit()
-    {
-        v_start += 4;
-    }
-    let mut i = 0usize;
-    while i < prefix.len() && i < limit {
-        out[i] = prefix[i];
-        i += 1;
-    }
-    let mut j = v_start;
-    while j < v.len() && i < limit {
-        let b = v[j];
-        if b != 0 {
-            out[i] = b;
-            i += 1;
+    if let [b'v', d, ..] = v {
+        if d.is_ascii_digit() {
+            if let Some((_, tail)) = v.split_first() {
+                v = tail;
+            }
         }
-        j += 1;
     }
-    out[i] = 0;
+    if prefix.len() + v.len() > limit {
+        if let [b'0', b'.', b'2', b'0', d, ..] = v {
+            if d.is_ascii_digit() {
+                let (_, compacted) = v.split_at(4);
+                v = compacted;
+            }
+        }
+    }
+    {
+        let mut written = 0usize;
+        let mut dst = out.as_mut_slice();
+        let mut p = prefix.as_slice();
+        while written < limit {
+            let Some((&b, tail)) = p.split_first() else {
+                break;
+            };
+            let Some((slot, next_dst)) = core::mem::replace(&mut dst, &mut []).split_first_mut() else {
+                break;
+            };
+            *slot = b;
+            written += 1;
+            p = tail;
+            dst = next_dst;
+        }
+        while written < limit {
+            let Some((&b, tail)) = v.split_first() else {
+                break;
+            };
+            v = tail;
+            if b != 0 {
+                let Some((slot, next_dst)) = core::mem::replace(&mut dst, &mut []).split_first_mut() else {
+                    break;
+                };
+                *slot = b;
+                written += 1;
+                dst = next_dst;
+            }
+        }
+        if let Some((slot, _)) = core::mem::replace(&mut dst, &mut []).split_first_mut() {
+            *slot = 0;
+        }
+    }
     out
 }
 

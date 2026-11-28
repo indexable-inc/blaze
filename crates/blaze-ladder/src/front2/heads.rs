@@ -2060,7 +2060,7 @@ fn impl_container(v: &View<'_>, sink: &RegionSink<'_>, alloc: Alloc<'static>) ->
     let Some(&f) = sink.frags().last() else {
         return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::Stack, Range::new(0, 0))));
     };
-    let mut elided: Vec<u32, Alloc<'static>> = Vec::new_in(alloc);
+    let mut elided: blaze_own::Vec<u32, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
     let mut regions = Vec::with_capacity_in(f.len as usize, alloc);
     let declared = c.names.len() as u32;
     for s in sink.slots_of(f) {
@@ -2467,12 +2467,14 @@ impl RegionGap {
 
 /// A `self` input's fragment: `own` (a `&self`'s reference slot), then `Self`'s regions.
 fn push_self_slots(sink: &mut RegionSink<'_>, env: &Env<'_>, own: Option<SlotKind>, given: &[Region], binders: u32, alloc: Alloc<'static>) {
-    let mut slots: Vec<Slot, Alloc<'static>> = Vec::with_capacity_in(given.len() + 1, alloc);
+    let mut slots: blaze_own::Vec<Slot, Alloc<'static>> = blaze_own::Vec::with_capacity_in(given.len() + 1, alloc);
     if let Some(o) = own {
         slots.push(Slot::written(o));
     }
     if let SelfTy::Ty(..) = env.self_ {
-        slots.extend(given.iter().map(|&g| Slot::quiet(SlotKind::Given(g))));
+        for &g in given {
+            slots.push(Slot::quiet(SlotKind::Given(g)));
+        }
     }
     let binders = if let SelfTy::Ty(..) = env.self_ { binders } else { 0 };
     sink.push(&slots, binders);

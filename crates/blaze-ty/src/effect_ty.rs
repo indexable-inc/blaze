@@ -318,7 +318,7 @@ impl EffectRowSet {
     /// Active unbound effect variables in canonical ascending order.
     #[inline]
     pub fn vars(&self) -> &[EffectVar] {
-        &self.vars[..usize::from(self.var_count)]
+        self.vars.get(..usize::from(self.var_count)).unwrap_or(&[])
     }
 
     /// Number of active unbound effect variables.
@@ -366,10 +366,10 @@ impl EffectRowSet {
                 }
                 (None, None) => break,
             };
-            if out_len >= MAX_ROW_VARS {
+            let Some(slot) = out.get_mut(out_len) else {
                 return Err(EffectPolyError::TooManyEffectVars { max: MAX_ROW_VARS });
-            }
-            out[out_len] = next;
+            };
+            *slot = next;
             out_len += 1;
         }
 
@@ -392,8 +392,8 @@ impl EffectRowSet {
         for &v in self.vars() {
             if let Some(arg) = lookup(v) {
                 base = base.union(arg);
-            } else {
-                out[out_len] = v;
+            } else if let Some(slot) = out.get_mut(out_len) {
+                *slot = v;
                 out_len += 1;
             }
         }

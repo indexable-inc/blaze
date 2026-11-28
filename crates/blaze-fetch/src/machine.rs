@@ -154,6 +154,7 @@ pub enum FetchUnitError {
     Https(HttpsError),
     PayloadTooLarge { actual: u64, max: u64 },
     ChecksumMismatch { expected: [u8; 32], actual: [u8; 32] },
+    UnexpectedState(&'static str),
 }
 
 impl fmt::Display for FetchUnitError {
@@ -166,6 +167,9 @@ impl fmt::Display for FetchUnitError {
             }
             FetchUnitError::ChecksumMismatch { .. } => {
                 f.write_str("archive SHA-256 did not match lock checksum")
+            }
+            FetchUnitError::UnexpectedState(msg) => {
+                write!(f, "fetch unit unexpected state: {msg}")
             }
         }
     }
@@ -241,9 +245,9 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
             State::CheckingStore
             | State::CheckingLocal
             | State::FetchingHttps
-            | State::Storing { .. } => {
-                unreachable!("FetchUnitMachine::start called on non-Init state")
-            }
+            | State::Storing { .. } => Turn::Fail(FetchUnitError::UnexpectedState(
+                "FetchUnitMachine::start called on non-Init state",
+            )),
         }
     }
 
@@ -271,7 +275,7 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
                 Turn::Fail(FetchUnitError::Store(err))
             }
             (State::CheckingLocal, FetchUnitAnswer::LocalArchive(LocalArchiveAnswer::Found(bytes))) => {
-                let bytes_len = bytes.len() as u64;
+                let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 // Local cache is untrusted: accept only if within `max_bytes` AND SHA-256 matches.
                 if bytes_len <= spec.max_bytes
                     && blaze_sha256::digest(bytes) == spec.expected_sha256
@@ -305,7 +309,7 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
                 next: Self { spec, state: State::FetchingHttps, plant },
             },
             (State::FetchingHttps, FetchUnitAnswer::HttpsGet(HttpsGetAnswer::Ok(bytes))) => {
-                let bytes_len = bytes.len() as u64;
+                let bytes_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 if bytes_len > spec.max_bytes {
                     return Turn::Fail(FetchUnitError::PayloadTooLarge {
                         actual: bytes_len,
@@ -333,7 +337,9 @@ impl<P: Planted<FetchMachinePlant>> Machine<()> for FetchUnitMachine<P> {
             (State::Storing { bytes_len }, FetchUnitAnswer::StorePut(Ok(()))) => {
                 Turn::Done(FetchUnitOutcome::Fetched { bytes_len })
             }
-            _ => unreachable!("FetchUnitAnswer always matches active waiting state"),
+            _ => Turn::Fail(FetchUnitError::UnexpectedState(
+                "FetchUnitAnswer did not match active waiting state",
+            )),
         }
     }
 }
@@ -471,7 +477,6 @@ mod tests {
         DriveError, DriveOpts, Script, ScriptError, drive, emit_lean, verify_graph,
     };
     use blaze_own::FixedString;
-    use blaze_own::testing::heap;
 
     use super::{
         FetchMachinePlant, FetchUnitAnswer, FetchUnitError, FetchUnitMachine, FetchUnitOutcome,
@@ -497,10 +502,9 @@ mod tests {
 
     #[test]
     fn fetch_unit_cache_hit_skips_local_and_https() {
-        let h = heap();
         let spec = sample_spec();
 
-        let mut script: Script<'_, FetchUnitReq, ScriptFetchAnswer> = Script::new_in(h.alloc());
+        let mut script: Script<FetchUnitReq, ScriptFetchAnswer> = Script::new();
         script.expect_answer(
             FetchUnitReq::StoreLookup { key: spec.key },
             ScriptFetchAnswer(FetchUnitAnswer::StoreLookup(StoreLookupAnswer::Hit)),
@@ -513,10 +517,9 @@ mod tests {
 
     #[test]
     fn fetch_unit_corrupt_local_falls_through_to_verified_https_and_store_put() {
-        let h = heap();
         let spec = sample_spec();
 
-        let mut script: Script<'_, FetchUnitReq, ScriptFetchAnswer> = Script::new_in(h.alloc());
+        let mut script: Script<FetchUnitReq, ScriptFetchAnswer> = Script::new();
         script.expect_answer(
             FetchUnitReq::StoreLookup { key: spec.key },
             ScriptFetchAnswer(FetchUnitAnswer::StoreLookup(StoreLookupAnswer::Miss)),
@@ -548,12 +551,11 @@ mod tests {
 
     #[test]
     fn fetch_unit_corrupt_https_refused_before_store_put_and_planted_control_caught() {
-        let h = heap();
         let spec = sample_spec();
         let corrupt_digest = blaze_sha256::digest(CORRUPT_HTTPS);
 
         // Normal machine: refuses corrupt HTTPS payload with ChecksumMismatch BEFORE StorePut.
-        let mut script: Script<'_, FetchUnitReq, ScriptFetchAnswer> = Script::new_in(h.alloc());
+        let mut script: Script<FetchUnitReq, ScriptFetchAnswer> = Script::new();
         script.expect_answer(
             FetchUnitReq::StoreLookup { key: spec.key },
             ScriptFetchAnswer(FetchUnitAnswer::StoreLookup(StoreLookupAnswer::Miss)),
@@ -587,8 +589,8 @@ mod tests {
         assert_eq!(script.finish(), Ok(()));
 
         // Planted-bug control: SkipSha256Check attempts StorePut on corrupt bytes, caught by Script!
-        let mut planted_script: Script<'_, FetchUnitReq, ScriptFetchAnswer> =
-            Script::new_in(h.alloc());
+        let mut planted_script: Script<FetchUnitReq, ScriptFetchAnswer> =
+            Script::new();
         planted_script.expect_answer(
             FetchUnitReq::StoreLookup { key: spec.key },
             ScriptFetchAnswer(FetchUnitAnswer::StoreLookup(StoreLookupAnswer::Miss)),
@@ -626,12 +628,11 @@ mod tests {
 
     #[test]
     fn fetch_unit_https_error_does_not_retry_and_limit_is_enforced() {
-        let h = heap();
         let mut spec = sample_spec();
 
         // D172: single HTTPS error fails immediately without retrying.
-        let mut err_script: Script<'_, FetchUnitReq, ScriptFetchAnswer> =
-            Script::new_in(h.alloc());
+        let mut err_script: Script<FetchUnitReq, ScriptFetchAnswer> =
+            Script::new();
         err_script.expect_answer(
             FetchUnitReq::StoreLookup { key: spec.key },
             ScriptFetchAnswer(FetchUnitAnswer::StoreLookup(StoreLookupAnswer::Miss)),
@@ -656,8 +657,8 @@ mod tests {
 
         // Payload exceeding max_bytes is refused before hashing or StorePut.
         spec.max_bytes = 8;
-        let mut big_script: Script<'_, FetchUnitReq, ScriptFetchAnswer> =
-            Script::new_in(h.alloc());
+        let mut big_script: Script<FetchUnitReq, ScriptFetchAnswer> =
+            Script::new();
         big_script.expect_answer(
             FetchUnitReq::StoreLookup { key: spec.key },
             ScriptFetchAnswer(FetchUnitAnswer::StoreLookup(StoreLookupAnswer::Miss)),

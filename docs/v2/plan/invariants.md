@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-302 invariants, 45 refinements, 12 reference models.
-By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
+305 invariants, 45 refinements, 12 reference models.
+By level: 252 tested, 82 simulated, 1 model-checked, 15 proved.
 
 ## Invariants
 
@@ -55,8 +55,8 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_sweep_that_takes_its_own_folder`, `a_sweep_blind_to_the_last_use`, `a_legacy_removal_that_takes_the_tag`.
 - **`a_publish_stopped_anywhere_leaves_the_old_set_whole_or_the_new`** *tested* (`crates/blaze-cli/src/store/published_e2e_tests.rs`): publishing a set interrupted at any point leaves either the old published set whole or the new one, never writing a head before its payloads.
   Controls: `a_publish_that_writes_its_head_first`.
-- **`a_take_stopped_anywhere_leaves_no_root_or_the_whole_set_and_the_next_command_finishes_it`** *tested* (`crates/blaze-cli/src/store/take_tests.rs`): taking a published set verifies every record digest, never names the root before the set is whole, and leaves either no root or the whole set after any interruption.
-  Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`.
+- **`a_take_stopped_anywhere_leaves_no_root_or_the_whole_set_and_the_next_command_finishes_it`** *tested* (`crates/blaze-cli/src/store/take_tests.rs`): taking a published set verifies every record digest, maps existing segments before fetching the prefix (surviving interleaved concurrent generation flips, compaction, grace-window expiry, and unlinks), never names the root before the set is whole, and leaves either no root or the whole set after any interruption or sync failure.
+  Controls: `a_take_that_checks_no_digest`, `a_take_that_names_the_root_before_the_set_is_whole`, `a_take_that_maps_after_prefix`.
 - **`the_sweep_follows_what_was_read_and_nothing_else`** *tested* (`crates/blaze-cli/src/sweep.rs`): the sweep checks every file, manifest, absent probe, and directory listing recorded in the leaf table without trusting racy timestamps.
   Controls: `a_racy_stamp_trusted`, `a_forgotten_absent_probe`.
 - **`every_acknowledged_row_payload_is_reachable_after_a_cut`** *tested* (`crates/blaze-cli/src/tests/engine_answer_rows_tests.rs`): every acknowledged row payload and carried payload is pinned and reachable after a cut at any point of a rows-answer write.
@@ -95,6 +95,8 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_short_write_not_continued`, `an_errno_mapped_to_the_wrong_error`.
 - **`drawn_resume`** *simulated* (`crates/blaze-core/src/fsevents.rs`): an FSEvents journal resume from a saved place tells nothing from before the command's flush and every change under the watched directory after it. A case the tape draws, beside the three the real side runs too: writes of the judged names, the first `seen` of them before the place; told, those under `src` written after it. Run on the model alone (each real run waits on fseventsd's store, seconds), and on the same runner as the fixed cases.
   Controls: `a_resume_that_tells_the_chunk_before_its_place`, `a_place_taken_before_the_last_write_was_heard`.
+- **`run_handle_table_dst`** *simulated* (`crates/blaze-core/src/handle.rs`): across arbitrary interleaved opens, reads, closes, and task cancellations over 4 concurrent tasks, every live handle resolves to its exact value, every closed or reclaimed handle is rejected as stale, sibling tasks' handles are never disturbed on cancellation, and a normal exit with unclosed handles fails with `LeakedHandles`.
+  Controls: `generation_wraparound`, `reclaim_touching_reused_slot`.
 - **`no_hand_back_is_missed_where_it_is_run`** *proved* (`crates/blaze-core/lean/BlazeCore/Handoff.lean`) (`crates/blaze-core/src/handoff/tests.rs`): no hand-back is missed, in the weak memory; [`no_hand_back_is_missed`] holds on drawn schedules, picks and flags, reached with both orders of the two swaps.
   Controls: `a_flag_swapped_relaxed`.
 - **`the_turn_loop_never_waits_behind_a_stalled_holder`** *simulated* (`crates/blaze-core/src/lock/tests.rs`): with the state published through an atomic, a stalled holder never holds up a turn, every turn reads the latest state, and every wait among the workers is recorded once, behind the holder it waited for.
@@ -103,6 +105,8 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`.
 - **`a_convoys_oldest_is_the_same_whatever_order_its_rows_came_in`** *simulated* (`crates/blaze-core/src/lock/tests.rs`): a convoy's oldest wait does not depend on the order its rows were taken in (rule 25). Two waiters that began at one instant, given in either order, name the lower thread. The control is in the assertion's other half: the two orders are different inputs (the first rows differ), so a tie broken by arrival would name two different threads.
   Controls: `a_hot_lock_on_the_turn_loop`, `an_oldest_that_follows_the_row_order`.
+- **`run_durability_dst`** *simulated* (`crates/blaze-core/src/request/tests.rs`): every committed `AtomicWrite` survives any subsequent `Sim::crash()` intact (byte-for-byte equal to the committed payload), and every failed or crashed uncommitted write leaves either the previous durable payload or absent—never torn bytes, and zero leaked handles on normal exit.
+  Controls: `unflushed_rename_on_crash`.
 - **`a_crash_keeps_no_write_made_after_a_barrier_without_what_the_barrier_covers`** *simulated* (`crates/blaze-core/src/sim.rs`): what a barrier covers is ordered before every write asked for after it completed. A commit record appended only after its data's barrier never survives a crash that lost or tore the data it names, though nothing was synced: on every seed, at every crash point.
   Controls: `a_commit_ordered_by_a_write_back`, `a_rename_kept_without_the_bytes_its_barrier_ordered`.
 - **`a_rename_after_a_barrier_keeps_the_bytes_it_orders`** *simulated* (`crates/blaze-core/src/sim.rs`): a barrier orders what it covers before every write asked for after it completed, a change of a name included ([`Effect::Barrier`]: "the bytes ordered before the name"). So a table written beside its name, barriered and renamed over it, none of it synced, is after any crash the old table or the whole new one under its name, never a tear: on every seed. Both outcomes are reached, or the test judged nothing. Prints `test sim::tests::a_rename_after_a_barrier_keeps_the_bytes_it_orders ... ok`.
@@ -287,6 +291,11 @@ By level: 251 tested, 80 simulated, 1 model-checked, 15 proved.
   Controls: `a_wrong_instance_and_a_zero_function_word`.
 - **`mpsc_ring_delivers_whole_events_with_exact_drop_accounting`** *tested* (`crates/blaze-launch-rt/src/telemetry.rs`): the lock-free MPSC telemetry ring delivers whole events without tearing or out-of-turn reads and accounts for every dropped event exactly.
   Controls: `skip_turn_check`.
+
+### blaze-machine
+
+- **`run_task_frame_dma_dst`** *tested* (`crates/blaze-machine/src/tests.rs`): a `TaskFrame` arena is NEVER reset while any submitted or cancelled DMA buffer remains in flight; once every `DmaTicket` drains, reset succeeds cleanly.
+  Controls: `short_send_mishandling`, `skipped_close_on_error`, `frame_reset_with_in_flight_dma`.
 
 ### blaze-mem
 
@@ -946,7 +955,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-4343 claims. By level: 28 none, 4 unverified, 354 obligation, 3901 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
+4412 claims. By level: 28 none, 4 unverified, 354 obligation, 3970 checked, 16 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -984,10 +993,10 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |
-| blaze-std | 0 | 0 | 19 | 1274 | 0 | 0 | 0 | 0 |
+| blaze-std | 0 | 0 | 19 | 1283 | 0 | 0 | 0 | 0 |
 | blaze-store-check | 0 | 0 | 8 | 0 | 0 | 0 | 0 | 0 |
 | blaze-surface | 0 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sys | 0 | 4 | 86 | 1615 | 0 | 0 | 0 | 0 |
+| blaze-sys | 0 | 4 | 86 | 1675 | 0 | 0 | 0 | 0 |
 | blaze-text | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-trace | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-url | 0 | 0 | 0 | 58 | 0 | 0 | 0 | 0 |

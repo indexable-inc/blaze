@@ -500,6 +500,11 @@ pub struct HandleTable<'io, K, V, P: Planted<HandleTablePlant> = NoPlant> {
     _kind: PhantomData<K>,
 }
 
+#[inline]
+fn slot_index(slot: u32) -> Option<usize> {
+    usize::try_from(slot).ok()
+}
+
 impl<'io, K, V> HandleTable<'io, K, V, NoPlant> {
     /// Creates a bounded, empty handle table.
     pub fn new(opts: HandleTableOpts<'io, 'io>) -> Self {
@@ -514,6 +519,22 @@ impl<'io, K, V> HandleTable<'io, K, V, NoPlant> {
             plant: NoPlant,
             _kind: PhantomData,
         }
+    }
+
+    /// Creates a bounded handle table pre-seeded with one initial entry at slot 0 (e.g. root dir).
+    pub(crate) fn with_initial(
+        opts: HandleTableOpts<'io, 'io>,
+        owner: TaskId,
+        value: V,
+    ) -> (Self, Handle<'io, K>) {
+        let brand = opts.brand;
+        let mut table = Self::new(opts);
+        table.slots.push(Slot {
+            generation: NonZeroU32::MIN,
+            state: SlotState::Live { owner, value },
+        });
+        table.live_count = 1;
+        (table, Handle::new(0, NonZeroU32::MIN, brand))
     }
 }
 
@@ -562,7 +583,9 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
         initial_gen: NonZeroU32,
     ) -> Result<Handle<'io, K>, HandleError> {
         if let Some(slot_idx) = self.free_list.pop() {
-            let entry = &mut self.slots[slot_idx as usize];
+            let Some(entry) = slot_index(slot_idx).and_then(|i| self.slots.get_mut(i)) else {
+                return Err(HandleError::InvalidSlot { slot: slot_idx });
+            };
             debug_assert!(matches!(entry.state, SlotState::Vacant));
             entry.state = SlotState::Live { owner, value };
             self.live_count += 1;
@@ -593,7 +616,7 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
     /// without iterating 4 billion times).
     #[cfg(test)]
     pub(crate) fn fast_forward_gen_to_max(&mut self, handle: Handle<'io, K>) -> Option<Handle<'io, K>> {
-        let entry = self.slots.get_mut(handle.slot as usize)?;
+        let entry = self.slots.get_mut(slot_index(handle.slot)?)?;
         if matches!(entry.state, SlotState::Live { .. }) && entry.generation == handle.generation {
             let max = NonZeroU32::new(u32::MAX).unwrap();
             entry.generation = max;
@@ -604,7 +627,7 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
 
     /// Resolves `handle` immutably, rejecting stale or invalid handles by name.
     pub fn get(&self, handle: Handle<'io, K>) -> Result<&V, HandleError> {
-        let Some(entry) = self.slots.get(handle.slot as usize) else {
+        let Some(entry) = slot_index(handle.slot).and_then(|i| self.slots.get(i)) else {
             return Err(HandleError::InvalidSlot { slot: handle.slot });
         };
         match &entry.state {
@@ -620,7 +643,7 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
 
     /// Resolves `handle` mutably, rejecting stale or invalid handles by name.
     pub fn get_mut(&mut self, handle: Handle<'io, K>) -> Result<&mut V, HandleError> {
-        let Some(entry) = self.slots.get_mut(handle.slot as usize) else {
+        let Some(entry) = slot_index(handle.slot).and_then(|i| self.slots.get_mut(i)) else {
             return Err(HandleError::InvalidSlot { slot: handle.slot });
         };
         match &mut entry.state {
@@ -637,7 +660,7 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
     /// Removes and returns the value for `handle`, verifying ownership and bumping (or retiring
     /// at `u32::MAX`) the slot's generation.
     pub fn remove(&mut self, handle: Handle<'io, K>, caller: TaskId) -> Result<V, HandleError> {
-        let Some(entry) = self.slots.get_mut(handle.slot as usize) else {
+        let Some(entry) = slot_index(handle.slot).and_then(|i| self.slots.get_mut(i)) else {
             return Err(HandleError::InvalidSlot { slot: handle.slot });
         };
         match &entry.state {
@@ -653,12 +676,14 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
                 return Err(HandleError::Stale { slot: handle.slot, expected: None, found: handle.generation });
             }
         }
-        let value = self.release_slot(handle.slot);
-        Ok(value)
+        self.release_slot(handle.slot).ok_or(HandleError::InvalidSlot { slot: handle.slot })
     }
 
-    fn release_slot(&mut self, slot_idx: u32) -> V {
-        let entry = &mut self.slots[slot_idx as usize];
+    fn release_slot(&mut self, slot_idx: u32) -> Option<V> {
+        let entry = self.slots.get_mut(slot_index(slot_idx)?)?;
+        if !matches!(entry.state, SlotState::Live { .. }) {
+            return None;
+        }
         let old_gen = entry.generation.get();
         let (next_gen, next_state, push_free) = match old_gen.checked_add(1).and_then(NonZeroU32::new) {
             Some(g) => (g, SlotState::Vacant, true),
@@ -678,9 +703,50 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
             self.free_list.push(slot_idx);
         }
         match prev {
-            SlotState::Live { value, .. } => value,
-            _ => unreachable!("release_slot called on non-live slot"),
+            SlotState::Live { value, .. } => Some(value),
+            SlotState::Vacant | SlotState::Retired => None,
         }
+    }
+
+    /// Reclaims every handle currently owned by `task` as a cancellation sweep, returning the
+    /// number of reclaimed handles without failing.
+    pub fn reclaim_cancelled(
+        &mut self,
+        task: TaskId,
+        mut on_reclaim: impl FnMut(V),
+    ) -> u32 {
+        let mut reclaimed: u32 = 0;
+
+        if self.plant.has(HandleTablePlant::ReclaimStaleSlotWithoutOwnerCheck) {
+            // Planted bug: blindly close every slot `task` ever owned, even if reused by a sibling.
+            for idx in 0..self.planted_task_slots.len() {
+                let Some(&(recorded_task, slot_idx)) = self.planted_task_slots.get(idx) else {
+                    continue;
+                };
+                if recorded_task == task
+                    && let Some(v) = self.release_slot(slot_idx)
+                {
+                    on_reclaim(v);
+                    reclaimed += 1;
+                }
+            }
+        } else {
+            for slot_idx in 0..self.slots.len() {
+                let owned_by_task = matches!(
+                    self.slots.get(slot_idx).map(|s| &s.state),
+                    Some(SlotState::Live { owner, .. }) if *owner == task
+                );
+                if owned_by_task
+                    && let Ok(slot_u32) = u32::try_from(slot_idx)
+                    && let Some(v) = self.release_slot(slot_u32)
+                {
+                    on_reclaim(v);
+                    reclaimed += 1;
+                }
+            }
+        }
+
+        reclaimed
     }
 
     /// Reclaims every handle currently owned by `task`.
@@ -692,33 +758,9 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
         &mut self,
         task: TaskId,
         exit: ExitKind,
-        mut on_reclaim: impl FnMut(V),
+        on_reclaim: impl FnMut(V),
     ) -> Result<u32, LeakedHandles> {
-        let mut reclaimed: u32 = 0;
-
-        if self.plant.has(HandleTablePlant::ReclaimStaleSlotWithoutOwnerCheck) {
-            // Planted bug: blindly close every slot `task` ever owned, even if reused by a sibling.
-            for i in 0..self.planted_task_slots.len() {
-                let (recorded_task, slot_idx) = self.planted_task_slots[i];
-                if recorded_task == task && matches!(self.slots[slot_idx as usize].state, SlotState::Live { .. }) {
-                    let v = self.release_slot(slot_idx);
-                    on_reclaim(v);
-                    reclaimed += 1;
-                }
-            }
-        } else {
-            for slot_idx in 0..self.slots.len() {
-                let owned_by_task = matches!(
-                    self.slots[slot_idx].state,
-                    SlotState::Live { owner, .. } if owner == task
-                );
-                if owned_by_task {
-                    let v = self.release_slot(slot_idx as u32);
-                    on_reclaim(v);
-                    reclaimed += 1;
-                }
-            }
-        }
+        let reclaimed = self.reclaim_cancelled(task, on_reclaim);
 
         match exit {
             ExitKind::Cancelled => Ok(reclaimed),

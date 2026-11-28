@@ -8692,7 +8692,9 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_head_read(&mut self, index: u32, done: &Done, now_ns: u64, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::ReadHead(ctx) = &self.phase else { unreachable!() };
+        let Phase::ReadHead(ctx) = &self.phase else {
+            return Err(StoreError::Unasked { op: HEAD_READ, index, phase: self.what() });
+        };
         let ctx = *ctx;
         let Done::Read(bytes) = done else {
             return Err(io("reading the head", &self.head, done).unwrap_or(StoreError::Unasked {
@@ -8701,28 +8703,29 @@ impl<A: Allocator + Clone> Plain<A> {
                 phase: "reading the head",
             }));
         };
-        let read = format::read_head(bytes);
-        if let HeadRead::Refused(why) = &read {
-            return Err(why.clone());
-        }
-        if let HeadRead::Version { found, .. } = read {
-            // A store of the previous layout (rule 26): refused by name, never read as
-            // empty; there is no migration, the store is rebuilt from what made it.
-            return Err(StoreError::Format { what: format::HEAD_SLOT, found, wanted: FORMAT });
-        }
+        let (committed, torn) = match format::read_head(bytes) {
+            HeadRead::Refused(why) => return Err(why),
+            HeadRead::Version { found, .. } => {
+                // A store of the previous layout (rule 26): refused by name, never read as
+                // empty; there is no migration, the store is rebuilt from what made it.
+                return Err(StoreError::Format { what: format::HEAD_SLOT, found, wanted: FORMAT });
+            }
+            HeadRead::Fresh { torn } => (None, torn),
+            HeadRead::Committed(newest, older, torn) => (Some((newest, older)), torn),
+        };
         if bytes.len() < HEAD_LEN {
             // A plain head (or nothing) short of its length: made at its full length
             // and synced before anything else is written, so no flip ever extends or
             // rewrites it. The cut extends with zeros and never touches a byte there.
             if ctx == Ctx::Flip || self.head_made {
-                return Err(StoreError::Head { what: format::HEAD_CUT, at: bytes.len() as u64 });
+                return Err(StoreError::Head {
+                    what: format::HEAD_CUT,
+                    at: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                });
             }
             self.head_made = true;
             // The trace a cut head holds is kept: the zeros the cut adds are not one.
-            self.head_torn = match read {
-                HeadRead::Fresh { torn } | HeadRead::Committed(_, _, torn) => torn,
-                HeadRead::Refused(_) | HeadRead::Version { .. } => None,
-            };
+            self.head_torn = torn;
             // THE FOLDERS FIRST (the module's "Durable names"): the cache directory tag
             // written durably, which makes the store's folder and every folder above it
             // that is missing, each one's name synced into its parent (blaze-core
@@ -8735,10 +8738,7 @@ impl<A: Allocator + Clone> Plain<A> {
             self.phase = Phase::MakeHead;
             return Ok(());
         }
-        let torn = match read {
-            HeadRead::Fresh { torn } | HeadRead::Committed(_, _, torn) => torn.or(self.head_torn.take()),
-            HeadRead::Refused(_) | HeadRead::Version { .. } => None,
-        };
+        let torn = torn.or(self.head_torn.take());
         if let Some(at) = torn
             && ctx == Ctx::Open
         {
@@ -8750,19 +8750,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 why: format!("its slot {at} is torn: a flip a power cut cut short; what no whole generation names is read from the segments' own footers and reported"),
             });
         }
-        match read {
-            HeadRead::Refused(_) | HeadRead::Version { .. } => unreachable!("refused above"),
+        match committed {
             // No whole slot: at an open, what the directory holds is read from the
             // files' own footers and reported (nothing, for a store never written).
-            HeadRead::Fresh { .. } => self.resolved(ctx, Base { slot: None, manifest: Manifest::default() }, true, ctx == Ctx::Open, now_ns, effects),
-            HeadRead::Committed(newest, older, _) => {
-                if ctx == Ctx::Flip && self.plant() == Plant::StaleBase && self.slot.is_some() {
-                    let base = Base { slot: self.slot, manifest: self.manifest.clone() };
-                    return self.resolved(ctx, base, false, false, now_ns, effects);
-                }
-                if ctx == Ctx::Flip && Some(newest) == self.slot {
+            None => self.resolved(ctx, Base { slot: None, manifest: Manifest::default() }, true, ctx == Ctx::Open, now_ns, effects),
+            Some((newest, older)) => {
+                if ctx == Ctx::Flip
+                    && ((self.plant() == Plant::StaleBase && self.slot.is_some()) || Some(newest) == self.slot)
+                {
                     // Nothing flipped since this process last read: its manifest is the base.
-                    let base = Base { slot: self.slot, manifest: self.manifest.clone() };
+                    let base = Base { slot: self.slot, manifest: copy_manifest(&self.manifest) };
                     return self.resolved(ctx, base, false, false, now_ns, effects);
                 }
                 // A torn slot beside it: a newer flip was cut, and the segments it
@@ -8783,9 +8780,13 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_manifest_read(&mut self, index: u32, done: &Done, now_ns: u64, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::ReadManifest { ctx, slots, at, fell_back } = &self.phase else { unreachable!() };
+        let Phase::ReadManifest { ctx, slots, at, fell_back } = &self.phase else {
+            return Err(StoreError::Unasked { op: MANIFEST_READ, index, phase: self.what() });
+        };
         let (ctx, slots, at, fell_back) = (*ctx, *slots, *at, *fell_back);
-        let slot = slots[at].expect("read");
+        let Some(slot) = slots.get(at).and_then(|s| *s) else {
+            return Err(StoreError::Unasked { op: MANIFEST_READ, index, phase: "reading a manifest" });
+        };
         let log = self.log_file(slot.log);
         let bytes = match done {
             Done::Read(bytes) => bytes,
@@ -8804,7 +8805,8 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         };
         let most = self.tiers().segment_most();
-        let manifest = (bytes.len() == slot.manifest_len as usize && crc32c::crc32c(bytes) == slot.manifest_crc)
+        let manifest = (u64::try_from(bytes.len()).ok() == Some(u64::from(slot.manifest_len))
+            && crc32c::crc32c(bytes) == slot.manifest_crc)
             .then(|| Manifest::decode(bytes, most))
             .transpose();
         match manifest {
@@ -8838,7 +8840,11 @@ impl<A: Allocator + Clone> Plain<A> {
             // head holds and extends it with zeros (never a whole-file write: another
             // process may have made the head and flipped since this one read it short,
             // and a Truncate to the length it has is no change).
-            effects.push(Effect::Truncate { file: self.head.share(), len: HEAD_LEN as u64, tag: self.tag(HEAD_MAKE, 1) });
+            effects.push(Effect::Truncate {
+                file: self.head.share(),
+                len: u64::try_from(HEAD_LEN).unwrap_or(u64::MAX),
+                tag: self.tag(HEAD_MAKE, 1),
+            });
         } else if index == 1 {
             // Ordered before `SyncDir` below, which flushes the barriered head bytes and
             // its directory entry together in one hardware sync instead of two.
@@ -8856,11 +8862,17 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_check_log(&mut self, index: u32, done: &Done, now_ns: u64, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::CheckLog { ctx, slots, at, why } = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+        let phase_name = self.what();
+        let Phase::CheckLog { ctx, slots, at, why } = std::mem::replace(&mut self.phase, Phase::Broken) else {
+            return Err(StoreError::Unasked { op: LIST, index, phase: phase_name });
+        };
         let Done::Listed(listed) = done else {
             return Err(io("listing", &self.cfg.dir, done).unwrap_or(StoreError::Unasked { op: LIST, index, phase: "listing" }));
         };
-        let log = self.log_file(slots[at].expect("read").log);
+        let Some(slot) = slots.get(at).and_then(|s| *s) else {
+            return Err(StoreError::Unasked { op: LIST, index, phase: "listing" });
+        };
+        let log = self.log_file(slot.log);
         let leaf = log.as_str().rsplit('/').next().unwrap_or(log.as_str());
         if listed.iter().any(|(name, _)| name.as_str().rsplit('/').next() == Some(leaf)) {
             return Err(why);
@@ -8876,6 +8888,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Err(io("listing", &self.cfg.dir, done).unwrap_or(StoreError::Unasked { op: LIST, index, phase: "listing" }));
                 };
                 let current_log = self.slot.map(|it| it.log);
+                let footer_len = u64::try_from(FOOTER).unwrap_or(u64::MAX);
                 let mut left = 0;
                 self.listed.clear();
                 for (name, meta) in listed {
@@ -8890,11 +8903,16 @@ impl<A: Allocator + Clone> Plain<A> {
                         continue;
                     }
                     let file = self.segment_file(id);
-                    if meta.len < FOOTER as u64 {
+                    if meta.len < footer_len {
                         self.lose_orphan(file, id, None);
                         continue;
                     }
-                    effects.push(Effect::Read { file: file.share(), at: meta.len - FOOTER as u64, len: FOOTER, tag: self.tag(FOOTER_READ, self.listed.len() as u32) });
+                    effects.push(Effect::Read {
+                        file: file.share(),
+                        at: meta.len - footer_len,
+                        len: FOOTER,
+                        tag: self.tag(FOOTER_READ, u32::try_from(self.listed.len()).unwrap_or(u32::MAX)),
+                    });
                     self.listed.push((file, id));
                     left += 1;
                 }
@@ -8906,10 +8924,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             FOOTER_READ => {
-                let Phase::Orphans { left } = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Orphans { left } = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 *left -= 1;
                 let left = *left;
-                let (ref file, id) = self.listed[index as usize];
+                let Some((file, id)) = usize::try_from(index).ok().and_then(|i| self.listed.get(i)) else {
+                    return Err(StoreError::Unasked { op: FOOTER_READ, index, phase: "reading orphan footer" });
+                };
+                let id = *id;
                 let file = file.share();
                 let records = match done {
                     Done::Read(bytes) => format::footer_count(bytes).map(u64::from),
@@ -8921,13 +8945,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
     #[inline(never)]
     fn complete_map_segment<P: Par>(&mut self, index: u32, done: Done, par: &P, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::Mapping { left, then } = &mut self.phase else { unreachable!() };
+        let phase_name = self.what();
+        let Phase::Mapping { left, then } = &mut self.phase else {
+            return Err(StoreError::Unasked { op: MAP, index, phase: phase_name });
+        };
         *left -= 1;
         let (left, then) = (*left, *then);
         self.on_map_par(index, done, par)?;
@@ -8944,13 +8971,16 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_check_maps<P: Par>(&mut self, index: u32, done: &Done, par: &P, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::CheckMaps { then } = &self.phase else { unreachable!() };
+        let Phase::CheckMaps { then } = &self.phase else {
+            return Err(StoreError::Unasked { op: LIST, index, phase: self.what() });
+        };
         let then = *then;
         let Done::Listed(listed) = done else {
             return Err(io("listing", &self.cfg.dir, done).unwrap_or(StoreError::Unasked { op: LIST, index, phase: "listing" }));
         };
         let generation = self.manifest.generation;
-        for (seg, file, why) in std::mem::replace(&mut self.unopened, Vec::new_in(self.alloc.clone())) {
+        let empty = self.alloc_vec();
+        for (seg, file, why) in std::mem::replace(&mut self.unopened, empty) {
             let leaf = file.as_str().rsplit('/').next().unwrap_or(file.as_str());
             if listed.iter().any(|(name, _)| name.as_str().rsplit('/').next() == Some(leaf)) {
                 // Here, and its map failed: the failure, by name, never a loss.
@@ -8965,8 +8995,15 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_sealing(&mut self, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::Sealing { left, ids } = &mut self.phase else { unreachable!() };
-        let id = ids.get(index as usize).map(|it| it.0).ok_or(StoreError::Unasked { op: BARRIER, index, phase: "sealing" })?;
+        let phase_name = self.what();
+        let Phase::Sealing { left, ids } = &mut self.phase else {
+            return Err(StoreError::Unasked { op: BARRIER, index, phase: phase_name });
+        };
+        let id = usize::try_from(index)
+            .ok()
+            .and_then(|i| ids.get(i))
+            .map(|it| it.0)
+            .ok_or(StoreError::Unasked { op: BARRIER, index, phase: "sealing" })?;
         *left -= 1;
         let left = *left;
         if let Some(why) = io("ordering a segment before the flip that seals it", &self.segment_file(id), done) {
@@ -8976,7 +9013,9 @@ impl<A: Allocator + Clone> Plain<A> {
             return Err(StoreError::Unasked { op: BARRIER, index, phase: "sealing" });
         }
         if left == 0 {
-            let Phase::Sealing { ids, .. } = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("sealing") };
+            let Phase::Sealing { ids, .. } = std::mem::replace(&mut self.phase, Phase::Broken) else {
+                return Err(StoreError::Unasked { op: BARRIER, index, phase: "sealing" });
+            };
             self.start_flip(Change::Seal { ids }, effects);
         }
         Ok(())
@@ -8984,10 +9023,16 @@ impl<A: Allocator + Clone> Plain<A> {
 
     #[inline(never)]
     fn complete_removing(&mut self, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
-        let Phase::Removing { left, then } = &mut self.phase else { unreachable!() };
+        let phase_name = self.what();
+        let Phase::Removing { left, then } = &mut self.phase else {
+            return Err(StoreError::Unasked { op: REMOVE, index, phase: phase_name });
+        };
         *left -= 1;
         let (left, then) = (*left, *then);
-        if let Some(why) = io("unlinking a file retired past its grace period", &self.removing[index as usize], done) {
+        let Some(removing_file) = usize::try_from(index).ok().and_then(|i| self.removing.get(i)) else {
+            return Err(StoreError::Unasked { op: REMOVE, index, phase: "removing" });
+        };
+        if let Some(why) = io("unlinking a file retired past its grace period", removing_file, done) {
             return Err(why);
         }
         if left == 0 {
@@ -9023,15 +9068,24 @@ impl<A: Allocator + Clone> Plain<A> {
     ) -> Result<(), StoreError> {
         match op {
             SEG_TRUNCATE => {
-                let Phase::Writing(writing, _) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let empty_pieces = self.alloc_vec();
+                let Phase::Writing(writing, _) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if let Some(why) = io("making a segment", &writing.file, done) {
                     return Err(why);
                 }
-                let pieces = std::mem::replace(&mut writing.pieces, Vec::new_in(self.alloc.clone()));
-                writing.left = pieces.len() as u32;
+                let pieces = std::mem::replace(&mut writing.pieces, empty_pieces);
+                writing.left = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
                 let file = writing.file.share();
                 for (i, (at, bytes)) in pieces.into_iter().enumerate() {
-                    effects.push(Effect::WriteAt { file: file.share(), at, bytes, tag: self.tag(SEG_PIECE, i as u32) });
+                    effects.push(Effect::WriteAt {
+                        file: file.share(),
+                        at,
+                        bytes,
+                        tag: self.tag(SEG_PIECE, u32::try_from(i).unwrap_or(u32::MAX)),
+                    });
                 }
                 // A streamed copy's or streamed commit's first chunks, behind its header.
                 self.stream_on(effects);
@@ -9039,7 +9093,10 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             SEG_PIECE => {
-                let Phase::Writing(writing, _) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Writing(writing, _) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if let Some(why) = io("writing a segment", &writing.file, done) {
                     return Err(why);
                 }
@@ -9062,11 +9119,16 @@ impl<A: Allocator + Clone> Plain<A> {
                 // chunks once every payload chunk is asked, its footer after the last.
                 self.stream_on(effects);
                 self.commit_stream_on(batches, records, effects);
-                let Phase::Writing(writing, _) = &self.phase else { unreachable!("streaming keeps the phase") };
+                let Phase::Writing(writing, _) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if writing.left > 0 {
                     return Ok(());
                 }
-                let Phase::Writing(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Writing(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if writing.stream.is_some() {
                     // A copy, under its temporary name: named by its digest now.
                     self.named_copy(*writing, *why, effects);
@@ -9075,7 +9137,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9091,20 +9153,30 @@ impl<A: Allocator + Clone> Plain<A> {
     ) -> Result<(), StoreError> {
         match op {
             SEG_RENAME => {
-                let Phase::Renaming(writing, _) = &self.phase else { unreachable!() };
+                let Phase::Renaming(writing, _) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("renaming a merge's copy to its digest's name", &writing.file, done) {
                     return Err(why);
                 }
-                let Phase::Renaming(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Renaming(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 self.segment_done(*writing, *why, batches, records, effects);
                 Ok(())
             }
             SEG_UNWRITE => {
-                let Phase::Unwriting { temp, .. } = &self.phase else { unreachable!() };
+                let Phase::Unwriting { temp, .. } = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("removing a merge's copy whose bytes are named already", temp, done) {
                     return Err(why);
                 }
-                let Phase::Unwriting { writing, why, .. } = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Unwriting { writing, why, .. } = std::mem::replace(&mut self.phase, Phase::Broken) else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if let Why::Compact { candidates, stats } = &*why
                     && candidates.contains(&writing.seg.id)
                 {
@@ -9130,18 +9202,23 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             SEG_SYNC => {
-                let Phase::SyncingSegment(writing, _) = &self.phase else { unreachable!() };
+                let Phase::SyncingSegment(writing, _) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("ordering a segment", &writing.file, done) {
                     return Err(why);
                 }
                 if !matches!(done, Done::Ordered | Done::Synced) {
                     return Err(StoreError::Unasked { op: SEG_SYNC, index, phase: "ordering a segment" });
                 }
-                let Phase::SyncingSegment(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::SyncingSegment(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 self.segment_written(Synced::by_sync(*writing), *why, batches, records, effects);
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9149,7 +9226,10 @@ impl<A: Allocator + Clone> Plain<A> {
     fn complete_flip_acquire(&mut self, op: u8, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
         match op {
             REMOVE => {
-                let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Flipping(flip) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 flip.early -= 1;
                 if flip.early == 0
                     && let Some(first) = flip.deferred.take()
@@ -9161,7 +9241,10 @@ impl<A: Allocator + Clone> Plain<A> {
             BLOOM_STAGE => {
                 // `bloom` is a rebuildable acceleration sidecar: staging failure outside the lock
                 // never aborts the flip; fall through to acquiring `flip` with `bloom_staged = None`.
-                let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Flipping(flip) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 flip.bloom_staging = false;
                 if matches!(done, Done::Failed(_) | Done::Broken { .. }) {
                     flip.bloom_staged = None;
@@ -9176,7 +9259,10 @@ impl<A: Allocator + Clone> Plain<A> {
                     Ok(())
                 }
                 Done::Contended => {
-                    let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                    let phase_name = self.what();
+                    let Phase::Flipping(flip) = &mut self.phase else {
+                        return Err(StoreError::Unasked { op, index, phase: phase_name });
+                    };
                     // This flip's earlier asks, then this one's step ([`lock_step`]).
                     let earlier = flip.waits;
                     flip.waits += 1;
@@ -9204,7 +9290,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 effects.push(Effect::Lock { file: self.flip.share(), mode: LockMode::Exclusive, tag: self.tag(LOCK, 0) });
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9212,7 +9298,10 @@ impl<A: Allocator + Clone> Plain<A> {
     fn complete_flip_log(&mut self, op: u8, index: u32, done: &Done, effects: &mut EffectList) -> Result<(), StoreError> {
         match op {
             LOG_TRUNCATE => {
-                let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Flipping(flip) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if let Some(why) = io("making a manifest log", &flip.log, done) {
                     return Err(why);
                 }
@@ -9222,7 +9311,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             LOG_WRITE => {
-                let Phase::Flipping(flip) = &self.phase else { unreachable!() };
+                let Phase::Flipping(flip) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("writing a manifest", &flip.log, done) {
                     return Err(why);
                 }
@@ -9236,7 +9327,9 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             LOG_SYNC => {
-                let Phase::Flipping(flip) = &self.phase else { unreachable!() };
+                let Phase::Flipping(flip) = &self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: self.what() });
+                };
                 if let Some(why) = io("ordering a manifest log", &flip.log, done) {
                     return Err(why);
                 }
@@ -9267,7 +9360,10 @@ impl<A: Allocator + Clone> Plain<A> {
                 // When `RenameUnsynced` succeeded (`Done::Renamed`), the temp file was atomically
                 // consumed so clear `bloom_staged`; otherwise leave `bloom_staged` so `flipped()`
                 // removes the unused temp file after unlock.
-                let Phase::Flipping(flip) = &mut self.phase else { unreachable!() };
+                let phase_name = self.what();
+                let Phase::Flipping(flip) = &mut self.phase else {
+                    return Err(StoreError::Unasked { op, index, phase: phase_name });
+                };
                 if matches!(done, Done::Renamed) {
                     flip.bloom_staged = None;
                 } else if matches!(done, Done::Failed(_) | Done::Broken { .. }) {
@@ -9276,7 +9372,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.write_slot(effects);
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9328,7 +9424,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 self.flipped(effects);
                 Ok(())
             }
-            _ => unreachable!(),
+            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
         }
     }
 
@@ -9512,6 +9608,22 @@ fn sorted_keys<A: Allocator>(keys: &[Key], alloc: A) -> Vec<u8, A> {
     }
     bytes.truncate(kept * 32);
     bytes
+}
+
+fn copy_manifest(src: &Manifest) -> Manifest {
+    let mut out = Manifest::default();
+    out.generation = src.generation;
+    out.segments.extend_from_slice(&src.segments);
+    out.leases.extend_from_slice(&src.leases);
+    out.retired.extend_from_slice(&src.retired);
+    out.roots.reserve(src.roots.len());
+    for root in &src.roots {
+        let mut name: String = Default::default();
+        name.reserve(root.name.len());
+        name.push_str(root.name.as_str());
+        out.roots.push(Root { name, key: root.key, generation: root.generation, expires_ns: root.expires_ns });
+    }
+    out
 }
 
 fn lost_orphan() -> String {

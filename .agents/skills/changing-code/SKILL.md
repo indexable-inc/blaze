@@ -40,15 +40,18 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 
 Each concept has one type, one rule and one place it is computed: two types for the same thing (a
 `BuiltFor` in two crates), two copies of a rule (where code runs, what a key covers), two paths that
-do the same job (two schedulers, two evaluators, two tiers for one level) are a bug. Whenever you
-spot duplicated logic or patterns across the repo that can be generalized into a shared crate,
-ALWAYS immediately spawn a subagent to extract and generalize it into one shared crate, sweep all
-callers, ban the removed duplicates with a `replacement` (`edit-rust-by-syntax`), and
-land/admin-merge it cleanly (`agents-are-a-cost`) — never leave duplicates behind or merely file an
-issue. For CLI binaries, `bstd::cli` (`CommandSpec`, nested subcommands, aliases, typo hints, ANSI
-`--help`) is the in-house `clap` replacement — never hand-roll `env::args` loops, hand-duplicate
-help strings, or depend on `clap`/proc macros; for `blaze` itself and `blaze-shell` completions,
-`blaze-cli-spec` (`BLAZE_APP`) is the single source of truth.
+do the same job (two schedulers, two evaluators, two tiers for one level) are a bug. Prefer creating
+small, zero-dependency (`#![no_std]`, `core`-only) leaf crates to unify shared primitives over
+duplicating types across crates to keep a dependency closure small: a leaf crate sits at the bottom
+of the graph so bare crates and higher crates share one nominal type with zero extra dependencies or
+cycles. Whenever you spot duplicated logic or patterns across the repo that can be generalized into
+a shared crate, ALWAYS immediately spawn a subagent to extract and generalize it into one shared
+crate, sweep all callers, ban the removed duplicates with a `replacement` (`edit-rust-by-syntax`),
+and land/admin-merge it cleanly (`agents-are-a-cost`) — never leave duplicates behind or merely file
+an issue. For CLI binaries, `bstd::cli` (`CommandSpec`, nested subcommands, aliases, typo hints,
+ANSI `--help`) is the in-house `clap` replacement — never hand-roll `env::args` loops,
+hand-duplicate help strings, or depend on `clap`/proc macros; for `blaze` itself and `blaze-shell`
+completions, `blaze-cli-spec` (`BLAZE_APP`) is the single source of truth.
 
 ## guard-the-cause (rule 54)
 

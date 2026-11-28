@@ -1346,7 +1346,7 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::MapWrite { .. } => run_kept_dir_map(root, effect),
 
         Effect::Lock { .. } | Effect::Unlock { .. } => {
-            unreachable!("file locks are kept by the driver, which takes each as it is asked for")
+            Err(io::Error::other("file locks are kept by the driver, which takes each as it is asked for"))
         }
         Effect::Timer { .. }
         | Effect::Watch { .. }
@@ -1371,12 +1371,10 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::WriteOut { .. }
         | Effect::Now { .. }
         | Effect::Random { .. }
-        | Effect::Roots { .. } => {
-            unreachable!(
-                "timers, watches, processes, sockets, the standard streams, the clock and \
-                 randomness are kept by the driver"
-            )
-        }
+        | Effect::Roots { .. } => Err(io::Error::other(
+            "timers, watches, processes, sockets, the standard streams, the clock and \
+             randomness are kept by the driver",
+        )),
     }
 }
 
@@ -1412,7 +1410,7 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
             })?;
             Ok(Done::ReadMany(parts))
         }
-        _ => unreachable!("dispatched by run_kept"),
+        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_read")),
     }
 }
 
@@ -1469,7 +1467,7 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             fs::write_at(path, offset, &bytes)?;
             Ok(Done::Written)
         }),
-        _ => unreachable!("dispatched by run_kept"),
+        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_write")),
     }
 }
 
@@ -1519,7 +1517,7 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::Lstat { file, .. } => {
             Ok(Done::Stat(at(root, &file, |path| fs::stat(path, false))?))
         }
-        _ => unreachable!("dispatched by run_kept"),
+        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_meta")),
     }
 }
 
@@ -1565,7 +1563,7 @@ fn run_kept_dir_map(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::MapWrite { file, len, .. } => Ok(Done::MappedWrite(
             at(root, &file, |path| fs::map_write(path, len)).map_err(|error| named(&file, &error))?,
         )),
-        _ => unreachable!("dispatched by run_kept"),
+        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_dir_map")),
     }
 }
 
@@ -1606,13 +1604,13 @@ pub(crate) fn read_link(root: &Path, file: &crate::FileName) -> io::Result<Done>
 
 /// The bytes of the symbolic link `file`'s `target`, as [`Effect::ReadLink`] gives them.
 #[cfg(unix)]
-fn link_bytes(_: &crate::FileName, target: std::path::PathBuf) -> io::Result<Vec<u8>> {
+fn link_bytes(_: &crate::FileName, target: PathBuf) -> io::Result<Vec<u8>> {
     Ok(std::os::unix::ffi::OsStringExt::into_vec(target.into_os_string()))
 }
 
 /// The bytes of the symbolic link `file`'s `target`, as [`Effect::ReadLink`] gives them.
 #[cfg(windows)]
-fn link_bytes(file: &crate::FileName, target: std::path::PathBuf) -> io::Result<Vec<u8>> {
+fn link_bytes(file: &crate::FileName, target: PathBuf) -> io::Result<Vec<u8>> {
     match target.into_os_string().into_string() {
         Ok(target) => Ok(target.replace('\\', "/").into_bytes()),
         // alloc: an error path.
@@ -1625,7 +1623,7 @@ fn link_bytes(file: &crate::FileName, target: std::path::PathBuf) -> io::Result<
 
 /// The bytes of the symbolic link `file`'s `target`, as [`Effect::ReadLink`] gives them.
 #[cfg(target_os = "wasi")]
-fn link_bytes(_: &crate::FileName, target: std::path::PathBuf) -> io::Result<Vec<u8>> {
+fn link_bytes(_: &crate::FileName, target: PathBuf) -> io::Result<Vec<u8>> {
     Ok(std::os::wasi::ffi::OsStringExt::into_vec(target.into_os_string()))
 }
 
@@ -1639,7 +1637,7 @@ struct Connection {
 #[cfg(unix)]
 struct Listening {
     stop: std::os::fd::OwnedFd,
-    local: Option<std::net::SocketAddr>,
+    local: Option<core::net::SocketAddr>,
 }
 
 #[cfg(unix)]

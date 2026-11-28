@@ -1447,6 +1447,11 @@ impl Levels {
     pub const fn of(&self, rule: Rule) -> Level {
         self.0[rule as usize - 1]
     }
+
+    pub const fn with(mut self, rule: Rule, level: Level) -> Levels {
+        self.0[rule as usize - 1] = level;
+        self
+    }
 }
 
 /// The step of AGENTS.md's adoption ladder a project is on: which of these rules it gets, and at
@@ -1529,17 +1534,17 @@ impl Step {
     /// `unsafe-op-in-unsafe-fn` is Rust's own warning, advice at every step (the levels start
     /// as advice).
     pub const fn levels(self) -> Levels {
-        let mut levels = Levels::ADVICE.0;
-        levels[Rule::ArgsInline as usize - 1] = match self {
+        let args_inline = match self {
             Step::Rust | Step::Suggest => Level::Off,
             Step::Edition => Level::Advice,
             Step::Strict => Level::Error,
         };
-        levels[Rule::CostContract as usize - 1] = Level::Error;
-        levels[Rule::CapabilityInSansIo as usize - 1] = Level::Error;
-        levels[Rule::LocalBorrowAcrossDo as usize - 1] = Level::Error;
-        levels[Rule::SuspendInSansIo as usize - 1] = Level::Error;
-        Levels(levels)
+        Levels::ADVICE
+            .with(Rule::ArgsInline, args_inline)
+            .with(Rule::CostContract, Level::Error)
+            .with(Rule::CapabilityInSansIo, Level::Error)
+            .with(Rule::LocalBorrowAcrossDo, Level::Error)
+            .with(Rule::SuspendInSansIo, Level::Error)
     }
 }
 

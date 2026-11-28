@@ -56,7 +56,7 @@ use blaze_proc_macro::{
 };
 use blaze_surface::Edition;
 
-use common::{expansion_records, modules, package_dir, package_of, sources};
+use common::{RunError, expansion_records, modules, package_dir, package_of, sources};
 use uses::{Bound, Uses};
 
 /// A git macro crate's commit and folder in its repository, from the identity the bootstrap
@@ -653,7 +653,7 @@ fn add(into: &mut FileStats, s: FileStats) {
     into.unhandled += s.unhandled;
 }
 
-fn main() {
+fn main() -> Result<(), RunError> {
     let args: Vec<String> = std::env::args().collect();
     // `--no-proc-macros`: register no macro crate, so every procedural macro call is left
     // unresolved: the "before" of the bodies' check.
@@ -663,19 +663,20 @@ fn main() {
         _ => panic!("usage: tempo_pipeline <checkout> <module store> <unit list> <out> [--no-proc-macros]"),
     };
     let (checkout, store, out) = (Path::new(checkout), Path::new(store), PathBuf::from(out));
-    let lock_text = std::fs::read_to_string(checkout.join("Cargo.lock")).expect("the checkout's lock");
-    let lock = read_lock(&lock_text);
-    let mut built = modules(store, checkout);
     // The process heap, named once at the entry: the runtime's, and every allocator the file
     // loop hands down.
     let heap = blaze_own::Heap::process();
+    let lock_text = std::fs::read_to_string(checkout.join("Cargo.lock")).expect("the checkout's lock");
+    let lock = read_lock(&lock_text);
+    // The module keys' closures walk the lock blaze-manifest's one reader read (rule 30); the
+    // example's own `read_lock` above is the interim builder's copy, for its distances only.
+    let parsed = blaze_manifest::lock::Lock::read(lock_text.as_bytes(), heap.alloc())
+        .map_err(|e| RunError::new(heap.alloc(), format_args!("the checkout's Cargo.lock: {e}")))?;
+    let locked = blaze_proc_macro::module::LockedPackages::of(&parsed);
+    let mut built = modules(store, checkout, &locked, heap.alloc())?;
     let runtime = Runtime::new(heap).expect("the runtime");
     let records = expansion_records(&out);
     let mut procs = ProcMacros::new(&runtime, &records, Limits::STANDARD);
-    // The module keys' closures walk the lock blaze-manifest's one reader read (rule 30); the
-    // example's own `read_lock` above is the interim builder's copy, for its distances only.
-    let parsed = blaze_manifest::lock::Lock::read(lock_text.as_bytes(), heap.alloc()).unwrap_or_else(|e| panic!("the checkout's Cargo.lock: {e}"));
-    let locked = blaze_proc_macro::module::LockedPackages::of(&parsed);
     let mut macros = Vec::new();
     let mut labels = HashMap::new();
     let unit_list = std::fs::read_to_string(units).expect("the unit list");
@@ -697,7 +698,8 @@ fn main() {
         let git = git_of(store, name, version);
         let source = if lock[package].path {
             let dir = package_dir(checkout, name).expect("the path crate's folder");
-            digest = package_files_digest_in(&dir, blaze_own::testing::heap().alloc()).expect("its files");
+            digest = package_files_digest_in(&dir, heap.alloc())
+                .map_err(|e| RunError::new(heap.alloc(), format_args!("its files ({}): {e}", dir.display())))?;
             Source::Path { files_sha256: digest.as_str() }
         } else if let Some((commit, path)) = &git {
             Source::Git { commit, path }
@@ -921,4 +923,5 @@ fn main() {
             show("failed expansions, by what and path", &failed);
         }
     }
+    Ok(())
 }

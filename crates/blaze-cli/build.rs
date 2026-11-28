@@ -17,6 +17,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -33,21 +34,25 @@ const PACK_FILE_ITEMS_CLI_FILES: [&str; 3] = [
     "crates/blaze-cli/src/sweep.rs",
 ];
 
+fn cargo_directive(args: core::fmt::Arguments<'_>) {
+    println!("cargo::{args}");
+}
+
 fn main() -> ExitCode {
     #[expect(clippy::disallowed_methods, reason = "cargo hands a build script its target only as `CARGO_CFG_TARGET_OS`")]
     let os = std::env::var("CARGO_CFG_TARGET_OS").expect("cargo sets CARGO_CFG_TARGET_OS for every build script");
     if os == "macos" {
-        println!("cargo::rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+        cargo_directive(format_args!("rustc-link-arg-bins=-Wl,-dead_strip_dylibs"));
     }
     // The tool's identity is the linker's id of the binary (src/build_id.rs): ld64 writes
     // LC_UUID by default, and Blaze's own ELF exporter always writes a deterministic build-id
     // note natively (`crates/blaze-export/src/elf.rs`). Under external linkers (non-wasm64
     // build script), ask GNU ld/lld for a sha1 build-id note on Linux.
     if os == "linux" && !cfg!(target_arch = "wasm64") {
-        println!("cargo::rustc-link-arg=-Wl,--build-id=sha1");
+        cargo_directive(format_args!("rustc-link-arg=-Wl,--build-id=sha1"));
     }
-    println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-env-changed=CARGO_CFG_DEBUG_ASSERTIONS");
+    cargo_directive(format_args!("rerun-if-changed=build.rs"));
+    cargo_directive(format_args!("rerun-if-env-changed=CARGO_CFG_DEBUG_ASSERTIONS"));
 
     let alloc = blaze_own::Heap::process().alloc();
     if let Err(why) = emit_producers(&os, alloc) {
@@ -71,6 +76,11 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
 
     let workspace_root = Path::new(&manifest_dir).join("../..");
     let out_dir_path = Path::new(&out_dir);
+    let read_opt = |path: &Path, label: &str| match fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {label}: {e}")),
+    };
     let drive_walk = |walk: &mut Walk<'_>| {
         loop {
             let (is_list, path) = match walk.next().map_err(|why| format!("{why}"))? {
@@ -80,17 +90,13 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             };
             let full = workspace_root.join(&path);
             if !is_list {
-                let bytes = match fs::read(&full) {
-                    Ok(b) => Some(b),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(format!("read {path}: {e}")),
-                };
+                let bytes = read_opt(&full, &path)?;
                 walk.read(bytes.as_deref()).map_err(|why| format!("{why}"))?;
                 continue;
             }
             let dir = match fs::read_dir(&full) {
                 Ok(d) => d,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
                     walk.listed(None).map_err(|why| format!("{why}"))?;
                     continue;
                 }
@@ -127,7 +133,7 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         generated.push_str("];\n");
         generated.push_str(extra);
         let out_path = out_dir_path.join(file_name);
-        let unchanged = fs::read(&out_path).ok().is_some_and(|old| old == generated.as_bytes());
+        let unchanged = read_opt(&out_path, file_name).ok().flatten().is_some_and(|old| old == generated.as_bytes());
         if unchanged {
             Ok(())
         } else {
@@ -144,7 +150,7 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         Digest::Refused(why) => return Err(format!("CodeBuilder row refused: {why}")),
     };
     for rel in single.watch.iter() {
-        println!("cargo::rerun-if-changed={}", workspace_root.join(rel.as_str()).display());
+        cargo_directive(format_args!("rerun-if-changed={}", workspace_root.join(rel.as_str()).display()));
     }
     let mut cb_hasher = Hasher::new(BUILD_CFG_DOMAIN);
     cb_hasher
@@ -175,14 +181,17 @@ fn emit_producers(os: &str, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
         Digest::Refused(why) => return Err(format!("pack-file-items closure refused: {why}")),
     };
     for rel in pfi.watch.iter() {
-        println!("cargo::rerun-if-changed={}", workspace_root.join(rel.as_str()).display());
+        cargo_directive(format_args!("rerun-if-changed={}", workspace_root.join(rel.as_str()).display()));
     }
     let mut pfi_hasher = Hasher::new(PACK_FILE_ITEMS_CFG_DOMAIN);
     pfi_hasher.part(&pfi_closure_digest);
     for rel in PACK_FILE_ITEMS_CLI_FILES {
         let full = workspace_root.join(rel);
-        println!("cargo::rerun-if-changed={}", full.display());
-        let bytes = fs::read(&full).map_err(|e| format!("read {rel}: {e}"))?;
+        cargo_directive(format_args!("rerun-if-changed={}", full.display()));
+        let bytes = match read_opt(&full, rel)? {
+            Some(b) => b,
+            None => return Err(format!("missing {rel}")),
+        };
         pfi_hasher.part(rel.as_bytes()).part(&bytes);
     }
     pfi_hasher

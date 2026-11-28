@@ -7,19 +7,18 @@
 //! 3. `Batch<R, 4>` fan-out request and `Call` / `run_sub` sub-machine composition.
 
 use core::num::NonZeroU32;
-use std::thread;
 
 use blaze_own::testing::heap;
-use blaze_own::{Alloc, BrandedBump, FixedString, FixedVec, FrameVec, Inline, Vec, with_brand};
+use blaze_own::{Alloc, BrandedBump, FixedString, FrameVec, Inline, Vec};
 use blaze_sim::{Broke, Config};
 
 use crate::{
     Batch, BatchReady, BufferRing, CancelAction, CancelReason, Chain, ChainOutcome, DriveError,
-    DriveOpts, EdgeKind, GraceBudget, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot,
-    Handler, Join, LeaseError, LeasePlant, LeasedBuf, Machine, MachineGraph, Perform, Race,
-    RaceOutcome, RecordHandler, Request, ReturnBuf, RingBufId, RingGroupId, ScopeBudget, Script,
-    ScriptError, StateId, StateNode, Stopped, TaskFrame, TaskFramePlant, TranscriptEntry, Turn,
-    drive, emit_lean, run_sub, verify_graph, verify_graph_with,
+    DriveOpts, EdgeKind, FixedVec, GraceBudget, GraphEdge, GraphError, GraphPlant, HandleOp,
+    HandleSlot, Handler, Join, LeaseError, LeasePlant, LeasedBuf, Machine, MachineGraph, Perform,
+    Race, RaceOutcome, RecordHandler, Request, ReturnBuf, RingBufId, RingGroupId, ScopeBudget,
+    Script, ScriptError, StateId, StateNode, Stopped, TaskFrame, TaskFramePlant, TranscriptEntry,
+    Turn, drive, emit_lean, run_sub, verify_graph, verify_graph_with, with_brand,
 };
 
 // ---------------------------------------------------------------------------
@@ -46,7 +45,7 @@ enum NetErr {
     CloseFailed,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TransportAns {
     Sent(Result<usize, NetErr>),
     RecvOrTimeout(RaceOutcome<Result<usize, NetErr>, ()>),
@@ -204,11 +203,10 @@ impl Machine for HttpExchange {
 
 #[test]
 fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
-    let h = heap();
     let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
 
     // Partial send (4 + 6 = 10), partial recv (3 + 5 = 8), then linear Close -> Done(8).
-    let mut script = Script::new_in(h.alloc());
+    let mut script = Script::new();
     script.expect_answer(TransportReq::Send { conn, offset: 0, len: 10 }, TransportAns::Sent(Ok(4)));
     script.expect_answer(TransportReq::Send { conn, offset: 4, len: 6 }, TransportAns::Sent(Ok(6)));
     script.expect_answer(
@@ -231,7 +229,7 @@ fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
     assert_eq!(script.finish(), Ok(()));
 
     // Timeout on recv must still close the linear handle before failing with NetErr::TimedOut.
-    let mut timeout_script = Script::new_in(h.alloc());
+    let mut timeout_script = Script::new();
     timeout_script.expect_answer(TransportReq::Send { conn, offset: 0, len: 5 }, TransportAns::Sent(Ok(5)));
     timeout_script.expect_answer(
         TransportReq::RecvWithTimeout { conn, timeout_ms: 500 },
@@ -249,7 +247,7 @@ fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
     assert_eq!(timeout_script.finish(), Ok(()));
 
     // External cancel runs bounded graceful cleanup (`Close`).
-    let mut cancel_script = Script::new_in(h.alloc());
+    let mut cancel_script = Script::new();
     cancel_script.expect_stop(
         TransportReq::Send { conn, offset: 0, len: 5 },
         Stopped::cancelled(GraceBudget::DEFAULT),
@@ -267,9 +265,8 @@ fn http_exchange_handles_partial_writes_reads_timeout_and_closes_handle() {
 
 #[test]
 fn the_oracle_catches_short_send_mishandling() {
-    let h = heap();
     let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
-    let mut script = Script::new_in(h.alloc());
+    let mut script = Script::new();
     script.expect_answer(TransportReq::Send { conn, offset: 0, len: 10 }, TransportAns::Sent(Ok(4)));
     script.expect_answer(TransportReq::Send { conn, offset: 4, len: 6 }, TransportAns::Sent(Ok(6)));
     let res = drive(
@@ -286,9 +283,8 @@ fn the_oracle_catches_short_send_mishandling() {
 
 #[test]
 fn the_oracle_catches_skipped_close_on_error() {
-    let h = heap();
     let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
-    let mut script = Script::new_in(h.alloc());
+    let mut script = Script::new();
     script.expect_answer(TransportReq::Send { conn, offset: 0, len: 10 }, TransportAns::Sent(Err(NetErr::Reset)));
     script.expect_answer(TransportReq::Close { conn }, TransportAns::Closed(Ok(())));
 
@@ -308,13 +304,17 @@ fn the_oracle_catches_skipped_close_on_error() {
 
 #[test]
 fn task_frame_moves_across_threads_without_pin() {
-    let h = heap();
-    let frame = TaskFrame::new(Inline::<256>::new(), 41u64);
+    fn assert_send_and_unpin<T: Send + Unpin>(v: T) -> T {
+        v
+    }
 
-    // Move `TaskFrame` across an OS thread boundary: proves `Send` with zero `Pin`.
-    let handle = thread::spawn(move || {
+    let frame = assert_send_and_unpin(TaskFrame::new(Inline::<256>::new(), 41u64));
+
+    // Move `TaskFrame` by value into a `Send + Unpin` job: proves cross-thread transferability
+    // with zero `Pin` and zero OS threads in unit tests (decision D72).
+    let moved_job = assert_send_and_unpin(move || {
         let (arena, state) = frame.try_into_parts().expect("no DMA in flight");
-        with_brand(|id| {
+        blaze_own::with_brand(|id| {
             let bump = BrandedBump::new(&arena, id);
             let mut buf: FrameVec<'_, u8> = FrameVec::new();
             buf.push(1, &bump);
@@ -323,8 +323,7 @@ fn task_frame_moves_across_threads_without_pin() {
         });
         state + 1
     });
-    assert_eq!(handle.join().expect("thread finished"), 42);
-    let _ = h;
+    assert_eq!(moved_job(), 42);
 }
 
 /// The invariant: a `TaskFrame` arena is NEVER reset while any submitted or cancelled DMA buffer
@@ -422,8 +421,9 @@ impl Handler<Batch<StatReq, 4>> for FanOutHandler {
         deliver: impl FnOnce(Perform<FixedVec<BatchReady<u64>, 4>>) -> Out,
     ) -> Result<Out, Self::Error> {
         let mut out: FixedVec<BatchReady<u64>, 4> = FixedVec::new();
-        for (i, req) in request.into_items().as_slice().iter().enumerate() {
-            let _ = out.push(BatchReady { index: i as u16, answer: u64::from(req.0) * 10 });
+        for (i, req) in request.into_items().iter().enumerate() {
+            let idx = u16::try_from(i).unwrap_or(u16::MAX);
+            let _ = out.push(BatchReady { index: idx, answer: u64::from(req.0) * 10 });
         }
         Ok(deliver(Perform::Answered(out)))
     }
@@ -453,7 +453,7 @@ impl Machine for StatBatchMachine {
         answer: FixedVec<BatchReady<u64>, 4>,
         _cx: &mut (),
     ) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
-        let sum: u64 = answer.as_slice().iter().map(|r| r.answer).sum();
+        let sum: u64 = answer.iter().map(|r| r.answer).sum();
         Turn::Done(sum)
     }
 }
@@ -537,8 +537,6 @@ impl Machine for DurableWriteMachine {
 
 #[test]
 fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
-    let h = heap();
-
     // Verify `Chain::new` and `Chain::split`.
     let chain = Chain::new(WriteReq { fd: 7, bytes: 64 }, FlushReq { fd: 7 });
     let (w, fl) = chain.split();
@@ -546,7 +544,7 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
     assert_eq!(fl, FlushReq { fd: 7 });
 
     // Happy path: both linked SQEs succeed (`ChainOutcome::Both`).
-    let mut ok_script = Script::new_in(h.alloc());
+    let mut ok_script = Script::new();
     ok_script.expect_answer(
         Chain::new(WriteReq { fd: 3, bytes: 128 }, FlushReq { fd: 3 }),
         ChainOutcome::Both(Ok(128), Ok(())),
@@ -562,7 +560,7 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
 
     // Short-circuit path: `WriteReq` fails with `NoSpace`, so `FlushReq` is skipped/ECANCELED
     // and the driver delivers `ChainOutcome::FirstOnly`.
-    let mut fail_script = Script::new_in(h.alloc());
+    let mut fail_script = Script::new();
     fail_script.expect_answer(
         Chain::new(WriteReq { fd: 3, bytes: 128 }, FlushReq { fd: 3 }),
         ChainOutcome::FirstOnly(Err(DiskErr::NoSpace)),
@@ -577,7 +575,7 @@ fn chain_request_handles_both_and_first_only_short_circuit_over_script() {
     assert_eq!(fail_script.finish(), Ok(()));
 
     // Second linked op fails after first succeeds.
-    let mut flush_err_script = Script::new_in(h.alloc());
+    let mut flush_err_script = Script::new();
     flush_err_script.expect_answer(
         Chain::new(WriteReq { fd: 3, bytes: 128 }, FlushReq { fd: 3 }),
         ChainOutcome::Both(Ok(128), Err(DiskErr::FlushFailed)),
@@ -1203,8 +1201,6 @@ impl Machine for JoinWorkMachine {
 
 #[test]
 fn join_request_drives_both_arms_through_script() {
-    let h = heap();
-
     // Verify `ScopeBudget::DEFAULT` and `Join::new` / `Join::split`.
     let budget = ScopeBudget::DEFAULT;
     assert_eq!(budget.grace, GraceBudget::DEFAULT);
@@ -1216,7 +1212,7 @@ fn join_request_drives_both_arms_through_script() {
     assert_eq!(b, WriteReq { fd: 2, bytes: 64 });
 
     // Happy path: both arms complete and both answers are delivered together as a tuple.
-    let mut ok_script = Script::new_in(h.alloc());
+    let mut ok_script = Script::new();
     ok_script.expect_answer(
         Join::new(StatReq(7), WriteReq { fd: 2, bytes: 64 }),
         (4096u64, Ok(64usize)),
@@ -1231,7 +1227,7 @@ fn join_request_drives_both_arms_through_script() {
     assert_eq!(ok_script.finish(), Ok(()));
 
     // Second arm fails while first succeeded: machine sees both and fails cleanly.
-    let mut err_script = Script::new_in(h.alloc());
+    let mut err_script = Script::new();
     err_script.expect_answer(
         Join::new(StatReq(7), WriteReq { fd: 2, bytes: 64 }),
         (4096u64, Err(DiskErr::NoSpace)),
@@ -1284,10 +1280,13 @@ impl<'io> Machine for ReturnLeaseMachine<'io> {
 
 #[test]
 fn buffer_ring_lease_acquire_return_and_planted_controls() {
-    let h = heap();
     with_brand(|brand| {
         let group = RingGroupId(3);
-        let mut ring = BufferRing::new_in(group, 2, brand, h.alloc());
+        assert_eq!(
+            BufferRing::new(group, 513, brand).unwrap_err(),
+            LeaseError::CapacityExceeded { requested: 513, max: 512 }
+        );
+        let mut ring = BufferRing::new(group, 2, brand).expect("capacity fits");
         assert_eq!(ring.group(), group);
         assert_eq!(ring.capacity(), 2);
         assert_eq!(ring.outstanding(), 0);
@@ -1409,18 +1408,17 @@ impl crate::RecordableRequest for TransportReq {
     type Recorded = TransportAns;
 
     fn record_answer(answer: &Self::Answer<'_>) -> Self::Recorded {
-        answer.clone()
+        *answer
     }
 }
 
 #[test]
 fn record_handler_replays_live_machine_as_zero_io_script() {
-    let h = heap();
     let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
 
     // 1. Record a full multi-step live run (3 partial sends + 3 partial recvs + 1 close = 7 steps).
     let mut live = LiveTransportHandler { step: 0, cancel_at_step: None };
-    let mut recorder = RecordHandler::new_in(&mut live, h.alloc());
+    let mut recorder = RecordHandler::new(&mut live);
     let live_res = drive(
         &mut recorder,
         &mut (),
@@ -1430,15 +1428,15 @@ fn record_handler_replays_live_machine_as_zero_io_script() {
     assert_eq!(live_res, Ok(9));
     assert_eq!(recorder.entries().len(), 7);
     assert!(matches!(
-        recorder.entries()[0],
-        TranscriptEntry::Answered {
+        recorder.entries().first(),
+        Some(TranscriptEntry::Answered {
             req: TransportReq::Send { offset: 0, len: 10, .. },
             ans: TransportAns::Sent(Ok(4)),
-        }
+        })
     ));
 
     // Convert the recording into a zero-IO `Script` and replay the exact same machine.
-    let mut replay = recorder.into_script(h.alloc());
+    let mut replay = recorder.into_script();
     let replay_res = drive(
         &mut replay,
         &mut (),
@@ -1452,7 +1450,7 @@ fn record_handler_replays_live_machine_as_zero_io_script() {
     let mut src = FixedString::<4096>::new();
     assert_eq!(recorder.emit_script_source(&mut src), Ok(()));
     let text = src.text().expect("recorded script source fits in 4096 bytes");
-    assert!(text.contains("let mut script = Script::new_in(alloc);"), "missing header:\n{text}");
+    assert!(text.contains("let mut script = Script::new();"), "missing header:\n{text}");
     assert!(text.contains("script.expect_answer("), "missing expect_answer:\n{text}");
     assert!(text.contains("Send {"), "missing Send request:\n{text}");
     assert!(text.contains("RecvWithTimeout {"), "missing RecvWithTimeout request:\n{text}");
@@ -1460,7 +1458,7 @@ fn record_handler_replays_live_machine_as_zero_io_script() {
 
     // 2. Also record & replay a run with an external `Stopped` cancellation + graceful `Close`.
     let mut cancel_live = LiveTransportHandler { step: 0, cancel_at_step: Some(0) };
-    let mut cancel_rec = RecordHandler::new_in(&mut cancel_live, h.alloc());
+    let mut cancel_rec = RecordHandler::new(&mut cancel_live);
     let cancel_live_res = drive(
         &mut cancel_rec,
         &mut (),
@@ -1470,14 +1468,14 @@ fn record_handler_replays_live_machine_as_zero_io_script() {
     assert_eq!(cancel_live_res, Err(DriveError::Machine(NetErr::Reset)));
     assert_eq!(cancel_rec.entries().len(), 2);
     assert!(matches!(
-        cancel_rec.entries()[0],
-        TranscriptEntry::Stopped {
+        cancel_rec.entries().first(),
+        Some(TranscriptEntry::Stopped {
             req: TransportReq::Send { offset: 0, len: 10, .. },
             stopped,
-        } if stopped == Stopped::cancelled(GraceBudget::DEFAULT)
+        }) if *stopped == Stopped::cancelled(GraceBudget::DEFAULT)
     ));
 
-    let mut cancel_replay = cancel_rec.into_script(h.alloc());
+    let mut cancel_replay = cancel_rec.into_script();
     let cancel_replay_res = drive(
         &mut cancel_replay,
         &mut (),

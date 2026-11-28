@@ -3167,7 +3167,8 @@ mod section_tests {
         // Build a valid BEFC Lines record whose uncompressed size exceeds 64 MiB (~65 MiB) using
         // repetitive UTF-8 note text so Level::Fast compresses and decompresses it in milliseconds.
         let mut lines = Lines::new_in(alloc);
-        let chunk = std::vec![b'a'; 1 << 20];
+        let mut chunk = blaze_own::Vec::new_in(&frame);
+        chunk.resize(1 << 20, b'a');
         for i in 0u32..65 {
             let name = Name::new(Kind::BodyCheck, ContentId::of("bzr1 65mib lines", &i.to_le_bytes()));
             lines.note(name, Class::Unchecked, &chunk);
@@ -3206,9 +3207,9 @@ mod section_tests {
             "expected RecordCodecError::Zstd, got {:?}",
             zstd_err.codec
         );
-        let zstd_msg = std::format!("{zstd_err}");
+        let zstd_msg = bstd::mem::format_in!(&frame, "{zstd_err}");
         assert!(
-            zstd_msg.contains("BZR1 record zstd codec failed"),
+            zstd_msg.as_str().contains("BZR1 record zstd codec failed"),
             "LinesError Display must include concrete zstd error: {zstd_msg}"
         );
 
@@ -3220,9 +3221,9 @@ mod section_tests {
             ver_err.codec,
             Some(RecordCodecError::UnsupportedVersion { found: VERSION + 1, wanted: VERSION })
         );
-        let ver_msg = std::format!("{ver_err}");
+        let ver_msg = bstd::mem::format_in!(&frame, "{ver_err}");
         assert!(
-            ver_msg.contains("version 2 is unsupported"),
+            ver_msg.as_str().contains("version 2 is unsupported"),
             "LinesError Display must name unsupported version: {ver_msg}"
         );
 
@@ -3241,10 +3242,12 @@ mod section_tests {
                 limit: LINES_MAX_DECODED_BYTES,
             })
         );
-        let cap_msg = std::format!("{cap_err}");
+        let cap_msg = bstd::mem::format_in!(&frame, "{cap_err}");
+        let want_decl = bstd::mem::format_in!(&frame, "declares {}", LINES_MAX_DECODED_BYTES + 1);
+        let want_limit = bstd::mem::format_in!(&frame, "past limit {LINES_MAX_DECODED_BYTES}");
         assert!(
-            cap_msg.contains(&std::format!("declares {}", LINES_MAX_DECODED_BYTES + 1))
-                && cap_msg.contains(&std::format!("past limit {LINES_MAX_DECODED_BYTES}")),
+            cap_msg.as_str().contains(want_decl.as_str())
+                && cap_msg.as_str().contains(want_limit.as_str()),
             "LinesError Display must include exact declared and limit byte counts: {cap_msg}"
         );
     }

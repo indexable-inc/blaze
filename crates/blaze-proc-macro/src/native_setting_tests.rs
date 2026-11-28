@@ -12,14 +12,17 @@
 //! "native: with a setting NoModule for zstd-sys 1.0.0, without NoNativeSetting".
 
 use std::{
+    env,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    process,
 };
+#[cfg(unix)]
+use std::{ffi::CString, os::unix::fs::symlink};
 
 use blaze_build_script::{key::CMode, toolchain::Mode};
 use blaze_manifest::lock::LockId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AString, AVec, Alloc};
 use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 use edition::PackageEdition;
 
@@ -38,14 +41,14 @@ const PIN_HEX: &str = "5d3179db39adeca5b17a34d82708fe976bc60e055b05fe557878fb3fb
 
 /// A fresh folder under the system's temporary one, by this process and `name`.
 fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("blaze-native-setting-test-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a fresh test folder");
+    let dir = env::temp_dir().join(format!("blaze-native-setting-test-{}-{name}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("a fresh test folder");
     dir
 }
 
 /// A home with the pin's shelf (when `shelf`) and an SDK folder giving `Version` 15.2.
-fn fake_home(name: &str, shelf: bool) -> (std::string::String, std::string::String) {
+fn fake_home<'a>(name: &str, shelf: bool, alloc: Alloc<'a>) -> (AString<'a>, AString<'a>) {
     let home = folder(name);
     if shelf {
         // nm-row: every member the setting looks for (toolchain::SHELF_MEMBERS), empty.
@@ -53,17 +56,20 @@ fn fake_home(name: &str, shelf: bool) -> (std::string::String, std::string::Stri
         for member in blaze_build_script::toolchain::SHELF_MEMBERS {
             let path = dir.join(member);
             if member == "lib/clang" {
-                std::fs::create_dir_all(&path).expect("the resource folder");
+                fs::create_dir_all(&path).expect("the resource folder");
             } else {
-                std::fs::create_dir_all(path.parent().expect("bin/ or lib/")).expect("the shelf folder");
-                std::fs::write(&path, b"").expect("a shelf member");
+                fs::create_dir_all(path.parent().expect("bin/ or lib/")).expect("the shelf folder");
+                fs::write(&path, b"").expect("a shelf member");
             }
         }
     }
     let sdk = home.join("MacOSX.sdk");
-    std::fs::create_dir_all(&sdk).expect("the SDK folder");
-    std::fs::write(sdk.join("SDKSettings.json"), r#"{"CanonicalName":"macosx15.2","Version":"15.2"}"#).expect("SDKSettings.json");
-    (home.to_str().expect("a UTF-8 temp folder").to_owned(), sdk.to_str().expect("a UTF-8 temp folder").to_owned())
+    fs::create_dir_all(&sdk).expect("the SDK folder");
+    fs::write(sdk.join("SDKSettings.json"), r#"{"CanonicalName":"macosx15.2","Version":"15.2"}"#).expect("SDKSettings.json");
+    (
+        blaze_own::String::from_str_in(home.to_str().expect("a UTF-8 temp folder"), alloc),
+        blaze_own::String::from_str_in(sdk.to_str().expect("a UTF-8 temp folder"), alloc),
+    )
 }
 
 fn produce<'a>(home: &str, sdk: &str, alloc: Alloc<'a>) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
@@ -72,7 +78,7 @@ fn produce<'a>(home: &str, sdk: &str, alloc: Alloc<'a>) -> Result<OwnedNativeSet
 
 /// The command's jobserver under the setting's work folder, two workers.
 fn jobserver(owned: &OwnedNativeSetting<'_>) -> crate::jobserver::Jobserver {
-    let opts = crate::jobserver::JobserverOpts { work: owned.work.as_str(), workers: core::num::NonZeroU32::new(2).expect("2"), id: std::process::id() };
+    let opts = crate::jobserver::JobserverOpts { work: owned.work.as_str(), workers: core::num::NonZeroU32::new(2).expect("2"), id: process::id() };
     crate::jobserver::Jobserver::new(opts).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -81,34 +87,34 @@ fn jobserver(owned: &OwnedNativeSetting<'_>) -> crate::jobserver::Jobserver {
 #[test]
 fn the_native_setting_names_the_pins_shelf_the_sdks_version_and_the_commands_work_folder() {
     let alloc = blaze_own::testing::heap().alloc();
-    let (home, sdk) = fake_home("produced", true);
-    let owned = produce(&home, &sdk, alloc).unwrap_or_else(|e| panic!("{e}"));
+    let (home, sdk) = fake_home("produced", true, alloc);
+    let owned = produce(home.as_str(), sdk.as_str(), alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(owned.shelf.as_str().rsplit('/').next(), Some(PIN_HEX));
     assert_eq!(owned.sdk_version.as_str(), "15.2");
     assert!(owned.sdk.as_str().ends_with("/MacOSX.sdk"), "{}", owned.sdk.as_str());
     assert!(owned.work.as_str().ends_with(&format!("{NATIVE_WORK_DIR}/test")), "{}", owned.work.as_str());
-    assert!(std::fs::metadata(owned.work.as_str()).map(|m| m.is_dir()).unwrap_or(false), "the work folder is made");
+    assert!(fs::metadata(owned.work.as_str()).map(|m| m.is_dir()).unwrap_or(false), "the work folder is made");
     let jobs = jobserver(&owned);
     let setting: NativeSetting<'_> = owned.setting(&jobs);
     assert_eq!(setting.deadline, NATIVE_RUN_DEADLINE);
     assert!(setting.jobs.fifo().starts_with(owned.work.as_str()), "the fifo is the command's own: {}", setting.jobs.fifo());
     jobs.end().unwrap_or_else(|e| panic!("{e}"));
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(home.as_str());
 }
 
 /// No shelf: refused naming the shelf's path, never another toolchain (rule 3).
 #[test]
 fn a_missing_shelf_is_refused_naming_its_path() {
     let alloc = blaze_own::testing::heap().alloc();
-    let (home, sdk) = fake_home("no-shelf", false);
-    match produce(&home, &sdk, alloc) {
+    let (home, sdk) = fake_home("no-shelf", false, alloc);
+    match produce(home.as_str(), sdk.as_str(), alloc) {
         Err(NativeSettingError::NoShelf { path, .. }) => {
-            assert_eq!(path.as_str(), format!("{home}/{SHELF_DIR}/{PIN_HEX}"));
+            assert_eq!(path.as_str(), format!("{}/{SHELF_DIR}/{PIN_HEX}", home.as_str()));
         }
         Err(other) => panic!("not the missing shelf: {other}"),
         Ok(owned) => panic!("a setting with no shelf: {}", owned.shelf.as_str()),
     }
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(home.as_str());
 }
 
 fn t(s: &str) -> Text<'static> {
@@ -144,13 +150,13 @@ fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>) -> Setting<'s
         store,
         target: HOST,
         host: HOST,
-        table: Arc::new(Vec::new()),
+        table: Default::default(),
         probes: None,
         c_probes: None,
         c_mode: CMode::Built,
         mode: Mode::Build,
         native,
-        spawn_setting: Arc::new(SpawnSetting::off()),
+        spawn_setting: SpawnSetting::off().into(),
         files_digest: None,
         deps_digest: None,
     }
@@ -164,8 +170,8 @@ fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>) -> Setting<'s
 #[test]
 fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     let alloc = blaze_own::testing::heap().alloc();
-    let (home, sdk) = fake_home("reaches", true);
-    let owned = produce(&home, &sdk, alloc).unwrap_or_else(|e| panic!("{e}"));
+    let (home, sdk) = fake_home("reaches", true, alloc);
+    let owned = produce(home.as_str(), sdk.as_str(), alloc).unwrap_or_else(|e| panic!("{e}"));
 
     let mut units = AVec::new_in(alloc);
     units.push(unit("zstd-sys", UnitKind::BuildScript, &[1], None)); // 0
@@ -177,7 +183,7 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     let runtime = ScriptRuntime::new(&store).unwrap_or_else(|e| panic!("{e}"));
     let setting_with = |native| setting(&store, native);
     let run = |setting: &Setting<'_>| {
-        let tree = Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None };
+        let tree = Tree::Mem { files: Default::default(), submodules: [].into(), git: None };
         outputs(&runtime, setting, &graph, UnitId(0), tree, ScriptRoot::package(), &[], alloc)
     };
 
@@ -195,8 +201,8 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     }
     println!("native: with a setting NoModule for {with}, without NoNativeSetting");
     jobs.end().unwrap_or_else(|e| panic!("{e}"));
-    let _ = std::fs::remove_dir_all(&home);
-    let _ = std::fs::remove_dir_all(&store);
+    let _ = fs::remove_dir_all(home.as_str());
+    let _ = fs::remove_dir_all(&store);
 }
 
 /// Linux ARM64 uses `Sysroot::LinuxHost`: accepts a Linux shelf (no `lib/libclang.dylib` or
@@ -247,8 +253,8 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         fs::create_dir_all(headers.join("include/asm")).expect("asm headers dir");
         fs::write(headers.join("include/linux/version.h"), b"#define LINUX_VERSION_CODE 1\n").expect("version.h");
         fs::write(headers.join("include/asm/errno.h"), b"#define EINVAL 22\n").expect("asm/errno.h");
-        std::os::unix::fs::symlink(headers.join("include/linux"), sdk.join("include/linux")).expect("symlink linux");
-        std::os::unix::fs::symlink(headers.join("include/asm"), sdk.join("include/asm")).expect("symlink asm");
+        symlink(headers.join("include/linux"), sdk.join("include/linux")).expect("symlink linux");
+        symlink(headers.join("include/asm"), sdk.join("include/asm")).expect("symlink asm");
 
         let split_a = command_native_setting(home_s, sdk_s, "test", LINUX_HOST, alloc).unwrap_or_else(|e| panic!("{e}"));
         let expected_extra = fs::canonicalize(&headers).expect("canon headers");
@@ -265,8 +271,8 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         fs::write(sdk_copy.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("copy features.h");
         fs::write(headers_copy.join("include/linux/version.h"), b"#define LINUX_VERSION_CODE 1\n").expect("copy version.h");
         fs::write(headers_copy.join("include/asm/errno.h"), b"#define EINVAL 22\n").expect("copy asm/errno.h");
-        std::os::unix::fs::symlink(headers_copy.join("include/linux"), sdk_copy.join("include/linux")).expect("copy symlink linux");
-        std::os::unix::fs::symlink(headers_copy.join("include/asm"), sdk_copy.join("include/asm")).expect("copy symlink asm");
+        symlink(headers_copy.join("include/linux"), sdk_copy.join("include/linux")).expect("copy symlink linux");
+        symlink(headers_copy.join("include/asm"), sdk_copy.join("include/asm")).expect("copy symlink asm");
         let split_copy = command_native_setting(home_s, sdk_copy.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(split_a.sdk_version.as_str(), split_copy.sdk_version.as_str());
@@ -285,11 +291,11 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         fs::write(retarget_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("retarget features.h");
         fs::write(retarget_sdk.join("include/arch-a/errno.h"), b"#define EINVAL 22\n").expect("arch-a errno.h");
         fs::write(retarget_sdk.join("include/arch-b/errno.h"), b"#define EINVAL 99\n").expect("arch-b errno.h");
-        std::os::unix::fs::symlink(retarget_sdk.join("include/arch-a"), retarget_sdk.join("include/asm")).expect("asm -> arch-a");
+        symlink(retarget_sdk.join("include/arch-a"), retarget_sdk.join("include/asm")).expect("asm -> arch-a");
         let retarget_a = command_native_setting(home_s, retarget_sdk.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         fs::remove_file(retarget_sdk.join("include/asm")).expect("rm asm link");
-        std::os::unix::fs::symlink(retarget_sdk.join("include/arch-b"), retarget_sdk.join("include/asm")).expect("asm -> arch-b");
+        symlink(retarget_sdk.join("include/arch-b"), retarget_sdk.join("include/asm")).expect("asm -> arch-b");
         let retarget_b = command_native_setting(home_s, retarget_sdk.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_ne!(
@@ -335,7 +341,7 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         let broken_sdk = home.join("glibc-broken");
         fs::create_dir_all(broken_sdk.join("include")).expect("broken inc");
         fs::write(broken_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("broken features.h");
-        std::os::unix::fs::symlink(broken_sdk.join("include/linux"), broken_sdk.join("include/linux")).expect("loop symlink");
+        symlink(broken_sdk.join("include/linux"), broken_sdk.join("include/linux")).expect("loop symlink");
         let loop_err = command_native_setting(home_s, broken_sdk.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
             .expect_err("symlink loop on include/linux must fail with NoSdk");
         match loop_err {
@@ -351,19 +357,19 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
         let fifo_dir = home.join("fifo-target");
         fs::create_dir_all(&fifo_dir).expect("fifo dir");
         let fifo_path = fifo_dir.join("hang.fifo");
-        let fifo_c = std::ffi::CString::new(fifo_path.to_str().expect("utf8 fifo")).expect("cstr");
+        let fifo_c = CString::new(fifo_path.to_str().expect("utf8 fifo")).expect("cstr");
         // SAFETY: `fifo_c` is a valid NUL-terminated path pointing into our temp test dir.
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0, "mkfifo failed");
 
         for (tag, target) in [
-            ("dev-null", std::path::Path::new("/dev/null")),
-            ("dev-zero", std::path::Path::new("/dev/zero")),
+            ("dev-null", Path::new("/dev/null")),
+            ("dev-zero", Path::new("/dev/zero")),
             ("fifo", fifo_path.as_path()),
         ] {
             let hostile_sdk = home.join(format!("glibc-hostile-{tag}"));
             fs::create_dir_all(hostile_sdk.join("include")).expect("hostile inc");
             fs::write(hostile_sdk.join(LINUX_HOST_SYSROOT_MARKER), b"#define __GLIBC__ 2\n").expect("hostile features.h");
-            std::os::unix::fs::symlink(target, hostile_sdk.join("include/hostile.h")).expect("hostile symlink");
+            symlink(target, hostile_sdk.join("include/hostile.h")).expect("hostile symlink");
             let err = command_native_setting(home_s, hostile_sdk.to_str().expect("utf8"), "test", LINUX_HOST, alloc)
                 .expect_err("non-regular symlink target must be refused immediately");
             match err {

@@ -365,7 +365,10 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
         };
 
         if let Some(slot_idx) = self.free_list.pop() {
-            let entry = &mut self.slots[slot_idx as usize];
+            let Some(entry) = usize::try_from(slot_idx).ok().and_then(|idx| self.slots.get_mut(idx))
+            else {
+                return Err(ProcsReqError::TableFull { max_children: self.max_children });
+            };
             entry.state = SlotState::Live { exit, killed_by: None };
             self.live_children = self.live_children.saturating_add(1);
             self.spawned_count = self.spawned_count.saturating_add(1);
@@ -391,7 +394,7 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
 
     fn handle_kill(&mut self, req: KillReq<'io>) -> Outcome<()> {
         let KillReq { slot, generation, signal, _brand: _ } = req;
-        let Some(entry) = self.slots.get_mut(slot as usize) else {
+        let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get_mut(idx)) else {
             return Err(ProcsReqError::StaleHandle { slot, generation });
         };
         if entry.generation != generation {
@@ -417,7 +420,7 @@ impl<'io, 'a> SimProcsHandler<'io, 'a> {
     fn handle_wait_exit(&mut self, req: WaitExitReq<'io>) -> Outcome<ExitCode> {
         let WaitExitReq { child } = req;
         let (slot, generation) = child.consume_raw();
-        let Some(entry) = self.slots.get_mut(slot as usize) else {
+        let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get_mut(idx)) else {
             return Err(ProcsReqError::StaleHandle { slot, generation });
         };
         if entry.generation != generation {

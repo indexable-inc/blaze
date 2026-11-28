@@ -17,11 +17,11 @@ blaze-bytes	0	0	0	3
 blaze-cad-out	0	0	0	1
 blaze-cas	10	0	43	62
 blaze-check	54	0	0	37
-blaze-cli	1	0	267	114
+blaze-cli	1	0	267	108
 blaze-columns	0	0	0	3
 blaze-cond	0	0	0	2
 blaze-consteval	0	0	0	4
-blaze-core	828	0	241	239
+blaze-core	810	0	241	239
 blaze-ctx	0	0	0	15
 blaze-cunit	0	0	9	0
 blaze-deflate	0	0	0	1
@@ -43,7 +43,7 @@ blaze-ids	22	0	5	15
 blaze-inproc	1	0	0	3
 blaze-keyed	0	0	11	11
 blaze-kit	0	0	0	2
-blaze-ladder	0	0	793	243
+blaze-ladder	0	0	753	243
 blaze-launch	0	0	2	2
 blaze-launch-rt	50	0	1	36
 blaze-launcher	3	0	0	3
@@ -80,7 +80,7 @@ blaze-source	2	0	4	8
 blaze-sql	0	0	1	0
 blaze-sqlite	0	0	15	5
 blaze-squeeze	0	0	10	16
-blaze-std	200	0	42	79
+blaze-std	198	0	41	79
 blaze-store-check	6	0	2	3
 blaze-text	0	0	0	1
 blaze-trace	0	0	0	2

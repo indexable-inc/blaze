@@ -315,7 +315,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
     ) -> Result<(), WatchError> {
         let slot = watch.slot();
         let generation = watch.generation();
-        let Some(entry) = self.slots.get_mut(slot as usize) else {
+        let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get_mut(idx)) else {
             return Err(WatchError::StaleHandle { slot, generation });
         };
         if entry.generation != generation {
@@ -335,7 +335,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
     pub fn is_recursive(&self, watch: &WatchHandle<'io>) -> Result<bool, WatchError> {
         let slot = watch.slot();
         let generation = watch.generation();
-        let Some(entry) = self.slots.get(slot as usize) else {
+        let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get(idx)) else {
             return Err(WatchError::StaleHandle { slot, generation });
         };
         if entry.generation != generation {
@@ -385,10 +385,13 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
             return Err(WatchError::InvalidDir);
         }
 
-        if !self.free_list.is_empty() {
+        if let Some(&slot_idx) = self.free_list.last() {
             let events = self.seed_events(dir)?;
-            let slot_idx = self.free_list.pop().expect("checked non-empty free_list");
-            let entry = &mut self.slots[slot_idx as usize];
+            let Some(entry) = usize::try_from(slot_idx).ok().and_then(|idx| self.slots.get_mut(idx))
+            else {
+                return Err(WatchError::TableFull { max_watches: self.max_watches });
+            };
+            let _ = self.free_list.pop();
             entry.state = SlotState::Live { recursive, events, head: 0 };
             self.live_watches = self.live_watches.saturating_add(1);
             return Ok(WatchHandle::new(slot_idx, entry.generation, self.brand));
@@ -416,7 +419,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
         req: NextChangeReq<'io>,
     ) -> Result<Option<WatchChange>, WatchError> {
         let NextChangeReq { slot, generation, _brand: _ } = req;
-        let Some(entry) = self.slots.get_mut(slot as usize) else {
+        let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get_mut(idx)) else {
             return Err(WatchError::StaleHandle { slot, generation });
         };
         if entry.generation != generation {
@@ -440,7 +443,7 @@ impl<'io, 'a> SimWatchHandler<'io, 'a> {
     fn handle_unwatch(&mut self, req: UnwatchReq<'io>) -> Result<(), WatchError> {
         let UnwatchReq { watch } = req;
         let (slot, generation) = watch.consume_raw();
-        let Some(entry) = self.slots.get_mut(slot as usize) else {
+        let Some(entry) = usize::try_from(slot).ok().and_then(|idx| self.slots.get_mut(idx)) else {
             return Err(WatchError::StaleHandle { slot, generation });
         };
         if entry.generation != generation {

@@ -15,7 +15,7 @@
 
 use core::fmt;
 
-use blaze_own::planted::{NoPlant, Planted, Plants};
+use crate::planted::{NoPlant, Planted, Plants};
 
 /// Linear proof token representing one DMA buffer from a [`TaskFrame`] currently owned by the
 /// kernel / IO driver. Must be returned to [`TaskFrame::complete_dma`] once the operation (or its

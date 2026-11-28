@@ -58,6 +58,8 @@ pub enum StoredFileFetchError<'a> {
     CloseFailed { error: FsError, buf: DmaBuf<'a> },
     /// Machine was cancelled while a read was in flight and closed the handle cleanly.
     Cancelled { reason: CancelReason },
+    /// Internal state/answer protocol mismatch.
+    UnexpectedState { message: &'static str },
 }
 
 impl fmt::Display for StoredFileFetchError<'_> {
@@ -72,6 +74,9 @@ impl fmt::Display for StoredFileFetchError<'_> {
             }
             StoredFileFetchError::Cancelled { reason } => {
                 write!(f, "stored file fetch cancelled ({reason:?})")
+            }
+            StoredFileFetchError::UnexpectedState { message } => {
+                write!(f, "stored file fetch unexpected state: {message}")
             }
         }
     }
@@ -116,12 +121,22 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
                 request: StoredFileFetchReq::OpenRead(dir.open_read(path)),
                 next: Self { state: State::Opening { buf } },
             },
-            State::Opening { .. }
-            | State::Reading { .. }
-            | State::ClosingOnSuccess { .. }
-            | State::ClosingOnError { .. }
-            | State::ClosingOnCancel { .. } => {
-                unreachable!("StoredFileFetchMachine::start called on non-Init state")
+            State::Opening { buf } | State::ClosingOnError { buf, .. } => {
+                buf.release();
+                Turn::Fail(StoredFileFetchError::UnexpectedState {
+                    message: "StoredFileFetchMachine::start called on non-Init state",
+                })
+            }
+            State::ClosingOnSuccess { filled } => {
+                filled.buf.release();
+                Turn::Fail(StoredFileFetchError::UnexpectedState {
+                    message: "StoredFileFetchMachine::start called on non-Init state",
+                })
+            }
+            State::Reading { .. } | State::ClosingOnCancel { .. } => {
+                Turn::Fail(StoredFileFetchError::UnexpectedState {
+                    message: "StoredFileFetchMachine::start called on non-Init state",
+                })
             }
         }
     }
@@ -166,7 +181,26 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
             (State::ClosingOnCancel { reason }, StoredFileFetchAns::Closed(_)) => {
                 Turn::Fail(StoredFileFetchError::Cancelled { reason })
             }
-            _ => unreachable!("StoredFileFetchAns always matches active machine state"),
+            (
+                State::Init { buf, .. }
+                | State::Opening { buf }
+                | State::ClosingOnError { buf, .. },
+                _,
+            ) => {
+                buf.release();
+                Turn::Fail(StoredFileFetchError::UnexpectedState {
+                    message: "StoredFileFetchAns did not match active machine state",
+                })
+            }
+            (State::ClosingOnSuccess { filled }, _) => {
+                filled.buf.release();
+                Turn::Fail(StoredFileFetchError::UnexpectedState {
+                    message: "StoredFileFetchAns did not match active machine state",
+                })
+            }
+            _ => Turn::Fail(StoredFileFetchError::UnexpectedState {
+                message: "StoredFileFetchAns did not match active machine state",
+            }),
         }
     }
 

@@ -385,7 +385,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         for (i, &x) in self.body.exprs.iter().enumerate() {
             if matches!(x, Expr::Do(_)) {
-                let at = self.range_of(At::Expr(ExprId(i as u32)));
+                let Ok(idx) = u32::try_from(i) else { continue };
+                let at = self.range_of(At::Expr(ExprId(idx)));
                 self.typed_findings.push(TypedFinding::SuspendInSansIo { owner, at });
             }
         }
@@ -654,12 +655,12 @@ mod tests {
     fn check_sans_io_body_enforces_do_suspension_via_world_reads() {
         let mut fx = Fx::new();
         let u32_ = fx.u32();
-        let sans_io_fn = fx.func("core_fn", 0, &[u32_], u32_, std::vec![]);
+        let sans_io_fn = fx.func("core_fn", 0, &[u32_], u32_, Default::default());
         fx.set_attrs(sans_io_fn, TypeAttrs(TypeAttrs::SANS_IO));
-        let driver_fn = fx.func("driver_fn", 0, &[u32_], u32_, std::vec![]);
+        let driver_fn = fx.func("driver_fn", 0, &[u32_], u32_, Default::default());
         fx.finish();
 
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         assert_eq!(
             check_sans_io_body(&fx, sans_io_fn, EffectSet::PURE, SyscallSet::EMPTY, alloc).expect("pure sans_io"),
             Ok(())

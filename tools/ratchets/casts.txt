@@ -20,7 +20,7 @@ blaze-body-flow	24
 blaze-body-lower	22
 blaze-borrow	43
 blaze-bstd-convert	9
-blaze-build	724
+blaze-build	723
 blaze-build-script	109
 blaze-c	4
 blaze-cad	105
@@ -29,7 +29,7 @@ blaze-cad-field	233
 blaze-cad-mesh	84
 blaze-cad-out	19
 blaze-cad-picture	103
-blaze-cas	283
+blaze-cas	272
 blaze-cast	40
 blaze-cc	17
 blaze-cert	14
@@ -41,7 +41,7 @@ blaze-columns	2
 blaze-comptime-sys	150
 blaze-cond	13
 blaze-consteval	356
-blaze-core	754
+blaze-core	748
 blaze-ctx	27
 blaze-cunit	62
 blaze-data	1
@@ -81,7 +81,7 @@ blaze-ladder	1365
 blaze-launch	174
 blaze-launch-rt	455
 blaze-launcher	5
-blaze-lint	187
+blaze-lint	185
 blaze-lint-defs	21
 blaze-lir	1363
 blaze-lower	303
@@ -120,7 +120,7 @@ blaze-spawn	2
 blaze-sql	4
 blaze-squeeze	13
 blaze-ssh	8
-blaze-std	432
+blaze-std	429
 blaze-store-check	15
 blaze-surface	73
 blaze-swiss	13
@@ -134,7 +134,7 @@ blaze-tiling	7
 blaze-toolchain	25
 blaze-trace	53
 blaze-ty	8
-blaze-typeck	566
+blaze-typeck	557
 blaze-unit-graph	62
 blaze-units	2
 blaze-url	3

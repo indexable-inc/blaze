@@ -241,7 +241,7 @@ fn attr_proc_macros_expand_on_assoc_items_in_impls_and_traits() {
 
     // Trait `Tr`: both `type Assoc` and `fn trait_m` expanded.
     let tr_key = names
-        .item_at(root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["Tr"] }, Alloc::global())
+        .item_at(root, Namespace::Types, Written { kind: PathKind::Plain, segments: &["Tr"] }, blaze_own::testing::heap().alloc())
         .expect("trait Tr")
         .def
         .key;

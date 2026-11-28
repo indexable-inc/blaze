@@ -44,7 +44,7 @@ fn sig<'t>(types: PTys<'t>, inputs: &'t [PTy], output: PTy) -> FnSig<'t> {
 }
 
 fn digest(s: &FnSig<'_>) -> u64 {
-    let mut h = Hashes::new_in(Alloc::global());
+    let mut h = Hashes::new_in(blaze_own::testing::heap().alloc());
     h.rooted(s).unwrap_or_else(|e| panic!("the digest of a well-formed head: {e:?}"))
 }
 
@@ -84,7 +84,7 @@ fn one_head_in_two_tables_has_one_digest() {
     assert_ne!(a, c, "`Box<T, A>` and `Box<A, T>` gave one digest");
 
     // The input count is content: `fn(Box<T, A>, Box<T, A>) -> &mut T` differs too.
-    let mut twice: Vec<PTy, Alloc<'_>> = Vec::new_in(Alloc::global());
+    let mut twice: Vec<PTy, Alloc<'_>> = Vec::new_in(blaze_own::testing::heap().alloc());
     twice.push(PTy(2));
     twice.push(PTy(2));
     let d = digest(&sig(one, &twice, PTy(3)));
@@ -98,7 +98,7 @@ fn record_defaults_tag_changes_fn_sig_and_ptys_digests() {
     use crate::portable::PortableTys;
 
     let schema = RecordSchema::of_sorted_names(&[Name::of("n")]);
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let ptys_hash = |v: PTys<'_>| {
         let mut h = StableHasher::new("term shape");
         v.hash_into(&mut h);

@@ -166,7 +166,7 @@ impl<'a> SimStdioHandler<'a> {
         let n = max_bytes.min(rem);
         let start = self.stdin_pos;
         self.stdin_pos = start.saturating_add(n);
-        Ok(&self.stdin[start..start + n])
+        Ok(self.stdin.get(start..start.saturating_add(n)).unwrap_or(&[]))
     }
 
     fn write_stdout(&mut self, req: WriteStdoutReq<'_>) -> Result<usize, StdioError> {

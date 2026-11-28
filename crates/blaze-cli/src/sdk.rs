@@ -1397,72 +1397,93 @@ mod linux_sysroot_tests {
     use super::*;
     use bstd::mem::Frame;
 
-    #[derive(Default)]
-    struct FakeLinuxFs {
-        files: std::collections::BTreeMap<std::string::String, std::string::String>,
-        links: std::collections::BTreeMap<std::string::String, std::string::String>,
-        stat_errors: std::collections::BTreeMap<std::string::String, u16>,
-        readlink_errors: std::collections::BTreeMap<std::string::String, u16>,
-        read_errors: std::collections::BTreeMap<std::string::String, std::string::String>,
+    struct FakeLinuxFs<'a> {
+        files: Vec<(&'static str, &'static str), &'a Frame>,
+        links: Vec<(&'static str, &'static str), &'a Frame>,
+        stat_errors: Vec<(&'static str, u16), &'a Frame>,
+        readlink_errors: Vec<(&'static str, u16), &'a Frame>,
+        read_errors: Vec<(&'static str, &'static str), &'a Frame>,
     }
 
-    impl FakeLinuxFs {
-        fn file(&mut self, path: &str, body: &str) {
-            self.files.insert(path.to_owned(), body.to_owned());
+    impl<'a> FakeLinuxFs<'a> {
+        fn new(frame: &'a Frame) -> Self {
+            Self {
+                files: Vec::new_in(frame),
+                links: Vec::new_in(frame),
+                stat_errors: Vec::new_in(frame),
+                readlink_errors: Vec::new_in(frame),
+                read_errors: Vec::new_in(frame),
+            }
         }
 
-        fn link(&mut self, path: &str, target: &str) {
-            self.links.insert(path.to_owned(), target.to_owned());
+        fn file(&mut self, path: &'static str, body: &'static str) {
+            self.files.push((path, body));
+        }
+
+        fn link(&mut self, path: &'static str, target: &'static str) {
+            self.links.push((path, target));
+        }
+
+        fn stat_err(&mut self, path: &'static str, errno: u16) {
+            self.stat_errors.push((path, errno));
+        }
+
+        fn readlink_err(&mut self, path: &'static str, errno: u16) {
+            self.readlink_errors.push((path, errno));
+        }
+
+        fn read_err(&mut self, path: &'static str, why: &'static str) {
+            self.read_errors.push((path, why));
         }
     }
 
-    impl LinuxHostFs for FakeLinuxFs {
+    impl LinuxHostFs for FakeLinuxFs<'_> {
         fn has_file<'f>(&self, path: &str, frame: &'f Frame) -> Result<bool, LinuxSysrootError<'f>> {
-            if let Some(&errno) = self.stat_errors.get(path) {
+            if let Some(&(_, errno)) = self.stat_errors.iter().find(|(k, _)| *k == path) {
                 return Err(LinuxSysrootError::Stat {
                     path: crate::work::held_str(path, frame),
                     errno,
                 });
             }
-            if self.files.contains_key(path) {
+            if self.files.iter().any(|(k, _)| *k == path) {
                 return Ok(true);
             }
             let real = realpath_on(self, path, frame)?;
-            if let Some(&errno) = self.stat_errors.get(real) {
+            if let Some(&(_, errno)) = self.stat_errors.iter().find(|(k, _)| *k == real) {
                 return Err(LinuxSysrootError::Stat {
                     path: crate::work::held_str(real, frame),
                     errno,
                 });
             }
-            Ok(self.files.contains_key(real))
+            Ok(self.files.iter().any(|(k, _)| *k == real))
         }
 
         fn readlink<'f>(&self, path: &str, frame: &'f Frame) -> Result<Option<&'f str>, LinuxSysrootError<'f>> {
-            if let Some(&errno) = self.readlink_errors.get(path) {
+            if let Some(&(_, errno)) = self.readlink_errors.iter().find(|(k, _)| *k == path) {
                 return Err(LinuxSysrootError::Readlink {
                     path: crate::work::held_str(path, frame),
                     errno,
                 });
             }
-            Ok(self.links.get(path).map(|s| crate::work::held_str(s.as_str(), frame)))
+            Ok(self.links.iter().find(|(k, _)| *k == path).map(|&(_, s)| crate::work::held_str(s, frame)))
         }
 
         fn read_text<'f>(&self, folder: &str, file: &str, frame: &'f Frame) -> Result<Option<&'f str>, LinuxSysrootError<'f>> {
-            let key = std::format!("{folder}/{file}");
-            if let Some(why) = self.read_errors.get(&key) {
+            let key = bstd::mem::format_in!(frame, "{folder}/{file}");
+            if let Some(&(_, why)) = self.read_errors.iter().find(|(k, _)| *k == key.as_str()) {
                 return Err(LinuxSysrootError::ReadFile {
                     path: crate::work::held_str(key.as_str(), frame),
-                    why: crate::work::held_str(why.as_str(), frame),
+                    why: crate::work::held_str(why, frame),
                 });
             }
-            Ok(self.files.get(&key).map(|s| crate::work::held_str(s.as_str(), frame)))
+            Ok(self.files.iter().find(|(k, _)| *k == key.as_str()).map(|&(_, s)| crate::work::held_str(s, frame)))
         }
     }
 
     #[test]
     fn fhs_linux_prefers_usr_when_features_h_exists() {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let mut fs = FakeLinuxFs::default();
+        let mut fs = FakeLinuxFs::new(&frame);
         fs.file("/usr/include/features.h", "#define __GLIBC__ 2\n");
         let env = LinuxSysrootEnv {
             path: Some("/nix/store/fake/bin"),
@@ -1478,7 +1499,7 @@ mod linux_sysroot_tests {
     #[test]
     fn nix_cflags_compile_resolves_first_dir_with_features_h() {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let mut fs = FakeLinuxFs::default();
+        let mut fs = FakeLinuxFs::new(&frame);
         // First candidate has no features.h; second candidate does.
         fs.file("/nix/store/bbb-glibc-2.44-dev/include/features.h", "#define __GLIBC__ 2\n");
         fs.file("/nix/store/ccc-glibc-2.44/lib/crt1.o", "crt");
@@ -1522,7 +1543,7 @@ mod linux_sysroot_tests {
     #[test]
     fn nixos_cc_wrapper_symlink_chain_resolves_libc_cflags() {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let mut fs = FakeLinuxFs::default();
+        let mut fs = FakeLinuxFs::new(&frame);
         // Realistic NixOS profile -> store -> clang-wrapper symlink chain (both absolute and relative hops).
         fs.link("/home/ix/.nix-profile", "/home/ix/.local/state/nix/profiles/profile");
         fs.link("/home/ix/.local/state/nix/profiles/profile", "profile-11-link");
@@ -1575,7 +1596,7 @@ mod linux_sysroot_tests {
     #[test]
     fn missing_features_h_returns_none() {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
-        let mut fs = FakeLinuxFs::default();
+        let mut fs = FakeLinuxFs::new(&frame);
         // Candidate exists in libc-cflags, but `include/features.h` is cleanly absent (negative control).
         fs.file("/nix/store/cw/bin/cc", "#!/bin/sh\n");
         fs.file("/nix/store/cw/nix-support/libc-cflags", "-idirafter /nix/store/empty-dev/include");
@@ -1592,12 +1613,9 @@ mod linux_sysroot_tests {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
 
         // 1. Unreadable / non-UTF-8 `libc-cflags` stops immediately instead of falling through to a working `gcc`.
-        let mut fs = FakeLinuxFs::default();
+        let mut fs = FakeLinuxFs::new(&frame);
         fs.file("/nix/store/bad-cc/bin/cc", "#!/bin/sh\n");
-        fs.read_errors.insert(
-            "/nix/store/bad-cc/nix-support/libc-cflags".to_owned(),
-            "it is not UTF-8".to_owned(),
-        );
+        fs.read_err("/nix/store/bad-cc/nix-support/libc-cflags", "it is not UTF-8");
         fs.file("/nix/store/good-gcc/bin/gcc", "#!/bin/sh\n");
         fs.file(
             "/nix/store/good-gcc/nix-support/libc-cflags",
@@ -1618,16 +1636,16 @@ mod linux_sysroot_tests {
         );
 
         // 2. Unreadable / non-UTF-8 `libc-crt1-cflags` stops immediately instead of silently dropping `lib_dir`.
-        let mut fs_crt = FakeLinuxFs::default();
+        let mut fs_crt = FakeLinuxFs::new(&frame);
         fs_crt.file("/nix/store/cw/bin/cc", "#!/bin/sh\n");
         fs_crt.file(
             "/nix/store/cw/nix-support/libc-cflags",
             "-idirafter /nix/store/good-glibc/include",
         );
         fs_crt.file("/nix/store/good-glibc/include/features.h", "#define __GLIBC__ 2\n");
-        fs_crt.read_errors.insert(
-            "/nix/store/cw/nix-support/libc-crt1-cflags".to_owned(),
-            "Permission denied (os error 13)".to_owned(),
+        fs_crt.read_err(
+            "/nix/store/cw/nix-support/libc-crt1-cflags",
+            "Permission denied (os error 13)",
         );
         let env_crt = LinuxSysrootEnv { path: Some("/nix/store/cw/bin"), nix_cflags_compile: None, nix_ldflags: None };
         assert_eq!(
@@ -1639,8 +1657,8 @@ mod linux_sysroot_tests {
         );
 
         // 3. `stat` EACCES stops immediately naming the broken path.
-        let mut fs_stat = FakeLinuxFs::default();
-        fs_stat.stat_errors.insert("/nix/store/locked/bin/cc".to_owned(), 13);
+        let mut fs_stat = FakeLinuxFs::new(&frame);
+        fs_stat.stat_err("/nix/store/locked/bin/cc", 13);
         let env_stat = LinuxSysrootEnv {
             path: Some("/nix/store/locked/bin:/nix/store/good-gcc/bin"),
             nix_cflags_compile: None,
@@ -1652,9 +1670,9 @@ mod linux_sysroot_tests {
         );
 
         // 4. `readlink` EACCES stops immediately naming the broken path.
-        let mut fs_link = FakeLinuxFs::default();
+        let mut fs_link = FakeLinuxFs::new(&frame);
         fs_link.file("/nix/store/rl/bin/cc", "#!/bin/sh\n");
-        fs_link.readlink_errors.insert("/nix/store/rl/bin/cc".to_owned(), 13);
+        fs_link.readlink_err("/nix/store/rl/bin/cc", 13);
         let env_link = LinuxSysrootEnv { path: Some("/nix/store/rl/bin"), nix_cflags_compile: None, nix_ldflags: None };
         assert_eq!(
             resolve_linux_host_sysroot_on(&fs_link, &env_link, &frame),
@@ -1662,13 +1680,18 @@ mod linux_sysroot_tests {
         );
 
         // 5. Symlink loop terminates and propagates `SymlinkLoop` instead of silently falling back.
-        let mut fs_loop = FakeLinuxFs::default();
+        let mut fs_loop = FakeLinuxFs::new(&frame);
         fs_loop.link("/loop/bin/clang", "/loop/bin/clang");
         let env_loop = LinuxSysrootEnv { path: Some("/loop/bin"), nix_cflags_compile: None, nix_ldflags: None };
         assert_eq!(
             resolve_linux_host_sysroot_on(&fs_loop, &env_loop, &frame),
             Err(LinuxSysrootError::SymlinkLoop { path: "/loop/bin/clang" })
         );
+    }
+
+    fn env_var<'e>(env: &'e bstd::env::Env, name: &str) -> Option<&'e str> {
+        let key = bstd::env::VarName::new(name).expect("var name");
+        env.get(&key).ok().flatten()
     }
 
     /// End-to-end Landlock-confined `ShelfClang` smoke test on Linux ARM64 (including NixOS split
@@ -1684,16 +1707,20 @@ mod linux_sysroot_tests {
         use blaze_build_script::c_tasks::{Area as _, CCompiler as _, Compile, Compiled, Driver, GuestRoots, Lang};
         use blaze_proc_macro::native_c::{DiskFacts, FileArea, Laid, ShelfClang};
         use blaze_proc_macro::native_setting::{LinuxLinkInputs, NativeSettingError, command_native_setting, command_native_setting_with_link};
+        use std::fs::canonicalize;
 
-        let home = std::env::var("HOME").expect("HOME");
-        let path_env = std::env::var("PATH").ok();
-        let nix_cflags = std::env::var("NIX_CFLAGS_COMPILE").ok();
-        let nix_ldflags = std::env::var("NIX_LDFLAGS").ok();
+        let base = blaze_core::temp::TempDir::for_test("blaze-nixos-clang-");
+        let io = bstd::test::native(base.path()).expect("native io");
+        let host_env = io.need_env().expect("env");
+        let home = env_var(&host_env, "HOME").expect("HOME");
+        let path_env = env_var(&host_env, "PATH");
+        let nix_cflags = env_var(&host_env, "NIX_CFLAGS_COMPILE");
+        let nix_ldflags = env_var(&host_env, "NIX_LDFLAGS");
         let frame = Frame::with_reserve(4 << 20, bstd::mem::Tag::Other).expect("frame");
         let env = LinuxSysrootEnv {
-            path: path_env.as_deref(),
-            nix_cflags_compile: nix_cflags.as_deref(),
-            nix_ldflags: nix_ldflags.as_deref(),
+            path: path_env,
+            nix_cflags_compile: nix_cflags,
+            nix_ldflags,
         };
         let resolved = resolve_linux_host_sysroot(&env, &frame)
             .expect("Linux host sysroot discovery must not hit I/O errors")
@@ -1701,7 +1728,7 @@ mod linux_sysroot_tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         let owned = command_native_setting_with_link(
-            &home,
+            home,
             resolved.dir,
             LinuxLinkInputs {
                 lib_dir: resolved.lib_dir,
@@ -1723,34 +1750,36 @@ mod linux_sysroot_tests {
         }
 
         // Negative control: empty dir without `include/features.h` fails cleanly with `NoSdk`.
-        let empty = std::env::temp_dir().join(std::format!("blaze-nosdk-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&empty);
-        std::fs::create_dir_all(&empty).expect("empty dir");
-        let err = command_native_setting(&home, empty.to_str().expect("utf8"), "test-nixos-sysroot", "aarch64-unknown-linux-gnu", alloc)
+        let empty = blaze_core::temp::TempDir::for_test("blaze-nosdk-");
+        let err = command_native_setting(home, empty.path().to_str().expect("utf8"), "test-nixos-sysroot", "aarch64-unknown-linux-gnu", alloc)
             .expect_err("empty dir must fail with NoSdk");
         assert!(matches!(err, NativeSettingError::NoSdk { .. }), "{err}");
-        let _ = std::fs::remove_dir_all(&empty);
+        drop(empty);
 
-        let base = std::env::temp_dir().join(std::format!("blaze-nixos-clang-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
         let pkg = base.join("pkg");
         let task_out = base.join("task");
         let area = base.join("area");
-        std::fs::create_dir_all(pkg.join("src")).expect("pkg/src");
-        std::fs::create_dir_all(&task_out).expect("task");
-        std::fs::create_dir_all(&area).expect("area");
-        std::fs::write(
-            pkg.join("src/test.c"),
-            b"#include <stddef.h>\n#include <stdarg.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <errno.h>\n#include <arm_neon.h>\nint add_errno(int x) { return x + EINVAL + (int)sizeof(uint64x2_t); }\n",
-        )
-        .expect("write test.c");
+        let io_cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("io cx");
+        let root_dir = io.need_fs().expect("fs").root();
+        root_dir.make_dir(&io_cx, &Path::new("pkg").expect("pkg"), Durable::No).expect("pkg");
+        root_dir.make_dir(&io_cx, &Path::new("pkg/src").expect("pkg/src"), Durable::No).expect("pkg/src");
+        root_dir.make_dir(&io_cx, &Path::new("task").expect("task"), Durable::No).expect("task");
+        root_dir.make_dir(&io_cx, &Path::new("area").expect("area"), Durable::No).expect("area");
+        root_dir
+            .publish(
+                &io_cx,
+                &Path::new("pkg/src/test.c").expect("test.c"),
+                Content::bytes(b"#include <stddef.h>\n#include <stdarg.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <errno.h>\n#include <arm_neon.h>\nint add_errno(int x) { return x + EINVAL + (int)sizeof(uint64x2_t); }\n"),
+                Durable::No,
+            )
+            .expect("write test.c");
 
-        let pkg_real = std::fs::canonicalize(&pkg).expect("canon pkg");
-        let task_real = std::fs::canonicalize(&task_out).expect("canon task");
-        let area_real = std::fs::canonicalize(&area).expect("canon area");
-        let clang_real = std::fs::canonicalize(std::format!("{}/bin/clang", owned.shelf.as_str())).expect("canon clang");
+        let pkg_real = canonicalize(&pkg).expect("canon pkg");
+        let task_real = canonicalize(&task_out).expect("canon task");
+        let area_real = canonicalize(&area).expect("canon area");
+        let clang_real = canonicalize(bstd::mem::format_in!(&frame, "{}/bin/clang", owned.shelf.as_str()).as_str()).expect("canon clang");
 
-        let (world, _) = blaze_proc_macro::record::native_world(&base).expect("native_world");
+        let (world, _) = blaze_proc_macro::record::native_world(base.path()).expect("native_world");
         let spawner = world.need_host().and_then(|h| h.spawner()).expect("spawner");
         let clock = world.need_clock().expect("clock");
         let hermetic = bstd::procs::hermetic::Hermetic::new(bstd::procs::hermetic::HermeticCapOpts {
@@ -1840,6 +1869,5 @@ mod linux_sysroot_tests {
                 extra.as_str()
             );
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

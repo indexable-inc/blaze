@@ -337,6 +337,10 @@ pub fn files_digest(files: &mut [(String, Vec<u8>)]) -> String {
     hex(&hasher.finish())
 }
 
+fn io_err(path: &Path, error: IoError) -> ModuleError {
+    ModuleError::Io { path: PathBuf::from(path), error }
+}
+
 /// Walks `dir` by the one package rule (`served::in_package`), collecting `(raw_rel_bytes, full_path)`
 /// for every regular file and sorting strictly by ascending `raw_rel_bytes` (`/`-separated raw
 /// encoded OS filename bytes, never lossy UTF-8) so ordering is unique and filesystem-independent.
@@ -344,19 +348,18 @@ fn walk_package_entries<'f>(
     dir: &Path,
     frame: &'f bstd::mem::Frame,
 ) -> Result<blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame>, ModuleError> {
-    let io = |path: &Path, error: IoError| ModuleError::Io { path: path.to_owned(), error };
     let mut files: blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame> =
         blaze_own::Vec::new_in(frame);
     let mut folders: blaze_own::Vec<(blaze_own::Vec<u8, &'f bstd::mem::Frame>, PathBuf), &'f bstd::mem::Frame> =
         blaze_own::Vec::new_in(frame);
-    folders.push((blaze_own::Vec::new_in(frame), dir.to_path_buf()));
+    folders.push((blaze_own::Vec::new_in(frame), PathBuf::from(dir)));
     while let Some((relative, folder)) = folders.pop() {
-        for entry in read_dir(&folder).map_err(|e| io(&folder, e))? {
-            let entry = entry.map_err(|e| io(&folder, e))?;
+        for entry in read_dir(&folder).map_err(|e| io_err(&folder, e))? {
+            let entry = entry.map_err(|e| io_err(&folder, e))?;
             let file_name = entry.file_name();
             let raw_name = file_name.as_encoded_bytes();
             let path = entry.path();
-            let kind = entry.file_type().map_err(|e| io(&path, e))?;
+            let kind = entry.file_type().map_err(|e| io_err(&path, e))?;
             let place = if relative.is_empty() { InPackage::Root } else { InPackage::Beneath };
             if !in_package(raw_name, kind.is_dir(), place) {
                 continue;
@@ -423,17 +426,16 @@ fn stream_file_into_hasher(
 /// for UTF-8 paths and uniquely ordered for distinct non-UTF-8 Unix filenames). Allocates the
 /// returned 64-byte hex digest in `alloc` with zero per-file heap or frame buffering.
 pub fn package_files_digest_in<A: core::alloc::Allocator>(dir: &Path, alloc: A) -> Result<blaze_own::String<A>, ModuleError> {
-    let io = |path: &Path, error: IoError| ModuleError::Io { path: path.to_owned(), error };
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
-        .map_err(|e| io(dir, IoError::other(format!("allocating package_files_digest_in frame: {e:?}"))))?;
+        .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files_digest_in frame")))?;
     let files = walk_package_entries(dir, &frame)?;
     let mut hasher = FilesHasher::new();
     let mut chunk = [0u8; 64 * 1024];
     for (rel_bytes, full_path) in files.iter() {
-        let mut file = File::open(full_path).map_err(|e| io(full_path, e))?;
-        let expected_len = file.metadata().map_err(|e| io(full_path, e))?.len();
+        let mut file = File::open(full_path).map_err(|e| io_err(full_path, e))?;
+        let expected_len = file.metadata().map_err(|e| io_err(full_path, e))?.len();
         stream_file_into_hasher(&mut hasher, rel_bytes.as_slice(), &mut file, expected_len, &mut chunk)
-            .map_err(|e| io(full_path, e))?;
+            .map_err(|e| io_err(full_path, e))?;
     }
     Ok(hasher.finish_hex_in(alloc))
 }
@@ -443,16 +445,15 @@ pub fn package_files_digest_in<A: core::alloc::Allocator>(dir: &Path, alloc: A) 
 /// filenames instead of corrupting them lossily; callers computing a package's digest should use
 /// [`package_files_digest_in`] directly.
 pub fn package_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, ModuleError> {
-    let io = |path: &Path, error: IoError| ModuleError::Io { path: path.to_owned(), error };
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
-        .map_err(|e| io(dir, IoError::other(format!("allocating package_files frame: {e:?}"))))?;
+        .map_err(|_| io_err(dir, IoError::new(ErrorKind::OutOfMemory, "allocating package_files frame")))?;
     let files = walk_package_entries(dir, &frame)?;
     let mut out = Vec::with_capacity(files.len());
     for (rel_bytes, path) in files.iter() {
         let at = core::str::from_utf8(rel_bytes.as_slice())
             .map(str::to_owned)
-            .map_err(|_| io(path, IoError::new(ErrorKind::InvalidData, "non-UTF-8 path in package_files; use package_files_digest_in")))?;
-        out.push((at, read(path).map_err(|e| io(path, e))?));
+            .map_err(|_| io_err(path, IoError::new(ErrorKind::InvalidData, "non-UTF-8 path in package_files; use package_files_digest_in")))?;
+        out.push((at, read(path).map_err(|e| io_err(path, e))?));
     }
     Ok(out)
 }
@@ -895,6 +896,10 @@ mod lock_tests;
 
 #[cfg(test)]
 mod header_tests {
+    use std::{env, fs, process};
+    #[cfg(unix)]
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
     use super::*;
 
     #[test]
@@ -935,7 +940,6 @@ mod header_tests {
         assert_ne!(v5_key, v11_key, "form 11 key must differ from stale form 5 key");
         assert_ne!(v4_key, v11_key, "form 11 key must differ from stale form 4 key");
 
-        use std::{env, fs, process};
         let store = env::temp_dir().join(format!("blaze-pm-module-v11-test-{}", process::id()));
         let _ = fs::remove_dir_all(&store);
         let write_entry = |dir: &Path, id_text: &str, digest: &str, macros: &str| {
@@ -1217,37 +1221,43 @@ mod header_tests {
 
     #[test]
     fn streaming_files_digest_and_package_files_digest_match_exact_wire_format() {
-        let dir = std::env::temp_dir().join(format!("blaze-module-streaming-digest-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src/nested")).expect("mkdir src/nested");
-        std::fs::create_dir_all(dir.join("target/ignored")).expect("mkdir target");
-        std::fs::write(dir.join("Cargo.toml"), b"[package]\nname = \"demo\"\n").expect("write Cargo.toml");
-        std::fs::write(dir.join("src/lib.rs"), b"pub fn a() -> u32 { 1 }\n").expect("write src/lib.rs");
-        std::fs::write(dir.join("src/nested/mod.rs"), b"pub const X: &[u8] = b\"\x00\xff\";\n").expect("write nested");
-        std::fs::write(dir.join("target/ignored/out.bin"), b"must be excluded").expect("write ignored");
+        let alloc = blaze_own::testing::heap().alloc();
+        let dir = env::temp_dir().join(format!("blaze-module-streaming-digest-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["src/nested", "target/ignored"] {
+            fs::create_dir_all(dir.join(sub)).expect("mkdir");
+        }
+        for (rel, body) in [
+            ("Cargo.toml", &b"[package]\nname = \"demo\"\n"[..]),
+            ("src/lib.rs", &b"pub fn a() -> u32 { 1 }\n"[..]),
+            ("src/nested/mod.rs", &b"pub const X: &[u8] = b\"\x00\xff\";\n"[..]),
+            ("target/ignored/out.bin", &b"must be excluded"[..]),
+        ] {
+            fs::write(dir.join(rel), body).expect("write");
+        }
 
         // Reference oracle using explicit `path || 0u8 || len_le64 || bytes` concatenation.
-        let mut expected_entries = vec![
+        let mut expected_entries = [
             ("Cargo.toml", &b"[package]\nname = \"demo\"\n"[..]),
             ("src/lib.rs", &b"pub fn a() -> u32 { 1 }\n"[..]),
             ("src/nested/mod.rs", &b"pub const X: &[u8] = b\"\x00\xff\";\n"[..]),
         ];
         expected_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut wire = Vec::new();
+        let mut wire = blaze_own::Vec::new_in(alloc);
         for (path, bytes) in &expected_entries {
             wire.extend_from_slice(path.as_bytes());
             wire.push(0);
             wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             wire.extend_from_slice(bytes);
         }
-        let oracle = sha256_hex(&wire);
+        let oracle = sha256_hex(wire.as_slice());
 
         // `files_digest` (unsorted input) must match oracle bit-for-bit.
-        let mut unsorted: Vec<(String, Vec<u8>)> = expected_entries
-            .iter()
-            .rev()
-            .map(|(p, b)| ((*p).to_owned(), (*b).to_vec()))
-            .collect();
+        let mut unsorted = [
+            ("src/nested/mod.rs".to_owned(), b"pub const X: &[u8] = b\"\x00\xff\";\n".to_vec()),
+            ("src/lib.rs".to_owned(), b"pub fn a() -> u32 { 1 }\n".to_vec()),
+            ("Cargo.toml".to_owned(), b"[package]\nname = \"demo\"\n".to_vec()),
+        ];
         assert_eq!(files_digest(&mut unsorted), oracle);
 
         // `package_files` + `files_digest` must match oracle.
@@ -1255,7 +1265,6 @@ mod header_tests {
         assert_eq!(files_digest(&mut collected), oracle);
 
         // `FilesHasher::finish_hex_in` and `package_files_digest_in` must match oracle as well.
-        let alloc = blaze_own::testing::heap().alloc();
         let mut hasher = FilesHasher::new();
         for (path, bytes) in &expected_entries {
             hasher.update_file(path, bytes);
@@ -1263,31 +1272,30 @@ mod header_tests {
         assert_eq!(hasher.finish_hex_in(alloc).as_str(), oracle);
         assert_eq!(package_files_digest_in(&dir, alloc).expect("package_files_digest_in").as_str(), oracle);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn package_files_digest_in_orders_colliding_non_utf8_paths_canonically() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt as _;
-        let dir = std::env::temp_dir().join(format!("blaze-module-non-utf8-order-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let alloc = blaze_own::testing::heap().alloc();
+        let dir = env::temp_dir().join(format!("blaze-module-non-utf8-order-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
         // Both filenames collapse to `bad_\u{FFFD}.rs` under `to_string_lossy()`, so raw byte
         // ordering (`0xfe < 0xff`) must distinguish and order them deterministically.
-        std::fs::write(dir.join(OsStr::from_bytes(b"bad_\xff.rs")), b"ff-bytes").expect("write ff");
-        std::fs::write(dir.join(OsStr::from_bytes(b"bad_\xfe.rs")), b"fe-bytes").expect("write fe");
+        for (raw, body) in [(&b"bad_\xff.rs"[..], &b"ff-bytes"[..]), (&b"bad_\xfe.rs"[..], &b"fe-bytes"[..])] {
+            fs::write(dir.join(OsStr::from_bytes(raw)), body).expect("write non-utf8");
+        }
 
-        let mut wire = Vec::new();
+        let mut wire = blaze_own::Vec::new_in(alloc);
         for (rel, bytes) in [(&b"bad_\xfe.rs"[..], &b"fe-bytes"[..]), (&b"bad_\xff.rs"[..], &b"ff-bytes"[..])] {
             wire.extend_from_slice(rel);
             wire.push(0);
             wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             wire.extend_from_slice(bytes);
         }
-        let oracle = sha256_hex(&wire);
-        let alloc = blaze_own::testing::heap().alloc();
+        let oracle = sha256_hex(wire.as_slice());
         assert_eq!(
             package_files_digest_in(&dir, alloc).expect("digest").as_str(),
             oracle,
@@ -1295,32 +1303,36 @@ mod header_tests {
         );
         // Legacy UTF-8 `package_files` refuses non-UTF-8 names loudly instead of corrupting them lossily.
         assert!(package_files(&dir).is_err(), "package_files must refuse non-UTF-8 paths instead of lossy replacement");
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn chunked_file_streaming_matches_update_file_bytes_and_detects_size_mismatch() {
-        let payload: Vec<u8> = (0..200_000usize).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut payload = blaze_own::Vec::with_capacity_in(200_000, alloc);
+        for i in 0..200_000usize {
+            payload.push((i.wrapping_mul(31) & 0xff) as u8);
+        }
         let mut expected = FilesHasher::new();
-        expected.update_file_bytes(b"assets/large.bin", &payload);
+        expected.update_file_bytes(b"assets/large.bin", payload.as_slice());
 
         let mut streamed = FilesHasher::new();
         let mut small_chunk = [0u8; 4096];
-        let mut cursor = std::io::Cursor::new(&payload);
+        let mut cursor = payload.as_slice();
         stream_file_into_hasher(&mut streamed, b"assets/large.bin", &mut cursor, payload.len() as u64, &mut small_chunk)
             .expect("chunked streaming must succeed when observed length matches expected_len");
         assert_eq!(streamed.finish(), expected.finish(), "chunked streaming digest must match update_file_bytes bit-for-bit");
 
         // Negative control 1: file grew beyond declared metadata length.
         let mut grew = FilesHasher::new();
-        let mut cur_grew = std::io::Cursor::new(&payload);
+        let mut cur_grew = payload.as_slice();
         let err_grew = stream_file_into_hasher(&mut grew, b"assets/large.bin", &mut cur_grew, (payload.len() - 1) as u64, &mut small_chunk)
             .expect_err("file growth beyond expected_len must fail");
         assert_eq!(err_grew.kind(), ErrorKind::InvalidData);
 
         // Negative control 2: file shrank below declared metadata length.
         let mut shrank = FilesHasher::new();
-        let mut cur_shrank = std::io::Cursor::new(&payload);
+        let mut cur_shrank = payload.as_slice();
         let err_shrank = stream_file_into_hasher(&mut shrank, b"assets/large.bin", &mut cur_shrank, (payload.len() + 1) as u64, &mut small_chunk)
             .expect_err("file shrink below expected_len must fail");
         assert_eq!(err_shrank.kind(), ErrorKind::UnexpectedEof);

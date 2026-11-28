@@ -1864,12 +1864,16 @@ fn make_world<'f>(
         pkg_files_cache.push(None);
     }
     collect_dedup_script_units(
-        script_units(world.crates.iter().map(|krate| krate.origin), |unit| graph.units[unit.index()].build_script),
+        script_units(world.crates.iter().map(|krate| krate.origin), |unit| {
+            graph.units.get(unit.index()).and_then(|u| u.build_script)
+        }),
         graph.units.len(),
         &script_scratch,
         |script_id| {
             let ran_as = crate::scripts::placement(Some(home), graph, script_id, heap);
-            let script = &graph.units[script_id.index()];
+            let Some(script) = graph.units.get(script_id.index()) else {
+                return Err(NamesError::ListFact { row: script_id.index(), what: "build-script unit id out of range" });
+            };
             let features: &'static [&'static str] = {
                 let mut feat_buf: blaze_own::Vec<&'static str, &Frame> =
                     blaze_own::Vec::with_capacity_in(script.features.len(), &io_scratch);
@@ -1903,19 +1907,27 @@ fn make_world<'f>(
             .map_err(|_| NamesError::Frame)?
             .map(|hex| &*frame.alloc_str(hex.as_str()));
             let subject = crate::script_modules::subject(ran_as, script.name.as_str(), script.version.as_str(), features, files, deps);
-            Ok(ComputedScript { ran_as, subject, features, files, deps })
+            Ok(ComputedScript {
+                ran_as,
+                subject,
+                root: script.root.as_str(),
+                package: script.name.as_str(),
+                version: script.version.as_str(),
+                features,
+                files,
+                deps,
+            })
         },
         |at, script_id, computed| {
             placements.push((at, computed.ran_as));
-            let script = &graph.units[script_id.index()];
-            script_roots.push((at, script.root.as_str()));
+            script_roots.push((at, computed.root));
             script_modules.push(crate::script_modules::ScriptModule {
                 subject: computed.subject,
                 crate_at: at,
                 script_unit: script_id,
                 ran_as: computed.ran_as,
-                package: script.name.as_str(),
-                version: script.version.as_str(),
+                package: computed.package,
+                version: computed.version,
                 features: computed.features,
                 files: computed.files,
                 deps: computed.deps,
@@ -1941,6 +1953,9 @@ fn make_world<'f>(
 struct ComputedScript {
     ran_as: crate::scripts::RanAs,
     subject: ContentId,
+    root: &'static str,
+    package: &'static str,
+    version: &'static str,
     features: &'static [&'static str],
     files: Option<&'static str>,
     deps: Option<&'static str>,

@@ -548,6 +548,38 @@ const fn select_build_mode(target: BuildTarget, release: bool, standalone: bool)
     }
 }
 
+/// Reports one live progress snapshot for `blaze build`'s compiling / LTO / linking stages
+/// without allocating (stack arrays only).
+fn report_build_activity(
+    watch: &dyn blaze_screen::Watch,
+    verb: &'static str,
+    bin: &str,
+    progress: Option<(usize, usize)>,
+    active: usize,
+    hint: &'static str,
+    elapsed_ms: u64,
+) {
+    let items = [blaze_screen::ActiveItemRef { label: bin, elapsed_ms }];
+    let groups = [blaze_screen::ActiveGroupRef {
+        kind: blaze_screen::WorkKind::Blaze,
+        items: &items,
+        extra: 0,
+    }];
+    let progress = progress.map(|(done, total)| {
+        (
+            u32::try_from(done).unwrap_or(u32::MAX),
+            u32::try_from(total).unwrap_or(u32::MAX),
+        )
+    });
+    watch.see(blaze_screen::Step::Activity(blaze_screen::Activity {
+        verb,
+        progress,
+        active: u32::try_from(active.max(1)).unwrap_or(u32::MAX),
+        hint: Some(hint),
+        groups: &groups,
+    }));
+}
+
 /// Top-level `blaze build` command entry point, dispatched from `main.rs`.
 #[expect(clippy::too_many_arguments, reason = "top-level command entry: each argument one capability extracted at main")]
 pub(crate) fn command(
@@ -574,11 +606,12 @@ pub(crate) fn command(
     let stats = flags.stats;
     let output_flag = flags.output;
     let view = flags.view.unwrap_or(blaze_report::frame::plain::View::Person);
-    let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Run, view, false);
-    let line = crate::run_line::LineOpts { live: false, ..line };
-    let lined = crate::run_line::watched(cx, err, clock, line, |watch, _bg| {
+    let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, false);
+    let line = crate::run_line::LineOpts { live: line.live && !flags.quiet, ..line };
+    let lined = crate::run_line::watched(cx, err, clock, line, |watch, bg| {
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
-        check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, &flags, true, crate::engine_check::StartScope::Bin(select), None, |standing, phases, _rng| {
+        let bg_live = if line.live { Some(bg) } else { None };
+        check_for_start(cx, Some(args), fs, env, net, host, rng, err, err, phases, heap, &flags, true, crate::engine_check::StartScope::Bin(select), bg_live, |standing, phases, _rng| {
             let (root, frame) = (standing.checkout, standing.frame);
             let select = run_package::Select { member: standing.member, ..select };
             let picked = match standing.picked {
@@ -589,10 +622,12 @@ pub(crate) fn command(
                 BuildMode::JitOnCall => {
                     if standing.errors > 0 {
                         write_start_profile(cx, root, phases, frame)?;
+                        watch.see(blaze_screen::Step::Says);
                         return Ok(standing.status);
                     }
                     let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, phases, watch)?;
                     write_start_profile(cx, root, phases, frame)?;
+                    watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
                     print_jit_summary(cx, &summary, wall_ns, stats, out, err)?;
                     Ok(Status::OK)
@@ -600,6 +635,7 @@ pub(crate) fn command(
                 BuildMode::StandaloneAot | BuildMode::Wasm64 => {
                     let summary = export_program(cx, standing, &picked, fs, output_flag, target, started_ns, stats, phases, watch)?;
                     write_start_profile(cx, root, phases, frame)?;
+                    watch.see(blaze_screen::Step::Says);
                     let wall_ns = phases.since(started_ns);
                     print_summary(cx, &summary, wall_ns, stats, out, err, frame)?;
                     Ok(Status::OK)
@@ -2727,6 +2763,8 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     stubs: &mut usize,
     mut top_stats: Option<&mut CompileTopStats>,
     lto_lir_capture: Option<(ExportLtoMachine, [u8; 32])>,
+    watch: &dyn blaze_screen::Watch,
+    bin_label: &str,
     frame: &'f Frame,
     alloc: Alloc<'a>,
     heap: &'static blaze_own::Heap,
@@ -2993,9 +3031,22 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
 
         let max_in_flight = scheduler.max_in_flight();
         let drain_burst = active_workers.max(8);
+        let par_began = clock.now();
 
         while *next_row < walk.len() || scheduler.in_flight() > 0 || scheduler.queued() > 0 {
             serve_procs(&procs_asked, procs_answers.as_slice());
+
+            let done_rows = (*compiled).saturating_add(*cached).saturating_add(*unkeyed).saturating_add(*stubs);
+            let elapsed_ms = u64::try_from(clock.now().since(par_began).unwrap_or_default().as_millis()).unwrap_or(u64::MAX);
+            report_build_activity(
+                watch,
+                "building",
+                bin_label,
+                Some((done_rows, walk.len())),
+                scheduler.in_flight(),
+                "compiling",
+                elapsed_ms,
+            );
 
             // Drain completions in bounded bursts interleaved with immediate worker refills and
             // newly discovered frontier dispatches so idle workers never wait behind a long drain.
@@ -3290,6 +3341,7 @@ fn build_jit_program<'f>(
     })?;
 
     let emit_began = phases.now();
+    report_build_activity(watch, "building", picked.bin, None, 1, "jit launcher", 0);
     let scope_kind = match standing.scope {
         crate::engine_check::CheckScope::Whole => crate::launcher_stub::JitScopeKind::Whole,
         crate::engine_check::CheckScope::Bin { .. } => crate::launcher_stub::JitScopeKind::Bin,
@@ -3663,6 +3715,7 @@ fn export_program<'f>(
     let front_ns = phases.since(started_at);
     let walk_began = phases.now();
     let mut next_row = 0usize;
+    report_build_activity(watch, "building", picked.bin, Some((0, walk.len())), 1, "compiling", 0);
     {
         let _walk_span = cx.span("export: walk reachable functions");
         while next_row < walk.len() {
@@ -3699,11 +3752,17 @@ fn export_program<'f>(
                     &mut stubs,
                     top_stats.as_mut(),
                     walk_lto_capture,
+                    watch,
+                    picked.bin,
                     frame,
                     alloc,
                     heap,
                 )?;
                 break;
+            }
+            if next_row == 0 || next_row.is_multiple_of(16) {
+                let elapsed_ms = phases.since(walk_began) / 1_000_000;
+                report_build_activity(watch, "building", picked.bin, Some((next_row, walk.len())), 1, "compiling", elapsed_ms);
             }
             let row = next_row;
             next_row += 1;
@@ -3803,6 +3862,7 @@ fn export_program<'f>(
 
     if target == BuildTarget::Wasm64 {
         let link_began = phases.now();
+        report_build_activity(watch, "linking", picked.bin, None, 1, "wasm64", 0);
         let mut wasm_bytes: AVec<'_, u8> = Vec::new_in(alloc);
         let wasm_opts = blaze_ladder::run::make_one::wasm64::Wasm64BuildOpts {
             module_name: picked.bin,
@@ -3886,6 +3946,15 @@ fn export_program<'f>(
     // (cached in `Namespace::LOCAL` under Merkle SCC keys `BLZOLT01`, never polluting portable
     // `HomeCodeStore`).
     let lto_began = phases.now();
+    report_build_activity(
+        watch,
+        "building",
+        picked.bin,
+        Some((0, outcomes.len())),
+        export_workers.max(1),
+        "lto",
+        0,
+    );
     let mut eligible_rows: AVec<'_, usize> = Vec::with_capacity_in(outcomes.len(), alloc);
     let mut row_code_records: AVec<'_, Option<&'_ [u8]>> = Vec::with_capacity_in(outcomes.len(), alloc);
     for (row, outcome) in outcomes.iter().enumerate() {
@@ -4081,6 +4150,8 @@ fn export_program<'f>(
     end_procs(cx, &maker_procs, standing.err, "build")?;
     let lto_ns = phases.since(lto_began);
     let link_began = phases.now();
+    watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Linking));
+    report_build_activity(watch, "linking", picked.bin, None, 1, "linking", 0);
 
     let ids_line = crate::run_ids::IdsLine { read: asked.bodies(), folded: asked.reads(), ..ids_line };
     phases.run_names = Some(run_names::NamesRead::of(read.counts(), &seen).with_ids(ids_line));

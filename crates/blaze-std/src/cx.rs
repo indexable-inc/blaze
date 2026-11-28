@@ -1719,9 +1719,8 @@ mod drive_machine_tests {
     fn drive_machine_opens_span_and_completes() {
         let io = Io::simulated(SimWorld::new(7, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-        let alloc = blaze_own::testing::heap().alloc();
 
-        let mut script = Script::new_in(alloc);
+        let mut script = Script::new();
         script.expect_answer(OpReq::Fetch(9), OpAns::Value(42));
         script.expect_answer(OpReq::Close(9), OpAns::Closed);
 
@@ -1748,12 +1747,11 @@ mod drive_machine_tests {
     fn drive_machine_translates_cancel_and_runs_bounded_cleanup() {
         let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
-        let alloc = blaze_own::testing::heap().alloc();
 
         let _ = cx.scope_with(|scope| {
             scope.cancel();
             // `OpReq::Fetch` is intercepted before reaching `script`; only `Close` cleanup runs.
-            let mut script = Script::new_in(alloc);
+            let mut script = Script::new();
             script.expect_answer(OpReq::Close(3), OpAns::Closed);
 
             let res = scope.cx().drive_machine(
@@ -1779,8 +1777,7 @@ mod drive_machine_tests {
         ));
         clock.sleep(&root, Duration::from_millis(25)).expect("advance virtual clock");
 
-        let alloc = blaze_own::testing::heap().alloc();
-        let mut script: Script<'_, OpReq, OpAns> = Script::new_in(alloc);
+        let mut script: Script<OpReq, OpAns> = Script::new();
         let res = short.drive_machine(
             "demo.deadline",
             &mut script,
@@ -1802,10 +1799,9 @@ mod drive_machine_tests {
     fn run_completes_opens_span_and_refuses_cancelled_or_expired_cx() {
         let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
         let root = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
-        let alloc = blaze_own::testing::heap().alloc();
 
         // 1. Happy path: completes, returns owned answer, and records span in trace.
-        let mut ok_script = Script::new_in(alloc);
+        let mut ok_script = Script::new();
         ok_script.expect_answer(OpReq::Fetch(7), OpAns::Value(99));
         let got = root.run("req.fetch", &mut ok_script, OpReq::Fetch(7));
         assert_eq!(got, Ok(OpAns::Value(99)));
@@ -1821,7 +1817,7 @@ mod drive_machine_tests {
         // 2. Cancelled scope: refuses before dispatching to handler.
         root.scope_with(|scope| {
             scope.cancel();
-            let mut cancel_script: Script<'_, OpReq, OpAns> = Script::new_in(alloc);
+            let mut cancel_script: Script<OpReq, OpAns> = Script::new();
             let res = scope.cx().run("req.cancelled", &mut cancel_script, OpReq::Fetch(1));
             assert!(
                 matches!(
@@ -1843,7 +1839,7 @@ mod drive_machine_tests {
         ));
         clock.sleep(&root, Duration::from_millis(25)).expect("advance virtual clock");
 
-        let mut expired_script: Script<'_, OpReq, OpAns> = Script::new_in(alloc);
+        let mut expired_script: Script<OpReq, OpAns> = Script::new();
         let res = short.run("req.expired", &mut expired_script, OpReq::Fetch(2));
         assert!(
             matches!(

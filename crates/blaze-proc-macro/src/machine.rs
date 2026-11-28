@@ -51,6 +51,8 @@ pub enum BuildScriptMachineError {
     NonZeroExit { exit: ExitCode },
     /// Build script execution was cancelled externally and cleanly terminated/reaped.
     Cancelled { reason: CancelReason, exit: Option<ExitCode> },
+    /// Internal phase/answer protocol mismatch.
+    UnexpectedState(&'static str),
 }
 
 impl fmt::Display for BuildScriptMachineError {
@@ -65,6 +67,9 @@ impl fmt::Display for BuildScriptMachineError {
             }
             BuildScriptMachineError::Cancelled { reason, exit: None } => {
                 write!(f, "build script cancelled ({reason:?})")
+            }
+            BuildScriptMachineError::UnexpectedState(msg) => {
+                write!(f, "build script unexpected state: {msg}")
             }
         }
     }
@@ -193,9 +198,9 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                     plant,
                 },
             },
-            Phase::Reaping | Phase::Done => {
-                unreachable!("BuildScriptExecMachine::start called after execution already began")
-            }
+            Phase::Reaping | Phase::Done => Turn::Fail(BuildScriptMachineError::UnexpectedState(
+                "BuildScriptExecMachine::start called after execution already began",
+            )),
         }
     }
 
@@ -249,7 +254,9 @@ impl<'io, 'a, P: Planted<BuildScriptPlant>> Machine<()> for BuildScriptExecMachi
                     Turn::Fail(BuildScriptMachineError::Process(err))
                 }
             }
-            _ => unreachable!("BuildScriptExecMachine received mismatched ProcsAns for active Phase"),
+            _ => Turn::Fail(BuildScriptMachineError::UnexpectedState(
+                "BuildScriptExecMachine received mismatched ProcsAns for active Phase",
+            )),
         }
     }
 

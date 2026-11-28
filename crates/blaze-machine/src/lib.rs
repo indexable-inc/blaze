@@ -34,11 +34,10 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
+pub mod fixed;
 pub mod graph;
 pub mod lease;
+pub mod planted;
 pub mod record;
 pub mod script;
 pub mod task_frame;
@@ -48,17 +47,18 @@ mod tests;
 
 use core::fmt;
 
-use blaze_own::FixedVec;
-
+pub use fixed::{FixedIntoIter, FixedIter, FixedVec, Full};
 pub use graph::{
     EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES,
     MachineGraph, StateId, StateNode, emit_lean, verify_graph, verify_graph_with,
 };
 pub use lease::{
-    BufferRing, LeaseError, LeasePlant, LeasedBuf, ReturnBuf, RingBufId, RingGroupId,
+    Brand, BufferRing, DEFAULT_RING_WORDS, LeaseError, LeasePlant, LeasedBuf, ReturnBuf, RingBufId,
+    RingGroupId, with_brand,
 };
-pub use record::{RecordHandler, RecordableRequest, TranscriptEntry};
-pub use script::{Expect, Script, ScriptError};
+pub use planted::{NoPlant, Plant, Planted, Plants};
+pub use record::{RecordHandler, RecordableRequest, StepCopy, TranscriptEntry};
+pub use script::{DEFAULT_SCRIPT_CAP, Expect, Script, ScriptError};
 pub use task_frame::{DmaTicket, FrameBusy, TaskFrame, TaskFramePlant};
 
 /// Something a machine may ask a [`Handler`] to perform.
@@ -378,7 +378,7 @@ pub struct Batch<R, const CAP: usize> {
 impl<R, const CAP: usize> Batch<R, CAP> {
     /// Creates an empty batch with compile-time capacity `CAP`.
     #[inline]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self { items: FixedVec::new() }
     }
 
@@ -391,12 +391,12 @@ impl<R, const CAP: usize> Batch<R, CAP> {
 
     /// Number of queued requests.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.items.len()
     }
 
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
@@ -406,10 +406,16 @@ impl<R, const CAP: usize> Batch<R, CAP> {
         CAP
     }
 
-    /// Borrows the queued requests in submission order.
+    /// Borrows the queued request at `index`, or `None` if out of range.
     #[inline]
-    pub fn as_slice(&self) -> &[R] {
-        self.items.as_slice()
+    pub fn get(&self, index: usize) -> Option<&R> {
+        self.items.get(index)
+    }
+
+    /// Iterates over the queued requests in submission order.
+    #[inline]
+    pub fn iter(&self) -> FixedIter<'_, R> {
+        self.items.iter()
     }
 
     /// Consumes the batch and yields its requests in submission order.

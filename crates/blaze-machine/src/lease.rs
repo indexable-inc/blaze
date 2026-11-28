@@ -1,23 +1,36 @@
 //! Kernel provided-buffer rings (`io_uring` `IORING_REGISTER_PBUF_RING` zero-copy Rx rings).
 //!
-//! Pure `#![no_std]`, zero global heap (`Alloc` / explicit `Allocator`), `#![forbid(unsafe_code)]`:
+//! Pure `#![no_std]`, zero dependencies, zero global heap, `#![forbid(unsafe_code)]`:
 //!
+//! - [`Brand<'id>`] + [`with_brand`]: zero-sized invariant lifetime brand tying leases to one ring.
 //! - [`LeasedBuf<'io>`]: compact (`<= 12` bytes), `#[blaze::handle]`, `#[blaze::linear]`, NO `Drop`,
 //!   branded by invariant [`Brand<'io>`] so a lease can never be forged, dropped silently, or
 //!   returned to the wrong ring.
 //! - [`ReturnBuf<'io>`]: linear [`Request`] returning a [`LeasedBuf`] to the ring.
-//! - [`BufferRing<'io, A>`]: fixed-capacity bitset ring with O(1) slot tracking, double-return
-//!   detection, drain verification, and [`LeasePlant`] planted-bug controls (rules 43 & 53).
+//! - [`BufferRing<'io, WORDS>`]: fixed-capacity inline bitset ring (`WORDS * 64` max slots,
+//!   default `8` words = `512` slots) with O(1) slot tracking, double-return detection, drain
+//!   verification, and [`LeasePlant`] planted-bug controls (rules 43 & 53).
 
-use core::alloc::Allocator;
 use core::convert::Infallible;
 use core::fmt;
+use core::marker::PhantomData;
 use core::mem::size_of;
 
-use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Brand, Vec};
-
+use crate::planted::{NoPlant, Planted, Plants};
 use crate::{Handler, Perform, Request};
+
+/// Default number of 64-bit bitset words in [`BufferRing`] (`8 * 64 = 512` Rx buffer slots).
+pub const DEFAULT_RING_WORDS: usize = 8;
+
+/// Zero-sized invariant lifetime brand tying a [`LeasedBuf`] to its originating [`BufferRing`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Brand<'id>(PhantomData<fn(&'id ()) -> &'id ()>);
+
+/// Runs `f` with a fresh, unforgeable invariant [`Brand<'id>`].
+#[inline]
+pub fn with_brand<R>(f: impl for<'id> FnOnce(Brand<'id>) -> R) -> R {
+    f(Brand(PhantomData))
+}
 
 /// Buffer group identifier (`bgid`) for a kernel provided-buffer ring.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -113,6 +126,8 @@ impl<'io> Request for ReturnBuf<'io> {
 /// Typed failure returned by [`BufferRing`] operations.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LeaseError {
+    /// Requested ring capacity exceeds the inline bitset limit `WORDS * 64`.
+    CapacityExceeded { requested: u16, max: usize },
     /// No free provided buffers remain in the ring.
     RingEmpty,
     /// Returned buffer id (or ring group) is not valid for this ring.
@@ -126,6 +141,12 @@ pub enum LeaseError {
 impl fmt::Display for LeaseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            LeaseError::CapacityExceeded { requested, max } => {
+                write!(
+                    f,
+                    "provided-buffer ring capacity {requested} exceeds inline bitset limit {max}"
+                )
+            }
             LeaseError::RingEmpty => write!(f, "provided-buffer ring has no free Rx buffers"),
             LeaseError::InvalidBufId { buf_id } => {
                 write!(f, "invalid buffer id {} for provided-buffer ring", buf_id.0)
@@ -155,26 +176,53 @@ pub enum LeasePlant {
 
 impl Plants for LeasePlant {}
 
-/// Fixed-capacity bitset-tracked kernel provided-buffer ring (`IORING_REGISTER_PBUF_RING`).
+/// Fixed-capacity inline bitset-tracked kernel provided-buffer ring (`IORING_REGISTER_PBUF_RING`).
 ///
-/// Tracks up to `count` (`0..=u16::MAX`) Rx buffer slots in a compact bitset backed by an explicit
-/// caller allocator `A`, branded with invariant [`Brand<'io>`].
+/// Tracks up to `WORDS * 64` Rx buffer slots in a zero-allocation inline bitset, branded with
+/// invariant [`Brand<'io>`].
 #[derive(Debug)]
-pub struct BufferRing<'io, A: Allocator = Alloc<'io>> {
+pub struct BufferRing<'io, const WORDS: usize = DEFAULT_RING_WORDS> {
     group: RingGroupId,
     count: u16,
     outstanding: u16,
     next_word: u16,
     brand: Brand<'io>,
-    in_flight_bits: Vec<u64, A>,
+    in_flight_bits: [u64; WORDS],
 }
 
-impl<'io, A: Allocator> BufferRing<'io, A> {
-    /// Allocates a new provided-buffer ring with `count` available Rx slots in `alloc`.
-    pub fn new_in(group: RingGroupId, count: u16, brand: Brand<'io>, alloc: A) -> Self {
-        let words = usize::from(count).div_ceil(64);
-        let in_flight_bits = Vec::from_elem_in(0u64, words, alloc);
-        Self { group, count, outstanding: 0, next_word: 0, brand, in_flight_bits }
+impl<'io> BufferRing<'io, DEFAULT_RING_WORDS> {
+    /// Creates a new provided-buffer ring with `count` available Rx slots (up to `512` slots).
+    #[inline]
+    pub fn new(group: RingGroupId, count: u16, brand: Brand<'io>) -> Result<Self, LeaseError> {
+        Self::with_words(group, count, brand)
+    }
+}
+
+impl<'io, const WORDS: usize> BufferRing<'io, WORDS> {
+    /// Maximum Rx buffer slots supported by `WORDS` 64-bit bitset words.
+    #[inline]
+    pub const fn max_capacity() -> usize {
+        WORDS.saturating_mul(64)
+    }
+
+    /// Creates a new provided-buffer ring with `count` available Rx slots (`count <= WORDS * 64`).
+    pub fn with_words(
+        group: RingGroupId,
+        count: u16,
+        brand: Brand<'io>,
+    ) -> Result<Self, LeaseError> {
+        let max = Self::max_capacity();
+        if usize::from(count) > max {
+            return Err(LeaseError::CapacityExceeded { requested: count, max });
+        }
+        Ok(Self {
+            group,
+            count,
+            outstanding: 0,
+            next_word: 0,
+            brand,
+            in_flight_bits: [0u64; WORDS],
+        })
     }
 
     /// Buffer group identifier (`bgid`) of this ring.
@@ -210,7 +258,7 @@ impl<'io, A: Allocator> BufferRing<'io, A> {
         let idx = usize::from(buf_id.0);
         let word = idx / 64;
         let bit = 1u64 << (idx % 64);
-        (self.in_flight_bits[word] & bit) != 0
+        self.in_flight_bits.get(word).is_some_and(|&w| (w & bit) != 0)
     }
 
     /// Acquires one free Rx buffer slot from the ring for a completion of `len` bytes.
@@ -218,12 +266,12 @@ impl<'io, A: Allocator> BufferRing<'io, A> {
         if self.outstanding >= self.count {
             return Err(LeaseError::RingEmpty);
         }
-        let words = self.in_flight_bits.len();
+        let total = usize::from(self.count);
+        let words = total.div_ceil(64).min(WORDS);
         if words == 0 {
             return Err(LeaseError::RingEmpty);
         }
         let start = usize::from(self.next_word) % words;
-        let total = usize::from(self.count);
         for offset in 0..words {
             let w = (start + offset) % words;
             let base = w * 64;
@@ -233,13 +281,22 @@ impl<'io, A: Allocator> BufferRing<'io, A> {
                 let rem = total - base;
                 (1u64 << rem) - 1
             };
-            let free_mask = valid_mask & !self.in_flight_bits[w];
+            let Some(slot) = self.in_flight_bits.get_mut(w) else {
+                continue;
+            };
+            let free_mask = valid_mask & !*slot;
             if free_mask != 0 {
-                let bit = free_mask.trailing_zeros() as usize;
-                let id = (base + bit) as u16;
-                self.in_flight_bits[w] |= 1u64 << bit;
+                let Ok(bit) = usize::try_from(free_mask.trailing_zeros()) else {
+                    continue;
+                };
+                let Ok(id) = u16::try_from(base + bit) else {
+                    return Err(LeaseError::RingEmpty);
+                };
+                *slot |= 1u64 << bit;
                 self.outstanding += 1;
-                self.next_word = w as u16;
+                if let Ok(next_w) = u16::try_from(w) {
+                    self.next_word = next_w;
+                }
                 return Ok(LeasedBuf {
                     group: self.group,
                     buf_id: RingBufId(id),
@@ -272,14 +329,17 @@ impl<'io, A: Allocator> BufferRing<'io, A> {
         let idx = usize::from(lease.buf_id.0);
         let word = idx / 64;
         let bit = 1u64 << (idx % 64);
-        let was_in_flight = (self.in_flight_bits[word] & bit) != 0;
+        let Some(slot) = self.in_flight_bits.get_mut(word) else {
+            return Err(LeaseError::InvalidBufId { buf_id: lease.buf_id });
+        };
+        let was_in_flight = (*slot & bit) != 0;
         if !was_in_flight {
             if !plant.has(LeasePlant::SkipDoubleReturnCheck) {
                 return Err(LeaseError::AlreadyReturned { buf_id: lease.buf_id });
             }
             return Ok(());
         }
-        self.in_flight_bits[word] &= !bit;
+        *slot &= !bit;
         self.outstanding = self.outstanding.saturating_sub(1);
         Ok(())
     }
@@ -300,7 +360,7 @@ impl<'io, A: Allocator> BufferRing<'io, A> {
     }
 }
 
-impl<'io, A: Allocator> Handler<ReturnBuf<'io>> for BufferRing<'io, A> {
+impl<'io, const WORDS: usize> Handler<ReturnBuf<'io>> for BufferRing<'io, WORDS> {
     type Error = Infallible;
 
     fn perform<Out>(

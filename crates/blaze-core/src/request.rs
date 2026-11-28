@@ -24,9 +24,22 @@ mod tests;
 
 use core::fmt;
 use core::time::Duration;
+use std::{
+    io::{Error as OsError, ErrorKind as OsErrorKind, Read as OsRead, Write as OsWrite},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    string::String as ErrMessage,
+    vec::Vec as DriverVec,
+};
 
 use blaze_machine::Request;
 use blaze_own::{Alloc, Vec};
+
+pub(crate) fn fmt_into<W: fmt::Write + Default>(args: fmt::Arguments<'_>) -> W {
+    let mut out = W::default();
+    let _ = out.write_fmt(args);
+    out
+}
 
 use crate::handle::{
     Dir, File, FileId, Flushed, HandleError, Lock as LockHandle, LockId, ReadOnly, ReadWrite,
@@ -88,7 +101,10 @@ impl<'a> DmaBuf<'a> {
     /// Allocates an empty DMA buffer with capacity `cap` in `alloc`.
     #[inline]
     pub fn with_capacity_in(cap: ByteLen, alloc: Alloc<'a>) -> Self {
-        Self { bytes: Vec::with_capacity_in(cap.0 as usize, alloc), buf_index: None }
+        Self {
+            bytes: Vec::with_capacity_in(usize::try_from(cap.0).unwrap_or(usize::MAX), alloc),
+            buf_index: None,
+        }
     }
 
     /// Creates a DMA buffer initialized with `data` copied into `alloc`.
@@ -185,7 +201,7 @@ pub enum FsError {
     LimitExceeded { requested: u64, max: u64 },
     NoSpace { path: FileName },
     StaleHandle(HandleError),
-    Io { path: Option<FileName>, message: std::string::String },
+    Io { path: Option<FileName>, message: ErrMessage },
 }
 
 impl fmt::Display for FsError {

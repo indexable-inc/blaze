@@ -15,7 +15,8 @@ use core::{fmt, num::NonZeroU32, time::Duration};
 
 use blaze_h1::{ContentRange, Range};
 use blaze_machine::{
-    CancelAction, Machine, RaceOutcome, RecordableRequest, Request as MachineRequest, Stopped, Turn,
+    CancelAction, Machine, RaceOutcome, RecordableRequest, Request as MachineRequest, StepCopy,
+    Stopped, Turn,
 };
 use blaze_own::{Alloc, AllocFailure, Vec};
 
@@ -131,6 +132,33 @@ impl<'s> From<HttpRecordedAns> for HttpStepAns<'s> {
     }
 }
 
+fn copy_recorded_bytes(bytes: &[u8]) -> blaze_bytes::Bytes {
+    if bytes.is_empty() {
+        blaze_bytes::Bytes::from_static(b"")
+    } else {
+        blaze_bytes::Bytes::copy_kept(blaze_mem::Tag::Io, bytes)
+    }
+}
+
+impl StepCopy for HttpRecordedAns {
+    fn copy_step(&self) -> Self {
+        match self {
+            HttpRecordedAns::Sent(r) => HttpRecordedAns::Sent(*r),
+            HttpRecordedAns::RecvOrTimeout(r) => {
+                let copied = match r {
+                    RaceOutcome::First(Ok(bytes)) => {
+                        RaceOutcome::First(Ok(copy_recorded_bytes(bytes.as_ref())))
+                    }
+                    RaceOutcome::First(Err(err)) => RaceOutcome::First(Err(*err)),
+                    RaceOutcome::Second(()) => RaceOutcome::Second(()),
+                };
+                HttpRecordedAns::RecvOrTimeout(copied)
+            }
+            HttpRecordedAns::Closed(r) => HttpRecordedAns::Closed(*r),
+        }
+    }
+}
+
 impl RecordableRequest for HttpStepReq {
     type Recorded = HttpRecordedAns;
 
@@ -139,18 +167,24 @@ impl RecordableRequest for HttpStepReq {
             HttpStepAns::Sent(r) => HttpRecordedAns::Sent(*r),
             HttpStepAns::RecvOrTimeout(r) => {
                 let recorded = match r {
-                    RaceOutcome::First(Ok(bytes)) if bytes.is_empty() => {
-                        RaceOutcome::First(Ok(blaze_bytes::Bytes::from_static(b"")))
+                    RaceOutcome::First(Ok(bytes)) => {
+                        RaceOutcome::First(Ok(copy_recorded_bytes(bytes)))
                     }
-                    RaceOutcome::First(Ok(bytes)) => RaceOutcome::First(Ok(
-                        blaze_bytes::Bytes::copy_kept(blaze_mem::Tag::Io, bytes),
-                    )),
                     RaceOutcome::First(Err(err)) => RaceOutcome::First(Err(*err)),
                     RaceOutcome::Second(()) => RaceOutcome::Second(()),
                 };
                 HttpRecordedAns::RecvOrTimeout(recorded)
             }
-            HttpStepAns::RecvOwned(r) => HttpRecordedAns::RecvOrTimeout(r.clone()),
+            HttpStepAns::RecvOwned(r) => {
+                let recorded = match r {
+                    RaceOutcome::First(Ok(bytes)) => {
+                        RaceOutcome::First(Ok(copy_recorded_bytes(bytes.as_ref())))
+                    }
+                    RaceOutcome::First(Err(err)) => RaceOutcome::First(Err(*err)),
+                    RaceOutcome::Second(()) => RaceOutcome::Second(()),
+                };
+                HttpRecordedAns::RecvOrTimeout(recorded)
+            }
             HttpStepAns::Closed(r) => HttpRecordedAns::Closed(*r),
         }
     }
@@ -286,6 +320,8 @@ pub enum HttpExchangeError {
     Stopped(Stopped),
     /// Caller allocator refused growth for the request, response head, or body buffer.
     Alloc(AllocFailure),
+    /// Machine was driven in an invalid state or received an answer for another state.
+    InvalidState,
 }
 
 impl fmt::Display for HttpExchangeError {
@@ -306,6 +342,9 @@ impl fmt::Display for HttpExchangeError {
                 write!(f, "http exchange stopped ({:?})", stopped.reason)
             }
             HttpExchangeError::Alloc(err) => write!(f, "http exchange allocator: {err}"),
+            HttpExchangeError::InvalidState => {
+                f.write_str("http exchange machine received an unexpected state transition")
+            }
         }
     }
 }
@@ -366,11 +405,12 @@ pub enum HttpExchangeMachine<'a> {
 impl<'a> HttpExchangeMachine<'a> {
     /// Creates a new exchange machine for an already-encoded request of `req_len` wire bytes.
     pub fn new(req_len: usize, opts: HttpExchangeOpts<'a>) -> Self {
+        let body_most_u64 = u64::try_from(opts.body_most).unwrap_or(u64::MAX);
         let most_body = match opts.range {
             Some(Range { first, last: Some(last) }) if last >= first => {
-                (last - first + 1).min(opts.body_most as u64)
+                last.saturating_sub(first).saturating_add(1).min(body_most_u64)
             }
-            Some(_) | None => opts.body_most as u64,
+            Some(_) | None => body_most_u64,
         };
         let limits = blaze_h1::Limits {
             most_head: 64 << 10,
@@ -550,9 +590,9 @@ impl<'a> HttpExchangeMachine<'a> {
                 match fed {
                     Err(err) => {
                         let mapped = match err.why {
-                            blaze_h1::Why::BodyOver { .. } => {
-                                HttpExchangeError::TooBig { most: active.most_body as usize }
-                            }
+                            blaze_h1::Why::BodyOver { .. } => HttpExchangeError::TooBig {
+                                most: usize::try_from(active.most_body).unwrap_or(usize::MAX),
+                            },
                             _ => HttpExchangeError::Protocol(err),
                         };
                         Self::close_with_err(active.conn, mapped, active.plant)
@@ -643,7 +683,14 @@ impl<'a> Machine for HttpExchangeMachine<'a> {
                     }
                 }
             }
-            _ => unreachable!("HttpExchangeMachine::start called on non-Init state"),
+            HttpExchangeMachine::Sending { active, .. }
+            | HttpExchangeMachine::Receiving { active, .. } => {
+                Self::close_with_err(active.conn, HttpExchangeError::InvalidState, active.plant)
+            }
+            HttpExchangeMachine::Closing { outcome } => match outcome {
+                Ok(out) => Turn::Done(out),
+                Err(err) => Turn::Fail(err),
+            },
         }
     }
 
@@ -728,7 +775,15 @@ impl<'a> Machine for HttpExchangeMachine<'a> {
                 }
             }
 
-            _ => unreachable!("HttpExchangeMachine::resume answer matched active state"),
+            (HttpExchangeMachine::Init(active), _)
+            | (HttpExchangeMachine::Sending { active, .. }, _)
+            | (HttpExchangeMachine::Receiving { active, .. }, _) => {
+                Self::close_with_err(active.conn, HttpExchangeError::InvalidState, active.plant)
+            }
+            (HttpExchangeMachine::Closing { outcome }, _) => match outcome {
+                Ok(_) => Turn::Fail(HttpExchangeError::InvalidState),
+                Err(primary) => Turn::Fail(primary),
+            },
         }
     }
 
@@ -1218,7 +1273,7 @@ mod tests {
         let first_part = 12usize.min(total);
         let rest_part = total - first_part;
 
-        let mut script = Script::new_in(alloc);
+        let mut script = Script::new();
         script.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: total, timeout: TIMEOUT },
             HttpScriptAns::sent(first_part),
@@ -1273,7 +1328,7 @@ mod tests {
         let conn = test_conn();
 
         // 1. Malformed status line -> Close -> Fail(Protocol(StatusLine)).
-        let mut malformed_script = Script::new_in(alloc);
+        let mut malformed_script = Script::new();
         malformed_script.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT },
             HttpScriptAns::sent(16),
@@ -1312,7 +1367,7 @@ mod tests {
         assert_eq!(malformed_script.finish(), Ok(()));
 
         // 2. Receive timeout -> Close -> Fail(Silent).
-        let mut timeout_script = Script::new_in(alloc);
+        let mut timeout_script = Script::new();
         timeout_script.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT },
             HttpScriptAns::sent(16),
@@ -1345,7 +1400,7 @@ mod tests {
         assert_eq!(timeout_script.finish(), Ok(()));
 
         // 3. External cancellation (`Stopped`) -> on_cancel Cleanup -> Close -> Fail(Stopped).
-        let mut cancel_script = Script::new_in(alloc);
+        let mut cancel_script = Script::new();
         cancel_script.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 16, timeout: TIMEOUT },
             HttpScriptAns::sent(16),
@@ -1392,7 +1447,7 @@ mod tests {
         let conn = test_conn();
 
         // Plant 1: skip Close on malformed response.
-        let mut s1 = Script::new_in(alloc);
+        let mut s1 = Script::new();
         s1.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
             HttpScriptAns::sent(8),
@@ -1422,7 +1477,7 @@ mod tests {
         assert_eq!(s1.finish(), Err(ScriptError::UnconsumedSteps { step: 2, remaining: 1 }));
 
         // Plant 2: skip Close on receive timeout.
-        let mut s2 = Script::new_in(alloc);
+        let mut s2 = Script::new();
         s2.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
             HttpScriptAns::sent(8),
@@ -1452,7 +1507,7 @@ mod tests {
         assert_eq!(s2.finish(), Err(ScriptError::UnconsumedSteps { step: 2, remaining: 1 }));
 
         // Plant 3: skip Close on Ok response.
-        let mut s3 = Script::new_in(alloc);
+        let mut s3 = Script::new();
         s3.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
             HttpScriptAns::sent(8),
@@ -1489,7 +1544,7 @@ mod tests {
         let conn = test_conn();
 
         // 1. Close-delimited response (completes on EOF, then closes).
-        let mut close_script = Script::new_in(alloc);
+        let mut close_script = Script::new();
         close_script.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
             HttpScriptAns::sent(8),
@@ -1530,7 +1585,7 @@ mod tests {
 
         // 2. Ranged 206 response checks Content-Range and closes.
         let asked = Range { first: 10, last: Some(13) };
-        let mut range_script = Script::new_in(alloc);
+        let mut range_script = Script::new();
         range_script.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
             HttpScriptAns::sent(8),
@@ -1568,7 +1623,7 @@ mod tests {
         assert_eq!(range_script.finish(), Ok(()));
 
         // 3. Body exceeding `body_most` returns TooBig and still closes linearly.
-        let mut big_script = Script::new_in(alloc);
+        let mut big_script = Script::new();
         big_script.expect_answer(
             HttpStepReq::Send { conn, offset: 0, len: 8, timeout: TIMEOUT },
             HttpScriptAns::sent(8),
@@ -1689,7 +1744,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(29, Limits::USUAL));
         let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
 
-        let mut recorder = RecordHandler::new_in(&mut live, alloc);
+        let mut recorder = RecordHandler::new(&mut live);
         let live_out = cx
             .drive_machine(
                 "bstd.requests.record",
@@ -1720,7 +1775,7 @@ mod tests {
         ));
 
         // Replay deterministically via zero-IO `Script` built from the recorded transcript.
-        let mut replay = recorder.into_script(alloc);
+        let mut replay = recorder.into_script();
         let replay_out = cx
             .drive_machine(
                 "bstd.requests.replay",
@@ -1740,7 +1795,7 @@ mod tests {
         let mut src = FixedString::<4096>::new();
         assert_eq!(recorder.emit_script_source(&mut src), Ok(()));
         let text = src.text().expect("recorded script source fits in 4096 bytes");
-        assert!(text.contains("let mut script = Script::new_in(alloc);"), "missing header:\n{text}");
+        assert!(text.contains("let mut script = Script::new();"), "missing header:\n{text}");
         assert!(text.contains("script.expect_answer("), "missing expect_answer:\n{text}");
         assert!(text.contains("Send {"), "missing Send request:\n{text}");
         assert!(text.contains("RecvWithTimeout {"), "missing RecvWithTimeout request:\n{text}");
@@ -1921,7 +1976,7 @@ mod tests {
         let conn = test_conn();
 
         // 1. Trailing bytes in a second receive after `Content-Length` end -> `Why::AfterEnd`.
-        let mut trailing_script = Script::new_in(alloc);
+        let mut trailing_script = Script::new();
         trailing_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
@@ -1960,7 +2015,7 @@ mod tests {
         assert_eq!(trailing_script.finish(), Ok(()));
 
         // 2. Clean redirect response followed by EOF returns `Location` and closes linearly.
-        let mut redir_script = Script::new_in(alloc);
+        let mut redir_script = Script::new();
         redir_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(
@@ -1998,7 +2053,7 @@ mod tests {
 
         // 3. `range_unchecked = true` skips `Content-Range` validation for the planted control.
         let asked = Range { first: 0, last: Some(3) };
-        let mut plant_script = Script::new_in(alloc);
+        let mut plant_script = Script::new();
         plant_script.expect_answer(
             HttpStepReq::RecvWithTimeout { conn, max_bytes: CHUNK, timeout: TIMEOUT },
             HttpScriptAns::recv(

@@ -664,7 +664,7 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// `scope_depth` is `self.scope_marks.len()` when `Expr::Defer(body)` ran. Non-decreasing in
     /// `scope_depth`, so popping entries with `depth >= target_depth` runs them in strict LIFO
     /// order (innermost scopes first, last-registered first within a scope).
-    defer_scopes: Vec<(usize, ExprId), A>,
+    defer_scopes: blaze_own::Vec<(usize, ExprId), A>,
     /// The parts matches by tests moved out of their scrutinees (walk/moves.rs).
     moves: moves::Moves<A>,
     /// The fields of the environment of the closure being built when one holds a captured
@@ -685,7 +685,7 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// In a zero-`Pin` `.do` machine body (`do_co.is_some()`): immutable non-address-taken scalar
     /// and ZST locals held directly as SSA values instead of stack slots so no `Op::SlotAddr`
     /// crosses an `Op::Suspend`.
-    ssa_locals: Vec<Option<V>, A>,
+    ssa_locals: blaze_own::Vec<Option<V>, A>,
     /// `true` while emitting a coroutine cancel block (refuses nested `.do` suspension).
     in_cancel: bool,
     /// `Some` while a coroutine's body is built into a state laid from types: the flow's table
@@ -1019,7 +1019,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         target_du: blaze_own::Vec::new_in(alloc),
         scope_pats: Vec::new_in(alloc),
         scope_marks: Vec::new_in(alloc),
-        defer_scopes: Vec::new_in(alloc),
+        defer_scopes: blaze_own::Vec::new_in(alloc),
         moves: moves::Moves::new_in(alloc),
         env_places: moves::env_places::EnvPlaces::new_in(alloc),
         captured: Vec::new_in(alloc),
@@ -1028,7 +1028,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         co: None,
         do_co: None,
         ssa_locals: {
-            let mut ssa = Vec::with_capacity_in(body.pats.len(), alloc);
+            let mut ssa = blaze_own::Vec::with_capacity_in(body.pats.len(), alloc);
             ssa.resize(body.pats.len(), None);
             ssa
         },
@@ -2440,18 +2440,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             let eid = ExprId(u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?);
             let rows = self.adjust_rows(eid);
-            if self.checked.adjusts.column::<1>()[rows]
-                .iter()
-                .any(|k| matches!(k, AdjustKind::Borrow { .. }))
+            if self
+                .checked
+                .adjusts
+                .column::<1>()
+                .get(rows)
+                .is_some_and(|ks| ks.iter().any(|k| matches!(k, AdjustKind::Borrow { .. })))
             {
                 return Ok(false);
             }
             let mut cur = eid.0;
-            while let Some(&(up, _)) = self.expr_parent.get(cur as usize) {
+            while let Some(&(up, _)) = usize::try_from(cur).ok().and_then(|ix| self.expr_parent.get(ix)) {
                 if up == NO_EXPR {
                     break;
                 }
-                let Some(&up_expr) = self.body.exprs.get(up as usize) else {
+                let Some(&up_expr) = usize::try_from(up).ok().and_then(|ix| self.body.exprs.get(ix)) else {
                     break;
                 };
                 match up_expr {
@@ -2505,7 +2508,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         && matches!(v, V::Scalar(_) | V::None)
                         && self.can_ssa_local(p)?
                     {
-                        self.ssa_locals[p.ix()] = Some(v);
+                        let slot = self.ssa_locals.get_mut(p.ix()).ok_or(malformed("a pattern index past `ssa_locals`"))?;
+                        *slot = Some(v);
                         continue;
                     }
                     let (home, repr) = self.bind(p)?;
@@ -3152,9 +3156,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return Ok(());
         }
         let keep = self.defer_scopes.partition_point(|&(d, _)| d < min_depth);
-        let mut saved_defers: Vec<(usize, ExprId), A> = Vec::with_capacity_in(self.defer_scopes.len() - keep, self.alloc);
-        saved_defers.extend_from_slice(&self.defer_scopes[keep..]);
-        let mut saved_init: Vec<bool, A> = Vec::with_capacity_in(self.init.len(), self.alloc);
+        let mut saved_defers: blaze_own::Vec<(usize, ExprId), A> =
+            blaze_own::Vec::with_capacity_in(self.defer_scopes.len() - keep, self.alloc);
+        if let Some(tail) = self.defer_scopes.get(keep..) {
+            saved_defers.extend_from_slice(tail);
+        }
+        let mut saved_init: blaze_own::Vec<bool, A> = blaze_own::Vec::with_capacity_in(self.init.len(), self.alloc);
         saved_init.extend_from_slice(&self.init);
         let result = self.run_defers_closing(min_depth);
         self.defer_scopes.truncate(keep);
@@ -4471,7 +4478,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::ScopeEnd { expr, adjusted } => {
                 let v = self.pop()?;
                 let depth = self.scope_marks.len();
-                let mark = *self.scope_marks.last().ok_or(malformed("a block's drop scope out of order"))? as usize;
+                let mark_u32 = *self.scope_marks.last().ok_or(malformed("a block's drop scope out of order"))?;
+                let mark = usize::try_from(mark_u32).map_err(|_| malformed("a block's drop scope mark past usize"))?;
                 let repr = if adjusted { self.adjusted_repr(expr)? } else { self.expr_repr(expr)? };
                 let v = self.settle_scope(v, repr, mark, depth)?;
                 // Run this scope's registered `defer` bodies in strict LIFO order BEFORE running

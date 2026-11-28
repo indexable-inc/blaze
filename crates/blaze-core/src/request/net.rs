@@ -5,26 +5,37 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use blaze_machine::Request;
-use blaze_own::Brand;
+use blaze_own::{Brand, Share};
 
+use super::ErrMessage;
 use crate::Address;
 use crate::handle::{Conn as ConnHandle, ConnId, HandleError, Listener, ListenerId};
 use crate::request::{BufError, DmaBuf, FilledBuf};
+
+/// O(1) refcount share of an [`Address`] without calling `.clone()`.
+#[inline]
+pub(crate) fn share_address(addr: &Address) -> Address {
+    match addr {
+        Address::Unix(name) => Address::Unix(name.share()),
+        Address::Inherited { fd, at } => Address::Inherited { fd: *fd, at: at.share() },
+        Address::Tcp(sock) => Address::Tcp(*sock),
+    }
+}
 
 /// Typed stream networking error naming the failing endpoint or handle.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum NetError {
     ConnectionRefused { addr: Address },
     AddressInUse { addr: Address },
-    BrokenPipe { message: std::string::String },
+    BrokenPipe { message: ErrMessage },
     Closed,
     StaleHandle(HandleError),
-    Io { addr: Option<Address>, message: std::string::String },
+    Io { addr: Option<Address>, message: ErrMessage },
 }
 
 impl NetError {
     pub(crate) fn from_io(addr: Option<Address>, err: crate::IoError) -> Self {
-        let msg = err.to_string();
+        let msg = err.0;
         if msg.contains("connection refused") || msg.contains("Connection refused") {
             if let Some(addr) = addr {
                 return NetError::ConnectionRefused { addr };
