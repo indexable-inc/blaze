@@ -443,20 +443,22 @@ pub const fn check_body_syscall_policy(
 }
 
 /// Checks a body's inferred `(effects, syscalls)` against its `#![blaze::sans_io]` attribute in
-/// `world` through [`Reads`] so the `Question::Attrs` dependency is recorded cleanly.
+/// `world` through [`Reads`] so the `Question::Attrs` dependency is recorded cleanly. A fact the
+/// world lacks is `Stop::Need` naming it (the caller asks and comes back), never a pass; so is a
+/// hole the world answered with a stand-in (as [`check_adt_capabilities`]).
 pub fn check_sans_io_body<'a, W: World>(
     world: &W,
     owner: ItemKey,
     effects: EffectSet,
     syscalls: SyscallSet,
     alloc: Alloc<'a>,
-) -> Result<Result<(), SansIoBodyFinding>, CheckError> {
+) -> Result<Result<(), SansIoBodyFinding>, Stop> {
     let mut reads = Reads::new_in(world, alloc);
-    match check_sans_io_body_in(&mut reads, owner, effects, syscalls) {
-        Ok(verdict) => Ok(verdict),
-        Err(Stop::Error(e)) => Err(e),
-        Err(Stop::Need(_)) => Ok(Ok(())),
+    let verdict = check_sans_io_body_in(&mut reads, owner, effects, syscalls)?;
+    if let Some(q) = reads.first_hole() {
+        return Err(Stop::Need(q));
     }
+    Ok(verdict)
 }
 
 /// Shared sans-IO body effect/syscall check driven over a sealed [`Reads`] recorder.
