@@ -3,13 +3,11 @@
 //! function of the tokens alone, and `shown` is for a person and keeps an integer apart from
 //! a `.`. Each passing test prints its one line `test tests::<name> ... ok`.
 
-use std::string::String;
-use std::vec::Vec as StdVec;
-
 use blaze_format_core::{FormatError, open_as};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::Alloc;
 use blaze_surface::{DefSite, Edition, Transparency};
+use bstd::test::{List, Text};
 use parser::SyntaxKind;
 
 use crate::form::TokensRoot;
@@ -51,7 +49,7 @@ struct Want {
 
 /// 75 tokens, across two joined words, of every lexeme kind with lexemes repeated, every
 /// origin kind and all three contexts.
-fn wanted() -> StdVec<Want> {
+fn wanted() -> List<Want> {
     let shapes: [(u32, Option<&'static str>); 9] = [
         (ident(), Some("a")),
         (plain(SyntaxKind::DOT), None),
@@ -127,7 +125,7 @@ fn every_column_round_trips() {
     let wanted = wanted();
     assert_eq!(t.len(), wanted.len());
     assert_eq!(t.lexeme_count(), 5, "a, r#fn, 'a, 1u8, 1.5: each once");
-    let mut first_seen: StdVec<&str> = StdVec::new();
+    let mut first_seen: List<&str> = List::new();
     for (i, want) in wanted.iter().enumerate() {
         assert_eq!(t.word(i), want.word, "token {i}'s word");
         assert_eq!(t.kind(i), parser::word_kind(want.word), "token {i}'s kind");
@@ -158,7 +156,7 @@ fn every_column_round_trips() {
     assert_eq!(node.mark.site, site(true));
     assert_eq!(t.node(ctxs[1]).unwrap().mark.site, site(false));
     assert_eq!(t.nodes().count(), 2);
-    assert_eq!(t.groups().collect::<StdVec<_>>(), GROUPS);
+    assert_eq!(t.groups().collect::<List<_>>(), GROUPS);
     assert_eq!(t.words(t.all()).len(), 75);
     assert!(t.parser_tokens().is_some());
 
@@ -174,7 +172,7 @@ fn every_column_round_trips() {
     }
     assert_eq!(view.lexeme_count(), t.lexeme_count(), "a view shares the lexeme table");
     assert_eq!(
-        view.groups().collect::<StdVec<_>>(),
+        view.groups().collect::<List<_>>(),
         [TokenRange::new(0, 8), TokenRange::new(0, 3)],
         "the groups inside the view, as its own ranges"
     );
@@ -354,7 +352,7 @@ fn an_integer_and_a_dot_stay_two_tokens() {
         }
         let bytes = b.finish().unwrap();
         let t = Tokens::open(&bytes).unwrap();
-        let kinds: StdVec<SyntaxKind> =
+        let kinds: List<SyntaxKind> =
             t.words(t.all()).iter().map(|&word| parser::word_kind(word)).collect();
         assert_eq!(
             kinds,
@@ -366,7 +364,7 @@ fn an_integer_and_a_dot_stay_two_tokens() {
                 SyntaxKind::R_PAREN
             ]
         );
-        let mut shown = String::new();
+        let mut shown = Text::new();
         t.shown(t.all(), &mut shown).unwrap();
         assert_eq!(shown, wanted);
         assert!(!shown.contains("999."), "a float in {shown:?}");

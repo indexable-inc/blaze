@@ -46,7 +46,9 @@
 //! | `String::from(s)`, `s.to_string()`, `s.to_owned()`, `s.into()` of a `&str` | `owned(s)` |
 //! | `String`, `String::new()`, `String::with_capacity(n)` | `Text`, `Text::new()`, `Text::with_capacity(n)` |
 //! | `s.push_str(t)`, `s.push(c)`, `s.as_str()`, `&s[..]` | the same |
-//! | `write!(s, "a{}", x)` into a `String` | `s.str("a").show(&x)` (blaze-text `Writes`; a `Text` is a `Put`) |
+//! | `s.replace(from, to)` of a `&str` (a `String`) | `replace(s, from, to)` (a `Text`) |
+//! | `write!(s, "a{}", x)` into a `String` | `s.str("a"); x.show(&mut s)` (blaze-text `Writes` and `Show`; a `Text` is a `Put`), or `write!(s, ..)` as it was (a `Text` is a `fmt::Write`) |
+//! | a `String` handed to an API taking `&mut impl fmt::Write` | a `Text` (it is a `fmt::Write`) |
 //! | `.collect::<String>()` | `.collect::<Text>()` |
 //! | `vec![a, b]`, `vec![v; n]` | `list![a, b]`, `list![v; n]` |
 //! | `Vec<T>`, `Vec::new()`, `Vec::with_capacity(n)` | `List<T>`, `List::new()`, `List::with_capacity(n)` |
@@ -623,6 +625,21 @@ pub fn owned(text: &str) -> Text {
     owned
 }
 
+/// `text` with every match of `from` replaced by `to`, in a [`Text`] (`text.replace(from, to)`
+/// of a `&str`, by the same rule: matches left to right, none overlapping, and an empty `from`
+/// matching at each character boundary).
+pub fn replace(text: &str, from: &str, to: &str) -> Text {
+    let mut out = Text::with_capacity(text.len());
+    let mut kept = 0;
+    for (at, found) in text.match_indices(from) {
+        out.push_str(&text[kept..at]);
+        out.push_str(to);
+        kept = at + found.len();
+    }
+    out.push_str(&text[kept..]);
+    out
+}
+
 /// `text!`'s build: every part, in order, into one [`Text`].
 #[doc(hidden)]
 pub fn text_of(parts: &[Part<'_>]) -> Text {
@@ -685,6 +702,15 @@ impl Put for Text {
 impl Show for Text {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.put_str(self.as_str());
+    }
+}
+
+/// A `Text` is where an API that writes into `&mut impl fmt::Write` (as `String` was) writes;
+/// growth panics as a `Text`'s does, so a write never fails.
+impl fmt::Write for Text {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.push_str(text);
+        Ok(())
     }
 }
 
@@ -1231,6 +1257,16 @@ mod tests {
         grown.push('c');
         assert_eq!(grown.as_str(), "abc");
         assert_eq!("xyz".chars().collect::<Text>(), "xyz");
+    }
+
+    /// `replace` gives what `str::replace` gives (std as the oracle), the empty pattern too; the
+    /// control is a pattern that is not there, which leaves the text as it was.
+    #[test]
+    fn replace_gives_what_str_replace_gave() {
+        for (text, from, to) in [("a-b-c", "-", "+"), ("aaa", "aa", "b"), ("héé", "é", "e"), ("ab", "", "|"), ("", "x", "y")] {
+            assert_eq!(super::replace(text, from, to), text.replace(from, to).as_str(), "{text:?} {from:?} {to:?}");
+        }
+        assert_eq!(super::replace("abc", "z", "y"), "abc");
     }
 
     #[test]

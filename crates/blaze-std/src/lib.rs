@@ -907,7 +907,7 @@ pub mod test {
     #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::caught::{At, Caught, catch, expect_panic};
     #[cfg(any(test, feature = "testing"))]
-    pub use crate::test_kit::{Disp, Entry, IntoIter, LINE, List, Map, Pairs, Set, Text, collect, owned};
+    pub use crate::test_kit::{Disp, Entry, IntoIter, LINE, List, Map, Pairs, Set, Text, collect, owned, replace};
     #[cfg(any(test, feature = "testing"))]
     pub use crate::{
         __bstd_test_fixture as fixture, __bstd_test_fixture_bytes as fixture_bytes, __bstd_test_list as list,

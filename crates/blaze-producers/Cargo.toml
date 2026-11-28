@@ -27,6 +27,9 @@ blaze-toml.workspace = true
 [dev-dependencies]
 # `testing::heap()`: a test's root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
+# `bstd::test::{say, text, replace, Disp}`: the tests' lines and texts, in place of Rust std's
+# `println!`, `format!` and `str::replace`.
+blaze-std = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
