@@ -352,10 +352,16 @@ impl Rig for FileRig {
         None
     }
 
-    fn finish(mut self, cx: &Cx) {
-        if let Some(block) = self.block.take() {
-            // A failed close leaves only a scratch file; the run's verdict is the programme's.
-            let _closed = block.into_device().close(cx);
+    fn finish(self, cx: &Cx) {
+        // Destructured, so the device is seen moved out of the rig and closed (a `take()` through
+        // `&mut self` leaves the linear field's end unseen).
+        let FileRig { block, .. } = self;
+        match block {
+            Some(block) => {
+                // A failed close leaves only a scratch file; the run's verdict is the programme's.
+                let _closed = block.into_device().close(cx);
+            }
+            None => {}
         }
     }
 }
