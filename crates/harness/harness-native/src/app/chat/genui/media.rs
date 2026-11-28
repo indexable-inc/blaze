@@ -41,7 +41,7 @@ pub(super) fn glyph(name: &str) -> Option<Drawn> {
 
 thread_local! {
     /// Each photo's size by path, with the file's change time and length it was read at.
-    static SIZES: std::cell::RefCell<std::collections::HashMap<String, (Option<std::time::SystemTime>, u64, Result<(u32, u32), String>)>> = Default::default();
+    static SIZES: core::cell::RefCell<std::collections::HashMap<String, (Option<std::time::SystemTime>, u64, Result<(u32, u32), String>)>> = Default::default();
 }
 
 /// The size of the photo at `src` (pixels), read once for each version of the file; an error names the file and why
