@@ -235,7 +235,7 @@ pub use csr::Csr;
 pub use deque::VecDeque;
 pub use disjoint_ranges::DisjointRanges;
 pub use error::AllocFailure;
-pub use fixed::{FixedString, FixedVec, Full, Inline, Overflow};
+pub use fixed::{FixedString, FixedVec, Full, Inline, Overflow, TextHead};
 pub use heap4::{Heap4, Heap4Plant};
 pub use make::{CloneIn, DefaultIn, FromIn, FromStrIn, IntoIn, LocalShare, ParseIn, Share};
 pub use os_str::{EnvView, HostPath, NotRooted, NotUtf8, OsStr, RootedPath};

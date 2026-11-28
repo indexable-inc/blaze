@@ -148,25 +148,150 @@ pub enum NamesError {
 }
 
 /// What [`Names::differences_from`] found when the list and the world disagree: how many facts
-/// differ, and the first said whole (its crate's name and row, the fact, both values; rule 19:
-/// a refusal names the first offender, not only a count).
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// differ, and the first as typed data (its crate's row and name, the fact, both values; rule
+/// 19: a refusal names the first offender, not only a count). Small and plain `Send` data: it
+/// rides in [`NamesError`] and [`WorldWhy`], so in every `Result<_, CliError>` (main.rs's size
+/// assert); it held a 768-byte text until 2026-11-28.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ListDiffers {
     pub(crate) differences: usize,
-    pub(crate) first: blaze_own::FixedString<FIRST_DIFFER>,
+    pub(crate) first: FirstDiffer,
 }
 
-/// The bytes the first differing fact is said in: a crate's name, a fact and two values (a path
-/// or a digest each) fit; a longer one is shown cut, and says so ([`ListDiffers`]'s `Display`).
-const FIRST_DIFFER: usize = 768;
+/// The first fact the list answers otherwise than the world ([`ListDiffers`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct FirstDiffer {
+    /// The world's crate the fact is of; `None` for a fact of the whole list.
+    pub(crate) krate: Option<CrateAt>,
+    pub(crate) fact: ListedFact,
+    pub(crate) list: FactValue,
+    pub(crate) world: FactValue,
+}
+
+/// A crate by its row in the world and its name's head ([`FirstDiffer::krate`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CrateAt {
+    pub(crate) row: usize,
+    pub(crate) name: TextHead,
+}
+
+/// A name or a path in a [`FirstDiffer`], by its first 14 bytes (16 in all): the refusal owns
+/// no text, whose owner (the world or the list) is gone by the time it is printed; a crate
+/// name of 14 bytes or fewer is kept whole.
+pub(crate) type TextHead = blaze_own::TextHead<14>;
+
+/// Which fact differs ([`FirstDiffer::fact`]): one of blaze-world's (`each_difference`), or one
+/// of the planners' facts this crate compares itself ([`Names::differences_from`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ListedFact {
+    List(blaze_world::crate_list::Fact),
+    ScopeRow,
+    Label,
+    ScriptPart,
+    ScriptRoot,
+    ScriptModule,
+    Public,
+    ScriptRuns,
+    ScriptRun,
+    MacroSubjects,
+}
+
+impl core::fmt::Display for ListedFact {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let words = match self {
+            ListedFact::List(fact) => return write!(f, "{fact}"),
+            ListedFact::ScopeRow => "the row of its scope subject",
+            ListedFact::Label => "its label (name, macro side)",
+            ListedFact::ScriptPart => "its build script's part name",
+            ListedFact::ScriptRoot => "its build script's root",
+            ListedFact::ScriptModule => "its build script's module (subject, placement)",
+            ListedFact::Public => "its public word",
+            ListedFact::ScriptRuns => "the script runs (subject, unit, side)",
+            ListedFact::ScriptRun => "a script run's row (unit, side, name, version, producers)",
+            ListedFact::MacroSubjects => "the proc-macro subjects",
+        };
+        f.write_str(words)
+    }
+}
+
+/// One side's value of a differing fact ([`FirstDiffer`]), in a small form: a digest or a key by
+/// its first 8 bytes (all the refusal ever showed of one), a text by its head.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FactValue {
+    Text(TextHead),
+    Flag(bool),
+    /// A row or crate index.
+    At(usize),
+    /// A count of entries.
+    Count(usize),
+    /// A crate key, a pack name, a digest or a subject: its first 8 bytes.
+    Id([u8; 8]),
+    /// A build script's part name: its kind byte and its subject's first 8 bytes.
+    Part { kind: u8, subject: [u8; 8] },
+    /// A build script's module: its subject's first 8 bytes and its placement.
+    Module { subject: [u8; 8], ran_as: crate::scripts::RanAs },
+    /// A crate's label: its name's head and whether it is of the macro side.
+    Label { name: TextHead, macro_side: bool },
+    /// A row is there, another than the other side's.
+    Other,
+    /// The side holds no value (no row, no entry, no tree).
+    None,
+}
+
+/// The first 8 bytes of `id`.
+fn head8(id: &[u8]) -> [u8; 8] {
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&id[..8]);
+    head
+}
+
+impl FactValue {
+    fn of_shown(shown: blaze_world::crate_list::Shown<'_>) -> FactValue {
+        use blaze_world::crate_list::Shown;
+        match shown {
+            Shown::Text(text) => FactValue::Text(TextHead::of(text)),
+            Shown::Flag(flag) => FactValue::Flag(flag),
+            Shown::At(at) => FactValue::At(at),
+            Shown::Count(count) => FactValue::Count(count),
+            Shown::Id(id) => FactValue::Id(head8(&id)),
+            Shown::None => FactValue::None,
+        }
+    }
+
+    fn of_part(name: Option<[u8; 33]>) -> FactValue {
+        name.map_or(FactValue::None, |name| FactValue::Part { kind: name[0], subject: head8(&name[1..]) })
+    }
+
+    fn of_module(module: Option<(ContentId, crate::scripts::RanAs)>) -> FactValue {
+        module.map_or(FactValue::None, |(subject, ran_as)| FactValue::Module { subject: head8(&subject.0), ran_as })
+    }
+}
+
+impl core::fmt::Display for FactValue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            FactValue::Text(text) => write!(f, "`{text}`"),
+            FactValue::Flag(flag) => write!(f, "{flag}"),
+            FactValue::At(at) => write!(f, "{at}"),
+            FactValue::Count(count) => write!(f, "{count} entries"),
+            FactValue::Id(id) => write!(f, "{}", blaze_hex::Hex(id)),
+            FactValue::Part { kind, subject } => write!(f, "part kind {kind}, subject {}", blaze_hex::Hex(subject)),
+            FactValue::Module { subject, ran_as } => write!(f, "module {} placed {ran_as:?}", blaze_hex::Hex(subject)),
+            FactValue::Label { name, macro_side } => write!(f, "`{name}` (macro side {macro_side})"),
+            FactValue::Other => f.write_str("another row"),
+            FactValue::None => f.write_str("none"),
+        }
+    }
+}
 
 impl core::fmt::Display for ListDiffers {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} fact(s) differ; the first: {}", self.differences, self.first.as_str())?;
-        if self.first.is_refused() {
-            write!(f, " (cut at {FIRST_DIFFER} bytes of {})", self.first.needed())?;
+        let first = &self.first;
+        write!(f, "{} fact(s) differ; the first: ", self.differences)?;
+        if let Some(krate) = &first.krate {
+            write!(f, "crate `{}` (row {}): ", krate.name, krate.row)?;
         }
-        Ok(())
+        write!(f, "{}: the list {}, the world {}", first.fact, first.list, first.world)
     }
 }
 
@@ -216,42 +341,25 @@ thread_local! {
 /// The differences [`Names::differences_from`] counts, the first said ([`ListDiffers`]).
 struct Tally {
     differences: usize,
-    first: blaze_own::FixedString<FIRST_DIFFER>,
+    first: Option<FirstDiffer>,
 }
 
 impl Tally {
     fn new() -> Tally {
-        Tally { differences: 0, first: blaze_own::FixedString::new() }
+        Tally { differences: 0, first: None }
     }
 
     /// One fact differs: of `krate` (its row and name; `None` for a fact of the whole list).
-    fn note(&mut self, krate: Option<(usize, &str)>, fact: &str, list: core::fmt::Arguments<'_>, world: core::fmt::Arguments<'_>) {
-        if self.differences == 0 {
-            use core::fmt::Write as _;
-            // A write that does not fit is kept as a refusal in `first` (sticky) and said where
-            // it is shown, never dropped.
-            let _said = match krate {
-                Some((at, name)) => write!(self.first, "crate `{name}` (row {at}): {fact}: the list {list}, the world {world}"),
-                None => write!(self.first, "{fact}: the list {list}, the world {world}"),
-            };
+    fn note(&mut self, krate: Option<(usize, &str)>, fact: ListedFact, list: FactValue, world: FactValue) {
+        if self.first.is_none() {
+            let krate = krate.map(|(row, name)| CrateAt { row, name: TextHead::of(name) });
+            self.first = Some(FirstDiffer { krate, fact, list, world });
         }
         self.differences += 1;
     }
 
     fn differs(self) -> Option<ListDiffers> {
-        (self.differences > 0).then_some(ListDiffers { differences: self.differences, first: self.first })
-    }
-}
-
-/// A part's name (33 bytes: kind, then subject) in hex, or `none`, for [`Tally::note`].
-struct PartName(Option<[u8; 33]>);
-
-impl core::fmt::Display for PartName {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match &self.0 {
-            Some(name) => write!(f, "{}", blaze_hex::Hex(name)),
-            None => f.write_str("none"),
-        }
+        self.first.map(|first| ListDiffers { differences: self.differences, first })
     }
 }
 
@@ -1726,7 +1834,7 @@ impl Names<'_> {
         let packs = if made.has_open_packs() { blaze_world::crate_list::Packs::Compared } else { blaze_world::crate_list::Packs::Skipped };
         blaze_world::crate_list::each_difference(world, &self.list, packs, &mut |differs| {
             let krate = differs.at.map(|at| (at, world.crates[at].input.name));
-            tally.note(krate, differs.fact, format_args!("{}", differs.list), format_args!("{}", differs.world));
+            tally.note(krate, ListedFact::List(differs.fact), FactValue::of_shown(differs.list), FactValue::of_shown(differs.world));
         });
         for (at, krate) in world.crates.iter().enumerate() {
             if at >= self.list.len() {
@@ -1736,31 +1844,33 @@ impl Names<'_> {
             let subject = blaze_drive::key::crate_scope_name(&krate.input.key).subject;
             let listed_at = self.crate_at(subject);
             if listed_at != Some(at) {
-                tally.note(here, "the row of its scope subject", format_args!("{listed_at:?}"), format_args!("{at}"));
+                tally.note(here, ListedFact::ScopeRow, listed_at.map_or(FactValue::None, FactValue::At), FactValue::At(at));
             }
             let label = (krate.input.name, krate.side == blaze_world::Side::Macro);
             if self.crate_label(at) != label {
-                tally.note(here, "its label (name, macro side)", format_args!("{:?}", self.crate_label(at)), format_args!("{label:?}"));
+                let shown = |(name, macro_side): (&str, bool)| FactValue::Label { name: TextHead::of(name), macro_side };
+                tally.note(here, ListedFact::Label, shown(self.crate_label(at)), shown(label));
             }
             if self.script_name_of(at) != made.script_name_of(at) {
-                tally.note(here, "its build script's part name", format_args!("{}", PartName(self.script_name_of(at))), format_args!("{}", PartName(made.script_name_of(at))));
+                tally.note(here, ListedFact::ScriptPart, FactValue::of_part(self.script_name_of(at)), FactValue::of_part(made.script_name_of(at)));
             }
             if self.script_root(at) != made.script_root(at) {
-                tally.note(here, "its build script's root", format_args!("{:?}", self.script_root(at)), format_args!("{:?}", made.script_root(at)));
+                let shown = |root: Option<&str>| root.map_or(FactValue::None, |root| FactValue::Text(TextHead::of(root)));
+                tally.note(here, ListedFact::ScriptRoot, shown(self.script_root(at)), shown(made.script_root(at)));
             }
             let module = made.script_module_of(at).map(|module| (module.subject, module.ran_as));
             let listed_module = self.script_module_of(at).map(|module| (module.subject, module.ran_as));
             if listed_module != module {
-                tally.note(here, "its build script's module (subject, placement)", format_args!("{listed_module:?}"), format_args!("{module:?}"));
+                tally.note(here, ListedFact::ScriptModule, FactValue::of_module(listed_module), FactValue::of_module(module));
             }
             if self.list.public(at) != made.crate_public[at] {
-                tally.note(here, "its public word", format_args!("{}", self.list.public(at)), format_args!("{}", made.crate_public[at]));
+                tally.note(here, ListedFact::Public, FactValue::Flag(self.list.public(at)), FactValue::Flag(made.crate_public[at]));
             }
         }
         let runs = made.script_runs(made.heap);
         let listed_runs = self.script_runs(made.heap);
         if listed_runs.as_slice() != runs.as_slice() {
-            tally.note(None, "the script runs (subject, unit, side)", format_args!("{} runs", listed_runs.len()), format_args!("{} runs", runs.len()));
+            tally.note(None, ListedFact::ScriptRuns, FactValue::Count(listed_runs.len()), FactValue::Count(runs.len()));
         }
         let mut each = |run: blaze_world::crate_list::Run<'_>| {
             let listed = self.script_run(ContentId(run.subject));
@@ -1768,15 +1878,14 @@ impl Names<'_> {
                 listed.unit == run.unit && listed.side == run.side && listed.name == run.name && listed.version == run.version && listed.producers().eq(run.producers.iter().copied())
             });
             if !same {
-                let subject = ContentId(run.subject);
-                tally.note(None, "a script run's row (unit, side, name, version, producers)", format_args!("{}", listed.map_or("none", |_| "another row")), format_args!("the run {subject:?} of `{}` {}", run.name, run.version));
+                tally.note(None, ListedFact::ScriptRun, listed.map_or(FactValue::None, |_| FactValue::Other), FactValue::Id(head8(&run.subject)));
             }
         };
         blaze_world::crate_list::ListFacts::runs(made, &mut each);
         let mut macros: blaze_own::Vec<[u8; 32], Alloc<'static>> = blaze_own::Vec::new_in(made.heap);
         blaze_world::crate_list::ListFacts::macros(made, &mut |subject| macros.push(subject));
         if !self.list.macros().eq(macros.iter().copied()) {
-            tally.note(None, "the proc-macro subjects", format_args!("{} subjects", self.list.macros().count()), format_args!("{} subjects", macros.len()));
+            tally.note(None, ListedFact::MacroSubjects, FactValue::Count(self.list.macros().count()), FactValue::Count(macros.len()));
         }
         tally.differs()
     }

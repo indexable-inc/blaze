@@ -413,9 +413,10 @@ fn a_list_that_differs_from_its_world_is_refused_when_the_world_is_made() {
             assert!(differs.differences > 0, "the refusal counts the facts that differ");
             // The first differing fact is named: the flipped `PUBLIC` flag of the first member
             // row, by its crate and both values (rule 19).
-            let said = differs.first.as_str();
-            assert!(said.starts_with("crate `"), "the first difference names its crate: {said}");
-            assert!(said.contains("the list ") && said.contains("the world "), "the first difference gives both values: {said}");
+            let said = std::format!("{differs}");
+            assert!(differs.first.krate.is_some(), "the first difference names its crate: {said}");
+            assert!(differs.first.list != differs.first.world, "the first difference gives both values: {said}");
+            assert!(said.contains("the first: crate `") && said.contains("the list ") && said.contains("the world "), "the first difference is said with its crate and both values: {said}");
         }
         Err(other) => panic!("CONTROL: a list differing from its world: expected the typed refusal `ListDiffers`, got {other:?}"),
         Ok(_) => panic!("CONTROL: a list differing from its world was planned from and its world made without a refusal"),
@@ -482,8 +483,10 @@ fn a_build_dependency_edit_under_a_standing_graph_is_served_not_refused() {
     SUBJECT_PLANT.with(|cell| cell.set(SubjectPlant::Built));
     match planted {
         Err(CliError::EngineCheck(engine_check::EngineCheckError::NamesWorld(WorldRefused { why: WorldWhy::ListDiffers(differs), .. }))) => {
-            let said = differs.first.as_str();
-            assert!(said.contains("crate `pkg`") && said.contains("module"), "the refusal names the crate whose build-script module moved: {said}");
+            let said = std::format!("{differs}");
+            let krate = differs.first.krate.map(|krate| krate.name);
+            assert!(krate.is_some_and(|name| name.kept() == "pkg" && !name.is_cut()), "the refusal names the crate whose build-script module moved: {said}");
+            assert_eq!(differs.first.fact, crate::names::ListedFact::ScriptModule, "the fact that moved is the build script's module: {said}");
         }
         Err(other) => panic!("CONTROL: the old subject under a dependency edit: expected `ListDiffers`, got {other}"),
         Ok(_) => panic!("CONTROL: the old subject under a dependency edit was served: the test does not reach the fact"),
