@@ -340,7 +340,13 @@ impl Rig for FileRig {
         }
         let name = Path::new(DEVICE).map_err(|e| harness("a plain path", e))?;
         let device = OverFile::open(cx, &self.dir, &name).map_err(|e| harness("the device's reopening", e))?;
-        self.block = Some(Block::new(device, self.plant));
+        // `replace`, not `self.block = ..`: an assignment behind `&mut self` drops the old value
+        // where the linearity check cannot follow it. The old value is the `None` `take` left; a
+        // device found there is closed and the rig's own error.
+        if let Some(stale) = self.block.replace(Block::new(device, self.plant)) {
+            stale.into_device().close_unsynced();
+            return Err(Broken::Harness("the rig held a second device at its reopening".to_owned()));
+        }
         Ok(())
     }
 

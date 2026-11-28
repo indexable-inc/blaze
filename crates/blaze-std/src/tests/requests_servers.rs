@@ -205,7 +205,7 @@ fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Resul
     let conn = match listener.accept(cx) {
         Ok(conn) => conn,
         Err(error) => {
-            let _ = exchange.finish(cx, &mut into);
+            super::requests::finish_unread(cx, exchange, &mut into);
             return Err(format!("harness: accept: {error}"));
         }
     };
@@ -216,17 +216,22 @@ fn exchange(plan: &Plan, cx: &Cx, http: &Http, listener: &mut Listener) -> Resul
         Server::Stalls => Ok(()),
         _ => open.take().map_or(Ok(()), |conn| conn.finish(cx)),
     };
-    let finished = exchange.finish(cx, &mut into);
+    // The answer taken out of `finished` before any early exit: a `Redirected` hop is a linear
+    // `Exchange` that `served?` or the finish's `?` would drop live. `None`: a redirect was
+    // followed, its next hop finished unread.
+    let answered = match exchange.finish(cx, &mut into) {
+        Ok(Finished::Answered(response)) => Some(Ok(response)),
+        Ok(Finished::Redirected(next)) => {
+            super::requests::finish_unread(cx, next, &mut into);
+            None
+        }
+        Err(error) => Some(Err(error)),
+    };
     let held = open.map_or(Ok(()), |conn| conn.finish(cx));
     served?;
     closed.and(held).map_err(|e| format!("harness: the server's finish: {e}"))?;
-    let answered = match finished {
-        Ok(Finished::Answered(response)) => Ok(response),
-        Ok(Finished::Redirected(next)) => {
-            let _ = next.finish(cx, &mut into);
-            return Err("a redirect was followed under NO_REDIRECTS".to_owned());
-        }
-        Err(error) => Err(error),
+    let Some(answered) = answered else {
+        return Err("a redirect was followed under NO_REDIRECTS".to_owned());
     };
     judge(plan, &answered, into.as_slice())
 }
