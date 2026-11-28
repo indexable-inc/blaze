@@ -40,6 +40,9 @@ pub mod sig;
 mod generic_call;
 /// Closure captures as places (RFC 2229 disjoint fields and `&*self`).
 mod capture_places;
+/// An inline `const { .. }` block: taken as a constant only when nothing in it can make a
+/// finding, else refused by what it holds (`Form::ConstBlockUnchecked`).
+mod const_block;
 /// Step 1 of an `.await` whose future is not its operand: `into_future` by its recorded head.
 mod await_call;
 #[cfg(test)]
@@ -340,8 +343,8 @@ pub trait Facts {
     /// Whether the caller checks each closure's BODY on its own (its captures as inputs of
     /// their modes). The lowering makes a closure expression the borrows and moves of its
     /// captures and does not descend into its body; while nothing checks that body, a body
-    /// holding a closure is refused (`Form::Closure`: not checked, never accepted), which is
-    /// what `false` says.
+    /// holding a closure is refused (`Form::Closure { why: ClosureRefused::BodiesUnchecked }`:
+    /// not checked, never accepted), which is what `false` says.
     fn closure_bodies_checked(&self) -> bool;
     /// The requirements closure `closure`'s own check put on the flow that makes it
     /// ([`Requirement`]: relations among the closure value's regions its body needs; closure.rs
@@ -639,10 +642,59 @@ pub enum ClosureSigWhy {
     CountsDiffer,
 }
 
+/// Which condition refused a closure expression ([`Form::Closure`]), so a run's notes say it
+/// themselves (each a different fix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClosureRefused {
+    /// The facts this lowering was given say no closure body is checked
+    /// ([`Facts::closure_bodies_checked`] `false`): a lowering of the owner alone (front2
+    /// borrows.rs `ReadBy`), whose caller checks no nested body. The fix is the caller's: it
+    /// lowers with facts that say its nested bodies are checked (borrows_nested.rs
+    /// `NestedFacts`) once it checks them.
+    BodiesUnchecked,
+    /// A closure's or async block's capture by reference (`by`: `Not` shared, `Mut` unique or
+    /// mutable; closure_value, the one condition both share) of a place the
+    /// lowering holds as a reference it made itself (`TyD`'s `wrap`: an enclosing closure's
+    /// by-reference capture of `*x` reached from a nested closure, capture_places.rs
+    /// `capture_source`): the borrow would be a reference to that reference, a type the
+    /// lowering does not hold.
+    CaptureOfLaidReference { by: Mutbl },
+    /// A closure inside an inline `const { .. }` block (const_block.rs), whose value the owner's
+    /// flow takes as a constant and never makes: one that captures, or whose own check put a
+    /// requirement on its maker, would have that requirement or capture go unchecked.
+    InConstBlock { captures: bool },
+}
+
+/// What an inline `const { .. }` block holds that the owner's flow does not check
+/// ([`Form::ConstBlockUnchecked`], const_block.rs): the flow takes the block's value as a
+/// constant and lowers nothing inside it, so only a block whose expressions can make no move or
+/// borrow finding is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConstHolds {
+    /// A binding: a `let` statement, a `let` expression or a `match` (their patterns bind).
+    Binding,
+    /// A use of a binding (`Expr::Local`).
+    Local,
+    /// A borrow or a read through one: `&`, `&raw`, an index, a deref, a field (it may read
+    /// through an autoderef) or a method call (its receiver autoref'd).
+    Borrow,
+    /// An assignment or compound assignment.
+    Write,
+    /// A loop, `break`, `continue`, `return` or `become`.
+    Control,
+    /// An `.await`, an async block, `asm!`, `_` or a missing expression.
+    Other,
+}
+
 /// A form the lowering does not take yet, or a fact it lacks: named, never guessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Form {
-    Closure,
+    /// A closure expression the lowering did not lay, `why` first (the class a run's notes are
+    /// counted by).
+    Closure { why: ClosureRefused },
+    /// An inline `const { .. }` block holding `holds` (const_block.rs): never taken as a
+    /// constant unchecked.
+    ConstBlockUnchecked { holds: ConstHolds },
     AsyncBlock,
     Await,
     Coroutine,
@@ -2939,66 +2991,38 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         // start in the closure's, how many, and its type.
         let mut rel: Vec<(Place, u32, u32, TyD), A> = Vec::new_in(self.alloc);
         let mut at = ci.start;
-        if matches!(self.expr(e)?, Expr::Closure { .. } | Expr::AsyncBlock { .. }) {
-            let mut fields: Vec<blaze_typeck::EnvField, A> = Vec::new_in(self.alloc);
-            for f in ck.env_fields_by::<blaze_typeck::Places>(e) {
-                fields.push(f);
-            }
-            for f in fields {
-                let (pl, lt) = self.capture_source(f, e)?;
-                let (src, st) = match f.how {
-                    blaze_typeck::CaptureKind::ByValue => (pl, lt),
-                    kind => {
-                        let (m, bk) = if kind == blaze_typeck::CaptureKind::ByRef { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::Mut) };
-                        if lt.wrap.is_some() {
-                            return self.refuse(Form::Closure, e);
-                        }
-                        let rt = TyD { ty: lt.ty, wrap: Some(m) };
-                        let t = self.temp(rt, e)?;
-                        if self.plant != Plant::NoCaptures {
-                            self.borrow(pl, lt, bk, t, e)?;
-                        }
-                        (self.place_of(t), rt)
+        // Only a closure or an async block is made here (`eval`'s two arms): its environment's
+        // fields, as the type check decided them (env_fields.rs, `Places`).
+        if !matches!(self.expr(e)?, Expr::Closure { .. } | Expr::AsyncBlock { .. }) {
+            return self.refuse(Form::Malformed, e);
+        }
+        let mut fields: Vec<blaze_typeck::EnvField, A> = Vec::new_in(self.alloc);
+        for f in ck.env_fields_by::<blaze_typeck::Places>(e) {
+            fields.push(f);
+        }
+        for f in fields {
+            let (pl, lt) = self.capture_source(f, e)?;
+            let (src, st) = match f.how {
+                blaze_typeck::CaptureKind::ByValue => (pl, lt),
+                kind => {
+                    let (m, bk) = if kind == blaze_typeck::CaptureKind::ByRef { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::Mut) };
+                    if lt.wrap.is_some() {
+                        return self.refuse(Form::Closure { why: ClosureRefused::CaptureOfLaidReference { by: m } }, e);
                     }
-                };
-                let n = self.npos_d(st, e)?;
-                if self.plant != Plant::NoCaptures {
-                    ops.push(self.operand(Val { at: At::Place(src), ty: st }, e)?);
-                    rel.push((src, at, n, st));
-                }
-                at += n;
-            }
-        } else {
-            let cap_exprs = ck.captures.column::<0>();
-            for (i, &ce) in cap_exprs.iter().enumerate() {
-                if ce != e {
-                    continue;
-                }
-                let p = ck.captures.column::<1>()[i];
-                // In an async block's body, a variable the block captures by reference is `*arg`.
-                let (pl, lt) = self.binding_place(p, e)?;
-                let (src, st) = match ck.captures.column::<2>()[i] {
-                    blaze_typeck::CaptureKind::ByValue => (pl, lt),
-                    kind => {
-                        let (m, bk) = if kind == blaze_typeck::CaptureKind::ByRef { (Mutbl::Not, BorrowKind::Shared) } else { (Mutbl::Mut, BorrowKind::Mut) };
-                        if lt.wrap.is_some() {
-                            return self.refuse(Form::Closure, e);
-                        }
-                        let rt = TyD { ty: lt.ty, wrap: Some(m) };
-                        let t = self.temp(rt, e)?;
-                        if self.plant != Plant::NoCaptures {
-                            self.borrow(pl, lt, bk, t, e)?;
-                        }
-                        (self.place_of(t), rt)
+                    let rt = TyD { ty: lt.ty, wrap: Some(m) };
+                    let t = self.temp(rt, e)?;
+                    if self.plant != Plant::NoCaptures {
+                        self.borrow(pl, lt, bk, t, e)?;
                     }
-                };
-                let n = self.npos_d(st, e)?;
-                if self.plant != Plant::NoCaptures {
-                    ops.push(self.operand(Val { at: At::Place(src), ty: st }, e)?);
-                    rel.push((src, at, n, st));
+                    (self.place_of(t), rt)
                 }
-                at += n;
+            };
+            let n = self.npos_d(st, e)?;
+            if self.plant != Plant::NoCaptures {
+                ops.push(self.operand(Val { at: At::Place(src), ty: st }, e)?);
+                rel.push((src, at, n, st));
             }
+            at += n;
         }
         // After the captures', the signature positions the owner binds (closure.rs
         // `sig_slots`): no operand fills them; the calls and the requirements relate them.
@@ -5978,7 +6002,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let body = self.body;
         match self.expr(e)? {
             Expr::Missing => return self.refuse(Form::Missing, e),
-            Expr::Lit(_) | Expr::OffsetOf { .. } | Expr::ConstBlock { .. } => self.vals.push(Val { at: At::Const, ty }),
+            Expr::Lit(_) | Expr::OffsetOf { .. } => self.vals.push(Val { at: At::Const, ty }),
+            // A constant whose contents no flow lowers: taken only when nothing in it can make
+            // a move or borrow finding (const_block.rs), else refused by what it holds. The
+            // witness lowering (`R::RELATES` false: which locals a future stores across a
+            // suspension) reads none of it: a const block holds no local of the owner's.
+            Expr::ConstBlock { .. } => {
+                if R::RELATES {
+                    self.const_block_checked(e)?;
+                }
+                self.vals.push(Val { at: At::Const, ty });
+            }
             Expr::Local(p) => {
                 let (pl, lt) = self.binding_place(p, e)?;
                 self.push_place(pl, lt);
@@ -6429,7 +6463,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Expr::Closure { is_async: true, .. } => return self.refuse(Form::AsyncClosure, e),
             Expr::Closure { .. } => {
                 if !self.facts.closure_bodies_checked() {
-                    return self.refuse(Form::Closure, e);
+                    return self.refuse(Form::Closure { why: ClosureRefused::BodiesUnchecked }, e);
                 }
                 self.closure_value(e)?;
             }

@@ -1066,7 +1066,7 @@ fn a_shared_capture_is_a_live_borrow() {
     let st1 = b.semi(cl);
     let root = b.block(&[st1], None);
     let got = findings_with(&fx, &b, f, root, &Plain, Plant::None);
-    assert!(matches!(got, Err(Refusal { form: Form::Closure, .. })), "{got:?}");
+    assert!(matches!(got, Err(Refusal { form: Form::Closure { why: crate::ClosureRefused::BodiesUnchecked }, .. })), "{got:?}");
 }
 
 /// A capture by mutable borrow ("Capture modes": the body's `&mut s` needs it) made after
@@ -1171,6 +1171,71 @@ fn a_closure_call_is_a_use_of_the_closure() {
     let (got, flow) = findings_and_flow(&fx, &b, f, root, &facts, Plant::None);
     std::println!("a_closure_call_is_a_use_of_the_closure: {got:?}");
     assert!(got.as_ref().is_ok_and(|g| g.iter().any(|l| l.starts_with("borrow Invalidated"))), "{got:?}; the flow:\n{flow}");
+}
+
+// ---------------------------------------------------------------- inline const blocks
+
+/// An inline `const { .. }` block is a constant of the owner's flow and nothing inside it is
+/// lowered (const_block.rs), so it is taken only when nothing in it can make a finding. `fn f(s:
+/// S) { let a = const { 1 }; let k = const { || 1 }; }`: both taken (the closure captures
+/// nothing and required nothing of its maker; its body is the caller's, `Wide` says checked).
+/// CONTROLS (rule 23): the same closure under `Plain` (no closure body checked) is refused
+/// `Closure { why: BodiesUnchecked }` at the closure (before const_block.rs it was taken
+/// unchecked: the const block hid it); `const { let x = 1; x }` is refused
+/// `ConstBlockUnchecked { holds: Binding }` and `const { &1 }` `.. { holds: Borrow }` (each was
+/// taken as a constant, its contents never lowered). Removing the `self.const_block_checked(e)?`
+/// line in lib.rs `eval` turns all three controls into `Ok`.
+/// Prints: `inline_const_blocks: ..`.
+#[test]
+fn inline_const_blocks_are_taken_only_when_nothing_inside_can_be_a_finding() {
+    let (fx, f, facts) = closure_world();
+    // `let a = const { 1 }; let k = const { || 1 };`
+    let mut b = Bb::new();
+    let _s = b.param("s");
+    let one = b.int(None);
+    let k1 = b.e_const_block(&[], Some(one));
+    let pa = b.bind("a");
+    let st1 = b.let_(pa, None, k1);
+    let one2 = b.int(None);
+    let cl = b.closure(&[], one2);
+    let k2 = b.e_const_block(&[], Some(cl));
+    let pk = b.bind("k");
+    let st2 = b.let_(pk, None, k2);
+    let root = b.block(&[st1, st2], None);
+    let (got, flow) = findings_and_flow(&fx, &b, f, root, &facts, Plant::None);
+    std::println!("inline_const_blocks, temporaries and a capture-free closure: {got:?}");
+    assert_eq!(got, Ok(vec![]), "the flow:\n{flow}");
+    let plain = findings_with(&fx, &b, f, root, &Plain, Plant::None);
+    std::println!("inline_const_blocks, the closure under Plain: {plain:?}");
+    assert!(matches!(plain, Err(Refusal { form: Form::Closure { why: crate::ClosureRefused::BodiesUnchecked }, .. })), "{plain:?}");
+
+    // `let a = const { let x = 1; x };`
+    let mut b = Bb::new();
+    let _s = b.param("s");
+    let px = b.bind("x");
+    let one = b.int(None);
+    let sx = b.let_(px, None, one);
+    let lx = b.local(px);
+    let k = b.e_const_block(&[sx], Some(lx));
+    let pa = b.bind("a");
+    let st = b.let_(pa, None, k);
+    let root = b.block(&[st], None);
+    let (got, _) = findings_and_flow(&fx, &b, f, root, &facts, Plant::None);
+    std::println!("inline_const_blocks, a binding: {got:?}");
+    assert!(matches!(got, Err(Refusal { form: Form::ConstBlockUnchecked { holds: crate::ConstHolds::Binding }, .. })), "{got:?}");
+
+    // `let a = const { &1 };`
+    let mut b = Bb::new();
+    let _s = b.param("s");
+    let one = b.int(None);
+    let r = b.borrow(Mutbl::Not, one);
+    let k = b.e_const_block(&[], Some(r));
+    let pa = b.bind("a");
+    let st = b.let_(pa, None, k);
+    let root = b.block(&[st], None);
+    let (got, _) = findings_and_flow(&fx, &b, f, root, &facts, Plant::None);
+    std::println!("inline_const_blocks, a borrow: {got:?}");
+    assert!(matches!(got, Err(Refusal { form: Form::ConstBlockUnchecked { holds: crate::ConstHolds::Borrow }, .. })), "{got:?}");
 }
 
 // ---------------------------------------------------------------- struct update expressions
