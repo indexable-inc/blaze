@@ -767,7 +767,8 @@ fn a_bundle_is_pulled_whole_and_checked_once() {
     let digests: Vec<SegmentId, Alloc<'_>> = segs.iter().map(|it| segment::read(it, alloc, &pusher).expect("a segment").segment.digest()).collect_in(alloc);
     let key_list = w.key_list(Namespace::PUBLIC, alloc);
     let segments = slices(&segs, alloc);
-    let bundles = vec_in![alloc; BundleOut { id, segments: digests }];
+    // A copy pushed: `id` itself names the bundle in both pulls below.
+    let bundles = vec_in![alloc; BundleOut { id: id.clone(), segments: digests }];
     pusher.reset();
     let mut machine = Push::new(plan(&w, Namespace::PUBLIC, &key_list, &segments, bundles, true, &pusher, alloc)).expect("a plan");
     drive(&mut machine, &mut Fake::new(&store, &Tape::seeded(1), Faults::default()), &mut |()| Ok(()), alloc).expect("pushed");
