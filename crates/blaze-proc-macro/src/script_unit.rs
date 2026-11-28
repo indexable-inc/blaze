@@ -1106,7 +1106,6 @@ pub fn outputs_by_served<'a>(
 #[cfg(test)]
 mod tests {
     use blaze_build_script::{Given, Outputs, env::PackageFacts, instr::OutputLimits};
-    use blaze_own::Alloc;
     use blaze_unit_graph::UnitId;
 
     use super::{dep_metadata, order_after};
@@ -1117,7 +1116,7 @@ mod tests {
     /// (so its key). The control: without the dependency's metadata neither variable is there.
     #[test]
     fn a_links_dependencys_metadata_reaches_its_dependents_script() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let printed = b"cargo:include=/workspace/include\ncargo::metadata=conf=fips\ncargo:rustc-cfg=x\n";
         let sys = Outputs::read(printed, "/target/debug/build/sys-0123456789abcdef/out", OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
         let deps: Vec<_> = dep_metadata("aws-lc", &sys).collect();

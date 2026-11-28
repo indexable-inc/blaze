@@ -713,6 +713,9 @@ pub enum SpawnRefusal {
     NotFoundUnasked { program: String, args: Vec<String> },
     /// The host has no pinned base tool set to look a spawned program up in.
     NoToolSet(crate::spawn_route::NoToolSet),
+    /// The memory frame one spawn's answer is made in could not be had (`blaze_mem::Frame::new`):
+    /// the program and the frame's error.
+    NoFrame { program: String, why: String },
 }
 
 /// How a spawn request is not the shim's encoding.
@@ -784,6 +787,7 @@ impl core::fmt::Display for SpawnRefusal {
                 args.join(" ")
             ),
             SpawnRefusal::NoToolSet(why) => write!(f, "{why}"),
+            SpawnRefusal::NoFrame { program, why } => write!(f, "spawned `{program}`: no memory frame for its answer: {why}"),
         }
     }
 }
@@ -1392,6 +1396,14 @@ impl ScriptSandbox {
         };
         let args_text: Vec<&str> = args.iter().map(String::as_str).collect();
         let owned = || args.to_vec();
+        // An answer's text (a version line, a rejection's stderr) is made in a frame of this
+        // spawn and copied into the reply before it ends.
+        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
+            Ok(frame) => frame,
+            Err(e) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NoFrame { program: program.clone(), why: format!("{e}") }))),
+        };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
         let name = program.rsplit('/').next().unwrap_or(program);
         let found = self.look_up(program)?;
         let routed = crate::spawn_route::route_with_stdin(
@@ -1410,9 +1422,9 @@ impl ScriptSandbox {
                 let probes = self.script.probes.as_ref().map(blaze_own::Share::share).expect("the arm's guard: the checker is on");
                 self.checked_probe(&probes, &args_text, &spawned, args)?
             }
-            crate::spawn_route::Route::Rustc => match probe_ask::classify(&args_text, Alloc::global()) {
+            crate::spawn_route::Route::Rustc => match probe_ask::classify(&args_text, alloc) {
                 Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
-                Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, Alloc::global()).as_bytes().to_vec(), Vec::new()),
+                Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
                 // `--print cfg` and the rest: the target's cfg rows are the toolchain record's,
                 // not handed to the script host yet; refused by name, never guessed.
                 Ok(Ask::Print { .. }) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() }))),
@@ -1441,7 +1453,7 @@ impl ScriptSandbox {
                     let answered = probe_ask::answer(&compile, &self.script.host, bytes, &Table { rows: &self.script.table });
                     match answered.verdict {
                         Verdict::Accepted(_) => (0, Vec::new(), Vec::new()),
-                        Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, Alloc::global()).as_bytes().to_vec()),
+                        Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, alloc).as_bytes().to_vec()),
                         Verdict::Unanswered(_) => {
                             let snippet = String::from_utf8_lossy(bytes).into_owned();
                             let (key, target) = (answered.key, answered.target.to_owned());
@@ -1450,7 +1462,7 @@ impl ScriptSandbox {
                     }
                 }
             },
-            crate::spawn_route::Route::CargoVersion => (0, probe::cargo_version(Alloc::global()).as_bytes().to_vec(), Vec::new()),
+            crate::spawn_route::Route::CargoVersion => (0, probe::cargo_version(alloc).as_bytes().to_vec(), Vec::new()),
             crate::spawn_route::Route::Git => {
                 let Some(owned_words) = git_words(name, &args_text) else {
                     // A shell's `-c "git ..."` with quoting, a format or a glob (`log -1
@@ -1465,8 +1477,6 @@ impl ScriptSandbox {
                     Some(cwd) => self.script.root.seen().in_tree(cwd).map(str::to_owned),
                 };
                 let script = Arc::clone(&self.script);
-                let scratch = blaze_own::Erased::new(words.allocator());
-                let alloc = scratch.handle();
                 let answered = folder.as_deref().ok_or(git::Refused::NoRepository).and_then(|folder| {
                     if folder.contains('\n') || words.iter().any(|word| word.is_empty() || word.contains(char::is_whitespace)) {
                         return Err(git::Refused::CannotAnswerYet);

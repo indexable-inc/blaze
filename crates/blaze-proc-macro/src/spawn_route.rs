@@ -637,9 +637,16 @@ impl ScriptSandbox {
         if let Fact::CcProbe { .. } = fact {
             return self.spawn_probe(program, args, spawned);
         }
-        let alloc = Alloc::global();
         let script = Arc::clone(&self.script);
         let refused = |why: String| SpawnRefusal::Fact { program: program.to_owned(), args: args.to_vec(), why };
+        // The fact's answer and subject live in a frame of this call: both are copied out
+        // (the record's subject, the delivered reply) before it ends.
+        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
+            Ok(frame) => frame,
+            Err(e) => return Err(self.refuse(Refusal::Spawn(refused(format!("no frame for the fact's answer: {e}"))))),
+        };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
         let Some(pins) = &script.spawn_setting.pins else {
             return Err(self.refuse(Refusal::Spawn(refused("the command gave no pins for derived facts".to_owned()))));
         };
@@ -785,9 +792,17 @@ impl ScriptSandbox {
     /// The spawn sent to the executor as a request record; its written files applied to
     /// `OUT_DIR`, its answer recorded as `spawn:<request key hex>`.
     pub(crate) fn spawn_executor(&mut self, program: &str, args: &[String], spawned: &Decoded) -> Result<(), Stop> {
-        let alloc = Alloc::global();
         let script = Arc::clone(&self.script);
         let setting = &script.spawn_setting;
+        // The request, its key and the executor's answer live in a frame of this call: what
+        // outlives it (the recorded subjects and digests, the files written to `OUT_DIR`) is
+        // copied out before it ends.
+        let frame = match blaze_mem::Frame::new(blaze_mem::Tag::Other) {
+            Ok(frame) => frame,
+            Err(e) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::Executor(format!("`{program}`: no frame for the spawn's request: {e}"))))),
+        };
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
         let no_sandbox = |why: NoSandbox| Refusal::Spawn(SpawnRefusal::NoSandbox { program: program.to_owned(), args: args.to_vec(), why });
         let Some(executor) = script.spawner.as_ref() else {
             return Err(self.refuse(no_sandbox(setting.no_sandbox())));

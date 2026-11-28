@@ -453,7 +453,8 @@ impl ScriptRuntime {
     }
 
     /// The record's base key of `script` run by `loaded` with `env`.
-    pub fn base(&self, loaded: &LoadedScript, script: &Script, env: &Env<'_>) -> ContentId {
+    /// `alloc` holds the key's scratch encoding for the call.
+    pub fn base(&self, loaded: &LoadedScript, script: &Script, env: &Env<'_>, alloc: Alloc<'_>) -> ContentId {
         // This runner is the wasm one: a native script never reaches it (D65).
         let inputs = KeyInputs {
             module: loaded.sha256,
@@ -468,7 +469,7 @@ impl ScriptRuntime {
             limits: script.limits,
             runner: RunnerKey::Wasm,
         };
-        let mut scratch = blaze_own::Vec::new_in(Alloc::global());
+        let mut scratch = blaze_own::Vec::new_in(alloc);
         // Brief S1: the `links` dependencies' files the sandbox serves are not text of this
         // script; their content is in the key (`DepViews::key`: the base itself with none).
         script.deps.key(key::base(&inputs, &mut scratch))
@@ -477,7 +478,7 @@ impl ScriptRuntime {
     /// `script` run by `loaded`: its outputs and reads. `env` is the environment `script.env`
     /// was made from. Nothing is looked up or kept (the `Script` task's record is the cache).
     pub fn run<'a>(&self, loaded: &LoadedScript, script: Arc<Script>, env: &Env<'_>, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
-        let base = self.base(loaded, &script, env);
+        let base = self.base(loaded, &script, env, alloc);
         self.fresh(loaded, script, base, alloc)
     }
 

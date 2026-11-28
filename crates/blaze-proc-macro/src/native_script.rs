@@ -234,14 +234,15 @@ fn shown_folders<'e>(env: &'e Env<'_>, program: &str) -> Result<(&'e str, &'e st
 #[cfg(test)]
 mod d96_tests {
     use blaze_build_script::Env;
-    use blaze_own::{AString, AVec, Alloc};
+    use blaze_own::{AString, AVec};
 
     use super::{NativeScriptError, shown_folders};
 
     fn env(pairs: &[(&str, &str)]) -> Env<'static> {
-        let mut vars = AVec::new_in(Alloc::global());
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut vars = AVec::new_in(alloc);
         for (n, v) in pairs {
-            vars.push((AString::from_str_in(n, Alloc::global()), AString::from_str_in(v, Alloc::global())));
+            vars.push((AString::from_str_in(n, alloc), AString::from_str_in(v, alloc)));
         }
         vars.sort_by(|a: &(AString<'static>, AString<'static>), b| a.0.as_str().cmp(b.0.as_str()));
         Env { vars }

@@ -1005,18 +1005,18 @@ mod tests {
         toolchain::Mode,
     };
     use blaze_manifest::lock::LockId;
-    use blaze_own::{AVec, Alloc, Vec};
+    use blaze_own::{AVec, Vec};
     use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
     use edition::PackageEdition;
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
 
     fn t(s: &str) -> Text<'static> {
-        Text::from_str_in(s, Alloc::global())
+        Text::from_str_in(s, blaze_own::testing::heap().alloc())
     }
 
     fn unit(name: &str, kind: UnitKind<'static>, deps: &[u32], build_script: Option<u32>) -> Unit<'static> {
-        let mut d = AVec::new_in(Alloc::global());
+        let mut d = AVec::new_in(blaze_own::testing::heap().alloc());
         for u in deps {
             d.push(UnitDep { name: t("dep"), unit: UnitId(*u) });
         }
@@ -1029,8 +1029,8 @@ mod tests {
             edition: PackageEdition::of_manifest("2021").expect("an edition"),
             crate_name: t(name),
             root: t("build.rs"),
-            features: AVec::new_in(Alloc::global()),
-            cfg: AVec::new_in(Alloc::global()),
+            features: AVec::new_in(blaze_own::testing::heap().alloc()),
+            cfg: AVec::new_in(blaze_own::testing::heap().alloc()),
             deps: d,
             build_script: build_script.map(UnitId),
             links: None,
@@ -1045,7 +1045,7 @@ mod tests {
     /// Prints "placed: zstd-sys build Native { because: UnitId(1) }, pure build Wasm".
     #[test]
     fn script_unit_places_a_native_class_script_native_for_build_and_keys_it_apart() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut units = AVec::new_in(alloc);
         units.push(unit("zstd-sys", UnitKind::BuildScript, &[1], None)); // 0
         units.push(unit("cc", UnitKind::Lib, &[], None)); // 1
@@ -1084,7 +1084,7 @@ mod tests {
                 limits: RunLimits::STANDARD,
                 runner: runner_key(runner, &parts),
             };
-            key::base(&inputs, &mut Vec::new_in(Alloc::global()))
+            key::base(&inputs, &mut Vec::new_in(blaze_own::testing::heap().alloc()))
         };
         assert_ne!(key_of(native), key_of(wasm));
         println!("placed: zstd-sys build {native:?}, pure build {wasm:?}");
