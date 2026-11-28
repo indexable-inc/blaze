@@ -373,6 +373,16 @@ fn two_homes_publishing_the_same_records_write_equal_bytes() {
     assert_eq!(named(&one), named(&two), "two publishers of one set wrote other bytes");
 }
 
+/// Why a crash case drops the interrupted write's answer ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+struct CrashNext;
+
+impl bstd::error::Why for CrashNext {
+    fn id(self) -> &'static str {
+        "crash-next: the write is stopped by its drawn count or a failed sync and the world crashes next; the oracle reads the folder after the crash, not the write's answer"
+    }
+}
+
 fn harness(what: &str, error: impl core::fmt::Display) -> Broke {
     Broke::Harness(format!("{what}: {error}"))
 }
@@ -405,8 +415,12 @@ fn interrupted(tape: &Tape, order: Order) -> Result<(), Broke> {
             let name = dir.name().name().expect("the set's folder is named").clone();
             io.with_sim(|sim| sim.fail_syncs(name));
         }
-        // A failed sync stops the write where it is, as the crash does.
-        let _stopped = folder::write(&cx, &dir, &plan, order, most);
+        // A failed sync stops the write where it is, as the crash does: either outcome is this
+        // case's, and the oracle below reads the folder after the crash, not the answer.
+        match folder::write(&cx, &dir, &plan, order, most) {
+            Ok(_) => {}
+            Err(stopped) => bstd::error::ignored(stopped, CrashNext),
+        }
     }
     if !io.crash() {
         return Err(Broke::Harness("the world is not simulated: no crash".into()));

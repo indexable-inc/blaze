@@ -319,7 +319,10 @@ fn certified_stdout_needs_no_source_and_fixes_keep_the_listing_path() {
             why: bstd::out::OutWhy::Host(error.to_string()),
         }))
     }).unwrap_err();
-    assert!(matches!(error, CliError::Out(_)));
+    match error {
+        CliError::Out(_) => {}
+        other => panic!("a short write stops the replay as an output error, not {other:?}"),
+    }
     assert_eq!(stopped.bytes, saved.expected[..1]);
     assert!(failed.ready_to_replay(), "a failed transfer must not install a successful printing tally");
 }

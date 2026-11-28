@@ -304,7 +304,10 @@ fn a_check_only_guard_loses_the_command_at_widening() {
     PLANT_CHECK_ONLY_GUARD.set(true);
     let result = with_fault(BodyFault::WidenPanic, || checked(&io, crate::engine_status::Asking::NONE));
     PLANT_CHECK_ONLY_GUARD.set(false);
-    assert!(matches!(result, Err(CliError::Pool(_))), "the old guard let the worker fail the phase");
+    match result {
+        Err(CliError::Pool(_)) => {}
+        other => panic!("the old guard let the worker fail the phase, not {:?}", other.map(|_| "an answer")),
+    }
     let report = profile(&io);
     assert!(report.contains("failed in phase Bodies wave 0:"), "{report}");
     assert_eq!(on_stderr(&io, "failed in phase Bodies wave 0:"), 1);
