@@ -508,7 +508,12 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let reader = r.store.regions.reader(alloc);
-    let lowering = facts.read_by(&reader, r.store.tys.view());
+    // The owner's flow again, each closure's and nested async block's body the caller's: the
+    // pass flags a marked value named inside one itself (`LinearKind::InClosure`,
+    // `InAsyncBlock`) and `borrows_of` checks each one's borrows in this same verdict, so the
+    // lowering lays their values instead of refusing the body (`Form::Closure { why:
+    // BodiesUnchecked }`: 1,031 bodies of check-13, and the one `Form::AsyncBlock`).
+    let lowering = super::super::borrows_nested::NestedFacts::new(facts.read_by(&reader, r.store.tys.view()));
     let tys = match body.tys.view(&r.store.tys) {
         Ok(t) => t,
         Err(e) => {
