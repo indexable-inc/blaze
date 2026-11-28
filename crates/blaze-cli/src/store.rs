@@ -451,6 +451,9 @@ pub enum StoreFailure {
     TwoValues { key: Key, lent: blaze_cas::plain::LentError, clash: Clash },
     /// A class root of store/roots.rs could not be set (the toolchain's, from the engine's answer).
     Root(roots::RootError),
+    /// The committed snapshot refused a read (never read as absent, rule 3): `reading` says what
+    /// record, `of` the crate it belongs to, `key` where it is, `why` the snapshot's own error.
+    SnapshotRead { reading: &'static str, of: &'static str, key: Key, why: blaze_cas::plain::SnapshotError },
     /// The published set (store/published.rs): its walk, its floor, or its folder's write.
     Published(published::PublishedError),
     /// A published set named by `--origin` could not be taken (store/take.rs): the command
@@ -741,6 +744,9 @@ impl fmt::Display for StoreFailure {
             StoreFailure::Copy(stopped) => write!(f, "a record read from the store: {stopped}"),
             StoreFailure::Look { folder, error } => write!(f, "looking for the old store folder {folder}: {error}"),
             StoreFailure::Root(error) => write!(f, "{error}"),
+            StoreFailure::SnapshotRead { reading, of, key, why } => {
+                write!(f, "`{of}`: its {reading} (record {key}) does not read from the store's snapshot: {why}")
+            }
             StoreFailure::Published(error) => write!(f, "{error}"),
             StoreFailure::Take(error) => write!(f, "{error}"),
             StoreFailure::TwoValues { key, lent, clash } => {

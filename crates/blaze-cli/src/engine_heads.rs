@@ -280,7 +280,6 @@ impl<'r> HeadsScopeCache<'r> {
         list: &blaze_world::crate_list::CrateList<'static>,
         at: usize,
         unreadable: Option<&'static str>,
-        g: Alloc<'static>,
     ) -> Result<Result<crate::front_load::Unopened, crate::engine_bodies::CutWhy>, CliError> {
         if let Some(cached) = self.present.get(at).copied().flatten() {
             return Ok(Ok(cached));
@@ -304,11 +303,12 @@ impl<'r> HeadsScopeCache<'r> {
                 Ok(Ok(unopened))
             }
             Ok(Err(error)) => Ok(Err(crate::engine_bodies::CutWhy::Unreadable(error))),
-            Err(error) => {
-                let what = crate::engine_head_notes::leak(g, format_args!("`{}`: its check scope's crate `{name}` does not read from the store's snapshot: {error:?} (front_load.rs `present`)", list.root(at)));
-                bstd::error::ignored(error, Ignore::SaidInRefusal);
-                Err(CliError::Text { what })
-            }
+            Err(why) => Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                reading: "check scope's names record (front_load.rs `present`)",
+                of: name,
+                key: input.at,
+                why,
+            })),
         }
     }
 }
@@ -418,7 +418,7 @@ fn scope_by_need_heads<'r, 'p>(
                 Err(crate::engine_bodies::ScopeRefusal::CheckScope { error }) => return Ok(Err(crate::engine_bodies::ScopeRefusal::CheckScope { error })),
             }
         } else {
-            match cache.unopened_of(snapshot, names, list, one, read.unreadable(), g)? {
+            match cache.unopened_of(snapshot, names, list, one, read.unreadable())? {
                 Ok(unopened) => {
                     scope.push(unopened.input.name);
                     rest.push(unopened);

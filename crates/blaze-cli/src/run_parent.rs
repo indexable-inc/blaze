@@ -132,6 +132,8 @@ pub enum ParentError {
     /// The body ids were not made (run_ids.rs `RunIdsError`, its words: it borrows the crate
     /// list, so its text is kept).
     BodyIds { shown: Box<str> },
+    /// The run's verified cache could not be read (test_cache.rs `VerifiedCache::load_split`).
+    VerifiedCache(crate::test_cache::CacheError),
     /// The names records the maker and the roots read were not opened (the command's words).
     Names { shown: Box<str> },
     /// The fn `function` may not run (`why`, run_ids.rs `NotRunnable`: a workspace body's
@@ -334,6 +336,7 @@ impl ParentError {
             ParentError::Build(_)
             | ParentError::Roots(_)
             | ParentError::BodyIds { .. }
+            | ParentError::VerifiedCache(_)
             | ParentError::Names { .. }
             | ParentError::Decode { .. }
             | ParentError::Position { .. }
@@ -378,6 +381,7 @@ impl fmt::Display for ParentError {
             ParentError::Special { symbol, why } => write!(f, "{rule}: the run's special record {}: {why:?}", Hex(symbol)),
             ParentError::Roots(why) => write!(f, "{rule}: {why}"),
             ParentError::BodyIds { shown } => write!(f, "{rule}: the body ids: {shown}"),
+            ParentError::VerifiedCache(why) => write!(f, "{rule}: verified cache could not be read: {why}"),
             ParentError::Names { shown } => write!(f, "{rule}: the names records: {shown}"),
             ParentError::NotChecked { function, symbol, why } => {
                 write!(f, "{rule}: the program called fn {:#x} (symbol {}), which may not run: ", function.0, Hex(symbol))?;

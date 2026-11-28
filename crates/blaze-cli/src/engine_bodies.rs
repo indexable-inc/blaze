@@ -5957,9 +5957,12 @@ impl<'f> BodiesStage<'f> {
             let probed = match snapshot.get(row_key) {
                 Ok(got) => got.map(|bytes| crate::engine_member_rows::open(bytes, g)),
                 Err(why) => {
-                    let what = crate::engine_head_notes::leak(g, format_args!("`{}`: its member listing row {row_key} does not read from the store's snapshot: {why:?} (engine_member_rows.rs)", list.root(member)));
-                    bstd::error::ignored(why, Ignore::SaidInRefusal);
-                    return Err(CliError::Text { what });
+                    return Err(CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                        reading: "member listing row (engine_member_rows.rs)",
+                        of: krate,
+                        key: row_key,
+                        why,
+                    }));
                 }
             };
             tally.parts.files_ns = tally.parts.files_ns.saturating_add(lap(handles.clock, &mut member_mark));

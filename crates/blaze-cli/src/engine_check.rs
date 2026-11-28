@@ -134,6 +134,9 @@ pub enum EngineCheckError {
     /// A standing crate's impl tables could not be read on the ready path (engine_shelf_pages.rs
     /// `StoredShelf::fault`): the request's first such fault, after its drive.
     StoredShelf(crate::engine_shelf_pages::ShelfFault),
+    /// A head record the request's table read did not read (engine_seeds.rs `RequestTable`): its
+    /// form, or the store snapshot's refusal by key; the request stops at the merge.
+    HeadRecord(crate::engine_seeds::HeadReadFault),
     /// The ready driver cannot serve this request (engine_ready_edit.rs `choose_driver`,
     /// `decide_ready`, `admit`): under `--driver=ready` any refusal, under no override a refusal
     /// that is a failure (`ReadyRefused::not_ready_edit` `None`); refused by name, never run on
@@ -320,6 +323,7 @@ impl fmt::Display for EngineCheckError {
             }
             EngineCheckError::StartNoGraph => write!(f, "the checkout's answer has no dependency graph (no `Cargo.lock`, or its layout was refused): no program can start (engine_check.rs `check_for_start`)"),
             EngineCheckError::StoredShelf(fault) => write!(f, "{fault}"),
+            EngineCheckError::HeadRecord(fault) => write!(f, "{fault}"),
             EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: a page of the stored answer is refused ({why}), so the start cannot read its row (engine_run_answer.rs `Records`)"),
             EngineCheckError::ReadyRefused(refused) => write!(f, "{refused}"),
             EngineCheckError::WakeWithout { fact } => write!(f, "the ready driver was chosen (engine_ready_edit.rs `choose_driver`) but the ready setup has no {fact} (engine_check.rs `checking`)"),

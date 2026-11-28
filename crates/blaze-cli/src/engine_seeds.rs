@@ -78,21 +78,6 @@ use crate::engine_heads::{HeadAt, Owners, Subjects};
 use crate::engine_names::NamesStage;
 use crate::store::{CommandStore, Sharing, Store as _};
 
-/// Why engine_seeds.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
-#[derive(Clone, Copy)]
-enum Ignore {
-    /// The error is written into the words of a `Bad` read, which fails the request at the merge.
-    SaidInRefusal,
-}
-
-impl bstd::error::Why for Ignore {
-    fn id(self) -> &'static str {
-        match self {
-            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the Bad read that fails the request at the merge; nothing goes on as if it had not failed",
-        }
-    }
-}
-
 /// The re-read of a key a [`MemberRead::Found`] or [`DependencyRead::Found`] read under this
 /// snapshot: a snapshot's `get` is a pure read of fixed bytes (blaze-cas snapshot.rs
 /// `get_proved`: no lock, no allocation, no syscall), so it answers as the first read did.
@@ -519,14 +504,43 @@ impl Lack {
     }
 }
 
+/// Why a head record did not read (the request fails at the merge, rule 3, as
+/// `EngineCheckError::HeadRecord`). Plain data: it is a value of the request's shared maps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum HeadReadFault {
+    /// The record is there and does not read as its form: the reader's own finding, said.
+    Form(&'static str),
+    /// The store's snapshot refused the read of the record under `key` (front_load.rs
+    /// `store_refusal`): never read as absent.
+    StoreRead { dependency: bool, key: Key, why: blaze_scope::items_record::OpenRefusal },
+}
+
+impl From<&'static str> for HeadReadFault {
+    fn from(said: &'static str) -> HeadReadFault {
+        HeadReadFault::Form(said)
+    }
+}
+
+impl core::fmt::Display for HeadReadFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            HeadReadFault::Form(said) => f.write_str(said),
+            HeadReadFault::StoreRead { dependency, key, why } => {
+                let whose = if *dependency { "a dependency head's" } else { "a head task's" };
+                write!(f, "the store's snapshot could not read {whose} record {key}: {why:?} (engine_seeds.rs `RequestTable`)")
+            }
+        }
+    }
+}
+
 /// A member head looked up in its head task's record through the snapshot, once (rule 74).
 #[derive(Clone, Copy, Debug)]
 enum MemberRead {
     /// Its frozen bytes at `at..at + len` of the record under `key` (checked once, here).
     Found { key: Key, at: usize, len: usize },
     Lacked(Lack),
-    /// A record that does not read as its form (the request fails at the merge, rule 3).
-    Bad(&'static str),
+    /// A record that does not read (the request fails at the merge, rule 3).
+    Bad(HeadReadFault),
 }
 
 /// A dependency head's record looked up through the snapshot, once (rule 74).
@@ -539,7 +553,7 @@ enum DependencyRead {
     /// No record under its key: frozen on this ask, put at the merge.
     Absent,
     /// A record that does not read as the head its key names (the request fails at the merge).
-    Bad(&'static str),
+    Bad(HeadReadFault),
 }
 
 /// What the table knows of one head task: its [`HeadEntries`]' answer for a name.
@@ -923,16 +937,14 @@ impl<'p> RequestTable<'p> {
         };
         let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return MemberRead::Bad("a head task's record the answer names is not in the store's snapshot (engine_seeds.rs `RequestTable::read_member`)"),
+            Ok(None) => return MemberRead::Bad("a head task's record the answer names is not in the store's snapshot (engine_seeds.rs `RequestTable::read_member`)".into()),
             Err(why) => {
-                let words = crate::engine_head_notes::leak(self.heap.alloc(), format_args!("the store's snapshot could not read a head task's record: {why} (engine_seeds.rs `RequestTable::read_member`)"));
-                bstd::error::ignored(why, Ignore::SaidInRefusal);
-                return MemberRead::Bad(words);
+                return MemberRead::Bad(HeadReadFault::StoreRead { dependency: false, key, why: crate::front_load::store_refusal(key, why) });
             }
         };
         let payload = match blaze_drive::record::open(bytes) {
             Ok(Stored::Whole(view)) => view.payload,
-            Ok(Stored::Shape(_)) | Err(_) => return MemberRead::Bad("a head task's record does not read as a whole record (engine_seeds.rs `RequestTable::read_member`)"),
+            Ok(Stored::Shape(_)) | Err(_) => return MemberRead::Bad("a head task's record does not read as a whole record (engine_seeds.rs `RequestTable::read_member`)".into()),
         };
         if payload.is_empty() {
             // A head task whose file was held by no member unit (`no_units_out`): 0 runs, 0 cells.
@@ -942,16 +954,16 @@ impl<'p> RequestTable<'p> {
         match run_of(payload, id.cell) {
             Ok(Some((from, len))) => match FrozenHead::read(&payload[from..from + len]) {
                 Ok(_) => MemberRead::Found { key, at: base + from, len },
-                Err(_) => MemberRead::Bad("a head task's frozen head does not read (engine_seeds.rs `RequestTable::read_member`)"),
+                Err(_) => MemberRead::Bad("a head task's frozen head does not read (engine_seeds.rs `RequestTable::read_member`)".into()),
             },
             // No run of the cell: when the task froze under other units only, the reader's
             // unit is one no run covers (a typed refusal at the publish, `StretchHeads`).
             Ok(None) => match Units::other_than(payload, unit) {
                 Ok(Some(units)) => MemberRead::Lacked(Lack::OtherUnits(units)),
                 Ok(None) => MemberRead::Lacked(Lack::NoCell),
-                Err(why) => MemberRead::Bad(why),
+                Err(why) => MemberRead::Bad(why.into()),
             },
-            Err(why) => MemberRead::Bad(why),
+            Err(why) => MemberRead::Bad(why.into()),
         }
     }
 
@@ -994,9 +1006,7 @@ impl<'p> RequestTable<'p> {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return DependencyRead::Absent,
             Err(why) => {
-                let words = crate::engine_head_notes::leak(self.heap.alloc(), format_args!("the store's snapshot could not read a dependency head's record: {why} (engine_seeds.rs `RequestTable::read_dependency`)"));
-                bstd::error::ignored(why, Ignore::SaidInRefusal);
-                return DependencyRead::Bad(words);
+                return DependencyRead::Bad(HeadReadFault::StoreRead { dependency: true, key, why: crate::front_load::store_refusal(key, why) });
             }
         };
         match dependency_head_decoded(bytes, names_at, cell, self.heap.shared()) {
@@ -1006,10 +1016,10 @@ impl<'p> RequestTable<'p> {
                 let hint = u64::from_le_bytes(key.0.0[..8].try_into().unwrap_or([0; 8]));
                 match slab.push_vec(hint, decoded) {
                     Some(slice) => DependencyRead::FoundDecoded(slice),
-                    None => DependencyRead::Bad("the request's dependency-head decode slab is full (engine_seeds.rs `RequestTable::read_dependency`)"),
+                    None => DependencyRead::Bad("the request's dependency-head decode slab is full (engine_seeds.rs `RequestTable::read_dependency`)".into()),
                 }
             }
-            Err(why) => DependencyRead::Bad(why),
+            Err(why) => DependencyRead::Bad(why.into()),
         }
     }
 
@@ -1087,7 +1097,7 @@ impl<'p> RequestTable<'p> {
             MemberRead::Bad(why) => Some(*why),
             MemberRead::Found { .. } | MemberRead::Lacked(_) => None,
         }) {
-            return Err(CliError::Text { what: why });
+            return Err(crate::engine_check::EngineCheckError::HeadRecord(why).into());
         }
         let mut looked = 0u32;
         let mut found = 0u32;
@@ -1096,7 +1106,7 @@ impl<'p> RequestTable<'p> {
             match read {
                 DependencyRead::Found | DependencyRead::FoundDecoded(_) => found = found.saturating_add(1),
                 DependencyRead::Absent => {}
-                DependencyRead::Bad(why) => return Err(CliError::Text { what: *why }),
+                DependencyRead::Bad(why) => return Err(crate::engine_check::EngineCheckError::HeadRecord(*why).into()),
             }
         }
         let g = self.heap.alloc();
