@@ -5,9 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-# bstd's edition: `std` names bstd (crates/blaze-std); the crate stays `#![no_std]` on core and
-# blaze-own.
-edition = "blaze-2026.11"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -16,8 +14,6 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# bstd, the `std` of the blaze edition.
-blaze-std.workspace = true
 # `Vec` in the caller's allocator.
 blaze-own.workspace = true
 # The protocol between the macro's process and blaze: grants, the host's and the guest's

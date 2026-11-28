@@ -32,7 +32,7 @@
 #![forbid(unsafe_code)]
 
 // The tests' reference model, expected texts and blaze-sim's `Broken::Harness(String)` use
-// Rust's `alloc` (under the blaze edition `std` names bstd, and Rust's `std` has no name).
+// Rust's `alloc`, so the tests name no Rust `std` path (bstd's test surface is not built: S5b).
 #[cfg(test)]
 extern crate alloc;
 

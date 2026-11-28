@@ -87,7 +87,7 @@ impl Model {
 }
 
 /// A byte buffer as a `core::fmt::Write` sink: what a drawn operation's bytes are written into
-/// with `write!` (Rust's `std::io::Write` has no name under the blaze edition).
+/// with `write!` (core's, so the crate names no `std::io::Write`).
 pub(crate) struct ByteSink<'o>(pub(crate) &'o mut StdVec<u8>);
 
 impl core::fmt::Write for ByteSink<'_> {

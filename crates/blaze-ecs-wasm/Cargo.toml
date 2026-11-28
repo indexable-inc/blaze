@@ -5,10 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-# bstd's edition: `std` names bstd (crates/blaze-std); the crate stays `#![no_std]` on core and
-# blaze-own, and names nothing of bstd, so its wasm32 cdylib links no `std` (its own
-# `#[panic_handler]` stays the only one).
-edition = "blaze-2026.11"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -18,8 +15,6 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
-# bstd, the `std` of the blaze edition.
-blaze-std.workspace = true
 # The relational ECS core + Explorer UI + WebGPU layout engine.
 blaze-ecs.workspace = true
 # Explicit integer conversions (zero `as` casts).
