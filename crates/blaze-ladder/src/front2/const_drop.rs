@@ -157,7 +157,8 @@ pub(super) fn implements_trait<'n, S: NamesSource<'n>>(
         Ok(slice) => slice,
         Err(_) => return Some(Err(BuildError::Malformed { what: "trait arguments past the ground table" })),
     };
-    let mut full = Vec::with_capacity_in(1 + tail.len(), Global);
+    // Scratch of this one question: the per-body scratch, as the block list's below.
+    let mut full = Vec::with_capacity_in(1 + tail.len(), store.work_alloc());
     full.push(concrete);
     full.extend_from_slice(tail);
 
