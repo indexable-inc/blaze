@@ -17,20 +17,22 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use blaze_own::Alloc;
 use edition::Edition;
 
 use crate::FmtError;
 use crate::workspace;
 
-/// Runs `blaze fmt` with `args`, the words after `fmt`, and returns its exit code.
-pub fn main(args: Vec<String>) -> i32 {
+/// Runs `blaze fmt` with `args`, the words after `fmt`, and returns its exit code. Workspaces
+/// are read, and each run takes its allocator, in `alloc`: the caller's, from its entry.
+pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     if !names_files(&args) {
-        return crate::cargo_fmt::main(args);
+        return crate::cargo_fmt::main(args, alloc);
     }
     if picks_edition(&args) {
-        return crate::cli::main(args);
+        return crate::cli::main(args, alloc);
     }
-    let groups = match by_edition(&args) {
+    let groups = match by_edition(&args, alloc) {
         Ok(groups) => groups,
         Err(error) => {
             eprintln!("error: blaze fmt: {error:#}");
@@ -54,7 +56,7 @@ pub fn main(args: Vec<String>) -> i32 {
         if let Some(edition) = edition {
             words.extend(["--edition".to_owned(), edition.number().to_string()]);
         }
-        let status = crate::cli::main(words);
+        let status = crate::cli::main(words, alloc);
         if code == 0 {
             code = status;
         }
@@ -94,11 +96,14 @@ fn picks_edition(args: &[String]) -> bool {
 
 /// The files `args` name, grouped by the edition of the package each belongs to
 /// (`None`: in no package), in a fixed order.
-fn by_edition(args: &[String]) -> Result<BTreeMap<Option<Edition>, Vec<String>>, FmtError> {
+fn by_edition(
+    args: &[String],
+    alloc: Alloc<'_>,
+) -> Result<BTreeMap<Option<Edition>, Vec<String>>, FmtError> {
     let mut packages = Packages::default();
     let mut groups: BTreeMap<Option<Edition>, Vec<String>> = BTreeMap::new();
     for file in files_of(args) {
-        let edition = packages.edition_of(Path::new(file))?;
+        let edition = packages.edition_of(Path::new(file), alloc)?;
         groups.entry(edition).or_default().push(file.to_owned()); // alloc: the file's name
     }
     Ok(groups)
@@ -125,7 +130,7 @@ impl Packages {
     /// whose targets it is the source of, else the member whose directory holds it most closely
     /// (a target takes its package's edition: [`crate::workspace`]); `None` when it is in no
     /// package, or does not exist (rustfmt then says so, as for any file it can't open).
-    fn edition_of(&mut self, file: &Path) -> Result<Option<Edition>, FmtError> {
+    fn edition_of(&mut self, file: &Path, alloc: Alloc<'_>) -> Result<Option<Edition>, FmtError> {
         let Ok(file) = file.canonicalize() else {
             return Ok(None);
         };
@@ -137,7 +142,7 @@ impl Packages {
         else {
             return Ok(None);
         };
-        let members = self.members(&manifest)?;
+        let members = self.members(&manifest, alloc)?;
         let owner = members.iter().find(|m| m.targets.contains(&file)).or_else(|| {
             members
                 .iter()
@@ -147,10 +152,10 @@ impl Packages {
         Ok(owner.map(|m| m.edition))
     }
 
-    /// The members of the workspace `manifest` is in, each workspace read once.
-    fn members(&mut self, manifest: &Path) -> Result<&[Member], FmtError> {
+    /// The members of the workspace `manifest` is in, each workspace read once, in `alloc`.
+    fn members(&mut self, manifest: &Path, alloc: Alloc<'_>) -> Result<&[Member], FmtError> {
         if !self.roots.contains_key(manifest) {
-            let (root, members) = read_members(manifest).map_err(|error| FmtError::Workspace {
+            let (root, members) = read_members(manifest, alloc).map_err(|error| FmtError::Workspace {
                 manifest: manifest.to_owned(),
                 error,
             })?;
@@ -164,10 +169,12 @@ impl Packages {
 
 /// The root of the workspace `manifest` is in, and its members (what cargo-fmt reads from
 /// `cargo metadata --no-deps`). Each target takes its package's edition ([`crate::workspace`]).
-fn read_members(manifest: &Path) -> Result<(PathBuf, Vec<Member>), workspace::WorkspaceError> {
-    // `blaze fmt`'s entry (`main`, which nothing in the tree calls but the CLI) reaches the
-    // process's heap here; the layout reader's text lives until the members are copied out.
-    let (root, packages) = workspace::read(manifest, blaze_own::Heap::process().alloc())?;
+/// The layout reader's text lives in `alloc` until the members are copied out.
+fn read_members(
+    manifest: &Path,
+    alloc: Alloc<'_>,
+) -> Result<(PathBuf, Vec<Member>), workspace::WorkspaceError> {
+    let (root, packages) = workspace::read(manifest, alloc)?;
     let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let members = packages
         .into_iter()

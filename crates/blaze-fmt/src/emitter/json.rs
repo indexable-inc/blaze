@@ -1,9 +1,10 @@
 // Follows `src/tools/rustfmt/src/emitter/json.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::alloc::{Allocator, Global};
+use core::alloc::Allocator;
 
 use blaze_data::{Map, ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, Style, WriteOptions};
+use blaze_own::Alloc;
 
 use super::*;
 use crate::rustfmt_diff::{DiffLine, Mismatch, make_diff};
@@ -15,9 +16,12 @@ use crate::rustfmt_diff::{DiffLine, Mismatch, make_diff};
 const JSON: WriteOptions =
     WriteOptions { style: Style::Compact, keys: KeyOrder::Insertion, bytes: BytesAs::Refuse };
 
-#[derive(Debug, Default)]
-pub(crate) struct JsonEmitter {
+/// The mismatches of a run, written as one JSON array by the footer.
+#[derive(Debug)]
+pub(crate) struct JsonEmitter<'a> {
     mismatched_files: Vec<MismatchedFile>,
+    /// What the footer builds and writes the JSON in: the session's, handed to `Session::new`.
+    alloc: Alloc<'a>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -69,11 +73,16 @@ impl<A: Allocator + Clone> ToValue<A> for MismatchedFile {
     }
 }
 
-impl JsonEmitter {
+impl<'a> JsonEmitter<'a> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> JsonEmitter<'a> {
+        JsonEmitter {
+            mismatched_files: Vec::new(),
+            alloc,
+        }
+    }
+
     pub(crate) fn emit_footer(&self, output: &mut impl Write) -> Result<(), io::Error> {
-        // The crate's allocator is still the global one (config/mod.rs reads rustfmt.toml in it
-        // too); the emitter is handed none.
-        let text = match blaze_json::to_string_of_in(&self.mismatched_files, JSON, Global) {
+        let text = match blaze_json::to_string_of_in(&self.mismatched_files, JSON, self.alloc) {
             Ok(text) => text,
             Err(error) => unreachable!("a mismatch holds no bytes and no float, so JSON says all of it: {error}"),
         };
@@ -102,7 +111,7 @@ impl JsonEmitter {
     }
 }
 
-impl JsonEmitter {
+impl JsonEmitter<'_> {
     fn add_misformatted_file(
         &mut self,
         filename: &FileName,

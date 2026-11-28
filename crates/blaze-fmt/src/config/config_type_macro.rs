@@ -95,13 +95,14 @@ macro_rules! config_type {
                 })
             }
 
-            fn to_toml(
+            fn to_toml<'a>(
                 &self,
+                alloc: ::blaze_own::Alloc<'a>,
             ) -> Result<
-                ::blaze_data::Value<::std::alloc::Global>,
+                ::blaze_data::Value<::blaze_own::Alloc<'a>>,
                 $crate::config::config_type::NoTomlForm,
             > {
-                Ok($crate::config::config_type::toml_text(&self.to_string()))
+                Ok($crate::config::config_type::toml_text(&self.to_string(), alloc))
             }
         }
 

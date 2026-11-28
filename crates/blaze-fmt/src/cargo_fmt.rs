@@ -14,6 +14,7 @@ use core::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use blaze_own::Alloc;
 use edition::Edition;
 
 use crate::workspace::{self, Package};
@@ -153,9 +154,11 @@ fn parse_opts(args: Vec<String>) -> Parsed {
     Parsed::Opts(opts)
 }
 
-/// Runs `cargo fmt` with `args`, the arguments after `fmt`, and returns its exit code.
-pub fn main(args: Vec<String>) -> i32 {
-    let exit_status = execute(args);
+/// Runs `cargo fmt` with `args`, the arguments after `fmt`, and returns its exit code. The
+/// workspace is read, and each rustfmt run ([`crate::cli::main`]) takes its allocator, in
+/// `alloc`.
+pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
+    let exit_status = execute(args, alloc);
     let _ = std::io::stdout().flush();
     exit_status
 }
@@ -165,7 +168,7 @@ const FAILURE: i32 = 1;
 /// clap's exit code for arguments it cannot read.
 const USAGE: i32 = 2;
 
-fn execute(args: Vec<String>) -> i32 {
+fn execute(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
     let opts = match parse_opts(args) {
         Parsed::Opts(opts) => opts,
         Parsed::Help => {
@@ -192,14 +195,14 @@ fn execute(args: Vec<String>) -> i32 {
     };
 
     if opts.version {
-        return handle_command_status(get_rustfmt_info(&[String::from("--version")]));
+        return handle_command_status(get_rustfmt_info(&[String::from("--version")], alloc));
     }
     if opts.rustfmt_options.iter().any(|s| {
         ["--print-config", "-h", "--help", "-V", "--version"].contains(&s.as_str())
             || s.starts_with("--help=")
             || s.starts_with("--print-config=")
     }) {
-        return handle_command_status(get_rustfmt_info(&opts.rustfmt_options));
+        return handle_command_status(get_rustfmt_info(&opts.rustfmt_options, alloc));
     }
 
     let strategy = CargoFmtStrategy::from_opts(&opts);
@@ -229,9 +232,10 @@ fn execute(args: Vec<String>) -> i32 {
             &strategy,
             &rustfmt_args,
             Some(&manifest_path),
+            alloc,
         ))
     } else {
-        handle_command_status(format_crate(verbosity, &strategy, &rustfmt_args, None))
+        handle_command_status(format_crate(verbosity, &strategy, &rustfmt_args, None, alloc))
     }
 }
 
@@ -310,8 +314,8 @@ fn handle_command_status(status: Result<i32, io::Error>) -> i32 {
     }
 }
 
-fn get_rustfmt_info(args: &[String]) -> Result<i32, io::Error> {
-    Ok(crate::cli::main(args.to_vec()))
+fn get_rustfmt_info(args: &[String], alloc: Alloc<'_>) -> Result<i32, io::Error> {
+    Ok(crate::cli::main(args.to_vec(), alloc))
 }
 
 fn format_crate(
@@ -319,11 +323,12 @@ fn format_crate(
     strategy: &CargoFmtStrategy,
     rustfmt_args: &[String],
     manifest_path: Option<&Path>,
+    alloc: Alloc<'_>,
 ) -> Result<i32, io::Error> {
-    let targets = get_targets(strategy, manifest_path)?;
+    let targets = get_targets(strategy, manifest_path, alloc)?;
 
     // Currently only bin and lib files get formatted.
-    run_rustfmt(&targets, rustfmt_args, verbosity)
+    run_rustfmt(&targets, rustfmt_args, verbosity, alloc)
 }
 
 /// Target uses a `path` field for equality and hashing.
@@ -396,16 +401,17 @@ impl CargoFmtStrategy {
 fn get_targets(
     strategy: &CargoFmtStrategy,
     manifest_path: Option<&Path>,
+    alloc: Alloc<'_>,
 ) -> Result<BTreeSet<Target>, io::Error> {
     let mut targets = BTreeSet::new();
 
     match *strategy {
-        CargoFmtStrategy::Root => get_targets_root_only(manifest_path, &mut targets)?,
+        CargoFmtStrategy::Root => get_targets_root_only(manifest_path, &mut targets, alloc)?,
         CargoFmtStrategy::All => {
-            get_targets_recursive(manifest_path, &mut targets, &mut BTreeSet::new())?
+            get_targets_recursive(manifest_path, &mut targets, &mut BTreeSet::new(), alloc)?
         }
         CargoFmtStrategy::Some(ref hitlist) => {
-            get_targets_with_hitlist(manifest_path, hitlist, &mut targets)?
+            get_targets_with_hitlist(manifest_path, hitlist, &mut targets, alloc)?
         }
     }
 
@@ -418,8 +424,12 @@ fn get_targets(
 
 /// The workspace root and member packages of the workspace `manifest_path` (or else the
 /// nearest manifest at or above the working directory) is in: what rustfmt reads from `cargo
-/// metadata --no-deps`.
-fn get_cargo_metadata(manifest_path: Option<&Path>) -> Result<(PathBuf, Vec<Package>), io::Error> {
+/// metadata --no-deps`. The layout reader's text lives in `alloc` until the packages are copied
+/// out.
+fn get_cargo_metadata(
+    manifest_path: Option<&Path>,
+    alloc: Alloc<'_>,
+) -> Result<(PathBuf, Vec<Package>), io::Error> {
     let manifest = match manifest_path {
         Some(path) => path.to_owned(),
         None => {
@@ -432,16 +442,15 @@ fn get_cargo_metadata(manifest_path: Option<&Path>) -> Result<(PathBuf, Vec<Pack
             })?
         }
     };
-    // `blaze fmt`'s entry (`main`, which nothing in the tree calls but the CLI) reaches the
-    // process's heap here; the layout reader's text lives until the packages are copied out.
-    workspace::read(&manifest, blaze_own::Heap::process().alloc()).map_err(io::Error::other)
+    workspace::read(&manifest, alloc).map_err(io::Error::other)
 }
 
 fn get_targets_root_only(
     manifest_path: Option<&Path>,
     targets: &mut BTreeSet<Target>,
+    alloc: Alloc<'_>,
 ) -> Result<(), io::Error> {
-    let (workspace_root, packages) = get_cargo_metadata(manifest_path)?;
+    let (workspace_root, packages) = get_cargo_metadata(manifest_path, alloc)?;
     // `workspace_root_path` is the path to the workspace's root directory
     let workspace_root_path = workspace_root.canonicalize()?;
     let (in_workspace_root, current_dir_manifest) = if let Some(target_manifest) = manifest_path {
@@ -484,8 +493,9 @@ fn get_targets_recursive(
     manifest_path: Option<&Path>,
     targets: &mut BTreeSet<Target>,
     visited: &mut BTreeSet<String>,
+    alloc: Alloc<'_>,
 ) -> Result<(), io::Error> {
-    let (_, packages) = get_cargo_metadata(manifest_path)?;
+    let (_, packages) = get_cargo_metadata(manifest_path, alloc)?;
     for package in &packages {
         targets.extend(targets_of(package));
     }
@@ -505,7 +515,7 @@ fn get_targets_recursive(
             if manifest_path.exists() && !packages.iter().any(|p| p.manifest_path == manifest_path)
             {
                 visited.insert(name.to_owned());
-                get_targets_recursive(Some(&manifest_path), targets, visited)?;
+                get_targets_recursive(Some(&manifest_path), targets, visited, alloc)?;
             }
         }
     }
@@ -517,8 +527,9 @@ fn get_targets_with_hitlist(
     manifest_path: Option<&Path>,
     hitlist: &[String],
     targets: &mut BTreeSet<Target>,
+    alloc: Alloc<'_>,
 ) -> Result<(), io::Error> {
-    let (_, packages) = get_cargo_metadata(manifest_path)?;
+    let (_, packages) = get_cargo_metadata(manifest_path, alloc)?;
     let mut workspace_hitlist: BTreeSet<&str> = hitlist.iter().map(|s| s.as_str()).collect();
 
     for package in &packages {
@@ -542,6 +553,7 @@ fn run_rustfmt(
     targets: &BTreeSet<Target>,
     fmt_args: &[String],
     verbosity: Verbosity,
+    alloc: Alloc<'_>,
 ) -> Result<i32, io::Error> {
     let by_edition = targets
         .iter()
@@ -571,7 +583,7 @@ fn run_rustfmt(
         let _quiet = (verbosity == Verbosity::Quiet)
             .then(StdoutToNull::new)
             .flatten();
-        status.push(crate::cli::main(args));
+        status.push(crate::cli::main(args, alloc));
     }
 
     Ok(status

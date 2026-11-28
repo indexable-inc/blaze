@@ -1,7 +1,8 @@
 //! blaze's formatter: rustfmt's `src/lib.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0),
 //! with the rustc crates it loads from the sysroot replaced by [`ast`] and [`span`], which
 //! rust-analyzer's parser fills with the spans rustc would give each node.
-// blaze-toml and blaze-data take the allocator by name; a rustfmt.toml is read in `Global`.
+// blaze-toml and blaze-data take the allocator by name: the entries (`cli::main`,
+// `cargo_fmt::main`, `command::main`) are handed one and pass it down.
 #![feature(allocator_api)]
 #![deny(rust_2018_idioms)]
 #![warn(unreachable_pub)]
@@ -29,6 +30,8 @@ use core::mem;
 use std::panic;
 use std::path::PathBuf;
 use std::rc::Rc;
+
+use blaze_own::Alloc;
 
 use crate::span::symbol;
 
@@ -369,7 +372,7 @@ fn format_snippet(snippet: &str, config: &Config, is_macro_def: bool) -> Option<
 
         let (formatting_error, result) = {
             let input = Input::Text(snippet.into());
-            let mut session = Session::new(config, Some(&mut out));
+            let mut session = Session::for_snippet(config, Some(&mut out));
             let result = session.format_input_inner(input, is_macro_def);
             (
                 session.errors.has_macro_format_failure
@@ -508,13 +511,28 @@ pub struct Session<'b, T: Write> {
     pub out: Option<&'b mut T>,
     pub(crate) errors: ReportedErrors,
     source_file: SourceFile,
-    emitter: Emitter,
+    emitter: Emitter<'b>,
 }
 
 impl<'b, T: Write + 'b> Session<'b, T> {
-    pub fn new(config: Config, mut out: Option<&'b mut T>) -> Session<'b, T> {
-        let emitter = Emitter::new(&config);
+    /// A session over `config`'s emit mode; the JSON emitter writes its footer in `alloc`.
+    pub fn new(config: Config, out: Option<&'b mut T>, alloc: Alloc<'b>) -> Session<'b, T> {
+        let emitter = Emitter::new(&config, alloc);
+        Session::with_emitter(config, out, emitter)
+    }
 
+    /// The session `format_snippet` formats a snippet in: its config's emit mode is `Stdout`
+    /// (which `Emitter::new` maps to the stdout emitter), so it needs no allocator.
+    fn for_snippet(config: Config, out: Option<&'b mut T>) -> Session<'b, T> {
+        let emitter = Emitter::Stdout(emitter::StdoutEmitter::new(config.verbose()));
+        Session::with_emitter(config, out, emitter)
+    }
+
+    fn with_emitter(
+        config: Config,
+        mut out: Option<&'b mut T>,
+        emitter: Emitter<'b>,
+    ) -> Session<'b, T> {
         if let Some(ref mut out) = out {
             let _ = emitter.emit_header(out);
         }
@@ -529,8 +547,11 @@ impl<'b, T: Write + 'b> Session<'b, T> {
     }
 
     /// The main entry point for Rustfmt. Formats the given input according to the
-    /// session's config.
-    pub fn format(&mut self, input: Input) -> Result<FormatReport, ErrorKind> {
+    /// session's config, after checking its `required_version` (read in `alloc`).
+    pub fn format(&mut self, input: Input, alloc: Alloc<'_>) -> Result<FormatReport, ErrorKind> {
+        if !self.config.version_meets_requirement(alloc) {
+            return Err(ErrorKind::VersionMismatch);
+        }
         self.format_input_inner(input, false)
     }
 

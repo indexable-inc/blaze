@@ -16,9 +16,10 @@ fn format(src: &str, options: &[&str]) -> (String, bool) {
     config.set().verbose(Verbosity::Quiet);
     let mut out = Vec::new();
     let refused = {
-        let mut session = Session::new(config, Some(&mut out));
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut session = Session::new(config, Some(&mut out), alloc);
         session
-            .format(Input::Text(src.to_owned()))
+            .format(Input::Text(src.to_owned()), alloc)
             .expect("formatting runs");
         session.has_parsing_errors()
     };
