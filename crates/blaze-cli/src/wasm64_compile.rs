@@ -5913,21 +5913,23 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         assert_ne!(pm_src_a, pm_base);
         assert_ne!(pm_src_a, pm_src_b, "changing probe digest must change proc-macro MacroModule source");
 
-        let bs_base = crate::script_modules::part_source(graph_source, subject);
+        // The build-script lookup's closure-keyed source (names.rs `Names::script_module_source`)
+        // is what the probes are mixed onto.
+        let bs_base = crate::script_modules::part_source(graph_source, subject, ContentId([0x77; 32]));
         let bs_src_a = crate::engine_scripts::script_module_task_source(
-            graph_source,
+            bs_base,
             subject,
             &[(subject, crate::engine_scripts::PlannedProbe::Digest(hex_a))],
         );
         let bs_src_b = crate::engine_scripts::script_module_task_source(
-            graph_source,
+            bs_base,
             subject,
             &[(subject, crate::engine_scripts::PlannedProbe::Digest(hex_b))],
         );
         assert_ne!(bs_src_a, bs_base);
         assert_ne!(bs_src_a, bs_src_b, "changing probe digest must change build-script MacroModule source");
         assert_eq!(
-            crate::engine_scripts::script_module_task_source(graph_source, subject, &[]),
+            crate::engine_scripts::script_module_task_source(bs_base, subject, &[]),
             bs_base,
             "units without dep build scripts must keep their original MacroModule task source"
         );
@@ -6950,8 +6952,14 @@ dependencies = [
 
         let bs_subj = ContentId([0x21; 32]);
         let bs_name = crate::script_modules::name(bs_subj);
+        // The build-script module's closure-keyed source, as the request's names would give it
+        // (names.rs `Names::script_module_source`): its lock-closure digest is this test's own.
+        let bs_closure = ContentId([0x99; 32]);
+        let script_source = |subject: ContentId| -> Result<ContentId, crate::names::ScriptClosure> {
+            Ok(crate::script_modules::part_source(graph_source, subject, bs_closure))
+        };
         let bs_src_a = crate::engine_scripts::script_module_task_source(
-            graph_source,
+            crate::script_modules::part_source(graph_source, bs_subj, bs_closure),
             bs_subj,
             &[(bs_subj, crate::engine_scripts::PlannedProbe::Digest(hex_a))],
         );
@@ -7037,7 +7045,7 @@ dependencies = [
         // Unchanged probe digest across all 3 tasks -> ready wake admitted (`Ok(None)`).
         let same = make_planned(hex_a, hex_a, hex_a);
         assert_eq!(
-            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &same)
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, script_source, &mut store, &stored, graph_source, &same)
                 .expect("unchanged probes check"),
             None
         );
@@ -7045,7 +7053,7 @@ dependencies = [
         // Changed probe digest on build-script MacroModule -> ready wake refused (`Some(bs_name)`).
         let drift_bs = make_planned(hex_b, hex_a, hex_a);
         assert_eq!(
-            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_bs)
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, script_source, &mut store, &stored, graph_source, &drift_bs)
                 .expect("drift bs check"),
             Some(bs_name)
         );
@@ -7053,7 +7061,7 @@ dependencies = [
         // Changed probe digest on registry proc-macro -> ready wake refused (`Some(pm_reg_name)`).
         let drift_reg = make_planned(hex_a, hex_b, hex_a);
         assert_eq!(
-            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_reg)
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, script_source, &mut store, &stored, graph_source, &drift_reg)
                 .expect("drift reg check"),
             Some(pm_reg_name)
         );
@@ -7061,7 +7069,7 @@ dependencies = [
         // Changed probe digest on workspace/patched proc-macro -> ready wake refused (`Some(pm_ws_name)`).
         let drift_ws = make_planned(hex_a, hex_a, hex_b);
         assert_eq!(
-            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_ws)
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, script_source, &mut store, &stored, graph_source, &drift_ws)
                 .expect("drift ws check"),
             Some(pm_ws_name)
         );

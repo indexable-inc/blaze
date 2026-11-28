@@ -4840,12 +4840,13 @@ fn checking<'f, 's: 'f>(
                 let Some(graph_header) = last_stored.header(Name::unit_graph()).map_err(crate::engine_answer::page_error)? else {
                     return Ok(Err(ReadyRefused::NoRow { name: Name::unit_graph() }));
                 };
+                let graph_source = graph_header.facts.source;
                 if let Some(stale_module) = crate::engine_scripts::ready_dep_probe_mismatch(
                     cx,
-                    &names,
+                    |subject| names.script_module_source(graph_source, subject),
                     &mut store,
                     last_stored,
-                    graph_header.facts.source,
+                    graph_source,
                     &ready_dep_probes,
                 )? {
                     return Ok(Err(ReadyRefused::Kind { name: stale_module }));

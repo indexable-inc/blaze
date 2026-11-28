@@ -1030,13 +1030,15 @@ pub(crate) fn plan_dep_probe_tags<'f>(
 ///   `ReadyRefused::Kind { name }` and `Driver::Auto` routes to the phase path to re-key and
 ///   rerun that `MacroModule` cleanly.
 ///
-/// A build-script module's key holds its lock-closure digest (`Names::script_module_source`);
-/// when `world` kept no closure digests this request (the ready setup does not walk the lock),
-/// that module's key cannot be recomputed here, so the wake is refused by its name and the
-/// phase path re-keys it: a stated refusal, never a key compared without its closure (rule 21).
+/// A build-script module's key holds its lock-closure digest: `script_source(subject)` is its
+/// closure-keyed source (the request's `Names::script_module_source` over `graph_source`; a
+/// test's own). When no closure digests were kept this request (the ready setup does not walk
+/// the lock, `ScriptClosure::NotKept`), that module's key cannot be recomputed here, so the wake
+/// is refused by its name and the phase path re-keys it: a stated refusal, never a key compared
+/// without its closure (rule 21).
 pub(crate) fn ready_dep_probe_mismatch(
     cx: &Cx,
-    world: &crate::names::Names<'_>,
+    script_source: impl Fn(ContentId) -> Result<ContentId, crate::names::ScriptClosure>,
     store: &mut dyn crate::store::Store<'_>,
     stored: &crate::engine_answer::Stored<'_>,
     graph_source: ContentId,
@@ -1045,7 +1047,7 @@ pub(crate) fn ready_dep_probe_mismatch(
     use blaze_engine::StoredPages as _;
     for (subject, _) in planned.script_modules.iter() {
         let name = crate::script_modules::name(*subject);
-        let closure_source = match world.script_module_source(graph_source, *subject) {
+        let closure_source = match script_source(*subject) {
             Ok(source) => source,
             Err(crate::names::ScriptClosure::NotKept) => return Ok(Some(name)),
             Err(why) => return Err(crate::engine_check::EngineCheckError::ScriptClosure(why).into()),
