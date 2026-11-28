@@ -132,6 +132,21 @@ pub(crate) fn builtin_shape(adts: &dyn Adts, called: Instance, ground: &Portable
     }))
 }
 
+/// Whether `called` is an `Fn*` method at a `Self` whose `Fn*` impls the LANGUAGE gives (the
+/// Reference, "Function item types", "Function pointer types", "Closure types"): a fn item, a
+/// fn pointer or a closure, whose method is a shim (module doc) or the closure's body (run.rs
+/// `closure_owner`), never a selected impl item. `Ok(false)` for any other call, `&F`'s and
+/// `Box<F>`'s among them (library impls, selected); `Err` when its arguments are not in the
+/// ground table.
+pub(crate) fn language_callable(adts: &dyn Adts, called: Instance, ground: &PortableTys<'_>) -> Result<bool, BuildError> {
+    if !METHODS.into_iter().any(|w| adts.fn_trait_method(w) == Some(called.item)) {
+        return Ok(false);
+    }
+    let view = ground.view();
+    let Some(&first) = view.list(called.args).map_err(past_ground)?.first() else { return Ok(false) };
+    Ok(matches!(view.node(first).map_err(past_ground)?, PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }))
+}
+
 /// Whether `instance`'s first argument (an `Fn*` method's self) is a fn item or a fn pointer;
 /// `Err` when its arguments are not in the ground table.
 pub(crate) fn self_is_fn(instance: Instance, ground: &PortableTys<'_>) -> Result<bool, BuildError> {

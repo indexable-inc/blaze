@@ -441,10 +441,28 @@ struct FrontAdts<'a, P>(&'a P, usize, &'a [(ItemKey, DataRecord<Global>)], &'a B
 /// refusal is the build's (`BuildError::Select`), a lazy `Missing` among them so `make_asked`
 /// fills it: never the declaration's attribute in its place, which gave caller and callee
 /// two ABIs (one passing the hidden location, one not; rule 3).
-pub(crate) fn track_caller_item<P: FrontEnd>(program: &P, asking: usize, instance: Instance, ground: &mut PortableTys<'_>) -> Result<ItemKey, BuildError> {
+///
+/// A body the LANGUAGE gives (fn_item_resolve.rs `language_body`: a closure's or a fn item's
+/// `Fn*` method, a builtin clone, ..) is answered first, by the rule the call loop takes for
+/// it, before selection: selection finds written impls only, so its `NoImpl` there is the
+/// expected answer, and refusing it refused every closure call (dedup-1127, 3585c56945:
+/// "`catch_unwind::do_call`: selecting an impl: resolving `FnOnce::call_once`: no impl ..
+/// holds"; tests/d106_language_bodies.rs). A shim reader's own `Err` is this question's.
+pub(crate) fn track_caller_item<P: FrontEnd>(program: &P, adts: &dyn Adts, asking: usize, instance: Instance, ground: &mut PortableTys<'_>) -> Result<TrackedBy, BuildError> {
+    use crate::fn_item_resolve::{LanguageBody, language_body, language_body_past_no_impl};
+    match language_body(program, adts, instance, ground)? {
+        Some(LanguageBody::OwnKey) => return Ok(TrackedBy::Item(instance.item)),
+        Some(LanguageBody::Built | LanguageBody::Callable) => return Ok(TrackedBy::LanguageBody),
+        None => {}
+    }
     match program.resolve(asking, instance.item, instance.args, ground) {
-        Ok((resolved, _)) => Ok(resolved),
-        Err(e @ blaze_typeck::ResolveError::NoImpl { .. }) => {
+        Ok((resolved, _)) => Ok(TrackedBy::Item(resolved)),
+        Err(e @ blaze_typeck::ResolveError::NoImpl { trait_, .. }) => {
+            match language_body_past_no_impl(program, asking, instance, trait_, ground).map_err(BuildError::Select)? {
+                Some(LanguageBody::OwnKey) => return Ok(TrackedBy::Item(instance.item)),
+                Some(LanguageBody::Built | LanguageBody::Callable) => return Ok(TrackedBy::LanguageBody),
+                None => {}
+            }
             const PAST: BuildError = BuildError::Malformed { what: "a callee's arguments past their ground table (run.rs `track_caller_item`)" };
             let view = ground.view();
             let args = view.list(instance.args).map_err(|_| PAST)?;
@@ -452,9 +470,35 @@ pub(crate) fn track_caller_item<P: FrontEnd>(program: &P, asking: usize, instanc
                 Some(&self_ty) => matches!(view.node(self_ty).map_err(|_| PAST)?, PNode::Dynamic(_)),
                 None => false,
             };
-            if self_is_object { Ok(instance.item) } else { Err(BuildError::Select(e)) }
+            if self_is_object { Ok(TrackedBy::Item(instance.item)) } else { Err(BuildError::Select(e)) }
         }
         Err(e) => Err(BuildError::Select(e)),
+    }
+}
+
+/// Whose `#[track_caller]` decides a call ([`track_caller_item`]): the one answer the caller
+/// and the callee's own build both take (blaze-build walk/track_caller.rs), so they agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrackedBy {
+    /// That fn's attribute, as the front end reads it (`FrontEnd::track_caller`): the selected
+    /// impl's fn, the fn itself, a body the language gives at the fn's own key
+    /// (`LanguageBody::OwnKey`), or the trait's declaration for a trait object's call.
+    Item(ItemKey),
+    /// A body the builder makes with no hidden location (`LanguageBody::Built`, `Callable`): a
+    /// closure's body, a fn item's or pointer's `Fn*` shim, a builtin clone, a coroutine's
+    /// entry. Never tracked, as rustc's `InstanceKind::requires_caller_location` answers
+    /// `false` for its shims (`FnPtrShim`, `CloneShim`) and blaze builds no
+    /// `closure_track_caller`.
+    LanguageBody,
+}
+
+impl TrackedBy {
+    /// The `Adts::track_caller` answer: the item's attribute as `program` reads it, or `false`.
+    pub(crate) fn answer<P: FrontEnd>(self, program: &P) -> Option<bool> {
+        match self {
+            TrackedBy::Item(item) => program.track_caller(item),
+            TrackedBy::LanguageBody => Some(false),
+        }
     }
 }
 
@@ -1111,8 +1155,7 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
     /// A lazy `ResolveError::Missing` is propagated as `BuildError::Select` so `make_asked` fills
     /// the missing impl bucket instead of falling back to the trait method (Rule 3).
     fn track_caller(&self, instance: Instance, ground: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
-        let item = track_caller_item(self.0, self.1, instance, ground)?;
-        Ok(self.0.track_caller(item))
+        Ok(track_caller_item(self.0, self, self.1, instance, ground)?.answer(self.0))
     }
 
     /// The library's `#[lang = "panic_location"]` struct (core/src/panic/location.rs).

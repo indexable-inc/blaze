@@ -2290,7 +2290,8 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
 /// Resolves a trait method `item` at concrete ground `args` (interned in `r.store.tys`) to its
 /// selected impl method `(impl_item, impl_args)` (with `impl_args` copied into `r.store.tys`).
 /// Returns `Ok(None)` when `item` is not a trait method or resolves to no distinct impl body
-/// (the trait's provided method). Every other outcome is an error: a resolution that fails
+/// (the trait's provided method, or an impl the language gives: no written impl holds and the
+/// solver's builtin rule does). Every other outcome is an error: a resolution that fails
 /// (no impl, overlap, a gap, a question no fill answers, a copy that does not take) never
 /// reads as "no impl" (before: `Ok(None)`, and the comptime call then ran the trait
 /// DECLARATION's body).
@@ -2338,7 +2339,25 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     let (mut made, mut hole) = (0u64, None);
     for _ in 0..MOST_ROUNDS {
         let world = BodyWorld { reveal: super::opaque_auto::Reveal::All, ..world_at(r, &scope) };
-        let out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
+        let mut out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
+        // A trait the LANGUAGE implements at these arguments (a closure's, a fn item's or a fn
+        // pointer's `Fn*`, a tuple's `Clone`, an async block's `Future`: the Reference, "Special
+        // types and traits"): no impl's text holds it, the solver's builtin rule does, as
+        // `callee_target` asks it. Its body is built at the instance (blaze-ladder run.rs
+        // `language_owner`), so there is no distinct impl body: `Ok(None)`, the answer before
+        // e6efa3d123 read EVERY refusal as (every closure call in a program with an `inline
+        // for` refused since; tests/d106_language_bodies.rs). A `NoImpl` the solver does not
+        // hold either stays the refusal below.
+        if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out {
+            let trait_args = r.store.maps.traits.get(&module).map(|t| t.generics as usize).and_then(|n| g_args.get(..n));
+            if let Some(trait_args) = trait_args {
+                match tc::holds(&world, trait_, trait_args, &mut ground, alloc) {
+                    Ok(true) if world.gaps.borrow().is_empty() => return Ok(None),
+                    Ok(_) => {}
+                    Err(e) => out = Err(e),
+                }
+            }
+        }
         let mut fills = world.fills.into_inner();
         if r.order == BuildOrder::Reversed {
             fills.reverse();

@@ -2146,7 +2146,10 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
     fn nounwind(&self, owner: ItemKey) -> Option<bool> { self.front.nounwind(owner) }
     fn fn_attrs(&self, owner: ItemKey) -> blaze_lir::func::FnAttrs { self.front.fn_attrs(owner) }
     fn track_caller(&self, instance: Instance, ground: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
-        let item = super::track_caller_item(self.front.0, self.front.1, instance, ground)?;
+        let item = match super::track_caller_item(self.front.0, &self.front, self.front.1, instance, ground)? {
+            super::TrackedBy::Item(item) => item,
+            by @ super::TrackedBy::LanguageBody => return Ok(by.answer(self.front.0)),
+        };
         if let Some(&hit) = self.cache.borrow().track_caller.get(&item) {
             return Ok(Some(hit));
         }
