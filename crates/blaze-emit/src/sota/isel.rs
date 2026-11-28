@@ -40,6 +40,7 @@ use crate::pass::{
     probe::PROBE_STEP,
     stack::{MOST_AREA, Nsaa, Stacked},
     tls_index::{DESC_ROOT_WORDS, TABLE_LEN_WORDS, TABLE_SLOTS},
+    variadic::{self, VarLoc},
 };
 
 const X3: Reg = 3;
@@ -2778,9 +2779,24 @@ fn size_of_stack_bytes(bytes: u32) -> Size {
     }
 }
 
+/// Where a signature [`check_sota_sig`] checks is used: what a C-variadic one may be there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SigSite {
+    /// The function's own signature: a C-variadic definition is refused
+    /// (`pass::variadic::VARIADIC_DEFINITION`: its `va_list` is not built by any emitter).
+    Definition,
+    /// A `call` / `call_indirect` / `invoke` / `invoke_indirect`: a C-variadic callee is called,
+    /// its `...` values placed by `pass::variadic::place_of` ([`check_varargs`]).
+    Call,
+    /// A `tail_call` / `tail_call_indirect` (explicit, `become`): a variadic one is refused, as
+    /// the baseline emitter refuses it (pass.rs `tail_call`).
+    TailCall,
+}
+
 /// Validates a C calling-convention signature within `Sota`'s ABI subset
-/// (register + stacked arguments, `sret` in `X8`, `byval`, `i128`, and up to 2 return values in `X0:X1`).
-fn check_sota_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, os: crate::Os) -> Result<(), TierError> {
+/// (register + stacked arguments, `sret` in `X8`, `byval`, `i128`, and up to 2 return values in
+/// `X0:X1`), used at `site`.
+fn check_sota_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, os: crate::Os, site: SigSite) -> Result<(), TierError> {
     let Some(rec) = view.sigs.get(sig_id.index()) else {
         return Err(TierError::Refused { tier: TIER, inst, what: "missing signature" });
     };
@@ -2789,7 +2805,12 @@ fn check_sota_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, os: crate::
         return Err(TierError::Refused { tier: TIER, inst, what: "unsupported calling convention" });
     }
     if rec.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
-        return Err(TierError::Refused { tier: TIER, inst, what: "variadic signature" });
+        match site {
+            SigSite::Call if conv == Some(Conv::C) => {}
+            SigSite::Call => return Err(TierError::Refused { tier: TIER, inst, what: "a variadic signature not of the C convention" }),
+            SigSite::Definition => return Err(TierError::Refused { tier: TIER, inst, what: variadic::VARIADIC_DEFINITION }),
+            SigSite::TailCall => return Err(TierError::Refused { tier: TIER, inst, what: "a variadic tail call" }),
+        }
     }
     let sig = view.sig(sig_id);
     if conv == Some(Conv::BlazeResult) && sig.rets.len() != 2 {
@@ -2855,10 +2876,71 @@ fn check_sota_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>, os: crate::
     Ok(())
 }
 
+/// The plan of one call's variable arguments: the register walk after the named parameters,
+/// the named stacked arguments' end, and how many variable arguments are stacked (each one's
+/// place is `pass::variadic::place_of`'s, walked again where it is used).
+#[derive(Clone, Copy)]
+struct VarPlan {
+    /// The register walk after the named parameters (Linux places `...` values on from here).
+    regs: Regs,
+    /// The named stacked arguments' end (`Nsaa::end`); stacked `...` slots start at
+    /// `variadic::slots_base` of it.
+    named_end: u32,
+    /// How many `...` values are stacked.
+    slots: u32,
+}
+
+impl VarPlan {
+    /// The call's whole outgoing stacked area, named and variable (`variadic::call_area`).
+    const fn area(self) -> u32 {
+        variadic::call_area(self.named_end, self.slots)
+    }
+}
+
+/// Plans the call at `inst` of signature `sig_id` with `argc` arguments from `view.extra[args_base..]`:
+/// the named ones as [`place_param`] places them, the ones past `sig.params` (a C-variadic
+/// callee's `...` values) as `pass::variadic::place_of` does, the one home of that rule (Apple:
+/// every one in an 8-byte stack slot; Linux AAPCS64: as a named one would go). A non-variadic
+/// signature plans no variable argument. `Err` names the argument that has no place.
+fn plan_call_args(
+    view: &View<'_>,
+    sig_id: SigId,
+    args_base: usize,
+    argc: usize,
+    os: crate::Os,
+    inst: usize,
+) -> Result<VarPlan, TierError> {
+    let refused = |what: &'static str| TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what };
+    let sig = view.sig(sig_id);
+    let variadic = sig.bits & blaze_lir::func::SigRec::VARIADIC != 0;
+    if argc < sig.params.len() || (!variadic && argc != sig.params.len()) {
+        return Err(refused("call argc mismatch"));
+    }
+    let mut regs = Regs::new(os);
+    let mut nsaa = Nsaa::new(os);
+    for p in sig.params {
+        place_param(p, &mut regs, &mut nsaa).ok_or(refused("unplaceable call arg"))?;
+    }
+    let named = VarPlan { regs, named_end: nsaa.end(), slots: 0 };
+    let mut walk = named.regs;
+    let mut slots = 0u32;
+    for k in sig.params.len()..argc {
+        let arg_v = at_u32(view.extra, args_base + k);
+        variadic::place_of(os, &mut walk, &mut slots, ty_at(view.tys, to_idx(arg_v))).map_err(|why| refused(why.why()))?;
+    }
+    let plan = VarPlan { slots, ..named };
+    if plan.area() >= MOST_AREA {
+        return Err(refused("stacked call arguments >= 1 MiB"));
+    }
+    Ok(plan)
+}
+
 /// Validates that `view` is inside `isel`'s AArch64 fused subset, returning `Err` naming the
-/// exact offending instruction of `view` (before any block reordering). `choose_a64_selector`
-/// (sota/mod.rs) runs it before choosing `isel`, so a function neither selector covers is refused
-/// there with the op named; this crate's `isel` entry runs it again for its other callers.
+/// exact offending instruction of `view` (before any block reordering). `a64_covers`
+/// (sota/mod.rs) runs it before choosing `isel`: a function neither selector covers is
+/// `Covers::No` there, the op named, and goes to the Reference record form as a stated route;
+/// this crate's `isel` entry runs it again for its other callers. Every refusal here is
+/// `TierError::Refused` (`a64_covers` reads only that variant as "not covered").
 pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: crate::Os) -> Result<(), TierError> {
     if view.head.ptr_bits != 64 {
         return Err(TierError::Refused { tier: TIER, inst: None, what: "non-64-bit pointers" });
@@ -2874,7 +2956,7 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
             }
         }
     }
-    check_sota_sig(view, SigId(view.head.sig), None, os)?;
+    check_sota_sig(view, SigId(view.head.sig), None, os, SigSite::Definition)?;
     for slot in view.slots {
         if slot.align > MOST_SLOT_ALIGN {
             return Err(TierError::Refused { tier: TIER, inst: None, what: "slot alignment > 4 KiB" });
@@ -3448,13 +3530,14 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
                     }
                 }
                 let sig_id = SigId(at_u32(view.extra, at + 1));
-                check_sota_sig(view, sig_id, Some(u32_of(inst)), os)?;
+                let is_tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
+                let site = if is_tail { SigSite::TailCall } else { SigSite::Call };
+                check_sota_sig(view, sig_id, Some(u32_of(inst)), os, site)?;
                 let sig = view.sig(sig_id);
                 let argc = to_idx(at_u32(view.extra, at + 2));
-                if argc != sig.params.len() {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "call argc mismatch" });
-                }
-                if matches!(op, Op::TailCall | Op::TailCallIndirect) {
+                // The named arguments and a C-variadic callee's `...` ones each have a place.
+                plan_call_args(view, sig_id, at + 3, argc, os, inst)?;
+                if is_tail {
                     let func_sig = view.sig(SigId(view.head.sig));
                     if sig.rets.len() != func_sig.rets.len()
                         || !sig.rets.iter().zip(func_sig.rets.iter()).all(|(a, b)| a.ty == b.ty && a.kind == b.kind && a.ext == b.ext)
@@ -3484,15 +3567,15 @@ pub(crate) fn check_subset(view: &View<'_>, has_lse: bool, has_crc32: bool, os: 
                     }
                 }
                 let sig_id = SigId(at_u32(view.extra, at + 1));
-                check_sota_sig(view, sig_id, Some(u32_of(inst)), os)?;
+                check_sota_sig(view, sig_id, Some(u32_of(inst)), os, SigSite::Call)?;
                 let unwind_blk = Block(at_u32(view.extra, at + 3));
                 if !view.block_kind(unwind_blk).is_landing() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "invoke unwind target not landing" });
                 }
                 let argc = to_idx(at_u32(view.extra, at + 4));
-                if argc != view.sig(sig_id).params.len() {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "invoke argc mismatch" });
-                }
+                // Stacked `...` values need no `sp` move here (the outgoing area is the frame's,
+                // fixed: `emit_sota_a64_with_abi_profile` step 0), so an `invoke` may stack them.
+                plan_call_args(view, sig_id, at + 5, argc, os, inst)?;
             }
             Op::Resume => {
                 let exc_v = to_idx(at_u32(view.data, inst));
@@ -3885,9 +3968,8 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
         let op = view.op(i);
         if matches!(op, Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect) {
             let at = to_idx(at_u32(view.data, i));
-            let sig = view.sig(SigId(at_u32(view.extra, at + 1)));
-            let mut regs = Regs::new(os);
-            let mut nsaa = Nsaa::new(os);
+            let sig_id = SigId(at_u32(view.extra, at + 1));
+            let sig = view.sig(sig_id);
             let mut byval_cur = 0u64;
             for p in sig.params {
                 if ParamKind::from_byte(p.kind) == Some(ParamKind::Byval) {
@@ -3898,9 +3980,15 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
                     byval_cur = byval_cur.next_multiple_of(align);
                     byval_cur += u64::from(facts.size);
                 }
-                let _ = place_param(p, &mut regs, &mut nsaa);
             }
-            max_out_area = max_out_area.max(u64::from(nsaa.end()));
+            // The named stacked arguments, then a C-variadic callee's stacked `...` slots.
+            let (argc, args_base) = if matches!(op, Op::Invoke | Op::InvokeIndirect) {
+                (to_idx(at_u32(view.extra, at + 4)), at + 5)
+            } else {
+                (to_idx(at_u32(view.extra, at + 2)), at + 3)
+            };
+            let plan = plan_call_args(&view, sig_id, args_base, argc, os, i)?;
+            max_out_area = max_out_area.max(u64::from(plan.area()));
             max_byval_bytes = max_byval_bytes.max(byval_cur);
         }
     }
@@ -16199,6 +16287,59 @@ pub(crate) fn emit_sota_a64_with_abi_profile<'a>(
                                     }
                                     let sz = size_of_stack_bytes(slot.bytes);
                                     emit_mem_off(&mut words, false, false, sz, rs, SP, slot.at);
+                                }
+                            }
+                        }
+                    }
+                    // 2b. A C-variadic callee's `...` values (the arguments past `sig.params`),
+                    //     each where `pass::variadic::place_of` puts it after the named ones: on
+                    //     Linux the next `x`/`v` register as a named one would take, past them (and
+                    //     on Apple always) an 8-byte slot of the fixed outgoing area from
+                    //     `variadic::slots_base` of the named stacked end. A slot holds the
+                    //     register's 64 bits; the callee's `va_arg` of an `int` reads its low 4
+                    //     bytes (little-endian), of a `long`, a pointer or a `double` all 8.
+                    if argc > sig.params.len() {
+                        let plan = plan_call_args(&view, sig_id, args_base, argc, os, inst)?;
+                        let base = variadic::slots_base(plan.named_end);
+                        let mut walk = plan.regs;
+                        let mut slots = 0u32;
+                        for k in sig.params.len()..argc {
+                            let arg_v = at_u32(view.extra, args_base + k);
+                            let arg_ty = ty_at(view.tys, to_idx(arg_v));
+                            let refused = |what: &'static str| TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what };
+                            match variadic::place_of(os, &mut walk, &mut slots, arg_ty).map_err(|why| refused(why.why()))? {
+                                VarLoc::Reg(Loc::X(dst_reg)) => {
+                                    let dst = GprCopyLoc::Reg(dst_reg);
+                                    match at_loc(&reg_alloc.loc_of, to_idx(arg_v)) {
+                                        AllocLoc::Gpr(s) => gpr_moves.push((dst, GprCopyLoc::Reg(u32::from(s)))),
+                                        AllocLoc::GprSpill(s) => gpr_moves.push((dst, GprCopyLoc::Spill(s))),
+                                        AllocLoc::RematConst(cval) => const_edge_writes.push((dst, RematWrite::Const(cval))),
+                                        AllocLoc::RematGlobal(g_inst) => const_edge_writes.push((dst, RematWrite::GlobalSym(g_inst))),
+                                        AllocLoc::None => {
+                                            let cval = at_opt(&const_u64, to_idx(arg_v)).ok_or(refused("unallocated non-const variadic call arg"))?;
+                                            const_edge_writes.push((dst, RematWrite::Const(cval)));
+                                        }
+                                        _ => return Err(refused("unexpected GPR variadic call arg loc")),
+                                    }
+                                }
+                                VarLoc::Reg(Loc::V(dst_reg, _)) => {
+                                    let dst = FpCopyLoc::Reg(dst_reg);
+                                    match at_loc(&reg_alloc.loc_of, to_idx(arg_v)) {
+                                        AllocLoc::Fp(s) => fp_moves.push((dst, FpCopyLoc::Reg(u32::from(s)))),
+                                        AllocLoc::FpSpill(s) => fp_moves.push((dst, FpCopyLoc::Spill(s))),
+                                        _ => return Err(refused("unexpected FP variadic call arg loc")),
+                                    }
+                                }
+                                // `place_of` gives no pair (an `i128` is `VarRefusal::Wide`).
+                                VarLoc::Reg(Loc::Pair(_)) => return Err(refused(variadic::VarRefusal::Wide.why())),
+                                VarLoc::Slot(offset) => {
+                                    if is_fp_ty(arg_ty).is_some() {
+                                        let vs = load_fp(&mut words, arg_v, V30);
+                                        emit_mem_off(&mut words, false, true, Size::X, vs, SP, base + offset);
+                                    } else {
+                                        let rs = load_gpr(&mut words, arg_v, X16);
+                                        emit_mem_off(&mut words, false, false, Size::X, rs, SP, base + offset);
+                                    }
                                 }
                             }
                         }
