@@ -9,9 +9,8 @@
 //! | here | used by | replaced by |
 //! |---|---|---|
 //! | [`RootPath`] | `NativeWorld::root`, which blaze-core's drivers take as a `std::path::Path` | a `Dir` handle from the start block, when the drivers open beneath a handle |
-//! | [`process_id`] | `Host`'s pid on a native `Io` | `blaze_sys`'s `getpid` |
-//! | [`thread_mark`], [`panicking`] | the debug check that a one-thread value and a started task end on the thread they began on (`sync::home`, `Cx`) | the thread's id from bstd's own thread start, and its unwinder's flag |
-//! | [`exit`] | `Host::exit` on a native `Io` | `blaze_sys`'s `exit_group` |
+//! | [`panicking`] | the debug check that a one-thread value and a started task end on the thread they began on (`sync::home`, `Cx`; the thread's mark itself is `blaze_sys`'s `thread_id`) | its unwinder's flag |
+//! | [`exit`], `exit_now`, [`fatal`] | `Host::exit` on a native `Io`, the end of `main` | `blaze_sys`'s `exit_group`: `std::process::exit` also flushes Rust std's stdout buffer (`std::rt::cleanup`), which a linked Rust-edition crate's `println!` may still fill, so it moves with `lang_start` |
 //! | [`catch_unwind`], [`resume_unwind`] | a task's panic failing only its task; the simulated exit's unwind | bstd's own unwinder entry (on `library/unwind`) |
 //! | [`LazyLock`], [`OnceLock`] | `bstd::sync`'s `Lazy` and `Once` | the same two on bstd's one wait |
 //! | [`run`], [`Exit`] | the entry of a program of the blaze edition (`bstd::entry`): the native world made from the process's arguments, environment and start directory, and the status handed to Rust std's `lang_start` | bstd's own entry on `blaze-sys`: the start block read directly, no `lang_start` |
@@ -355,7 +354,7 @@ pub(crate) fn hang(scope: &'static str, task: &'static str) -> ! {
          scope cancelled: a hang (rule bounded-progress); the process stops rather than free what the task borrows"
     );
     error_line(&said);
-    std::process::abort()
+    blaze_sys::posix::signal::abort()
 }
 
 /// The machine as the pool sees it (task/threads.rs, `Topology`): its cores in groups that
@@ -1012,12 +1011,11 @@ fn open_native_on(
     opened.map_err(|error| error.to_string())
 }
 
-/// `said` on standard error, as `error: <said>` and a line feed. A standard error that
-/// cannot be written to changes nothing: the status still says the program failed.
+/// `said` on standard error, as `error: <said>` and a line feed, in one vectored write
+/// ([`write_out`]). A standard error that cannot be written to changes nothing: the status
+/// still says the program failed, and there is nowhere left to say it.
 fn error_line(said: &str) {
-    use std::io::Write as _;
-    let mut err = std::io::stderr().lock();
-    let _ = err.write_all(b"error: ").and_then(|()| err.write_all(said.as_bytes())).and_then(|()| err.write_all(b"\n"));
+    let _unsaid = write_out(crate::out::Stream::Err, &[b"error: ", said.as_bytes(), b"\n"]);
 }
 
 /// `parts`, in order, on the process's `stream`, with the operating system when this
@@ -1101,7 +1099,8 @@ pub(crate) fn write_out(stream: crate::out::Stream, parts: &[&[u8]]) -> Result<(
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub(crate) fn process_id() -> u32 {
-    std::process::id()
+    // A process id is never negative (`getpid` cannot fail): the bits as they are.
+    blaze_sys::posix::thread::getpid().cast_unsigned()
 }
 
 /// Ends the process with `status`.
@@ -1112,13 +1111,18 @@ pub(crate) fn exit(status: i32) -> ! {
 
 /// Which OS thread this is: what a one-thread type ([`crate::sync::home`]) and a task's
 /// context remember at their start, to check in a debug build that they end where they began.
-pub(crate) type ThreadMark = std::thread::ThreadId;
+/// The kernel's id of the thread (`gettid` on Linux, `pthread_threadid_np` on macOS), which,
+/// unlike Rust std's `ThreadId`, the kernel may give again once the thread has ended: a check
+/// on a thread that took a dead thread's id passes. A value whose thread ended is gone with it
+/// in every use here (a task's context, a one-thread value on that thread's stack).
+pub(crate) type ThreadMark = u64;
 
 /// The calling thread's mark.
+#[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub(crate) fn thread_mark() -> ThreadMark {
-    std::thread::current().id()
+    blaze_sys::posix::thread::thread_id()
 }
 
 /// Whether the calling thread is unwinding: a debug check in a destructor says nothing then,
