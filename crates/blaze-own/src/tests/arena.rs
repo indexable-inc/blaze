@@ -8,6 +8,7 @@
 //! | container | plant | the line whose removal makes the control fail |
 //! |---|---|---|
 //! | `FrameVec` | `Plant::FrameRemoveSwaps` | frame_vec.rs, `FrameVec::remove`: `return self.raw.swap_remove(index);` |
+//! | `FrameVec` | `Plant::FrameReplaceRangeAppends` | frame_vec.rs, `try_replace_range`'s guard: `return;` under the plant |
 //! | `FrameString` | `Plant::FrameStringTruncateKeepsLen` | frame_string.rs, `FrameString::truncate`: `return;` under the plant |
 //! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant |
 //!
@@ -34,8 +35,10 @@ use crate::{
 };
 
 /// Room enough for a case's growth: every growth is a fresh block (never a resize), so a
-/// case's blocks add up, at most a few times its largest.
-const ROOM: usize = 1 << 16;
+/// case's blocks add up, at most a few times its largest, and `frame_vec_case`'s copies
+/// (`clone_in`, `split_off`, a rebuilt vector) add one block of its length a step: its
+/// length grows at most six a step over 48 steps, some 115 KiB of `Token`s at the most.
+const ROOM: usize = 1 << 18;
 
 /// Runs `case` over an arena of an `Inline` buffer whose frees, grows and shrinks are counted,
 /// then requires that none was made.
@@ -125,6 +128,24 @@ fn put_moves_and_copies_into_the_arena() -> Result<(), Broke> {
     })
 }
 
+/// A value that is `Clone` but not `Copy`, with no drop to lose.
+#[derive(Clone, Debug, PartialEq)]
+struct Plain(u64);
+
+#[test]
+fn put_clones_and_collects_into_the_arena() -> Result<(), Broke> {
+    in_arena(|arena| {
+        let cloned = arena.put_slice_clone(&[Plain(1), Plain(2)]);
+        cloned[0].0 = 9;
+        let collected = arena.put_iter((0..3).map(Plain));
+        let none = arena.put_iter(core::iter::empty::<Plain>());
+        let units = arena.put_iter([(), (), ()]);
+        same("put_slice_clone", cloned.iter().cloned(), [Plain(9), Plain(2)].into_iter())?;
+        same("put_iter", collected.iter().cloned(), (0..3).map(Plain))?;
+        same("put_iter of none and of units", [none.len(), units.len()].into_iter(), [0, 3].into_iter())
+    })
+}
+
 #[test]
 fn put_refuses_whole_when_the_arena_is_full() {
     let inline = Inline::<16>::new();
@@ -150,7 +171,7 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
             for _ in 0..tape.index(48, "steps") {
                 let len = model.len();
                 let v = tape.below(6, "value");
-                match tape.below(12, "op") {
+                match tape.below(21, "op") {
                     0 | 1 => {
                         ours.push(&arena, Token::new(v));
                         model.push(v);
@@ -203,6 +224,95 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
                     10 => {
                         same("pop", ours.pop().map(|t| t.value).into_iter(), model.pop().into_iter())?;
                     }
+                    12 => {
+                        let n = tape.index(len + 6, "n");
+                        ours.resize(&arena, n, Token::new(v));
+                        model.resize(n, v);
+                    }
+                    13 => {
+                        let n = tape.index(len + 6, "n");
+                        let mut made = 0;
+                        ours.resize_with(&arena, n, || {
+                            made += 1;
+                            Token::new(v + made)
+                        });
+                        let mut made = 0;
+                        model.resize_with(n, || {
+                            made += 1;
+                            v + made
+                        });
+                    }
+                    14 => {
+                        // Taken by value: some from the front, some from the back, the rest
+                        // dropped with the iterator; the front ones become the vector.
+                        let k = tape.index(len + 1, "front");
+                        let j = tape.index(len - k + 1, "back");
+                        let mut it = core::mem::take(&mut ours).into_iter();
+                        let front: StdVec<Token> = it.by_ref().take(k).collect();
+                        let back: StdVec<u64> = it.by_ref().rev().take(j).map(|t| t.value).collect();
+                        same("into_iter's rest", it.as_slice().iter().map(|t| t.value), model[k..len - j].iter().copied())?;
+                        same("into_iter's back", back.into_iter(), model[len - j..].iter().rev().copied())?;
+                        same("into_iter's length", [it.len()].into_iter(), [len - k - j].into_iter())?;
+                        drop(it);
+                        ours = FrameVec::from_iter_in(&arena, front);
+                        model.truncate(k);
+                    }
+                    15 => {
+                        let copy = ours.clone_in(&arena);
+                        same("clone_in", copy.iter().map(|t| t.value), model.iter().copied())?;
+                        tokens::check(2 * len)?;
+                    }
+                    16 => {
+                        let k = tape.index(6, "k");
+                        let mut other = FrameVec::from_iter_in(&arena, (0..k).map(|i| Token::new(v + i as u64)));
+                        ours.append(&arena, &mut other);
+                        same("append's emptied source", [other.len()].into_iter(), [0].into_iter())?;
+                        model.extend((0..k).map(|i| v + i as u64));
+                    }
+                    17 => {
+                        let at = tape.index(len + 1, "at");
+                        let tail = ours.split_off(&arena, at);
+                        let model_tail = model.split_off(at);
+                        same("split_off's tail", tail.iter().map(|t| t.value), model_tail.iter().copied())?;
+                        if tape.below(2, "rejoin") == 1 {
+                            // Back through the owning iterator.
+                            ours.extend(&arena, tail);
+                            model.extend(model_tail);
+                        }
+                    }
+                    18 => {
+                        let (a, b) = bounds(tape, len);
+                        let k = tape.index(6, "k") as u64;
+                        // A known count, or a hint of none (room made as the items come).
+                        if tape.below(2, "hinted") == 1 {
+                            ours.replace_range(&arena, a..b, (0..k).map(|i| Token::new(v + i)));
+                        } else {
+                            ours.replace_range(&arena, a..b, (0..2 * k).filter(|i| i % 2 == 0).map(|i| Token::new(v + i / 2)));
+                        }
+                        drop(model.splice(a..b, (0..k).map(|i| v + i)));
+                    }
+                    19 => {
+                        let k = tape.index(6, "k");
+                        ours.reserve(&arena, k);
+                        let spare = ours.spare_capacity_mut();
+                        if spare.len() < k {
+                            return Err(Broke::Oracle(format!("{} spare slots after reserving {k}", spare.len())));
+                        }
+                        for (i, slot) in spare[..k].iter_mut().enumerate() {
+                            slot.write(Token::new(v + i as u64));
+                        }
+                        // SAFETY: the `k` slots past the length were just written, within the
+                        // capacity the reserve made.
+                        unsafe { ours.set_len(len + k) };
+                        model.extend((0..k).map(|i| v + i as u64));
+                    }
+                    20 => {
+                        // At most six cloned, so a case's length grows by a bounded step.
+                        let a = tape.index(len + 1, "from");
+                        let b = a + tape.index((len - a).min(6) + 1, "count");
+                        ours.extend_from_within(&arena, a..b);
+                        model.extend_from_within(a..b);
+                    }
                     _ => {
                         ours.clear();
                         model.clear();
@@ -220,8 +330,10 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
     })
 }
 
-/// The refinement: `FrameVec`'s insert, remove, retain, dedup, extend, drain, sorted insert and
-/// freeze match std's `Vec`, run every drop once, and never call the arena back.
+/// The refinement: `FrameVec`'s insert, remove, retain, dedup, extend, drain, sorted insert,
+/// resize, owning iterator, clone, append, split, replace_range, spare capacity,
+/// extend_from_within and freeze match std's `Vec`, run every drop once, and never call the
+/// arena back.
 #[test]
 fn frame_vec_matches_std() {
     blaze_sim::check(cases(300), frame_vec_case);
@@ -232,6 +344,13 @@ fn frame_vec_matches_std() {
 fn the_oracle_catches_a_remove_that_swaps() {
     let run = |tape: &Tape, p: Plant| plant::with(p, || frame_vec_case(tape));
     blaze_sim::control(cases(300), Plant::Clean, Plant::FrameRemoveSwaps, "differs from the model", run);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_vec_matches_std`")]
+fn the_oracle_catches_a_replace_range_that_appends() {
+    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_vec_case(tape));
+    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameReplaceRangeAppends, "differs from the model", run);
 }
 
 /// Ten tokens `0..10` in `arena`.
@@ -287,6 +406,100 @@ fn frame_vec_stays_whole_when_user_code_panics() -> Result<(), Broke> {
     })
 }
 
+/// An iterator whose `len()` is `said` and which gives `gives` tokens.
+struct Liar {
+    said: usize,
+    gives: u64,
+    given: u64,
+}
+
+impl Iterator for Liar {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Token> {
+        (self.given < self.gives).then(|| {
+            self.given += 1;
+            Token::new(self.given)
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.said, Some(self.said))
+    }
+}
+
+impl ExactSizeIterator for Liar {}
+
+#[test]
+fn frame_vec_additions_stay_whole_when_user_code_panics() -> Result<(), Broke> {
+    tokens::fresh();
+    in_arena(|arena| {
+        // A clone that panics in a resize: none added, the value dropped.
+        let mut v = ten(&arena);
+        tokens::panic_on_clone(77);
+        panics(|| v.resize(&arena, 14, Token::new(77)))?;
+        same("after a panicking resize", v.iter().map(|t| t.value), 0..10)?;
+        tokens::check(10)?;
+
+        // A clone that panics in an extend_from_within: the clones before it stay.
+        tokens::panic_on_clone(3);
+        panics(|| v.extend_from_within(&arena, 1..6))?;
+        same("after a panicking extend_from_within", v.iter().map(|t| t.value), (0..10).chain(1..3))?;
+        tokens::check(12)?;
+        drop(v);
+
+        // A clone that panics in a clone_in: the clones before it dropped, the source whole.
+        let v = ten(&arena);
+        tokens::panic_on_clone(5);
+        panics(|| drop(v.clone_in(&arena)))?;
+        same("after a panicking clone_in", v.iter().map(|t| t.value), 0..10)?;
+        tokens::check(10)?;
+        drop(v);
+
+        // A maker that panics in a resize_with: what it made before stays.
+        let mut v = ten(&arena);
+        let mut made = 0;
+        panics(|| {
+            v.resize_with(&arena, 15, || {
+                assert!(made != 3, "in the maker");
+                made += 1;
+                Token::new(99 + made)
+            })
+        })?;
+        same("after a panicking resize_with", v.iter().map(|t| t.value), (0..10).chain(100..103))?;
+        tokens::check(13)?;
+        drop(v);
+
+        // An iterator that panics in a replace_range: the range gone, what it gave in its place.
+        let mut v = ten(&arena);
+        panics(|| v.replace_range(&arena, 2..5, (0..5).map(|i| if i == 3 { panic!("in the iterator") } else { Token::new(50 + i) })))?;
+        same("after a panicking replace_range", v.iter().map(|t| t.value), [0, 1, 50, 51, 52, 5, 6, 7, 8, 9].into_iter())?;
+        tokens::check(10)?;
+        drop(v);
+
+        // A drop that panics in an owning iterator's drop: the rest are still dropped.
+        let mut it = ten(&arena).into_iter();
+        drop(it.next());
+        tokens::panic_on_drop(4);
+        panics(|| drop(it))?;
+        tokens::check(0)?;
+
+        // A clone that panics in `put_slice_clone`: the clones before it dropped.
+        let items: StdVec<Token> = (0..5).map(Token::new).collect();
+        tokens::panic_on_clone(3);
+        panics(|| drop(arena.put_slice_clone(&items)))?;
+        tokens::check(5)?;
+        drop(items);
+
+        // An iterator that lies about its length to `put_iter`, short or long: a panic, and
+        // every item it gave dropped.
+        panics(|| drop(arena.put_iter(Liar { said: 5, gives: 3, given: 0 })))?;
+        tokens::check(0)?;
+        panics(|| drop(arena.put_iter(Liar { said: 2, gives: 3, given: 0 })))?;
+        tokens::check(0)
+    })
+}
+
 /// Every refused growth leaves the vector as it was: the `try_` forms of the added methods over
 /// a buffer that holds four `u64`s.
 #[test]
@@ -305,6 +518,27 @@ fn frame_vec_refusals_keep_the_contents() {
     assert_eq!(refused.value, 25);
     assert_eq!(v.as_slice(), [10, 20, 30, 40]);
     assert!(FrameVec::<u64>::try_from_iter_in(&arena, [1]).is_err(), "a second vector gets no room");
+    // The added methods' refusals.
+    assert!(matches!(v.try_resize(&arena, 6, 0), Err(AllocFailure::Refused { .. })));
+    assert!(matches!(v.try_resize_with(&arena, 6, || 0), Err(AllocFailure::Refused { .. })));
+    assert!(matches!(v.try_extend_from_within(&arena, 0..2), Err(AllocFailure::Refused { .. })));
+    assert!(matches!(v.try_replace_range(&arena, 1..2, [1, 2, 3]), Err(AllocFailure::Refused { .. })));
+    assert!(v.try_clone_in(&arena).is_err(), "no room for a copy");
+    assert!(v.try_split_off(&arena, 2).is_err(), "no room for the tail");
+    let elsewhere = testing::arena();
+    let mut other = FrameVec::<u64>::from_iter_in(&elsewhere, [50]);
+    assert!(matches!(v.try_append(&arena, &mut other), Err(AllocFailure::Refused { .. })));
+    assert_eq!(other.as_slice(), [50], "a refused append leaves the source");
+    assert!(arena.try_put_slice_clone(&[1u64]).is_err());
+    assert!(arena.try_put_iter([1u64]).is_err());
+    assert_eq!(v.as_slice(), [10, 20, 30, 40], "every refusal left the vector");
+    // Those that need no room: a shrinking resize, an empty split, a replace no longer than its
+    // range.
+    v.try_resize(&arena, 4, 0).expect("the same length needs no room");
+    assert!(v.try_split_off(&arena, 4).expect("an empty tail needs no block").is_empty());
+    v.try_replace_range(&arena, 1..3, [21, 31]).expect("two for two needs no room");
+    assert_eq!(v.as_slice(), [10, 21, 31, 40]);
+    v.try_replace_range(&arena, 1..3, [20, 30]).expect("two for two needs no room");
     // The ones that need no room still work.
     assert_eq!(v.remove(0), 10);
     v.try_insert(&arena, 0, 5).expect("the room `remove` left");

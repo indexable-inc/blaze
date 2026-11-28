@@ -223,6 +223,7 @@ pub use frame_vec::{
     UnmanagedVec,
 };
 pub use frame_vec::Drain as FrameDrain;
+pub use frame_vec::IntoIter as FrameIntoIter;
 pub use lz77::{
     FseSeqEncTables, LZ77_DEF_BUCKETS, LZ77_FAST_HASH_SIZE, count_seq_symbols_fast,
     fse_pack_sequences_fast, huff_encode_stream_checked_raw, huff_encode_stream_raw,

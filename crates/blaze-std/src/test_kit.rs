@@ -413,32 +413,14 @@ impl<'a, T: Copy + 'a> Extend<&'a T> for List<T> {
     }
 }
 
-/// A [`List`] taken by value, front first.
-pub struct IntoIter<T>(FrameVec<'static, T>);
-
-impl<T> Iterator for IntoIter<T> {
-    type Item = T;
-    fn next(&mut self) -> Option<T> {
-        self.0.pop()
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.0.len(), Some(self.0.len()))
-    }
-}
-
-impl<T> ExactSizeIterator for IntoIter<T> {}
-
-/// Reversed once in place, then popped from the end: front first, no copy, no `unsafe`.
-fn into_iter_of<T>(mut items: FrameVec<'static, T>) -> IntoIter<T> {
-    items.as_mut_slice().reverse();
-    IntoIter(items)
-}
+/// A [`List`], [`Map`] or [`Set`] taken by value, front first: the arena vector's own.
+pub type IntoIter<T> = blaze_own::FrameIntoIter<'static, T>;
 
 impl<T> IntoIterator for List<T> {
     type Item = T;
     type IntoIter = IntoIter<T>;
     fn into_iter(self) -> IntoIter<T> {
-        into_iter_of(self.0)
+        self.0.into_iter()
     }
 }
 
@@ -956,7 +938,7 @@ impl<K, V> IntoIterator for Map<K, V> {
     type Item = (K, V);
     type IntoIter = IntoIter<(K, V)>;
     fn into_iter(self) -> IntoIter<(K, V)> {
-        into_iter_of(self.0)
+        self.0.into_iter()
     }
 }
 
@@ -1092,7 +1074,7 @@ impl<T> IntoIterator for Set<T> {
     type Item = T;
     type IntoIter = IntoIter<T>;
     fn into_iter(self) -> IntoIter<T> {
-        into_iter_of(self.0)
+        self.0.into_iter()
     }
 }
 

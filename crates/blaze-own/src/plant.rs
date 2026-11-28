@@ -36,6 +36,8 @@ pub(crate) enum Plant {
     FrameStringTruncateKeepsLen,
     /// `FrameDeque`'s growth copies a full ring as it lies in the block, as if it never wrapped.
     FrameDequeGrowKeepsWrap,
+    /// `FrameVec::replace_range` leaves the new items at the end, never moved to the range.
+    FrameReplaceRangeAppends,
 }
 
 std::thread_local! {

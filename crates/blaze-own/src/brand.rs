@@ -361,24 +361,95 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
 
     /// [`Arena::put_slice`], with a refusal returned.
     pub fn try_put_slice<T: Copy>(self, items: &[T]) -> Result<&'a mut [T], AllocFailure> {
-        let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len: 0, additional: items.len() };
-        let layout = Layout::array::<T>(items.len()).map_err(|_| overflow)?;
-        if layout.size() == 0 {
-            // SAFETY: zero bytes (no item, or items sized zero, `Copy` so they need no drop):
-            // any aligned non-null address holds `items.len()` of them.
-            return Ok(unsafe { core::slice::from_raw_parts_mut(NonNull::<T>::dangling().as_ptr(), items.len()) });
-        }
-        let block = self
-            .alloc
-            .allocate(layout)
-            .map_err(|_| AllocFailure::Refused { what: type_name::<T>(), layout })?;
-        let dst: NonNull<T> = block.cast();
-        // SAFETY: the block is fresh, sized and aligned for `items.len()` `T`s, so it does not
-        // overlap `items`; `T: Copy`, so a bitwise copy is a copy. It lives for `'a`
-        // (`Arena`'s point 2) and is handed out here only.
+        let dst = self.try_block::<T>(items.len())?;
+        // SAFETY: the block is fresh (or zero bytes), sized and aligned for `items.len()` `T`s,
+        // so it does not overlap `items`; `T: Copy`, so a bitwise copy is a copy. It lives for
+        // `'a` (`Arena`'s point 2) and is handed out here only.
         unsafe {
             ptr::copy_nonoverlapping(items.as_ptr(), dst.as_ptr(), items.len());
             Ok(core::slice::from_raw_parts_mut(dst.as_ptr(), items.len()))
+        }
+    }
+
+    /// Clones of `items` in the arena, for `'a`. Their destructors never run (as
+    /// [`Arena::put`]'s); a clone that panics drops the clones made before it.
+    #[inline]
+    #[track_caller]
+    pub fn put_slice_clone<T: Clone>(self, items: &[T]) -> &'a mut [T] {
+        match self.try_put_slice_clone(items) {
+            Ok(placed) => placed,
+            Err(why) => fail_in(why, &self.alloc),
+        }
+    }
+
+    /// [`Arena::put_slice_clone`], with a refusal returned (no clone made).
+    pub fn try_put_slice_clone<T: Clone>(self, items: &[T]) -> Result<&'a mut [T], AllocFailure> {
+        let dst = self.try_block::<T>(items.len())?;
+        // SAFETY: the block is fresh (or zero bytes), sized and aligned for `items.len()` `T`s,
+        // live for `'a` (`Arena`'s point 2), and handed out here only.
+        Ok(unsafe { fill(dst, items.len(), |at| items[at].clone()) })
+    }
+
+    /// The items of a known-length iterator in the arena, for `'a`, in order. Their destructors
+    /// never run (as [`Arena::put`]'s); an iterator that panics drops the items placed before.
+    ///
+    /// # Panics
+    ///
+    /// When the iterator gives fewer or more items than its `len()` said (the ones placed are
+    /// dropped), or when the arena refuses (naming it).
+    #[inline]
+    #[track_caller]
+    pub fn put_iter<T, It>(self, items: It) -> &'a mut [T]
+    where
+        It: IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    {
+        match self.try_put_iter(items) {
+            Ok(placed) => placed,
+            Err(why) => fail_in(why, &self.alloc),
+        }
+    }
+
+    /// [`Arena::put_iter`], with a refusal returned (the iterator dropped untaken).
+    ///
+    /// # Panics
+    ///
+    /// When the iterator gives fewer or more items than its `len()` said.
+    #[track_caller]
+    pub fn try_put_iter<T, It>(self, items: It) -> Result<&'a mut [T], AllocFailure>
+    where
+        It: IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    {
+        let mut items = items.into_iter();
+        let len = items.len();
+        let dst = self.try_block::<T>(len)?;
+        // SAFETY: the block is fresh (or zero bytes), sized and aligned for `len` `T`s, live for
+        // `'a` (`Arena`'s point 2), and handed out here only.
+        let placed = unsafe {
+            fill(dst, len, |at| match items.next() {
+                Some(item) => item,
+                None => panic!("blaze_own::Arena::put_iter: the iterator said {len} items and gave {at}"),
+            })
+        };
+        if items.next().is_some() {
+            // The placed items are the caller's no longer: they are dropped here, once.
+            // SAFETY: `placed` holds `len` values, read nowhere after this.
+            unsafe { ptr::drop_in_place(placed) };
+            panic!("blaze_own::Arena::put_iter: the iterator said {len} items and gave more");
+        }
+        Ok(placed)
+    }
+
+    /// A block for `len` `T`s: fresh from the arena, or a dangling aligned address when that
+    /// is zero bytes.
+    fn try_block<T>(self, len: usize) -> Result<NonNull<T>, AllocFailure> {
+        let overflow = AllocFailure::CapacityOverflow { what: type_name::<T>(), len: 0, additional: len };
+        let layout = Layout::array::<T>(len).map_err(|_| overflow)?;
+        if layout.size() == 0 {
+            return Ok(NonNull::dangling());
+        }
+        match self.alloc.allocate(layout) {
+            Ok(block) => Ok(block.cast()),
+            Err(_) => Err(AllocFailure::Refused { what: type_name::<T>(), layout }),
         }
     }
 
@@ -409,6 +480,28 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     pub fn fail(self, failure: AllocFailure) -> ! {
         fail_in(failure, &self.alloc)
     }
+}
+
+/// Writes `make(0)..make(len)` to `dst` and lends the slice for `'a`. A `make` that panics drops
+/// the values written before it, once; nothing is left half-counted.
+///
+/// # Safety
+///
+/// `dst` is valid for writes of `len` `T`s, aligned, live for `'a`, and lent nowhere else.
+unsafe fn fill<'a, T>(dst: NonNull<T>, len: usize, mut make: impl FnMut(usize) -> T) -> &'a mut [T] {
+    let mut written = DropGuard::new(0usize, |written| {
+        // SAFETY: slots `0..written` hold the values written so far, dropped once here.
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(dst.as_ptr(), written)) };
+    });
+    while *written < len {
+        let value = make(*written);
+        // SAFETY: `*written < len`: an empty slot of the block.
+        unsafe { dst.as_ptr().add(*written).write(value) };
+        *written += 1;
+    }
+    let _ = DropGuard::dismiss(written);
+    // SAFETY: slots `0..len` hold values; the block is the caller's to lend for `'a`.
+    unsafe { core::slice::from_raw_parts_mut(dst.as_ptr(), len) }
 }
 
 /// Moves `value` to `at` and lends it for `'a`.

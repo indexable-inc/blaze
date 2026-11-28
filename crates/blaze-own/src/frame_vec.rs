@@ -22,7 +22,7 @@ use core::{
     hash::{Hash, Hasher},
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{DropGuard, ManuallyDrop, size_of},
+    mem::{DropGuard, ManuallyDrop, MaybeUninit, size_of},
     ops::{Bound, Deref, DerefMut, Index, IndexMut, RangeBounds},
     ptr::{self, NonNull},
     slice::{self, SliceIndex},
@@ -375,7 +375,9 @@ impl<T, I: LenIdx> RawParts<T, I> {
     ///
     /// # Safety
     ///
-    /// The caller has already ensured `self.capacity() - self.len() >= other.len()`.
+    /// The caller has already ensured `self.capacity() - self.len() >= other.len()`, and
+    /// `other` does not overlap the slots past `self.len()` (it may be the vector's own live
+    /// slots: `extend_from_within`).
     unsafe fn extend_from_slice_unchecked(&mut self, other: &[T])
     where
         T: Clone,
@@ -391,16 +393,17 @@ impl<T, I: LenIdx> RawParts<T, I> {
             // SAFETY: `*c <= initial_len + other.len() <= capacity <= I::MAX_USIZE`.
             *len_slot = unsafe { I::from_usize(*c).unwrap_unchecked() };
         });
-        // SAFETY: caller reserved at least `other.len()` slots past `count`, and `other` cannot
-        // alias `self` because `&mut self` is exclusive.
+        // SAFETY: caller reserved at least `other.len()` slots past `count`, and `other` does
+        // not overlap them (the caller's contract; `&mut self` borrows the parts, not the block).
         unsafe { T::clone_to(other, dst, &mut guard) };
     }
 
-    /// Fills `n` copies of `value` into an empty buffer with `capacity >= n`.
+    /// Appends `n` copies of `value` (`n - 1` clones, then `value` itself), committing the
+    /// length of what landed even if a clone panics. `n == 0` drops `value`.
     ///
     /// # Safety
     ///
-    /// `self.len() == 0` and `self.capacity() >= n`.
+    /// `self.capacity() - self.len() >= n`.
     unsafe fn fill_elem_unchecked(&mut self, value: T, n: usize)
     where
         T: Clone,
@@ -408,21 +411,23 @@ impl<T, I: LenIdx> RawParts<T, I> {
         if n == 0 {
             return;
         }
-        let mut written = 0usize;
+        let start = self.len();
+        let mut written = start;
         let dst = self.as_mut_ptr();
         let len_slot = &mut self.len;
         let mut guard = DropGuard::new(&mut written, |w| {
-            // SAFETY: `*w <= n <= capacity <= I::MAX_USIZE`.
+            // SAFETY: `*w <= start + n <= capacity <= I::MAX_USIZE`.
             *len_slot = unsafe { I::from_usize(*w).unwrap_unchecked() };
         });
         for _ in 0..(n - 1) {
             let cloned = value.clone();
-            // SAFETY: `*guard < n - 1 < capacity`, so slot `*guard` is within the allocation.
+            // SAFETY: `*guard < start + n - 1 < capacity`, so slot `*guard` is within the
+            // allocation and holds no value.
             unsafe { dst.add(**guard).write(cloned) };
             **guard += 1;
         }
         // Move the original `value` into the final slot without an extra clone.
-        // SAFETY: `*guard == n - 1 < capacity`.
+        // SAFETY: `*guard == start + n - 1 < capacity`.
         unsafe { dst.add(**guard).write(value) };
         **guard += 1;
     }
@@ -1677,6 +1682,358 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
             Ok(at) => at,
             Err(refused) => fail_in(refused.why, arena.inner()),
         }
+    }
+}
+
+// The rest of `Vec`'s surface, the arena first after `self`. Each
+// growing method has a `try_` form whose refusal leaves the vector as it was (but
+// `try_replace_range`, which says what a late refusal leaves), and a panicking one that names
+// the arena. None frees, grows in place or shrinks through the arena (`Arena`'s point 1).
+impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
+    /// Makes the length `new_len`: the tail cut and dropped, or clones of `value` appended
+    /// (`value` itself the last). A clone that panics leaves the ones before it.
+    pub fn try_resize<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, new_len: usize, value: T) -> Result<(), AllocFailure>
+    where
+        T: Clone,
+    {
+        let len = self.len();
+        if new_len <= len {
+            self.raw.truncate(new_len);
+            return Ok(());
+        }
+        let more = new_len - len;
+        self.try_reserve(arena, more)?;
+        // SAFETY: `try_reserve` made room for `more` past `len`.
+        unsafe { self.raw.fill_elem_unchecked(value, more) };
+        Ok(())
+    }
+
+    /// [`FrameVec::try_resize`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn resize<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, new_len: usize, value: T)
+    where
+        T: Clone,
+    {
+        if let Err(failure) = self.try_resize(arena, new_len, value) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    /// Makes the length `new_len`: the tail cut and dropped, or `make()`'s values appended. A
+    /// `make` that panics leaves the values it made before.
+    pub fn try_resize_with<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        new_len: usize,
+        mut make: impl FnMut() -> T,
+    ) -> Result<(), AllocFailure> {
+        let len = self.len();
+        if new_len <= len {
+            self.raw.truncate(new_len);
+            return Ok(());
+        }
+        self.try_reserve(arena, new_len - len)?;
+        for _ in len..new_len {
+            let value = make();
+            // SAFETY: room for `new_len - len` was made past `len`; each push takes one slot of
+            // it and counts it at once, so a later panic in `make` leaves no hole.
+            unsafe { self.raw.push_unchecked(value) };
+        }
+        Ok(())
+    }
+
+    /// [`FrameVec::try_resize_with`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn resize_with<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, new_len: usize, make: impl FnMut() -> T) {
+        if let Err(failure) = self.try_resize_with(arena, new_len, make) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    /// A clone of the vector in `arena` (any arena: the copy's lifetime is that arena's).
+    /// A clone that panics drops the clones before it.
+    pub fn try_clone_in<'b, A: Allocator>(&self, arena: &BrandedBump<'b, A>) -> Result<FrameVec<'b, T, I>, AllocFailure>
+    where
+        T: Clone,
+    {
+        let mut copy = FrameVec::try_with_capacity_in(arena, self.len())?;
+        // SAFETY: `copy` is empty with room for `self.len()`, a block of its own that `self`'s
+        // slice does not overlap.
+        unsafe { copy.raw.extend_from_slice_unchecked(self.as_slice()) };
+        Ok(copy)
+    }
+
+    /// [`FrameVec::try_clone_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn clone_in<'b, A: Allocator>(&self, arena: &BrandedBump<'b, A>) -> FrameVec<'b, T, I>
+    where
+        T: Clone,
+    {
+        match self.try_clone_in(arena) {
+            Ok(copy) => copy,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
+    /// Moves every element of `other` to the end of `self`, in order, leaving `other` empty (its
+    /// block stays the arena's).
+    pub fn try_append<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, other: &mut FrameVec<'_, T, I>) -> Result<(), AllocFailure> {
+        let more = other.len();
+        self.try_reserve(arena, more)?;
+        let len = self.len();
+        // SAFETY: `try_reserve` made room for `more` past `len`; `other` is another vector (both
+        // borrowed mutably), so its block does not overlap `self`'s. Its `more` values move
+        // bitwise, and its length is zeroed, so each is owned once, by `self`.
+        unsafe {
+            ptr::copy_nonoverlapping(other.raw.as_ptr(), self.raw.as_mut_ptr().add(len), more);
+            other.raw.len = I::ZERO;
+            // `len + more <= capacity <= I::MAX_USIZE` after the reserve.
+            self.raw.len = I::from_usize(len + more).unwrap_unchecked();
+        }
+        Ok(())
+    }
+
+    /// [`FrameVec::try_append`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn append<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, other: &mut FrameVec<'_, T, I>) {
+        if let Err(failure) = self.try_append(arena, other) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    /// The elements `at..` moved into a new vector in `arena`, `self` keeping `..at`.
+    ///
+    /// # Panics
+    ///
+    /// When `at > len`.
+    #[track_caller]
+    pub fn try_split_off<'b, A: Allocator>(&mut self, arena: &BrandedBump<'b, A>, at: usize) -> Result<FrameVec<'b, T, I>, AllocFailure> {
+        let len = self.len();
+        assert!(at <= len, "split_off index (is {at}) should be <= len (is {len})");
+        let moved = len - at;
+        let mut tail = FrameVec::try_with_capacity_in(arena, moved)?;
+        // SAFETY: slots `at..len` hold values; `tail` is empty with room for `moved` in a block
+        // of its own. The values move bitwise, `self`'s length drops to `at` (which fits, as
+        // `at <= len`) and `tail`'s rises to `moved` (within its capacity), so each is owned once.
+        unsafe {
+            ptr::copy_nonoverlapping(self.raw.as_ptr().add(at), tail.raw.as_mut_ptr(), moved);
+            self.raw.len = I::from_usize(at).unwrap_unchecked();
+            tail.raw.len = I::from_usize(moved).unwrap_unchecked();
+        }
+        Ok(tail)
+    }
+
+    /// [`FrameVec::try_split_off`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn split_off<'b, A: Allocator>(&mut self, arena: &BrandedBump<'b, A>, at: usize) -> FrameVec<'b, T, I> {
+        match self.try_split_off(arena, at) {
+            Ok(tail) => tail,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
+    /// Replaces the elements of `range` (dropped) with `items`, in order: `Vec::splice` taken
+    /// whole, with nothing returned (an eager replace; `drain(range)` first gives the removed
+    /// ones). Room for `items`' size hint is made before anything changes, so a refusal of it
+    /// leaves the vector as it was; a refusal after that (an iterator that gives more than its
+    /// hint) leaves the range removed and the items placed so far in its place, the item that
+    /// met the refusal dropped and the rest not taken. An iterator that panics leaves the range
+    /// removed and what it gave in its place.
+    ///
+    /// # Panics
+    ///
+    /// When the range starts after it ends or ends past `len`.
+    #[track_caller]
+    pub fn try_replace_range<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        range: impl RangeBounds<usize>,
+        items: impl IntoIterator<Item = T>,
+    ) -> Result<(), AllocFailure> {
+        let (start, end) = bounds(&range, self.len());
+        let items = items.into_iter();
+        let hint = items.size_hint().0;
+        let removed = end - start;
+        if hint > removed {
+            self.try_reserve(arena, hint - removed)?;
+        }
+        drop(self.drain(start..end));
+        let kept = self.len();
+        // However the appending ends (done, refused, or a panic in the iterator), what it
+        // appended is turned from the end into the range's place. A rotation runs no user code.
+        let mut this = DropGuard::new(&mut *self, move |v: &mut FrameVec<'id, T, I>| {
+            #[cfg(test)]
+            if crate::plant::on(crate::plant::Plant::FrameReplaceRangeAppends) {
+                return;
+            }
+            let added = v.len() - kept;
+            v.as_mut_slice()[start..].rotate_right(added);
+        });
+        this.try_extend(arena, items)
+    }
+
+    /// [`FrameVec::try_replace_range`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn replace_range<A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        range: impl RangeBounds<usize>,
+        items: impl IntoIterator<Item = T>,
+    ) {
+        if let Err(failure) = self.try_replace_range(arena, range, items) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    /// Clones of the elements of `range` appended, in order. A clone that panics leaves the
+    /// ones before it.
+    ///
+    /// # Panics
+    ///
+    /// When the range starts after it ends or ends past `len`.
+    #[track_caller]
+    pub fn try_extend_from_within<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, range: impl RangeBounds<usize>) -> Result<(), AllocFailure>
+    where
+        T: Clone,
+    {
+        let (start, end) = bounds(&range, self.len());
+        self.try_reserve(arena, end - start)?;
+        let base = self.raw.as_ptr();
+        // SAFETY: slots `start..end` (`end <= len`) hold values, read through `base` (the block
+        // after the reserve); the clones go to the empty slots `len..len + (end - start)` the
+        // reserve made, which do not overlap them, and `extend_from_slice_unchecked` borrows
+        // only the vector's parts, not its block.
+        unsafe {
+            let source = slice::from_raw_parts(base.add(start), end - start);
+            self.raw.extend_from_slice_unchecked(source);
+        }
+        Ok(())
+    }
+
+    /// [`FrameVec::try_extend_from_within`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn extend_from_within<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, range: impl RangeBounds<usize>)
+    where
+        T: Clone,
+    {
+        if let Err(failure) = self.try_extend_from_within(arena, range) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    /// The slots past the length, empty: written, then counted with [`FrameVec::set_len`].
+    #[inline]
+    pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
+        let len = self.len();
+        // SAFETY: slots `len..capacity` lie inside the block (or `T` is zero-sized, any count of
+        // which is zero bytes at an aligned address), hold no value, and are lent only through
+        // `&mut self`; `MaybeUninit<T>` has `T`'s layout and asks nothing of the bytes.
+        unsafe { slice::from_raw_parts_mut(self.raw.as_mut_ptr().add(len).cast::<MaybeUninit<T>>(), self.capacity() - len) }
+    }
+
+    /// Sets the length to `new_len`, dropping and initializing nothing.
+    ///
+    /// # Safety
+    ///
+    /// `new_len <= self.capacity()`; slots `0..new_len` hold initialized values (those past the
+    /// old length written through [`FrameVec::spare_capacity_mut`]); and a cut leaves the cut
+    /// values to the caller (they are not dropped).
+    #[inline]
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.capacity(), "set_len {new_len} past the capacity {}", self.capacity());
+        // SAFETY: `new_len <= capacity <= I::MAX_USIZE` (the caller's contract).
+        self.raw.len = unsafe { I::from_usize(new_len).unwrap_unchecked() };
+    }
+}
+
+/// A [`FrameVec`] taken by value: its elements, front first (or back first), each moved out
+/// once. Dropping it drops the ones not taken; it frees nothing (the block is the arena's).
+pub struct IntoIter<'id, T> {
+    base: NonNull<T>,
+    /// The elements not yet taken: `next..end`.
+    next: usize,
+    end: usize,
+    _brand: Brand<'id>,
+    _owns: PhantomData<T>,
+}
+
+// SAFETY: an `IntoIter` owns the elements not yet taken, as the `FrameVec` it was did.
+unsafe impl<T: Send> Send for IntoIter<'_, T> {}
+// SAFETY: `&IntoIter` reaches only `&[T]` (`as_slice`).
+unsafe impl<T: Sync> Sync for IntoIter<'_, T> {}
+
+impl<'id, T, I: LenIdx> IntoIterator for FrameVec<'id, T, I> {
+    type Item = T;
+    type IntoIter = IntoIter<'id, T>;
+
+    #[inline]
+    fn into_iter(self) -> IntoIter<'id, T> {
+        // The vector's drop does not run: the iterator owns its elements from here.
+        let this = ManuallyDrop::new(self);
+        IntoIter { base: this.raw.ptr_non_null(), next: 0, end: this.raw.len(), _brand: Brand::PHANTOM, _owns: PhantomData }
+    }
+}
+
+impl<T> IntoIter<'_, T> {
+    /// The elements not yet taken.
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: slots `next..end` hold values not yet taken.
+        unsafe { slice::from_raw_parts(self.base.as_ptr().add(self.next), self.end - self.next) }
+    }
+}
+
+impl<T> Iterator for IntoIter<'_, T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if self.next == self.end {
+            return None;
+        }
+        // SAFETY: `next < end`: a value not yet taken, read once (`next` moves past it).
+        let value = unsafe { self.base.as_ptr().add(self.next).read() };
+        self.next += 1;
+        Some(value)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.end - self.next;
+        (left, Some(left))
+    }
+}
+
+impl<T> DoubleEndedIterator for IntoIter<'_, T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        if self.next == self.end {
+            return None;
+        }
+        self.end -= 1;
+        // SAFETY: the old `end - 1` is a value not yet taken, read once (`end` moves below it).
+        Some(unsafe { self.base.as_ptr().add(self.end).read() })
+    }
+}
+
+impl<T> ExactSizeIterator for IntoIter<'_, T> {}
+impl<T> FusedIterator for IntoIter<'_, T> {}
+
+impl<T: fmt::Debug> fmt::Debug for IntoIter<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("IntoIter").field(&self.as_slice()).finish()
+    }
+}
+
+// Not `may_dangle` in `'id`: the elements sit in the arena borrowed for `'id`, and dropping them
+// reads that memory (`Arena`'s point 4, as for `FrameVec`).
+impl<T> Drop for IntoIter<'_, T> {
+    fn drop(&mut self) {
+        let (next, end) = (self.next, self.end);
+        // Marked taken first, so a drop that panics cannot see one dropped twice.
+        self.next = end;
+        // SAFETY: slots `next..end` hold values not yet taken, dropped once here; a panicking
+        // drop among them still drops the rest (`drop_in_place` of a slice).
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.base.as_ptr().add(next), end - next)) };
     }
 }
 
