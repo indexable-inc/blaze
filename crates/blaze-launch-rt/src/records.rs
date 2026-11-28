@@ -91,7 +91,7 @@ unsafe impl Send for Loaded {}
 
 /// The hex of an id's first bytes, as a refusal names a record.
 fn short(id: &[u8; 32]) -> String {
-    use std::fmt::Write;
+    use core::fmt::Write;
 
     let mut out = String::new(); // alloc: an error's text
     // A `String` takes every write.
