@@ -133,7 +133,7 @@ mod tests {
     //! `test procs::files::tests::each_crate_is_shown_its_own_package ... ok`
 
     use std::path::{Path, PathBuf};
-    use std::string::String;
+    use std::string::{String, ToString};
     use std::vec::Vec;
     use std::{format, vec};
 
@@ -274,8 +274,9 @@ mod tests {
         ]);
         let repo = PackView::open(std::boxed::Box::leak(repo.into_boxed_slice())).expect("a git record");
         let served = sandbox_files(PackageAt::Pack { view: repo, dir: "crates/rpc/rpc-eth-api/", alloc }).expect("a git listing");
-        let Files::Repo { files, root } = &served else { panic!("a git package is not served as its repository: {served:?}") };
-        assert_eq!(root.seen().to_string(), "/repo/crates/rpc/rpc-eth-api");
+        // `repo_root`, not `root`: the planted control below takes the workspace's `root`.
+        let Files::Repo { files, root: repo_root } = &served else { panic!("a git package is not served as its repository: {served:?}") };
+        assert_eq!(repo_root.seen().to_string(), "/repo/crates/rpc/rpc-eth-api");
         let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, ["Cargo.toml", "crates/rpc/rpc-api/Cargo.toml", "crates/rpc/rpc-eth-api/Cargo.toml", "crates/rpc/rpc-eth-api/src/lib.rs"]);
         assert!(matches!(shown_manifest(&served), Shown::Listed(Some(bytes)) if bytes == DEP_MANIFEST.as_bytes()), "the package's own manifest at its dir");
