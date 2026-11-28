@@ -254,6 +254,7 @@ dependencies = [
  "blaze-git-fetch",
  "blaze-h2",
  "blaze-hash",
+ "blaze-machine",
  "blaze-own",
  "blaze-sha1",
  "blaze-std",
@@ -694,6 +695,7 @@ dependencies = [
  "blaze-int",
  "blaze-json",
  "blaze-keyed",
+ "blaze-machine",
  "blaze-mem",
  "blaze-own",
  "blaze-sim",
@@ -914,6 +916,7 @@ dependencies = [
  "blaze-hash",
  "blaze-hex",
  "blaze-ids",
+ "blaze-machine",
  "blaze-mem",
  "blaze-meter",
  "blaze-own",
@@ -1084,6 +1087,7 @@ dependencies = [
  "blaze-leb128",
  "blaze-mem",
  "blaze-own",
+ "blaze-pins",
  "blaze-sim",
  "blaze-surface",
  "blaze-tokens",
@@ -1144,6 +1148,7 @@ dependencies = [
  "blaze-ids",
  "blaze-json",
  "blaze-lex",
+ "blaze-machine",
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
@@ -1553,6 +1558,7 @@ dependencies = [
  "blaze-sys",
  "blaze-tier",
  "blaze-toolchain",
+ "blaze-ty",
  "blaze-typeck",
  "blaze-unit-graph",
  "edition",
@@ -1696,6 +1702,14 @@ dependencies = [
  "blaze-unit-graph",
  "edition",
  "parser",
+]
+
+[[package]]
+name = "blaze-machine"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -1995,6 +2009,7 @@ dependencies = [
  "blaze-ids",
  "blaze-json",
  "blaze-keyed",
+ "blaze-machine",
  "blaze-own",
  "blaze-sha256",
  "blaze-sim",
@@ -2097,6 +2112,7 @@ dependencies = [
  "blaze-sim",
  "blaze-surface",
  "blaze-toolchain",
+ "blaze-unicode",
  "blaze-unit-graph",
  "blaze-zstd",
  "edition",
@@ -2364,6 +2380,7 @@ dependencies = [
  "blaze-json",
  "blaze-kit",
  "blaze-leb128",
+ "blaze-machine",
  "blaze-math",
  "blaze-mem",
  "blaze-memchr",
@@ -2420,6 +2437,7 @@ dependencies = [
  "blaze-id",
  "blaze-own",
  "blaze-sim",
+ "blaze-unicode",
 ]
 
 [[package]]
@@ -2705,6 +2723,7 @@ dependencies = [
  "blaze-id",
  "blaze-ids",
  "blaze-lex",
+ "blaze-machine",
  "blaze-manifest",
  "blaze-own",
  "blaze-proc-macro",
