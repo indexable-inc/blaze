@@ -13,7 +13,7 @@ rust-version.workspace = true
 doctest = false
 
 [dependencies]
-# `child`'s wait to a deadline; `file_lock`'s and `lend`'s tests.
+# `child`'s wait to a deadline; `lend`'s tests.
 blaze-core.workspace = true
 
 [dev-dependencies]

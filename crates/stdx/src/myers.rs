@@ -6,8 +6,8 @@
 //! canonical: no two neighbouring ops share a tag, and within a run of changes the deletes come
 //! before the inserts, as `diff -u` prints them.
 
-use std::fmt::Write as _;
-use std::ops::{Index, IndexMut, Range};
+use core::fmt::Write as _;
+use core::ops::{Index, IndexMut, Range};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tag {
@@ -259,7 +259,7 @@ fn hunks(ops: &[Op], context: usize) -> Vec<Vec<Op>> {
                 old: o.start..o.start + context,
                 new: n.start..n.start + context,
             });
-            hunks.push(std::mem::take(&mut current));
+            hunks.push(core::mem::take(&mut current));
             current.push(Op {
                 tag: Tag::Equal,
                 old: o.end - context..o.end,
@@ -279,8 +279,8 @@ fn hunks(ops: &[Op], context: usize) -> Vec<Vec<Op>> {
 /// for an empty range.
 struct HunkRange(Range<usize>);
 
-impl std::fmt::Display for HunkRange {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for HunkRange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let len = self.0.len();
         match len {
             1 => write!(f, "{}", self.0.start + 1),

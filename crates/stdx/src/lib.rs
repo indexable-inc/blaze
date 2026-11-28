@@ -9,7 +9,6 @@
 //!   recursion bound (tools/ratchets/recursion.txt), not a new home.
 //! - test drivers on std (a child process, a thread-local lend, a panic's text, a text's
 //!   indent): [`JodChild`], [`child`], [`lend`], [`panic_text`], [`trim_indent`].
-//! - the old cargo layer's, which leaves with it: [`file_lock`].
 //! - [`myers`]: its one caller (tools/astlog's edit-applier) moves to `bstd::diff`.
 
 // `#[expect(blaze::..)]` names blaze's own lints; inert under rustc.
@@ -23,7 +22,6 @@ mod macros;
 pub mod assert;
 pub mod child;
 pub mod either;
-pub mod file_lock;
 pub mod iter;
 pub mod lend;
 pub mod myers;
