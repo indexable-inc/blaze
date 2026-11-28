@@ -892,7 +892,7 @@ fn format_args(
         };
         match args.atom(first.clone()) {
             Atom::Lit {
-                kind: kind @ (LitKind::Str | LitKind::StrRaw(_)),
+                kind: kind @ (LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_)),
                 text,
                 suffix_len: 0,
                 negative: false,
@@ -1179,7 +1179,9 @@ fn refuse_predicate(
     start: usize,
 ) -> Result<(), ExpandError> {
     let token = match error {
-        CfgPredicateError::Malformed { token } | CfgPredicateError::NotTakesOne { token } => token,
+        CfgPredicateError::Malformed { token }
+        | CfgPredicateError::NotTakesOne { token }
+        | CfgPredicateError::UnstableCfgVersion { token } => token,
         CfgPredicateError::Atom(error) => return Err(error),
     };
     let at = start + token as usize;

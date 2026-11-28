@@ -92,6 +92,10 @@ fn stored() -> std::vec::Vec<Stored> {
     };
     let mut out = std::vec::Vec::new();
     for c in names.crates().iter() {
+        let e = match blaze_scope::crate_scope::error_record(c.key, c.name, c.edition, g) {
+            Ok(value) => value,
+            Err(e) => panic!("exports record of `{}`: {e:?}", c.name),
+        };
         let n = match blaze_scope::names_record::encode(blaze_own::testing::arena(), c) {
             Ok(value) => value,
             Err(e) => panic!("names record of `{}`: {e:?}", c.name),
@@ -107,7 +111,7 @@ fn stored() -> std::vec::Vec<Stored> {
             Err(e) => panic!("expansions of `{}`: {e}", c.name),
         };
         let extras: std::vec::Vec<(Key, std::vec::Vec<u8>)> = split.records.iter().map(|r| (Key(r.key), r.bytes.to_vec())).collect();
-        let payload = sections::write(0, [&[], &[], &n[..], &i[..], &[], &split.directory[..], &[], &[]]);
+        let payload = sections::write(0, [&e[..], &[], &n[..], &i[..], &[], &split.directory[..], &[], &[]]);
         let parts = match sections::sections(&payload) {
             Ok(value) => value,
             Err(e) => panic!("the sections of `{}`: {e}", c.name),

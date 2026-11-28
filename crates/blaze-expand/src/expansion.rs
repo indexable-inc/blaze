@@ -161,6 +161,9 @@ pub enum ReadKind {
     ModulePath,
     /// A read a proc macro's run made, its subject the sandbox's own name for it.
     ProcMacro,
+    /// A crate-root `#![feature(..)]` gate read (e.g. `"cfg_version"`), answered as a bool so
+    /// toggling the feature invalidates kept expansions that depend on it.
+    CrateFeature,
 }
 
 /// What the read was told.
@@ -238,6 +241,7 @@ impl<'a> Reads<'a> {
                 ReadKind::File => 6,
                 ReadKind::ModulePath => 7,
                 ReadKind::ProcMacro => 8,
+                ReadKind::CrateFeature => 9,
             };
             out.put(&[kind]);
             let subject = self.subject(read);
@@ -299,7 +303,7 @@ impl Reads<'_> {
     pub fn askable(&self) -> Result<(), (usize, ReadKind)> {
         for (read, it) in self.list.iter().enumerate() {
             match it.kind {
-                ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column | ReadKind::File | ReadKind::ModulePath => {}
+                ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column | ReadKind::File | ReadKind::ModulePath | ReadKind::CrateFeature => {}
                 kind @ (ReadKind::IncludeStr | ReadKind::IncludeBytes | ReadKind::ProcMacro) => return Err((read, kind)),
             }
         }
@@ -323,6 +327,10 @@ impl Reads<'_> {
                 ReadKind::Column => place(PlaceOf::Column)?,
                 ReadKind::File => place(PlaceOf::File)?,
                 ReadKind::ModulePath => place(PlaceOf::ModulePath)?,
+                ReadKind::CrateFeature => match subject {
+                    "cfg_version" => ReadAnswer::Bool(cx.cfg_version_enabled()),
+                    _ => return Ok(Held::NotAskable { read, kind: it.kind }),
+                },
                 kind @ (ReadKind::IncludeStr | ReadKind::IncludeBytes | ReadKind::ProcMacro) => {
                     return Ok(Held::NotAskable { read, kind });
                 }
@@ -513,12 +521,13 @@ impl<'a> Expansion<'a> {
         self.tokens.tokens().get(at).and_then(|token| self.tokens.non_transparent_mark(token.ctx))
     }
 
-    /// The [`crate::origin_column::TextMark`] of token `at` ([`TokenStream::text_mark`]):
-    /// preserves the innermost non-transparent mark for hygiene, or else the innermost
+    /// The [`crate::origin_column::TextMark`] of token `at` ([`TokenStream::text_mark_of`]):
+    /// preserves the innermost non-transparent mark for hygiene (including the full context
+    /// chain's [`crate::local_hygiene`] keyed by `this`), or else the innermost
     /// [`Transparency::Transparent`] mark so edition-gated checks read the emitting macro's
     /// edition.
-    pub fn text_mark(&self, at: usize) -> Option<crate::origin_column::TextMark> {
-        self.tokens.tokens().get(at).and_then(|token| self.tokens.text_mark(token.ctx))
+    pub fn text_mark_of(&self, at: usize, this: ContentId) -> Option<crate::origin_column::TextMark> {
+        self.tokens.tokens().get(at).and_then(|token| self.tokens.text_mark_of(token.ctx, this))
     }
 
     /// The expansion's canonical bytes: equal expansions, and only they, give equal bytes.

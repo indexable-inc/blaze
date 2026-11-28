@@ -862,6 +862,10 @@ pub enum Expr {
     Underscore,
     /// `operand.await`, in an async body.
     Await(ExprId),
+    /// `operand.do`, one-shot lexical algebraic effect suspension.
+    Do(ExprId),
+    /// `defer { body }`, lexical scope-exit cleanup block.
+    Defer(ExprId),
     /// An anonymous structural record literal (`#![blaze::records]`): `{ name: "x", depth: 2, .. }`.
     Record { fields: List, base: StructBase },
     /// Comptime field unrolling (`inline for pat in iter { body }`): preserved intact rather than
@@ -1002,6 +1006,8 @@ impl Expr {
                 Node { a: fields.start, b: fields.len, c, ..n(37).with(k) }
             }
             E::InlineFor { pat, iter, body } => Node { a: pat.0, b: iter.0, c: body.0, ..n(38) },
+            E::Do(e) => Node { a: e.0, ..n(39) },
+            E::Defer(e) => Node { a: e.0, ..n(40) },
         }
     }
 
@@ -1106,6 +1112,8 @@ impl Expr {
                 },
             },
             38 => E::InlineFor { pat: PatId(n.a), iter: ExprId(n.b), body: ExprId(n.c) },
+            39 => E::Do(ExprId(n.a)),
+            40 => E::Defer(ExprId(n.a)),
             _ => return Err(err),
         })
     }
@@ -1334,7 +1342,7 @@ impl Arm {
         Node { a: self.pat.0, b: opt(self.guard.map(|e| e.0)), c: self.body.0, ..Node::of(ROW_ARM) }
     }
 
-    pub(crate) fn decode(n: Node) -> Result<Arm, BadRow> {
+    pub fn decode(n: Node) -> Result<Arm, BadRow> {
         check_tag!(n, ROW_ARM, "arms");
         Ok(Arm { pat: PatId(n.a), guard: opt_expr(n.b), body: ExprId(n.c) })
     }
@@ -1402,7 +1410,7 @@ impl MethodCall {
         }
     }
 
-    pub(crate) fn decode(n: Node) -> Result<MethodCall, BadRow> {
+    pub fn decode(n: Node) -> Result<MethodCall, BadRow> {
         check_tag!(n, ROW_METHOD, "method calls");
         Ok(MethodCall {
             receiver: ExprId(n.a),
@@ -1475,7 +1483,7 @@ impl Closure {
         }
     }
 
-    pub(crate) fn decode(n: Node) -> Result<Closure, BadRow> {
+    pub fn decode(n: Node) -> Result<Closure, BadRow> {
         check_tag!(n, ROW_CLOSURE, "closures");
         Ok(Closure {
             params: list(n.a, n.b),
@@ -2058,6 +2066,10 @@ pub enum DiagKind {
     /// [`AsmRule`] (`asm.rs`). Encoded with the tag `DIAG_KINDS.len()` and the rule's code in
     /// `c`.
     Asm(AsmRule),
+    /// `#[cfg(version("..."))]` used without `#![feature(cfg_version)]` (E0658, RFC 2523).
+    /// Encoded at tag `DIAG_KINDS.len() + 1` so existing tags `0..=DIAG_KINDS.len()` keep their
+    /// persisted meaning.
+    UnstableCfgVersion,
 }
 
 /// A diagnostic, at a range of the record (its position: [`crate::View::site`]).
@@ -2084,6 +2096,7 @@ impl Diag {
     pub(crate) fn encode(self) -> Node {
         let (code, rule) = match self.kind {
             DiagKind::Asm(rule) => (DIAG_KINDS.len() as u16, rule.code()),
+            DiagKind::UnstableCfgVersion => (u16::try_from(DIAG_KINDS.len().saturating_add(1)).unwrap_or(u16::MAX), NONE),
             kind => (DIAG_KINDS.iter().position(|k| *k == kind).map_or(0, |i| i as u16), NONE),
         };
         Node { a: self.range.raw().start, b: self.range.raw().end, c: rule, ..Node::of(code) }
@@ -2092,6 +2105,8 @@ impl Diag {
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<Diag, BadRow> {
         let kind = if n.tag as usize == DIAG_KINDS.len() {
             DiagKind::Asm(AsmRule::of_code(n.c).ok_or(bad("diags", n.tag))?)
+        } else if usize::from(n.tag) == DIAG_KINDS.len() + 1 {
+            DiagKind::UnstableCfgVersion
         } else {
             *DIAG_KINDS.get(n.tag as usize).ok_or(bad("diags", n.tag))?
         };

@@ -268,8 +268,9 @@ struct LazyConsts<'n, S> {
     /// every crate's unfiled impl rows are filed at most once per lazy program instead of
     /// once per constant evaluation.
     bucket_index: RefCell<Option<crate::front2::buckets::BucketIndex>>,
-    /// Evaluated constant bit patterns reused across frozen heads in this program.
-    cached_bits: RefCell<blaze_hash::HashMap<blaze_id::ItemKey, u128, Alloc<'static>>>,
+    /// Evaluated constant bit patterns (and primitive types when known) reused across frozen heads
+    /// in this program.
+    cached_bits: RefCell<blaze_hash::HashMap<blaze_id::ItemKey, (u128, Option<blaze_typeck::PNode>), Alloc<'static>>>,
     /// Optional shared front-end cache attached to the owning [`LazyProgram`].
     shared: &'n SharedFrontSlot,
     /// The program's allocator (`LazyProgram::over`'s): the lazily built `index` and the kept
@@ -295,18 +296,18 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             && !store.maps.qpaths.borrow().is_leaf(c)
             && !store.maps.inherents.borrow().has(c);
         if cacheable
-            && let Some(&bits) = consts.cached_bits.borrow().get(&c)
+            && let Some(&(bits, ty)) = consts.cached_bits.borrow().get(&c)
         {
-            store.maps.file_bits(c, bits);
+            store.maps.file_bits_with_ty(c, bits, ty);
             return Ok(());
         }
         let shared = consts.shared.borrow().clone();
         if cacheable
             && let Some(ref shared) = shared
-            && let Some(bits) = shared.get_const_bit(c)
+            && let Some((bits, ty)) = shared.get_const_bit(c)
         {
-            consts.cached_bits.borrow_mut().insert(c, bits);
-            store.maps.file_bits(c, bits);
+            consts.cached_bits.borrow_mut().insert(c, (bits, ty));
+            store.maps.file_bits_with_ty(c, bits, ty);
             return Ok(());
         }
         if consts.index.borrow().is_none() {
@@ -349,9 +350,10 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             && cacheable
             && let Some(&bits) = store.maps.const_bits.get(&c)
         {
-            consts.cached_bits.borrow_mut().insert(c, bits);
+            let ty = store.maps.const_tys.get(&c).copied();
+            consts.cached_bits.borrow_mut().insert(c, (bits, ty));
             if let Some(ref shared) = shared {
-                shared.put_const_bit(c, bits);
+                shared.put_const_bit(c, bits, ty);
             }
         }
         result
@@ -781,6 +783,10 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// Root crate indices defining this program's link closure for same-program export binding
     /// (`front.index.scope()` over solved names; `{0} ∪ lang_crates` over per-program records).
     export_roots: AVec<'n, usize>,
+    /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
+    /// self-compiled wasm64 proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
+    /// take precedence over non-override crates in [`crate::front2::export_shim::bound_in`].
+    export_override_crates: AVec<'n, usize>,
     /// Each foreign declaration bound to a same-program Rust export (or cached as external C
     /// `None`) once per program (front_end.rs `ExportBindings`).
     export_bindings: RefCell<front_end::ExportBindings<'n>>,
@@ -946,6 +952,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             definers: crate::front2::tait::Definers::new_in(alloc),
             internal_bindings: RefCell::new(front_end::InternalBindings::new_in(alloc)),
             export_roots,
+            export_override_crates: AVec::new_in(alloc),
             export_bindings: RefCell::new(front_end::ExportBindings::new_in(alloc)),
             site_cache: RefCell::new(seam_rules::SiteCache::new_in(alloc)),
             member_rows: Map::new_in(alloc),
@@ -961,6 +968,25 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             counts: LazyCounts::default(),
             alloc,
         })
+    }
+
+    /// Registers explicitly injected host runtime shim crates whose strong `#[no_mangle]` /
+    /// `#[export_name]` exports take precedence over non-override crates during same-program
+    /// export binding (and extends `export_roots` so their link closure is included).
+    /// Must be called before any body is checked; resets cached export bindings.
+    pub fn set_export_override_crates(&mut self, crates: &[usize]) {
+        self.export_override_crates.clear();
+        self.export_override_crates.extend_from_slice(crates);
+        self.export_override_crates.sort_unstable();
+        self.export_override_crates.dedup();
+        for &krate in self.export_override_crates.iter() {
+            if self.export_roots.scan_for(&krate).is_none() {
+                self.export_roots.push(krate);
+            }
+        }
+        self.export_roots.sort_unstable();
+        self.export_roots.dedup();
+        self.export_bindings.get_mut().clear_cache();
     }
 
     /// Attaches a command-scoped [`SharedLazyFrontHandle`] cache shared across parallel export

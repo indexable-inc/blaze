@@ -138,10 +138,11 @@ fn by_need_scope_defers_dependency_opens_and_matches_opened_answers() {
     let g = Alloc::global();
     let mut crate_recs = std::vec::Vec::new();
     for (idx, c) in solved.crates().iter().enumerate() {
+        let e = blaze_scope::crate_scope::error_record(c.key, c.name, c.edition, g).expect("exports record");
         let n = blaze_scope::names_record::encode(blaze_own::testing::arena(), c).expect("names record");
         let i = blaze_scope::items_record::encode(c, g).expect("items record");
         let split = blaze_scope::expansion_records::write(c, g).expect("expansions");
-        let payload = crate::names::sections::write(0, [&[], &[], &n[..], &i[..], &[], &split.directory[..], &[], &[]]);
+        let payload = crate::names::sections::write(0, [&e[..], &[], &n[..], &i[..], &[], &split.directory[..], &[], &[]]);
         let rec = crate::front_load::crate_records(
             blaze_drive::key::crate_scope_name(&inputs[idx].key),
             &payload,
@@ -290,6 +291,7 @@ fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
             version: txt("0.1.0"),
             kind,
             for_host,
+            feature_side: if for_host { blaze_unit_graph::HostFeatureSide::Host } else { blaze_unit_graph::HostFeatureSide::Target },
             edition: edition::PackageEdition::of_manifest("2024").expect("2024 edition"),
             crate_name: txt(crate_name),
             root: txt(root),

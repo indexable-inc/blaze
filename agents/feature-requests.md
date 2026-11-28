@@ -320,3 +320,25 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **A linearity finding does not name the value it drops** (`tooling`): "a must-handle error is dropped here" at an early `?`/`continue`/`return` points at the exit, not at the live local (blaze-cli engine_bodies.rs: one `grown: Result<(), EngineCheckError>` held across a 1,100-line loop raised 11 findings at 11 exits). Request: the finding names the local and the line it was made at.
 - **A `FieldRepresentingType` has two `TypeId`s** (`correctness`, rule 21 `TwoValues` class): blaze-consteval `type_id_field_representing_type` answers `frt_hash(base, variant, field)` (record.rs), while `type_id::<FieldRepresentingType<T, V, F>>()` (core reflect.rs `Field::NAME`) answers `type_id_hash` of the ADT; `type_id_eq` calls them unequal. Request: one id (the ADT's), which needs the FRT lang item in `ConstWorld`; `field_offset::<F>()` and `blaze_field_index::<F>()` wait on the same lang item.
 - **`cfg(blaze)` is not set, so `#[cfg(not(blaze))]` blocks are evaluated** (`correctness`): bstd chan.rs `bounded`'s `const { assert!(is_flat::<T>()) }` ran the comptime walk (docs/v2/plan/design/std.md:239).
+
+## 2026-11-27 — `names.rs` `ListDiffers` under one graph key after adding a workspace member and editing `.rs` files
+
+- **Observed**: After adding `crates/blaze-machine` to `Cargo.toml` + `Cargo.lock` and editing `crates/blaze-machine/src/*.rs` and `crates/blaze-core/src/handle.rs`, `blaze test crates/blaze-machine` failed in stage `Names` with: `the world made answers 47 fact(s) otherwise than the crate list the request planned from: the list and the world under one graph key disagree (rule 21)`. Running `blaze clean` (removing `.blaze/v2`) resolved the checkout state.
+- **Request**: Include whatever changed across those 47 crate-list facts (e.g. `crate_public` / new workspace-crate graph inputs) in the graph/crate-list record key so adding a workspace member and editing its sources never triggers a rule-21 `ListDiffers` refusal; also consider adding a `blaze lock` subcommand (`Cargo.toml` documents `blaze lock`, while the CLI currently asks users to run `cargo update -w` when a new workspace member is missing from `Cargo.lock`).
+- **Exact `TwoValues` line (rule 21)**: `the store under the home's .blaze/v2/store/f6s3: two values under one key 55e2db6e60e38fa5: the record of UnitGraph(f96ae36bdec2) made now (2165859 bytes) differs from the one the store holds (2165859 bytes, committed), first at byte 70 (held whole record, put whole record, first differing in out) (rule 21: its key misses an input of its value)`.
+
+## 2026-11-27 — `blaze clean --store` silently skips home store because `clean.rs:369` stats `HOME` relative to checkout `fs.root()`
+
+- **Observed**: `crates/blaze-cli/src/clean.rs:369` checks `fs.root().stat(cx, &Path::new(home.trim_matches('/'))?)?.is_none()` where `fs.root()` is the checkout directory, not `/`. Unless the checkout IS `/`, `held` is always `None` and `blaze clean --store` silently never deletes `<HOME>/.blaze/v2/store`.
+- **Request**: Open `fs.home(cx, "/", &Path::new(below)?)` directly (or check existence under `/`) instead of `fs.root().stat(...)`, and add a test running `blaze clean --store` from a subdirectory checkout.
+
+### 2026-11-27 — `blaze-body-lower` refuses closures under `for<'s> R: Request<Answer<'s> = A>` (`ClosureSigUnaligned { why: BinderHidden }`)
+
+- **Area**: `crates/blaze-body-lower`, `crates/blaze-machine/src/record.rs`, `crates/blaze-std/src/cx.rs`
+- **Kind**: `language` + `diagnostic`
+- **Friction / Bug**: Passing a closure `|ans: A| ans` or `|perf| ...` to a method taking `impl FnOnce(Perform<R::Answer<'_>>) -> Out` inside a function with a higher-ranked GAT bound `where R: for<'s> Request<Answer<'s> = A>` triggers `Lower(Refusal { form: ClosureSigUnaligned { part: 0, why: BinderHidden } })`, leaving the body `Typed` (borrow check refused) and blocked from `blaze test` execution even though `core::convert::identity` and non-HRTB associated types (`RecordableRequest`) pass `Clean`.
+- **Request**: Support aligning closure parameter signatures across higher-ranked GAT equality bounds (`for<'s> R: Trait<Assoc<'s> = T>`) in `blaze-body-lower` so borrow checking completes cleanly without requiring callers to factor out a non-closure function item or helper trait.
+
+## 2026-11-28 — `PartialEq for CStr` (`SlicePartialEq<[i8]>` with `poly::OpaqueThin`) SIGSEGV in `blaze test`
+- **Observed**: Comparing `&CStr == c"..."` inside `blaze-sys::macos::tests::set_process_name_updates_proc_name_and_getprogname` under `blaze test` triggered SIGSEGV in `core::slice::cmp::SlicePartialEq::equal_same_length [Int(I8), poly::OpaqueThin]` (while `prog.to_bytes() == b"..."` over `[u8]` passed cleanly).
+- **Request**: Fix polymorphic `SlicePartialEq` / `BytewiseEq` lowering for `[i8]` (`CStr::eq`) so `&CStr == &CStr` executes cleanly under `blaze run` / `blaze test`.

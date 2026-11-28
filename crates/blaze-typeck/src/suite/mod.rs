@@ -57,6 +57,7 @@ mod coroutine_id;
 mod cost;
 mod deferred_place;
 mod discriminant;
+mod do_expr;
 mod dyn_objects;
 mod expect_inputs;
 mod expect_fudge;
@@ -110,6 +111,7 @@ mod pattern_types;
 mod pin_unsize;
 mod pin_unsize_interior;
 mod projection_unsize;
+mod infer_to_dyn_unsize;
 mod struct_tail_unsize;
 mod self_impl_args;
 mod self_paths;
@@ -133,6 +135,7 @@ mod reborrow_capture;
 mod repeat_copy;
 mod impl_for_object;
 mod blanket_beside_own_impl;
+mod coerce_many_lub;
 mod coerce_target_obligations;
 mod env_supertrait_assoc_bound;
 mod env_where_projection_rhs;
@@ -143,6 +146,7 @@ mod dyn_closure_sig;
 mod diag_node;
 mod undecided_origin;
 mod fn_ptr_fn_traits;
+mod closure_supertrait_sig;
 
 pub(crate) fn clauses(cs: &[PClause]) -> Vec<PClause> {
     cs.to_vec()

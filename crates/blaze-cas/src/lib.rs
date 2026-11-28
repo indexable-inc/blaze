@@ -16,6 +16,7 @@
 // errors-must-be-handled.md: the proof crate; a new discard is an error here.
 #![deny(blaze::discarded_error)]
 
+pub mod machine;
 pub mod plain;
 
 use core::fmt;

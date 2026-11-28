@@ -97,17 +97,21 @@ impl Drop for SpanEnd {
 /// same thread (`Cx::span`, `Cx::until`) clones this via a local L1 `Rc::clone` instead of
 /// bouncing the shared `Arc<Cancel>` cache line across cores.
 #[derive(Clone)]
-struct LocalCancel(Rc<Arc<Cancel>>);
+struct LocalCancel(Rc<Canceller>);
 
 impl LocalCancel {
     fn new(cancel: Arc<Cancel>) -> LocalCancel {
+        Self::from_canceller(Canceller(cancel))
+    }
+
+    fn from_canceller(cancel: Canceller) -> LocalCancel {
         // alloc: once per task/scope thread, avoids atomic refcount churn on every span/until.
         LocalCancel(Rc::new(cancel))
     }
 
     #[inline]
     fn arc(&self) -> &Arc<Cancel> {
-        &self.0
+        &self.0.0
     }
 
     #[inline]
@@ -338,9 +342,109 @@ pub(crate) struct Seed {
 // `Send` fails here, naming it, rather than at a spawn far away.
 const _: () = {
     const fn crosses<T: Send>() {}
+    const fn shares<T: Send + Sync>() {}
     crosses::<Seed>();
     crosses::<Io>();
+    shares::<CxBound>();
 };
+
+/// A `Send + Sync` handle carrying a caller [`Cx`]'s cancellation lineage and deadline across
+/// shared boundaries so secondary [`Io`] operations obey the caller's exact cancellation and
+/// earlier deadline without thread-locals (rules 18, 75).
+pub struct CxBound {
+    deadline: Option<Deadline>,
+    cancel: Option<Canceller>,
+    span: &'static str,
+    world: Io,
+    plant: Plant,
+    class: Class,
+    path: SpanPath,
+}
+
+impl Clone for CxBound {
+    fn clone(&self) -> Self {
+        Self {
+            deadline: self.deadline,
+            cancel: self.cancel.as_ref().map(blaze_own::Share::share),
+            span: self.span,
+            world: blaze_own::Share::share(&self.world),
+            plant: self.plant,
+            class: self.class,
+            path: self.path,
+        }
+    }
+}
+
+impl blaze_own::Share for CxBound {}
+
+impl CxBound {
+    /// Returns [`Stopped::Cancelled`] if the caller's scope was cancelled, or
+    /// [`Stopped::Deadline`] if the caller's deadline has already passed on its clock.
+    pub fn check(&self) -> Result<(), Stopped> {
+        if self.plant != Plant::WaitIgnoresCancel
+            && self.cancel.as_ref().is_some_and(Canceller::is_set)
+        {
+            return Err(Stopped::Cancelled { span: self.span });
+        }
+        if self.plant != Plant::WaitIgnoresDeadline
+            && let Some(deadline) = self.deadline
+            && deadline.passed(self.world.now())
+        {
+            return Err(Stopped::Deadline { span: self.span, at: deadline.get() });
+        }
+        Ok(())
+    }
+
+    /// Computes remaining budget bounded by BOTH the caller's deadline and `cap`.
+    pub fn remaining(&self, cap: core::time::Duration) -> Result<core::time::Duration, Stopped> {
+        self.check()?;
+        let Some(deadline) = self.deadline else {
+            return Ok(cap);
+        };
+        if self.plant == Plant::WaitIgnoresDeadline {
+            return Ok(cap);
+        }
+        let now = self.world.now();
+        let rem = deadline.get().saturating_sub(now);
+        if rem.is_zero() {
+            return Err(Stopped::Deadline { span: self.span, at: deadline.get() });
+        }
+        Ok(rem.min(cap))
+    }
+
+    /// Derives a child [`Cx`] on `world` bounded by BOTH `max_budget` and this caller's
+    /// cancellation lineage and deadline.
+    pub fn child_on(
+        &self,
+        world: &Io,
+        max_budget: core::time::Duration,
+        scratch: usize,
+    ) -> Result<Cx, Stopped> {
+        // Sample `world.now()` BEFORE `self.remaining(max_budget)` so any preemption between the
+        // two clock reads can only narrow (never widen) the derived child deadline.
+        let target_now = world.now();
+        let rem = self.remaining(max_budget)?;
+        let deadline = Deadline::after(target_now, rem);
+        Ok(Cx {
+            deadline: Some(deadline),
+            cancel: self.cancel.as_ref().map(Canceller::to_local),
+            span: self.span,
+            plant: self.plant,
+            class: self.class,
+            placed: Placed::on(
+                0,
+                None,
+                Here::Outside,
+                Seat::Root(OnceCell::new()),
+                None,
+                scratch,
+                blaze_own::Share::share(world),
+            ),
+            path: self.path,
+            end: None,
+        })
+    }
+}
 
 impl Seed {
     /// The task's context on the thread that runs it, which is `here`: its frame shared from
@@ -367,7 +471,10 @@ impl Seed {
 }
 
 /// A scope's cancellation, held where a scope's state is shared with its tasks' threads.
+#[derive(Clone)]
 pub(crate) struct Canceller(Arc<Cancel>);
+
+impl blaze_own::Share for Canceller {}
 
 impl Canceller {
     /// Cancels the scope: as [`Cx::cancel`].
@@ -375,6 +482,18 @@ impl Canceller {
     #[blaze::nonblocking]
     pub(crate) fn cancel(&self) {
         self.0.set.store(true, Ordering::Release);
+    }
+
+    fn from_local(local: &LocalCancel) -> Self {
+        blaze_own::Share::share(&local.0)
+    }
+
+    fn to_local(&self) -> LocalCancel {
+        LocalCancel::from_canceller(blaze_own::Share::share(self))
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.is_set()
     }
 }
 
@@ -469,6 +588,20 @@ impl Cx {
             deadline: Some(deadline),
             placed: Placed::on(0, None, Here::Outside, Seat::Root(OnceCell::new()), None, crate::mem::TASK_FRAME, world),
             ..self.child()
+        }
+    }
+
+    /// Captures a `Send + Sync` [`CxBound`] carrying this context's cancellation lineage and
+    /// deadline so secondary `Io` operations inherit both without thread-locals (rules 18, 75).
+    pub fn bound(&self) -> CxBound {
+        CxBound {
+            deadline: self.deadline,
+            cancel: self.cancel.as_ref().map(Canceller::from_local),
+            span: self.span,
+            world: blaze_own::Share::share(self.io()),
+            plant: self.plant,
+            class: self.class,
+            path: self.path,
         }
     }
 
@@ -647,6 +780,90 @@ impl Cx {
             Ok(()) => Ok(made),
             Err(failed) => Err(failed),
         }
+    }
+
+    /// Drives a sans-IO [`blaze_machine::Machine`] through `handler` under a child [`Cx::span`],
+    /// checking this context's cancellation and deadline before each request and translating a
+    /// [`Stopped`] into [`blaze_machine::Stopped`] so the machine may run bounded graceful cleanup
+    /// ([`blaze_machine::Machine::on_cancel`]) or abandon cleanly.
+    pub fn drive_machine<M, Ctx, H>(
+        &self,
+        span: &'static str,
+        handler: &mut H,
+        machine_cx: &mut Ctx,
+        machine: M,
+        opts: blaze_machine::DriveOpts,
+    ) -> Result<M::Out, blaze_machine::DriveError<M::Err, H::Error>>
+    where
+        M: blaze_machine::Machine<Ctx>,
+        H: blaze_machine::Handler<M::Req>,
+    {
+        let child = self.span(span);
+        let mut guarded = CxMachineHandler {
+            cx: &child,
+            inner: handler,
+            grace: blaze_machine::GraceBudget::DEFAULT,
+            in_cleanup: false,
+            performed: 0,
+        };
+        let result = blaze_machine::drive(&mut guarded, machine_cx, machine, opts);
+        if guarded.performed == 0
+            && result.is_ok()
+            && let Err(stopped) = child.stopped(child.io())
+        {
+            return Err(blaze_machine::DriveError::Stopped(stopped_to_machine(
+                stopped,
+                guarded.grace,
+            )));
+        }
+        result
+    }
+
+    /// Executes one typed [`blaze_machine::Request`] through `handler` under a child
+    /// [`Cx::span`], checking this context's cancellation and deadline before dispatching and
+    /// delivering the request's (possibly borrowed) answer to `deliver`.
+    pub fn run_with<R, H, Out>(
+        &self,
+        span_name: &'static str,
+        handler: &mut H,
+        request: R,
+        deliver: impl FnOnce(R::Answer<'_>) -> Out,
+    ) -> Result<Out, RunError<H::Error>>
+    where
+        R: blaze_machine::Request,
+        H: blaze_machine::Handler<R>,
+    {
+        let child = self.span(span_name);
+        if let Err(stopped) = child.stopped(child.io()) {
+            return Err(RunError::Stopped(stopped_to_machine(
+                stopped,
+                blaze_machine::GraceBudget::NONE,
+            )));
+        }
+        match handler.perform(request, |perf| match perf {
+            blaze_machine::Perform::Answered(ans) => Ok(deliver(ans)),
+            blaze_machine::Perform::Stopped(stopped) => Err(RunError::Stopped(stopped)),
+        }) {
+            Ok(res) => res,
+            Err(err) => Err(RunError::Handler(err)),
+        }
+    }
+
+    /// Executes one typed [`blaze_machine::Request`] with an owned answer through `handler`
+    /// under a child [`Cx::span`], checking this context's cancellation and deadline before
+    /// dispatching. For requests whose answer borrows handler scratch bytes (such as
+    /// `blaze_core::request::Read`), use [`Cx::run_with`].
+    pub fn run<R, H, A>(
+        &self,
+        span_name: &'static str,
+        handler: &mut H,
+        request: R,
+    ) -> Result<A, RunError<H::Error>>
+    where
+        R: for<'s> blaze_machine::Request<Answer<'s> = A>,
+        H: blaze_machine::Handler<R>,
+    {
+        self.run_with(span_name, handler, request, core::convert::identity)
     }
 
     /// The one wait: the next completion of `tag` from `io`, until this context's deadline.
@@ -1107,8 +1324,612 @@ impl CxSpawn {
     }
 }
 
+/// Failure of a single typed request run through [`Cx::run`] or [`Cx::run_with`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunError<H> {
+    /// Context cancellation or deadline expiry, or external stop returned by the handler.
+    Stopped(blaze_machine::Stopped),
+    /// Driver/handler-level failure.
+    Handler(H),
+}
+
+impl<H: core::fmt::Display> core::fmt::Display for RunError<H> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            RunError::Stopped(s) => write!(f, "request stopped ({:?})", s.reason),
+            RunError::Handler(h) => write!(f, "handler failed: {h}"),
+        }
+    }
+}
+
+impl<H: core::fmt::Debug + core::fmt::Display> core::error::Error for RunError<H> {}
+
+/// Translates a bstd [`Stopped`] into a [`blaze_machine::Stopped`] under `grace`.
+#[inline]
+const fn stopped_to_machine(
+    stopped: Stopped,
+    grace: blaze_machine::GraceBudget,
+) -> blaze_machine::Stopped {
+    match stopped {
+        Stopped::Cancelled { .. } => blaze_machine::Stopped::cancelled(grace),
+        Stopped::Deadline { .. } | Stopped::Stalled { .. } | Stopped::OutOfMemory { .. } => {
+            blaze_machine::Stopped::deadline(grace)
+        }
+    }
+}
+
+/// Adapter that checks [`Cx`] cancellation and deadline before each request emitted to `inner`,
+/// switching to passthrough once the machine enters bounded graceful cleanup (`on_cancel`).
+struct CxMachineHandler<'a, H> {
+    cx: &'a Cx,
+    inner: &'a mut H,
+    grace: blaze_machine::GraceBudget,
+    in_cleanup: bool,
+    performed: u32,
+}
+
+impl<R, H> blaze_machine::Handler<R> for CxMachineHandler<'_, H>
+where
+    R: blaze_machine::Request,
+    H: blaze_machine::Handler<R>,
+{
+    type Error = H::Error;
+
+    fn perform<Out>(
+        &mut self,
+        request: R,
+        deliver: impl FnOnce(blaze_machine::Perform<R::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        self.performed = self.performed.saturating_add(1);
+        if !self.in_cleanup
+            && let Err(stopped) = self.cx.stopped(self.cx.io())
+        {
+            self.in_cleanup = true;
+            let machine_stopped = stopped_to_machine(stopped, self.grace);
+            return Ok(deliver(blaze_machine::Perform::Stopped(machine_stopped)));
+        }
+        self.inner.perform(request, deliver)
+    }
+}
+
 impl core::fmt::Debug for CxSpawn {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CxSpawn").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod cx_bound_dst {
+    use core::time::Duration;
+
+    use blaze_sim::{Broke, Config, Tape, check, control};
+
+    use crate::{
+        Plant, Stopped,
+        io::{Io, Limits, SimWorld},
+        mem::format_in,
+    };
+
+    /// Deterministic `blaze_sim` model check driving [`super::CxBound`] across random
+    /// interleavings of caller clock advances, secondary-world clock advances, parent scope
+    /// cancellation, `check()`, `remaining(cap)`, `child_on(&secondary_io, ...)`, and blocking
+    /// sleeps on the derived child `Cx`.
+    fn cx_bound_schedule(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+        let seed = *tape.one_of(&[1u64, 7, 19, 42, 99, 137], "seed");
+        let caller_budget_ms = *tape.one_of(&[20u64, 50, 100, 250], "caller budget ms");
+        let steps = *tape.one_of(&[6usize, 10, 16, 24], "steps");
+
+        let caller_io = Io::planted(SimWorld::new(seed, Limits::USUAL), plant);
+        let secondary_io = Io::planted(SimWorld::new(seed.wrapping_add(1), Limits::USUAL), plant);
+        let caller_clock = caller_io
+            .need_clock()
+            .map_err(|_| Broke::Oracle("missing caller clock".into()))?;
+        let secondary_clock = secondary_io
+            .need_clock()
+            .map_err(|_| Broke::Oracle("missing secondary clock".into()))?;
+
+        let caller_root = caller_io
+            .cx(Duration::from_secs(60), crate::mem::TASK_FRAME)
+            .map_err(|_| Broke::Oracle("caller root cx failed".into()))?;
+        let secondary_root = secondary_io
+            .cx(Duration::from_secs(60), crate::mem::TASK_FRAME)
+            .map_err(|e| Broke::Oracle(format_in!(caller_root.frame(), "secondary root cx: {e}").as_str().into()))?;
+
+        let caller_deadline_at = caller_io.now().saturating_add(Duration::from_millis(caller_budget_ms));
+        let caller_cx = caller_root.until(blaze_core::wait::Deadline::after(
+            caller_io.now(),
+            Duration::from_millis(caller_budget_ms),
+        ));
+
+        let mut oracle_err: Option<Broke> = None;
+        let _ = caller_cx.scope_with(|scope| {
+            let bound = scope.cx().bound();
+            let mut parent_cancelled = false;
+            let mut active_children: blaze_own::Vec<super::Cx, _> =
+                blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+
+            for _ in 0..steps {
+                let op = *tape.one_of(&[0u8, 1, 2, 3, 4, 5, 6], "cx_bound op");
+                let expired = caller_io.now() >= caller_deadline_at;
+                match op {
+                    0 => {
+                        // Advance caller clock.
+                        let dt = Duration::from_millis(*tape.one_of(&[5u64, 15, 40], "caller dt"));
+                        let _ = caller_clock.sleep(&caller_root, dt);
+                    }
+                    1 => {
+                        // Advance secondary world clock independently (skewed clocks).
+                        let dt = Duration::from_millis(*tape.one_of(&[5u64, 25, 80], "secondary dt"));
+                        let _ = secondary_clock.sleep(&secondary_root, dt);
+                    }
+                    2 => {
+                        // Cancel the parent scope at an arbitrary interleaving point.
+                        scope.cancel();
+                        parent_cancelled = true;
+                    }
+                    3 => {
+                        // `CxBound::check()` must report Cancelled when cancelled, Deadline when expired.
+                        let res = bound.check();
+                        if parent_cancelled {
+                            if !matches!(res, Err(Stopped::Cancelled { .. })) {
+                                oracle_err = Some(Broke::Oracle(format_in!(
+                                    caller_root.frame(),
+                                    "bound.check() must return cancelled after parent cancel, got {res:?}"
+                                ).as_str().into()));
+                                return;
+                            }
+                        } else if expired {
+                            if !matches!(res, Err(Stopped::Deadline { .. })) {
+                                oracle_err = Some(Broke::Oracle(format_in!(
+                                    caller_root.frame(),
+                                    "bound.check() must return deadline after caller expiry, got {res:?}"
+                                ).as_str().into()));
+                                return;
+                            }
+                        } else if res.is_err() {
+                            oracle_err = Some(Broke::Oracle(format_in!(
+                                caller_root.frame(),
+                                "bound.check() unexpectedly failed while live: {res:?}"
+                            ).as_str().into()));
+                            return;
+                        }
+                    }
+                    4 => {
+                        // `CxBound::remaining(cap)` must never exceed `min(caller_rem, cap)`.
+                        let cap = Duration::from_millis(*tape.one_of(&[10u64, 30, 120, 500], "cap ms"));
+                        let expected_rem = caller_deadline_at.saturating_sub(caller_io.now());
+                        let res = bound.remaining(cap);
+                        if parent_cancelled {
+                            if !matches!(res, Err(Stopped::Cancelled { .. })) {
+                                oracle_err = Some(Broke::Oracle(format_in!(
+                                    caller_root.frame(),
+                                    "bound.remaining() must return cancelled after parent cancel, got {res:?}"
+                                ).as_str().into()));
+                                return;
+                            }
+                        } else if expected_rem.is_zero() {
+                            if !matches!(res, Err(Stopped::Deadline { .. })) {
+                                oracle_err = Some(Broke::Oracle(format_in!(
+                                    caller_root.frame(),
+                                    "bound.remaining() must return deadline after expiry, got {res:?}"
+                                ).as_str().into()));
+                                return;
+                            }
+                        } else {
+                            match res {
+                                Ok(rem) if rem <= cap && rem <= expected_rem => {}
+                                other => {
+                                    oracle_err = Some(Broke::Oracle(format_in!(
+                                        caller_root.frame(),
+                                        "bound.remaining({cap:?}) widened past expected {expected_rem:?}: {other:?}"
+                                    ).as_str().into()));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    5 => {
+                        // `CxBound::child_on(&secondary_io, max_budget, ...)` must enforce
+                        // cancellation, non-widening deadline rebase, and retain the child for
+                        // later post-cancellation wait verification.
+                        let max_budget = Duration::from_millis(*tape.one_of(&[10u64, 40, 200], "child budget ms"));
+                        let sec_now_before = secondary_io.now();
+                        let caller_rem_before = caller_deadline_at.saturating_sub(caller_io.now());
+                        let res = bound.child_on(&secondary_io, max_budget, crate::mem::TASK_FRAME);
+                        if parent_cancelled {
+                            if !matches!(res, Err(Stopped::Cancelled { .. })) {
+                                oracle_err = Some(Broke::Oracle(format_in!(
+                                    caller_root.frame(),
+                                    "bound.child_on() must return cancelled after parent cancel, got {res:?}"
+                                ).as_str().into()));
+                                return;
+                            }
+                        } else if caller_rem_before.is_zero() {
+                            if !matches!(res, Err(Stopped::Deadline { .. })) {
+                                oracle_err = Some(Broke::Oracle(format_in!(
+                                    caller_root.frame(),
+                                    "bound.child_on() must return deadline after caller expiry, got {res:?}"
+                                ).as_str().into()));
+                                return;
+                            }
+                        } else {
+                            match res {
+                                Ok(child) => {
+                                    let max_allowed = sec_now_before
+                                        .saturating_add(caller_rem_before.min(max_budget));
+                                    if child.deadline().get() > max_allowed {
+                                        oracle_err = Some(Broke::Oracle(format_in!(
+                                            caller_root.frame(),
+                                            "child_on deadline {:?} widened past {:?}",
+                                            child.deadline().get(),
+                                            max_allowed
+                                        ).as_str().into()));
+                                        return;
+                                    }
+                                    active_children.push(child);
+                                }
+                                Err(e) => {
+                                    oracle_err = Some(Broke::Oracle(format_in!(
+                                        caller_root.frame(),
+                                        "child_on unexpectedly failed while live: {e}"
+                                    ).as_str().into()));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Exercise an already-created child Cx waiting on `secondary_io` AFTER
+                        // parent cancellation or deadline progression!
+                        if let Some(child) = active_children.pop() {
+                            let sleep_dt = Duration::from_millis(*tape.one_of(&[5u64, 50, 300], "child sleep ms"));
+                            let sec_before = secondary_io.now();
+                            let child_deadline = child.deadline().get();
+                            let wait_res = secondary_clock.sleep(&child, sleep_dt);
+                            if parent_cancelled {
+                                if !matches!(wait_res, Err(crate::clock::SleepError::Stopped(Stopped::Cancelled { .. }))) {
+                                    oracle_err = Some(Broke::Oracle(format_in!(
+                                        caller_root.frame(),
+                                        "child wait on secondary Io must observe cancelled immediately after parent cancel, got {wait_res:?}"
+                                    ).as_str().into()));
+                                    return;
+                                }
+                                if secondary_io.now() != sec_before {
+                                    oracle_err = Some(Broke::Oracle(format_in!(
+                                        caller_root.frame(),
+                                        "cancelled child wait advanced secondary clock from {sec_before:?} to {:?}",
+                                        secondary_io.now()
+                                    ).as_str().into()));
+                                    return;
+                                }
+                            } else if sec_before.saturating_add(sleep_dt) > child_deadline {
+                                if !matches!(wait_res, Err(crate::clock::SleepError::Stopped(Stopped::Deadline { .. }))) {
+                                    oracle_err = Some(Broke::Oracle(format_in!(
+                                        caller_root.frame(),
+                                        "child wait past bounded deadline must return deadline, got {wait_res:?}"
+                                    ).as_str().into()));
+                                    return;
+                                }
+                            } else if sec_before.saturating_add(sleep_dt) < child_deadline && wait_res.is_err() {
+                                oracle_err = Some(Broke::Oracle(format_in!(
+                                    caller_root.frame(),
+                                    "child wait before deadline unexpectedly failed: {wait_res:?}"
+                                ).as_str().into()));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(err) = oracle_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cx_bound_dst_propagates_parent_cancellation_and_never_widens_deadline() {
+        check(Config::cases(500), |tape| cx_bound_schedule(tape, Plant::None));
+    }
+
+    #[test]
+    fn cx_bound_dst_negative_controls_catch_ignored_cancel_and_deadline() {
+        control(
+            Config::cases(500),
+            Plant::None,
+            Plant::WaitIgnoresCancel,
+            "cancelled",
+            cx_bound_schedule,
+        );
+        control(
+            Config::cases(500),
+            Plant::None,
+            Plant::WaitIgnoresDeadline,
+            "deadline",
+            cx_bound_schedule,
+        );
+    }
+}
+
+#[cfg(test)]
+mod drive_machine_tests {
+    use core::time::Duration;
+
+    use blaze_machine::{
+        CancelAction, CancelReason, DriveError, DriveOpts, Machine, Request, Script, Stopped, Turn,
+    };
+
+    use crate::{
+        io::{Io, Limits, SimWorld},
+        mem::TASK_FRAME,
+        trace::RecordKind,
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum OpReq {
+        Fetch(u32),
+        Close(u32),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum OpAns {
+        Value(u32),
+        Closed,
+    }
+
+    impl Request for OpReq {
+        type Answer<'s> = OpAns;
+    }
+
+    enum DemoMachine {
+        Init { handle: u32, cleanup_on_cancel: bool },
+        WaitingFetch { handle: u32, cleanup_on_cancel: bool },
+        Closing { out: Result<u32, CancelReason> },
+    }
+
+    impl Machine for DemoMachine {
+        type Req = OpReq;
+        type Out = u32;
+        type Err = CancelReason;
+
+        fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+            match self {
+                DemoMachine::Init { handle, cleanup_on_cancel } => Turn::Ask {
+                    request: OpReq::Fetch(handle),
+                    next: DemoMachine::WaitingFetch { handle, cleanup_on_cancel },
+                },
+                _ => unreachable!("start called on non-Init state"),
+            }
+        }
+
+        fn resume(self, answer: OpAns, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+            match (self, answer) {
+                (DemoMachine::WaitingFetch { handle, .. }, OpAns::Value(v)) => Turn::Ask {
+                    request: OpReq::Close(handle),
+                    next: DemoMachine::Closing { out: Ok(v) },
+                },
+                (DemoMachine::Closing { out: Ok(v) }, OpAns::Closed) => Turn::Done(v),
+                (DemoMachine::Closing { out: Err(reason) }, OpAns::Closed) => Turn::Fail(reason),
+                _ => unreachable!("mismatched answer"),
+            }
+        }
+
+        fn on_cancel(
+            self,
+            stopped: Stopped,
+            _cx: &mut (),
+        ) -> CancelAction<Turn<Self, Self::Req, Self::Out, Self::Err>> {
+            match self {
+                DemoMachine::WaitingFetch { handle, cleanup_on_cancel: true } => {
+                    CancelAction::Cleanup(Turn::Ask {
+                        request: OpReq::Close(handle),
+                        next: DemoMachine::Closing { out: Err(stopped.reason) },
+                    })
+                }
+                _ => CancelAction::Abandon,
+            }
+        }
+    }
+
+    #[test]
+    fn drive_machine_opens_span_and_completes() {
+        let io = Io::simulated(SimWorld::new(7, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let mut script = Script::new_in(alloc);
+        script.expect_answer(OpReq::Fetch(9), OpAns::Value(42));
+        script.expect_answer(OpReq::Close(9), OpAns::Closed);
+
+        let res = cx.drive_machine(
+            "demo.machine",
+            &mut script,
+            &mut (),
+            DemoMachine::Init { handle: 9, cleanup_on_cancel: true },
+            DriveOpts { max_steps: 8 },
+        );
+        assert_eq!(res, Ok(42));
+        assert_eq!(script.finish(), Ok(()));
+
+        let saw_span = io.trace(|t| {
+            t.records().iter().any(|rec| {
+                rec.span == "demo.machine"
+                    && matches!(rec.kind, RecordKind::Opened { parent: "main" })
+            })
+        });
+        assert!(saw_span, "Cx::drive_machine must open its named span in the world trace");
+    }
+
+    #[test]
+    fn drive_machine_translates_cancel_and_runs_bounded_cleanup() {
+        let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let _ = cx.scope_with(|scope| {
+            scope.cancel();
+            // `OpReq::Fetch` is intercepted before reaching `script`; only `Close` cleanup runs.
+            let mut script = Script::new_in(alloc);
+            script.expect_answer(OpReq::Close(3), OpAns::Closed);
+
+            let res = scope.cx().drive_machine(
+                "demo.cancelled",
+                &mut script,
+                &mut (),
+                DemoMachine::Init { handle: 3, cleanup_on_cancel: true },
+                DriveOpts { max_steps: 8 },
+            );
+            assert_eq!(res, Err(DriveError::Machine(CancelReason::Cancelled)));
+            assert_eq!(script.finish(), Ok(()));
+        });
+    }
+
+    #[test]
+    fn drive_machine_translates_expired_deadline_to_machine_stopped() {
+        let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
+        let root = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
+        let clock = io.need_clock().expect("clock");
+        let short = root.until(blaze_core::wait::Deadline::after(
+            io.now(),
+            Duration::from_millis(10),
+        ));
+        clock.sleep(&root, Duration::from_millis(25)).expect("advance virtual clock");
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut script: Script<'_, OpReq, OpAns> = Script::new_in(alloc);
+        let res = short.drive_machine(
+            "demo.deadline",
+            &mut script,
+            &mut (),
+            DemoMachine::Init { handle: 5, cleanup_on_cancel: false },
+            DriveOpts { max_steps: 8 },
+        );
+        assert!(
+            matches!(
+                res,
+                Err(DriveError::Stopped(Stopped { reason: CancelReason::Deadline, .. }))
+            ),
+            "expected Deadline stop, got {res:?}"
+        );
+        assert_eq!(script.finish(), Ok(()));
+    }
+
+    #[test]
+    fn run_completes_opens_span_and_refuses_cancelled_or_expired_cx() {
+        let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
+        let root = io.cx(Duration::from_secs(60), TASK_FRAME).expect("root cx");
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 1. Happy path: completes, returns owned answer, and records span in trace.
+        let mut ok_script = Script::new_in(alloc);
+        ok_script.expect_answer(OpReq::Fetch(7), OpAns::Value(99));
+        let got = root.run("req.fetch", &mut ok_script, OpReq::Fetch(7));
+        assert_eq!(got, Ok(OpAns::Value(99)));
+        assert_eq!(ok_script.finish(), Ok(()));
+
+        let saw_span = io.trace(|t| {
+            t.records().iter().any(|rec| {
+                rec.span == "req.fetch" && matches!(rec.kind, RecordKind::Opened { parent: "main" })
+            })
+        });
+        assert!(saw_span, "Cx::run must open its named span in the world trace");
+
+        // 2. Cancelled scope: refuses before dispatching to handler.
+        root.scope_with(|scope| {
+            scope.cancel();
+            let mut cancel_script: Script<'_, OpReq, OpAns> = Script::new_in(alloc);
+            let res = scope.cx().run("req.cancelled", &mut cancel_script, OpReq::Fetch(1));
+            assert!(
+                matches!(
+                    res,
+                    Err(super::RunError::Stopped(Stopped { reason: CancelReason::Cancelled, .. }))
+                ),
+                "expected Cancelled stop, got {res:?}"
+            );
+            assert_eq!(cancel_script.steps_run(), 0);
+            assert_eq!(cancel_script.finish(), Ok(()));
+        })
+        .expect("scope ok");
+
+        // 3. Expired deadline: refuses before dispatching to handler.
+        let clock = io.need_clock().expect("clock");
+        let short = root.until(blaze_core::wait::Deadline::after(
+            io.now(),
+            Duration::from_millis(10),
+        ));
+        clock.sleep(&root, Duration::from_millis(25)).expect("advance virtual clock");
+
+        let mut expired_script: Script<'_, OpReq, OpAns> = Script::new_in(alloc);
+        let res = short.run("req.expired", &mut expired_script, OpReq::Fetch(2));
+        assert!(
+            matches!(
+                res,
+                Err(super::RunError::Stopped(Stopped { reason: CancelReason::Deadline, .. }))
+            ),
+            "expected Deadline stop, got {res:?}"
+        );
+        assert_eq!(expired_script.steps_run(), 0);
+        assert_eq!(expired_script.finish(), Ok(()));
+    }
+
+    #[test]
+    fn run_with_delivers_borrowed_answer_and_propagates_handler_stop() {
+        struct BorrowRead;
+        impl Request for BorrowRead {
+            type Answer<'s> = &'s [u8];
+        }
+
+        struct ScratchHandler<'b> {
+            data: &'b [u8],
+            stop: Option<Stopped>,
+        }
+
+        impl blaze_machine::Handler<BorrowRead> for ScratchHandler<'_> {
+            type Error = u32;
+
+            fn perform<Out>(
+                &mut self,
+                _request: BorrowRead,
+                deliver: impl FnOnce(blaze_machine::Perform<&'_ [u8]>) -> Out,
+            ) -> Result<Out, Self::Error> {
+                match self.stop {
+                    Some(stopped) => Ok(deliver(blaze_machine::Perform::Stopped(stopped))),
+                    None => Ok(deliver(blaze_machine::Perform::Answered(self.data))),
+                }
+            }
+        }
+
+        let io = Io::simulated(SimWorld::new(19, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(10), TASK_FRAME).expect("root cx");
+
+        let mut ok_handler = ScratchHandler { data: b"blaze", stop: None };
+        let summary = cx.run_with("req.borrow", &mut ok_handler, BorrowRead, |bytes| {
+            (bytes.len(), bytes[0], bytes[4])
+        });
+        assert_eq!(summary, Ok((5, b'b', b'e')));
+
+        let saw_span = io.trace(|t| {
+            t.records().iter().any(|rec| {
+                rec.span == "req.borrow"
+                    && matches!(rec.kind, RecordKind::Opened { parent: "main" })
+            })
+        });
+        assert!(saw_span, "Cx::run_with must open its named span in the world trace");
+
+        let mut stopped_handler = ScratchHandler {
+            data: b"blaze",
+            stop: Some(Stopped::cancelled(blaze_machine::GraceBudget::NONE)),
+        };
+        let stopped_res = cx.run_with("req.borrow_stopped", &mut stopped_handler, BorrowRead, |b| {
+            b.len()
+        });
+        assert!(
+            matches!(
+                stopped_res,
+                Err(super::RunError::Stopped(Stopped { reason: CancelReason::Cancelled, .. }))
+            ),
+            "expected handler Stopped propagation, got {stopped_res:?}"
+        );
     }
 }

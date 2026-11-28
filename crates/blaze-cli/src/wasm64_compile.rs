@@ -67,10 +67,17 @@ pub(crate) use blaze_toolchain::{WASM64_TARGET, WASM64_TARGET_EXTRA_CFGS};
 /// The exported global name holding `&'static [Client]` in self-compiled proc-macro modules.
 const PROC_MACRO_DECLS_GLOBAL: &str = "__rustc_proc_macro_decls_blaze__";
 
-/// Virtual reservation for the scratch arena of one on-demand wasm64 compile (costs zero physical
-/// pages until touched; unmapped on return). Growing LIR/Wasm worklist structures use `heap_alloc`
-/// so old buffers are freed on realloc; this frame only holds resolved scope/items records.
-const COMPILE_FRAME_RESERVE: usize = 2 << 30;
+/// Soft cap for the scratch arena of one on-demand wasm64 compile (`Frame::with_reserve` commits
+/// zero pages until touched and unmaps on drop). Large proc-macros (e.g. `sqlx-macros`) resolve
+/// 50–150+ transitive crates into this frame while per-crate solver/call scratch is reclaimed via
+/// [`CompilePar`]; growing LIR/Wasm worklists use `heap_alloc`.
+const COMPILE_FRAME_RESERVE: usize = 8 << 30;
+
+/// Resident budget kept warm in `CompilePar::call_frame` between macro calls (one 2 MiB chunk):
+/// tiny macro calls incur zero trim syscalls while oversized calls (e.g. `write_records_opt` on
+/// `core`) immediately return excess pages to the OS, and `solve_scratch` trims `call_frame` to 0
+/// once per crate.
+const COMPILE_CALL_SCRATCH_KEEP: usize = 2 << 20;
 
 /// Atomic counter for unique staging directory names during atomic module publication.
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -149,6 +156,360 @@ fn fold_extra_cfgs_bytes<A: core::alloc::Allocator>(
 /// workers from simultaneously re-parsing `core`/`alloc`/`std` (~3.5x peak RSS reduction).
 static SYSROOT_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Stack-allocated 64-byte lowercase ASCII hex digest (zero heap allocation).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Hex64([u8; 64]);
+
+impl Hex64 {
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
+        let mut out = [0u8; 64];
+        for (i, byte) in bytes.iter().enumerate() {
+            let hi = byte >> 4;
+            let lo = byte & 15;
+            if let Some(slot) = out.get_mut(2 * i) {
+                *slot = if hi < 10 { b'0' + hi } else { b'a' + (hi - 10) };
+            }
+            if let Some(slot) = out.get_mut(2 * i + 1) {
+                *slot = if lo < 10 { b'0' + lo } else { b'a' + (lo - 10) };
+            }
+        }
+        Self(out)
+    }
+
+    pub(crate) fn from_hex_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let mut out = [0u8; 64];
+        out.copy_from_slice(bytes);
+        Some(Self(out))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).unwrap_or("")
+    }
+
+    /// Decodes this 64-hex digest back into its 32-byte [`ContentId`] representation (zero hash
+    /// domains, zero allocations, injective for all valid lowercase hex digests).
+    pub(crate) fn to_content_id(self) -> ContentId {
+        const fn nibble(b: u8) -> u8 {
+            match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => 0,
+            }
+        }
+        let mut out = [0u8; 32];
+        for (dst, pair) in out.iter_mut().zip(self.0.chunks_exact(2)) {
+            if let [hi, lo] = *pair {
+                *dst = (nibble(hi) << 4) | nibble(lo);
+            }
+        }
+        ContentId(out)
+    }
+}
+
+/// C-probe state observable by a dependency build script during wasm64 self-compilation.
+/// Never includes diagnostic prose or machine paths (Rule 21).
+#[derive(Clone, Copy)]
+pub(crate) enum DepCProbeIdentity<'a> {
+    /// No `CProbeSetting` configured (`HOME` unset).
+    Disabled,
+    /// `CProbeSetting::Unavailable(_)` (e.g. non-Linux host using `pins/answers/clang.json`,
+    /// or Linux host without a clang pin). Keyed only by a stable unavailability tag plus
+    /// semantic clang/SDK/answerer IDs — never by human-readable diagnostic text.
+    Unavailable {
+        clang_sha256: Option<[u8; 32]>,
+        sdk_id: Option<&'a str>,
+        answerer_id: ContentId,
+    },
+    /// `CProbeSetting::Ready(ready)` bound to the live `ready.answerer.id(alloc)` (on Linux,
+    /// includes the live host ELF runtime closure of `clang-23`), `ready.clang_sha256`, and
+    /// `ready.sdk_id`.
+    Ready {
+        clang_sha256: [u8; 32],
+        sdk_id: &'a str,
+        answerer_id: ContentId,
+    },
+}
+
+/// Deterministic probe/pin inputs that can affect dependency build scripts run during wasm64
+/// self-compilation (`host`, derived-fact `pins`, and live C-probe identity). Folded into the
+/// compiled module's identity key whenever a unit's wasm64 dependency closure contains at least
+/// one dependency build script (Rule 21).
+#[derive(Clone, Copy)]
+pub(crate) struct DepProbeIdentity<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) pins: Option<&'a blaze_proc_macro::spawn_route::FactPins>,
+    pub(crate) c_probe: DepCProbeIdentity<'a>,
+}
+
+impl DepProbeIdentity<'_> {
+    /// Computes the deterministic 64-hex digest over all probe/pin inputs.
+    pub(crate) fn hex(&self) -> Hex64 {
+        let mut h = blaze_blake3::Hasher::new();
+        let feed_str = |h: &mut blaze_blake3::Hasher, s: &str| {
+            let len = u64::try_from(s.len()).unwrap_or(u64::MAX);
+            h.update(&len.to_le_bytes());
+            h.update(s.as_bytes());
+        };
+        h.update(b"blaze-wasm64-dep-probes-v3\0");
+        feed_str(&mut h, self.host);
+        match self.pins {
+            Some(pins) => {
+                h.update(&[1]);
+                feed_str(&mut h, &pins.clang_version_text);
+                feed_str(&mut h, &pins.macos_product_version);
+                feed_str(&mut h, &pins.macos_build_version);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+        match self.c_probe {
+            DepCProbeIdentity::Disabled => {
+                h.update(&[0]);
+            }
+            DepCProbeIdentity::Unavailable { clang_sha256, sdk_id, answerer_id } => {
+                h.update(&[1]);
+                match clang_sha256 {
+                    Some(sha) => {
+                        h.update(&[1]);
+                        h.update(&sha);
+                    }
+                    None => {
+                        h.update(&[0]);
+                    }
+                }
+                match sdk_id.filter(|s| !s.is_empty()) {
+                    Some(sdk) => {
+                        h.update(&[1]);
+                        feed_str(&mut h, sdk);
+                    }
+                    None => {
+                        h.update(&[0]);
+                    }
+                }
+                h.update(&answerer_id.0);
+            }
+            DepCProbeIdentity::Ready { clang_sha256, sdk_id, answerer_id } => {
+                h.update(&[2]);
+                h.update(&clang_sha256);
+                match Some(sdk_id).filter(|s| !s.is_empty()) {
+                    Some(sdk) => {
+                        h.update(&[1]);
+                        feed_str(&mut h, sdk);
+                    }
+                    None => {
+                        h.update(&[0]);
+                    }
+                }
+                h.update(&answerer_id.0);
+            }
+        }
+        Hex64::from_bytes(h.finalize())
+    }
+}
+
+/// Computes a deterministic 64-hex error tag for `MacroModule` task planning when probe/pin setup
+/// or wasm64 root lookup fails, hashing ONLY the stable semantic [`ProbeErrorKind`] (never
+/// human-readable diagnostic prose or machine paths, Rule 21) so the planned task source never
+/// matches a previous `Ok` record and always enters lookup to report the typed per-task refusal.
+pub(crate) fn probe_error_hex(kind: crate::scripts::ProbeErrorKind) -> Hex64 {
+    let mut h = blaze_blake3::Hasher::new();
+    h.update(b"blaze-wasm64-dep-probes-err-v2\0");
+    h.update(&[kind.tag()]);
+    Hex64::from_bytes(h.finalize())
+}
+
+/// Computes the deterministic 64-hex probe/pin digest from the shared command `SpawnSetting` and
+/// `CProbeSetting`, querying the live `ready.answerer_id_in_cx(cx, alloc)` bounded by caller
+/// cancellation/deadline whenever `CProbeSetting::Ready` is active (propagating any answerer
+/// identity error verbatim, never falling back to a constant).
+pub(crate) fn dep_probe_identity_from_setting(
+    cx: &bstd::cx::Cx,
+    host: &str,
+    spawn: &SpawnSetting,
+    c_probes: Option<&blaze_proc_macro::probe_clang::CProbeSetting>,
+    env_sdk_id: Option<&str>,
+    alloc: Alloc<'_>,
+    shared: blaze_own::SharedAlloc<'static>,
+) -> Result<Hex64, crate::scripts::ProbeSetupError> {
+    let c_probe = match c_probes {
+        None => DepCProbeIdentity::Disabled,
+        Some(blaze_proc_macro::probe_clang::CProbeSetting::Unavailable(_)) => {
+            DepCProbeIdentity::Unavailable {
+                clang_sha256: blaze_proc_macro::probe_clang::active_clang_pin(host),
+                sdk_id: env_sdk_id,
+                answerer_id: blaze_proc_macro::probe_clang::default_answerer_strategy_id(),
+            }
+        }
+        Some(blaze_proc_macro::probe_clang::CProbeSetting::Ready(ready)) => {
+            let answerer_id = ready.answerer_id_in_cx(cx, alloc).map_err(|error| {
+                let mut msg = blaze_own::String::new_in(shared);
+                let _ = write!(msg, "computing live C-probe answerer identity: {error}");
+                crate::scripts::ProbeSetupError::new(crate::scripts::ProbeErrorKind::AnswererIdentity, msg)
+            })?;
+            DepCProbeIdentity::Ready {
+                clang_sha256: ready.clang_sha256,
+                sdk_id: ready.sdk_id.as_ref(),
+                answerer_id,
+            }
+        }
+    };
+    Ok(DepProbeIdentity { host, pins: spawn.pins.as_ref(), c_probe }.hex())
+}
+
+/// Verifies that the live probe/pin identity (`current`) still matches the frozen identity
+/// captured at keying time (`expected`), refusing publication on mid-compile drift (Rule 21).
+fn verify_dep_probe_unchanged(
+    expected: Hex64,
+    current: Hex64,
+    unit_name: &str,
+    alloc: Alloc<'_>,
+) -> Result<(), SelfCompileError> {
+    if current == expected {
+        return Ok(());
+    }
+    let mut msg = blaze_own::String::new_in(alloc);
+    let _ = write!(
+        msg,
+        "live C-probe answerer or derived-fact pin identity changed during wasm64 self-compilation of {unit_name} (keyed {}, now {}); refusing to publish under stale key",
+        expected.as_str(),
+        current.as_str()
+    );
+    Err(SelfCompileError::Failed(msg.as_str().into()))
+}
+
+/// Revalidates `expected` against the live `CProbeSetting` and `SpawnSetting` under `cx` before
+/// publishing.
+#[expect(clippy::too_many_arguments, reason = "explicit capability parameters for unit-testable revalidation")]
+pub(crate) fn revalidate_dep_probe_setting(
+    cx: &bstd::cx::Cx,
+    host: &str,
+    spawn: &SpawnSetting,
+    c_probes: Option<&blaze_proc_macro::probe_clang::CProbeSetting>,
+    env_sdk_id: Option<&str>,
+    expected: Hex64,
+    unit_name: &str,
+    alloc: Alloc<'_>,
+    shared: blaze_own::SharedAlloc<'static>,
+) -> Result<(), SelfCompileError> {
+    let current = dep_probe_identity_from_setting(cx, host, spawn, c_probes, env_sdk_id, alloc, shared).map_err(|e| {
+        let mut msg = blaze_own::String::new_in(alloc);
+        let _ = write!(msg, "revalidating live C-probe identity of {unit_name}: {e}");
+        SelfCompileError::Failed(msg.as_str().into())
+    })?;
+    verify_dep_probe_unchanged(expected, current, unit_name, alloc)
+}
+
+fn revalidate_dep_probes(
+    cx: &bstd::cx::Cx,
+    probes: crate::scripts::CommandProbes<'_>,
+    expected: Hex64,
+    unit_name: &str,
+    alloc: Alloc<'_>,
+) -> Result<(), SelfCompileError> {
+    let current = probes.dep_probe_identity_hex(cx).map_err(|e| {
+        let mut msg = blaze_own::String::new_in(alloc);
+        let _ = write!(msg, "revalidating live C-probe identity of {unit_name}: {e}");
+        SelfCompileError::Failed(msg.as_str().into())
+    })?;
+    verify_dep_probe_unchanged(expected, current, unit_name, alloc)
+}
+
+/// Folds `probes_hex` into an existing 64-hex `deps_hex` digest (Rule 21).
+pub(crate) fn fold_dep_probes_hex(deps_hex: &str, probes_hex: &str) -> Hex64 {
+    let mut h = blaze_blake3::Hasher::new();
+    h.update(deps_hex.as_bytes());
+    h.update(b"\ndep-probes ");
+    h.update(probes_hex.as_bytes());
+    Hex64::from_bytes(h.finalize())
+}
+
+/// Folds `probes_hex` into an optional build-script `deps` digest, allocating the result in `frame`.
+pub(crate) fn fold_dep_probes_opt<'f>(
+    deps: Option<&str>,
+    probes_hex: &str,
+    frame: &'f bstd::mem::Frame,
+) -> &'f str {
+    let base = deps.unwrap_or("");
+    let folded = fold_dep_probes_hex(base, probes_hex);
+    frame.alloc_str(folded.as_str())
+}
+
+/// Returns whether `root_unit`'s `wasm64-blaze-wasip1` dependency closure executes at least one
+/// dependency build script (`run_dep_build_script`).
+/// Requires `wasm_graph` to be present and contain `root_unit`; never silently falls back to
+/// scanning the host graph (Rule 3: a wasm64-only dep build script would otherwise be missed).
+pub(crate) fn unit_has_dep_build_scripts(
+    graph: &UnitGraph<'_>,
+    wasm_graph: Option<&UnitGraph<'_>>,
+    root_unit: UnitId,
+    is_proc_macro: bool,
+    shared: blaze_own::SharedAlloc<'static>,
+) -> Result<bool, crate::scripts::ProbeSetupError> {
+    let Some(wg) = wasm_graph else {
+        return Err(crate::scripts::ProbeSetupError::from_str(
+            crate::scripts::ProbeErrorKind::WasmGraphMissing,
+            "wasm64-blaze-wasip1 unit graph is absent; cannot classify dependency build scripts from the host graph",
+            shared,
+        ));
+    };
+    let frame = Frame::with_reserve(1 << 20, Tag::Other).map_err(|_| {
+        crate::scripts::ProbeSetupError::from_str(
+            crate::scripts::ProbeErrorKind::FrameReserve,
+            "failed to reserve frame for wasm64 dep build-script scan",
+            shared,
+        )
+    })?;
+    let erased = Erased::new(&frame);
+    let alloc = erased.handle();
+    let mode = if is_proc_macro { CompileMode::ProcMacro } else { CompileMode::BuildScript };
+    let active_root = match locate_root_in_wasm_graph(graph, wg, root_unit, mode, alloc) {
+        Ok(id) => id,
+        Err(why) => {
+            let mut msg = blaze_own::String::new_in(shared);
+            let _ = write!(msg, "{why}");
+            return Err(crate::scripts::ProbeSetupError::new(
+                crate::scripts::ProbeErrorKind::WasmRootMissing,
+                msg,
+            ));
+        }
+    };
+    let active_graph = wg;
+    let mut visited: AVec<'_, bool> = OwnVec::with_capacity_in(active_graph.units.len(), alloc);
+    visited.resize(active_graph.units.len(), false);
+    let mut stack: AVec<'_, UnitId> = OwnVec::new_in(alloc);
+    stack.push(active_root);
+    while let Some(uid) = stack.pop() {
+        let Some(slot) = visited.get_mut(uid.index()) else {
+            continue;
+        };
+        if *slot {
+            continue;
+        }
+        *slot = true;
+        let Some(u) = active_graph.units.get(uid.index()) else {
+            continue;
+        };
+        if !(uid == active_root && !is_proc_macro) && u.build_script.is_some() {
+            return Ok(true);
+        }
+        for dep in u.deps.iter() {
+            if active_graph
+                .units
+                .get(dep.unit.index())
+                .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
+            {
+                stack.push(dep.unit);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Immutable inputs borrowed from the coordinator for on-demand wasm64 self-compilation.
 #[derive(Clone, Copy)]
 pub(crate) struct CompileInputs<'a> {
@@ -168,9 +529,45 @@ pub(crate) struct CompileInputs<'a> {
     pub producers: Producers,
     /// Process heap for `Maker` tables (reclaimed when `Maker` drops).
     pub heap: &'static blaze_own::Heap,
+    /// Shared command-level lazy C-probe and derived-fact pin holder (opened on demand only when
+    /// a unit has dependency build scripts or executes `run_dep_build_script` on cache miss, and
+    /// shared with workspace `Script` tasks in `scripts.rs`).
+    pub probes: Option<crate::scripts::CommandProbes<'a>>,
 }
 
-/// Wasm64 proc-macro reactor shim compiled as crate 0 alongside the proc-macro crate (crate 1).
+/// Lazy command-level probe/pin handle threaded from [`CompileInputs`] into dependency build
+/// scripts executed during wasm64 self-compilation, plus the frozen `expected_probes` identity
+/// captured during keying for mid-compile revalidation before publishing (Rule 21).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DepScriptProbes<'a> {
+    pub(crate) shared: Option<crate::scripts::CommandProbes<'a>>,
+    pub(crate) expected_probes: Option<Hex64>,
+}
+
+impl<'a> DepScriptProbes<'a> {
+    fn from_inputs(inputs: CompileInputs<'a>) -> Self {
+        Self { shared: inputs.probes, expected_probes: None }
+    }
+
+    fn with_expected(self, expected_probes: Option<Hex64>) -> Self {
+        Self { shared: self.shared, expected_probes }
+    }
+}
+
+/// Builds a strictly hermetic [`SpawnSetting`] carrying only the derived-fact pins from `spawn`
+/// (never `hvbox_allowed`, ambient `tools`, or `userland`), or [`SpawnSetting::off`] when absent.
+pub(crate) fn dep_script_spawn_setting(spawn: Option<&SpawnSetting>) -> SpawnSetting {
+    match spawn.and_then(|s| s.pins.as_ref()) {
+        Some(pins) => SpawnSetting::facts_only(blaze_proc_macro::spawn_route::FactPins {
+            clang_version_text: pins.clang_version_text.as_str().into(),
+            macos_product_version: pins.macos_product_version.as_str().into(),
+            macos_build_version: pins.macos_build_version.as_str().into(),
+        }),
+        None => SpawnSetting::off(),
+    }
+}
+
+/// Wasm64 proc-macro reactor shim compiled alongside the proc-macro crate (`shim_idx < tc_base`).
 /// Mirrors `crates/blaze-proc-macro/guest/shim.rs` for `wasm64-blaze-wasip1` (`blaze_proc_macro_64`)
 /// and names the reactor's environment: `_initialize` hands `wasi_rt` the reader `host_getenv`
 /// (`__blaze_reactor_environment`, library/wasi_rt/src/rt/env.rs), so std's `env::var` ->
@@ -387,16 +784,20 @@ impl<'f> SourceRecords<'f> for PackDir<'f> {
     }
 }
 
-/// Serial `Par` whose macro-expansion scratch resets per call.
+/// Serial `Par` whose macro-expansion (`call_scratch`) and cell-solver (`solve_scratch`) working
+/// graphs run in dedicated resettable frames, and which disables `Tables::by_place` (never read
+/// by record-based wasm64 compilation).
 struct CompilePar {
-    frame: RefCell<Frame>,
+    call_frame: RefCell<Frame>,
+    solve_frame: RefCell<Frame>,
 }
 
 impl CompilePar {
     /// A frame that cannot be reserved stops the compile, never runs every call unreset.
     fn new() -> Result<Self, SelfCompileError> {
-        let frame = Frame::new(Tag::Expand).map_err(|why| SelfCompileError::Failed(std::format!("reserving the wasm64 compile's macro scratch frame: {why:?}")))?;
-        Ok(Self { frame: RefCell::new(frame) })
+        let call_frame = Frame::new(Tag::Expand).map_err(|why| SelfCompileError::Failed(std::format!("reserving the wasm64 compile's macro scratch frame: {why:?}")))?;
+        let solve_frame = Frame::new(Tag::Nameres).map_err(|why| SelfCompileError::Failed(std::format!("reserving the wasm64 compile's solve scratch frame: {why:?}")))?;
+        Ok(Self { call_frame: RefCell::new(call_frame), solve_frame: RefCell::new(solve_frame) })
     }
 }
 
@@ -409,14 +810,30 @@ impl Par for CompilePar {
         // A call made while the scratch is held (a macro call inside one's work): `Kept` tells
         // the asker the Par did not run it, so it runs in the crate's own allocator, the
         // answer the trait has for it (blaze-scope fill.rs `Scratch::Kept`); no result moves.
-        let Ok(mut frame) = self.frame.try_borrow_mut() else {
+        let Ok(mut frame) = self.call_frame.try_borrow_mut() else {
             return Scratch::Kept;
         };
         frame.scope(|f| {
             let erased = Erased::new(f);
             work(erased.arena());
         });
+        frame.trim(COMPILE_CALL_SCRATCH_KEEP);
         Scratch::Reset
+    }
+
+    fn solve_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+        let mut solve = self.solve_frame.borrow_mut();
+        solve.scope(|f| {
+            let erased = Erased::new(f);
+            work(erased.handle());
+        });
+        solve.trim(0);
+        self.call_frame.borrow_mut().trim(0);
+        Scratch::Reset
+    }
+
+    fn track_by_place(&self) -> bool {
+        false
     }
 }
 
@@ -998,8 +1415,10 @@ fn select_build_script_unit(
 /// Ensures the build-script unit `script_id` (`package version features`, expected `deps_digest`)
 /// has a compiled `wasm64` module in `<store>/build-script/modules/` and returns its
 /// `wasm-sha256` hex digest.
-#[expect(clippy::too_many_arguments, reason = "build-script compile entry point taking store, inputs, exact UnitId, package identity, and expected deps digest")]
+#[expect(clippy::too_many_arguments, reason = "build-script compile entry point taking cx, store, inputs, exact UnitId, package identity, and expected deps digest")]
+#[expect(clippy::too_many_arguments, reason = "top-level wasm64 build-script entry takes cx, store, compile inputs, unit id, metadata, expected deps, and frozen planned probes")]
 pub(crate) fn compile_build_script(
+    cx: &bstd::cx::Cx,
     store: &Path,
     inputs: CompileInputs<'_>,
     script_id: UnitId,
@@ -1007,6 +1426,7 @@ pub(crate) fn compile_build_script(
     version: &str,
     features: &[&str],
     expected_deps: Option<&str>,
+    expected_probes: Option<Hex64>,
 ) -> Result<std::string::String, SelfCompileError> {
     let Some(checkout) = inputs.checkout else {
         return Err(SelfCompileError::Failed(std::format!(
@@ -1034,6 +1454,7 @@ pub(crate) fn compile_build_script(
     want_sorted.sort_unstable();
     let script_id = select_build_script_unit(&decoded.graph, script_id, package, version, &want_sorted, &frame)?;
     ensure_build_script_unit(
+        cx,
         store,
         &decoded.graph,
         wasm_decoded.as_ref().map(|d| &d.graph),
@@ -1042,6 +1463,7 @@ pub(crate) fn compile_build_script(
         inputs.members,
         &inputs.producers,
         inputs.heap,
+        DepScriptProbes::from_inputs(inputs).with_expected(expected_probes),
         script_id,
         expected_deps,
         0,
@@ -1062,8 +1484,14 @@ fn path_pkg_files_digest(
     } else {
         checkout.path().join(dir)
     };
-    match blaze_proc_macro::module::package_files(&pkg_dir) {
-        Ok(mut files) => Ok(Some(blaze_proc_macro::module::files_digest(&mut files))),
+    // Streamed into a scratch frame (#2853): the digest is copied out, the frame dropped.
+    let scratch = Frame::new(Tag::Other).map_err(|why| SelfCompileError::FilesDigest {
+        package: std::format!("{pkg_id:?}"),
+        dir: pkg_dir.clone(),
+        why: std::format!("reserving the digest's scratch frame: {why:?}"),
+    })?;
+    match blaze_proc_macro::module::package_files_digest_in(&pkg_dir, &scratch) {
+        Ok(hex) => Ok(Some(std::string::String::from(hex.as_str()))),
         Err(why) => Err(SelfCompileError::FilesDigest { package: std::format!("{pkg_id:?}"), dir: pkg_dir, why: std::format!("{why}") }),
     }
 }
@@ -1098,10 +1526,65 @@ fn deps_digest_of(
     })
 }
 
+/// The build-script files digest (`Cargo.toml` + `build.rs` root) of `pkg_id` when it is a
+/// workspace/path member (`None` for a registry/git package, keyed by its lock pin); a member
+/// whose files cannot be read is the typed [`SelfCompileError::FilesDigest`], never `None`
+/// (which would change the module lookup class to a source-unqualified key, rules 3 and 21).
+fn member_script_files_digest<'a>(
+    checkout: &blaze_proc_macro::script_sandbox::RealRoot,
+    members: &[(LockId, &str, blaze_world::PathKind)],
+    pkg_id: LockId,
+    unit_root: &str,
+    unit_name: &str,
+    alloc: Alloc<'a>,
+) -> Result<Option<blaze_own::String<Alloc<'a>>>, SelfCompileError> {
+    let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == pkg_id) else {
+        return Ok(None);
+    };
+    let pkg_dir = if dir.is_empty() {
+        checkout.path().to_path_buf()
+    } else {
+        checkout.path().join(dir)
+    };
+    let hex = script_unit::script_files_digest(&pkg_dir, unit_root).map_err(|e| SelfCompileError::FilesDigest {
+        package: unit_name.to_owned(),
+        dir: pkg_dir.clone(),
+        why: std::format!("reading build script files of {unit_name}: {e}"),
+    })?;
+    Ok(Some(blaze_own::String::from_str_in(hex.as_str(), alloc)))
+}
+
+/// The already-compiled build-script module in `store`: no record is a miss (`Ok(None)`); a
+/// store that cannot be looked in, or a record without its digest (records are published whole,
+/// by one rename), is the typed [`SelfCompileError::ModuleRecord`] naming it, never compiled
+/// again in its place (rule 3).
+fn lookup_cached_build_script_module<'a>(
+    store: &Path,
+    name: &str,
+    version: &str,
+    feats: &[&str],
+    files_digest: Option<&str>,
+    deps_digest: Option<&str>,
+    alloc: Alloc<'a>,
+) -> Result<Option<blaze_own::String<Alloc<'a>>>, SelfCompileError> {
+    let found = script_unit::module_of_files_and_deps(store, name, version, feats, files_digest, deps_digest).map_err(|why| SelfCompileError::ModuleRecord {
+        package: name.to_owned(),
+        why: std::format!("looking up cached build-script module {name} {version} in {}: {why}", store.display()),
+    })?;
+    let Some(record_dir) = found else { return Ok(None) };
+    let digest_path = record_dir.join("wasm-sha256");
+    let digest = std::fs::read_to_string(&digest_path).map_err(|why| SelfCompileError::ModuleRecord {
+        package: name.to_owned(),
+        why: std::format!("reading wasm-sha256 at `{}`: {why}", digest_path.display()),
+    })?;
+    Ok(Some(blaze_own::String::from_str_in(digest.trim(), alloc)))
+}
+
 /// Recursively compiles `script_id` (and any build-script dependencies of its build-dependencies)
 /// into `<store>/build-script/modules/<key>` and returns its `wasm-sha256` digest.
-#[expect(clippy::too_many_arguments, reason = "recursive build-script compilation over store, graph, wasm_graph, lock, checkout, members, heap, unit, expected_deps, and depth")]
+#[expect(clippy::too_many_arguments, reason = "recursive build-script compilation over cx, store, graph, wasm_graph, lock, checkout, members, heap, dep_probes, unit, expected_deps, and depth")]
 fn ensure_build_script_unit(
+    cx: &bstd::cx::Cx,
     store: &Path,
     graph: &UnitGraph<'_>,
     wasm_graph: Option<&UnitGraph<'_>>,
@@ -1110,6 +1593,7 @@ fn ensure_build_script_unit(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
+    dep_probes: DepScriptProbes<'_>,
     script_id: UnitId,
     expected_deps: Option<&str>,
     depth: u8,
@@ -1122,23 +1606,60 @@ fn ensure_build_script_unit(
     let unit = &graph.units[script_id.index()];
     let mut feats: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
     feats.sort_unstable();
-    let files_digest = members
-        .iter()
-        .find(|(id, _, _)| *id == unit.package)
-        .map(|(_, dir, _)| {
-            let pkg_dir = if dir.is_empty() {
-                checkout.path().to_path_buf()
-            } else {
-                checkout.path().join(dir)
-            };
-            script_unit::script_files_digest(&pkg_dir, unit.root.as_str()).map_err(|e| SelfCompileError::FilesDigest {
-                package: unit.name.as_str().to_owned(),
-                dir: pkg_dir.clone(),
-                why: std::format!("{e}"),
-            })
-        })
-        .transpose()?;
-    let deps_digest = deps_digest_of(graph, wasm_graph, lock, script_id, checkout, members)?;
+    let files_digest = member_script_files_digest(checkout, members, unit.package, unit.root.as_str(), unit.name.as_str(), heap.alloc())?;
+    // Ensure we always classify and compile against the exact `wasm64-blaze-wasip1` graph:
+    // if the caller did not supply a precomputed `wasm_graph`, resolve it once up front so both
+    // `unit_has_dep_build_scripts` and `compile_unit_to_wasm64` see the exact same WASI closure.
+    let resolved_wasm_frame = if wasm_graph.is_none() {
+        Some(Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other).map_err(|_| {
+            SelfCompileError::Failed("failed to reserve wasm64 resolution frame".into())
+        })?)
+    } else {
+        None
+    };
+    let resolved_wasm_erased = resolved_wasm_frame.as_ref().map(Erased::new);
+    let resolved_wasm = if let (Some(rf), Some(re)) = (&resolved_wasm_frame, &resolved_wasm_erased) {
+        let (wg, _) = resolve_wasm64_graph(
+            store,
+            graph,
+            lock,
+            checkout,
+            members,
+            script_id,
+            CompileMode::BuildScript,
+            rf,
+            re.bump(),
+        )?;
+        Some(wg)
+    } else {
+        None
+    };
+    let effective_wasm_graph = wasm_graph.or(resolved_wasm.as_ref());
+
+    let deps_digest = deps_digest_of(graph, effective_wasm_graph, lock, script_id, checkout, members)?;
+    let (deps_digest, frozen_probes) = if let Some(shared) = dep_probes.shared {
+        let has_dep_scripts = unit_has_dep_build_scripts(graph, effective_wasm_graph, script_id, false, shared.shared()).map_err(|e| {
+            let mut msg = blaze_own::String::new_in(heap.alloc());
+            let _ = write!(msg, "build-script wasm64 dep lookup of {}: {e}", unit.name.as_str());
+            SelfCompileError::Failed(msg.as_str().into())
+        })?;
+        if has_dep_scripts {
+            let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
+                let mut msg = blaze_own::String::new_in(heap.alloc());
+                let _ = write!(msg, "build-script dep probe identity of {}: {e}", unit.name.as_str());
+                SelfCompileError::Failed(msg.as_str().into())
+            })?;
+            if let Some(expected) = dep_probes.expected_probes {
+                verify_dep_probe_unchanged(expected, probes_hex, unit.name.as_str(), heap.alloc())?;
+            }
+            let folded = fold_dep_probes_hex(deps_digest.as_deref().unwrap_or(""), probes_hex.as_str());
+            (Some(folded.as_str().into()), Some(probes_hex))
+        } else {
+            (deps_digest, None)
+        }
+    } else {
+        (deps_digest, None)
+    };
     if let Some(want_deps) = expected_deps
         && deps_digest.as_deref() != Some(want_deps)
     {
@@ -1155,40 +1676,40 @@ fn ensure_build_script_unit(
     }
 
     // Fast path: already compiled and cached on disk. No record is a miss; a store that cannot
-    // be looked in, or a record without its digest (records are published whole, by one
-    // rename), is an error naming it, never compiled again in its place.
-    let found = script_unit::module_of_files_and_deps(
+    // be looked in, or a record without its digest, is an error naming it, never compiled again
+    // in its place ([`lookup_cached_build_script_module`]).
+    if let Some(digest) = lookup_cached_build_script_module(
         store,
         unit.name.as_str(),
         unit.version.as_str(),
         &feats,
         files_digest.as_deref(),
         deps_digest.as_deref(),
-    )
-    .map_err(|why| SelfCompileError::ModuleRecord { package: unit.name.as_str().to_owned(), why: std::format!("{why}") })?;
-    if let Some(record_dir) = found {
-        let digest_path = record_dir.join("wasm-sha256");
-        let digest = std::fs::read_to_string(&digest_path).map_err(|why| SelfCompileError::ModuleRecord {
-            package: unit.name.as_str().to_owned(),
-            why: std::format!("`{}` could not be read: {why}", digest_path.display()),
-        })?;
-        return Ok(digest.trim().to_owned());
+        heap.alloc(),
+    )? {
+        return Ok(digest.as_str().to_owned());
     }
 
     let wasm = compile_unit_to_wasm64(
+        cx,
         store,
         graph,
-        wasm_graph,
+        effective_wasm_graph,
         lock,
         checkout,
         members,
         producers,
         heap,
+        dep_probes.with_expected(frozen_probes),
         script_id,
         CompileMode::BuildScript,
         depth,
     )?
     .wasm;
+
+    if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
+        revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
+    }
 
     let id = blaze_toolchain::PINNED;
     let mut identity = std::format!(
@@ -1199,7 +1720,7 @@ fn ensure_build_script_unit(
         feats.join(","),
     );
     if let Some(hex) = &files_digest {
-        let _ = writeln!(identity, "files {hex}");
+        let _ = writeln!(identity, "files {}", hex.as_str());
     }
     if let Some(hex) = &deps_digest {
         let _ = writeln!(identity, "deps {hex}");
@@ -1228,6 +1749,7 @@ fn ensure_build_script_unit(
 /// crate key and loaded `ModuleRecord`.
 #[expect(clippy::too_many_arguments, reason = "mirrors compile_unit_to_wasm64 inputs")]
 fn ensure_proc_macro_unit(
+    cx: &bstd::cx::Cx,
     store: &Path,
     graph: &UnitGraph<'_>,
     lock: &Lock<'_>,
@@ -1235,6 +1757,7 @@ fn ensure_proc_macro_unit(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
+    dep_probes: DepScriptProbes<'_>,
     pm_id: UnitId,
     depth: u8,
 ) -> Result<(CrateItemKey, blaze_proc_macro::module::ModuleRecord, std::string::String, std::string::String), SelfCompileError> {
@@ -1256,9 +1779,9 @@ fn ensure_proc_macro_unit(
         } else {
             checkout.path().join(dir)
         };
-        let mut files = blaze_proc_macro::module::package_files(&pkg_dir)
+        let digest = blaze_proc_macro::module::package_files_digest_in(&pkg_dir, heap.alloc())
             .map_err(|e| blaze_world::procs::ProcsError::Files { at: pkg_dir, error: e })?;
-        Ok(Some(blaze_proc_macro::module::files_digest(&mut files)))
+        Ok(Some(digest))
     }, heap.alloc())
     .map_err(|e| std::format!("identifying proc-macro dep {} {}: {e}", unit.name.as_str(), unit.version.as_str()))?
     .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?;
@@ -1283,6 +1806,33 @@ fn ensure_proc_macro_unit(
     if let Some(why) = digest_failed {
         return Err(why);
     }
+    let identity = identity.map_err(|e| {
+        let mut msg = blaze_own::String::new_in(heap.alloc());
+        let _ = write!(msg, "proc-macro dep {} {} wasm64 features not identified: {e}", unit.name.as_str(), unit.version.as_str());
+        SelfCompileError::Failed(msg.as_str().into())
+    })?;
+    let (identity, frozen_probes) = if let Some(shared) = dep_probes.shared {
+        let has_dep_scripts = unit_has_dep_build_scripts(graph, Some(graph), pm_id, true, shared.shared()).map_err(|e| {
+            let mut msg = blaze_own::String::new_in(heap.alloc());
+            let _ = write!(msg, "proc-macro wasm64 dep lookup of {}: {e}", unit.name.as_str());
+            SelfCompileError::Failed(msg.as_str().into())
+        })?;
+        if has_dep_scripts {
+            let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
+                let mut msg = blaze_own::String::new_in(heap.alloc());
+                let _ = write!(msg, "proc-macro dep probe identity of {}: {e}", unit.name.as_str());
+                SelfCompileError::Failed(msg.as_str().into())
+            })?;
+            if let Some(expected) = dep_probes.expected_probes {
+                verify_dep_probe_unchanged(expected, probes_hex, unit.name.as_str(), heap.alloc())?;
+            }
+            (identity.with_dep_probes(probes_hex.as_str()), Some(probes_hex))
+        } else {
+            (identity, None)
+        }
+    } else {
+        (identity, None)
+    };
 
     let (mod_key, id_text, existing) = identity.with_id(|id| {
         (
@@ -1296,6 +1846,7 @@ fn ensure_proc_macro_unit(
         Ok(rec) => rec,
         Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => {
             let built = compile_unit_to_wasm64(
+                cx,
                 store,
                 graph,
                 Some(graph),
@@ -1304,10 +1855,14 @@ fn ensure_proc_macro_unit(
                 members,
                 producers,
                 heap,
+                dep_probes.with_expected(frozen_probes),
                 pm_id,
                 CompileMode::ProcMacro,
                 depth,
             )?;
+            if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
+                revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
+            }
             let wasm_sha256 = sha256_hex(&built.wasm);
             publish_proc_macro_module(
                 store,
@@ -1340,10 +1895,14 @@ fn ensure_proc_macro_unit(
 
 /// Compiles the proc-macro crate named by `identity` to `wasm64-blaze-wasip1`, atomically
 /// publishes `<store>/proc-macro/modules/<key>`, and returns its `wasm-sha256` digest.
+/// When `expected_probes` is `Some(hex)`, revalidates the live C-probe answerer and derived-fact
+/// pins after compilation and refuses publication if the live identity changed mid-compile.
 pub(crate) fn compile_proc_macro(
+    cx: &bstd::cx::Cx,
     store: &Path,
     inputs: CompileInputs<'_>,
     identity: &blaze_world::procs::MacroIdentity,
+    expected_probes: Option<Hex64>,
 ) -> Result<std::string::String, SelfCompileError> {
     let Some(checkout) = inputs.checkout else {
         return Err(SelfCompileError::Failed(std::format!(
@@ -1386,19 +1945,73 @@ pub(crate) fn compile_proc_macro(
         )));
     };
     let pm_id = UnitId(u32::try_from(unit_idx).unwrap_or(u32::MAX));
+    let resolved_wasm_frame = if wasm_decoded.is_none() {
+        Some(Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other).map_err(|_| {
+            SelfCompileError::Failed("failed to reserve wasm64 resolution frame".into())
+        })?)
+    } else {
+        None
+    };
+    let resolved_wasm_erased = resolved_wasm_frame.as_ref().map(Erased::new);
+    let resolved_wasm = if let (Some(rf), Some(re)) = (&resolved_wasm_frame, &resolved_wasm_erased) {
+        let (wg, _) = resolve_wasm64_graph(
+            store,
+            &decoded.graph,
+            &lock,
+            checkout,
+            inputs.members,
+            pm_id,
+            CompileMode::ProcMacro,
+            rf,
+            re.bump(),
+        )?;
+        Some(wg)
+    } else {
+        None
+    };
+    let wasm_graph_ref = wasm_decoded.as_ref().map(|d| &d.graph).or(resolved_wasm.as_ref());
+    let frozen_probes = match (inputs.probes, expected_probes) {
+        (Some(shared), Some(expected)) => {
+            revalidate_dep_probes(cx, shared, expected, identity.package.as_str(), inputs.heap.alloc())?;
+            Some(expected)
+        }
+        (Some(shared), None) => {
+            let has_dep_scripts = unit_has_dep_build_scripts(&decoded.graph, wasm_graph_ref, pm_id, true, shared.shared()).map_err(|e| {
+                let mut msg = blaze_own::String::new_in(inputs.heap.alloc());
+                let _ = write!(msg, "proc-macro wasm64 dep lookup of {}: {e}", identity.package);
+                SelfCompileError::Failed(msg.as_str().into())
+            })?;
+            if has_dep_scripts {
+                Some(shared.dep_probe_identity_hex(cx).map_err(|e| {
+                    let mut msg = blaze_own::String::new_in(inputs.heap.alloc());
+                    let _ = write!(msg, "proc-macro dep probe identity of {}: {e}", identity.package);
+                    SelfCompileError::Failed(msg.as_str().into())
+                })?)
+            } else {
+                None
+            }
+        }
+        (None, _) => None,
+    };
     let built = compile_unit_to_wasm64(
+        cx,
         store,
         &decoded.graph,
-        wasm_decoded.as_ref().map(|d| &d.graph),
+        wasm_graph_ref,
         &lock,
         checkout,
         inputs.members,
         &inputs.producers,
         inputs.heap,
+        DepScriptProbes::from_inputs(inputs).with_expected(frozen_probes),
         pm_id,
         CompileMode::ProcMacro,
         0,
     )?;
+
+    if let (Some(shared), Some(expected)) = (inputs.probes, frozen_probes) {
+        revalidate_dep_probes(cx, shared, expected, identity.package.as_str(), inputs.heap.alloc())?;
+    }
 
     let (key, id_text) = identity.with_id(|id| {
         (blaze_proc_macro::module::module_key(id), blaze_proc_macro::module::identity(id))
@@ -1570,6 +2183,7 @@ fn scan_wasm64_feature_rows<'a>(
 /// under `serde_derive` receive their exact `rustc-cfg` atoms and `OUT_DIR` files during compilation.
 #[expect(clippy::too_many_arguments, reason = "dependency build-script execution on wasm64")]
 fn run_dep_build_script(
+    cx: &bstd::cx::Cx,
     store: &Path,
     graph: &UnitGraph<'_>,
     lock: &Lock<'_>,
@@ -1577,6 +2191,7 @@ fn run_dep_build_script(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
+    dep_probes: DepScriptProbes<'_>,
     bs_id: UnitId,
     tc_cfg: &[(std::string::String, Option<std::string::String>)],
     tc_names: &[std::string::String],
@@ -1584,7 +2199,7 @@ fn run_dep_build_script(
     depth: u8,
 ) -> Result<std::vec::Vec<u8>, SelfCompileError> {
     // Ensure the build script's own wasm64 module exists first (`graph` here is already `wasm_graph`).
-    let _ = ensure_build_script_unit(store, graph, Some(graph), lock, checkout, members, producers, heap, bs_id, None, depth + 1)?;
+    let _ = ensure_build_script_unit(cx, store, graph, Some(graph), lock, checkout, members, producers, heap, dep_probes, bs_id, None, depth + 1)?;
     let frame = Frame::with_reserve(128 << 20, Tag::Other)
         .map_err(|_| SelfCompileError::Failed(std::string::String::from("failed to reserve dep build-script frame")))?;
     let erased = Erased::new(&frame);
@@ -1627,34 +2242,70 @@ fn run_dep_build_script(
     let mut table: std::vec::Vec<blaze_build_script::probe::Row> = rows.as_slice().to_vec();
     table.extend_from_slice(tc_feature_rows);
     table.sort_unstable_by_key(|r| r.key);
-    let files_digest = members
-        .iter()
-        .find(|(id, _, _)| *id == unit.package)
-        .map(|(_, dir, _)| {
-            let pkg_dir = if dir.is_empty() {
-                checkout.path().to_path_buf()
-            } else {
-                checkout.path().join(dir)
-            };
-            script_unit::script_files_digest(&pkg_dir, unit.root.as_str()).map_err(|e| SelfCompileError::FilesDigest {
-                package: unit.name.as_str().to_owned(),
-                dir: pkg_dir.clone(),
-                why: std::format!("{e}"),
-            })
-        })
-        .transpose()?;
+    let files_digest = member_script_files_digest(
+        checkout,
+        members,
+        unit.package,
+        unit.root.as_str(),
+        unit.name.as_str(),
+        alloc,
+    )?;
     let deps_digest = deps_digest_of(graph, Some(graph), lock, bs_id, checkout, members)?;
+    let deps_digest = if let Some(shared) = dep_probes.shared {
+        let has_dep_scripts = unit_has_dep_build_scripts(graph, Some(graph), bs_id, false, shared.shared()).map_err(|e| {
+            SelfCompileError::Failed(
+                bstd::mem::format_in!(&frame, "dep build-script wasm64 dep lookup of {}: {e}", unit.name.as_str())
+                    .as_str()
+                    .into(),
+            )
+        })?;
+        if has_dep_scripts {
+            let probes_hex = shared.dep_probe_identity_hex(cx).map_err(|e| {
+                SelfCompileError::Failed(
+                    bstd::mem::format_in!(&frame, "dep build-script probe identity of {}: {e}", unit.name.as_str())
+                        .as_str()
+                        .into(),
+                )
+            })?;
+            let folded = fold_dep_probes_hex(deps_digest.as_deref().unwrap_or(""), probes_hex.as_str());
+            Some(folded.as_str().into())
+        } else {
+            deps_digest
+        }
+    } else {
+        deps_digest
+    };
+    let (c_probes, spawn_setting) = match dep_probes.shared {
+        Some(shared) => {
+            let cp = shared.c_probes(cx).map_err(|e| {
+                SelfCompileError::Failed(
+                    bstd::mem::format_in!(&frame, "dep build-script C probes for {}: {e}", unit.name.as_str())
+                        .as_str()
+                        .into(),
+                )
+            })?;
+            let sp = shared.spawn_setting(cx).map_err(|e| {
+                SelfCompileError::Failed(
+                    bstd::mem::format_in!(&frame, "dep build-script spawn pins for {}: {e}", unit.name.as_str())
+                        .as_str()
+                        .into(),
+                )
+            })?;
+            (cp, dep_script_spawn_setting(Some(sp)))
+        }
+        None => (None, SpawnSetting::off()),
+    };
     let setting = Setting {
         store,
         target: WASM64_TARGET,
         host: crate::graph::TRIPLE,
         table: Arc::new(table),
         probes: None,
-        c_probes: None,
+        c_probes: c_probes.map(|cp| cp.with_cx(cx)),
         c_mode: CMode::Deferred,
         mode: Mode::Check,
         native: None,
-        spawn_setting: Arc::new(SpawnSetting::off()),
+        spawn_setting: Arc::new(spawn_setting),
         files_digest: files_digest.as_deref(),
         deps_digest: deps_digest.as_deref(),
     };
@@ -1683,6 +2334,9 @@ fn run_dep_build_script(
     let ran = rt
         .run(&prepared.loaded, prepared.script, &prepared.env, alloc)
         .map_err(|e| std::format!("run dep build script {}: {e}", unit.name.as_str()))?;
+    if let (Some(shared), Some(expected)) = (dep_probes.shared, dep_probes.expected_probes) {
+        revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
+    }
     let mut encoded: AVec<'_, u8> = OwnVec::new_in(alloc);
     ran.outputs.encode(&mut encoded);
     Ok(encoded.as_slice().to_vec())
@@ -1792,8 +2446,14 @@ fn checkout_package_from_member<'a>(
 }
 
 /// Locates the matching `BuildScript` or `ProcMacro` unit in `wasm_graph` corresponding to
-/// `root_unit` in `host_graph`, preserving distinct `HostFeatureSide` namespaces and exact
-/// feature sets.
+/// `root_unit` in `host_graph`, preserving distinct `HostFeatureSide` namespaces and requiring
+/// every host-resolved feature to be present in `wasm_graph`.
+///
+/// Target-gated WASI dependencies (e.g., `rustix` enabling `libc?/extra_traits` on
+/// `wasm64-blaze-wasip1` when `libc` is inactive on Linux) can unify strictly more features onto
+/// the same `(package, kind, HostFeatureSide)` unit in `wasm_graph`. Prefers a unique exact
+/// feature match, else accepts a unique feature superset on the exact same `HostFeatureSide`, and
+/// fails closed when missing or ambiguous.
 fn locate_root_in_wasm_graph(
     host_graph: &UnitGraph<'_>,
     wasm_graph: &UnitGraph<'_>,
@@ -1819,37 +2479,64 @@ fn locate_root_in_wasm_graph(
         want_root_feats.push(f.as_str());
     }
     want_root_feats.sort_unstable();
-    let root_idx = wasm_graph
-        .units
-        .iter()
-        .enumerate()
-        .position(|(i, u)| {
-            u32::try_from(i).is_ok_and(|uid| {
-                u.package == root.package
-                    && u.kind == want_kind
-                    && wasm_graph.host_unit_side(UnitId(uid)) == want_side
-                    && sorted_features_match(u, want_root_feats.as_slice())
-            })
-        })
-        .or_else(|| {
-            wasm_graph.units.iter().position(|u| {
-                u.package == root.package
-                    && u.kind == want_kind
-                    && sorted_features_match(u, want_root_feats.as_slice())
-            })
-        })
-        .or_else(|| {
-            wasm_graph
-                .units
-                .iter()
-                .position(|u| u.package == root.package && u.kind == want_kind)
-        });
-    let Some(root_idx) = root_idx else {
+    want_root_feats.dedup();
+    let mut exact_idx: Option<usize> = None;
+    let mut exact_count: usize = 0;
+    let mut superset_idx: Option<usize> = None;
+    let mut superset_count: usize = 0;
+    for (i, u) in wasm_graph.units.iter().enumerate() {
+        let Ok(uid) = u32::try_from(i) else { continue };
+        if u.package != root.package
+            || u.kind != want_kind
+            || wasm_graph.host_unit_side(UnitId(uid)) != want_side
+        {
+            continue;
+        }
+        match blaze_proc_macro::module::classify_unit_features(u, want_root_feats.as_slice(), alloc) {
+            blaze_proc_macro::module::FeatureMatch::Missing => {}
+            blaze_proc_macro::module::FeatureMatch::Exact => {
+                exact_idx.get_or_insert(i);
+                exact_count += 1;
+            }
+            blaze_proc_macro::module::FeatureMatch::Superset => {
+                superset_idx.get_or_insert(i);
+                superset_count += 1;
+            }
+        }
+    }
+    let root_idx = if exact_count == 1 {
+        exact_idx
+    } else if exact_count > 1 {
         return Err(fail(format_args!(
-            "wasm64 resolution for {} {} produced no matching {:?} unit",
+            "wasm64 resolution for {} {} produced {exact_count} ambiguous {:?} units matching side {:?} and features {:?}",
             root.name.as_str(),
             root.version.as_str(),
-            want_kind
+            want_kind,
+            want_side,
+            want_root_feats.as_slice()
+        )));
+    } else if superset_count == 1 {
+        superset_idx
+    } else if superset_count > 1 {
+        return Err(fail(format_args!(
+            "wasm64 resolution for {} {} produced {superset_count} ambiguous {:?} units matching side {:?} and containing features {:?}",
+            root.name.as_str(),
+            root.version.as_str(),
+            want_kind,
+            want_side,
+            want_root_feats.as_slice()
+        )));
+    } else {
+        None
+    };
+    let Some(root_idx) = root_idx else {
+        return Err(fail(format_args!(
+            "wasm64 resolution for {} {} produced no {:?} unit matching side {:?} and containing features {:?}",
+            root.name.as_str(),
+            root.version.as_str(),
+            want_kind,
+            want_side,
+            want_root_feats.as_slice()
         )));
     };
     let root_u32 = u32::try_from(root_idx)
@@ -2018,9 +2705,10 @@ fn resolve_wasm64_graph<'r>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "whole-program wasm64 compilation over store, graph, pre-resolved wasm_graph, lock, checkout, members, root unit, mode, and recursion depth"
+    reason = "whole-program wasm64 compilation over cx, store, graph, pre-resolved wasm_graph, lock, checkout, members, dep_probes, root unit, mode, and recursion depth"
 )]
 fn compile_unit_to_wasm64(
+    cx: &bstd::cx::Cx,
     store: &Path,
     graph: &UnitGraph<'_>,
     pre_wasm_graph: Option<&UnitGraph<'_>>,
@@ -2029,6 +2717,7 @@ fn compile_unit_to_wasm64(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
+    dep_probes: DepScriptProbes<'_>,
     root_unit: UnitId,
     mode: CompileMode,
     depth: u8,
@@ -2130,6 +2819,7 @@ fn compile_unit_to_wasm64(
         }
         if wasm_graph.units.get(uid.index()).is_some_and(|u| u.kind == UnitKind::ProcMacro) {
             let (pm_key, record, pkg, ver) = ensure_proc_macro_unit(
+                cx,
                 store,
                 wasm_graph,
                 lock,
@@ -2137,6 +2827,7 @@ fn compile_unit_to_wasm64(
                 members,
                 producers,
                 heap,
+                dep_probes,
                 uid,
                 depth + 1,
             )?;
@@ -2182,6 +2873,7 @@ fn compile_unit_to_wasm64(
     let erased = Erased::new(&frame);
     let bump = erased.bump();
     let result = compile_unit_in(
+        cx,
         store,
         wasm_graph,
         lock,
@@ -2189,6 +2881,7 @@ fn compile_unit_to_wasm64(
         members,
         producers,
         heap,
+        dep_probes,
         wasm_root_unit,
         unit_order.as_slice(),
         &unit_to_pos,
@@ -2274,6 +2967,7 @@ fn mark_wasm64_sysroot<'a>(
     reason = "whole-program wasm64 compilation over arena-backed frames"
 )]
 fn compile_unit_in<'a>(
+    cx: &bstd::cx::Cx,
     store: &Path,
     graph: &'a UnitGraph<'a>,
     lock: &'a Lock<'a>,
@@ -2281,6 +2975,7 @@ fn compile_unit_in<'a>(
     members: &[(LockId, &str, blaze_world::PathKind)],
     producers: &Producers,
     heap: &'static blaze_own::Heap,
+    dep_probes: DepScriptProbes<'_>,
     root_unit: UnitId,
     unit_order: &[UnitId],
     unit_to_pos: &blaze_own::BTreeMap<UnitId, usize, Alloc<'_>>,
@@ -2410,6 +3105,7 @@ fn compile_unit_in<'a>(
         }
         if let Some(bs_id) = graph.units.get(uid.index()).and_then(|u| u.build_script) {
             let encoded = run_dep_build_script(
+                cx,
                 store,
                 graph,
                 lock,
@@ -2417,6 +3113,7 @@ fn compile_unit_in<'a>(
                 members,
                 producers,
                 heap,
+                dep_probes,
                 bs_id,
                 &tc_cfg_owned,
                 &tc_names,
@@ -2748,6 +3445,8 @@ fn compile_unit_in<'a>(
         let name = crates.get(at).map_or("<unknown>", |c| c.name);
         classify_scope_resolve_error(name, &e)
     })?;
+    // Release `call_frame` and `solve_frame` before record encoding and wasm64 codegen.
+    drop(par);
 
     // Extract proc-macro exports in exact `_DECLS` order (including macro-generated
     // `#[proc_macro*]` items such as `derive_more-impl`'s `create_derive!`) if in ProcMacro mode.
@@ -3047,6 +3746,11 @@ fn emit_wasm64_from_records<'n>(
                 Some(crate::run_parent::command_make_watch()),
                 heap_alloc,
             );
+            // Register the injected proc-macro shim crate as an export-override crate so
+            // `export_shim` binds `libc::getenv` to `blaze_wasm64_pm_shim::getenv` (->
+            // `blaze_proc_macro_64::env_var`) instead of `wasi_rt::rt::env::getenv` (whose
+            // `ENV` is uninitialized in reactor modules that enter via `_initialize`).
+            maker.set_export_override_crates(&[shim_crate]);
             let exports = [
                 (init_sym, "_initialize"),
                 (alloc_sym, "blaze_proc_macro_alloc"),
@@ -3517,7 +4221,7 @@ mod wasm64_probe_table_tests {
     use blaze_build_script::probe_ask::{Ask, By, Rejection, Verdict, answer, classify};
     use blaze_fetch::PackView;
     use blaze_mem::{Arena, Frame, Tag};
-    use blaze_own::Erased;
+    use blaze_own::{Erased, Vec as OwnVec};
     use blaze_surface::Edition;
     use blaze_toolchain::{Role, ToolchainView};
 
@@ -3632,27 +4336,33 @@ mod wasm64_probe_table_tests {
                 let mf = blaze_toolchain::shelf::open_manifest(&mut shelf, tc_id).expect("real manifest");
                 let view = ToolchainView::open(mf.as_ref(), tc_id).expect("real view");
                 let sys = blaze_toolchain::sysroot(&view, WASM64_TARGET, false).expect("real sysroot");
-                let all: std::vec::Vec<_> = view.units(WASM64_TARGET).expect("real units").collect();
-                let mut keep = std::vec![false; all.len()];
-                let mut todo = std::vec![
+                let mut all = OwnVec::new_in(alloc);
+                all.extend(view.units(WASM64_TARGET).expect("real units"));
+                let mut keep = OwnVec::new_in(alloc);
+                keep.resize(all.len(), false);
+                let mut todo = OwnVec::new_in(alloc);
+                todo.extend_from_slice(&[
                     usize::try_from(sys.core.0).unwrap_or(0),
                     usize::try_from(sys.alloc.0).unwrap_or(0),
                     usize::try_from(sys.std.0).unwrap_or(0),
-                ];
+                ]);
                 while let Some(u) = todo.pop() {
                     if keep[u] { continue; }
                     keep[u] = true;
                     todo.extend(all[u].deps().filter_map(|(_, d)| usize::try_from(d).ok()));
                 }
-                let mut real_cfg: std::vec::Vec<_> = blaze_toolchain::target_cfg(&view, WASM64_TARGET)
-                    .expect("real cfg")
-                    .map(|(n, v)| (n.to_owned(), v.map(str::to_owned)))
-                    .collect();
+                let mut real_cfg = OwnVec::new_in(alloc);
+                real_cfg.extend(
+                    blaze_toolchain::target_cfg(&view, WASM64_TARGET)
+                        .expect("real cfg")
+                        .map(|(n, v)| (n.to_owned(), v.map(str::to_owned))),
+                );
                 real_cfg.sort_unstable();
                 real_cfg.dedup();
-                let mut real_at = std::vec![usize::MAX; all.len()];
-                let mut real_units = std::vec::Vec::new();
-                let mut real_names = std::vec::Vec::new();
+                let mut real_at = OwnVec::new_in(alloc);
+                real_at.resize(all.len(), usize::MAX);
+                let mut real_units = OwnVec::new_in(alloc);
+                let mut real_names = OwnVec::new_in(alloc);
                 let bump = erased.bump();
                 for (u, row) in all.iter().enumerate() {
                     if !keep[u] || row.kind != blaze_toolchain::UnitKind::Lib || row.for_host {
@@ -3663,11 +4373,11 @@ mod wasm64_probe_table_tests {
                     let held: &blaze_ladder::crates::ShelfFile =
                         blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(sf, &frame));
                     let pack = PackView::open_verified(held.as_ref()).expect("verified real pack");
-                    let prefix = bump.alloc_str(&std::format!("/toolchain/{u}/"));
+                    let prefix = bump.alloc_str(bstd::mem::format_in!(&frame, "/toolchain/{u}/").as_str());
                     let root_str = if krate.dir.is_empty() || row.root.starts_with(krate.dir) {
-                        std::format!("{prefix}{}", row.root)
+                        bstd::mem::format_in!(&frame, "{prefix}{}", row.root)
                     } else {
-                        std::format!("{prefix}{}/{}", krate.dir, row.root)
+                        bstd::mem::format_in!(&frame, "{prefix}{}/{}", krate.dir, row.root)
                     };
                     let mut feats: blaze_own::Vec<&str, _> = blaze_own::Vec::new_in(bump);
                     for f in row.features() {
@@ -3682,7 +4392,7 @@ mod wasm64_probe_table_tests {
                     real_units.push(TcUnit {
                         name: bump.alloc_str(krate.lib),
                         edition: Edition::E2024,
-                        root: bump.alloc_str(&root_str),
+                        root: bump.alloc_str(root_str.as_str()),
                         prefix,
                         features: feats.into_bump_slice(),
                         raw_deps: rdeps.into_bump_slice(),
@@ -3696,15 +4406,17 @@ mod wasm64_probe_table_tests {
                 for (n, v) in &real_cfg {
                     real_cfg_refs.push((n.as_str(), v.as_deref()));
                 }
-                let real_feat = scan_wasm64_feature_rows(WASM64_TARGET, &real_units, &real_at, real_cfg_refs.as_slice(), &arena, alloc)
+                let real_feat = scan_wasm64_feature_rows(WASM64_TARGET, real_units.as_slice(), real_at.as_slice(), real_cfg_refs.as_slice(), &arena, alloc)
                     .expect("scan real wasm64 toolchain");
-                let mut real_table: std::vec::Vec<_> = blaze_world::script_setting::pinned_table(
-                    WASM64_TARGET,
-                    real_names.iter().map(std::string::String::as_str),
-                    alloc,
-                )
-                .as_slice()
-                .to_vec();
+                let mut real_table = OwnVec::new_in(alloc);
+                real_table.extend_from_slice(
+                    blaze_world::script_setting::pinned_table(
+                        WASM64_TARGET,
+                        real_names.iter().map(std::string::String::as_str),
+                        alloc,
+                    )
+                    .as_slice(),
+                );
                 real_table.extend_from_slice(real_feat.as_slice());
                 real_table.sort_unstable_by_key(|r| r.key);
                 let real_got = answer(&compile, crate::graph::TRIPLE, rustix_snippet, &Table { rows: &real_table });
@@ -3746,12 +4458,17 @@ mod tests {
                 unit: UnitId(target),
             });
         }
+        let feature_side = match kind {
+            UnitKind::BuildScript => blaze_unit_graph::HostFeatureSide::Target,
+            _ => blaze_unit_graph::HostFeatureSide::Host,
+        };
         Unit {
             package: LockId(pkg),
             name: Text::from_str_in(name, alloc),
             version: Text::from_str_in("0.1.0", alloc),
             kind,
             for_host: true,
+            feature_side,
             edition: edition::PackageEdition::of_manifest(edition_str).expect("valid edition"),
             crate_name: Text::from_str_in(crate_name, alloc),
             root: Text::from_str_in("build.rs", alloc),
@@ -4059,7 +4776,12 @@ mod tests {
         let producers = Producers::for_tests(b"wasm64-compile-test");
         let heap = blaze_own::testing::heap();
 
+        let io = bstd::test::native(&checkout_dir).expect("native io");
+        let cx = io
+            .cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME)
+            .expect("root cx");
         let compiled = compile_unit_to_wasm64(
+            &cx,
             &store_dir,
             &graph,
             None,
@@ -4068,6 +4790,7 @@ mod tests {
             &members,
             &producers,
             heap,
+            DepScriptProbes::default(),
             UnitId(0),
             CompileMode::BuildScript,
             0,
@@ -4383,12 +5106,16 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
 ";
         let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
 
-        let make_bs = |pkg: u32, deps: &[(&str, u32)]| -> Unit<'_> {
-            make_unit(pkg, "demo", "build_script_build", UnitKind::BuildScript, "2024", deps, a)
+        use blaze_unit_graph::HostFeatureSide;
+        let make_bs = |pkg: u32, side: HostFeatureSide, deps: &[(&str, u32)]| -> Unit<'_> {
+            let mut u = make_unit(pkg, "demo", "build_script_build", UnitKind::BuildScript, "2024", deps, a);
+            u.feature_side = side;
+            u
         };
         let make_lib = |pkg: u32, name: &str, for_host: bool, bs: Option<u32>| -> Unit<'_> {
             let mut u = make_unit(pkg, name, name, UnitKind::Lib, "2024", &[], a);
             u.for_host = for_host;
+            u.feature_side = if for_host { HostFeatureSide::Host } else { HostFeatureSide::Target };
             u.build_script = bs.map(UnitId);
             u
         };
@@ -4400,9 +5127,9 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         //   3: demo Lib (for_host = true, build_script = 2)
         let host_graph = make_graph(
             std::vec![
-                make_bs(0, &[]),
+                make_bs(0, HostFeatureSide::Target, &[]),
                 make_lib(0, "demo", false, Some(0)),
-                make_bs(0, &[]),
+                make_bs(0, HostFeatureSide::Host, &[]),
                 make_lib(0, "demo", true, Some(2)),
             ],
             a,
@@ -4422,10 +5149,10 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
         let wasm_graph = make_graph(
             std::vec![
                 wasm_dep_b,
-                make_bs(0, &[("dep_b", 0)]),
+                make_bs(0, HostFeatureSide::Host, &[("dep_b", 0)]),
                 make_lib(0, "demo", true, Some(1)),
                 wasm_dep_a,
-                make_bs(0, &[("dep_a", 3)]),
+                make_bs(0, HostFeatureSide::Target, &[("dep_a", 3)]),
                 make_lib(0, "demo", false, Some(4)),
             ],
             a,
@@ -4542,5 +5269,2627 @@ checksum = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"
             other => panic!("an incomplete solve: expected Incomplete names, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// RAII scratch directory for unit tests in this module; removes its tree on drop.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let frame = Frame::with_reserve(64 << 10, Tag::Other).expect("scratch frame");
+            let name = bstd::mem::format_in!(&frame, "blaze-wasm64-{tag}-{}", std::process::id());
+            let path = std::env::temp_dir().join(name.as_str());
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create scratch dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn join(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+
+        fn mkdir(&self, rel: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(&p).expect("create scratch subdir");
+            p
+        }
+
+        fn write(&self, rel: &str, body: impl AsRef<[u8]>) -> PathBuf {
+            let p = self.0.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).expect("create scratch parent");
+            }
+            std::fs::write(&p, body).expect("write scratch file");
+            p
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shared_command_probes_is_lazy_coalesced_and_threads_into_dep_script_setting() {
+        let scratch = ScratchDir::new("dep-probes-unit");
+        let checkout = scratch.mkdir("checkout");
+        let home_dir = scratch.join("home");
+        scratch.mkdir("home/.blaze/v2");
+
+        let io = bstd::test::native(&checkout).expect("native io");
+        let cx = io
+            .cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME)
+            .expect("root cx");
+        let home_str = home_dir.to_str().expect("utf8 home");
+        let env_with_home = crate::fetch::FetchEnv {
+            clock: io.need_clock().expect("clock"),
+            checkout: "",
+            served: crate::engine_script_reads::Served::Simulated,
+            cert_file: None,
+            cert_dir: None,
+            rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            home: Some(home_str),
+            cargo_home: None,
+            start: Some(checkout.to_str().expect("utf8 checkout")),
+            toolchain: blaze_toolchain::PINNED,
+            fs: io.need_fs().expect("fs"),
+            sdk: crate::sdk::NONE_IN_TESTS,
+            exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
+            lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            heap: blaze_own::testing::heap(),
+        };
+
+        // Constructing `SharedCommandProbes` and threading it into `CompileInputs` must perform
+        // zero eager home-fs, clang-shelf, or derived-fact pin initialization (deferred until miss).
+        let holder = crate::scripts::SharedCommandProbes::new();
+        let probes = holder.with_env(&env_with_home);
+        assert!(
+            !probes.c_probes_initialized(),
+            "SharedCommandProbes::new must defer c_probes opening"
+        );
+        assert!(
+            !probes.spawn_setting_initialized(),
+            "SharedCommandProbes::new must defer spawn_setting initialization"
+        );
+
+        let inputs = CompileInputs {
+            graph: &[],
+            wasm_graph: &[],
+            lock: &[],
+            checkout: None,
+            members: &[],
+            producers: Producers::for_tests(b"wasm64-compile-test"),
+            heap: blaze_own::testing::heap(),
+            probes: Some(probes),
+        };
+        let from_inputs = DepScriptProbes::from_inputs(inputs);
+        assert!(!probes.c_probes_initialized());
+        assert!(!probes.spawn_setting_initialized());
+
+        // Computing `dep_probe_identity_hex` for a unit with dep build scripts opens BOTH the
+        // shared `spawn_setting` and the shared `CProbeSetting` (to query the live answerer ID)
+        // and coalesces subsequent `c_probes(&cx)` calls on the same `Once` instance.
+        let id_hex = probes
+            .dep_probe_identity_hex(&cx)
+            .expect("dep_probe_identity_hex must succeed on supported host");
+        assert_eq!(id_hex.as_str().len(), 64);
+        assert!(probes.c_probes_initialized());
+        assert!(probes.spawn_setting_initialized());
+
+        // Subsequent `c_probes` calls coalesce and reuse the exact same shared setting.
+        let first_c_probes = from_inputs
+            .shared
+            .expect("shared probes")
+            .c_probes(&cx)
+            .expect("c_probes open must succeed");
+        assert!(
+            first_c_probes.is_some(),
+            "SharedCommandProbes::c_probes with home=Some(..) must open c_probes"
+        );
+        let second_c_probes = probes
+            .c_probes(&cx)
+            .expect("second c_probes call must coalesce");
+        assert_eq!(
+            first_c_probes.as_ref().and_then(|p| p.ready()).is_some(),
+            second_c_probes.as_ref().and_then(|p| p.ready()).is_some(),
+            "coalesced c_probes must share identical Ready/Unavailable state"
+        );
+        #[cfg(target_os = "linux")]
+        if blaze_proc_macro::probe_clang::active_clang_pin(crate::graph::TRIPLE).is_some() {
+            assert!(
+                first_c_probes.as_ref().and_then(|p| p.ready()).is_some(),
+                "Linux host with pinned clang must open CProbeSetting::Ready"
+            );
+        }
+
+        let spawn = probes
+            .spawn_setting(&cx)
+            .expect("command_spawn_setting must succeed for supported host");
+        let shared_snapshot = probes
+            .spawn_setting_snapshot(&cx)
+            .expect("spawn_setting_snapshot must share the same verified snapshot");
+        assert_eq!(shared_snapshot.pins, spawn.pins);
+        assert!(!spawn.hvbox_allowed, "dep script spawn_setting must never allow unhermetic hvbox");
+        assert!(spawn.tools.is_empty(), "dep script spawn_setting must not enable ambient tools");
+        assert!(spawn.userland.is_none(), "dep script spawn_setting must not enable ambient userland");
+        if matches!(
+            crate::graph::TRIPLE,
+            "aarch64-unknown-linux-gnu" | "aarch64-apple-darwin"
+        ) {
+            let pins = spawn
+                .pins
+                .as_ref()
+                .expect("pinned host must populate derived-fact pins");
+            assert!(
+                pins.clang_version_text.starts_with("clang version "),
+                "unexpected clang_version_text: {:?}",
+                pins.clang_version_text
+            );
+        }
+
+        let setting = Setting {
+            store: &home_dir,
+            target: WASM64_TARGET,
+            host: crate::graph::TRIPLE,
+            table: Arc::new(Default::default()),
+            probes: None,
+            c_probes: first_c_probes,
+            c_mode: CMode::Deferred,
+            mode: Mode::Check,
+            native: None,
+            spawn_setting: Arc::new(dep_script_spawn_setting(Some(spawn))),
+            files_digest: None,
+            deps_digest: None,
+        };
+        assert!(
+            setting.c_probes.is_some(),
+            "CompileInputs must thread c_probes into dep build script Setting"
+        );
+        assert_eq!(
+            setting.spawn_setting.pins.is_some(),
+            spawn.pins.is_some(),
+            "CompileInputs must thread derived-fact pins into dep build script Setting"
+        );
+        assert!(!setting.spawn_setting.hvbox_allowed);
+        assert!(setting.spawn_setting.tools.is_empty());
+
+        // Negative control 1: when `home` is `None`, `c_probes` must remain `Ok(None)` and
+        // `dep_probe_identity_hex` reflects disabled C probes (different from `home = Some(..)`).
+        let env_no_home = crate::fetch::FetchEnv {
+            clock: io.need_clock().expect("clock"),
+            checkout: "",
+            served: crate::engine_script_reads::Served::Simulated,
+            cert_file: None,
+            cert_dir: None,
+            rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            home: None,
+            cargo_home: None,
+            start: None,
+            toolchain: blaze_toolchain::PINNED,
+            fs: io.need_fs().expect("fs"),
+            sdk: crate::sdk::NONE_IN_TESTS,
+            exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
+            lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            heap: blaze_own::testing::heap(),
+        };
+        let no_home_holder = crate::scripts::SharedCommandProbes::new();
+        let no_home_probes = no_home_holder.with_env(&env_no_home);
+        assert!(
+            no_home_probes.c_probes(&cx).expect("no-home c_probes").is_none(),
+            "SharedCommandProbes::c_probes with home=None must return Ok(None)"
+        );
+        assert_ne!(
+            no_home_probes.dep_probe_identity_hex(&cx).expect("no-home id"),
+            id_hex,
+            "Disabled C probes (home=None) must produce a different probe identity from home=Some(..)"
+        );
+
+        // Negative control 2: CompileInputs with probes=None keeps SpawnSetting::off().
+        let empty_inputs = CompileInputs { probes: None, ..inputs };
+        assert!(DepScriptProbes::from_inputs(empty_inputs).shared.is_none());
+        let empty_spawn = dep_script_spawn_setting(None);
+        assert!(empty_spawn.pins.is_none());
+        assert!(!empty_spawn.hvbox_allowed);
+        assert!(empty_spawn.tools.is_empty());
+
+        // Negative control 3: even if a caller constructed a SpawnSetting with hvbox_allowed=true,
+        // `dep_script_spawn_setting` strips it and retains only hermetic derived-fact pins.
+        let unhermetic = SpawnSetting {
+            hvbox_allowed: true,
+            tools: Default::default(),
+            userland: None,
+            pins: spawn.pins.clone(),
+        };
+        let sanitized = dep_script_spawn_setting(Some(&unhermetic));
+        assert!(!sanitized.hvbox_allowed, "dep_script_spawn_setting must stay strictly hermetic");
+        assert!(sanitized.tools.is_empty());
+        assert!(sanitized.userland.is_none());
+        assert_eq!(sanitized.pins, spawn.pins);
+    }
+
+    #[test]
+    fn dep_probe_identity_invalidates_module_and_script_keys_on_pin_or_probe_change() {
+        let base_pins = blaze_proc_macro::spawn_route::FactPins {
+            clang_version_text: "clang version 23.0.0".into(),
+            macos_product_version: "15.4".into(),
+            macos_build_version: "24E248".into(),
+        };
+        let base_ready = DepCProbeIdentity::Ready {
+            clang_sha256: [0x11; 32],
+            sdk_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            answerer_id: ContentId([0x22; 32]),
+        };
+        let base = DepProbeIdentity {
+            host: "aarch64-unknown-linux-gnu",
+            pins: Some(&base_pins),
+            c_probe: base_ready,
+        };
+        let base_hex = base.hex();
+        assert_eq!(base_hex, base.hex(), "DepProbeIdentity::hex must be deterministic");
+
+        let mut alt_clang_ver = base_pins.clone();
+        alt_clang_ver.clang_version_text = "clang version 24.0.0".into();
+        let mut alt_macos_ver = base_pins.clone();
+        alt_macos_ver.macos_product_version = "15.5".into();
+        let mut alt_macos_build = base_pins.clone();
+        alt_macos_build.macos_build_version = "24F74".into();
+
+        let variants: [(&str, DepProbeIdentity<'_>); 10] = [
+            ("host", DepProbeIdentity { host: "aarch64-apple-darwin", ..base }),
+            ("pins=None", DepProbeIdentity { pins: None, ..base }),
+            ("clang_version_text", DepProbeIdentity { pins: Some(&alt_clang_ver), ..base }),
+            ("macos_product_version", DepProbeIdentity { pins: Some(&alt_macos_ver), ..base }),
+            ("macos_build_version", DepProbeIdentity { pins: Some(&alt_macos_build), ..base }),
+            ("ready.clang_sha256", DepProbeIdentity {
+                c_probe: DepCProbeIdentity::Ready {
+                    clang_sha256: [0x33; 32],
+                    sdk_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    answerer_id: ContentId([0x22; 32]),
+                },
+                ..base
+            }),
+            ("ready.sdk_id", DepProbeIdentity {
+                c_probe: DepCProbeIdentity::Ready {
+                    clang_sha256: [0x11; 32],
+                    sdk_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    answerer_id: ContentId([0x22; 32]),
+                },
+                ..base
+            }),
+            ("ready.live_answerer_id", DepProbeIdentity {
+                c_probe: DepCProbeIdentity::Ready {
+                    clang_sha256: [0x11; 32],
+                    sdk_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    answerer_id: ContentId([0x44; 32]),
+                },
+                ..base
+            }),
+            ("c_probe=Unavailable", DepProbeIdentity {
+                c_probe: DepCProbeIdentity::Unavailable {
+                    clang_sha256: Some([0x11; 32]),
+                    sdk_id: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                    answerer_id: ContentId([0x22; 32]),
+                },
+                ..base
+            }),
+            ("c_probe=Disabled", DepProbeIdentity { c_probe: DepCProbeIdentity::Disabled, ..base }),
+        ];
+
+        let base_script_deps = fold_dep_probes_hex("deadbeef", base_hex.as_str());
+        let frame = Frame::with_reserve(2 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let lock = Lock::read(
+            b"version = 4\n\n[[package]]\nname = \"sqlx-macros\"\nversion = \"0.9.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+            a,
+        )
+        .expect("parse lock");
+        let mut pm_unit = make_unit(0, "sqlx-macros", "sqlx_macros", UnitKind::ProcMacro, "2024", &[], a);
+        pm_unit.version = Text::from_str_in("0.9.0", a);
+        let pm_graph = make_graph([pm_unit].into(), a);
+        let locked = blaze_proc_macro::module::LockedPackages::of(&lock);
+        let git_folders = Default::default();
+        let base_identity = blaze_world::procs::identify(
+            &lock,
+            &locked,
+            &git_folders,
+            &pm_graph,
+            &pm_graph.units[0],
+            |_| Ok(None::<&str>),
+            a,
+        )
+        .expect("identify io")
+        .expect("macro identity");
+        let make_macro_key = |probes_hex: &str| {
+            base_identity
+                .clone()
+                .with_dep_probes(probes_hex)
+                .with_id(blaze_proc_macro::module::module_key)
+        };
+        let base_macro_key = make_macro_key(base_hex.as_str());
+        assert_ne!(
+            base_identity.with_id(blaze_proc_macro::module::module_key),
+            base_macro_key,
+            "with_dep_probes must produce a distinct module_key from unfolded identity"
+        );
+
+        for (label, variant) in variants {
+            let v_hex = variant.hex();
+            assert_ne!(
+                v_hex, base_hex,
+                "changing {label} must change DepProbeIdentity::hex"
+            );
+            assert_ne!(
+                fold_dep_probes_hex("deadbeef", v_hex.as_str()),
+                base_script_deps,
+                "changing {label} must invalidate build-script deps_digest"
+            );
+            assert_ne!(
+                make_macro_key(v_hex.as_str()),
+                base_macro_key,
+                "changing {label} must invalidate proc-macro module_key"
+            );
+        }
+    }
+
+    #[test]
+    fn dep_probe_identity_from_setting_keys_by_live_answerer_id_and_propagates_errors() {
+        use blaze_build_script::c_tasks_probe::{CanonicalProbe, ProbeAnswer, ProbeAnswerer};
+        use blaze_proc_macro::probe_clang::{CProbeSetting, CProbeStore, CScriptProbes, MemCProbeStore};
+
+        struct FakeAnswerer(Result<ContentId, &'static str>);
+
+        impl ProbeAnswerer for FakeAnswerer {
+            fn id<'a>(&self, alloc: Alloc<'a>) -> Result<ContentId, blaze_own::AString<'a>> {
+                match self.0 {
+                    Ok(id) => Ok(id),
+                    Err(msg) => Ok(()).and_then(|()| Err(blaze_own::AString::from_str_in(msg, alloc))),
+                }
+            }
+
+            fn answer<'a, 'b>(
+                &self,
+                _probe: &CanonicalProbe<'_, '_>,
+                _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+                alloc: Alloc<'a>,
+            ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
+                Err(blaze_own::AString::from_str_in("unused in identity test", alloc))
+            }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let make_ready = |res: Result<ContentId, &'static str>| {
+            let answerer: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, blaze_own::SharedAlloc<'static>> =
+                blaze_own::Arc::new_in(FakeAnswerer(res), shared);
+            let records: blaze_own::Arc<dyn CProbeStore, blaze_own::SharedAlloc<'static>> =
+                blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+            CProbeSetting::Ready(CScriptProbes {
+                answerer,
+                #[cfg(target_os = "linux")]
+                hermetic: None,
+                records,
+                sdk_dir: blaze_own::Arc::from_str_in("", shared),
+                sdk_id: blaze_own::Arc::from_str_in("", shared),
+                sdk_digest: [0; 32],
+                clang_sha256: [0x99; 32],
+            })
+        };
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(41, bstd::io::Limits::USUAL));
+        let cx = io
+            .cx(core::time::Duration::from_secs(10), bstd::mem::TASK_FRAME)
+            .expect("sim cx");
+        let spawn = SpawnSetting::facts_only(blaze_proc_macro::spawn_route::FactPins {
+            clang_version_text: "clang version 23.0.0".into(),
+            macos_product_version: Default::default(),
+            macos_build_version: Default::default(),
+        });
+        let ready_a = make_ready(Ok(ContentId([0xaa; 32])));
+        let ready_b = make_ready(Ok(ContentId([0xbb; 32])));
+        let ready_err = make_ready(Err("corrupt elf inode record"));
+
+        let hex_a = dep_probe_identity_from_setting(
+            &cx,
+            "aarch64-unknown-linux-gnu",
+            &spawn,
+            Some(&ready_a),
+            None,
+            heap.alloc(),
+            shared,
+        )
+        .expect("live answerer A");
+        let hex_b = dep_probe_identity_from_setting(
+            &cx,
+            "aarch64-unknown-linux-gnu",
+            &spawn,
+            Some(&ready_b),
+            None,
+            heap.alloc(),
+            shared,
+        )
+        .expect("live answerer B");
+        assert_ne!(
+            hex_a, hex_b,
+            "changing the live ProbeAnswerer::id() (e.g. host ELF runtime closure) must invalidate module keys"
+        );
+        assert_ne!(
+            fold_dep_probes_hex("deadbeef", hex_a.as_str()),
+            fold_dep_probes_hex("deadbeef", hex_b.as_str()),
+        );
+
+        let err = dep_probe_identity_from_setting(
+            &cx,
+            "aarch64-unknown-linux-gnu",
+            &spawn,
+            Some(&ready_err),
+            None,
+            heap.alloc(),
+            shared,
+        )
+        .expect_err("live answerer id error must propagate");
+        assert_eq!(err.kind, crate::scripts::ProbeErrorKind::AnswererIdentity);
+        assert!(
+            err.detail.as_str().contains("corrupt elf inode record"),
+            "unexpected error: {}",
+            err.detail.as_str()
+        );
+
+        // Caller cancellation propagation: a cancelled `Cx` MUST abort `answerer_id_in_cx`
+        // immediately rather than running under an unlinked root context.
+        let _ = cx.scope_with(|scope| {
+            scope.cancel();
+            let cancel_err = dep_probe_identity_from_setting(
+                scope.cx(),
+                "aarch64-unknown-linux-gnu",
+                &spawn,
+                Some(&ready_a),
+                None,
+                heap.alloc(),
+                shared,
+            )
+            .expect_err("cancelled caller Cx must abort answerer_id_in_cx");
+            assert_eq!(cancel_err.kind, crate::scripts::ProbeErrorKind::AnswererIdentity);
+            assert!(
+                cancel_err.detail.as_str().contains("cancelled"),
+                "unexpected cancel error: {}",
+                cancel_err.detail.as_str()
+            );
+        });
+
+        // Setup-error task-key stability (P2): `probe_error_hex` hashes ONLY the semantic
+        // `ProbeErrorKind`, NEVER human-readable diagnostic prose or machine-specific paths.
+        let err_alice = crate::scripts::ProbeSetupError::from_str(
+            crate::scripts::ProbeErrorKind::CProbesOpen,
+            "/home/alice/.blaze/v2: permission denied",
+            shared,
+        );
+        let err_bob = crate::scripts::ProbeSetupError::from_str(
+            crate::scripts::ProbeErrorKind::CProbesOpen,
+            "/Users/bob/.blaze/v2: missing shelf",
+            shared,
+        );
+        let err_other_kind = crate::scripts::ProbeSetupError::from_str(
+            crate::scripts::ProbeErrorKind::SpawnPinsOpen,
+            "/home/alice/.blaze/v2: permission denied",
+            shared,
+        );
+        assert_eq!(
+            probe_error_hex(err_alice.kind),
+            probe_error_hex(err_bob.kind),
+            "different diagnostic prose/paths for the same ProbeErrorKind must produce the exact same key tag"
+        );
+        assert_eq!(
+            crate::engine_scripts::PlannedProbe::Failed(err_alice).source_hex(),
+            crate::engine_scripts::PlannedProbe::Failed(err_bob).source_hex(),
+        );
+        assert_ne!(
+            probe_error_hex(crate::scripts::ProbeErrorKind::CProbesOpen),
+            probe_error_hex(err_other_kind.kind),
+            "distinct ProbeErrorKind variants must produce distinct key tags"
+        );
+
+        // Diagnostic text exclusion: two `CProbeSetting::Unavailable` values with different
+        // human-readable reasons (e.g. different machine/home paths) MUST produce the exact same
+        // probe identity digest.
+        let unavail_alice = CProbeSetting::Unavailable(blaze_own::Arc::from_str_in(
+            "c-probe home capability: /home/alice/.blaze/v2: permission denied",
+            shared,
+        ));
+        let unavail_bob = CProbeSetting::Unavailable(blaze_own::Arc::from_str_in(
+            "c-probe home capability: /Users/bob/.blaze/v2: missing shelf",
+            shared,
+        ));
+        let hex_unavail_a = dep_probe_identity_from_setting(
+            &cx,
+            "aarch64-unknown-linux-gnu",
+            &spawn,
+            Some(&unavail_alice),
+            None,
+            heap.alloc(),
+            shared,
+        )
+        .expect("unavail alice");
+        let hex_unavail_b = dep_probe_identity_from_setting(
+            &cx,
+            "aarch64-unknown-linux-gnu",
+            &spawn,
+            Some(&unavail_bob),
+            None,
+            heap.alloc(),
+            shared,
+        )
+        .expect("unavail bob");
+        assert_eq!(
+            hex_unavail_a, hex_unavail_b,
+            "Unavailable diagnostic text/paths must not enter DepProbeIdentity"
+        );
+
+        // Mid-compile answerer mutation refusal: if the live `ProbeAnswerer::id()` changes
+        // between keying and publication, `revalidate_dep_probe_setting` MUST refuse publication.
+        struct MutableAnswerer(blaze_own::Arc<core::sync::atomic::AtomicU8, blaze_own::SharedAlloc<'static>>);
+        impl ProbeAnswerer for MutableAnswerer {
+            fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<ContentId, blaze_own::AString<'a>> {
+                Ok(ContentId([self.0.load(core::sync::atomic::Ordering::SeqCst); 32]))
+            }
+            fn answer<'a, 'b>(
+                &self,
+                _probe: &CanonicalProbe<'_, '_>,
+                _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+                alloc: Alloc<'a>,
+            ) -> Result<ProbeAnswer<'a>, blaze_own::AString<'a>> {
+                Err(blaze_own::AString::from_str_in("unused", alloc))
+            }
+        }
+        let mutable_state = blaze_own::Arc::new_in(core::sync::atomic::AtomicU8::new(0xaa), shared);
+        let answerer_dyn: blaze_own::Arc<dyn ProbeAnswerer + Send + Sync, blaze_own::SharedAlloc<'static>> =
+            blaze_own::Arc::new_in(MutableAnswerer(blaze_own::Share::share(&mutable_state)), shared);
+        let records_dyn: blaze_own::Arc<dyn CProbeStore, blaze_own::SharedAlloc<'static>> =
+            blaze_own::Arc::new_in(MemCProbeStore::default(), shared);
+        let mutable_ready = CProbeSetting::Ready(CScriptProbes {
+            answerer: answerer_dyn,
+            #[cfg(target_os = "linux")]
+            hermetic: None,
+            records: records_dyn,
+            sdk_dir: blaze_own::Arc::from_str_in("", shared),
+            sdk_id: blaze_own::Arc::from_str_in("", shared),
+            sdk_digest: [0; 32],
+            clang_sha256: [0x99; 32],
+        });
+        let frozen_hex = dep_probe_identity_from_setting(
+            &cx,
+            "aarch64-unknown-linux-gnu",
+            &spawn,
+            Some(&mutable_ready),
+            None,
+            heap.alloc(),
+            shared,
+        )
+        .expect("initial frozen identity");
+        revalidate_dep_probe_setting(
+            &cx,
+            "aarch64-unknown-linux-gnu",
+            &spawn,
+            Some(&mutable_ready),
+            None,
+            frozen_hex,
+            "sqlx-macros",
+            heap.alloc(),
+            shared,
+        )
+        .expect("unchanged live answerer must pass revalidation");
+
+        // Simulate a live host ELF closure switch mid-compile (e.g. `/run/current-system` switch).
+        mutable_state.store(0xbb, core::sync::atomic::Ordering::SeqCst);
+        let drift_err = revalidate_dep_probe_setting(
+            &cx,
+            "aarch64-unknown-linux-gnu",
+            &spawn,
+            Some(&mutable_ready),
+            None,
+            frozen_hex,
+            "sqlx-macros",
+            heap.alloc(),
+            shared,
+        )
+        .expect_err("mid-compile live answerer mutation must refuse publication");
+        assert!(
+            bstd::mem::format_in!(cx.frame(), "{drift_err}").as_str().contains("refusing to publish under stale key"),
+            "unexpected drift error: {drift_err}"
+        );
+
+        // `MacroModule` task source/key invalidation: changing `probes_hex` MUST change BOTH
+        // proc-macro and build-script `MacroModule` task sources and their `Tools::key`.
+        let graph_source = ContentId([0x55; 32]);
+        let subject = ContentId([0x66; 32]);
+        let pm_base = crate::macros::part_source_with_files(graph_source, ContentId([0x77; 32]), subject);
+        let pm_src_a = crate::macros::part_source_with_dep_probes(pm_base, hex_a.as_str());
+        let pm_src_b = crate::macros::part_source_with_dep_probes(pm_base, hex_b.as_str());
+        assert_ne!(pm_src_a, pm_base);
+        assert_ne!(pm_src_a, pm_src_b, "changing probe digest must change proc-macro MacroModule source");
+
+        let bs_base = crate::script_modules::part_source(graph_source, subject);
+        let bs_src_a = crate::engine_scripts::script_module_task_source(
+            graph_source,
+            subject,
+            &[(subject, crate::engine_scripts::PlannedProbe::Digest(hex_a))],
+        );
+        let bs_src_b = crate::engine_scripts::script_module_task_source(
+            graph_source,
+            subject,
+            &[(subject, crate::engine_scripts::PlannedProbe::Digest(hex_b))],
+        );
+        assert_ne!(bs_src_a, bs_base);
+        assert_ne!(bs_src_a, bs_src_b, "changing probe digest must change build-script MacroModule source");
+        assert_eq!(
+            crate::engine_scripts::script_module_task_source(graph_source, subject, &[]),
+            bs_base,
+            "units without dep build scripts must keep their original MacroModule task source"
+        );
+        let tools = blaze_engine::Tools([blaze_drive::Tool(ContentId([0x88; 32])); blaze_drive::key::KINDS]);
+        let task_name = crate::script_modules::name(subject);
+        assert_ne!(
+            tools.key(task_name, &pm_src_a),
+            tools.key(task_name, &pm_src_b),
+            "changing probe digest must invalidate proc-macro MacroModule task key"
+        );
+        assert_ne!(
+            tools.key(task_name, &bs_src_a),
+            tools.key(task_name, &bs_src_b),
+            "changing probe digest must invalidate build-script MacroModule task key"
+        );
+    }
+
+    #[test]
+    fn unit_has_dep_build_scripts_distinguishes_units_with_and_without_dep_scripts() {
+        let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let make_u = |pkg: u32, name: &str, kind: UnitKind<'static>, build_script: Option<u32>, deps: &[(&str, u32)]| -> Unit<'_> {
+            let mut u = make_unit(pkg, name, name, kind, "2024", deps, a);
+            u.build_script = build_script.map(UnitId);
+            u
+        };
+
+        // Units:
+        // 0: plain_lib (Lib, no build script)
+        // 1: ring_bs (BuildScript, no deps)
+        // 2: ring_lib (Lib, build_script = Some(1))
+        // 3: bs_plain (BuildScript, depends on 0: plain_lib)
+        // 4: bs_with_ring (BuildScript, depends on 2: ring_lib)
+        // 5: pm_plain (ProcMacro, depends on 0: plain_lib, no build script)
+        // 6: pm_own_bs (ProcMacro, build_script = Some(1), depends on 0)
+        // 7: pm_dep_ring (ProcMacro, depends on 2: ring_lib)
+        let graph = make_graph(
+            [
+                make_u(0, "plain_lib", UnitKind::Lib, None, &[]),
+                make_u(1, "ring", UnitKind::BuildScript, None, &[]),
+                make_u(1, "ring", UnitKind::Lib, Some(1), &[]),
+                make_u(2, "bs_plain", UnitKind::BuildScript, None, &[("plain_lib", 0)]),
+                make_u(3, "bs_with_ring", UnitKind::BuildScript, None, &[("ring", 2)]),
+                make_u(4, "pm_plain", UnitKind::ProcMacro, None, &[("plain_lib", 0)]),
+                make_u(5, "pm_own_bs", UnitKind::ProcMacro, Some(1), &[("plain_lib", 0)]),
+                make_u(6, "pm_dep_ring", UnitKind::ProcMacro, None, &[("ring", 2)]),
+            ]
+            .into(),
+            a,
+        );
+
+        let shared = blaze_own::testing::heap().shared();
+        // Passing `None` for `wasm_graph` MUST return `Err(WasmGraphMissing)` rather than
+        // silently scanning the host graph (wasm64 target-gated deps can differ from host).
+        let missing_wg = unit_has_dep_build_scripts(&graph, None, UnitId(3), false, shared)
+            .expect_err("missing wasm_graph must return Err instead of scanning host graph");
+        assert_eq!(missing_wg.kind, crate::scripts::ProbeErrorKind::WasmGraphMissing);
+
+        assert!(!unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(3), false, shared).expect("bs_plain"));
+        assert!(unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(4), false, shared).expect("bs_with_ring"));
+        assert!(!unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(5), true, shared).expect("pm_plain"));
+        assert!(unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(6), true, shared).expect("pm_own_bs"));
+        assert!(unit_has_dep_build_scripts(&graph, Some(&graph), UnitId(7), true, shared).expect("pm_dep_ring"));
+
+        // When a `wasm_graph` is supplied and does NOT contain the requested root unit,
+        // `unit_has_dep_build_scripts` MUST return `Err(WasmRootMissing)` instead of falling back.
+        let empty_wasm_graph = make_graph([make_u(0, "plain_lib", UnitKind::Lib, None, &[])].into(), a);
+        let bs_err = unit_has_dep_build_scripts(&graph, Some(&empty_wasm_graph), UnitId(4), false, shared)
+            .expect_err("missing BuildScript root in wasm_graph must return Err");
+        assert_eq!(bs_err.kind, crate::scripts::ProbeErrorKind::WasmRootMissing);
+        assert!(
+            bs_err.detail.as_str().contains("bs_with_ring"),
+            "error should name the missing build-script root: {}",
+            bs_err.detail.as_str()
+        );
+        let pm_err = unit_has_dep_build_scripts(&graph, Some(&empty_wasm_graph), UnitId(7), true, shared)
+            .expect_err("missing ProcMacro root in wasm_graph must return Err");
+        assert_eq!(pm_err.kind, crate::scripts::ProbeErrorKind::WasmRootMissing);
+        assert!(
+            pm_err.detail.as_str().contains("pm_dep_ring"),
+            "error should name the missing proc-macro root: {}",
+            pm_err.detail.as_str()
+        );
+    }
+
+    #[test]
+    fn macros_list_isolates_probe_failures_and_refuses_planned_drift() {
+        let frame = Frame::with_reserve(8 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let make_u = |pkg: u32, name: &str, kind: UnitKind<'static>, build_script: Option<u32>, deps: &[(&str, u32)]| -> Unit<'_> {
+            let mut u = make_unit(pkg, name, name, kind, "2024", deps, a);
+            u.version = Text::from_str_in("0.1.0", a);
+            u.build_script = build_script.map(UnitId);
+            u.cfg.push(CfgAtom::flag("debug_assertions", a));
+            if matches!(u.kind, UnitKind::ProcMacro) {
+                u.cfg.push(CfgAtom::flag("proc_macro", a));
+            }
+            u.cfg.sort();
+            u
+        };
+        let graph = make_graph(
+            [
+                make_u(0, "plain-lib", UnitKind::Lib, None, &[]),
+                make_u(1, "ring", UnitKind::BuildScript, None, &[]),
+                make_u(1, "ring", UnitKind::Lib, Some(1), &[]),
+                make_u(2, "pm-plain", UnitKind::ProcMacro, None, &[("plain_lib", 0)]),
+                make_u(3, "pm-dep-ring", UnitKind::ProcMacro, None, &[("ring", 2)]),
+            ]
+            .into(),
+            a,
+        );
+        let target = blaze_unit_graph::TargetDesc::new(
+            "x86_64-unknown-linux-gnu",
+            blaze_own::Vec::new_in(a),
+            a,
+        );
+        let encoded = blaze_unit_graph::record::encode(&graph, &target, &target, a).expect("encode graph");
+        let sections = crate::graph_payload::Sections {
+            graph: &encoded,
+            list: &[],
+            wasm_graph: &encoded,
+        };
+
+        let lock_text = b"version = 4\n\n\
+[[package]]\nname = \"plain-lib\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n\n\
+[[package]]\nname = \"ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n\n\
+[[package]]\nname = \"pm-plain\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"3333333333333333333333333333333333333333333333333333333333333333\"\n\n\
+[[package]]\nname = \"pm-dep-ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"4444444444444444444444444444444444444444444444444444444444444444\"\n";
+        let heap = blaze_own::testing::heap();
+        let lock = crate::fetch::Lockfile::read(lock_text, heap, &frame).expect("parse lockfile");
+        let rows = crate::sweep::Rows::new_in(&frame);
+        let place = crate::macros::Place { home: None, checkout: "", members: None, rows: &rows };
+        let empty_modules = Path::new("/nonexistent-blaze-test-modules-dir");
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(42, bstd::io::Limits::USUAL));
+        let cx = io
+            .cx(core::time::Duration::from_secs(10), bstd::mem::TASK_FRAME)
+            .expect("sim cx");
+        let fetch_env = crate::fetch::FetchEnv {
+            clock: io.need_clock().expect("sim clock"),
+            checkout: "",
+            served: crate::engine_script_reads::Served::Simulated,
+            cert_file: None,
+            cert_dir: None,
+            rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            home: None,
+            cargo_home: None,
+            start: None,
+            toolchain: blaze_toolchain::PINNED,
+            fs: io.need_fs().expect("sim fs"),
+            sdk: crate::sdk::NONE_IN_TESTS,
+            exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
+            lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            heap,
+        };
+        let shared_probes = crate::scripts::SharedCommandProbes::new();
+        let probes = shared_probes.with_env(&fetch_env);
+
+        let pm_plain_subj = crate::macros::subject_of("pm-plain", "0.1.0");
+        let pm_dep_subj = crate::macros::subject_of("pm-dep-ring", "0.1.0");
+
+        // Case 1: Planned probe failure on `pm-dep-ring` (`UnitId(4)`) MUST be isolated to
+        // `pm-dep-ring`, leaving unrelated `pm-plain` listed as `Ok(ListedMacro { dep_probes: None, .. })`.
+        let planned_failed = [(
+            UnitId(4),
+            crate::engine_scripts::PlannedProbe::Failed(crate::scripts::ProbeSetupError::from_str(
+                crate::scripts::ProbeErrorKind::SpawnPinsOpen,
+                "simulated spawn pin failure",
+                heap.shared(),
+            )),
+        )];
+        let listed_fail = crate::macros::list(
+            &cx,
+            sections,
+            &lock,
+            empty_modules,
+            &place,
+            Some(probes),
+            Some(&planned_failed),
+            a,
+        )
+        .expect("list must isolate per-macro probe failures");
+        let plain_res = listed_fail.iter().find(|(s, _)| *s == pm_plain_subj).expect("pm-plain");
+        assert!(
+            matches!(&plain_res.1, Ok(m) if m.dep_probes.is_none()),
+            "unrelated proc-macro must stay Ok without dep_probes"
+        );
+        let dep_res = listed_fail.iter().find(|(s, _)| *s == pm_dep_subj).expect("pm-dep-ring");
+        assert!(
+            matches!(
+                &dep_res.1,
+                Err(crate::macros::MacroListFailure::Probes(e)) if e.kind == crate::scripts::ProbeErrorKind::SpawnPinsOpen
+            ),
+            "dependent proc-macro must carry its planned probe failure"
+        );
+
+        // Case 2: Stale planned digest on `pm-dep-ring` (`UnitId(4)`) MUST be refused with `PlannedDrift`
+        // rather than silently compiling/filing a different live probe identity under the planned
+        // task key — while still keeping `pm-plain` unaffected.
+        let stale_hex = Hex64(*b"0000000000000000000000000000000000000000000000000000000000000000");
+        let planned_stale = [(UnitId(4), crate::engine_scripts::PlannedProbe::Digest(stale_hex))];
+        let listed_drift = crate::macros::list(
+            &cx,
+            sections,
+            &lock,
+            empty_modules,
+            &place,
+            Some(probes),
+            Some(&planned_stale),
+            a,
+        )
+        .expect("list must isolate planned-drift refusal");
+        let plain_res2 = listed_drift.iter().find(|(s, _)| *s == pm_plain_subj).expect("pm-plain");
+        assert!(matches!(&plain_res2.1, Ok(m) if m.dep_probes.is_none()));
+        let dep_res2 = listed_drift.iter().find(|(s, _)| *s == pm_dep_subj).expect("pm-dep-ring");
+        assert!(
+            matches!(
+                &dep_res2.1,
+                Err(crate::macros::MacroListFailure::Probes(e)) if e.kind == crate::scripts::ProbeErrorKind::PlannedDrift
+            ),
+            "drifted live probe identity must be refused with PlannedDrift"
+        );
+    }
+
+    #[test]
+    fn duplicate_proc_macro_subjects_aggregate_probes_without_false_planned_drift() {
+        let frame = Frame::with_reserve(8 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let make_u = |pkg: u32, name: &str, kind: UnitKind<'static>, build_script: Option<u32>, features: &[&str], deps: &[(&str, u32)]| -> Unit<'_> {
+            let mut u = make_unit(pkg, name, name, kind, "2024", deps, a);
+            u.version = Text::from_str_in("0.1.0", a);
+            u.build_script = build_script.map(UnitId);
+            for &feat in features {
+                u.features.push(Text::from_str_in(feat, a));
+                u.cfg.push(CfgAtom::pair("feature", feat, a));
+            }
+            u.cfg.push(CfgAtom::flag("debug_assertions", a));
+            if matches!(u.kind, UnitKind::ProcMacro) {
+                u.cfg.push(CfgAtom::flag("proc_macro", a));
+            }
+            u.cfg.sort();
+            u
+        };
+
+        // Two distinct `UnitKind::ProcMacro` units sharing the SAME `(name, version)` ("pm-dup" 0.1.0):
+        // - Unit 3: feature "with-ring" -> depends on `ring` (HAS dependency build script)
+        // - Unit 4: feature "plain" -> depends on `plain-lib` (NO dependency build script)
+        let graph_dep_first = make_graph(
+            [
+                make_u(0, "plain-lib", UnitKind::Lib, None, &[], &[]),
+                make_u(1, "ring", UnitKind::BuildScript, None, &[], &[]),
+                make_u(1, "ring", UnitKind::Lib, Some(1), &[], &[]),
+                make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["with-ring"], &[("ring", 2)]),
+                make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["plain"], &[("plain_lib", 0)]),
+            ]
+            .into(),
+            a,
+        );
+        let graph_plain_first = make_graph(
+            [
+                make_u(0, "plain-lib", UnitKind::Lib, None, &[], &[]),
+                make_u(1, "ring", UnitKind::BuildScript, None, &[], &[]),
+                make_u(1, "ring", UnitKind::Lib, Some(1), &[], &[]),
+                make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["plain"], &[("plain_lib", 0)]),
+                make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["with-ring"], &[("ring", 2)]),
+            ]
+            .into(),
+            a,
+        );
+
+        let lock_text = b"version = 4\n\n\
+[[package]]\nname = \"plain-lib\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n\n\
+[[package]]\nname = \"ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n\n\
+[[package]]\nname = \"pm-dup\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"5555555555555555555555555555555555555555555555555555555555555555\"\n";
+        let heap = blaze_own::testing::heap();
+        let lock = crate::fetch::Lockfile::read(lock_text, heap, &frame).expect("parse lockfile");
+        let rows = crate::sweep::Rows::new_in(&frame);
+        let place = crate::macros::Place { home: None, checkout: "", members: None, rows: &rows };
+        let empty_modules = Path::new("/nonexistent-blaze-test-modules-dir");
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(78, bstd::io::Limits::USUAL));
+        let cx = io
+            .cx(core::time::Duration::from_secs(10), bstd::mem::TASK_FRAME)
+            .expect("sim cx");
+        let fetch_env = crate::fetch::FetchEnv {
+            clock: io.need_clock().expect("sim clock"),
+            checkout: "",
+            served: crate::engine_script_reads::Served::Simulated,
+            cert_file: None,
+            cert_dir: None,
+            rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            home: None,
+            cargo_home: None,
+            start: None,
+            toolchain: blaze_toolchain::PINNED,
+            fs: io.need_fs().expect("sim fs"),
+            sdk: crate::sdk::NONE_IN_TESTS,
+            exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
+            lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            heap,
+        };
+        let shared_probes = crate::scripts::SharedCommandProbes::new();
+        let probes = shared_probes.with_env(&fetch_env);
+        let pm_dup_subj = crate::macros::subject_of("pm-dup", "0.1.0");
+        let target = blaze_unit_graph::TargetDesc::new(
+            "x86_64-unknown-linux-gnu",
+            blaze_own::Vec::new_in(a),
+            a,
+        );
+
+        for (label, graph, expected_dep_uid) in [
+            ("dep-first", &graph_dep_first, UnitId(3)),
+            ("plain-first", &graph_plain_first, UnitId(4)),
+        ] {
+            let planned = crate::engine_scripts::classify_dep_probe_tags(
+                &cx,
+                graph,
+                Some(graph),
+                true,
+                &[],
+                None,
+                probes,
+                &frame,
+            );
+            assert_eq!(planned.proc_macros.len(), 1, "{label}: subject table must contain pm-dup");
+            assert_eq!(planned.proc_macros[0].0, pm_dup_subj);
+            assert_eq!(planned.proc_macro_units.len(), 1, "{label}: only the dep-script unit gets a planned probe entry");
+            assert_eq!(planned.proc_macro_units[0].0, expected_dep_uid);
+            let live_hex = planned.digest().expect("planned digest");
+
+            let encoded = blaze_unit_graph::record::encode(graph, &target, &target, a).expect("encode graph");
+            let sections = crate::graph_payload::Sections {
+                graph: &encoded,
+                list: &[],
+                wasm_graph: &encoded,
+            };
+            let listed = crate::macros::list(
+                &cx,
+                sections,
+                &lock,
+                empty_modules,
+                &place,
+                Some(probes),
+                Some(planned.proc_macro_units.as_slice()),
+                a,
+            )
+            .expect("macros::list must succeed for duplicate subjects");
+            assert_eq!(listed.len(), 2, "{label}: both duplicate units must be listed");
+            // Neither unit may hit `PlannedDrift`!
+            assert!(
+                listed.iter().all(|(s, r)| *s == pm_dup_subj && r.is_ok()),
+                "{label}: neither duplicate unit may fail with PlannedDrift"
+            );
+            // Deterministic sort puts the probe-dependent unit FIRST (rank 1) and the plain unit
+            // SECOND (rank 2), so `macros::run`'s `partition_point` matches `planned.proc_macros`.
+            assert!(
+                matches!(&listed[0].1, Ok(m) if m.dep_probes == Some(live_hex)),
+                "{label}: first duplicate entry must carry dep_probes = Some(live_hex)"
+            );
+            assert!(
+                matches!(&listed[1].1, Ok(m) if m.dep_probes.is_none()),
+                "{label}: second duplicate entry must stay Ok with dep_probes = None"
+            );
+        }
+
+        // Also verify that if the second duplicate unit fails (missing wasm root), `classify_dep_probe_tags`
+        // does NOT drop its error when the first duplicate unit succeeded with `Digest`!
+        let partial_wasm = make_graph(
+            [
+                make_u(0, "plain-lib", UnitKind::Lib, None, &[], &[]),
+                make_u(1, "ring", UnitKind::BuildScript, None, &[], &[]),
+                make_u(1, "ring", UnitKind::Lib, Some(1), &[], &[]),
+                make_u(2, "pm-dup", UnitKind::ProcMacro, None, &["with-ring"], &[("ring", 2)]),
+            ]
+            .into(),
+            a,
+        );
+        let planned_err = crate::engine_scripts::classify_dep_probe_tags(
+            &cx,
+            &graph_dep_first,
+            Some(&partial_wasm),
+            true,
+            &[],
+            None,
+            probes,
+            &frame,
+        );
+        assert_eq!(planned_err.proc_macro_units.len(), 2, "both units must be classified (first Digest, second Failed)");
+        assert!(
+            matches!(
+                planned_err.proc_macros.first(),
+                Some((s, crate::engine_scripts::PlannedProbe::Failed(e)))
+                    if *s == pm_dup_subj && e.kind == crate::scripts::ProbeErrorKind::WasmRootMissing
+            ),
+            "error on second duplicate unit must win over first duplicate's Digest"
+        );
+    }
+
+    #[test]
+    fn find_wasm_root_unit_rejects_inexact_features_and_host_feature_side() {
+        let frame = Frame::with_reserve(4 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+
+        use blaze_unit_graph::HostFeatureSide;
+        let make_u = |pkg: u32,
+                      name: &str,
+                      kind: UnitKind<'static>,
+                      for_host: bool,
+                      feature_side: HostFeatureSide,
+                      build_script: Option<u32>,
+                      feats: &[&str]|
+         -> Unit<'_> {
+            let mut u = make_unit(pkg, name, name, kind, "2024", &[], a);
+            u.for_host = for_host;
+            u.feature_side = feature_side;
+            u.build_script = build_script.map(UnitId);
+            for &f in feats {
+                u.features.push(Text::from_str_in(f, a));
+            }
+            u
+        };
+
+        // Host graph:
+        // 0: foo BuildScript (features=["std"], Target side)
+        // 1: foo Lib (for_host=false, build_script=Some(0))
+        // 2: my-macro ProcMacro (features=["macros"])
+        // 3: libc BuildScript (features=["default", "std"], Host side)
+        // 4: libc Lib (for_host=true, build_script=Some(3))
+        let host_graph = make_graph(
+            [
+                make_u(1, "foo", UnitKind::BuildScript, true, HostFeatureSide::Target, None, &["std"]),
+                make_u(1, "foo", UnitKind::Lib, false, HostFeatureSide::Target, Some(0), &["std"]),
+                make_u(2, "my-macro", UnitKind::ProcMacro, true, HostFeatureSide::Host, None, &["macros"]),
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "std"]),
+                make_u(3, "libc", UnitKind::Lib, true, HostFeatureSide::Host, Some(3), &["default", "std"]),
+            ]
+            .into(),
+            a,
+        );
+
+        // Wasm graph 1: same package & kind, WRONG features (missing "std" / wrong feature "other").
+        let wg_wrong_feats = make_graph(
+            [
+                make_u(1, "foo", UnitKind::BuildScript, true, HostFeatureSide::Target, None, &["other"]),
+                make_u(1, "foo", UnitKind::Lib, false, HostFeatureSide::Target, Some(0), &["other"]),
+                make_u(2, "my-macro", UnitKind::ProcMacro, true, HostFeatureSide::Host, None, &[]),
+            ]
+            .into(),
+            a,
+        );
+        let bs_feat_err = locate_root_in_wasm_graph(&host_graph, &wg_wrong_feats, UnitId(0), CompileMode::BuildScript, a)
+            .expect_err("BuildScript missing requested features in wasm_graph must be refused");
+        assert!(
+            bstd::mem::format_in!(&frame, "{bs_feat_err}").as_str().contains("produced no"),
+            "unexpected error: {bs_feat_err}"
+        );
+        let pm_feat_err = locate_root_in_wasm_graph(&host_graph, &wg_wrong_feats, UnitId(2), CompileMode::ProcMacro, a)
+            .expect_err("ProcMacro missing requested features in wasm_graph must be refused");
+        assert!(
+            bstd::mem::format_in!(&frame, "{pm_feat_err}").as_str().contains("produced no"),
+            "unexpected error: {pm_feat_err}"
+        );
+
+        // Wasm graph 2: same package & kind & exact features, WRONG HostFeatureSide
+        // (Host instead of Target).
+        let wg_wrong_side = make_graph(
+            [
+                make_u(1, "foo", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["std"]),
+                make_u(1, "foo", UnitKind::Lib, true, HostFeatureSide::Host, Some(0), &["std"]),
+            ]
+            .into(),
+            a,
+        );
+        let bs_side_err = locate_root_in_wasm_graph(&host_graph, &wg_wrong_side, UnitId(0), CompileMode::BuildScript, a)
+            .expect_err("wrong HostFeatureSide BuildScript in wasm_graph must be refused");
+        assert!(
+            bstd::mem::format_in!(&frame, "{bs_side_err}").as_str().contains("produced no"),
+            "unexpected error: {bs_side_err}"
+        );
+
+        // Wasm graph 3 (Wave 14 PR 3 regression): orphan `libc` BuildScript with NO server unit
+        // (`saw_server == false`) and explicit `feature_side = HostFeatureSide::Host` MUST match
+        // host_graph's Host-side `libc` BuildScript, and MUST NOT match a Target-side root.
+        let wg_orphan_host = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "std"]),
+                make_u(1, "foo", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["std"]),
+            ]
+            .into(),
+            a,
+        );
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &wg_orphan_host, UnitId(3), CompileMode::BuildScript, a)
+                .expect("orphan Host-side libc BuildScript in wasm_graph must match"),
+            UnitId(0)
+        );
+        let orphan_wrong_side_err = locate_root_in_wasm_graph(&host_graph, &wg_orphan_host, UnitId(0), CompileMode::BuildScript, a)
+            .expect_err("orphan Host-side foo BuildScript must be refused for Target-side root");
+        assert!(
+            bstd::mem::format_in!(&frame, "{orphan_wrong_side_err}").as_str().contains("produced no"),
+            "unexpected error: {orphan_wrong_side_err}"
+        );
+
+        // Wasm graph 4 (libc 0.2.191 / rustix regression): WASI-only target dep adds `extra_traits`
+        // onto `libc (BuildScript, Host)` -> `["default", "extra_traits", "std"]`, and `wasi_extra`
+        // onto `my-macro (ProcMacro, Host)` -> `["macros", "wasi_extra"]`. Unique supersets on the
+        // exact same `HostFeatureSide` MUST resolve cleanly.
+        let wg_superset = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "extra_traits", "std"]),
+                make_u(2, "my-macro", UnitKind::ProcMacro, true, HostFeatureSide::Host, None, &["macros", "wasi_extra"]),
+                make_u(1, "foo", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["extra", "std"]),
+            ]
+            .into(),
+            a,
+        );
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &wg_superset, UnitId(3), CompileMode::BuildScript, a)
+                .expect("WASI-added extra_traits superset on Host-side libc BuildScript must match"),
+            UnitId(0)
+        );
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &wg_superset, UnitId(2), CompileMode::ProcMacro, a)
+                .expect("WASI-added superset on ProcMacro must match"),
+            UnitId(1)
+        );
+        // Negative 1: wrong HostFeatureSide (Host vs Target) MUST still fail closed even for a superset.
+        let superset_wrong_side = locate_root_in_wasm_graph(&host_graph, &wg_superset, UnitId(0), CompileMode::BuildScript, a)
+            .expect_err("Host-side superset must be refused for Target-side root");
+        assert!(
+            bstd::mem::format_in!(&frame, "{superset_wrong_side}").as_str().contains("produced no"),
+            "unexpected error: {superset_wrong_side}"
+        );
+
+        // Negative 2: missing requested feature (`["default", "missing", "std"]` vs `["default", "extra_traits", "std"]`)
+        // MUST still fail closed.
+        let host_missing_feat = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "missing", "std"]),
+            ]
+            .into(),
+            a,
+        );
+        let missing_feat_err = locate_root_in_wasm_graph(&host_missing_feat, &wg_superset, UnitId(0), CompileMode::BuildScript, a)
+            .expect_err("missing requested feature must be refused even when wasm has extra features");
+        assert!(
+            bstd::mem::format_in!(&frame, "{missing_feat_err}").as_str().contains("produced no"),
+            "unexpected error: {missing_feat_err}"
+        );
+
+        // Negative 3: two distinct superset units on the same `(package, kind, side)` MUST fail
+        // closed as ambiguous.
+        let wg_ambiguous = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "extra_a", "std"]),
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "extra_b", "std"]),
+            ]
+            .into(),
+            a,
+        );
+        let ambig_err = locate_root_in_wasm_graph(&host_graph, &wg_ambiguous, UnitId(3), CompileMode::BuildScript, a)
+            .expect_err("multiple superset units must fail closed as ambiguous");
+        assert!(
+            bstd::mem::format_in!(&frame, "{ambig_err}").as_str().contains("ambiguous"),
+            "unexpected error: {ambig_err}"
+        );
+
+        // Exact match is preferred when both an exact match and a strict superset exist.
+        let wg_exact_and_superset = make_graph(
+            [
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "extra_traits", "std"]),
+                make_u(3, "libc", UnitKind::BuildScript, true, HostFeatureSide::Host, None, &["default", "std"]),
+            ]
+            .into(),
+            a,
+        );
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &wg_exact_and_superset, UnitId(3), CompileMode::BuildScript, a)
+                .expect("unique exact match must win over strict superset"),
+            UnitId(1)
+        );
+
+        // Exact match on package + kind + side + features succeeds.
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &host_graph, UnitId(0), CompileMode::BuildScript, a)
+                .expect("exact BuildScript root must match"),
+            UnitId(0)
+        );
+        assert_eq!(
+            locate_root_in_wasm_graph(&host_graph, &host_graph, UnitId(2), CompileMode::ProcMacro, a)
+                .expect("exact ProcMacro root must match"),
+            UnitId(2)
+        );
+    }
+
+    /// End-to-end `Resolution::new` + `Resolution::for_host_units` regression for the `libc 0.2.191`
+    /// / `rustix` failure: on Linux host, `rustix_like`'s `libc` dep is optional and off so
+    /// `libc (BuildScript, Host)` resolves with `["default", "std"]`; on `wasm64-blaze-wasip1`,
+    /// `rustix_like`'s WASI-gated non-optional `libc` dep activates `libc?/extra_traits`, unifying
+    /// `["default", "extra_traits", "std"]` onto `libc (BuildScript, Host)`.
+    /// Includes a negative control removing the WASI-gated `libc` edge to prove causality.
+    #[test]
+    fn locate_root_in_wasm_graph_resolves_wasi_unified_libc_feature_superset_via_resolution() {
+        use blaze_manifest::layout::DepKind;
+        use blaze_unit_graph::{
+            Ask, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk,
+            HostUnitKind, Lib, PackageMeta, Platform, Resolution, Resolver, TargetDesc,
+        };
+
+        let frame = Frame::with_reserve(8 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let t = |s: &str| Text::from_str_in(s, a);
+
+        let lock_text = "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.1.0\"
+dependencies = [
+ \"host_user\",
+ \"rustix_like\",
+]
+
+[[package]]
+name = \"host_user\"
+version = \"0.1.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"1111111111111111111111111111111111111111111111111111111111111111\"
+dependencies = [
+ \"libc\",
+]
+
+[[package]]
+name = \"libc\"
+version = \"0.2.191\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"2222222222222222222222222222222222222222222222222222222222222222\"
+
+[[package]]
+name = \"rustix_like\"
+version = \"0.38.44\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"3333333333333333333333333333333333333333333333333333333333333333\"
+dependencies = [
+ \"libc\",
+]
+";
+        let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
+        let app_id = lock.named("app").next().expect("app");
+        let host_user_id = lock.named("host_user").next().expect("host_user");
+        let libc_id = lock.named("libc").next().expect("libc");
+        let rustix_id = lock.named("rustix_like").next().expect("rustix_like");
+
+        let linux_desc = {
+            let mut cfg = OwnVec::new_in(a);
+            cfg.push(CfgAtom::pair("target_os", "linux", a));
+            cfg.push(CfgAtom::pair("target_arch", "aarch64", a));
+            cfg.push(CfgAtom::pair("target_family", "unix", a));
+            TargetDesc::new("aarch64-unknown-linux-gnu", cfg, a)
+        };
+        let wasi_desc = {
+            let mut cfg = OwnVec::new_in(a);
+            cfg.push(CfgAtom::pair("target_os", "wasi", a));
+            cfg.push(CfgAtom::pair("target_env", "p1", a));
+            cfg.push(CfgAtom::pair("target_arch", "wasm64", a));
+            TargetDesc::new(WASM64_TARGET, cfg, a)
+        };
+
+        let mk_feat = |name: &str, vals: &[&str]| -> FeatureDef<'_> {
+            let mut vs = OwnVec::new_in(a);
+            for &v in vals {
+                vs.push(FeatureValue::parse(v, a));
+            }
+            FeatureDef { name: t(name), values: vs }
+        };
+        let mk_dep = |name: &str, kind: DepKind, platform: Option<&str>, optional: bool, default_features: bool| -> Dep<'_> {
+            Dep {
+                key: t(name),
+                package: t(name),
+                kind,
+                platform: platform.map(|p| Platform::parse(p, a)),
+                optional,
+                default_features,
+                features: OwnVec::new_in(a),
+                source: DepSource::Registry { req: None },
+            }
+        };
+        fn mk_pkg<'a>(
+            name: &str,
+            has_build: bool,
+            feats: &mut [FeatureDef<'a>],
+            deps: OwnVec<Dep<'a>, Alloc<'a>>,
+            a: Alloc<'a>,
+        ) -> Package<'a> {
+            feats.sort_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
+            let mut fvec = OwnVec::with_capacity_in(feats.len(), a);
+            for f in feats.iter() {
+                fvec.push(f.clone());
+            }
+            Package {
+                name: Text::from_str_in(name, a),
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                lib: Some(Lib {
+                    crate_name: Text::from_str_in(name, a),
+                    root: Text::from_str_in("src/lib.rs", a),
+                    proc_macro: false,
+                }),
+                bins: OwnVec::new_in(a),
+                extras: OwnVec::new_in(a),
+                build: has_build.then(|| Text::from_str_in("build.rs", a)),
+                links: None,
+                features: fvec,
+                deps,
+                meta: PackageMeta::unstated(a),
+                patched_from: OwnVec::new_in(a),
+            }
+        }
+
+        let resolve_pair = |with_wasi_libc_edge: bool| -> (UnitGraph<'_>, UnitGraph<'_>) {
+            let mut app_deps = OwnVec::new_in(a);
+            app_deps.push(mk_dep("host_user", DepKind::Build, None, false, true));
+            app_deps.push(mk_dep("rustix_like", DepKind::Build, None, false, true));
+            let app_pkg = mk_pkg("app", true, &mut [], app_deps, a);
+
+            let mut host_user_deps = OwnVec::new_in(a);
+            host_user_deps.push(mk_dep("libc", DepKind::Normal, None, false, true));
+            let host_user_pkg = mk_pkg("host_user", false, &mut [], host_user_deps, a);
+
+            let mut libc_feats = [
+                mk_feat("default", &["std"]),
+                mk_feat("extra_traits", &[]),
+                mk_feat("std", &[]),
+            ];
+            let libc_pkg = mk_pkg("libc", true, &mut libc_feats, OwnVec::new_in(a), a);
+
+            let mut rustix_deps = OwnVec::new_in(a);
+            rustix_deps.push(mk_dep("libc", DepKind::Normal, Some("cfg(target_os = \"linux\")"), true, false));
+            if with_wasi_libc_edge {
+                rustix_deps.push(mk_dep("libc", DepKind::Normal, Some("cfg(target_os = \"wasi\")"), false, false));
+            }
+            let mut rustix_feats = [
+                mk_feat("default", &["std", "libc-extra-traits"]),
+                mk_feat("libc", &["dep:libc"]),
+                mk_feat("libc-extra-traits", &["libc?/extra_traits"]),
+                mk_feat("std", &["libc?/std"]),
+            ];
+            let rustix_pkg = mk_pkg("rustix_like", false, &mut rustix_feats, rustix_deps, a);
+
+            let mut ask_roots = OwnVec::new_in(a);
+            ask_roots.push(app_id);
+            let ask = Ask { roots: ask_roots, features: OwnVec::new_in(a), all_features: false, no_default_features: false, tests: false };
+            let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a);
+            host_res.member(app_id, app_pkg).expect("app");
+            host_res.package(host_user_id, Some(host_user_pkg)).expect("host_user");
+            host_res.package(libc_id, Some(libc_pkg)).expect("libc");
+            host_res.package(rustix_id, Some(rustix_pkg)).expect("rustix_like");
+            let host_graph = match host_res.pass().expect("host pass") {
+                GraphPass::Done(g) => g,
+                _ => panic!("expected Done on Linux host resolution"),
+            };
+
+            let mut wasm_roots: AVec<'_, HostUnitAsk<'_>> = OwnVec::new_in(a);
+            for (idx, unit) in host_graph.units.iter().enumerate() {
+                let kind = match unit.kind {
+                    UnitKind::BuildScript => HostUnitKind::BuildScript,
+                    UnitKind::ProcMacro => HostUnitKind::ProcMacro,
+                    _ => continue,
+                };
+                let uid = u32::try_from(idx).expect("uid fits");
+                let mut features: AVec<'_, Text<'_>> = OwnVec::with_capacity_in(unit.features.len(), a);
+                for feat in unit.features.iter() {
+                    features.push(t(feat.as_str()));
+                }
+                wasm_roots.push(HostUnitAsk {
+                    package: unit.package,
+                    kind,
+                    side: host_graph.host_unit_side(UnitId(uid)),
+                    features,
+                });
+            }
+            let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, host_graph.resolver, a);
+            host_res.move_packages_into(&mut wasm_res).expect("move packages");
+            let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+                GraphPass::Done(g) => g,
+                _ => panic!("expected Done on wasm64 resolution"),
+            };
+            (host_graph, wasm_graph)
+        };
+
+        // Positive case: WASI-gated non-optional `rustix_like -> libc` activates `libc?/extra_traits`.
+        let (host_with, wasm_with) = resolve_pair(true);
+        let host_libc_bs = UnitId(
+            u32::try_from(
+                host_with
+                    .units
+                    .iter()
+                    .position(|u| u.package == libc_id && u.kind == UnitKind::BuildScript)
+                    .expect("host libc BuildScript"),
+            )
+            .expect("uid"),
+        );
+        assert_eq!(host_with.host_unit_side(host_libc_bs), HostFeatureSide::Host);
+        let host_feats: std::vec::Vec<&str> = host_with.units[host_libc_bs.index()].features.iter().map(|f| f.as_str()).collect();
+        assert_eq!(host_feats.as_slice(), &["default", "std"]);
+
+        let wasm_libc_bs = locate_root_in_wasm_graph(&host_with, &wasm_with, host_libc_bs, CompileMode::BuildScript, a)
+            .expect("WASI-unified libc BuildScript feature superset must locate cleanly");
+        assert_eq!(wasm_with.host_unit_side(wasm_libc_bs), HostFeatureSide::Host);
+        let wasm_feats: std::vec::Vec<&str> = wasm_with.units[wasm_libc_bs.index()].features.iter().map(|f| f.as_str()).collect();
+        assert_eq!(wasm_feats.as_slice(), &["default", "extra_traits", "std"]);
+
+        let superset_digest = script_unit::script_deps_digest(&host_with, Some(&wasm_with), &lock, host_libc_bs, |_| None)
+            .expect("digest ok")
+            .expect("WASI-added extra_traits on zero-dep libc must still produce a Rule 21 deps digest");
+
+        // Negative control: removing the WASI-gated `rustix_like -> libc` edge produces exact
+        // `["default", "std"]` in `wasm_graph` and `None` deps digest (proving causality & Rule 21).
+        let (host_without, wasm_without) = resolve_pair(false);
+        let host_libc_bs_exact = UnitId(
+            u32::try_from(
+                host_without
+                    .units
+                    .iter()
+                    .position(|u| u.package == libc_id && u.kind == UnitKind::BuildScript)
+                    .expect("host libc BuildScript without WASI edge"),
+            )
+            .expect("uid"),
+        );
+        let wasm_libc_bs_exact = locate_root_in_wasm_graph(&host_without, &wasm_without, host_libc_bs_exact, CompileMode::BuildScript, a)
+            .expect("exact libc BuildScript must locate cleanly");
+        let wasm_exact_feats: std::vec::Vec<&str> =
+            wasm_without.units[wasm_libc_bs_exact.index()].features.iter().map(|f| f.as_str()).collect();
+        assert_eq!(wasm_exact_feats.as_slice(), &["default", "std"]);
+        let exact_digest = script_unit::script_deps_digest(&host_without, Some(&wasm_without), &lock, host_libc_bs_exact, |_| None)
+            .expect("digest ok");
+        assert_eq!(exact_digest, None, "exact zero-dep libc match must stay None");
+        assert_ne!(Some(superset_digest), exact_digest);
+    }
+
+    #[test]
+    fn lookup_cached_build_script_module_propagates_store_and_digest_errors() {
+        let scratch = ScratchDir::new("cache-lookup");
+        let frame = Frame::with_reserve(256 << 10, Tag::Other).expect("frame");
+        let heap = blaze_own::testing::heap();
+
+        // 1. Clean empty store -> explicit Ok(None) cache miss.
+        let empty_store = scratch.mkdir("empty-store");
+        let miss = lookup_cached_build_script_module(
+            &empty_store,
+            "ring",
+            "0.17.14",
+            &["alloc"],
+            None,
+            Some("deadbeef"),
+            heap.alloc(),
+        )
+        .expect("empty store must return Ok(None)");
+        assert!(miss.is_none());
+
+        // 2. Corrupt/unreadable module store (a regular file at `build-script/modules`) -> Err.
+        let corrupt_store = scratch.join("corrupt-store");
+        scratch.write("corrupt-store/build-script/modules", b"not-a-dir");
+        let store_err = lookup_cached_build_script_module(
+            &corrupt_store,
+            "ring",
+            "0.17.14",
+            &["alloc"],
+            None,
+            Some("deadbeef"),
+            heap.alloc(),
+        )
+        .expect_err("unreadable/corrupt build-script module store must propagate Err");
+        assert!(
+            bstd::mem::format_in!(&frame, "{store_err}").as_str().contains("looking up cached build-script module"),
+            "unexpected store error: {store_err}"
+        );
+
+        // 3. Cached record dir present with valid identity but missing `wasm-sha256` -> Err (NOT cache miss!).
+        let id = blaze_toolchain::PINNED;
+        let identity = bstd::mem::format_in!(
+            &frame,
+            "{}\nname ring\nversion 0.17.14\nfeatures alloc\ndeps deadbeef\ntoolchain {id}\nwasm-target {WASM64_TARGET}\n{}\nbuilder blaze-wasm64\n",
+            script_unit::WASM_MODULE_HEADER,
+            script_unit::shim_line(),
+        );
+        scratch.write("empty-store/build-script/modules/cached-ring-rec/identity", identity.as_str());
+        scratch.write("empty-store/build-script/modules/cached-ring-rec/module.wasm", b"\0asm\x01\0\0\0");
+        let digest_err = lookup_cached_build_script_module(
+            &empty_store,
+            "ring",
+            "0.17.14",
+            &["alloc"],
+            None,
+            Some("deadbeef"),
+            heap.alloc(),
+        )
+        .expect_err("missing wasm-sha256 in existing cached module dir must propagate Err");
+        assert!(
+            bstd::mem::format_in!(&frame, "{digest_err}").as_str().contains("reading wasm-sha256"),
+            "unexpected digest error: {digest_err}"
+        );
+
+        // 4. Writing `wasm-sha256` makes lookup return Ok(Some(digest)).
+        scratch.write("empty-store/build-script/modules/cached-ring-rec/wasm-sha256", "abcd1234\n");
+        let hit = lookup_cached_build_script_module(
+            &empty_store,
+            "ring",
+            "0.17.14",
+            &["alloc"],
+            None,
+            Some("deadbeef"),
+            heap.alloc(),
+        )
+        .expect("valid cached module must succeed")
+        .expect("valid cached module must hit");
+        assert_eq!(hit.as_str(), "abcd1234");
+    }
+
+    #[test]
+    fn member_script_files_digest_propagates_io_errors_instead_of_downgrading_to_none() {
+        let scratch = ScratchDir::new("member-digest");
+        let frame = Frame::with_reserve(256 << 10, Tag::Other).expect("frame");
+        scratch.write("good-member/Cargo.toml", "[package]\nname = \"good\"\nversion = \"0.1.0\"\n");
+        scratch.write("good-member/build.rs", "fn main() {}\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let unreadable_manifest = scratch.write(
+                "unreadable-member/Cargo.toml",
+                "[package]\nname = \"bad\"\nversion = \"0.1.0\"\n",
+            );
+            let set_mode = |m: u32| std::fs::set_permissions(&unreadable_manifest, std::fs::Permissions::from_mode(m));
+            set_mode(0o000).expect("chmod 000");
+
+            let checkout = blaze_proc_macro::script_sandbox::RealRoot::resolve(scratch.path()).expect("open checkout");
+            let members = [
+                (LockId(1), "good-member", blaze_world::PathKind::Member),
+                (LockId(2), "unreadable-member", blaze_world::PathKind::Member),
+            ];
+            let heap = blaze_own::testing::heap();
+
+            // Non-member registry/git package -> Ok(None).
+            let non_member = member_script_files_digest(
+                &checkout,
+                &members,
+                LockId(99),
+                "build.rs",
+                "registry-crate",
+                heap.alloc(),
+            )
+            .expect("non-member must return Ok(None)");
+            assert!(non_member.is_none());
+
+            // Valid workspace member -> Ok(Some(hex)).
+            let good = member_script_files_digest(
+                &checkout,
+                &members,
+                LockId(1),
+                "build.rs",
+                "good",
+                heap.alloc(),
+            )
+            .expect("valid member must return Ok(Some)")
+            .expect("digest present");
+            assert_eq!(good.as_str().len(), 64);
+
+            // Workspace/path member with unreadable Cargo.toml MUST return Err, NOT Ok(None).
+            let err = member_script_files_digest(
+                &checkout,
+                &members,
+                LockId(2),
+                "build.rs",
+                "unreadable-member",
+                heap.alloc(),
+            )
+            .expect_err("member build-script files digest I/O error must propagate");
+            assert!(
+                bstd::mem::format_in!(&frame, "{err}").as_str().contains("reading build script files of unreadable-member"),
+                "unexpected member digest error: {err}"
+            );
+
+            let _ = set_mode(0o644);
+        }
+    }
+
+    #[test]
+    fn ready_dep_probe_mismatch_detects_changed_probes_on_ready_wake_path() {
+        use blaze_drive::{Kind, Name, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage, Tools, pages};
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(53, bstd::io::Limits::USUAL));
+        let cx = io
+            .cx(core::time::Duration::from_secs(10), bstd::mem::TASK_FRAME)
+            .expect("sim cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home
+            .open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot: Some(1), nonce: 53 }, heap.alloc())
+            .expect("open store");
+        let mut store = crate::store::CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle())
+            .expect("command store");
+        let tools = Tools([Tool(ContentId([0x33; 32])); blaze_drive::key::KINDS]);
+
+        let graph_source = ContentId([0x11; 32]);
+        let hex_a = Hex64(*b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let hex_b = Hex64(*b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+        let bs_subj = ContentId([0x21; 32]);
+        let bs_name = crate::script_modules::name(bs_subj);
+        let bs_src_a = crate::engine_scripts::script_module_task_source(
+            graph_source,
+            bs_subj,
+            &[(bs_subj, crate::engine_scripts::PlannedProbe::Digest(hex_a))],
+        );
+
+        let pm_reg_subj = crate::macros::subject_of("sqlx-macros", "0.9.0");
+        let pm_reg_name = Name::new(Kind::MacroModule, pm_reg_subj);
+        let pm_reg_src_a = crate::macros::part_source_with_dep_probes(
+            crate::macros::part_source_with_files(graph_source, crate::macro_files::empty_closure_digest(), pm_reg_subj),
+            hex_a.as_str(),
+        );
+
+        // Workspace/patched proc-macro with a non-empty `closure_digest`: `macros::run` stores the
+        // 64-byte `dep_probes` hex in its `MacroModule` record payload.
+        let pm_ws_subj = crate::macros::subject_of("ws-macros", "0.1.0");
+        let pm_ws_name = Name::new(Kind::MacroModule, pm_ws_subj);
+        let non_empty_files = ContentId([0x77; 32]);
+        let pm_ws_src_a = crate::macros::part_source_with_dep_probes(
+            crate::macros::part_source_with_files(graph_source, non_empty_files, pm_ws_subj),
+            hex_a.as_str(),
+        );
+        let pm_ws_rec_bytes = blaze_drive::record::write_plain(
+            pm_ws_name,
+            pm_ws_src_a,
+            ContentId([0x88; 32]),
+            &[],
+            hex_a.as_str().as_bytes(),
+            erased.handle(),
+        );
+        let pm_ws_rec_key = blaze_drive::key::content_key(&pm_ws_rec_bytes);
+        crate::store::Store::put(&mut store, &cx, pm_ws_rec_key, &pm_ws_rec_bytes).expect("put pm_ws record");
+
+        let mut kept = pages::Kept::new_in(alloc);
+        kept.answer.serial = Gen(1);
+        let phase = Phase::new(Stage::Scripts, 0);
+        for (name, source, rec) in [
+            (bs_name, bs_src_a, None),
+            (pm_reg_name, pm_reg_src_a, None),
+            (pm_ws_name, pm_ws_src_a, Some(pm_ws_rec_key)),
+        ] {
+            kept.answer.by_file.entry(name).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(name);
+            kept.answer.rows.insert(
+                name,
+                Row {
+                    key: tools.key(name, &source),
+                    phase,
+                    file: name,
+                    source,
+                    out: ContentId([0x88; 32]),
+                    serial: Gen(1),
+                    defines: blaze_own::Vec::new_in(alloc),
+                    reads: blaze_own::Vec::new_in(alloc),
+                    by_cell: blaze_own::Vec::new_in(alloc),
+                    findings: 0,
+                    inline: false,
+                    failed: false,
+                },
+            );
+            kept.causes.insert(name, (Gen(1), Cause::New));
+            if let Some(k) = rec {
+                kept.records.insert(name, k);
+            }
+        }
+        let enc = pages::encode_at_bits(&kept, 4, alloc);
+        for (k, b) in enc.puts.iter() {
+            crate::store::Store::put(&mut store, &cx, *k, b).expect("put page");
+        }
+        let dir = crate::engine_answer::open_root(&cx, &mut store, enc.root, alloc)
+            .expect("open root io")
+            .expect("valid root");
+        let snap = store.snapshot_in(alloc).expect("snapshot");
+        let headers = pages::Headers::Absent { since: Gen(1) };
+        let stored = crate::engine_answer::Stored::new(&dir, &snap, &headers, pages::Check::Store, alloc);
+
+        let make_planned = |bs_hex: Hex64, reg_hex: Hex64, ws_hex: Hex64| {
+            let mut p = crate::engine_scripts::PlannedDepProbes::empty(frame);
+            p.script_modules.push((bs_subj, crate::engine_scripts::PlannedProbe::Digest(bs_hex)));
+            p.proc_macros.push((pm_reg_subj, crate::engine_scripts::PlannedProbe::Digest(reg_hex)));
+            p.proc_macros.push((pm_ws_subj, crate::engine_scripts::PlannedProbe::Digest(ws_hex)));
+            p.proc_macros.sort_unstable_by_key(|(s, _)| *s);
+            p
+        };
+
+        // Unchanged probe digest across all 3 tasks -> ready wake admitted (`Ok(None)`).
+        let same = make_planned(hex_a, hex_a, hex_a);
+        assert_eq!(
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &same)
+                .expect("unchanged probes check"),
+            None
+        );
+
+        // Changed probe digest on build-script MacroModule -> ready wake refused (`Some(bs_name)`).
+        let drift_bs = make_planned(hex_b, hex_a, hex_a);
+        assert_eq!(
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_bs)
+                .expect("drift bs check"),
+            Some(bs_name)
+        );
+
+        // Changed probe digest on registry proc-macro -> ready wake refused (`Some(pm_reg_name)`).
+        let drift_reg = make_planned(hex_a, hex_b, hex_a);
+        assert_eq!(
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_reg)
+                .expect("drift reg check"),
+            Some(pm_reg_name)
+        );
+
+        // Changed probe digest on workspace/patched proc-macro -> ready wake refused (`Some(pm_ws_name)`).
+        let drift_ws = make_planned(hex_a, hex_a, hex_b);
+        assert_eq!(
+            crate::engine_scripts::ready_dep_probe_mismatch(&cx, &mut store, &stored, graph_source, &drift_ws)
+                .expect("drift ws check"),
+            Some(pm_ws_name)
+        );
+    }
+
+    #[test]
+    fn scoped_dep_probe_planning_excludes_out_of_scope_macros_and_scripts_without_probe_init() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(76, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
+        let fs = io.need_fs().expect("sim fs");
+        let clock = io.need_clock().expect("sim clock");
+        let heap = blaze_own::testing::heap();
+        let env = crate::fetch::FetchEnv {
+            clock,
+            checkout: "",
+            served: crate::engine_script_reads::Served::Simulated,
+            cert_file: None,
+            cert_dir: None,
+            rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            home: None,
+            cargo_home: None,
+            start: None,
+            toolchain: blaze_toolchain::PINNED,
+            fs,
+            sdk: crate::sdk::NONE_IN_TESTS,
+            exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
+            lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            heap,
+        };
+        let frame = cx.frame();
+        let erased = Erased::new(frame);
+        let a = erased.handle();
+        let make_u = |pkg: u32, name: &str, kind: UnitKind<'static>, build_script: Option<u32>, deps: &[(&str, u32)]| -> Unit<'_> {
+            let mut u = make_unit(pkg, name, name, kind, "2024", deps, a);
+            u.build_script = build_script.map(UnitId);
+            u
+        };
+
+        // Workspace graph with BOTH probe-free (`pm_plain`, `bs_plain`) and probe-dependent
+        // (`pm_dep_ring`, `bs_with_ring`) units.
+        let graph = make_graph(
+            [
+                make_u(0, "plain_lib", UnitKind::Lib, None, &[]),
+                make_u(1, "ring", UnitKind::BuildScript, None, &[]),
+                make_u(1, "ring", UnitKind::Lib, Some(1), &[]),
+                make_u(2, "bs_plain", UnitKind::BuildScript, None, &[("plain_lib", 0)]),
+                make_u(3, "bs_with_ring", UnitKind::BuildScript, None, &[("ring", 2)]),
+                make_u(4, "pm_plain", UnitKind::ProcMacro, None, &[("plain_lib", 0)]),
+                make_u(5, "pm_dep_ring", UnitKind::ProcMacro, None, &[("ring", 2)]),
+            ]
+            .into(),
+            a,
+        );
+        let pm_plain_subj = crate::macros::subject(&graph.units[5]);
+        let pm_dep_ring_subj = crate::macros::subject(&graph.units[6]);
+        let bs_plain_subj = ContentId::of("scoped-dep-probe-test", b"bs_plain");
+        let bs_with_ring_subj = ContentId::of("scoped-dep-probe-test", b"bs_with_ring");
+        let wasm_scripts = [(bs_plain_subj, UnitId(3)), (bs_with_ring_subj, UnitId(4))];
+
+        // 1. Scoped closure excluding ALL macros and scripts -> zero probe init, `leaf_id() == None`.
+        let holder_empty = crate::scripts::SharedCommandProbes::new();
+        let empty_scope = crate::engine_scripts::ScopedModuleSets {
+            script_modules: blaze_own::Vec::new_in(frame),
+            macro_modules: blaze_own::Vec::new_in(frame),
+        };
+        let planned_empty = crate::engine_scripts::classify_dep_probe_tags(
+            &cx,
+            &graph,
+            Some(&graph),
+            false,
+            &wasm_scripts,
+            Some(&empty_scope),
+            holder_empty.with_env(&env),
+            frame,
+        );
+        assert!(planned_empty.proc_macros.is_empty());
+        assert!(planned_empty.script_modules.is_empty());
+        assert_eq!(planned_empty.leaf_id(), None);
+        assert!(!holder_empty.c_probes_initialized());
+        assert!(!holder_empty.spawn_setting_initialized());
+
+        // 2. Scoped closure containing ONLY probe-free `pm_plain` & `bs_plain` (excluding
+        //    `pm_dep_ring` & `bs_with_ring`) -> zero probe init, `leaf_id() == None`.
+        let holder_plain = crate::scripts::SharedCommandProbes::new();
+        let mut plain_macros = blaze_own::Vec::new_in(frame);
+        plain_macros.push(pm_plain_subj);
+        let mut plain_scripts = blaze_own::Vec::new_in(frame);
+        plain_scripts.push(bs_plain_subj);
+        let plain_scope = crate::engine_scripts::ScopedModuleSets {
+            script_modules: plain_scripts,
+            macro_modules: plain_macros,
+        };
+        let planned_plain = crate::engine_scripts::classify_dep_probe_tags(
+            &cx,
+            &graph,
+            Some(&graph),
+            true,
+            &wasm_scripts,
+            Some(&plain_scope),
+            holder_plain.with_env(&env),
+            frame,
+        );
+        assert!(planned_plain.proc_macros.is_empty());
+        assert!(planned_plain.script_modules.is_empty());
+        assert_eq!(planned_plain.leaf_id(), None, "out-of-scope probe-dependent macro/script must not record DepProbes leaf");
+        assert!(!holder_plain.c_probes_initialized(), "out-of-scope macro/script must not initialize c_probes");
+        assert!(!holder_plain.spawn_setting_initialized(), "out-of-scope macro/script must not initialize spawn_setting");
+
+        // 3. Scoped closure including ONLY `pm_dep_ring` -> plans `pm_dep_ring` alone (not `bs_with_ring`),
+        //    initializes probes, and produces `leaf_id().is_some()`.
+        let holder_macro = crate::scripts::SharedCommandProbes::new();
+        let mut macro_only = blaze_own::Vec::new_in(frame);
+        macro_only.push(pm_dep_ring_subj);
+        let macro_scope = crate::engine_scripts::ScopedModuleSets {
+            script_modules: blaze_own::Vec::new_in(frame),
+            macro_modules: macro_only,
+        };
+        let planned_macro = crate::engine_scripts::classify_dep_probe_tags(
+            &cx,
+            &graph,
+            Some(&graph),
+            true,
+            &wasm_scripts,
+            Some(&macro_scope),
+            holder_macro.with_env(&env),
+            frame,
+        );
+        assert_eq!(planned_macro.proc_macros.len(), 1);
+        assert_eq!(planned_macro.proc_macros[0].0, pm_dep_ring_subj);
+        assert!(planned_macro.script_modules.is_empty());
+        assert!(planned_macro.leaf_id().is_some());
+        assert!(holder_macro.spawn_setting_initialized());
+
+        // 4. Whole-workspace (`scoped_sets = None`) -> plans both `pm_dep_ring` and `bs_with_ring`.
+        let holder_whole = crate::scripts::SharedCommandProbes::new();
+        let planned_whole = crate::engine_scripts::classify_dep_probe_tags(
+            &cx,
+            &graph,
+            Some(&graph),
+            true,
+            &wasm_scripts,
+            None,
+            holder_whole.with_env(&env),
+            frame,
+        );
+        assert_eq!(planned_whole.proc_macros.len(), 1);
+        assert_eq!(planned_whole.script_modules.len(), 1);
+        assert_eq!(planned_whole.script_modules[0].0, bs_with_ring_subj);
+        assert!(planned_whole.leaf_id().is_some());
+    }
+
+    #[test]
+    fn ensure_proc_macro_unit_rejects_drifted_probes_before_cache_hit() {
+        let scratch = ScratchDir::new("nested-pm-drift");
+        let tmp = scratch.path();
+
+        let frame = Frame::with_reserve(8 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let make_u = |pkg: u32, name: &str, kind: UnitKind<'static>, build_script: Option<u32>, deps: &[(&str, u32)]| -> Unit<'_> {
+            let mut u = make_unit(pkg, name, name, kind, "2024", deps, a);
+            u.version = Text::from_str_in("0.1.0", a);
+            u.build_script = build_script.map(UnitId);
+            u
+        };
+        // Graph where nested proc-macro `pm-dep-ring` (Unit 2) depends on `ring` (Unit 1, build script Unit 0).
+        let graph = make_graph(
+            [
+                make_u(0, "ring", UnitKind::BuildScript, None, &[]),
+                make_u(0, "ring", UnitKind::Lib, Some(0), &[]),
+                make_u(1, "pm-dep-ring", UnitKind::ProcMacro, None, &[("ring", 1)]),
+            ]
+            .into(),
+            a,
+        );
+        let lock_text = b"version = 4\n\n\
+[[package]]\nname = \"ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n\n\
+[[package]]\nname = \"pm-dep-ring\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"4444444444444444444444444444444444444444444444444444444444444444\"\n";
+        let heap = blaze_own::testing::heap();
+        let lock = crate::fetch::Lockfile::read(lock_text, heap, &frame).expect("lockfile");
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(82, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("sim cx");
+        let fetch_env = crate::fetch::FetchEnv {
+            clock: io.need_clock().expect("clock"),
+            checkout: "",
+            served: crate::engine_script_reads::Served::Simulated,
+            cert_file: None,
+            cert_dir: None,
+            rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+            home: None,
+            cargo_home: None,
+            start: None,
+            toolchain: blaze_toolchain::PINNED,
+            fs: io.need_fs().expect("fs"),
+            sdk: crate::sdk::NONE_IN_TESTS,
+            exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
+            lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            heap,
+        };
+        let shared_probes = crate::scripts::SharedCommandProbes::new();
+        let probes = shared_probes.with_env(&fetch_env);
+        let live_hex = probes.dep_probe_identity_hex(&cx).expect("live hex");
+
+        // Pre-populate a cached module record on disk for `live_hex` (tag B) so the cache-hit path
+        // would succeed if `ensure_proc_macro_unit` skipped planned-probe drift validation!
+        let locked = blaze_proc_macro::module::LockedPackages::of(lock.lock);
+        let folders = blaze_world::procs::git_folders(tmp).expect("git folders");
+        let identity_b = blaze_world::procs::identify(
+            lock.lock,
+            &locked,
+            &folders,
+            &graph,
+            &graph.units[2],
+            |_| Ok(None::<&str>),
+            heap.alloc(),
+        )
+        .expect("identify")
+        .expect("identified")
+        .with_wasm_features(lock.lock, &graph, graph.units[2].package, |_| None::<&str>, heap.alloc())
+        .expect("wasm features")
+        .with_dep_probes(live_hex.as_str());
+        let (mod_key, id_text) = identity_b.with_id(|id| {
+            (
+                blaze_proc_macro::module::module_key(id),
+                blaze_proc_macro::module::identity(id),
+            )
+        });
+        let fake_wasm = b"\0asm\x01\0\0\0";
+        let fake_sha = sha256_hex(fake_wasm);
+        publish_proc_macro_module(tmp, &mod_key, &id_text, fake_wasm, &fake_sha, &[], PROC_MACRO_DECLS_GLOBAL)
+            .expect("publish cached nested proc-macro module for live probe B");
+
+        // Now ask `ensure_proc_macro_unit` with a DIFFERENT planned probe tag A -> MUST refuse
+        // drift BEFORE loading/returning the cached B module!
+        let planned_a = Hex64::from_bytes([0xaa; 32]);
+        assert_ne!(planned_a, live_hex);
+        let producers = blaze_ids::producer::Producers::for_tests(b"nested-pm-drift");
+        let checkout = blaze_proc_macro::script_sandbox::RealRoot::resolve(tmp).expect("real root");
+        let err = ensure_proc_macro_unit(
+            &cx,
+            tmp,
+            &graph,
+            lock.lock,
+            &checkout,
+            &[],
+            &producers,
+            heap,
+            DepScriptProbes { shared: Some(probes), expected_probes: Some(planned_a) },
+            UnitId(2),
+            0,
+        )
+        .expect_err("ensure_proc_macro_unit must refuse drifted live probe before cache hit");
+        let msg = bstd::mem::format_in!(&frame, "{err}");
+        assert!(
+            msg.as_str().contains("changed") || msg.as_str().contains("planned"),
+            "error must report planned-vs-live probe drift, got: {}",
+            msg.as_str()
+        );
+    }
+
+    #[test]
+    fn wasm64_compile_proc_macro_with_real_toolchain_imports_env_var_and_reads_cargo_pkg_version() {
+        let frame = Frame::with_reserve(16 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+
+        let scratch = ScratchDir::new("pm-getenv-prod");
+        let checkout_dir = scratch.mkdir("checkout");
+        let store_dir = scratch.mkdir("store");
+        let pkg_dir = scratch.mkdir("caller_pkg");
+        let io = bstd::test::native(&checkout_dir).expect("native io");
+        let home_var = bstd::env::VarName::new("HOME").expect("HOME var name");
+        let host_env = io.need_env().expect("env");
+        let Some(home) = host_env.get(&home_var).ok().flatten() else {
+            return;
+        };
+        let real_shelf = PathBuf::from(home).join(".blaze/v2/toolchain");
+        let tc_id = blaze_toolchain::PINNED;
+        if !real_shelf.join(bstd::mem::format_in!(&frame, "{tc_id}").as_str()).exists() {
+            eprintln!("skipping wasm64_compile_proc_macro test: pinned toolchain {tc_id} not on shelf");
+            return;
+        }
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_shelf, store_dir.join("toolchain")).expect("symlink toolchain");
+        scratch.write(
+            "checkout/Cargo.toml",
+            "[package]\nname = \"demo_pm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n",
+        );
+        scratch.write(
+            "checkout/src/lib.rs",
+            "extern crate proc_macro;\n\
+use proc_macro::TokenStream;\n\
+\n\
+#[proc_macro]\n\
+pub fn pkg_version(_input: TokenStream) -> TokenStream {\n\
+    let ver = std::env::var(\"CARGO_PKG_VERSION\").expect(\"CARGO_PKG_VERSION\");\n\
+    format!(\"\\\"{ver}\\\"\").parse().expect(\"tokens\")\n\
+}\n",
+        );
+
+        let lock_text = "version = 4\n\n[[package]]\nname = \"demo_pm\"\nversion = \"0.1.0\"\n";
+        let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
+        let mut pm_unit = make_unit(0, "demo_pm", "demo_pm", UnitKind::ProcMacro, "2024", &[], a);
+        pm_unit.root = Text::from_str_in("src/lib.rs", a);
+        let graph = make_graph([pm_unit].into(), a);
+        let checkout = blaze_proc_macro::script_sandbox::RealRoot::of_start(
+            &checkout_dir,
+            blaze_own::planted::NoPlant,
+        )
+        .expect("open checkout");
+        let members = [(LockId(0), "", blaze_world::PathKind::Member)];
+        let producers = Producers::for_tests(b"wasm64-pm-getenv-test");
+        let heap = blaze_own::testing::heap();
+        let cx = io
+            .cx(core::time::Duration::from_secs(120), bstd::mem::TASK_FRAME)
+            .expect("cx");
+
+        let compiled = compile_unit_to_wasm64(
+            &cx,
+            &store_dir,
+            &graph,
+            None,
+            &lock,
+            &checkout,
+            &members,
+            &producers,
+            heap,
+            DepScriptProbes::default(),
+            UnitId(0),
+            CompileMode::ProcMacro,
+            0,
+        )
+        .expect("proc-macro compiles cleanly to wasm64 via production compile_unit_to_wasm64");
+
+        let checked = check_wasm64(&compiled.wasm).expect("valid wasm64");
+        assert!(checked.memory64);
+
+        // Verify the emitted wasm64 module imports `blaze_proc_macro_64::env_var`.
+        let mut has_env_var_import = false;
+        let read_leb = |bytes: &[u8], pos: &mut usize| -> u64 {
+            let mut v = 0u64;
+            let mut s = 0u32;
+            loop {
+                let b = bytes[*pos];
+                *pos += 1;
+                v |= u64::from(b & 0x7f) << s;
+                if b & 0x80 == 0 {
+                    return v;
+                }
+                s += 7;
+            }
+        };
+        let mut pos = 8usize;
+        while pos < compiled.wasm.len() {
+            let sec_id = compiled.wasm[pos];
+            pos += 1;
+            let sec_len = usize::try_from(read_leb(&compiled.wasm, &mut pos)).expect("sec len");
+            let sec_end = pos + sec_len;
+            if sec_id == 2 {
+                let count = read_leb(&compiled.wasm, &mut pos);
+                for _ in 0..count {
+                    let mlen = usize::try_from(read_leb(&compiled.wasm, &mut pos)).expect("mlen");
+                    let module = core::str::from_utf8(&compiled.wasm[pos..pos + mlen]).expect("mod");
+                    pos += mlen;
+                    let flen = usize::try_from(read_leb(&compiled.wasm, &mut pos)).expect("flen");
+                    let field = core::str::from_utf8(&compiled.wasm[pos..pos + flen]).expect("fld");
+                    pos += flen;
+                    if module == "blaze_proc_macro_64" && field == "env_var" {
+                        has_env_var_import = true;
+                    }
+                    let kind = compiled.wasm[pos];
+                    pos += 1;
+                    match kind {
+                        0x00 => {
+                            let _ = read_leb(&compiled.wasm, &mut pos);
+                        }
+                        0x01 => {
+                            pos += 1;
+                            let fl = compiled.wasm[pos];
+                            pos += 1;
+                            let _ = read_leb(&compiled.wasm, &mut pos);
+                            if fl & 1 != 0 {
+                                let _ = read_leb(&compiled.wasm, &mut pos);
+                            }
+                        }
+                        0x02 => {
+                            let fl = compiled.wasm[pos];
+                            pos += 1;
+                            let _ = read_leb(&compiled.wasm, &mut pos);
+                            if fl & 1 != 0 {
+                                let _ = read_leb(&compiled.wasm, &mut pos);
+                            }
+                        }
+                        0x03 => pos += 2,
+                        _ => break,
+                    }
+                }
+                break;
+            }
+            pos = sec_end;
+        }
+        assert!(
+            has_env_var_import,
+            "production compile_unit_to_wasm64 proc-macro MUST import blaze_proc_macro_64::env_var"
+        );
+
+        // Execute LIVE through `blaze_proc_macro::host::Runtime`!
+        let mod_dir = scratch.mkdir("mod");
+        scratch.write("mod/module.wasm", &compiled.wasm);
+        let digest = sha256_hex(&compiled.wasm);
+        let record = blaze_proc_macro::module::ModuleRecord {
+            key: digest.clone(),
+            name: "demo_pm".into(),
+            version: "0.1.0".into(),
+            wasm_sha256: digest,
+            macros: compiled.macros,
+            decls: PROC_MACRO_DECLS_GLOBAL.into(),
+            dir: mod_dir.clone(),
+            compiled: mod_dir.join("compiled"),
+            native_dylib: None,
+        };
+        let rt = blaze_proc_macro::host::Runtime::new(heap).expect("Runtime");
+        let loaded = rt.load(&record).expect("load proc-macro");
+        let env = blaze_proc_macro::package_env::PackageEnv::set_only(
+            [("CARGO_PKG_VERSION".into(), "4.6.7-clap-test".into())].into(),
+        )
+        .expect("PackageEnv");
+        let pkg = Arc::new(
+            blaze_proc_macro::sandbox::Package::new(
+                blaze_proc_macro::sandbox::Files::Folder(pkg_dir),
+                env,
+            )
+            .expect("Package"),
+        );
+        let input = blaze_expand::lex("", blaze_expand::Edition::E2024, heap.alloc()).expect("lex");
+        let call = blaze_expand::ProcCall {
+            kind: blaze_expand::ProcKind::FnLike,
+            input: &input,
+            attr_args: None,
+            file: Ok("src/lib.rs"),
+        };
+        let ran = rt
+            .expand(
+                &loaded,
+                &record.macros[0],
+                &call,
+                blaze_expand::Edition::E2024,
+                pkg,
+                blaze_proc_macro::host::Limits::STANDARD,
+                heap.alloc(),
+            )
+            .expect("expand demo_pm::pkg_version");
+        let mut rendered = blaze_own::AString::new_in(a);
+        for t in ran.produced.tokens.tokens() {
+            rendered.push_str(ran.produced.tokens.text_of(t));
+        }
+        assert_eq!(rendered.as_str(), "4.6.7-clap-test");
+        assert!(
+            ran.produced
+                .reads
+                .list()
+                .iter()
+                .any(|r| ran.produced.reads.subject(r) == "env:CARGO_PKG_VERSION"),
+            "expected tracked env:CARGO_PKG_VERSION read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_pkg_files_digest_handles_non_utf8_paths_on_unix() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = std::env::temp_dir().join(std::format!("blaze-non-utf8-pkg-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pkg_dir = tmp.join("dep");
+        let bad_dir = pkg_dir.join(OsStr::from_bytes(b"dir_\xfe"));
+        std::fs::create_dir_all(&bad_dir).expect("mkdir bad_dir");
+        // Two distinct non-UTF-8 filenames that collapse to the same `to_string_lossy()` label
+        // (`bad_\u{FFFD}.rs`), plus a nested non-UTF-8 directory/file.
+        let bad_fe = pkg_dir.join(OsStr::from_bytes(b"bad_\xfe.rs"));
+        let bad_ff = pkg_dir.join(OsStr::from_bytes(b"bad_\xff.rs"));
+        let nested_file = bad_dir.join(OsStr::from_bytes(b"inner_\xfd.rs"));
+        std::fs::write(pkg_dir.join("Cargo.toml"), b"[package]\nname = \"dep\"\n").expect("Cargo.toml");
+        std::fs::write(&bad_ff, b"v1-non-utf8-ff").expect("write bad_ff");
+        std::fs::write(&bad_fe, b"v1-non-utf8-fe").expect("write bad_fe");
+        std::fs::write(&nested_file, b"v1-non-utf8-nested").expect("write nested_file");
+
+        let checkout = blaze_proc_macro::script_sandbox::RealRoot::resolve(&tmp).expect("RealRoot");
+        let members = [(LockId(0), "dep", blaze_world::PathKind::Member)];
+
+        let got_v1 = path_pkg_files_digest(&checkout, &members, LockId(0))
+            .expect("non-UTF-8 file/dir must still hash cleanly instead of returning None");
+        let alloc = blaze_own::testing::heap().alloc();
+        let mod_v1 = blaze_proc_macro::module::package_files_digest_in(&pkg_dir, alloc)
+            .expect("package_files_digest_in");
+        assert_eq!(got_v1.as_str(), mod_v1.as_str(), "wasm64_compile must match blaze_proc_macro::module::package_files_digest_in");
+
+        // Exact raw relative-path wire oracle (sorted strictly by raw encoded bytes).
+        let mut wire = std::vec::Vec::new();
+        for (rel, bytes) in [
+            (&b"Cargo.toml"[..], &b"[package]\nname = \"dep\"\n"[..]),
+            (&b"bad_\xfe.rs"[..], &b"v1-non-utf8-fe"[..]),
+            (&b"bad_\xff.rs"[..], &b"v1-non-utf8-ff"[..]),
+            (&b"dir_\xfe/inner_\xfd.rs"[..], &b"v1-non-utf8-nested"[..]),
+        ] {
+            wire.extend_from_slice(rel);
+            wire.push(0);
+            wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            wire.extend_from_slice(bytes);
+        }
+        assert_eq!(got_v1, blaze_proc_macro::module::sha256_hex(&wire));
+
+        std::fs::write(&bad_ff, b"v2-non-utf8-ff").expect("update bad_ff");
+        let got_v2 = path_pkg_files_digest(&checkout, &members, LockId(0)).expect("digest v2");
+        assert_ne!(got_v1, got_v2, "editing either colliding non-UTF-8 file must invalidate path_pkg_files_digest");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compile_par_solve_scratch_reclaims_trims_and_controls_against_kept() {
+        assert!(
+            COMPILE_FRAME_RESERVE >= 8 << 30,
+            "multi-crate wasm64 compile frame must reserve at least 8 GiB (got {COMPILE_FRAME_RESERVE})"
+        );
+        let par = CompilePar::new().expect("CompilePar::new");
+        assert!(!par.track_by_place(), "CompilePar must disable Tables::by_place for record-only solves");
+
+        const ITERATIONS: usize = 8;
+        const SOLVE_BYTES: usize = 3 << 20;
+        const CALL_BYTES: usize = 5 << 20;
+
+        // Positive: `CompilePar::solve_scratch` runs in its own frame, allows nested `call_scratch`,
+        // keeps 0 bytes in the caller's main `bump`, and trims committed pages back to 0.
+        let main_frame = Frame::with_reserve(64 << 20, Tag::Other).expect("main frame");
+        let main_erased = Erased::new(&main_frame);
+        let main_alloc = main_erased.handle();
+        let solve_hook = |work: &mut dyn FnMut(Alloc<'_>)| par.solve_scratch(work);
+        let call_hook = |work: &mut dyn FnMut(Alloc<'_>)| par.call_scratch(work);
+
+        for i in 0..ITERATIONS {
+            let mut ran_solve = false;
+            let mut ran_nested_call = false;
+            let solve_mode = par.solve_scratch(&mut |s_alloc| {
+                ran_solve = true;
+                let mut buf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(SOLVE_BYTES, s_alloc);
+                buf.resize(SOLVE_BYTES, u8::try_from(i).expect("iter byte"));
+                core::hint::black_box(buf.as_slice());
+
+                // Nested `call_scratch` inside `solve_scratch` (matches `lower_crate` and `solve_and_write`).
+                let call_mode = par.call_scratch(&mut |c_alloc| {
+                    ran_nested_call = true;
+                    let mut cbuf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(CALL_BYTES, c_alloc);
+                    cbuf.resize(CALL_BYTES, 0xAB);
+                    core::hint::black_box(cbuf.as_slice());
+                });
+                assert_eq!(call_mode, Scratch::Reset);
+                assert_eq!(par.call_frame.borrow().used(), 0, "call_scratch must roll back after call");
+                assert!(
+                    par.call_frame.borrow().committed() <= COMPILE_CALL_SCRATCH_KEEP,
+                    "oversized call_scratch ({CALL_BYTES} B) must trim back to <= {COMPILE_CALL_SCRATCH_KEEP} B (got {})",
+                    par.call_frame.borrow().committed()
+                );
+            });
+            assert_eq!(solve_mode, Scratch::Reset);
+            assert!(ran_solve && ran_nested_call);
+            assert_eq!(par.solve_frame.borrow().used(), 0, "solve_scratch must roll back after solve");
+            assert_eq!(par.solve_frame.borrow().committed(), 0, "solve_scratch must trim(0) after solve");
+            assert_eq!(par.call_frame.borrow().committed(), 0, "solve_scratch must trim call_frame to 0 per crate");
+        }
+        // Exercise `Scratch::run` with interleaved permanent output in `main_frame` (the exact
+        // pattern of `cells::solve_and_write`, which writes solved scopes into `bump` while its
+        // `Cells`/`WriteIndex`/`SolverScratch` are still alive in `solve_scratch`):
+        // under `CompilePar`, solver/call scratch lives in separate frames so `main_frame` keeps
+        // only the tiny permanent outputs.
+        const OUTPUT_BYTES: usize = 64;
+        for i in 0..ITERATIONS {
+            let sum: usize = Scratch::run(&solve_hook, main_alloc, |s_alloc| {
+                let mut buf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(SOLVE_BYTES, s_alloc);
+                buf.resize(SOLVE_BYTES, u8::try_from(i).expect("iter byte"));
+                let nested = Scratch::run(&call_hook, main_alloc, |c_alloc| {
+                    let mut cbuf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(CALL_BYTES, c_alloc);
+                    cbuf.resize(CALL_BYTES, 2);
+                    cbuf.len()
+                });
+                let kept_slice = main_frame.alloc_slice_copy(&[u8::try_from(i).expect("iter byte"); OUTPUT_BYTES]);
+                core::hint::black_box(kept_slice);
+                buf.len() + nested
+            });
+            assert_eq!(sum, SOLVE_BYTES + CALL_BYTES);
+        }
+        assert!(
+            main_frame.used() <= ITERATIONS * OUTPUT_BYTES * 2,
+            "CompilePar must keep only permanent outputs in main_frame, not solver scratch (used {} B)",
+            main_frame.used()
+        );
+        assert_eq!(par.solve_frame.borrow().committed(), 0);
+        assert_eq!(par.call_frame.borrow().committed(), 0);
+
+        // Negative control: default `Serial` returns `Scratch::Kept`, so `Scratch::run` puts
+        // solver scratch into `control_frame` right before the permanent output; the permanent
+        // output pins the bump cursor so dropping solver scratch cannot reclaim it.
+        let control_frame = Frame::with_reserve(64 << 20, Tag::Other).expect("control frame");
+        let control_erased = Erased::new(&control_frame);
+        let control_alloc = control_erased.handle();
+        assert!(Serial.track_by_place(), "control Serial defaults track_by_place to true");
+        let serial_solve_hook = |work: &mut dyn FnMut(Alloc<'_>)| Serial.solve_scratch(work);
+        for i in 0..ITERATIONS {
+            assert_eq!(Serial.solve_scratch(&mut |_| {}), Scratch::Kept);
+            Scratch::run(&serial_solve_hook, control_alloc, |s_alloc| {
+                let mut buf = OwnVec::<u8, Alloc<'_>>::with_capacity_in(SOLVE_BYTES, s_alloc);
+                buf.resize(SOLVE_BYTES, u8::try_from(i).expect("iter byte"));
+                let kept_slice = control_frame.alloc_slice_copy(&[u8::try_from(i).expect("iter byte"); OUTPUT_BYTES]);
+                core::hint::black_box((buf.as_slice(), kept_slice));
+            });
+        }
+        assert!(
+            control_frame.used() >= ITERATIONS * SOLVE_BYTES,
+            "negative control (Scratch::Kept) must accumulate solver scratch in main frame ({} < {})",
+            control_frame.used(),
+            ITERATIONS * SOLVE_BYTES
+        );
+    }
+
+    #[test]
+    fn compile_par_resolve_kept_multi_crate_skips_by_place_reclaims_solver_scratch_and_matches_records() {
+        use core::fmt::Write as _;
+
+        // Negative control reproducing pre-fix `CompilePar`: resets `call_scratch` only,
+        // leaves `solve_scratch` as default `Scratch::Kept` and `track_by_place` as `true`.
+        struct PreFixCompilePar {
+            call_frame: RefCell<Frame>,
+        }
+
+        impl Par for PreFixCompilePar {
+            fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+                Serial.map(n, f, out);
+            }
+
+            fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+                let mut frame = self.call_frame.borrow_mut();
+                frame.scope(|f| {
+                    let erased = Erased::new(f);
+                    work(erased.handle());
+                });
+                Scratch::Reset
+            }
+        }
+
+        struct NoCacheKept;
+        impl Kept for NoCacheKept {
+            fn find(&self, _krate: usize) -> Option<(&[u8], &[u8], &[u8])> {
+                None
+            }
+            fn made(&self, _krate: usize, _record: &[u8], _inner: &[u8], _read: &[u8]) {}
+        }
+
+        struct MultiSources<'a>(&'a [(&'a str, &'a str)]);
+        impl<'a> SourceTexts<'a> for MultiSources<'a> {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                self.0.get(krate).and_then(|&(root, text)| (path == root).then_some(text))
+            }
+        }
+
+        let mut dep_a_src = std::string::String::from(
+            "#![no_core]\n\
+pub trait Tag { fn id() -> u32; }\n\
+#[macro_export]\n\
+macro_rules! make_items {\n\
+    ($name:ident, $n:literal) => {\n\
+        pub struct $name { pub v: u32 }\n\
+        impl $crate::Tag for $name { fn id() -> u32 { $n } }\n\
+        impl $name { pub fn get(&self) -> u32 { self.v } }\n\
+    };\n\
+}\n",
+        );
+        for i in 0..80u32 {
+            let _ = writeln!(dep_a_src, "make_items!(DepA{i}, {i});");
+        }
+
+        let mut dep_b_src = std::string::String::from("#![no_core]\npub use dep_a::Tag;\n");
+        for i in 0..80u32 {
+            let _ = writeln!(dep_b_src, "dep_a::make_items!(DepB{i}, {i});");
+        }
+
+        let mut root_src = std::string::String::from(
+            "#![no_core]\npub use dep_a::Tag;\npub use dep_b::DepB0;\n",
+        );
+        for i in 0..80u32 {
+            let _ = writeln!(root_src, "dep_a::make_items!(RootItem{i}, {i});");
+        }
+
+        let implicit_rust = blaze_unit_graph::Implicit {
+            std: blaze_unit_graph::StdIs::Rust,
+            prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
+            proc_macro: false,
+            entry: false,
+        };
+        let deps_b = [("dep_a", 0usize)];
+        let deps_root = [("dep_a", 0usize), ("dep_b", 1usize)];
+        let crates = [
+            CrateInput {
+                name: "dep_a",
+                key: CrateItemKey(ContentId::of("wasm64-compile-par-test", b"dep_a")),
+                edition: Edition::E2021,
+                implicit: implicit_rust,
+                root: "/dep_a/lib.rs",
+                shown_from: "/",
+                features: &[],
+                deps: &[],
+                cfg: &[],
+                script: None,
+            },
+            CrateInput {
+                name: "dep_b",
+                key: CrateItemKey(ContentId::of("wasm64-compile-par-test", b"dep_b")),
+                edition: Edition::E2021,
+                implicit: implicit_rust,
+                root: "/dep_b/lib.rs",
+                shown_from: "/",
+                features: &[],
+                deps: &deps_b,
+                cfg: &[],
+                script: None,
+            },
+            CrateInput {
+                name: "root_pm",
+                key: CrateItemKey(ContentId::of("wasm64-compile-par-test", b"root_pm")),
+                edition: Edition::E2021,
+                implicit: implicit_rust,
+                root: "/root_pm/lib.rs",
+                shown_from: "/",
+                features: &[],
+                deps: &deps_root,
+                cfg: &[],
+                script: None,
+            },
+        ];
+        let files = [
+            ("/dep_a/lib.rs", dep_a_src.as_str()),
+            ("/dep_b/lib.rs", dep_b_src.as_str()),
+            ("/root_pm/lib.rs", root_src.as_str()),
+        ];
+        let sources = MultiSources(&files);
+
+        type EncodedCrate = (
+            std::vec::Vec<u8>,
+            std::vec::Vec<u8>,
+            std::vec::Vec<u8>,
+            std::vec::Vec<u8>,
+            usize,
+        );
+        let run_with = |par: &dyn Fn() -> (usize, std::vec::Vec<EncodedCrate>)| par();
+
+        let (control_peak, control_records) = run_with(&|| {
+            let home = Frame::with_reserve(128 << 20, Tag::Other).expect("control home");
+            let erased = Erased::new(&home);
+            let bump = erased.bump();
+            let alloc = bump.alloc();
+            let par = PreFixCompilePar {
+                call_frame: RefCell::new(Frame::new(Tag::Expand).expect("control call frame")),
+            };
+            let ready = Ready::serial(core::time::Duration::from_secs(60));
+            let (solved, _) = resolve_kept(&crates, Sysroot::default(), &sources, &par, &ready, &NoCacheKept, bump)
+                .expect("control resolve_kept");
+            let peak = home.peak();
+            let mut out = std::vec::Vec::new();
+            for entry in solved.iter() {
+                let Solved::Solved(scope) = entry else { panic!("expected Solved"); };
+                let nr = names_record::encode(scope.names, alloc).expect("control names_record");
+                let ir = items_record::encode(scope.names, alloc).expect("control items_record");
+                out.push((
+                    scope.record.as_slice().to_vec(),
+                    scope.inner.as_slice().to_vec(),
+                    nr.as_slice().to_vec(),
+                    ir.as_slice().to_vec(),
+                    scope.names.tables.by_place.len(),
+                ));
+            }
+            (peak, out)
+        });
+
+        let (fixed_peak, fixed_records) = run_with(&|| {
+            let home = Frame::with_reserve(128 << 20, Tag::Other).expect("fixed home");
+            let erased = Erased::new(&home);
+            let bump = erased.bump();
+            let alloc = bump.alloc();
+            let par = CompilePar::new().expect("CompilePar::new");
+            let ready = Ready::serial(core::time::Duration::from_secs(60));
+            let (solved, _) = resolve_kept(&crates, Sysroot::default(), &sources, &par, &ready, &NoCacheKept, bump)
+                .expect("fixed resolve_kept");
+            let peak = home.peak();
+            assert_eq!(par.solve_frame.borrow().committed(), 0, "solve_frame must be trimmed to 0 after resolve_kept");
+            assert!(
+                par.call_frame.borrow().committed() <= COMPILE_CALL_SCRATCH_KEEP,
+                "call_frame must stay bounded by COMPILE_CALL_SCRATCH_KEEP after resolve_kept"
+            );
+            let mut out = std::vec::Vec::new();
+            for entry in solved.iter() {
+                let Solved::Solved(scope) = entry else { panic!("expected Solved"); };
+                let nr = names_record::encode(scope.names, alloc).expect("fixed names_record");
+                let ir = items_record::encode(scope.names, alloc).expect("fixed items_record");
+                out.push((
+                    scope.record.as_slice().to_vec(),
+                    scope.inner.as_slice().to_vec(),
+                    nr.as_slice().to_vec(),
+                    ir.as_slice().to_vec(),
+                    scope.names.tables.by_place.len(),
+                ));
+            }
+            (peak, out)
+        });
+
+        assert_eq!(fixed_records.len(), crates.len());
+        assert_eq!(control_records.len(), crates.len());
+        for (idx, (ctrl, fixed)) in control_records.iter().zip(fixed_records.iter()).enumerate() {
+            assert!(ctrl.4 > 0, "negative control crate {idx} must populate Tables::by_place");
+            assert_eq!(fixed.4, 0, "CompilePar crate {idx} must skip Tables::by_place");
+            assert_eq!(ctrl.0, fixed.0, "crate {idx} exports record must be byte-identical");
+            assert_eq!(ctrl.1, fixed.1, "crate {idx} inner record must be byte-identical");
+            assert_eq!(ctrl.2, fixed.2, "crate {idx} names_record must be byte-identical");
+            assert_eq!(ctrl.3, fixed.3, "crate {idx} items_record must be byte-identical");
+        }
+        assert!(
+            fixed_peak < control_peak,
+            "CompilePar (solve_scratch + !track_by_place) must keep main frame peak strictly below pre-fix control ({fixed_peak} >= {control_peak})"
+        );
     }
 }

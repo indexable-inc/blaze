@@ -264,6 +264,10 @@ impl c_tasks_probe::ProbeCache for CacheAdapter<'_> {
 #[derive(Clone)]
 pub struct CScriptProbes {
     pub answerer: OwnArc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>>,
+    /// Optional cancellation-aware Linux hermetic probe handle backing [`Self::answerer_id_in_cx`]
+    /// so live runtime-closure scans respect caller cancellation and deadlines.
+    #[cfg(target_os = "linux")]
+    pub hermetic: Option<OwnArc<HermeticClangProbe, SharedAlloc<'static>>>,
     pub records: OwnArc<dyn CProbeStore, SharedAlloc<'static>>,
     /// Configured host SDK directory (`""` when no SDK is active), verified against child
     /// `SDKROOT` overrides before canonicalizing a probe (rule 21).
@@ -274,6 +278,130 @@ pub struct CScriptProbes {
     pub sdk_digest: [u8; 32],
     /// Host pinned clang archive SHA-256 (verified in `cc-probe` read revalidation).
     pub clang_sha256: [u8; 32],
+}
+
+impl CScriptProbes {
+    /// Computes the live answerer identity bounded by the caller's `cx` cancellation and deadline
+    /// rather than spawning a fresh root context (rule 18).
+    pub fn answerer_id_in_cx<'a>(
+        &self,
+        cx: &bstd::cx::Cx,
+        alloc: Alloc<'a>,
+    ) -> Result<ContentId, AString<'a>> {
+        if cx.check().is_err() {
+            return Err(own_str("c-probe answerer identity cancelled", alloc));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(hermetic) = &self.hermetic {
+            return hermetic.live_strategy_id(cx, alloc);
+        }
+        self.answerer.id(alloc)
+    }
+
+    /// Returns a view of this probe runner bound to the caller `cx`'s cancellation lineage and
+    /// deadline so C compiler probes executed by a build script stop immediately on cancellation
+    /// or an earlier caller deadline rather than draining an independent 30-second probe budget.
+    pub fn with_cx(&self, cx: &bstd::cx::Cx) -> Self {
+        let shared = *OwnArc::allocator(&self.answerer);
+        let bound = cx.bound();
+        #[cfg(target_os = "linux")]
+        let answerer: OwnArc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> = match &self.hermetic {
+            Some(hermetic) => OwnArc::new_in(BoundHermetic { inner: hermetic.share(), bound }, shared),
+            None => OwnArc::new_in(BoundAnswerer { inner: blaze_own::Share::share(&self.answerer), bound }, shared),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let answerer: OwnArc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
+            OwnArc::new_in(BoundAnswerer { inner: blaze_own::Share::share(&self.answerer), bound }, shared);
+        Self {
+            answerer,
+            #[cfg(target_os = "linux")]
+            hermetic: self.hermetic.as_ref().map(blaze_own::Share::share),
+            records: blaze_own::Share::share(&self.records),
+            sdk_dir: blaze_own::Share::share(&self.sdk_dir),
+            sdk_id: blaze_own::Share::share(&self.sdk_id),
+            sdk_digest: self.sdk_digest,
+            clang_sha256: self.clang_sha256,
+        }
+    }
+}
+
+struct BoundAnswerer {
+    inner: OwnArc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>>,
+    bound: bstd::cx::CxBound,
+}
+
+impl ProbeAnswerer for BoundAnswerer {
+    fn id<'a>(&self, alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
+        match self.bound.check() {
+            Ok(()) => self.inner.id(alloc),
+            Err(bstd::Stopped::Cancelled { .. }) => Err(own_str("c-probe answerer identity cancelled", alloc)),
+            Err(bstd::Stopped::Deadline { .. }) => Err(own_str("c-probe answerer identity deadline exhausted", alloc)),
+            Err(other) => Err(own_fmt(format_args!("c-probe answerer identity stopped: {other}"), alloc)),
+        }
+    }
+
+    fn answer<'a, 'b>(
+        &self,
+        probe: &c_tasks_probe::CanonicalProbe<'_, '_>,
+        input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+        alloc: Alloc<'a>,
+    ) -> Result<c_tasks_probe::ProbeAnswer<'a>, AString<'a>> {
+        match self.bound.check() {
+            Ok(()) => self.inner.answer(probe, input_bytes, alloc),
+            Err(bstd::Stopped::Cancelled { .. }) => Err(own_str("c-probe cancelled", alloc)),
+            Err(bstd::Stopped::Deadline { .. }) => Err(own_str("c-probe deadline exhausted", alloc)),
+            Err(other) => Err(own_fmt(format_args!("c-probe stopped: {other}"), alloc)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct BoundHermetic {
+    inner: OwnArc<HermeticClangProbe, SharedAlloc<'static>>,
+    bound: bstd::cx::CxBound,
+}
+
+#[cfg(target_os = "linux")]
+impl ProbeAnswerer for BoundHermetic {
+    fn id<'a>(&self, alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
+        let cx = self
+            .bound
+            .child_on(self.inner.elf_record_io(), self.inner.deadline, bstd::mem::TASK_FRAME)
+            .map_err(|stopped| match stopped {
+                bstd::Stopped::Cancelled { .. } => own_str("c-probe answerer identity cancelled", alloc),
+                bstd::Stopped::Deadline { .. } => own_str("c-probe answerer identity deadline exhausted", alloc),
+                other => own_fmt(format_args!("c-probe answerer identity stopped: {other}"), alloc),
+            })?;
+        self.inner.live_strategy_id(&cx, alloc)
+    }
+
+    fn answer<'a, 'b>(
+        &self,
+        probe: &CanonicalProbe<'_, '_>,
+        input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+        alloc: Alloc<'a>,
+    ) -> Result<ProbeAnswer<'a>, AString<'a>> {
+        self.inner.answer_with_bound(Some(&self.bound), probe, input_bytes, alloc)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SharedHermetic(OwnArc<HermeticClangProbe, SharedAlloc<'static>>);
+
+#[cfg(target_os = "linux")]
+impl ProbeAnswerer for SharedHermetic {
+    fn id<'a>(&self, alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
+        self.0.id(alloc)
+    }
+
+    fn answer<'a, 'b>(
+        &self,
+        probe: &CanonicalProbe<'_, '_>,
+        input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+        alloc: Alloc<'a>,
+    ) -> Result<ProbeAnswer<'a>, AString<'a>> {
+        self.0.answer(probe, input_bytes, alloc)
+    }
 }
 
 impl blaze_own::Share for CScriptProbes {}
@@ -294,6 +422,14 @@ impl CProbeSetting {
         match self {
             CProbeSetting::Ready(probes) => Some(probes),
             CProbeSetting::Unavailable(_) => None,
+        }
+    }
+
+    /// Returns a view of this probe setting bound to the caller `cx`'s cancellation and deadline.
+    pub fn with_cx(&self, cx: &bstd::cx::Cx) -> Self {
+        match self {
+            CProbeSetting::Ready(probes) => CProbeSetting::Ready(probes.with_cx(cx)),
+            CProbeSetting::Unavailable(why) => CProbeSetting::Unavailable(blaze_own::Share::share(why)),
         }
     }
 }
@@ -624,21 +760,12 @@ impl HermeticClangProbe {
     ///   execute that exact verified snapshot with zero TOCTOU.
     fn ensure_verified<'a>(
         &self,
+        bound: Option<&bstd::cx::CxBound>,
         clock: &bstd::clock::Clock,
         began: bstd::clock::Instant,
         alloc: Alloc<'a>,
     ) -> Result<VerifiedClang, AString<'a>> {
-        let remaining = || -> Option<Duration> {
-            let elapsed = clock.now().since(began).unwrap_or(Duration::ZERO);
-            self.deadline.checked_sub(elapsed).filter(|d| !d.is_zero())
-        };
-        let Some(rem) = remaining() else {
-            return Err(own_str("c-probe clang verification timed out before starting", alloc));
-        };
-        let verify_cx = self
-            .io
-            .cx(rem, bstd::mem::TASK_FRAME)
-            .map_err(|_| own_str("c-probe verify context stopped", alloc))?;
+        let (verify_cx, _rem) = self.make_cx(bound, clock, began, "before clang verification", alloc)?;
         let shared = self.shared;
         self.verify_flight
             .ask(&verify_cx, (), |vcx| {
@@ -761,9 +888,23 @@ pub fn open_command_c_probes_in<'a>(
             return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid c-probe shelf path", shared));
         };
         let shelf_dir_cap = blaze_v2.subdir(&shelf_sub);
-        let elf_record_dir = bstd::path::Path::new(bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR)
-            .ok()
-            .map(|p| blaze_v2.subdir(&p));
+        // Isolate `elf_record_dir` onto its own dedicated `Io` (`fs.home` -> `Io::beside`) so fast
+        // ELF inode-record lookups during concurrent `Stage::Scripts` revalidation never queue
+        // behind 30s `clang-23` probe waits or `VerifiedExec` streaming on `blaze_v2`'s poll lock.
+        let elf_rel_str = own_fmt(
+            format_args!(".blaze/v2/{}", bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR),
+            alloc,
+        );
+        let Ok(elf_rel) = bstd::path::Path::new(elf_rel_str.as_str()) else {
+            return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid c-probe elf inode-record path", shared));
+        };
+        let elf_record_dir = match fs.home(cx, home, &elf_rel) {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                let msg = own_fmt(format_args!("c-probe elf inode-record capability: {e}"), alloc);
+                return CProbeSetting::Unavailable(OwnArc::from_str_in(msg.as_str(), shared));
+            }
+        };
         let work_rel = own_fmt(format_args!("{}/c-probes", crate::native_setting::NATIVE_WORK_DIR), alloc);
         let work_root = Path::new(home).join(crate::native_setting::NATIVE_WORK_DIR).join("c-probes");
         let (hermetic, clang_sha256) = match HermeticClangProbe::open_from_shelf(
@@ -786,8 +927,18 @@ pub fn open_command_c_probes_in<'a>(
         let sdk_dir: OwnArc<str, SharedAlloc<'static>> = OwnArc::from_str_in(sdk_dir_str, shared);
         let sdk_id: OwnArc<str, SharedAlloc<'static>> = OwnArc::from_str_in(sdk_str, shared);
         let sdk_digest = facts::sdk_id_digest(sdk_str);
-        let answerer: OwnArc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> = OwnArc::new_in(hermetic, shared);
-        CProbeSetting::Ready(CScriptProbes { answerer, records, sdk_dir, sdk_id, sdk_digest, clang_sha256 })
+        let hermetic_arc = OwnArc::new_in(hermetic, shared);
+        let answerer: OwnArc<dyn ProbeAnswerer + Send + Sync, SharedAlloc<'static>> =
+            OwnArc::new_in(SharedHermetic(blaze_own::Share::share(&hermetic_arc)), shared);
+        CProbeSetting::Ready(CScriptProbes {
+            answerer,
+            hermetic: Some(hermetic_arc),
+            records,
+            sdk_dir,
+            sdk_id,
+            sdk_digest,
+            clang_sha256,
+        })
     }
 }
 
@@ -959,16 +1110,143 @@ impl HermeticClangProbe {
         }
     }
 
+    /// Dedicated `Io` for ELF inode-record lookups and live runtime-closure identity checks when
+    /// `elf_record_dir` is present, avoiding `self.io`'s probe-execution poll lock.
+    fn elf_record_io(&self) -> &bstd::io::Io {
+        self.elf_record_dir.as_ref().map_or(&self.io, bstd::fs::Dir::world)
+    }
+
     fn live_strategy_id<'a>(&self, cx: &bstd::cx::Cx, alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
-        let reader = self.shared_root_reader(cx, alloc)?;
+        // When `elf_record_dir` owns its own isolated `Io` (distinct from `self.io`), rebind the
+        // lookup context onto `elf_record_dir`'s `Io` so neither `wall_ns()` nor `RootReader::new()`
+        // contends on `self.io`'s probe poll lock or the command's main `Io`.
+        let rebound = if let Some(elf_dir) = &self.elf_record_dir
+            && !self.io.shares_world(elf_dir.world())
+        {
+            Some(
+                cx.bound()
+                    .child_on(elf_dir.world(), self.deadline, bstd::mem::TASK_FRAME)
+                    .map_err(|stopped| match stopped {
+                        bstd::Stopped::Cancelled { .. } => own_str("c-probe answerer identity cancelled", alloc),
+                        bstd::Stopped::Deadline { .. } => own_str("c-probe answerer identity deadline exhausted", alloc),
+                        other => own_fmt(format_args!("c-probe answerer identity stopped: {other}"), alloc),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let id_cx = rebound.as_ref().unwrap_or(cx);
+        let reader = self.shared_root_reader(id_cx, alloc)?;
         Self::strategy_id_for_clang_with(
             &reader,
             self.elf_record_dir.as_ref(),
-            cx,
+            id_cx,
             self.host.as_str(),
             self.clang_path.as_str(),
             alloc,
         )
+    }
+    fn make_cx<'a>(
+        &self,
+        bound: Option<&bstd::cx::CxBound>,
+        clock: &bstd::clock::Clock,
+        began: bstd::clock::Instant,
+        stage: &str,
+        alloc: Alloc<'a>,
+    ) -> Result<(bstd::cx::Cx, Duration), AString<'a>> {
+        let elapsed = clock.now().since(began).unwrap_or(Duration::ZERO);
+        let Some(probe_rem) = self.deadline.checked_sub(elapsed).filter(|d| !d.is_zero()) else {
+            return Err(own_fmt(format_args!("c-probe deadline exhausted {stage}"), alloc));
+        };
+        match bound {
+            Some(b) => {
+                let rem = b.remaining(probe_rem).map_err(|stopped| match stopped {
+                    bstd::Stopped::Cancelled { .. } => own_fmt(format_args!("c-probe cancelled {stage}"), alloc),
+                    bstd::Stopped::Deadline { .. } => own_fmt(format_args!("c-probe deadline exhausted {stage}"), alloc),
+                    other => own_fmt(format_args!("c-probe stopped {stage}: {other}"), alloc),
+                })?;
+                let cx = b.child_on(&self.io, rem, bstd::mem::TASK_FRAME).map_err(|stopped| match stopped {
+                    bstd::Stopped::Cancelled { .. } => own_fmt(format_args!("c-probe cancelled {stage}"), alloc),
+                    bstd::Stopped::Deadline { .. } => own_fmt(format_args!("c-probe deadline exhausted {stage}"), alloc),
+                    other => own_fmt(format_args!("c-probe stopped {stage}: {other}"), alloc),
+                })?;
+                Ok((cx, rem))
+            }
+            None => {
+                let cx = self
+                    .io
+                    .cx(probe_rem, bstd::mem::TASK_FRAME)
+                    .map_err(|_| own_fmt(format_args!("c-probe context stopped {stage}"), alloc))?;
+                Ok((cx, probe_rem))
+            }
+        }
+    }
+
+    /// Executes `probe` bounded by the caller's `cx` cancellation lineage and deadline (as well as
+    /// this probe's own cap) so cancelled callers stop immediately without spawning clang.
+    pub fn answer_in_cx<'a, 'b>(
+        &self,
+        cx: &bstd::cx::Cx,
+        probe: &CanonicalProbe<'_, '_>,
+        input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+        alloc: Alloc<'a>,
+    ) -> Result<ProbeAnswer<'a>, AString<'a>> {
+        let bound = cx.bound();
+        self.answer_with_bound(Some(&bound), probe, input_bytes, alloc)
+    }
+
+    fn answer_with_bound<'a, 'b>(
+        &self,
+        bound: Option<&bstd::cx::CxBound>,
+        probe: &CanonicalProbe<'_, '_>,
+        input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+        alloc: Alloc<'a>,
+    ) -> Result<ProbeAnswer<'a>, AString<'a>> {
+        if let Some(b) = bound {
+            b.check().map_err(|stopped| match stopped {
+                bstd::Stopped::Cancelled { .. } => own_str("c-probe cancelled before starting", alloc),
+                bstd::Stopped::Deadline { .. } => own_str("c-probe deadline exhausted before starting", alloc),
+                other => own_fmt(format_args!("c-probe stopped before starting: {other}"), alloc),
+            })?;
+        }
+        let clock = self
+            .io
+            .need_clock()
+            .map_err(|m| own_fmt(format_args!("c-probe clock: {}", m.capability), alloc))?;
+        let probe_began = clock.now();
+        let (init_cx, _) = self.make_cx(bound, &clock, probe_began, "before work dir setup", alloc)?;
+        let work_root = self.ensure_work_dir(&init_cx, alloc)?;
+        let verified = self.ensure_verified(bound, &clock, probe_began, alloc)?;
+
+        let (stage_cx, _) = self.make_cx(bound, &clock, probe_began, "before staging", alloc)?;
+        let (dir_name, task_rel, task_dir) = make_unique_task_dir(&work_root, &clock, &stage_cx, alloc)?;
+        let task_real = own_fmt(format_args!("{}/{}", self.work_root.as_str(), dir_name.as_str()), alloc);
+        let guard = TaskDirGuard { io: &self.io, work_root: &work_root, task_rel, cleaned: false };
+
+        let run_res = self.run_in_task_dir(
+            bound,
+            probe,
+            input_bytes,
+            &verified,
+            &clock,
+            probe_began,
+            &stage_cx,
+            &task_dir,
+            task_real.as_str(),
+            alloc,
+        );
+        // Cleanup runs on a short uncancelled context so already-created temporary task folders
+        // are always removed even when the caller cancelled mid-probe.
+        let cleanup_elapsed = clock.now().since(probe_began).unwrap_or(Duration::ZERO);
+        let cleanup_rem = self.deadline.checked_sub(cleanup_elapsed).filter(|d| !d.is_zero());
+        let cleanup_res = match cleanup_rem {
+            Some(rem) => match self.io.cx(rem, bstd::mem::TASK_FRAME) {
+                Ok(cleanup_cx) => guard.cleanup(&cleanup_cx, alloc),
+                Err(_) => Err(own_str("c-probe cleanup context stopped", alloc)),
+            },
+            None => Err(own_str("c-probe deadline exhausted before cleanup", alloc)),
+        };
+        finish_with_cleanup(run_res, cleanup_res, alloc)
     }
 }
 
@@ -978,7 +1256,7 @@ impl ProbeAnswerer for HermeticClangProbe {
         // Recompute the live runtime-closure identity on every lookup so a mid-command
         // `/run/current-system` switch invalidates cache hits as well as misses.
         let cx = self
-            .io
+            .elf_record_io()
             .cx(self.deadline, bstd::mem::TASK_FRAME)
             .map_err(|_| own_str("c-probe strategy id context stopped", alloc))?;
         self.live_strategy_id(&cx, alloc)
@@ -990,55 +1268,7 @@ impl ProbeAnswerer for HermeticClangProbe {
         input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
         alloc: Alloc<'a>,
     ) -> Result<ProbeAnswer<'a>, AString<'a>> {
-        let clock = self
-            .io
-            .need_clock()
-            .map_err(|m| own_fmt(format_args!("c-probe clock: {}", m.capability), alloc))?;
-        let probe_began = clock.now();
-        let remaining = || -> Option<Duration> {
-            let elapsed = clock.now().since(probe_began).unwrap_or(Duration::ZERO);
-            self.deadline.checked_sub(elapsed).filter(|d| !d.is_zero())
-        };
-        let Some(init_rem) = remaining() else {
-            return Err(own_str("c-probe deadline exhausted before work dir setup", alloc));
-        };
-        let init_cx = self
-            .io
-            .cx(init_rem, bstd::mem::TASK_FRAME)
-            .map_err(|_| own_str("c-probe work dir context stopped", alloc))?;
-        let work_root = self.ensure_work_dir(&init_cx, alloc)?;
-        let verified = self.ensure_verified(&clock, probe_began, alloc)?;
-
-        let Some(stage_rem) = remaining() else {
-            return Err(own_str("c-probe deadline exhausted before staging", alloc));
-        };
-        let stage_cx = self
-            .io
-            .cx(stage_rem, bstd::mem::TASK_FRAME)
-            .map_err(|_| own_str("c-probe stage context stopped", alloc))?;
-        let (dir_name, task_rel, task_dir) = make_unique_task_dir(&work_root, &clock, &stage_cx, alloc)?;
-        let task_real = own_fmt(format_args!("{}/{}", self.work_root.as_str(), dir_name.as_str()), alloc);
-        let guard = TaskDirGuard { io: &self.io, work_root: &work_root, task_rel, cleaned: false };
-
-        let run_res = self.run_in_task_dir(
-            probe,
-            input_bytes,
-            &verified,
-            &clock,
-            &remaining,
-            &stage_cx,
-            &task_dir,
-            task_real.as_str(),
-            alloc,
-        );
-        let cleanup_res = match remaining() {
-            Some(cleanup_rem) => match self.io.cx(cleanup_rem, bstd::mem::TASK_FRAME) {
-                Ok(cleanup_cx) => guard.cleanup(&cleanup_cx, alloc),
-                Err(_) => Err(own_str("c-probe cleanup context stopped", alloc)),
-            },
-            None => Err(own_str("c-probe deadline exhausted before cleanup", alloc)),
-        };
-        finish_with_cleanup(run_res, cleanup_res, alloc)
+        self.answer_with_bound(None, probe, input_bytes, alloc)
     }
 }
 
@@ -1067,11 +1297,12 @@ impl HermeticClangProbe {
     #[expect(clippy::too_many_arguments, reason = "internal helper factoring result-bearing cleanup around probe execution")]
     fn run_in_task_dir<'a, 'b>(
         &self,
+        bound: Option<&bstd::cx::CxBound>,
         probe: &CanonicalProbe<'_, '_>,
         input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
         verified: &VerifiedClang,
         clock: &bstd::clock::Clock,
-        remaining: &dyn Fn() -> Option<Duration>,
+        probe_began: bstd::clock::Instant,
         stage_cx: &bstd::cx::Cx,
         task_dir: &bstd::fs::Dir<bstd::fs::ReadWrite>,
         task_real: &str,
@@ -1182,13 +1413,7 @@ impl HermeticClangProbe {
             .need_clock()
             .map_err(|m| own_fmt(format_args!("c-probe clock: {}", m.capability), alloc))?;
         let hermetic = Hermetic::new(HermeticCapOpts { spawner, clock: driver_clock });
-        let Some(run_rem) = remaining() else {
-            return Err(own_str("c-probe deadline exhausted during clang verification", alloc));
-        };
-        let cx = self
-            .io
-            .cx(run_rem, bstd::mem::TASK_FRAME)
-            .map_err(|_| own_str("c-probe context stopped", alloc))?;
+        let (cx, run_rem) = self.make_cx(bound, clock, probe_began, "before clang execution", alloc)?;
 
         let exec_path = self.clang_path.as_str();
         let spec = HermeticSpec::new(HermeticOpts {
@@ -1229,13 +1454,7 @@ impl HermeticClangProbe {
             _ => own_fmt(format_args!("c-probe hermetic run failed: {:?} ({:?})", e.fault, e.rule), alloc),
         })?;
 
-        let Some(post_rem) = remaining() else {
-            return Err(own_str("c-probe deadline exhausted before post-exec runtime closure revalidation", alloc));
-        };
-        let post_cx = self
-            .io
-            .cx(post_rem, bstd::mem::TASK_FRAME)
-            .map_err(|_| own_str("c-probe post-exec context stopped", alloc))?;
+        let (post_cx, _) = self.make_cx(bound, clock, probe_began, "before post-exec runtime closure revalidation", alloc)?;
         let post_id = self.live_strategy_id(&post_cx, alloc)?;
         if post_id != probe.answerer_id {
             return Err(own_str("host runtime closure changed during probe execution (rule 21)", alloc));
@@ -1393,7 +1612,6 @@ fn replace_pairs_escape_dollar<'a>(text: &str, pairs: &[(&str, &str)], alloc: Al
     out
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn own_str<'a>(s: &str, alloc: Alloc<'a>) -> AString<'a> {
     OwnString::from_str_in(s, alloc)
 }
@@ -1715,6 +1933,8 @@ mod tests {
         assert!(store_err.as_str().contains("already held"), "unexpected store error: {store_err}");
         let failing_probes = super::CScriptProbes {
             answerer: blaze_own::Arc::new_in(StubAnswerer, blaze_own::testing::heap().shared()),
+            #[cfg(target_os = "linux")]
+            hermetic: None,
             records: blaze_own::Arc::new_in(FailingCProbeStore, blaze_own::testing::heap().shared()),
             sdk_dir: blaze_own::Arc::from_str_in("", blaze_own::testing::heap().shared()),
             sdk_id: blaze_own::Arc::from_str_in("macos-sdk-15.2", blaze_own::testing::heap().shared()),
@@ -2053,7 +2273,7 @@ mod tests {
             });
             entered_rx.recv().expect("holder entered flight compute");
             let began = clock.now();
-            let Err(err) = dummy.ensure_verified(&clock, began, alloc) else {
+            let Err(err) = dummy.ensure_verified(None, &clock, began, alloc) else {
                 panic!("must time out waiting on single-flight verification");
             };
             assert!(err.as_str().contains("timed out"), "unexpected error: {err}");
@@ -3210,6 +3430,8 @@ mod tests {
         let shared = blaze_own::testing::heap().shared();
         let probes = super::CScriptProbes {
             answerer: super::OwnArc::new_in(FailingAnswerer, shared),
+            #[cfg(target_os = "linux")]
+            hermetic: None,
             records: super::OwnArc::new_in(EmptyStore, shared),
             sdk_dir: super::OwnArc::from_str_in("", shared),
             sdk_id: super::OwnArc::from_str_in("", shared),
@@ -3897,5 +4119,463 @@ mod tests {
         assert!(e_rc.contains("racy-clean oracle"), "unexpected: {e_rc}");
         let e_st = run_validation(InodeRecordPlant::SkipStampCheck).expect_err("must catch SkipStampCheck");
         assert!(e_st.contains("wrong-stamp oracle"), "unexpected: {e_st}");
+    }
+
+    #[test]
+    fn c_probe_propagates_caller_cancellation_and_deadline_without_spawning_clang() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use blaze_build_script::c_tasks_probe::{
+            self, CanonicalProbe, ProbeAnswer, ProbeAnswerer,
+        };
+        use blaze_ids::ContentId;
+        use blaze_own::{AString, Alloc, Arc as OwnArc, Share, SharedAlloc};
+
+        struct CountingAnswerer {
+            id_calls: OwnArc<AtomicUsize, SharedAlloc<'static>>,
+            answer_calls: OwnArc<AtomicUsize, SharedAlloc<'static>>,
+        }
+        impl ProbeAnswerer for CountingAnswerer {
+            fn id<'a>(&self, _alloc: Alloc<'a>) -> Result<ContentId, AString<'a>> {
+                self.id_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ContentId([0xaa; 32]))
+            }
+            fn answer<'a, 'b>(
+                &self,
+                _probe: &CanonicalProbe<'_, '_>,
+                _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+                alloc: Alloc<'a>,
+            ) -> Result<ProbeAnswer<'a>, AString<'a>> {
+                self.answer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ProbeAnswer {
+                    code: 0,
+                    stdout: AString::from_str_in("ok", alloc),
+                    stderr: AString::from_str_in("", alloc),
+                })
+            }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let alloc = heap.alloc();
+        let clang_pin = [0x11u8; 32];
+        let spawn = c_tasks_probe::Spawn {
+            program: "cc",
+            args: &["-E", "-"],
+            env: &[],
+            out_dir: "/out",
+            sdk: "",
+            mount: "/out",
+            sdk_id: "",
+            stdin: b"",
+        };
+        let probe = c_tasks_probe::canonicalize(
+            ContentId([0xaa; 32]),
+            &clang_pin,
+            &spawn,
+            |_| None,
+            alloc,
+        )
+        .expect("canonicalize probe");
+
+        let id_calls = OwnArc::new_in(AtomicUsize::new(0), shared);
+        let answer_calls = OwnArc::new_in(AtomicUsize::new(0), shared);
+        let base_probes = super::CScriptProbes {
+            answerer: OwnArc::new_in(
+                CountingAnswerer {
+                    id_calls: id_calls.share(),
+                    answer_calls: answer_calls.share(),
+                },
+                shared,
+            ),
+            #[cfg(target_os = "linux")]
+            hermetic: None,
+            records: OwnArc::new_in(super::MemCProbeStore::default(), shared),
+            sdk_dir: OwnArc::from_str_in("", shared),
+            sdk_id: OwnArc::from_str_in("", shared),
+            sdk_digest: [0; 32],
+            clang_sha256: clang_pin,
+        };
+        let setting = super::CProbeSetting::Ready(base_probes);
+
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(79, bstd::io::Limits::USUAL));
+        let cx = io.cx(super::Duration::from_secs(10), bstd::mem::TASK_FRAME).expect("sim cx");
+
+        // 1. Pre-cancelled caller Cx bound through `CProbeSetting::with_cx` rejects immediately
+        //    with zero calls to `answerer.id` or `answerer.answer`.
+        let mut saw_cancelled_answer = false;
+        let mut saw_cancelled_id = false;
+        let _ = cx.scope_with(|scope| {
+            scope.cancel();
+            let bound_setting = setting.with_cx(scope.cx());
+            let ready = bound_setting.ready().expect("ready setting");
+            let id_err = ready.answerer.id(alloc).expect_err("cancelled id must fail");
+            saw_cancelled_id = id_err.as_str().contains("cancelled");
+            let ans_err = ready
+                .answerer
+                .answer(&probe, &mut |_| None, alloc)
+                .expect_err("cancelled answer must fail");
+            saw_cancelled_answer = ans_err.as_str().contains("cancelled");
+        });
+        assert!(saw_cancelled_id, "cancelled bound id must report cancellation");
+        assert!(saw_cancelled_answer, "cancelled bound answer must report cancellation");
+        assert_eq!(id_calls.load(Ordering::SeqCst), 0, "cancelled bound id must not invoke underlying answerer");
+        assert_eq!(answer_calls.load(Ordering::SeqCst), 0, "cancelled bound answer must not invoke underlying answerer");
+
+        // 2. Expired caller deadline rejects immediately without invoking the answerer.
+        let clock = io.need_clock().expect("sim clock");
+        let short_cx = io.cx(super::Duration::from_millis(5), bstd::mem::TASK_FRAME).expect("short cx");
+        let _ = clock.sleep(&cx, super::Duration::from_millis(20));
+        let expired_setting = setting.with_cx(&short_cx);
+        let expired_ready = expired_setting.ready().expect("ready expired");
+        let exp_err = expired_ready
+            .answerer
+            .answer(&probe, &mut |_| None, alloc)
+            .expect_err("expired deadline must fail");
+        assert!(exp_err.as_str().contains("deadline"), "unexpected expired error: {exp_err}");
+        assert_eq!(answer_calls.load(Ordering::SeqCst), 0, "expired bound answer must not invoke underlying answerer");
+
+        // 3. On Linux, real `HermeticClangProbe::answer_in_cx` AND `CScriptProbes::with_cx`
+        //    (`BoundHermetic`) under a pre-cancelled caller Cx return `cancelled` immediately
+        //    BEFORE creating any work dir or spawning clang.
+        #[cfg(target_os = "linux")]
+        {
+            let sim_fs = io.need_fs().expect("sim fs");
+            let sim_root = sim_fs.root();
+            let shelf_rel = bstd::path::Path::new("shelf").expect("rel");
+            let work_rel = bstd::path::Path::new("work").expect("rel");
+            let shelf_cap = sim_root
+                .make_dir(&cx, &shelf_rel, bstd::fs::Durable::No)
+                .expect("mkdir shelf");
+            let work_base = sim_root
+                .make_dir(&cx, &work_rel, bstd::fs::Durable::No)
+                .expect("mkdir work");
+            let hermetic = super::HermeticClangProbe::from_shelf_dir(
+                blaze_own::Share::share(&io),
+                shelf_cap,
+                work_base.clone(),
+                None,
+                "tasks",
+                Path::new("/shelf"),
+                "x86_64-unknown-linux-gnu",
+                None,
+                Path::new("/work/tasks").to_path_buf(),
+                alloc,
+            )
+            .expect("construct HermeticClangProbe");
+            let hermetic_arc = OwnArc::new_in(hermetic, shared);
+            let hermetic_probes = super::CScriptProbes {
+                answerer: OwnArc::new_in(super::SharedHermetic(blaze_own::Share::share(&hermetic_arc)), shared),
+                hermetic: Some(blaze_own::Share::share(&hermetic_arc)),
+                records: OwnArc::new_in(super::MemCProbeStore::default(), shared),
+                sdk_dir: OwnArc::from_str_in("", shared),
+                sdk_id: OwnArc::from_str_in("", shared),
+                sdk_digest: [0; 32],
+                clang_sha256: clang_pin,
+            };
+            let mut hermetic_cancelled = false;
+            let mut bound_hermetic_cancelled = false;
+            let _ = cx.scope_with(|scope| {
+                scope.cancel();
+                let err = hermetic_arc
+                    .answer_in_cx(scope.cx(), &probe, &mut |_| None, alloc)
+                    .expect_err("cancelled HermeticClangProbe::answer_in_cx must fail immediately");
+                hermetic_cancelled = err.as_str().contains("cancelled");
+
+                let bound_hp = hermetic_probes.with_cx(scope.cx());
+                let err2 = bound_hp
+                    .answerer
+                    .answer(&probe, &mut |_| None, alloc)
+                    .expect_err("cancelled BoundHermetic::answer must fail immediately");
+                bound_hermetic_cancelled = err2.as_str().contains("cancelled");
+            });
+            assert!(hermetic_cancelled, "HermeticClangProbe::answer_in_cx must report cancellation");
+            assert!(bound_hermetic_cancelled, "BoundHermetic::answer must report cancellation");
+            let work_entries = work_base.own_entries(&cx).expect("list work dir").len();
+            assert_eq!(work_entries, 0, "cancelled probe must not create any task directory or spawn clang");
+        }
+    }
+
+    /// Positive + negative proof (Rules 3, 19, 23, 43) that `open_command_c_probes` isolates
+    /// `elf_record_dir` onto its own dedicated `Io` (distinct from `blaze_v2` /
+    /// `HermeticClangProbe.io`):
+    /// 1. Native `open_command_c_probes` creates `elf_record_dir` on an independent driver world
+    ///    (`!hermetic.io.shares_world(...)`) writing directly under
+    ///    `.blaze/v2/build-script/records/elf-inodes-v1/`.
+    /// 2. Deterministic simulation contention proof (zero real threads, zero wall-clock sleeps)
+    ///    with a planted pre-fix control (`ElfIoPlant::SharedWithProbeIo`): while `probe_io` has
+    ///    reads held (`Sim::hold_reads`), `DirInodeRecordIo` on the isolated `elf_record_dir`
+    ///    world completes cleanly under both an isolated `Cx` and a `probe_io`-hosted `Cx`,
+    ///    whereas the planted pre-fix shared-`Io` case deterministically stops at its virtual
+    ///    deadline with typed `Fault::HostStopped { call: "read elf inode record", why:
+    ///    Stopped::Deadline { .. } }` (never collapsing to opaque `Fault::Host { code: 110 }`).
+    ///    Pre-cancelled callers also surface typed `Fault::HostStopped { why: Stopped::Cancelled }`.
+    /// 3. If `.blaze/v2/build-script/records/elf-inodes-v1` is a regular file,
+    ///    `open_command_c_probes` refuses loudly with `CProbeSetting::Unavailable` rather than
+    ///    silently downgrading.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_command_c_probes_isolates_elf_record_io_and_reports_typed_deadline_stop() {
+        use bstd::procs::hermetic::{DirInodeRecordIo, ELF_INODE_RECORD_SUBDIR, Fault, InodeRecordIo, RecordRead};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ElfIoPlant {
+            /// Post-fix: `elf_record_dir` sits on its own dedicated `Io`.
+            Isolated,
+            /// Planted pre-fix bug: `elf_record_dir` shares `probe_io` (`blaze_v2.subdir(...)`).
+            SharedWithProbeIo,
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let base = std::env::temp_dir().join(format!(
+            "blaze-cprobe-elf-iso-{}-{}",
+            std::process::id(),
+            super::PROBE_SEQ.fetch_add(1, super::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp home");
+
+        let (tmp_io, _tmp_dir) = crate::record::native_world(&std::env::temp_dir()).expect("tmp world");
+        let tmp_fs = tmp_io.fs().expect("tmp fs");
+        let tmp_cx = tmp_io.cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("tmp cx");
+
+        let setting = open_command_c_probes(
+            &tmp_cx,
+            &tmp_fs,
+            &base.to_string_lossy(),
+            "x86_64-unknown-linux-gnu",
+            None,
+            alloc,
+        );
+        let CProbeSetting::Ready(probes) = setting else {
+            panic!("expected Ready CProbeSetting for x86_64-unknown-linux-gnu");
+        };
+        let hermetic = probes.hermetic.as_ref().expect("Linux Ready setting must hold HermeticClangProbe");
+        let elf_dir = hermetic
+            .elf_record_dir
+            .as_ref()
+            .expect("open_command_c_probes must provide dedicated elf_record_dir");
+
+        // 1. Structural isolation: `elf_record_dir` must NOT share `hermetic.io`'s world/poll lock.
+        assert!(
+            !hermetic.io.shares_world(elf_dir.world()),
+            "elf_record_dir must use its own dedicated Io, not blaze_v2's probe Io"
+        );
+        assert!(
+            !hermetic.shelf_dir_cap.world().shares_world(elf_dir.world()),
+            "elf_record_dir must not share shelf_dir_cap's Io"
+        );
+        assert!(
+            !hermetic.work_base_dir.world().shares_world(elf_dir.world()),
+            "elf_record_dir must not share work_base_dir's Io"
+        );
+        assert!(
+            hermetic.elf_record_io().shares_world(elf_dir.world()),
+            "HermeticClangProbe::elf_record_io must select elf_record_dir's dedicated Io"
+        );
+
+        // Publish and read back through the isolated `elf_record_dir` and verify path parity.
+        let sample_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let payload = b"isolated-elf-inode-record-payload";
+        let pub_cx = elf_dir
+            .world()
+            .cx(super::Duration::from_secs(5), bstd::mem::TASK_FRAME)
+            .expect("elf pub cx");
+        DirInodeRecordIo::new(elf_dir, &pub_cx)
+            .publish_atomic(sample_key, payload)
+            .expect("publish via isolated elf_record_dir");
+        let on_disk = base
+            .join(".blaze/v2")
+            .join(ELF_INODE_RECORD_SUBDIR)
+            .join(sample_key);
+        assert!(on_disk.is_file(), "expected record at {}", on_disk.display());
+        match DirInodeRecordIo::new(elf_dir, &pub_cx)
+            .read_bounded(sample_key, 4096)
+            .expect("read back via isolated elf_record_dir")
+        {
+            RecordRead::Bytes(bytes) => assert_eq!(bytes.as_slice(), payload),
+            other => panic!("expected RecordRead::Bytes, got absent={}", matches!(other, RecordRead::Absent)),
+        }
+
+        // 2. Deterministic simulation contention proof with planted pre-fix control (zero real
+        //    threads, zero wall-clock sleeps): `probe_io` models a contended 30s probe driver
+        //    (`max_latency = 30s` + held syncs/lists), while `isolated_elf_io` remains fast and
+        //    independent.
+        let run_sim = |seed: u64, elf_latency_us: u64, plant: ElfIoPlant| -> Result<(), std::string::String> {
+            let mut probe_world = bstd::io::SimWorld::new(seed, bstd::io::Limits::USUAL);
+            probe_world.faults = blaze_core::sim::Faults {
+                max_latency: super::Duration::from_secs(30),
+                ..blaze_core::sim::Faults::default()
+            };
+            let probe_io = bstd::io::Io::simulated(probe_world);
+
+            let mut elf_world = bstd::io::SimWorld::new(seed ^ 0x51a7_cafe, bstd::io::Limits::USUAL);
+            elf_world.faults = blaze_core::sim::Faults {
+                max_latency: super::Duration::from_micros(elf_latency_us),
+                ..blaze_core::sim::Faults::default()
+            };
+            let isolated_elf_io = bstd::io::Io::simulated(elf_world);
+
+            // Virtual-clock setup (300 virtual seconds = 0ms real time) seeds both worlds cleanly.
+            let probe_setup_cx = probe_io
+                .cx(super::Duration::from_secs(300), bstd::mem::TASK_FRAME)
+                .map_err(|e| std::format!("probe setup cx: {e}"))?;
+            let elf_setup_cx = isolated_elf_io
+                .cx(super::Duration::from_secs(300), bstd::mem::TASK_FRAME)
+                .map_err(|e| std::format!("elf setup cx: {e}"))?;
+
+            let probe_root = probe_io.need_fs().map_err(|e| std::format!("probe fs: {e}"))?.root();
+            let isolated_root = isolated_elf_io.need_fs().map_err(|e| std::format!("elf fs: {e}"))?.root();
+            let shelf_rel = bstd::path::Path::new("shelf").map_err(|_| "shelf rel")?;
+            let work_rel = bstd::path::Path::new("work").map_err(|_| "work rel")?;
+            let elf_sub = bstd::path::Path::new(ELF_INODE_RECORD_SUBDIR).map_err(|_| "elf sub")?;
+            let shelf_cap = probe_root
+                .make_dir(&probe_setup_cx, &shelf_rel, bstd::fs::Durable::No)
+                .map_err(|e| std::format!("mkdir shelf: {e}"))?;
+            let work_base = probe_root
+                .make_dir(&probe_setup_cx, &work_rel, bstd::fs::Durable::No)
+                .map_err(|e| std::format!("mkdir work: {e}"))?;
+
+            let shared_elf_dir = probe_root.subdir(&elf_sub);
+            let isolated_elf_dir = isolated_root.subdir(&elf_sub);
+            DirInodeRecordIo::new(&shared_elf_dir, &probe_setup_cx)
+                .publish_atomic(sample_key, payload)
+                .map_err(|e| std::format!("seed shared elf record: {e:?}"))?;
+            DirInodeRecordIo::new(&isolated_elf_dir, &elf_setup_cx)
+                .publish_atomic(sample_key, payload)
+                .map_err(|e| std::format!("seed isolated elf record: {e:?}"))?;
+
+            let chosen_elf_dir = match plant {
+                ElfIoPlant::Isolated => isolated_elf_dir,
+                ElfIoPlant::SharedWithProbeIo => shared_elf_dir,
+            };
+            let sim_hermetic = super::HermeticClangProbe::from_shelf_dir(
+                blaze_own::Share::share(&probe_io),
+                shelf_cap,
+                work_base,
+                Some(chosen_elf_dir),
+                "tasks",
+                Path::new("/shelf"),
+                "x86_64-unknown-linux-gnu",
+                None,
+                Path::new("/work/tasks").to_path_buf(),
+                alloc,
+            )
+            .map_err(|e| std::format!("from_shelf_dir: {e}"))?;
+            let sim_elf_dir = sim_hermetic.elf_record_dir.as_ref().ok_or("missing elf_record_dir")?;
+
+            // Also deterministically hold syncs and directory listings on `probe_io` so cold-miss
+            // publish/prune paths are proven isolated too.
+            let held_dir = blaze_core::FileName::new(ELF_INODE_RECORD_SUBDIR).ok_or("held dir name")?;
+            let held_dir2 = blaze_core::FileName::new(ELF_INODE_RECORD_SUBDIR).ok_or("held dir name 2")?;
+            probe_io
+                .with_sim(|sim| {
+                    sim.hold_syncs(held_dir);
+                    sim.hold_lists(held_dir2);
+                })
+                .ok_or("expected sim probe_io")?;
+
+            // Lookup through `sim_hermetic.elf_record_io()` AND through a `probe_io`-hosted caller
+            // `Cx` (matching both `BoundHermetic::id` and `run_in_task_dir` pre/post-exec calls).
+            let elf_cx = sim_hermetic
+                .elf_record_io()
+                .cx(super::Duration::from_millis(5), bstd::mem::TASK_FRAME)
+                .map_err(|e| std::format!("elf cx: {e}"))?;
+            let probe_caller_cx = probe_io
+                .cx(super::Duration::from_millis(5), bstd::mem::TASK_FRAME)
+                .map_err(|e| std::format!("probe caller cx: {e}"))?;
+
+            for (label, cx) in [("elf_record_io", &elf_cx), ("probe_caller_cx", &probe_caller_cx)] {
+                match DirInodeRecordIo::new(sim_elf_dir, cx).read_bounded(sample_key, 4096) {
+                    Ok(RecordRead::Bytes(bytes)) if bytes.as_slice() == payload => {}
+                    Ok(_) => return Err(std::format!("seed {seed} ({label}): unexpected record payload")),
+                    Err(fault) => {
+                        return Err(std::format!("seed {seed} ({label}): contended read fault: {fault:?}"));
+                    }
+                }
+            }
+
+            // Cold-miss publish + prune must also bypass contended `probe_io`.
+            let sample_key2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+            DirInodeRecordIo::new(sim_elf_dir, &elf_cx)
+                .publish_atomic(sample_key2, payload)
+                .map_err(|fault| std::format!("seed {seed}: contended publish fault: {fault:?}"))?;
+            DirInodeRecordIo::new(sim_elf_dir, &elf_cx)
+                .prune_to_cap(16, sample_key2)
+                .map_err(|fault| std::format!("seed {seed}: contended prune fault: {fault:?}"))?;
+
+            // Pre-cancelled caller must surface typed `Fault::HostStopped(Cancelled)`, never errno 110.
+            let mut cancel_fault: Option<Fault> = None;
+            let _ = elf_cx.scope_with(|scope| {
+                scope.cancel();
+                cancel_fault = DirInodeRecordIo::new(sim_elf_dir, scope.cx())
+                    .read_bounded(sample_key, 4096)
+                    .err();
+            });
+            match cancel_fault {
+                Some(Fault::HostStopped {
+                    call: "elf inode record context",
+                    why: bstd::Stopped::Cancelled { .. },
+                }) => {}
+                other => {
+                    return Err(std::format!(
+                        "seed {seed}: expected HostStopped(Cancelled), got {other:?}"
+                    ));
+                }
+            }
+            Ok(())
+        };
+
+        for (seed, elf_latency_us) in [(1u64, 0u64), (7, 50), (42, 100), (99, 250)] {
+            run_sim(seed, elf_latency_us, ElfIoPlant::Isolated)
+                .unwrap_or_else(|e| panic!("isolated elf_record_dir must succeed under contended probe_io: {e}"));
+
+            let planted_err = run_sim(seed, elf_latency_us, ElfIoPlant::SharedWithProbeIo)
+                .expect_err("planted SharedWithProbeIo control must fail under contended probe_io");
+            assert!(
+                planted_err.contains("HostStopped")
+                    && planted_err.contains("open elf inode record")
+                    && planted_err.contains("Deadline"),
+                "planted SharedWithProbeIo must surface typed HostStopped(Deadline) on open elf inode record, got: {planted_err}"
+            );
+            assert!(
+                !planted_err.contains("code: 110"),
+                "planted timeout must not collapse to opaque errno 110: {planted_err}"
+            );
+        }
+
+        // 3. Negative refusal test (Rule 3): a regular file at the ELF inode-record path must make
+        //    `open_command_c_probes` return `Unavailable` loudly instead of silently dropping it.
+        let bad_home = std::env::temp_dir().join(format!(
+            "blaze-cprobe-elf-bad-{}-{}",
+            std::process::id(),
+            super::PROBE_SEQ.fetch_add(1, super::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&bad_home);
+        let bad_elf_path = bad_home.join(".blaze/v2").join(ELF_INODE_RECORD_SUBDIR);
+        std::fs::create_dir_all(bad_elf_path.parent().expect("parent")).expect("create parent");
+        std::fs::write(&bad_elf_path, b"not-a-dir").expect("write blocking file");
+        let refused = open_command_c_probes(
+            &tmp_cx,
+            &tmp_fs,
+            &bad_home.to_string_lossy(),
+            "x86_64-unknown-linux-gnu",
+            None,
+            alloc,
+        );
+        match refused {
+            CProbeSetting::Unavailable(why) => {
+                assert!(
+                    why.as_ref().contains("elf inode-record"),
+                    "refusal must name elf inode-record capability: {why}"
+                );
+            }
+            CProbeSetting::Ready(_) => {
+                panic!("regular file at elf-inodes-v1 must not silently downgrade to Ready");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&bad_home);
     }
 }

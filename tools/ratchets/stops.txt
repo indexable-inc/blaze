@@ -31,7 +31,7 @@ blaze-cbor	27
 blaze-cc	8
 blaze-cert	108
 blaze-check	196
-blaze-cli	1308
+blaze-cli	1307
 blaze-cli-spec	117
 blaze-code	94
 blaze-columns	193
@@ -50,11 +50,11 @@ blaze-drive	157
 blaze-dust	1
 blaze-ed25519	58
 blaze-emit	445
-blaze-engine	203
+blaze-engine	199
 blaze-expand	471
-blaze-export	381
+blaze-export	378
 blaze-fetch	170
-blaze-file-items	289
+blaze-file-items	287
 blaze-flow	475
 blaze-flow-lower	228
 blaze-fmt	352
@@ -116,7 +116,7 @@ blaze-rng	3
 blaze-roots	24
 blaze-run	273
 blaze-rungs	2
-blaze-scope	1669
+blaze-scope	1666
 blaze-screen	30
 blaze-script	91
 blaze-semver	9

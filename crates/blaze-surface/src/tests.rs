@@ -61,17 +61,20 @@ mod tool_attrs {
         assert!(TOOLS.windows(2).all(|w| w[0] < w[1]), "TOOLS sorted, no name twice");
         assert!(TOOLS.contains(&BLAZE), "blaze is a registered tool");
         assert!(KNOWN.windows(2).all(|w| w[0].name < w[1].name), "KNOWN sorted, no name twice");
-        // `args` (rule 83), `capability` (sans-IO firewall), `cost` (complexity contracts) and the
-        // linearity marks (`linear`, `consumes`, `holds`, `must_handle`: linear.md) are checked by a stage.
+        // `args` (rule 83), `capability` and `handle` (two-tier sans-IO firewall), `cost` (complexity
+        // contracts), the linearity marks (`linear`, `consumes`, `holds`, `must_handle`: linear.md),
+        // and `max_state_bytes` / `syscalls` (machine state budget & syscall effects) are checked by a stage.
         assert!(
             KNOWN.iter().all(|k| {
                 k.state == State::Unchecked
                     || (k.name == "args" && k.state == State::Checked(crate::tool_attrs::Stage::Syntax))
-                    || (matches!(k.name, "capability" | "linear" | "consumes" | "holds" | "must_handle")
+                    || (matches!(k.name, "capability" | "handle" | "linear" | "consumes" | "holds" | "must_handle")
                         && k.state == State::Checked(crate::tool_attrs::Stage::Ownership))
                     || (k.name == "cost" && k.state == State::Checked(crate::tool_attrs::Stage::Proofs))
+                    || (k.name == "max_state_bytes" && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
+                    || (k.name == "syscalls" && k.state == State::Checked(crate::tool_attrs::Stage::Effects))
             }),
-            "no stage checks a blaze attribute in this build yet but `args`, `capability`, `cost` and the linearity marks"
+            "no stage checks a blaze attribute in this build yet but `args`, `capability`, `handle`, `cost`, the linearity marks, `max_state_bytes` and `syscalls`"
         );
     }
 

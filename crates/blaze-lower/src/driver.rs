@@ -683,7 +683,7 @@ fn atom_of(cfg: &mut dyn Cfg, name: &str, value: Option<&str>) -> Result<bool, C
 /// is asked (its signature was lowered live), so a probe the walk removes is out of step with
 /// the item ([`Refused::Marks`]); an attribute with no answer is [`Refused::Attrs`].
 fn derive_marks<'a>(probe: TokenStream<'a>, cfg: &mut dyn Cfg, alloc: Alloc<'a>) -> Result<AVec<'a, Option<crate::mark_site::TextMark>>, Refused> {
-    let mut walk = blaze_expand::ItemAttrs::new(probe);
+    let mut walk = blaze_expand::ItemAttrs::new(probe).with_cfg_version(cfg.cfg_version_enabled());
     loop {
         match walk.next(&mut |name, value| atom_of(&mut *cfg, name, value)).map_err(Refused::Attrs)? {
             blaze_expand::NextAttr::End => break,
@@ -974,7 +974,7 @@ impl<'a> Driver<'_, 'a> {
             }
         };
         let cfg = &mut *self.cfg;
-        let found = blaze_expand::ItemAttrs::new(tokens).derives(&mut |name, value| atom_of(&mut *cfg, name, value));
+        let found = blaze_expand::ItemAttrs::new(tokens).with_cfg_version(cfg.cfg_version_enabled()).derives(&mut |name, value| atom_of(&mut *cfg, name, value));
         let derives = match found {
             Ok(Some(derives)) => derives,
             Ok(None) => return,
@@ -1021,7 +1021,8 @@ impl<'a> Driver<'_, 'a> {
                 return true;
             }
         };
-        let mut walk = blaze_expand::ItemAttrs::new(tokens);
+        let cfg_version = self.cfg.cfg_version_enabled();
+        let mut walk = blaze_expand::ItemAttrs::new(tokens).with_cfg_version(cfg_version);
         // When a macro wrote the item, a probe of the same tokens carrying their marks, walked in
         // step with `walk` (the same `cfg_attr`s applied, so the same indices): an attribute's
         // path is read by its first word's mark. A probe that cannot be made or that leaves step
@@ -1029,7 +1030,7 @@ impl<'a> Driver<'_, 'a> {
         let mut probe = match own.filter(|w| w.any_marked()) {
             None => None,
             Some(w) => match w.probe(at.item_text(), self.edition, self.alloc) {
-                Some(p) => Some(blaze_expand::ItemAttrs::new(p)),
+                Some(p) => Some(blaze_expand::ItemAttrs::new(p).with_cfg_version(cfg_version)),
                 None => {
                     self.refuse(at, "attribute", Refused::Marks);
                     return true;
@@ -1124,7 +1125,7 @@ impl<'a> Driver<'_, 'a> {
             },
         };
         let cfg = &mut *self.cfg;
-        let found = blaze_expand::ItemAttrs::new(walk.item().clone()).derives(&mut |name, value| atom_of(&mut *cfg, name, value));
+        let found = blaze_expand::ItemAttrs::new(walk.item().clone()).with_cfg_version(cfg.cfg_version_enabled()).derives(&mut |name, value| atom_of(&mut *cfg, name, value));
         let derives = match found {
             Ok(Some(derives)) => derives,
             // A later `#[cfg]` of the item is false: blaze-expand's walk leaves no item for a

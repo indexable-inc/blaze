@@ -196,13 +196,14 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
                 true => tokens[at + 1].ctx,
                 false => token.ctx,
             };
+            let mark = stream.text_mark_of(ctx, this);
             words.push(BodyWord {
                 text: (start, start),
                 token: crate::tokens::index(at),
                 end: crate::tokens::index(at + if quote { 2 } else { 1 }),
-                hygiene: local_hygiene(stream, ctx, this),
+                hygiene: mark.map_or(0, |m| m.hygiene),
                 parent_hygiene: template_parent_hygiene(stream, ctx, this),
-                mark: stream.text_mark(ctx),
+                mark,
                 space_before: !glued,
             });
         }
@@ -265,6 +266,28 @@ pub fn write_tokens(stream: &TokenStream<'_>, out: &mut AString<'_>) {
     }
 }
 
+/// Whether `r#...#"body"#...#` with `hashes` `#`s lexes back cleanly as one raw string literal
+/// without closing early (true for every lexed raw string literal and every doc comment except
+/// one saturated at `u8::MAX` whose body contains `"` followed by 255 or more `#`s).
+pub fn raw_str_fits(hashes: u8, body: &str) -> bool {
+    if hashes < u8::MAX {
+        return true;
+    }
+    let mut bytes = body.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte == b'"' {
+            let mut run = 0u8;
+            while bytes.next_if_eq(&b'#').is_some() {
+                run = run.saturating_add(1);
+                if run == u8::MAX {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Writes the source text of `token`, one of `stream`'s, to `out`: what lexes back to it
 /// ([`spell_token`]'s pieces, in order).
 pub fn write_token(stream: &TokenStream<'_>, token: &Token, out: &mut AString<'_>) {
@@ -297,6 +320,18 @@ pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut
             Delim::Invisible => "",
         }),
         TokenKind::Literal { kind, suffix_len, .. } => {
+            let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
+            if let LitKind::StrRaw(n) | LitKind::DocStrRaw(n) = kind
+                && !raw_str_fits(n, body)
+            {
+                put("\"");
+                for ch in body.escape_debug() {
+                    put(ch.encode_utf8(&mut [0; 4]));
+                }
+                put("\"");
+                put(suffix);
+                return;
+            }
             let (prefix, quote, hashes) = match kind {
                 LitKind::Integer | LitKind::Float | LitKind::Err => {
                     put(text);
@@ -305,13 +340,12 @@ pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut
                 LitKind::Byte => ("b", "'", 0),
                 LitKind::Char => ("", "'", 0),
                 LitKind::Str => ("", "\"", 0),
-                LitKind::StrRaw(n) => ("r", "\"", n),
+                LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => ("r", "\"", n),
                 LitKind::ByteStr => ("b", "\"", 0),
                 LitKind::ByteStrRaw(n) => ("br", "\"", n),
                 LitKind::CStr => ("c", "\"", 0),
                 LitKind::CStrRaw(n) => ("cr", "\"", n),
             };
-            let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
             put(prefix);
             (0..hashes).for_each(|_| put("#"));
             put(quote);

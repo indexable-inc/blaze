@@ -95,6 +95,9 @@ pub use lend::LentDriver;
 /// [`ReadSome`], [`WriteAll`] and a [`BufReader`] over a buffer its caller lends.
 mod read_write;
 pub use read_write::{BufError, BufReader, BufReaderOpts, EmptyBuffer, FileAppend, FileCursor, ReadSome, Unread, Until, WriteAll};
+/// Zero-alloc typed linear standard I/O requests (`ReadStdinReq`, `WriteStdoutReq`,
+/// `WriteStderrReq`) and deterministic [`req::SimStdioHandler`].
+pub mod req;
 #[cfg(test)]
 mod tests;
 
@@ -962,6 +965,19 @@ impl Io {
     #[blaze::nonblocking]
     pub fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// Whether `self` and `other` share the same underlying driver world (and therefore the same
+    /// driver poll lock).
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    pub fn shares_world(&self, other: &Io) -> bool {
+        match (&self.reach, &other.reach) {
+            (Reach::Shared { world: a, .. }, Reach::Shared { world: b, .. }) => core::ptr::eq(&**a, &**b),
+            (Reach::Hosted, Reach::Hosted) => true,
+            _ => false,
+        }
     }
 
     /// The root context: named `main`, never cancelled, ending `budget` from now on the

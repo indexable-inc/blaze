@@ -42,6 +42,9 @@ use blaze_own::Alloc;
 pub(crate) struct MacroSide<'s, 'p, 'r> {
     pub lock: &'s crate::fetch::Lockfile<'s>,
     pub place: crate::macros::Place<'p, 'r>,
+    /// Shared lazy command-level probe/pin handle so proc-macro module lookup matches
+    /// `macros::list` and `wasm64_compile` when a proc-macro has dependency build scripts.
+    pub probes: crate::scripts::CommandProbes<'s>,
     /// The process's heap, handed from `main` (`FetchEnv::heap`): the runtime's.
     pub heap: &'static blaze_own::Heap,
 }
@@ -59,6 +62,8 @@ pub(crate) enum MakeError {
     Runtime(std::string::String),
     /// A macro crate whose module is in the store and could not be read.
     Module { krate: std::string::String, why: std::string::String },
+    /// The command's derived-fact pin setting for dependency build scripts could not be opened.
+    Probes(crate::scripts::ProbeSetupError),
     /// The lazy caller pack opener could not reserve room on the command heap.
     Trees(&'static str),
 }
@@ -71,6 +76,7 @@ impl core::fmt::Display for MakeError {
             MakeError::Store(why) => write!(f, "the proc-macro module store: {why}"),
             MakeError::Runtime(why) => write!(f, "the proc-macro runtime (Wasmtime): {why}"),
             MakeError::Module { krate, why } => write!(f, "the proc-macro module of {krate} could not be read: {why}"),
+            MakeError::Probes(why) => write!(f, "{why}"),
             MakeError::Trees(why) => write!(f, "the proc-macro runner's lazy pack table: {why}"),
         }
     }
@@ -100,6 +106,8 @@ impl core::fmt::Display for KeepError {
 
 #[cfg(feature = "sandbox")]
 pub(crate) use with_sandbox::{ProcRunner, make};
+#[cfg(all(test, feature = "sandbox"))]
+pub(crate) use with_sandbox::TestProcEnv;
 #[cfg(not(feature = "sandbox"))]
 pub(crate) use without_sandbox::{ProcRunner, make};
 
@@ -260,6 +268,20 @@ mod with_sandbox {
             Some(self.keys[at].1)
         }
 
+        /// The macros the built module of the proc-macro crate at world index `krate` declares to
+        /// the host:
+        /// - `Ok(Some(exports))` when its module is present in the store (including an empty slice
+        ///   when the module exports zero macros),
+        /// - `Ok(None)` when `krate` is not a registered proc-macro crate,
+        /// - `Err(error)` when `krate` is registered but its module is missing or unreadable (never
+        ///   silently collapsed to `Ok(None)`, rule 3).
+        pub(crate) fn exports_of(&self, krate: usize) -> Result<Option<&[blaze_proc_macro::module::Exported]>, &ModuleError> {
+            let Some(key) = self.key_of(krate) else {
+                return Ok(None);
+            };
+            self.procs.exports(key)
+        }
+
         /// Package name of the proc-macro crate that defines `def` (for live status attribution).
         pub(crate) fn crate_name(&self, def: &MacroDefinition<'_>) -> Option<&str> {
             let blaze_expand::MacroKind::ProcMacro { krate, .. } = def.kind() else {
@@ -318,11 +340,81 @@ mod with_sandbox {
         }
     }
 
+    /// Owned test fixture backing [`ProcRunner`] instances for unit tests with zero `Box::leak`:
+    /// owns the Wasmtime runtime and expansion record store on the test's stack and lends them
+    /// to each [`ProcRunner<'r>`] created via [`Self::runner`].
+    #[cfg(test)]
+    pub(crate) struct TestProcEnv {
+        runtime: blaze_proc_macro::host::Runtime,
+        records: blaze_proc_macro::record::DirStore,
+        heap: &'static blaze_own::Heap,
+    }
+
+    #[cfg(test)]
+    impl TestProcEnv {
+        pub(crate) fn new(heap: &'static blaze_own::Heap) -> Self {
+            let runtime = blaze_proc_macro::host::Runtime::new(heap).expect("test wasmtime runtime");
+            let records_dir = std::env::temp_dir();
+            let records = blaze_proc_macro::record::DirStore::new(records_dir.as_path());
+            Self { runtime, records, heap }
+        }
+
+        pub(crate) fn runner<'r>(
+            &'r self,
+            entries: std::vec::Vec<(usize, CrateItemKey, &str, Result<blaze_proc_macro::module::ModuleRecord, ModuleError>)>,
+        ) -> ProcRunner<'r> {
+            use blaze_world::crate_list::{HEADER_LEN, NONE, VERSION};
+
+            static EMPTY_LIST_BYTES: [u8; HEADER_LEN] = {
+                let mut buf = [0u8; HEADER_LEN];
+                buf[0] = b'B';
+                buf[1] = b'Z';
+                buf[2] = b'C';
+                buf[3] = b'L';
+                let ver = VERSION.to_le_bytes();
+                buf[4] = ver[0];
+                buf[5] = ver[1];
+                let none = NONE.to_le_bytes();
+                let mut i = 0;
+                while i < 5 {
+                    let off = 20 + i * 4;
+                    buf[off] = none[0];
+                    buf[off + 1] = none[1];
+                    buf[off + 2] = none[2];
+                    buf[off + 3] = none[3];
+                    i += 1;
+                }
+                buf
+            };
+            let list = CrateList::open(&EMPTY_LIST_BYTES).expect("valid empty BZCL header");
+            let mut procs = ProcMacros::new(&self.runtime, &self.records, blaze_proc_macro::host::Limits::STANDARD);
+            let mut keys = std::vec::Vec::new_in(Global);
+            let mut crate_names = blaze_own::Vec::new_in(self.heap.shared());
+            for (at, key, name, module) in entries {
+                procs.add_crate(key, name, "0.1.0", module);
+                keys.push((at, key));
+                crate_names.push((key, blaze_own::String::from_str_in(name, self.heap.shared())));
+            }
+            keys.sort_unstable_by_key(|(at, _)| *at);
+            crate_names.sort_unstable_by_key(|(key, _)| *key);
+            crate_names.dedup_by_key(|(key, _)| *key);
+            let callers = LazyCallers {
+                slots: &[],
+                list,
+                placed: &[],
+                package_of: &[],
+                checkout: "",
+                heap: self.heap,
+            };
+            ProcRunner { procs, keys, crate_names, callers }
+        }
+    }
+
     /// The runner for `names`' world: each proc-macro crate of a unit registered by its module
     /// identity, its module read from `<home>/.blaze/v2` (a missing one kept for its calls),
     /// expansion records kept under `<home>/.blaze/v2/proc-macro/expansions`, and each calling
     /// crate's sandbox package built lazily on first proc-macro call in that crate.
-    pub(crate) fn make(names: &crate::names::NamesWorld<'_>, list: CrateList<'static>, side: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
+    pub(crate) fn make(cx: &bstd::cx::Cx, names: &crate::names::NamesWorld<'_>, list: CrateList<'static>, side: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
         let home = side.place.home.ok_or(MakeError::NoHome)?;
         let modules = std::path::Path::new(home).join(".blaze/v2");
         let locked = LockedPackages::of(side.lock.lock);
@@ -351,13 +443,28 @@ mod with_sandbox {
             if !krate.proc_macro {
                 continue;
             }
+            let unit_id = unit;
             let unit = &graph.units[unit.0 as usize];
             let identity = identify(side.lock.lock, &locked, &folders, graph, unit, |id| Ok(side.place.member_files(id)), side.heap.alloc()).map_err(|e| MakeError::Store(e.to_string()))?;
             // No identity: the `MacroModule` task's failure names the crate; it gets no key.
             let Ok(identity) = identity else { continue };
             let identity = match names.wasm_graph() {
-                Some(wg) => identity.with_wasm_features(side.lock.lock, wg, unit.package, |dep_id| side.place.member_files(dep_id), side.heap.alloc()),
+                Some(wg) => match identity.with_wasm_features(side.lock.lock, wg, unit.package, |dep_id| side.place.member_files(dep_id), side.heap.alloc()) {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                },
                 None => identity,
+            };
+            // Isolate per-macro dependency-probe failures just like `Unidentified` above: a
+            // failure on one dependent proc-macro never blocks unrelated proc-macros in this
+            // runner; that crate gets no key here and its own `MacroModule` task reports the error.
+            let identity = match crate::wasm64_compile::unit_has_dep_build_scripts(graph, names.wasm_graph(), unit_id, true, side.heap.shared()) {
+                Ok(true) => match side.probes.dep_probe_identity_hex(cx) {
+                    Ok(hex) => identity.with_dep_probes(hex.as_str()),
+                    Err(_) => continue,
+                },
+                Ok(false) => identity,
+                Err(_) => continue,
             };
             let (key, module) = identity.with_id(|id| (crate_key(&module_key(id)), read_module(&modules, id)));
             if let Err(error) = &module
@@ -394,6 +501,12 @@ mod without_sandbox {
             }
         }
 
+        pub(crate) fn exports_of(&self, _krate: usize) -> Result<Option<&[blaze_proc_macro::module::Exported]>, &blaze_proc_macro::module::ModuleError> {
+            match self {
+                ProcRunner::Never(never, _) => match *never {},
+            }
+        }
+
         pub(crate) fn crate_name(&self, _def: &MacroDefinition<'_>) -> Option<&str> {
             match self {
                 ProcRunner::Never(never, _) => match *never {},
@@ -425,7 +538,7 @@ mod without_sandbox {
         }
     }
 
-    pub(crate) fn make(_: &crate::names::NamesWorld<'_>, _: blaze_world::crate_list::CrateList<'static>, _: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
+    pub(crate) fn make(_: &bstd::cx::Cx, _: &crate::names::NamesWorld<'_>, _: blaze_world::crate_list::CrateList<'static>, _: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
         Err(MakeError::NoSandbox)
     }
 }

@@ -94,6 +94,21 @@ impl RecordSchema {
         hi.u64(self.0);
         ItemKey(u128::from(lo.finish()) | (u128::from(hi.finish()) << 64))
     }
+
+    /// Deterministic owner-scoped `World::field_defaults` key for a structural record type
+    /// carrying a non-zero 64-bit `defaults_tag` (falls back to [`Self::defaults_key`] when 0).
+    pub fn scoped_defaults_key(self, defaults_tag: u64) -> ItemKey {
+        if defaults_tag == 0 {
+            return self.defaults_key();
+        }
+        let mut lo = StableHasher::new("blaze-typeck record defaults lo");
+        lo.u64(self.0);
+        lo.u64(defaults_tag);
+        let mut hi = StableHasher::new("blaze-typeck record defaults hi");
+        hi.u64(self.0);
+        hi.u64(defaults_tag);
+        ItemKey(u128::from(lo.finish()) | (u128::from(hi.finish()) << 64))
+    }
 }
 
 impl ContentHash for RecordSchema {
@@ -385,6 +400,9 @@ pub enum LangItem {
     /// `core::ffi::VaList` (`#[lang = "va_list"]`): the type of the `...` parameter in a
     /// C-variadic fn definition. Last, so the earlier items keep their content hashes.
     VaList,
+    /// `blaze_machine::Request` (`#[lang = "blaze_request"]`): `.do` is typed `<T as Request>::Answer`.
+    /// Last, so the earlier items keep their content hashes.
+    Request,
 }
 
 impl LangItem {
@@ -420,7 +438,7 @@ impl LangItem {
     /// and the checked-body record ([`crate::checked_record`]) write. The one home of the list
     /// (blaze-ladder's front2/langs.rs `ALL` names this one; tests/front2_bounds.rs checks its
     /// length against `variant_count` and its order, so a new variant cannot be left out).
-    pub const ALL: [LangItem; 103] = {
+    pub const ALL: [LangItem; 104] = {
         use LangItem::*;
         [
             Sized, Copy, Deref, DerefMut, Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, BitAndAssign, BitOrAssign,
@@ -431,7 +449,7 @@ impl LangItem {
             RangeToInclusive, IntoFutureIntoFuture, FuturePoll, PinNewUnchecked, GetContext, PollReady, PollPending, FutureOutput, TryTraitFromOutput,
             Freeze,
             AsyncFn, AsyncFnMut, AsyncFnOnce, AsyncFnOnceOutput, CallOnceFuture, CallRefFuture,
-            From, Enum, UnitEnum, TryAsDyn, VaList,
+            From, Enum, UnitEnum, TryAsDyn, VaList, Request,
         ]
     };
 

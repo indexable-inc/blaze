@@ -17,12 +17,12 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 use parser::SyntaxKind;
 
 use crate::{
-    call::{AlsoCopy, Constness, DeriveFacts},
-    cfg::{CfgAttrError, CfgPredicateError, cfg_attr_metas, cfg_predicate_at},
+    call::{AlsoCopy, CallSite, Constness, DeriveFacts},
+    cfg::{CfgAttrError, CfgPredicateError, cfg_attr_metas_with_version, cfg_predicate_at_with_version},
     derive::{attr_call, derive_meta},
     error::StreamError,
     extent::ExtentError,
-    tokens::{Delim, TokenKind, TokenStream, index},
+    tokens::{Ctx, Delim, Edition, TokenKind, TokenStream, index},
 };
 
 /// Why an item's attributes leave no answer.
@@ -85,6 +85,22 @@ pub struct AttrCall<'a> {
     /// they are the first `derives_taken` of [`ItemAttrs::derives`]' uses on the same item, in
     /// order, and run before the macro (its caller runs them; the macro never sees them).
     pub derives_taken: usize,
+    /// The context of the attribute's path, imported into [`AttrCall::item`] (`None` for
+    /// [`ItemAttrs::implicit_call`], where no attribute in the item names the call).
+    pub site_ctx: Option<Ctx>,
+}
+
+impl AttrCall<'_> {
+    /// The [`CallSite`] of this attribute call, with `ctx` in [`AttrCall::item`].
+    pub fn call_site(&self, fallback_edition: Edition) -> CallSite {
+        match self.site_ctx {
+            Some(ctx) => {
+                let edition = self.item.edition_of(ctx);
+                CallSite { edition, panic_edition: edition, ctx }
+            }
+            None => CallSite::root(fallback_edition),
+        }
+    }
 }
 
 /// One path of a `#[derive(..)]` or `#[derive_const(..)]`, in order.
@@ -112,6 +128,15 @@ impl Derives<'_> {
     pub fn facts(&self, u: &DeriveUse<'_>) -> DeriveFacts {
         DeriveFacts { copy: self.copy, constness: u.constness }
     }
+
+    /// The [`CallSite`] of the derive at `use_index` in [`Derives::uses`], with its path's
+    /// context imported into [`Derives::input`].
+    pub fn call_site(&mut self, use_index: usize, fallback_edition: Edition) -> Result<CallSite, StreamError> {
+        let Some(used) = self.uses.get(use_index) else {
+            return Ok(CallSite::root(fallback_edition));
+        };
+        CallSite::from_path(&used.tokens, 0..used.tokens.len(), &mut self.input, fallback_edition)
+    }
 }
 
 /// An item's tokens, walked attribute by attribute.
@@ -119,12 +144,19 @@ pub struct ItemAttrs<'a> {
     item: TokenStream<'a>,
     /// The token the next outer attribute starts at.
     at: usize,
+    cfg_version: bool,
 }
 
 impl<'a> ItemAttrs<'a> {
     /// The walk of `item`: an item's tokens from its first outer attribute.
     pub fn new(item: TokenStream<'a>) -> ItemAttrs<'a> {
-        ItemAttrs { item, at: 0 }
+        ItemAttrs { item, at: 0, cfg_version: false }
+    }
+
+    /// Enables RFC 2523 `#[cfg(version("..."))]` predicates when `#![feature(cfg_version)]` is active.
+    pub fn with_cfg_version(mut self, enabled: bool) -> ItemAttrs<'a> {
+        self.cfg_version = enabled;
+        self
     }
 
     /// The item as the walk has left it: the `#[cfg_attr]`s met applied, the true `#[cfg]`s
@@ -145,11 +177,12 @@ impl<'a> ItemAttrs<'a> {
             match meta_name(&self.item, &meta) {
                 "cfg_attr" => {
                     let attr = attr_copy(&self.item, at, close, meta)?;
-                    let metas = cfg_attr_metas(&attr, alloc, atom).map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
+                    let metas = cfg_attr_metas_with_version(&attr, self.cfg_version, alloc, atom)
+                        .map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
                     self.item = splice(&self.item, at..close + 1, &attr, &metas)?;
                 }
                 "cfg" => {
-                    if !cfg_holds(&self.item, at, meta, alloc, atom)? {
+                    if !cfg_holds(&self.item, at, meta, self.cfg_version, alloc, atom)? {
                         return Ok(NextAttr::Removed);
                     }
                     self.item = splice(&self.item, at..close + 1, &self.item, &[])?;
@@ -183,7 +216,7 @@ impl<'a> ItemAttrs<'a> {
     /// expansion, as written).
     pub fn implicit_call<E>(mut self, atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>) -> Result<AttrCall<'a>, ItemAttrsError<E>> {
         self.apply_later_cfg_attrs(0, atom)?;
-        Ok(AttrCall { args: None, item: self.item, derives_taken: 0 })
+        Ok(AttrCall { args: None, item: self.item, derives_taken: 0, site_ctx: None })
     }
 
     /// Each `#[cfg_attr(..)]` among the outer attributes from token `from` on replaced in place
@@ -198,7 +231,8 @@ impl<'a> ItemAttrs<'a> {
                 continue;
             }
             let attr = attr_copy(&self.item, at, close, meta)?;
-            let metas = cfg_attr_metas(&attr, alloc, atom).map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
+            let metas = cfg_attr_metas_with_version(&attr, self.cfg_version, alloc, atom)
+                .map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
             self.item = splice(&self.item, at..close + 1, &attr, &metas)?;
             // `at` now starts the first attribute it left (none: the next one); none of them is
             // a `cfg_attr`, so each is passed over once.
@@ -220,9 +254,10 @@ impl<'a> ItemAttrs<'a> {
         let alloc = self.item.allocator();
         let (start, end) = (attr.start as usize, attr.end as usize);
         let tokens = attr_copy(&self.item, start, end - 1, meta_at(&self.item, start + 1, end - 1))?;
-        let args = match attr_call(&tokens).and_then(|(_, args)| args) {
-            Some(r) => Some(tokens.copy_in(r.start as usize..r.end as usize, alloc)?),
-            None => None,
+        let (path_range, args) = match attr_call(&tokens) {
+            Some((path, Some(r))) => (Some(path), Some(tokens.copy_in(r.start as usize..r.end as usize, alloc)?)),
+            Some((path, None)) => (Some(path), None),
+            None => (None, None),
         };
         let mut item = TokenStream::new_in(alloc);
         let mut derives_taken = 0;
@@ -243,7 +278,17 @@ impl<'a> ItemAttrs<'a> {
         for t in (at..start).chain(end..self.item.len()) {
             item.push_from(&self.item, t)?;
         }
-        Ok(AttrCall { args, item, derives_taken })
+        let site_ctx = match path_range {
+            Some(path) => match usize::try_from(path.start).ok().zip(usize::try_from(path.end).ok()) {
+                Some((s, e)) => match crate::call::path_ctx_in(&tokens, s..e) {
+                    Some(ctx) => Some(item.import_ctx(&tokens, ctx)?),
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        };
+        Ok(AttrCall { args, item, derives_taken, site_ctx })
     }
 
     /// Whether the attribute `attr` (a [`NextAttr::Call`]'s, tokens of [`ItemAttrs::item`]) is
@@ -288,7 +333,7 @@ impl<'a> ItemAttrs<'a> {
             true => AlsoCopy::Yes,
             false => AlsoCopy::No,
         };
-        let Some(input) = derive_input(&self.item, atom)? else { return Ok(None) };
+        let Some(input) = derive_input(&self.item, self.cfg_version, atom)? else { return Ok(None) };
         Ok(Some(Derives { uses, input, copy }))
     }
 }
@@ -320,6 +365,7 @@ fn cfg_holds<E>(
     item: &TokenStream<'_>,
     at: usize,
     meta: Range<usize>,
+    cfg_version: bool,
     alloc: Alloc<'_>,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
 ) -> Result<bool, ItemAttrsError<E>> {
@@ -328,7 +374,7 @@ fn cfg_holds<E>(
         Some(end) if end < meta.end && matches!(item.tokens()[open].kind, TokenKind::Open(Delim::Paren)) => open + 1..end,
         _ => open..open,
     };
-    cfg_predicate_at(item, inside, alloc, atom).map_err(|error| ItemAttrsError::Cfg { token: index(at), error })
+    cfg_predicate_at_with_version(item, inside, cfg_version, alloc, atom).map_err(|error| ItemAttrsError::Cfg { token: index(at), error })
 }
 
 /// The first name of the meta `meta` (`cfg` of `cfg(..)`), or `""`.
@@ -414,6 +460,7 @@ struct Edit<'a> {
 /// tempo-chainspec t1545) had a walk that did cut the field at its type's comma.
 fn derive_input<'a, E>(
     item: &TokenStream<'a>,
+    cfg_version: bool,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
 ) -> Result<Option<TokenStream<'a>>, ItemAttrsError<E>> {
     let alloc = item.allocator();
@@ -451,7 +498,7 @@ fn derive_input<'a, E>(
         }
         let owner_goes = match meta_name(item, &meta) {
             "cfg" => {
-                let holds = cfg_holds(item, at, meta, alloc, atom)?;
+                let holds = cfg_holds(item, at, meta, cfg_version, alloc, atom)?;
                 if holds {
                     edits.push(Edit { cut: attr, with: None });
                 }
@@ -459,7 +506,8 @@ fn derive_input<'a, E>(
             }
             "cfg_attr" => {
                 let copy = attr_copy(item, at, close, meta)?;
-                let metas = cfg_attr_metas(&copy, alloc, atom).map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
+                let metas = cfg_attr_metas_with_version(&copy, cfg_version, alloc, atom)
+                    .map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
                 // What it leaves, with any derive it leaves gone and a `cfg` it leaves applied.
                 let mut kept: AVec<'a, Range<u32>> = Vec::new_in(alloc);
                 let mut removed = false;
@@ -472,7 +520,8 @@ fn derive_input<'a, E>(
                         && meta.end - meta.start >= 2;
                     if is_cfg {
                         let inside = meta.start as usize + 2..meta.end as usize - 1;
-                        removed |= !cfg_predicate_at(&copy, inside, alloc, atom).map_err(|error| ItemAttrsError::Cfg { token: index(at), error })?;
+                        removed |= !cfg_predicate_at_with_version(&copy, inside, cfg_version, alloc, atom)
+                            .map_err(|error| ItemAttrsError::Cfg { token: index(at), error })?;
                         if removed {
                             break;
                         }

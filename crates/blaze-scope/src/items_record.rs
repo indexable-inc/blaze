@@ -279,6 +279,9 @@ pub enum ItemsRecordError {
     /// The loader could not serve file `file`'s `FileItems`: `what` says where, `why` what
     /// refused it ([`OpenRefusal`]: the loader's own finding, or its store's read).
     FileItemsUnavailable { file: u32, what: &'static str, why: OpenRefusal },
+    /// A cached pack `FileItems` CAS record (or in-memory slot for the same text and edition)
+    /// carries a surface digest that disagrees with `ItemsRecord`'s expected surface (rule 3, 21).
+    FileItemsSurfaceConflict { file: u32, expected: ContentId, found: ContentId },
     FileItemsBuild { file: u32, why: blaze_surface::BuildError },
     FileItemsRead { file: u32, why: blaze_format::FormatError },
 }

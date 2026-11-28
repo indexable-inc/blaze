@@ -104,7 +104,9 @@ pub(crate) fn bytes_piece(
             });
             refused.map_or(Ok(()), Err)
         }
-        LitKind::Char | LitKind::Str | LitKind::StrRaw(_) => Err(LitError::CharOrStr),
+        LitKind::Char | LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => {
+            Err(LitError::CharOrStr)
+        }
         LitKind::Integer => Err(LitError::NumberAlone),
         LitKind::Float | LitKind::CStr | LitKind::CStrRaw(_) => Err(LitError::NotBytes),
         LitKind::Err => Err(LitError::Invalid),
@@ -124,7 +126,9 @@ pub(crate) fn byte_element(kind: LitKind, text: &str, suffix_len: u32) -> Result
             let value = integer_value(without_suffix(text, suffix_len))?;
             u8::try_from(value).map_err(|_| LitError::NotAU8)
         }
-        LitKind::Char | LitKind::Str | LitKind::StrRaw(_) => Err(LitError::CharOrStr),
+        LitKind::Char | LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => {
+            Err(LitError::CharOrStr)
+        }
         LitKind::Byte
         | LitKind::ByteStr
         | LitKind::ByteStrRaw(_)
@@ -217,6 +221,78 @@ pub fn decode_name_value_str(rest: &str, mut push: impl FnMut(char)) -> bool {
     ok
 }
 
+/// Decodes one unsuffixed Rust string literal token (`"..."` or `r#"..."#`, NOT byte/C-string)
+/// using Rust's lexer and string unescaper, feeding each decoded `char` to `push` in order.
+/// Returns `false` if `token_text` is not a single unsuffixed string literal or contains a fatal
+/// escape error.
+pub fn decode_str_literal(token_text: &str, mut push: impl FnMut(char)) -> bool {
+    use rustc_lexer::{FrontmatterAllowed, LiteralKind as L, TokenKind as K};
+    let mut tokens = rustc_lexer::tokenize(token_text, FrontmatterAllowed::No);
+    let Some(token) = tokens.next() else { return false };
+    if tokens.next().is_some() {
+        return false;
+    }
+    let K::Literal { kind, suffix_start } = token.kind else { return false };
+    if suffix_start != token.len {
+        return false;
+    }
+    let (raw, start, tail) = match kind {
+        L::Str { terminated: true } => (false, 1usize, 1usize),
+        L::RawStr { n_hashes: Some(n) } => (true, 2 + usize::from(n), 1 + usize::from(n)),
+        _ => return false,
+    };
+    let Some(body_end) = token_text.len().checked_sub(tail) else { return false };
+    let Some(body) = token_text.get(start..body_end) else { return false };
+    let mut ok = true;
+    if raw {
+        parser::unescape::check_raw_str(body, |_, unit| match unit {
+            Ok(ch) => push(ch),
+            Err(_) => ok = false,
+        });
+    } else {
+        parser::unescape::unescape_str(body, |_, unit| match unit {
+            Ok(ch) => push(ch),
+            Err(error) if error.is_fatal() => ok = false,
+            Err(_) => {}
+        });
+    }
+    ok
+}
+
+/// Extracts the single Rust identifier (regular or raw `r#...`, including full Unicode XID
+/// identifiers) from one comma-separated entry of an attribute meta list (such as
+/// `#[macro_use(π, r#match, /* comment */ café)]`), borrowing directly from `part`.
+/// Returns `None` if `part` is empty or does not consist of a single identifier token surrounded
+/// only by whitespace/comments.
+pub fn meta_list_ident(part: &str) -> Option<&str> {
+    use rustc_lexer::{FrontmatterAllowed, TokenKind as K};
+    let mut offset = 0usize;
+    let mut found: Option<&str> = None;
+    for token in rustc_lexer::tokenize(part, FrontmatterAllowed::No) {
+        let len = usize::try_from(token.len).ok()?;
+        let end = offset.checked_add(len)?;
+        let slice = part.get(offset..end)?;
+        offset = end;
+        match token.kind {
+            K::Whitespace | K::LineComment { .. } | K::BlockComment { terminated: true, .. } => {}
+            K::Ident => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(slice);
+            }
+            K::RawIdent => {
+                if found.is_some() {
+                    return None;
+                }
+                found = slice.strip_prefix("r#");
+            }
+            _ => return None,
+        }
+    }
+    found
+}
+
 /// The value of a string literal (`"…"` or `r#"…"#`), whose tt text is `text`, appended.
 pub(crate) fn string_value(
     kind: LitKind,
@@ -227,7 +303,7 @@ pub(crate) fn string_value(
     let body = without_suffix(text, suffix_len);
     match kind {
         LitKind::Str => unescape_str(body, out),
-        LitKind::StrRaw(_) => raw_str(body, out),
+        LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => raw_str(body, out),
         LitKind::Byte
         | LitKind::Char
         | LitKind::Integer
@@ -250,7 +326,9 @@ pub(crate) fn concat_piece(
 ) -> Result<(), LitError> {
     let body = without_suffix(text, suffix_len);
     match kind {
-        LitKind::Str | LitKind::StrRaw(_) => string_value(kind, text, suffix_len, out),
+        LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => {
+            string_value(kind, text, suffix_len, out)
+        }
         LitKind::Char => {
             let char = unescape_char(body)?;
             out.push_char(char);

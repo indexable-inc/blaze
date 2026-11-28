@@ -201,26 +201,87 @@ impl core::fmt::Display for DepsDigestError {
 impl core::error::Error for DepsDigestError {}
 
 /// Canonical SHA-256 digest of a build-script unit's transitive `UnitKind::Lib | UnitKind::ProcMacro`
-/// build-dependencies (resolved against `wasm_graph` when present, so every WASI-side unified
-/// dependency feature enters the module key) AND the script package's transitive `Cargo.lock`
-/// dependency closure (rule 21: covers version, kind, sorted features, and source pin — registry
-/// checksum, git commit, or path package `files_digest`). Returns `Ok(None)` when the build
-/// script has no build-dependencies and no lock dependencies.
+/// build-dependencies (resolved against `wasm_graph` when present and uniquely matching the
+/// script's exact host-feature side with an exact or WASI-unified superset feature set, so every
+/// WASI-added root feature, WASI-side unified dependency feature, and WASI-only direct/transitive
+/// build-dep enters the module key without pulling in the package's normal or dev dependencies from
+/// `Cargo.lock`, rules 21 & 60).
+///
+/// When `wasm_graph` is absent (e.g. native build scripts or minimal toolchains without
+/// `wasm64-blaze-wasip1`) or does not contain a unique side-and-feature match for `script`, falls
+/// back to supplementing host `graph` build-deps with lock-pinned (non-path) `Cargo.lock` metadata
+/// so registry/git WASI-only deps still invalidate the digest while unkeyed normal/dev checkout
+/// path files are never read into `UnitGraph`'s sealed `CrateList` (Rule 21: prevents `TwoValues`).
+/// Returns `Ok(None)` when the build script has no build-dependencies, no WASI-added root features
+/// beyond `graph`, and (in fallback mode) no lock dependencies.
 pub fn script_deps_digest(
     graph: &UnitGraph<'_>,
     wasm_graph: Option<&UnitGraph<'_>>,
     lock: &blaze_manifest::lock::Lock<'_>,
     script: UnitId,
-    mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<String>,) -> Result<Option<String>, DepsDigestError> {
+    path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<String>,) -> Result<Option<String>, DepsDigestError> {
+    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).map_err(DepsDigestError)?;
+    Ok(script_deps_digest_with(graph, wasm_graph, lock, script, path_files, &frame)?.map(|s| s.as_str().to_owned()))
+}
+
+/// Resolved graph and root unit for walking a build script's dependency closure.
+/// Encodes the exact matching outcome so impossible states (such as a host fallback carrying
+/// WASI-added root features) cannot be represented.
+#[derive(Clone, Copy)]
+enum ScriptClosureSource<'g, 'u> {
+    HostFallback { graph: &'g UnitGraph<'u>, root: UnitId },
+    WasmExact { graph: &'g UnitGraph<'u>, root: UnitId },
+    WasmSuperset { graph: &'g UnitGraph<'u>, root: UnitId },
+}
+
+impl<'g, 'u> ScriptClosureSource<'g, 'u> {
+    fn graph(self) -> &'g UnitGraph<'u> {
+        match self {
+            Self::HostFallback { graph, .. } | Self::WasmExact { graph, .. } | Self::WasmSuperset { graph, .. } => graph,
+        }
+    }
+
+    fn root(self) -> UnitId {
+        match self {
+            Self::HostFallback { root, .. } | Self::WasmExact { root, .. } | Self::WasmSuperset { root, .. } => root,
+        }
+    }
+
+    fn is_wasm(self) -> bool {
+        matches!(self, Self::WasmExact { .. } | Self::WasmSuperset { .. })
+    }
+
+    fn has_extra_wasm_root_feats(self) -> bool {
+        matches!(self, Self::WasmSuperset { .. })
+    }
+}
+
+/// Like [`script_deps_digest`], accepting any `AsRef<str>` return from `path_files` (e.g. `&str`
+/// from a caller-side memoization cache) and allocating the returned hex digest in `alloc` so
+/// callers avoid global heap allocations on both cache hits and results.
+pub fn script_deps_digest_with<S: AsRef<str>, A: core::alloc::Allocator>(
+    graph: &UnitGraph<'_>,
+    wasm_graph: Option<&UnitGraph<'_>>,
+    lock: &blaze_manifest::lock::Lock<'_>,
+    script: UnitId,
+    mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<S>,
+    alloc: A,
+) -> Result<Option<blaze_own::String<A>>, DepsDigestError> {
     use blaze_manifest::lock::{Checksum, LockId, LockSource};
     use core::fmt::Write as _;
     let Some(root) = graph.units.get(script.index()) else { return Ok(None) };
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).map_err(DepsDigestError)?;
 
-    // When the resolved `wasm64-blaze-wasip1` host-unit graph is available, walk its closure for
-    // `script` so every WASI-only dependency and workspace-unified WASI feature set enters the
-    // digest (rule 21).
-    let (active_graph, active_root) = match wasm_graph {
+    // When the resolved `wasm64-blaze-wasip1` host-unit graph is available and contains a unique
+    // side-and-feature match for `script` (preferring an exact feature match, else accepting a
+    // unique feature superset when WASI target-gated deps unify extra features onto the script's
+    // host-feature side), walk its exact build-dependency closure and fold any WASI-added root
+    // features into the digest so every WASI-only dependency and workspace-unified WASI feature
+    // enters the module key without touching `Cargo.lock` normal/dev dependencies (rule 21:
+    // `UnitGraph`'s key only covers build-deps, rule 60: normal `.rs` edits never invalidate
+    // `build.rs` modules). Any missing, ambiguous, or wrong-side match falls back to the host
+    // graph + conservative lock walk instead of silently binding to another side's unit.
+    let source = match wasm_graph {
         Some(wg) => {
             let want_side = graph.host_unit_side(script);
             let mut want_feats = blaze_own::Vec::with_capacity_in(root.features.len(), &frame);
@@ -229,92 +290,58 @@ pub fn script_deps_digest(
             }
             want_feats.sort_unstable();
             want_feats.dedup();
-            let feats_match = |u: &Unit<'_>| -> bool {
-                let mut got = blaze_own::Vec::with_capacity_in(u.features.len(), &frame);
-                for f in u.features.iter() {
-                    got.push(f.as_str());
+            let mut exact_uid: Option<UnitId> = None;
+            let mut exact_count: usize = 0;
+            let mut superset_uid: Option<UnitId> = None;
+            let mut superset_count: usize = 0;
+            for (i, u) in wg.units.iter().enumerate() {
+                let Ok(uid_raw) = u32::try_from(i) else { continue };
+                let uid = UnitId(uid_raw);
+                if u.package != root.package
+                    || u.kind != UnitKind::BuildScript
+                    || wg.host_unit_side(uid) != want_side
+                {
+                    continue;
                 }
-                got.sort_unstable();
-                got.dedup();
-                got.as_slice() == want_feats.as_slice()
-            };
-            let found = wg
-                .units
-                .iter()
-                .enumerate()
-                .find_map(|(i, u)| {
-                    let uid = UnitId(u32::try_from(i).ok()?);
-                    (u.package == root.package
-                        && u.kind == UnitKind::BuildScript
-                        && wg.host_unit_side(uid) == want_side
-                        && feats_match(u))
-                    .then_some(uid)
-                })
-                .or_else(|| {
-                    wg.units.iter().enumerate().find_map(|(i, u)| {
-                        let uid = UnitId(u32::try_from(i).ok()?);
-                        (u.package == root.package && u.kind == UnitKind::BuildScript && feats_match(u)).then_some(uid)
-                    })
-                })
-                .or_else(|| {
-                    wg.units.iter().enumerate().find_map(|(i, u)| {
-                        let uid = UnitId(u32::try_from(i).ok()?);
-                        (u.package == root.package && u.kind == UnitKind::BuildScript).then_some(uid)
-                    })
-                });
-            match found {
-                Some(uid) => (wg, uid),
-                None => (graph, script),
+                match crate::module::classify_unit_features(u, want_feats.as_slice(), &frame) {
+                    crate::module::FeatureMatch::Missing => {}
+                    crate::module::FeatureMatch::Exact => {
+                        exact_uid.get_or_insert(uid);
+                        exact_count += 1;
+                    }
+                    crate::module::FeatureMatch::Superset => {
+                        superset_uid.get_or_insert(uid);
+                        superset_count += 1;
+                    }
+                }
+            }
+            if exact_count == 1
+                && let Some(uid) = exact_uid
+            {
+                ScriptClosureSource::WasmExact { graph: wg, root: uid }
+            } else if exact_count == 0
+                && superset_count == 1
+                && let Some(uid) = superset_uid
+            {
+                ScriptClosureSource::WasmSuperset { graph: wg, root: uid }
+            } else {
+                ScriptClosureSource::HostFallback { graph, root: script }
             }
         }
-        None => (graph, script),
+        None => ScriptClosureSource::HostFallback { graph, root: script },
     };
+
+    let active_graph = source.graph();
+    let active_root = source.root();
+    let active_root_unit = active_graph.units.get(active_root.index());
+    if source.is_wasm() && !source.has_extra_wasm_root_feats() && active_root_unit.is_none_or(|u| u.deps.is_empty()) {
+        return Ok(None);
+    }
 
     let mut visited = blaze_own::Vec::with_capacity_in(active_graph.units.len(), &frame);
     visited.resize(active_graph.units.len(), false);
     let mut stack = blaze_own::Vec::<UnitId, _>::new_in(&frame);
-    if let Some(slot) = visited.get_mut(active_root.index()) {
-        *slot = true;
-    }
-    if let Some(active_root_unit) = active_graph.units.get(active_root.index()) {
-        for dep in active_root_unit.deps.iter() {
-            let idx = dep.unit.index();
-            if active_graph
-                .units
-                .get(idx)
-                .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
-                && let Some(slot) = visited.get_mut(idx)
-                && !*slot
-            {
-                *slot = true;
-                stack.push(dep.unit);
-            }
-        }
-    }
-
-    let mut lock_seen = blaze_own::Vec::with_capacity_in(lock.packages.len(), &frame);
-    lock_seen.resize(lock.packages.len(), false);
-    let mut lock_stack = blaze_own::Vec::<LockId, _>::new_in(&frame);
-    // Seed the lock walk from the build-script package's own `Cargo.lock` dependencies so
-    // direct target-specific WASI-only build-dependencies (absent from the host `UnitGraph`,
-    // whether alongside host-active deps or as the script's only build-dep) still enter the
-    // module cache key (rule 21). Mark `root.package` seen so the script package itself is
-    // covered by `files_digest`, not hashed as one of its own dependencies.
-    if let Some(slot) = lock_seen.get_mut(root.package.index()) {
-        *slot = true;
-    }
-    for &child in lock.package(root.package).deps.iter() {
-        if let Some(slot) = lock_seen.get_mut(child.index())
-            && !*slot
-        {
-            *slot = true;
-            lock_stack.push(child);
-        }
-    }
-
-    let mut lines = blaze_own::Vec::<blaze_own::String<&bstd::mem::Frame>, _>::new_in(&frame);
-    while let Some(uid) = stack.pop() {
-        let Some(u) = active_graph.units.get(uid.index()) else { continue };
+    let push_deps = |u: &Unit<'_>, visited: &mut blaze_own::Vec<bool, _>, stack: &mut blaze_own::Vec<UnitId, _>| {
         for dep in u.deps.iter() {
             let idx = dep.unit.index();
             if active_graph
@@ -328,7 +355,94 @@ pub fn script_deps_digest(
                 stack.push(dep.unit);
             }
         }
-        if let Some(slot) = lock_seen.get_mut(u.package.index())
+    };
+    if let Some(slot) = visited.get_mut(active_root.index()) {
+        *slot = true;
+    }
+    if let Some(active_root_unit) = active_root_unit {
+        push_deps(active_root_unit, &mut visited, &mut stack);
+    }
+
+    // Memoize `path_files(pkg_id)` inside this call so each `LockId` is hashed at most once even
+    // when multiple units in `active_graph` share a package.
+    let mut path_cache: blaze_own::Vec<Option<Option<blaze_own::String<&bstd::mem::Frame>>>, _> =
+        blaze_own::Vec::with_capacity_in(lock.packages.len(), &frame);
+    for _ in 0..lock.packages.len() {
+        path_cache.push(None);
+    }
+    let mut write_path_pin = |row: &mut blaze_own::String<&bstd::mem::Frame>, pkg_id: LockId| {
+        let cached = if let Some(slot) = path_cache.get_mut(pkg_id.index()) {
+            slot.get_or_insert_with(|| {
+                path_files(pkg_id).map(|hex| blaze_own::String::from_str_in(hex.as_ref(), &frame))
+            })
+            .as_deref()
+        } else {
+            None
+        };
+        match cached {
+            Some(hex) => {
+                let _ = write!(row, "files:{hex}");
+            }
+            None => row.push_str("path:unpinned"),
+        }
+    };
+
+    let mut lock_seen = blaze_own::Vec::with_capacity_in(if source.is_wasm() { 0 } else { lock.packages.len() }, &frame);
+    let mut lock_stack = blaze_own::Vec::<LockId, _>::new_in(&frame);
+    if !source.is_wasm() {
+        lock_seen.resize(lock.packages.len(), false);
+        // Without a unique `wasm_graph` match, seed the lock walk from `root.package` so WASI-only
+        // registry/git build-deps (absent from the host `UnitGraph`) still enter the digest.
+        // Path packages NOT in `active_graph` are NEVER hashed via `path_files` here because
+        // `Cargo.lock` mixes normal/dev/build deps and `UnitGraph`'s key only sweeps build-deps
+        // (rule 21).
+        if let Some(slot) = lock_seen.get_mut(root.package.index()) {
+            *slot = true;
+        }
+        for &child in lock.package(root.package).deps.iter() {
+            if let Some(slot) = lock_seen.get_mut(child.index())
+                && !*slot
+            {
+                *slot = true;
+                lock_stack.push(child);
+            }
+        }
+    }
+
+    let mut lines = blaze_own::Vec::<blaze_own::String<&bstd::mem::Frame>, _>::new_in(&frame);
+    if source.has_extra_wasm_root_feats()
+        && let Some(active_root_unit) = active_root_unit
+    {
+        let mut root_feats = blaze_own::Vec::with_capacity_in(active_root_unit.features.len(), &frame);
+        for f in active_root_unit.features.iter() {
+            root_feats.push(f.as_str());
+        }
+        root_feats.sort_unstable();
+        root_feats.dedup();
+        let mut row = blaze_own::String::new_in(&frame);
+        row.push_str("root-wasm-features ");
+        for (i, f) in root_feats.iter().enumerate() {
+            if i > 0 {
+                row.push(',');
+            }
+            row.push_str(f);
+        }
+        lines.push(row);
+    }
+    while let Some(uid) = stack.pop() {
+        let Some(u) = active_graph.units.get(uid.index()) else { continue };
+        push_deps(u, &mut visited, &mut stack);
+        if let Some(dep_bs) = u.build_script
+            && let Some(slot) = visited.get_mut(dep_bs.index())
+            && !*slot
+        {
+            *slot = true;
+            if let Some(bs_unit) = active_graph.units.get(dep_bs.index()) {
+                push_deps(bs_unit, &mut visited, &mut stack);
+            }
+        }
+        if !source.is_wasm()
+            && let Some(slot) = lock_seen.get_mut(u.package.index())
             && !*slot
         {
             *slot = true;
@@ -358,12 +472,7 @@ pub fn script_deps_digest(
             (Checksum::Sha256(sum), _) => {
                 let _ = write!(row, "checksum:{} {}", sum.as_str(), pkg.source_text.as_str());
             }
-            (Checksum::Absent, LockSource::Path) => match path_files(u.package) {
-                Some(hex) => {
-                    let _ = write!(row, "files:{hex}");
-                }
-                None => row.push_str("path:unpinned"),
-            },
+            (Checksum::Absent, LockSource::Path) => write_path_pin(&mut row, u.package),
             (Checksum::Absent, LockSource::Git { commit, .. }) => {
                 let _ = write!(row, "git:{} {}", commit.as_str(), pkg.source_text.as_str());
             }
@@ -391,12 +500,19 @@ pub fn script_deps_digest(
             (Checksum::Sha256(sum), _) => {
                 let _ = write!(row, "checksum:{}", sum.as_str());
             }
-            (Checksum::Absent, LockSource::Path) => match path_files(pkg_id) {
-                Some(hex) => {
-                    let _ = write!(row, "files:{hex}");
+            // When `wasm_graph` was supplied for a wasm script but lacked an exact side-and-feature
+            // match, pin lock-reachable path dependencies by their actual file contents so WASI-only
+            // path build-dependencies absent from the host graph still invalidate the digest
+            // (rule 21). When `wasm_graph` is `None` (native build scripts or minimal toolchains),
+            // never read checkout files for lock-only path entries outside `active_graph` because
+            // `Cargo.lock` mixes normal/dev deps not in `UnitGraph`'s key (prevents `TwoValues`).
+            (Checksum::Absent, LockSource::Path) => {
+                if wasm_graph.is_some() {
+                    write_path_pin(&mut row, pkg_id);
+                } else {
+                    row.push_str("path:lock");
                 }
-                None => row.push_str("path:unpinned"),
-            },
+            }
             (Checksum::Absent, LockSource::Git { commit, .. }) => {
                 let _ = write!(row, "git:{}", commit.as_str());
             }
@@ -426,7 +542,12 @@ pub fn script_deps_digest(
         }
         joined.push_str(l.as_str());
     }
-    Ok(Some(crate::module::sha256_hex(joined.as_str().as_bytes())))
+    let digest = blaze_sha256::digest(joined.as_str().as_bytes());
+    let mut out = blaze_own::String::with_capacity_in(digest.len() * 2, alloc);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(Some(out))
 }
 
 /// Relative paths under a package directory that contribute to a workspace-member or path
@@ -436,22 +557,15 @@ pub fn script_deps_digest(
 /// binary sources do not recompile `build.rs` (rule 60) while edits to `build.rs`, its helper
 /// modules, or `Cargo.toml` immediately invalidate the build-script module key (rule 21).
 pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, std::io::Error> {
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut push_file = |rel: &str| -> Result<(), std::io::Error> {
+    let mut add_path = |rel: &str| {
         let norm = rel.trim_start_matches("./");
-        if norm.is_empty() || !seen.insert(norm.to_owned()) {
-            return Ok(());
+        if !norm.is_empty() {
+            seen.insert(norm.to_owned());
         }
-        let full = pkg_dir.join(norm);
-        if full.is_file() {
-            let bytes = std::fs::read(&full)?;
-            files.push((norm.to_owned(), bytes));
-        }
-        Ok(())
     };
-    push_file("Cargo.toml")?;
-    push_file(script_root)?;
+    add_path("Cargo.toml");
+    add_path(script_root);
     if let Ok(entries) = std::fs::read_dir(pkg_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -459,7 +573,7 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
                 && s.ends_with(".rs")
                 && entry.file_type().is_ok_and(|t| t.is_file())
             {
-                push_file(s)?;
+                add_path(s);
             }
         }
     }
@@ -480,12 +594,21 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
                 if ft.is_dir() {
                     stack.push(child);
                 } else if ft.is_file() && name.ends_with(".rs") {
-                    push_file(&child)?;
+                    add_path(&child);
                 }
             }
         }
     }
-    Ok(crate::module::files_digest(&mut files))
+    // `BTreeSet<String>` iterates in ascending byte order of relative path.
+    let mut hasher = crate::module::FilesHasher::new();
+    for norm in seen.iter() {
+        let full = pkg_dir.join(norm);
+        if full.is_file() {
+            let bytes = std::fs::read(&full)?;
+            hasher.update_file(norm.as_str(), bytes.as_slice());
+        }
+    }
+    Ok(blaze_hex::Hex(&hasher.finish()).to_string())
 }
 
 /// Why the module store could not answer a lookup: each names the path (rule 19), and none is
@@ -1273,6 +1396,7 @@ mod tests {
             version: Text::from_str_in("0.1.0", alloc),
             kind: UnitKind::BuildScript,
             for_host: true,
+            feature_side: blaze_unit_graph::HostFeatureSide::Target,
             edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
             crate_name: Text::from_str_in("build_script_build", alloc),
             root: Text::from_str_in("build.rs", alloc),
@@ -1288,6 +1412,7 @@ mod tests {
             version: Text::from_str_in("1.1.4", alloc),
             kind: UnitKind::Lib,
             for_host: true,
+            feature_side: blaze_unit_graph::HostFeatureSide::Host,
             edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
             crate_name: Text::from_str_in("rustix", alloc),
             root: Text::from_str_in("src/lib.rs", alloc),
@@ -1335,6 +1460,7 @@ mod tests {
             version: Text::from_str_in("0.1.0", alloc),
             kind: UnitKind::BuildScript,
             for_host: true,
+            feature_side: blaze_unit_graph::HostFeatureSide::Target,
             edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
             crate_name: Text::from_str_in("build_script_build", alloc),
             root: Text::from_str_in("build.rs", alloc),
@@ -1357,61 +1483,90 @@ mod tests {
         let lock_none = Lock::read(b"version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n", alloc).expect("lock_none");
         assert_eq!(super::script_deps_digest(&graph_empty, None, &lock_none, UnitId(0), |_| None).expect("frame ok"), None);
 
-        // Case B: `app` has a host-active build-dep `host_dep` AND a sibling WASI-only direct path build-dep `wasi_path`.
+        // Case B: `app` has a host-active build-dep `host_dep`, a WASI-only direct path build-dep
+        // `wasi_path` (resolved in `wasm_graph`), AND a normal workspace member dep `normal_dep`
+        // (present in `Cargo.lock` of `app` but NOT a build-dep). Editing `wasi_path` MUST change
+        // the digest via `wasm_graph`, while editing `normal_dep` MUST NEVER invoke `path_files`
+        // or change the digest (Rule 21: `UnitGraph`'s key does not hash normal deps -> prevents
+        // `TwoValues`; Rule 60: editing normal workspace crates never invalidates `build.rs`).
         let lock_sib_txt = "version = 4\n\n\
-            [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"host_dep\", \"wasi_path\"]\n\n\
-            [[package]]\nname = \"host_dep\"\nversion = \"0.1.0\"\n\n\
-            [[package]]\nname = \"wasi_path\"\nversion = \"0.1.0\"\n";
+            [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"host_dep\", \"normal_dep\", \"wasi_path\"]\n\n\
+            [[package]]\nname = \"host_dep\"\nversion = \"0.1.0\"\ndependencies = [\"dev_dep\"]\n\n\
+            [[package]]\nname = \"wasi_path\"\nversion = \"0.1.0\"\n\n\
+            [[package]]\nname = \"normal_dep\"\nversion = \"0.1.0\"\n\n\
+            [[package]]\nname = \"dev_dep\"\nversion = \"0.1.0\"\n";
         let lock_sib = Lock::read(lock_sib_txt.as_bytes(), alloc).expect("lock_sib");
-        let mut bs_deps = OwnVec::new_in(alloc);
-        bs_deps.push(UnitDep { name: Text::from_str_in("host_dep", alloc), unit: UnitId(1) });
+        let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[(&str, u32)]| {
+            let mut udeps = OwnVec::new_in(alloc);
+            for &(dname, uid) in deps {
+                udeps.push(UnitDep { name: Text::from_str_in(dname, alloc), unit: UnitId(uid) });
+            }
+            Unit {
+                package: LockId(pkg),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in("0.1.0", alloc),
+                kind,
+                for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Target,
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                crate_name: Text::from_str_in(name, alloc),
+                root: Text::from_str_in(if name == "app" { "build.rs" } else { "src/lib.rs" }, alloc),
+                features: OwnVec::new_in(alloc),
+                cfg: OwnVec::new_in(alloc),
+                deps: udeps,
+                build_script: None,
+                links: None,
+            }
+        };
         let mut units_sib = OwnVec::new_in(alloc);
-        units_sib.push(Unit {
-            package: LockId(0),
-            name: Text::from_str_in("app", alloc),
-            version: Text::from_str_in("0.1.0", alloc),
-            kind: UnitKind::BuildScript,
-            for_host: true,
-            edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
-            crate_name: Text::from_str_in("build_script_build", alloc),
-            root: Text::from_str_in("build.rs", alloc),
-            features: OwnVec::new_in(alloc),
-            cfg: OwnVec::new_in(alloc),
-            deps: bs_deps,
-            build_script: None,
-            links: None,
-        });
-        units_sib.push(Unit {
-            package: LockId(1),
-            name: Text::from_str_in("host_dep", alloc),
-            version: Text::from_str_in("0.1.0", alloc),
-            kind: UnitKind::Lib,
-            for_host: true,
-            edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
-            crate_name: Text::from_str_in("host_dep", alloc),
-            root: Text::from_str_in("src/lib.rs", alloc),
-            features: OwnVec::new_in(alloc),
-            cfg: OwnVec::new_in(alloc),
-            deps: OwnVec::new_in(alloc),
-            build_script: None,
-            links: None,
-        });
+        units_sib.push(mk_unit(0, "app", UnitKind::BuildScript, &[("host_dep", 1)]));
+        units_sib.push(mk_unit(1, "host_dep", UnitKind::Lib, &[]));
         let graph_sib = UnitGraph { units: units_sib, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
-        let sib_a = super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |id| match id {
+
+        let mut wg_sib_units = OwnVec::new_in(alloc);
+        wg_sib_units.push(mk_unit(0, "app", UnitKind::BuildScript, &[("host_dep", 1), ("wasi_path", 2)]));
+        wg_sib_units.push(mk_unit(1, "host_dep", UnitKind::Lib, &[]));
+        wg_sib_units.push(mk_unit(2, "wasi_path", UnitKind::Lib, &[]));
+        let wg_sib = UnitGraph { units: wg_sib_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        // With `wasm_graph`, `wasi_path` is hashed and changes the digest, while `normal_dep` (3)
+        // and `dev_dep` (4) are never even passed to `path_files`.
+        let sib_a = super::script_deps_digest(&graph_sib, Some(&wg_sib), &lock_sib, UnitId(0), |id| match id {
             LockId(1) => Some(String::from("host-v1")),
             LockId(2) => Some(String::from("wasi-v1")),
+            LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} when wasm_graph is present"),
             _ => None,
         })
         .expect("frame ok")
         .expect("sib a");
-        let sib_b = super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |id| match id {
+        let sib_b = super::script_deps_digest(&graph_sib, Some(&wg_sib), &lock_sib, UnitId(0), |id| match id {
             LockId(1) => Some(String::from("host-v1")),
             LockId(2) => Some(String::from("wasi-v2")),
+            LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} when wasm_graph is present"),
             _ => None,
         })
         .expect("frame ok")
         .expect("sib b");
         assert_ne!(sib_a, sib_b, "digest must change when a sibling direct WASI-only path build-dep changes");
+
+        // Without `wasm_graph` (minimal toolchain fallback), `normal_dep` (3) and `dev_dep` (4)
+        // must STILL never be passed to `path_files` (Rule 21: prevents `TwoValues` when normal
+        // or dev workspace crates are edited).
+        let no_wg_a = super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |id| match id {
+            LockId(1) => Some("host-v1".into()),
+            LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} outside active_graph"),
+            _ => None,
+        })
+        .expect("frame ok")
+        .expect("no_wg_a");
+        let no_wg_b = super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |id| match id {
+            LockId(1) => Some("host-v2".into()),
+            LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} outside active_graph"),
+            _ => None,
+        })
+        .expect("frame ok")
+        .expect("no_wg_b");
+        assert_ne!(no_wg_a, no_wg_b, "editing actual host build-dep must still move digest without wasm_graph");
 
         // Case C: when `wasm_graph` toggles a WASI-only dep feature (e.g. unified from a sibling),
         // `script_deps_digest` changes even when host `UnitGraph` and `Cargo.lock` are identical!
@@ -1429,6 +1584,7 @@ mod tests {
                 version: Text::from_str_in("0.1.0", alloc),
                 kind: UnitKind::BuildScript,
                 for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Target,
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
@@ -1444,6 +1600,7 @@ mod tests {
                 version: Text::from_str_in("0.1.0", alloc),
                 kind: UnitKind::Lib,
                 for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Host,
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("wasi_only", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
@@ -1497,6 +1654,7 @@ mod tests {
                 version: Text::from_str_in("0.1.0", alloc),
                 kind: UnitKind::BuildScript,
                 for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Target,
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
@@ -1512,6 +1670,7 @@ mod tests {
                 version: Text::from_str_in("0.1.0", alloc),
                 kind: UnitKind::Lib,
                 for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Host,
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
@@ -1527,6 +1686,7 @@ mod tests {
                 version: Text::from_str_in("0.1.0", alloc),
                 kind: UnitKind::Lib,
                 for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Host,
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("dup", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
@@ -1547,6 +1707,7 @@ mod tests {
                 version: Text::from_str_in("0.1.0", alloc),
                 kind: UnitKind::BuildScript,
                 for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Target,
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("build_script_build", alloc),
                 root: Text::from_str_in("build.rs", alloc),
@@ -1570,5 +1731,344 @@ mod tests {
             d_ab, d_ba,
             "swapping features A and B between two same-name/version packages from different sources must change script_deps_digest"
         );
+    }
+
+    #[test]
+    fn script_deps_digest_scopes_to_build_deps_when_wasm_graph_present_and_memoizes_path_files() {
+        use blaze_manifest::lock::{Lock, LockId};
+        use blaze_own::Vec as OwnVec;
+        use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitKind};
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // Lock packages:
+        //   0: app (depends on build_dep_direct, normal_or_dev_path in flat Cargo.lock deps)
+        //   1: build_dep_direct (path, depends on build_dep_trans)
+        //   2: build_dep_trans (path)
+        //   3: normal_or_dev_path (path — normal/dev dep of app, NOT a build-dependency!)
+        //   4: dep_bs_helper (path — build-dep of build_dep_direct's own build.rs)
+        let lock_txt = "version = 4\n\n\
+            [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"build_dep_direct\", \"normal_or_dev_path\"]\n\n\
+            [[package]]\nname = \"build_dep_direct\"\nversion = \"0.1.0\"\ndependencies = [\"build_dep_trans\", \"dep_bs_helper\"]\n\n\
+            [[package]]\nname = \"build_dep_trans\"\nversion = \"0.1.0\"\n\n\
+            [[package]]\nname = \"normal_or_dev_path\"\nversion = \"0.1.0\"\n\n\
+            [[package]]\nname = \"dep_bs_helper\"\nversion = \"0.1.0\"\n";
+        let lock = Lock::read(lock_txt.as_bytes(), alloc).expect("lock");
+
+        let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
+            let mut d = OwnVec::new_in(alloc);
+            for &(dn, du) in deps {
+                d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
+            }
+            let mut f = OwnVec::new_in(alloc);
+            for &feat in feats {
+                f.push(Text::from_str_in(feat, alloc));
+            }
+            let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
+            Unit {
+                package: LockId(pkg),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in("0.1.0", alloc),
+                kind,
+                for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Target,
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                crate_name: Text::from_str_in(name, alloc),
+                root: Text::from_str_in(root, alloc),
+                features: f,
+                cfg: OwnVec::new_in(alloc),
+                deps: d,
+                build_script: bs.map(UnitId),
+                links: None,
+            }
+        };
+
+        // Negative control 1: std-only build.rs with ZERO build-dependencies in wasm_graph,
+        // even though Cargo.lock lists path dependencies on `app`.
+        let mut units_zero = OwnVec::new_in(alloc);
+        units_zero.push(mk_unit(0, "app", UnitKind::BuildScript, &[], &[], None));
+        let graph_zero = UnitGraph { units: units_zero, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let mut zero_calls = Vec::new();
+        let zero_digest = super::script_deps_digest(&graph_zero, Some(&graph_zero), &lock, UnitId(0), |id| {
+            zero_calls.push(id);
+            Some(format!("digest-{}", id.0))
+        })
+        .expect("frame ok");
+        assert_eq!(zero_digest, None, "std-only build.rs with zero build-deps must return None when wasm_graph is present");
+        assert!(zero_calls.is_empty(), "zero build-deps must never hash normal/dev path deps in Cargo.lock");
+
+        // Positive + Negative control 2:
+        //   0: app BuildScript -> [1 (build_dep_direct), 5 (second unit of build_dep_direct with extra feature)]
+        //   1: build_dep_direct Lib -> [2 (build_dep_trans)], build_script = Some(3)
+        //   2: build_dep_trans Lib -> []
+        //   3: build_dep_direct BuildScript -> [4 (dep_bs_helper)]
+        //   4: dep_bs_helper Lib -> []
+        //   5: build_dep_direct Lib (feat "extra") -> [2 (build_dep_trans)]
+        // Note: LockId(3) (`normal_or_dev_path`) is in `app`'s Cargo.lock deps, NOT in the build-dep closure!
+        let mut units = OwnVec::new_in(alloc);
+        units.push(mk_unit(0, "app", UnitKind::BuildScript, &[], &[("build_dep_direct", 1), ("build_dep_direct_extra", 5)], None));
+        units.push(mk_unit(1, "build_dep_direct", UnitKind::Lib, &[], &[("build_dep_trans", 2)], Some(3)));
+        units.push(mk_unit(2, "build_dep_trans", UnitKind::Lib, &[], &[], None));
+        units.push(mk_unit(1, "build_dep_direct", UnitKind::BuildScript, &[], &[("dep_bs_helper", 4)], None));
+        units.push(mk_unit(4, "dep_bs_helper", UnitKind::Lib, &[], &[], None));
+        units.push(mk_unit(1, "build_dep_direct", UnitKind::Lib, &["extra"], &[("build_dep_trans", 2)], None));
+        let wg = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let run = |d1: &str, d2: &str, d3_normal: &str, d4_bs: &str| {
+            let mut calls = Vec::new();
+            let digest = super::script_deps_digest(&wg, Some(&wg), &lock, UnitId(0), |id| {
+                calls.push(id);
+                match id {
+                    LockId(1) => Some(d1.to_owned()),
+                    LockId(2) => Some(d2.to_owned()),
+                    LockId(3) => Some(d3_normal.to_owned()),
+                    LockId(4) => Some(d4_bs.to_owned()),
+                    _ => None,
+                }
+            })
+            .expect("frame ok")
+            .expect("some digest");
+            (digest, calls)
+        };
+
+        let (base, calls) = run("dir-v1", "trans-v1", "normal-v1", "helper-v1");
+        // Each reachable build-dep LockId must be queried AT MOST ONCE (even though LockId(1) has 2 units!).
+        assert_eq!(calls.iter().filter(|&&id| id == LockId(1)).count(), 1, "LockId(1) must be memoized to 1 call");
+        assert_eq!(calls.iter().filter(|&&id| id == LockId(2)).count(), 1, "LockId(2) must be queried once");
+        assert_eq!(calls.iter().filter(|&&id| id == LockId(4)).count(), 1, "LockId(4) (dep build-script dep) must be queried once");
+        // Negative control: normal/dev path dep LockId(3) must NEVER be queried or hashed.
+        assert!(!calls.contains(&LockId(3)), "normal/dev path dep must NEVER trigger path_files when wasm_graph is present");
+        let (same_after_normal_edit, _) = run("dir-v1", "trans-v1", "normal-v2", "helper-v1");
+        assert_eq!(base, same_after_normal_edit, "editing a normal/dev path dep must NOT change script_deps_digest");
+
+        // Positive controls: direct, transitive, and dep-build-script path deps MUST change digest.
+        let (changed_direct, _) = run("dir-v2", "trans-v1", "normal-v1", "helper-v1");
+        assert_ne!(base, changed_direct, "editing direct path build-dep must change script_deps_digest");
+        let (changed_trans, _) = run("dir-v1", "trans-v2", "normal-v1", "helper-v1");
+        assert_ne!(base, changed_trans, "editing transitive path build-dep must change script_deps_digest");
+        let (changed_helper, _) = run("dir-v1", "trans-v1", "normal-v1", "helper-v2");
+        assert_ne!(base, changed_helper, "editing path build-dep of a build-dep's build.rs must change script_deps_digest");
+
+        // Fallback mode (`wasm_graph = None`) must ALSO memoize `path_files` to at most once per LockId
+        // even when a package appears in both `lines` and `lock_lines`.
+        let mut fallback_calls = Vec::new();
+        let _ = super::script_deps_digest(&wg, None, &lock, UnitId(0), |id| {
+            fallback_calls.push(id);
+            Some(format!("fb-{}", id.0))
+        })
+        .expect("frame ok");
+        for pkg_idx in 0..5u32 {
+            assert!(
+                fallback_calls.iter().filter(|&&id| id == LockId(pkg_idx)).count() <= 1,
+                "fallback mode must call path_files at most once for LockId({pkg_idx})"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_script_files_digest_matches_exact_wire_format() {
+        let dir = std::env::temp_dir().join(format!("blaze-script-files-streaming-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).expect("mkdir build");
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::write(dir.join("Cargo.toml"), b"[package]\nname = \"s\"\n").expect("Cargo.toml");
+        std::fs::write(dir.join("build/main.rs"), b"mod helper; fn main() {}\n").expect("build/main.rs");
+        std::fs::write(dir.join("build/helper.rs"), b"pub fn h() {}\n").expect("build/helper.rs");
+        std::fs::write(dir.join("top.rs"), b"// top\n").expect("top.rs");
+        std::fs::write(dir.join("src/lib.rs"), b"// ignored by script_files_digest\n").expect("src/lib.rs");
+
+        let mut entries = vec![
+            ("Cargo.toml", &b"[package]\nname = \"s\"\n"[..]),
+            ("build/helper.rs", &b"pub fn h() {}\n"[..]),
+            ("build/main.rs", &b"mod helper; fn main() {}\n"[..]),
+            ("top.rs", &b"// top\n"[..]),
+        ];
+        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut wire = Vec::new();
+        for (p, b) in &entries {
+            wire.extend_from_slice(p.as_bytes());
+            wire.push(0);
+            wire.extend_from_slice(&(b.len() as u64).to_le_bytes());
+            wire.extend_from_slice(b);
+        }
+        let oracle = crate::module::sha256_hex(&wire);
+        assert_eq!(super::script_files_digest(&dir, "./build/main.rs").expect("digest"), oracle);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_deps_digest_rejects_mismatched_wasm_side_or_features_and_falls_back() {
+        use blaze_manifest::lock::{Lock, LockId};
+        use blaze_own::Vec as OwnVec;
+        use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitKind};
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let mk_lock = |reg_sum: &str| {
+            format!(
+                "version = 4\n\n\
+                 [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"host_dep\", \"reg_dep\", \"wasi_only_path\"]\n\n\
+                 [[package]]\nname = \"host_dep\"\nversion = \"0.1.0\"\n\n\
+                 [[package]]\nname = \"reg_dep\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{reg_sum}\"\n\n\
+                 [[package]]\nname = \"wasi_only_path\"\nversion = \"0.1.0\"\n"
+            )
+        };
+        let lock_a_txt = mk_lock("1111111111111111111111111111111111111111111111111111111111111111");
+        let lock_b_txt = mk_lock("2222222222222222222222222222222222222222222222222222222222222222");
+        let lock_a = Lock::read(lock_a_txt.as_bytes(), alloc).expect("lock_a");
+        let lock_b = Lock::read(lock_b_txt.as_bytes(), alloc).expect("lock_b");
+
+        let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, for_host: bool, feature_side: blaze_unit_graph::HostFeatureSide, feats: &[&str], deps: &[(&str, u32)], bs: Option<u32>| {
+            let mut d = OwnVec::new_in(alloc);
+            for &(dn, du) in deps {
+                d.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
+            }
+            let mut f = OwnVec::new_in(alloc);
+            for &feat in feats {
+                f.push(Text::from_str_in(feat, alloc));
+            }
+            let root = if kind == UnitKind::BuildScript { "build.rs" } else { "src/lib.rs" };
+            Unit {
+                package: LockId(pkg),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in("0.1.0", alloc),
+                kind,
+                for_host,
+                feature_side,
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                crate_name: Text::from_str_in(name, alloc),
+                root: Text::from_str_in(root, alloc),
+                features: f,
+                cfg: OwnVec::new_in(alloc),
+                deps: d,
+                build_script: bs.map(UnitId),
+                links: None,
+            }
+        };
+
+        use blaze_unit_graph::HostFeatureSide;
+        // Host graph: target-side `app` BuildScript (features=["want"]) -> `host_dep` (path).
+        let mut host_units = OwnVec::new_in(alloc);
+        host_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Target, &["want"], &[("host_dep", 1)], None));
+        host_units.push(mk_unit(1, "host_dep", UnitKind::Lib, true, HostFeatureSide::Host, &[], &[], None));
+        host_units.push(mk_unit(0, "app", UnitKind::Lib, false, HostFeatureSide::Target, &["want"], &[], Some(0)));
+        let host_graph = UnitGraph { units: host_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        // Case 1: wasm_graph only has `app` BuildScript with WRONG features (`["other"]`) and empty deps.
+        let mut wg_feats_units = OwnVec::new_in(alloc);
+        wg_feats_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Target, &["other"], &[], None));
+        wg_feats_units.push(mk_unit(0, "app", UnitKind::Lib, false, HostFeatureSide::Target, &["other"], &[], Some(0)));
+        let wg_wrong_feats = UnitGraph { units: wg_feats_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        // Case 2: wasm_graph only has `app` BuildScript with WRONG HostFeatureSide (host-side) and empty deps.
+        let mut wg_side_units = OwnVec::new_in(alloc);
+        wg_side_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["want"], &[], None));
+        wg_side_units.push(mk_unit(0, "app", UnitKind::Lib, true, HostFeatureSide::Host, &["want"], &[], Some(0)));
+        let wg_wrong_side = UnitGraph { units: wg_side_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let fallback_v1 = super::script_deps_digest(&host_graph, None, &lock_a, UnitId(0), |id| (id == LockId(1)).then(|| "h-v1".to_owned()))
+            .expect("ok")
+            .expect("fallback digest");
+        let fallback_v2 = super::script_deps_digest(&host_graph, None, &lock_a, UnitId(0), |id| (id == LockId(1)).then(|| "h-v2".to_owned()))
+            .expect("ok")
+            .expect("fallback digest v2");
+        assert_ne!(fallback_v1, fallback_v2);
+
+        for (label, wg) in [("wrong features", &wg_wrong_feats), ("wrong side", &wg_wrong_side)] {
+            let run_wg = |lock: &Lock<'_>, host_hex: &str, wasi_hex: &str| {
+                super::script_deps_digest(&host_graph, Some(wg), lock, UnitId(0), |id| match id {
+                    LockId(1) => Some(host_hex.to_owned()),
+                    LockId(3) => Some(wasi_hex.to_owned()),
+                    _ => None,
+                })
+                .expect("ok")
+                .expect("mismatched wasm root must not return None")
+            };
+            let d1 = run_wg(&lock_a, "h-v1", "w-v1");
+            let d_host_edit = run_wg(&lock_a, "h-v2", "w-v1");
+            let d_wasi_path_edit = run_wg(&lock_a, "h-v1", "w-v2");
+            let d_lock_b = run_wg(&lock_b, "h-v1", "w-v1");
+            assert_ne!(d1, d_host_edit, "{label}: must still cover host path build-dep");
+            assert_ne!(d1, d_wasi_path_edit, "{label}: must pin WASI-only lock path build-dep by its actual contents");
+            assert_ne!(d1, d_lock_b, "{label}: must still cover lock-pinned dep in fallback mode");
+        }
+
+        // Case 3 (Wave 14 PR 3 positive control): host-side `app` BuildScript in host_graph matches
+        // an orphan (`saw_server == false`) host-side `app` BuildScript in wasm_graph with zero
+        // deps, returning `Ok(None)` instead of falling back to the lock walk.
+        let mut host_side_units = OwnVec::new_in(alloc);
+        host_side_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["want"], &[("host_dep", 1)], None));
+        host_side_units.push(mk_unit(1, "host_dep", UnitKind::Lib, true, HostFeatureSide::Host, &[], &[], None));
+        host_side_units.push(mk_unit(0, "app", UnitKind::Lib, true, HostFeatureSide::Host, &["want"], &[], Some(0)));
+        let host_side_graph = UnitGraph { units: host_side_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let mut wg_orphan_host_units = OwnVec::new_in(alloc);
+        wg_orphan_host_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["want"], &[], None));
+        let wg_orphan_host = UnitGraph { units: wg_orphan_host_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        assert_eq!(
+            super::script_deps_digest(&host_side_graph, Some(&wg_orphan_host), &lock_a, UnitId(0), |_| None).expect("ok"),
+            None,
+            "orphan Host-side BuildScript in wasm_graph must match Host-side root instead of falling back"
+        );
+
+        // Case 4 (libc 0.2.191 / rustix regression): WASI-only target dep adds `extra_traits` to
+        // Host-side `app` BuildScript (`["default", "std"]` -> `["default", "extra_traits", "std"]`).
+        // Must match wasm_graph without falling back to Cargo.lock, AND must return a distinct
+        // `Some(digest)` covering the WASI-added root features (Rule 21).
+        let mut host_libc_units = OwnVec::new_in(alloc);
+        host_libc_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "std"], &[], None));
+        host_libc_units.push(mk_unit(0, "app", UnitKind::Lib, true, HostFeatureSide::Host, &["default", "std"], &[], Some(0)));
+        let host_libc_graph = UnitGraph { units: host_libc_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let mut wg_sup_a_units = OwnVec::new_in(alloc);
+        wg_sup_a_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_traits", "std"], &[], None));
+        let wg_sup_a = UnitGraph { units: wg_sup_a_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let mut wg_sup_b_units = OwnVec::new_in(alloc);
+        wg_sup_b_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_other", "std"], &[], None));
+        let wg_sup_b = UnitGraph { units: wg_sup_b_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let d_sup_a = super::script_deps_digest(&host_libc_graph, Some(&wg_sup_a), &lock_a, UnitId(0), |id| {
+            panic!("matched superset wasm root with zero build-deps must not fall back to lock path dep {id:?}")
+        })
+        .expect("ok")
+        .expect("WASI-added root features must produce Some(digest) for Rule 21");
+        let d_sup_b = super::script_deps_digest(&host_libc_graph, Some(&wg_sup_b), &lock_a, UnitId(0), |id| {
+            panic!("matched superset wasm root with zero build-deps must not fall back to lock path dep {id:?}")
+        })
+        .expect("ok")
+        .expect("second WASI-added root feature set must produce Some(digest)");
+        assert_ne!(d_sup_a, d_sup_b, "distinct WASI-added root features must produce distinct deps digests");
+
+        // Negative controls for superset matching:
+        // - Wrong HostFeatureSide (Target vs Host) still falls back (reads lock).
+        // - Missing requested feature (`["default", "missing", "std"]` vs `["default", "extra_traits", "std"]`) falls back.
+        // - Ambiguous superset (two distinct superset units on the same side) falls back.
+        let mut host_target_libc_units = OwnVec::new_in(alloc);
+        host_target_libc_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Target, &["default", "std"], &[], None));
+        let host_target_libc = UnitGraph { units: host_target_libc_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let mut host_missing_libc_units = OwnVec::new_in(alloc);
+        host_missing_libc_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "missing", "std"], &[], None));
+        let host_missing_libc = UnitGraph { units: host_missing_libc_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        let mut wg_ambig_units = OwnVec::new_in(alloc);
+        wg_ambig_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_a", "std"], &[], None));
+        wg_ambig_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_b", "std"], &[], None));
+        let wg_ambig = UnitGraph { units: wg_ambig_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+
+        for (label, hg, wg) in [
+            ("wrong side superset", &host_target_libc, &wg_sup_a),
+            ("missing requested feature", &host_missing_libc, &wg_sup_a),
+            ("ambiguous supersets", &host_libc_graph, &wg_ambig),
+        ] {
+            let d_lock_a = super::script_deps_digest(hg, Some(wg), &lock_a, UnitId(0), |id| (id == LockId(3)).then(|| "w-v1".to_owned()))
+                .expect("ok")
+                .expect("fallback must return Some");
+            let d_lock_b = super::script_deps_digest(hg, Some(wg), &lock_b, UnitId(0), |id| (id == LockId(3)).then(|| "w-v1".to_owned()))
+                .expect("ok")
+                .expect("fallback must return Some for lock_b");
+            assert_ne!(d_lock_a, d_lock_b, "{label}: must fall back to lock walk instead of matching invalid wasm root");
+        }
     }
 }

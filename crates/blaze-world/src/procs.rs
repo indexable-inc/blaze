@@ -77,7 +77,9 @@ impl MacroIdentity {
     /// Folds the resolved `wasm64-blaze-wasip1` dependency closure's unified features (bound to
     /// each package's source pin) into this identity's `deps` digest so enabling, removing, or
     /// swapping features across dependencies (including same-name/same-version packages from
-    /// different sources) invalidates the proc-macro module key (rule 21).
+    /// different sources and dependency build-scripts) invalidates the proc-macro module key
+    /// (rule 21). Refuses mismatched `wasm_graph` roots and unpinned reachable path dependencies
+    /// with [`Unidentified::Closure`].
     pub fn with_wasm_features<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
         mut self,
         lock: &Lock<'_>,
@@ -85,10 +87,22 @@ impl MacroIdentity {
         package: LockId,
         path_files: impl FnMut(LockId) -> Option<D>,
         alloc: A,
-    ) -> Self {
-        let folded = blaze_proc_macro::module::deps_with_wasm_features(&self.deps, lock, wasm_graph, package, &self.features, path_files, alloc);
+    ) -> Result<Self, Unidentified> {
+        let folded = blaze_proc_macro::module::deps_with_wasm_features(&self.deps, lock, wasm_graph, package, &self.features, path_files, alloc)
+            .map_err(Unidentified::Closure)?;
         self.deps.clear();
         self.deps.push_str(folded.as_str());
+        Ok(self)
+    }
+
+    /// Folds the 64-hex digest of dependency build-script probe/pin inputs into `self.deps`
+    /// when this proc-macro's `wasm64-blaze-wasip1` closure runs dependency build scripts
+    /// (rule 21: changes to C-probe clang/SDK identity or derived-fact pins invalidate cached
+    /// wasm64 proc-macro modules).
+    pub fn with_dep_probes(mut self, probes_hex: &str) -> Self {
+        self.deps.push_str("\ndep-probes ");
+        self.deps.push_str(probes_hex);
+        self.deps = blaze_proc_macro::module::sha256_hex(self.deps.as_bytes());
         self
     }
 }
@@ -290,8 +304,9 @@ pub fn register_macro_crates<'u, A: core::alloc::Allocator + Copy>(
         let path_files = |id| match path_dir(id) {
             None => Ok(None),
             Some(dir) => {
-                let mut listed = blaze_proc_macro::module::package_files(&dir).map_err(|error| ProcsError::Files { at: dir.clone(), error })?;
-                Ok(Some(blaze_proc_macro::module::files_digest(&mut listed)))
+                let hex = blaze_proc_macro::module::package_files_digest_in(&dir, alloc)
+                    .map_err(|error| ProcsError::Files { at: dir.clone(), error })?;
+                Ok(Some(hex))
             }
         };
         let identity = match identify(lock, &locked, &git_folders, graph, unit, path_files, alloc)? {
