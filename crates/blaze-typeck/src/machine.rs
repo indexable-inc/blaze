@@ -91,6 +91,11 @@ pub(crate) enum Plant {
     /// (`suite::deferred_place::a_deferred_projection_is_at_the_relating_expression`).
     #[cfg(test)]
     ObligationsWithoutPlace,
+    /// Every trait in a written `dyn` taken as dyn compatible, the state before the rule was
+    /// wired (`suite::dyn_objects::control_dyn_incompatible_unreported`), through
+    /// `dyn_compat::DynPlant::AllCompatible`.
+    #[cfg(test)]
+    DynAllCompatible,
 }
 
 /// What the context expects of an expression (rustc's `Expectation`).
@@ -2766,7 +2771,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if self.dyn_seen.contains(&principal) {
             return Ok(());
         }
-        match crate::dyn_compat::verdict(&mut self.reads, principal)? {
+        let plant = match self.plant {
+            #[cfg(test)]
+            Plant::DynAllCompatible => crate::dyn_compat::DynPlant::AllCompatible,
+            _ => crate::dyn_compat::DynPlant::None,
+        };
+        match crate::dyn_compat::verdict_planted(&mut self.reads, principal, plant)? {
             crate::dyn_compat::Verdict::Compatible => {}
             crate::dyn_compat::Verdict::Not { trait_, by, member, rule } => {
                 self.errors += 1;

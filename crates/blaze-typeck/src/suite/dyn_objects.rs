@@ -376,6 +376,11 @@ fn dynamic_ok_leaves_the_world_unwritten() {
 /// u8; }`, `trait Tr { const N: u8; }`, `trait Ok { fn m(&self) -> u8; }`: the codes, names
 /// and rules of the body's diagnostics.
 fn dyn_incompatible_diags() -> Vec<(&'static str, Option<Name>, Option<crate::dyn_compat::DynRule>)> {
+    dyn_incompatible_diags_with(Plant::None)
+}
+
+/// [`dyn_incompatible_diags`] checked under `plant`.
+fn dyn_incompatible_diags_with(plant: Plant) -> Vec<(&'static str, Option<Name>, Option<crate::dyn_compat::DynRule>)> {
     use crate::dyn_compat::{MemberFacts, MemberShape};
     let mut fx = Fx::new();
     let sized = fx.tr("Sized", 1, Vec::new(), &[]);
@@ -403,7 +408,7 @@ fn dyn_incompatible_diags() -> Vec<(&'static str, Option<Name>, Option<crate::dy
         let _ = b.param(p);
     }
     let root = b.block(&[], None);
-    let c = check_body(&fx, &b, fx.key_of("f"), root, Plant::None, InferPlant::None);
+    let c = check_body(&fx, &b, fx.key_of("f"), root, plant, InferPlant::None);
     let rule = |d: &crate::diag::Diag| match d.because {
         Some(crate::diag::Because::Dyn { rule, .. }) => Some(rule),
         _ => None,
@@ -433,13 +438,11 @@ fn dyn_incompatible_trait_is_e0038_once() {
     assert_eq!(dyn_incompatible_diags(), dyn_incompatible_want());
 }
 
-/// Control: with every member taken as compatible (`PLANT_ALL_COMPATIBLE`, the state before
+/// Control: with every member taken as compatible (`Plant::DynAllCompatible`, the state before
 /// the rule was wired) the case above must miss.
 #[test]
 fn control_dyn_incompatible_unreported() {
-    crate::dyn_compat::PLANT_ALL_COMPATIBLE.with(|p| p.set(true));
-    let got = dyn_incompatible_diags();
-    crate::dyn_compat::PLANT_ALL_COMPATIBLE.with(|p| p.set(false));
+    let got = dyn_incompatible_diags_with(Plant::DynAllCompatible);
     assert!(got.is_empty() && got != dyn_incompatible_want(), "the planted bug was not caught: {got:?}");
 }
 
