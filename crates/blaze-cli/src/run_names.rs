@@ -46,6 +46,22 @@ use crate::job_texts::{JobTexts, Packs};
 use crate::proc_runner::ProcRunner;
 use crate::store::{SharedSnapshot, Store, StoreSnapshot};
 
+/// Why run_names.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The snapshot's refusal of a build-script record, kept as the words of why a crate's
+    /// environment could not be made ([`RunEnvs`]).
+    EnvWords,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::EnvWords => "env-words: a crate's environment made by need keeps why it could not be made as words (`RunEnvs::made`, job_texts.rs `EnvsByNeed`), and each `env!` and include of that crate is refused by name; the snapshot's refusal is named in them",
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "run_names_tests.rs"]
 mod tests;
@@ -1749,7 +1765,10 @@ impl<'n> RunEnvs<'n> {
             Some(name) => {
                 let found = self.scripts.binary_search_by_key(&at, |(row, _)| *row).ok().and_then(|i| self.scripts.get(i)).filter(|(_, input)| input.name == name);
                 let (_, input) = found.ok_or("its build-script run has no row in the answer, or a row that failed (run_names.rs `Program::scripts`)")?;
-                let bytes = self.snapshot.get(input.at).map_err(|_| "its build-script record could not be read from the store's snapshot")?;
+                let bytes = self.snapshot.get(input.at).map_err(|why| {
+                    bstd::error::ignored(why, Ignore::EnvWords);
+                    "its build-script record could not be read from the store's snapshot (the snapshot refused the read)"
+                })?;
                 let bytes = bytes.ok_or("its build-script record is not in the store's snapshot")?;
                 match blaze_drive::record::open(bytes) {
                     Ok(blaze_drive::record::Stored::Whole(view)) => Some(view.payload),
