@@ -904,18 +904,22 @@ pub struct FileCounts {
 /// A function of the rows and the names: in the record's order (trait path, module, key)
 /// `file_row` resolves each run of equal (trait path, module) once, and the impls read from
 /// text are filed by key. Every impl of `rows` is handed over exactly once.
-pub(crate) fn file_rows<'n, S: NamesSource<'n>>(names: S, krate: usize, rows: &[ImplRow<'n>], each: &mut dyn FnMut(Filing)) -> FileCounts {
-    file_rows_in(names, krate, rows, None, default_alloc(), each)
+/// `alloc` holds the filing's scratch (each run's resolved self types and path segments).
+pub(crate) fn file_rows<'n, S: NamesSource<'n>>(names: S, krate: usize, rows: &[ImplRow<'n>], each: &mut dyn FnMut(Filing), alloc: blaze_own::Alloc<'_>) -> FileCounts {
+    file_rows_in(names, krate, rows, None, alloc, each)
 }
 
+/// As [`file_rows`] with the alias cache; the scratch is in the cache's allocator where there
+/// is a cache, else in `alloc` (the index's).
 fn file_rows_with_aliases<'n, S: NamesSource<'n>>(
     names: S,
     krate: usize,
     rows: &[ImplRow<'n>],
     aliases: Option<&mut AliasShapes>,
+    alloc: blaze_own::Alloc<'static>,
     each: &mut dyn FnMut(Filing),
 ) -> FileCounts {
-    let alloc = aliases.as_ref().map_or_else(default_alloc, |cache| *cache.allocator());
+    let alloc = aliases.as_ref().map_or(alloc, |cache| *cache.allocator());
     file_rows_in(names, krate, rows, aliases, alloc, each)
 }
 
@@ -1704,7 +1708,7 @@ impl Buckets {
         out
     }
 
-    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> blaze_own::Vec<BucketRead, Global> {
+    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> blaze_own::Vec<BucketRead, blaze_own::Alloc<'static>> {
         self.index().trait_reads(trait_, shape)
     }
 
@@ -1736,7 +1740,7 @@ impl Buckets {
         self.index().crates_asked()
     }
 
-    pub fn crates_asked_sorted(&self) -> blaze_own::Vec<usize, Global> {
+    pub fn crates_asked_sorted(&self) -> blaze_own::Vec<usize, blaze_own::Alloc<'static>> {
         self.index().crates_asked_sorted()
     }
 
@@ -2314,8 +2318,8 @@ impl Buckets {
 
     /// Every trait question answered so far, with its answer, in a stable order (for a work
     /// list naming what selection was asked and what it found).
-    pub fn answered(&self) -> Vec<(ItemKey, Shape, &[ItemKey]), Global> {
-        let mut out = Vec::new_in(Global);
+    pub fn answered(&self) -> Vec<(ItemKey, Shape, &[ItemKey]), blaze_own::Alloc<'static>> {
+        let mut out = Vec::new_in(self.alloc);
         // One row per question and sight ([`Seen`]): two rows of one question differ in their
         // impls, which order them too (equal rows print the same, in whichever order).
         out.extend(self.answers.iter().map(|(&(t, s, _), v)| (t, s, v.as_slice())));
