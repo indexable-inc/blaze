@@ -322,12 +322,16 @@ pub(crate) fn open_pack_file_items<'n>(
 }
 
 /// One immutable pack file's cached `FileItems` entry: either a zero-copy CAS snapshot hit
-/// (no heap buffer copied) or an in-memory 16-aligned buffer built on a CAS miss.
-enum CachedPackFileItems {
+/// (no heap buffer copied) or an in-memory 16-aligned buffer built on a CAS miss. A snapshot hit
+/// keeps the view [`open_pack_file_items`] checked, borrowed from the request's snapshot (`'r`):
+/// a later ask neither reads the snapshot again nor re-checks the record (rule 74), so it has no
+/// snapshot refusal to answer.
+enum CachedPackFileItems<'r> {
     Snapshot {
         edition: u8,
-        key: Key,
         text_digest: ContentId,
+        surface: ContentId,
+        view: blaze_surface::FileItemsView<'r>,
     },
     Owned {
         edition: u8,
@@ -340,7 +344,7 @@ enum CachedPackFileItems {
     },
 }
 
-impl CachedPackFileItems {
+impl CachedPackFileItems<'_> {
     fn edition(&self) -> u8 {
         match self {
             CachedPackFileItems::Snapshot { edition, .. } | CachedPackFileItems::Owned { edition, .. } => *edition,
@@ -353,29 +357,9 @@ impl CachedPackFileItems {
         }
     }
 
-    fn open<'s>(&'s self, snapshot: &'s StoreSnapshot, file: u32, text: &'s str) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
+    fn open<'s>(&'s self, file: u32, text: &'s str) -> Option<Result<CurrentFile<'s>, ItemsRecordError>> {
         match self {
-            CachedPackFileItems::Snapshot { key, text_digest, .. } => {
-                let bytes = match snapshot.get(*key) {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => {
-                        return Some(Err(ItemsRecordError::FileItemsUnavailable {
-                            file,
-                            what: "cached pack FileItems record disappeared from committed snapshot (front_load.rs)",
-                        }));
-                    }
-                    Err(_) => {
-                        return Some(Err(ItemsRecordError::FileItemsUnavailable {
-                            file,
-                            what: "reading cached pack FileItems record from committed snapshot failed (front_load.rs)",
-                        }));
-                    }
-                };
-                match open_pack_file_items(bytes, file, *text_digest) {
-                    Ok((surface, view)) => Some(Ok(CurrentFile { text, surface, view })),
-                    Err(err) => Some(Err(err)),
-                }
-            }
+            CachedPackFileItems::Snapshot { surface, view, .. } => Some(Ok(CurrentFile { text, surface: *surface, view: *view })),
             CachedPackFileItems::Owned { surface, buf, offset, len, .. } => {
                 let end = offset.checked_add(*len)?;
                 let bytes = buf.get(*offset..end)?;
@@ -406,7 +390,7 @@ pub(crate) struct ScopeRecords<'r> {
     /// Shared per-`(world_at, file)` `FileItems` outline cache across all workers and epochs,
     /// covering both packed dependency/toolchain crates and checkout crates when planned file
     /// outlines are absent (e.g. `blaze build` / `blaze test` codegen workers). Allocated lazily.
-    file_caches: OnceLock<blaze_own::Vec<OnceLock<blaze_own::Vec<OnceLock<CachedPackFileItems>, blaze_own::SharedAlloc<'static>>>, blaze_own::SharedAlloc<'static>>>,
+    file_caches: OnceLock<blaze_own::Vec<OnceLock<blaze_own::Vec<OnceLock<CachedPackFileItems<'r>>, blaze_own::SharedAlloc<'static>>>, blaze_own::SharedAlloc<'static>>>,
     /// Hot counters isolated onto separate 128-byte cache lines ([`CachePadded`], rule 86) so
     /// 128 workers opening scope crates never false-share `asks`/`opened`/`bytes` with `slots`.
     asks: CachePadded<core::sync::atomic::AtomicU64>,
@@ -465,17 +449,19 @@ impl<'r> ScopeRecords<'r> {
             if verify_digest && entry.text_digest() != ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()) {
                 return None;
             }
-            return entry.open(self.snapshot, file, text);
+            return entry.open(file, text);
         }
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
         let key = pack_file_items_key(edition, digest);
-        match self.snapshot.get(key) {
+        // Borrowed for the request (`'r`), so the checked view can be kept in the cell.
+        let snapshot: &'r StoreSnapshot = self.snapshot;
+        match snapshot.get(key) {
             Ok(Some(bytes)) => {
                 let (surface, view) = match open_pack_file_items(bytes, file, digest) {
                     Ok(opened) => opened,
                     Err(err) => return Some(Err(err)),
                 };
-                let _ = cell.set(CachedPackFileItems::Snapshot { edition: edition.byte(), key, text_digest: digest });
+                let _ = cell.set(CachedPackFileItems::Snapshot { edition: edition.byte(), text_digest: digest, surface, view });
                 return Some(Ok(CurrentFile { text, surface, view }));
             }
             Ok(None) => {}
@@ -523,7 +509,7 @@ impl<'r> ScopeRecords<'r> {
         if verify_digest && entry.text_digest() != digest {
             return None;
         }
-        entry.open(self.snapshot, file, text)
+        entry.open(file, text)
     }
 
     /// What it did so far.
