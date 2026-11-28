@@ -85,7 +85,6 @@ pub fn features<'a>(triple: &'a str, cpu: &'a str) -> Result<&'static [&'static 
 
 #[cfg(test)]
 mod tests {
-    use std::string::ToString;
     /// Apple's M1 to M3 are LLVM aliases (`apple-m1` of `apple-a14`) that rustc's list of CPUs
     /// leaves out: each has its CPU's features, and every table is sorted for its searches.
     #[test]
@@ -97,7 +96,8 @@ mod tests {
             assert_eq!(super::features(darwin, alias), super::features(darwin, cpu), "{alias}");
         }
         assert!(super::features(darwin, "apple-m4").unwrap().contains(&"sme"));
-        let unknown = super::features(darwin, "apple-m99").unwrap_err().to_string();
+        let error = super::features(darwin, "apple-m99").unwrap_err();
+        let unknown = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "{error}");
         assert!(unknown.contains("apple-m99") && unknown.contains(darwin), "{unknown}");
         assert!(super::table::TARGETS.is_sorted_by(|a, b| a.0 < b.0));
         for (triple, cpus) in super::table::TARGETS {

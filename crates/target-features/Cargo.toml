@@ -5,7 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -17,9 +17,15 @@ doctest = false
 blaze-ids.workspace = true
 blaze-own.workspace = true
 blaze-phf.workspace = true
+# bstd: what `std` names under the blaze edition.
+blaze-std.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
+# `blaze_own::testing::heap()`: the tests' root allocator (D102).
+blaze-own = { workspace = true, features = ["testing"] }
+# The tests' oracle maps and sets.
+blaze-hash.workspace = true
 
 [lints]
 workspace = true
