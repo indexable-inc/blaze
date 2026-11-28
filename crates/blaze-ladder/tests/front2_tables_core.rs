@@ -181,7 +181,7 @@ struct Answer {
 /// `q` asked alone, in a fresh index over `source`, as the check asks it (`make_once`): its
 /// answer and how many (crate, bucket) it read.
 fn alone<B: BucketSource>(source: &B, records: &'static Records<'static>, keys: &mut Keys, store: &mut Store<'static>, q: Ask) -> (Answer, u32) {
-    let mut b = Buckets::lazy(records);
+    let mut b = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
     prepare_home(records, keys, store, q).unwrap_or_else(|e| panic!("{q:?}: prepare coherence: {e}"));
     let home = match q {
         Ask::Trait(t, shape) => trait_home(records, keys, store, t, shape).unwrap_or_else(|e| panic!("{q:?}: trait home: {e}")),

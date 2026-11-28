@@ -306,7 +306,7 @@ fn a_primitive_self_impl_outside_core_answers_its_goal() {
             Some(u) => Shape::Uint(u),
             None => Shape::Adt(checker_of(self_key)),
         };
-        let mut b = Buckets::lazy(records);
+        let mut b = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
         b.admit(records, Homes::ANY);
         let keys = Keys::new();
         b.admit_asked(records, &keys, Homes::ANY, Ask::Trait(checker_of(mul), shape)).unwrap_or_else(|e| panic!("admit `Mul` at {shape:?}: {e}"));

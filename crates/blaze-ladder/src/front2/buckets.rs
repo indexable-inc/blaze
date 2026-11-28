@@ -1,7 +1,7 @@
 //! Impl selection by need: `World::impls_of(trait, shape)` and `World::inherent(shape, name)`
 //! lower only the impls that can answer them.
 //!
-//! [`Buckets::new`] reads every impl header of the program's [`Index`] as written, lowering
+//! [`Buckets::new_in`] reads every impl header of the program's [`Index`] as written, lowering
 //! none: the header is parsed, its trait path and the outermost constructor of its self type
 //! are resolved through the names library, and the impl is filed under (trait, [`Shape`]).
 //! An impl whose self type's head is no constructor read here (a parameter: a blanket impl; an
@@ -589,10 +589,6 @@ enum PathSelf {
 /// With it, whether the impl is a BLANKET trait impl: its self type as written is one name that
 /// is one of its own generic parameters (`impl<T> Tr<..> for T`), read from the same tokens
 /// ([`Homes::blanket`] says which questions such an impl can answer).
-fn default_alloc() -> blaze_own::Alloc<'static> {
-    blaze_own::Alloc::global()
-}
-
 fn written_trait<'n, S: NamesSource<'n>>(names: S, at: &super::index::ImplAt<'n>, alloc: blaze_own::Alloc<'_>) -> (Option<&'n str>, bool) {
     // A crate with no edition (over records: no items record, filed by the source) reads as a
     // header that does not read.
@@ -1432,7 +1428,7 @@ pub struct BucketIndex {
     /// header did not name their trait: each is a defect of the lowering or of the block's
     /// module to remove at its home, counted here so it is seen. A set: [`Buckets::answer`]
     /// asks it of each candidate (it was a vector searched by halves that, over
-    /// [`Buckets::lazy`], was never sorted across crates, so a search could miss a member).
+    /// [`Buckets::lazy_in`], was never sorted across crates, so a search could miss a member).
     pub by_text: HashSet<LibKey, blaze_own::Alloc<'static>>,
     /// The blanket trait impls (`impl<T> Tr<..> for T`, by their header's tokens:
     /// [`written_trait`]), read or unread: each is judged by [`Homes::blanket`], so an
@@ -1444,13 +1440,13 @@ pub struct BucketIndex {
     /// so a refused one is no gap of a question at a primitive, a parameter or a type of
     /// another crate.
     bounded: HashMap<LibKey, usize, blaze_own::Alloc<'static>>,
-    /// Over [`Buckets::lazy`]: per crate, whether its impls were filed ([`Buckets::admit`]).
-    /// Empty over [`Buckets::new`], which files every crate's.
+    /// Over [`Buckets::lazy_in`]: per crate, whether its impls were filed ([`Buckets::admit`]).
+    /// Empty over [`Buckets::new_in`], which files every crate's.
     lazy_filed: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
-    /// Over [`Buckets::lazy`]: how many impls [`Buckets::admit`] filed from their rows of the
+    /// Over [`Buckets::lazy_in`]: how many impls [`Buckets::admit`] filed from their rows of the
     /// items record, no text opened ([`file_row`]).
     pub filed_from_rows: u32,
-    /// Over [`Buckets::lazy`]: how many impls [`Buckets::admit`] filed from their header's
+    /// Over [`Buckets::lazy_in`]: how many impls [`Buckets::admit`] filed from their header's
     /// text (every impl of a source with no impl rows; else those a row does not file).
     pub filed_from_text: u32,
     /// Why each impl a row did not file was read from text, counted by class ([`RowMiss`] as
@@ -1500,14 +1496,9 @@ impl Buckets {
     }
 
     /// The impl index the names source `names` is answered from: over the solved names every
-    /// impl filed now ([`Buckets::new`]), over records none ([`Buckets::lazy`]). The one maker
-    /// both paths call: check.rs `make_once` on the first impl fill, and `check_rounds_as`
-    /// before round 0 of a seeded body.
-    pub fn for_source<'n, S: NamesSource<'n>>(names: S, index: &Index<'_>) -> Buckets {
-        Self::for_source_in(names, index, default_alloc())
-    }
-
-    /// As [`Buckets::for_source`], backing the bucket tables and answers in `alloc`.
+    /// impl filed now ([`Buckets::new_in`]), over records none ([`Buckets::lazy_in`]). The one
+    /// maker both paths call: check.rs `make_once` on the first impl fill, and `check_rounds_as`
+    /// before round 0 of a seeded body. The bucket tables and answers are backed in `alloc`.
     pub fn for_source_in<'n, S: NamesSource<'n>>(names: S, index: &Index<'_>, alloc: blaze_own::Alloc<'static>) -> Buckets {
         match names.solved() {
             Some(solved) => Buckets::new_in(solved, index, alloc),
@@ -1520,12 +1511,8 @@ impl Buckets {
         self.alloc
     }
 
-    /// Files every impl of `index` by its header as written.
-    pub fn new(names: &Names<'_>, index: &Index<'_>) -> Buckets {
-        Self::new_in(names, index, default_alloc())
-    }
-
-    /// As [`Buckets::new`], backing the bucket tables and answers in `alloc`.
+    /// Files every impl of `index` by its header as written, backing the bucket tables and
+    /// answers in `alloc`.
     pub fn new_in(names: &Names<'_>, index: &Index<'_>, alloc: blaze_own::Alloc<'static>) -> Buckets {
         let mut b = BucketIndex::empty_in(alloc);
         b.krates.extend(index.impls.iter().map(|at| (at.key, at.krate)));
@@ -1554,12 +1541,8 @@ impl Buckets {
 
     /// The front end over records: no impl is filed when this is made. Before each question,
     /// [`Buckets::admit`] files the impls of the crates the question's home admits, from the
-    /// source's impl rows ([`NamesSource::each_impl`]); a crate is filed once.
-    pub fn lazy<'n, S: NamesSource<'n>>(names: S) -> Buckets {
-        Self::lazy_in(names, default_alloc())
-    }
-
-    /// As [`Buckets::lazy`], backing the bucket tables and answers in `alloc`.
+    /// source's impl rows ([`NamesSource::each_impl`]); a crate is filed once. The bucket tables
+    /// and answers are backed in `alloc`.
     pub fn lazy_in<'n, S: NamesSource<'n>>(names: S, alloc: blaze_own::Alloc<'static>) -> Buckets {
         let mut b = BucketIndex::empty_in(alloc);
         let crates = names.crate_count();
@@ -1813,14 +1796,14 @@ impl BucketIndex {
         self.no_rows = true;
     }
 
-    /// Whether this was made by [`Buckets::lazy`] (a caller then calls [`Buckets::admit`]
-    /// before each question; over [`Buckets::new`] every impl is filed already).
+    /// Whether this was made by [`Buckets::lazy_in`] (a caller then calls [`Buckets::admit`]
+    /// before each question; over [`Buckets::new_in`] every impl is filed already).
     pub fn is_lazy(&self) -> bool {
         !self.lazy_filed.is_empty()
     }
 
     /// Files the impls of every crate `home` admits that is not filed yet (nothing over
-    /// [`Buckets::new`]). The crates a question could involve are the ones its home names: the
+    /// [`Buckets::new_in`]). The crates a question could involve are the ones its home names: the
     /// trait's crate and the self type's (`trait_home`), the type's (`inherent_home`); a home
     /// that does not narrow (`Home::Any`) files every crate, and `Home::Incoherent` first asks
     /// each crate whether it may write incoherent impls (its items record's header).

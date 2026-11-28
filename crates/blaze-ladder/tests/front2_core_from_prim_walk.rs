@@ -425,7 +425,7 @@ fn core_from_prim_in_the_walks_program() {
         let mut front = Front2::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
         let mut store = Store::new(front.index.lang("sized"), front.frame, a);
         store.pointers = Pointers::find(&front.index, front.resolver);
-        let mut buckets = Some(Buckets::for_source(&names, &front.index));
+        let mut buckets = Some(Buckets::for_source_in(&names, &front.index, blaze_own::testing::heap().alloc()));
         if planted {
             if let Some(b) = buckets.as_mut() {
                 b.plant_whole_program_sight();

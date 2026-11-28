@@ -333,7 +333,7 @@ fn ten_thousand_negative_goals_offer_each_dependency_once_and_derive_one_probe_i
     for _body in 0..2 {
         let sink = ImplOffers::default();
         let view = Tables::new(TablesOpts { records, impls: Some(tables), lang_crates: &[CORE_AT], reads: &sink });
-        let buckets = Buckets::lazy(view);
+        let buckets = Buckets::lazy_in(view, blaze_own::testing::heap().alloc());
         for _ in 0..10_000 {
             assert_eq!(buckets.admit_shared(view, &keys, home, Ask::Trait(tr, Shape::Bool), a()), Ok(0));
         }
@@ -379,7 +379,7 @@ fn a_question_with_no_library_key_is_its_own_refusal_and_the_next_still_answers(
     let tables = fixture_tables(records, &crates);
     let sink = ImplOffers::default();
     let view = Tables::new(TablesOpts { records, impls: Some(tables), lang_crates: &[CORE_AT], reads: &sink });
-    let buckets = Buckets::lazy(view);
+    let buckets = Buckets::lazy_in(view, blaze_own::testing::heap().alloc());
     let by_type = buckets.admit_shared(view, &keys, Homes::ANY, Ask::Trait(tr, Shape::Adt(nowhere)), a());
     assert!(no_key(&by_type), "tables: a self type with no library key is the question's refusal: {by_type:?}");
     let by_trait = buckets.admit_shared(view, &keys, Homes::ANY, Ask::Trait(nowhere, Shape::Adt(type_a)), a());
@@ -389,7 +389,7 @@ fn a_question_with_no_library_key_is_its_own_refusal_and_the_next_still_answers(
     assert!(candidates.contains(&a_tr), "tables: `A: Tr` still answers `impl Tr for A`: {candidates:?}");
 
     // The items records' bucket index.
-    let mut index = Buckets::lazy(records);
+    let mut index = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
     let by_type = index.admit_asked(records, &keys, Homes::ANY, Ask::Trait(tr, Shape::Adt(nowhere)));
     assert!(no_key(&by_type), "bucket index: a self type with no library key is the question's refusal: {by_type:?}");
     index.admit(records, Homes::ANY);
@@ -401,7 +401,7 @@ fn a_question_with_no_library_key_is_its_own_refusal_and_the_next_still_answers(
     let without_a = fixture_tables(records, &[APP_AT, CORE_AT, B_AT]);
     let sink = ImplOffers::default();
     let view = Tables::new(TablesOpts { records, impls: Some(without_a), lang_crates: &[CORE_AT], reads: &sink });
-    let buckets = Buckets::lazy(view);
+    let buckets = Buckets::lazy_in(view, blaze_own::testing::heap().alloc());
     let unwritten = buckets.admit_shared(view, &keys, Homes::ANY, Ask::Trait(tr, Shape::Adt(type_a)), a());
     assert!(matches!(unwritten, Err(AdmitError::Tables(_))), "a crate whose tables were not written is the tables' fault: {unwritten:?}");
     println!("no library key: the question's refusal on both paths, the next question answers; tables not written: {}", unwritten.err().map(|e| e.to_string()).unwrap_or_default());
@@ -453,7 +453,7 @@ fn a_bodys_distinct_impl_reads_equal_the_physical_lookup_read_set() {
     let keys = Keys::new();
     let sink = ImplOffers::default();
     let view = Tables::new(TablesOpts { records, impls: Some(tables), lang_crates: &[CORE_AT], reads: &sink });
-    let buckets = Buckets::lazy(view);
+    let buckets = Buckets::lazy_in(view, blaze_own::testing::heap().alloc());
     for (trait_, ty) in goals {
         let shape = Shape::Adt(checker_of(ty));
         let ask = trait_.map_or(Ask::Inherent(shape), |t| Ask::Trait(checker_of(t), shape));
@@ -516,14 +516,14 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
     let alone: Vec<Answer> = asks
         .iter()
         .map(|q| {
-            let mut b = Buckets::lazy(records);
+            let mut b = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
             ask(records, &mut keys, &mut store, &mut b, *q)
         })
         .collect();
     // FORWARD and REVERSED: all in one index each.
-    let mut forward_index = Buckets::lazy(records);
+    let mut forward_index = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
     let forward: Vec<Answer> = asks.iter().map(|q| ask(records, &mut keys, &mut store, &mut forward_index, *q)).collect();
-    let mut reversed_index = Buckets::lazy(records);
+    let mut reversed_index = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
     let mut reversed: Vec<Answer> = asks.iter().rev().map(|q| ask(records, &mut keys, &mut store, &mut reversed_index, *q)).collect();
     reversed.reverse();
     for (i, q) in asks.iter().enumerate() {
@@ -651,14 +651,14 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
     let tables_alone: Vec<(Answer, u32)> = asks
         .iter()
         .map(|q| {
-            let mut b = Buckets::lazy(records);
+            let mut b = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
             let answer = ask_of(&tables, records, &mut keys, &mut store, &mut b, *q);
             (answer, b.bucket_lookups())
         })
         .collect();
-    let mut tables_forward_index = Buckets::lazy(records);
+    let mut tables_forward_index = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
     let tables_forward: Vec<Answer> = asks.iter().map(|q| ask_of(&tables, records, &mut keys, &mut store, &mut tables_forward_index, *q)).collect();
-    let mut tables_reversed_index = Buckets::lazy(records);
+    let mut tables_reversed_index = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
     let mut tables_reversed: Vec<Answer> = asks.iter().rev().map(|q| ask_of(&tables, records, &mut keys, &mut store, &mut tables_reversed_index, *q)).collect();
     tables_reversed.reverse();
     for (i, q) in asks.iter().enumerate() {

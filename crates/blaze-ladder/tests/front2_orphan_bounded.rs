@@ -94,7 +94,7 @@ fn a_refused_header_is_a_candidate_only_where_coherence_allows() {
     };
 
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let b = Buckets::new(&names, &front.index);
+    let b = Buckets::new_in(&names, &front.index, blaze_own::testing::heap().alloc());
     let mut candidates = |ask| {
         prepare_home(&names, &mut keys, &mut store, ask).unwrap_or_else(|e| panic!("{ask:?}: prepare coherence: {e}"));
         match ask {

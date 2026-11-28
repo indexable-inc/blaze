@@ -694,7 +694,7 @@ fn main() {
     let mut clean: Vec<usize> = (0..pass_a.len()).filter(|&i| pass_a[i].outcome == Outcome::Clean).collect();
     clean.sort_by_key(|&i| (entries[i].bytes, i));
     let t0 = Instant::now();
-    let _b = Buckets::new(&names, &front.index);
+    let _b = Buckets::new_in(&names, &front.index, tables);
     let buckets_ns = ns(t0);
     out.push_str(&format!("Buckets::new alone (every impl header of the program read): {}\n", ms(buckets_ns)));
     let picks: Vec<(&str, usize)> = [("smallest clean", clean.first().copied()), ("median clean", clean.get(clean.len() / 2).copied())].into_iter().filter_map(|(l, i)| i.map(|i| (l, i))).collect();
@@ -717,7 +717,7 @@ fn main() {
             kinds(&fresh.store)
         ));
         let mut pre = St::new(sized, front.frame, tables);
-        pre.buckets = Some(Buckets::new(&names, &front.index));
+        pre.buckets = Some(Buckets::new_in(&names, &front.index, tables));
         let f0 = Instant::now();
         let r2 = one(&names, &mut front, &mut pre, &prepared, e.target);
         out.push_str(&format!(

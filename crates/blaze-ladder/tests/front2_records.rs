@@ -555,7 +555,7 @@ fn records_answer_what_the_solved_names_answer() {
         chosen.extend(fns);
         let solved_items: Vec<String> = chosen.iter().map(|k| answers(&names, *k)).collect();
         let solved_langs = lang_answers(&names, &front.index);
-        let mut buckets = Buckets::new(&names, &front.index);
+        let mut buckets = Buckets::new_in(&names, &front.index, blaze_own::testing::heap().alloc());
         let (solved_impls, solved_candidates) = impl_answers(&names, front.index.lang("sized"), &frame, root, &mut buckets);
         // The proof's solved half: the eleven bodies lowered and checked over the solved names,
         // one store, key map, impl index and set of constants for the eleven.
@@ -604,7 +604,7 @@ fn records_answer_what_the_solved_names_answer() {
     }
     let opened = records.opened();
     assert_eq!(lang_answers(records, &front.index), solved_langs, "the lang index over records (lang crates {lang_crates:?})");
-    let mut lazy = Buckets::lazy(records);
+    let mut lazy = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
     let (impls, _) = impl_answers(records, front.index.lang("sized"), frame, root, &mut lazy);
     assert_eq!(impls, solved_impls, "the impl index over records");
     let errors: Vec<String> = records.errors().iter().map(|e| e.to_string()).collect();
@@ -620,7 +620,7 @@ fn records_answer_what_the_solved_names_answer() {
     let (planted, planted_frame) = reader(keys, crate_names, kept_planted);
     planted.plant_no_impls(core);
     let planted_front = Front2::from_records(planted, planted_frame, &lang_crates).unwrap_or_else(|e| panic!("front2 over planted records: {e}"));
-    let mut planted_lazy = Buckets::lazy(planted);
+    let mut planted_lazy = Buckets::lazy_in(planted, blaze_own::testing::heap().alloc());
     let (planted_impls, planted_candidates) = impl_answers(planted, planted_front.index.lang("sized"), planted_frame, root, &mut planted_lazy);
     assert_ne!(planted_impls, solved_impls, "the planted bug (core's impl rows withheld) was not caught");
     assert!(planted_candidates < solved_candidates, "core's impl rows withheld: {planted_candidates} candidates, {solved_candidates} solved");
@@ -718,7 +718,7 @@ fn records_answer_what_the_solved_names_answer() {
     // One candidates question over a reader asked nothing else: the texts it opens.
     let (asked, asked_frame) = reader(keys, crate_names, kept_question);
     let asked_front = Front2::from_records(asked, asked_frame, &lang_crates).unwrap_or_else(|e| panic!("front2 over the question's records: {e}"));
-    let mut asked_lazy = Buckets::lazy(asked);
+    let mut asked_lazy = Buckets::lazy_in(asked, blaze_own::testing::heap().alloc());
     // The trait question ALONE first (`bool: Clone`: its home is core): what it opens and
     // files, before `impl_answers` asks it again (nothing more is opened for a crate filed)
     // and then asks the inherent question, whose home is every crate that may write an
@@ -762,7 +762,7 @@ fn records_answer_what_the_solved_names_answer() {
     // open more texts.
     let (by_text, by_text_frame) = reader(keys, crate_names, kept_question_text);
     let by_text_front = Front2::from_records(by_text, by_text_frame, &lang_crates).unwrap_or_else(|e| panic!("front2 over the text question's records: {e}"));
-    let mut by_text_lazy = Buckets::lazy(by_text);
+    let mut by_text_lazy = Buckets::lazy_in(by_text, blaze_own::testing::heap().alloc());
     by_text_lazy.plant_no_rows();
     let (by_text_impls, _) = impl_answers(by_text, by_text_front.index.lang("sized"), by_text_frame, root, &mut by_text_lazy);
     assert_eq!(by_text_impls, solved_impls, "the impl index over a fresh reader, every impl filed from text");
@@ -781,7 +781,7 @@ fn records_answer_what_the_solved_names_answer() {
     assert!(!in_bucket.is_empty() && in_bucket.iter().all(|k| alone_candidates.contains(k)), "core files {in_bucket:?} under (`Clone`, `bool`); the question's candidates are {alone_candidates:?}");
     asked.plant_no_bucket_impl(in_bucket[0]);
     let planted_candidates = {
-        let mut planted_index = Buckets::lazy(asked);
+        let mut planted_index = Buckets::lazy_in(asked, blaze_own::testing::heap().alloc());
         let planted_keys = Keys::new();
         planted_keys.item(clone_lib).unwrap_or_else(|e| panic!("filing `Clone`: {e}"));
         planted_index.admit_asked(asked, &planted_keys, alone_home, Ask::Trait(checker_of(clone_lib), Shape::Bool)).unwrap_or_else(|e| panic!("admit `bool: Clone` (planted): {e}"));
@@ -885,7 +885,7 @@ fn records_answer_what_the_solved_names_answer() {
     prepare_home(asked, &mut display_keys, &mut display_store, Ask::Trait(display_trait, io_shape)).unwrap_or_else(|e| panic!("prepare coherence: {e}"));
     let display_home = trait_home(asked, &display_keys, &display_store, display_trait, io_shape).unwrap_or_else(|e| panic!("trait home: {e}"));
     let before_display = asked.opened();
-    let mut display_index = Buckets::lazy(asked);
+    let mut display_index = Buckets::lazy_in(asked, blaze_own::testing::heap().alloc());
     display_index.admit_asked(asked, &display_keys, display_home, Ask::Trait(display_trait, io_shape)).unwrap_or_else(|e| panic!("admit `Display`: {e}"));
     let after_display = asked.opened();
     let reads = display_index.trait_reads(display_trait, io_shape);
