@@ -3257,7 +3257,7 @@ mod shared_command_probes_dst {
 
         let pm_name = Name::new(Kind::MacroModule, crate::macros::subject_of("sqlx-macros", "0.9.0"));
 
-        // 1. Missing CAS record -> MUST return Err(StartPage) instead of silently Ok(None).
+        // 1. Missing CAS record -> MUST return Err(PinnedProbe) instead of silently Ok(None).
         let missing_key = Key(ContentId([0xde; 32]));
         let (cert_missing, root_missing) = build_pinned(&mut store, pm_name, Some(missing_key));
         let snap1 = store.snapshot_in(alloc).expect("snap1");
@@ -3274,9 +3274,18 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(res_missing.is_err(), "missing pinned MacroModule record must return Err instead of falling back to live probes");
+        assert!(
+            matches!(
+                res_missing,
+                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                    why: crate::engine_check::PinnedProbeWhy::RecordMissing,
+                    ..
+                }))
+            ),
+            "missing pinned MacroModule record must return Err instead of falling back to live probes"
+        );
 
-        // 2. Corrupt/malformed CAS record bytes -> MUST return Err(StartPage).
+        // 2. Corrupt/malformed CAS record bytes -> MUST return Err(PinnedProbe).
         let corrupt_bytes = b"not a valid blaze_drive record";
         let corrupt_key = blaze_drive::key::content_key(corrupt_bytes);
         crate::store::Store::put(&mut store, &cx, corrupt_key, corrupt_bytes).expect("put corrupt");
@@ -3294,9 +3303,18 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(res_corrupt.is_err(), "malformed pinned MacroModule record must return Err");
+        assert!(
+            matches!(
+                res_corrupt,
+                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                    why: crate::engine_check::PinnedProbeWhy::RecordMalformed,
+                    ..
+                }))
+            ),
+            "malformed pinned MacroModule record must return Err"
+        );
 
-        // 3. Non-empty malformed probe payload -> MUST return Err(StartPage).
+        // 3. Non-empty malformed probe payload -> MUST return Err(PinnedProbe).
         let bad_payload_bytes = blaze_drive::record::write_plain(
             pm_name,
             ContentId([0x55; 32]),
@@ -3321,7 +3339,16 @@ mod shared_command_probes_dst {
             &SharedCommandProbes::new(),
             frame,
         );
-        assert!(res_bad.is_err(), "non-empty malformed probe payload must return Err");
+        assert!(
+            matches!(
+                res_bad,
+                Err(crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::PinnedProbe {
+                    why: crate::engine_check::PinnedProbeWhy::PayloadMalformed,
+                    ..
+                }))
+            ),
+            "non-empty malformed probe payload must return Err"
+        );
 
         // 4. Legitimate empty payload (probe-free MacroModule) -> Ok(None).
         let empty_payload_bytes = blaze_drive::record::write_plain(

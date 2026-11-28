@@ -136,6 +136,10 @@ pub enum EngineCheckError {
     /// `why` is the stored answer's own refusal: the page of its record (`LastError::Pages`, from
     /// engine_run_answer.rs `Records::record`) or its row (`row_facts`).
     StartPage { name: Name, why: blaze_engine::last::LastError },
+    /// A pinned launch's `Kind::MacroModule` row `name` cannot give the dependency-probe identity
+    /// its certificate stood with ([`seed_pinned_dep_probes`]): `why` names which link of row,
+    /// record key, store record and payload is broken. Never a live probe in its place (rule 3).
+    PinnedProbe { name: Name, why: PinnedProbeWhy },
     /// A standing crate's impl tables could not be read on the ready path (engine_shelf_pages.rs
     /// `StoredShelf::fault`): the request's first such fault, after its drive.
     StoredShelf(crate::engine_shelf_pages::ShelfFault),
@@ -341,6 +345,7 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::StoredShelf(fault) => write!(f, "{fault}"),
             EngineCheckError::HeadRecord(fault) => write!(f, "{fault}"),
             EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: a page of the stored answer is refused ({why}), so the start cannot read its row (engine_run_answer.rs `Records`)"),
+            EngineCheckError::PinnedProbe { name, why } => write!(f, "{name:?}: {} (engine_check.rs `seed_pinned_dep_probes`)", why.says()),
             EngineCheckError::ReadyRefused(refused) => write!(f, "{refused}"),
             EngineCheckError::WakeWithout { fact } => write!(f, "the ready driver was chosen (engine_ready_edit.rs `choose_driver`) but the ready setup has no {fact} (engine_check.rs `checking`)"),
             EngineCheckError::Ready(error) => write!(f, "the ready driver: {error}"),
@@ -350,6 +355,38 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::ScriptClosure(why) => write!(f, "{why}"),
             EngineCheckError::Lines(why) => write!(f, "{why} (engine_check.rs `lines_of`, `ready_setup`)"),
             EngineCheckError::Unoutlined(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+/// Which link from a pinned `Kind::MacroModule` row to its dependency-probe payload is broken
+/// ([`EngineCheckError::PinnedProbe`]): one variant per link, in the order they are followed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PinnedProbeWhy {
+    /// The stored answer pins the row but holds no header for it.
+    HeaderMissing,
+    /// The row's header names no record key.
+    NoRecordKey,
+    /// The store does not hold the record the header names.
+    RecordMissing,
+    /// The record the store holds is not a whole `blaze_drive` record.
+    RecordMalformed,
+    /// The record names a task other than the row.
+    RecordNamesOther,
+    /// The record's payload is not empty and not a 64-byte hex probe identity.
+    PayloadMalformed,
+}
+
+impl PinnedProbeWhy {
+    /// The broken link, in words.
+    pub fn says(self) -> &'static str {
+        match self {
+            PinnedProbeWhy::HeaderMissing => "a pinned MacroModule header is missing from the stored answer",
+            PinnedProbeWhy::NoRecordKey => "a pinned MacroModule row has no stored record key",
+            PinnedProbeWhy::RecordMissing => "a pinned MacroModule record is missing from the store",
+            PinnedProbeWhy::RecordMalformed => "a pinned MacroModule record in the store is malformed",
+            PinnedProbeWhy::RecordNamesOther => "a pinned MacroModule record in the store names a different task",
+            PinnedProbeWhy::PayloadMalformed => "a pinned MacroModule record carries a malformed dependency-probe payload",
         }
     }
 }
@@ -879,9 +916,9 @@ fn edge_at<'l, R>(
             toolchains: var("TOOLCHAINS")?,
         },
         linux_sysroot_env: crate::sdk::LinuxSysrootEnv {
-            path: var("PATH"),
-            nix_cflags_compile: var("NIX_CFLAGS_COMPILE"),
-            nix_ldflags: var("NIX_LDFLAGS"),
+            path: var("PATH")?,
+            nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
+            nix_ldflags: var("NIX_LDFLAGS")?,
         },
         frame,
         resolved: core::cell::OnceCell::new(),
@@ -2410,51 +2447,33 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
             continue;
         }
         let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
-            return Err(EngineCheckError::StartPage {
-                name,
-                why: "a pinned MacroModule header is missing from the stored answer",
-            }
+            return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::HeaderMissing }
             .into());
         };
         if header.facts.failed {
             continue;
         }
         let Some(rec_key) = header.record else {
-            return Err(EngineCheckError::StartPage {
-                name,
-                why: "a pinned MacroModule row has no stored record key",
-            }
+            return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::NoRecordKey }
             .into());
         };
         let Some(held) = store.get(cx, rec_key)? else {
-            return Err(EngineCheckError::StartPage {
-                name,
-                why: "a pinned MacroModule record is missing from the store",
-            }
+            return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::RecordMissing }
             .into());
         };
         let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes) else {
-            return Err(EngineCheckError::StartPage {
-                name,
-                why: "a pinned MacroModule record in the store is malformed",
-            }
+            return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::RecordMalformed }
             .into());
         };
         if view.name != name {
-            return Err(EngineCheckError::StartPage {
-                name,
-                why: "a pinned MacroModule record in the store names a different task",
-            }
+            return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::RecordNamesOther }
             .into());
         }
         if view.payload.is_empty() {
             continue;
         }
         let Some(hex) = crate::wasm64_compile::Hex64::from_hex_bytes(view.payload) else {
-            return Err(EngineCheckError::StartPage {
-                name,
-                why: "a pinned MacroModule record carries a malformed dependency-probe payload",
-            }
+            return Err(EngineCheckError::PinnedProbe { name, why: PinnedProbeWhy::PayloadMalformed }
             .into());
         };
         probes.publish_checked_dep_probe_hex(hex);
@@ -2530,9 +2549,9 @@ pub(crate) fn open_pinned_standing<R>(
             toolchains: var("TOOLCHAINS")?,
         },
         linux_sysroot_env: crate::sdk::LinuxSysrootEnv {
-            path: var("PATH"),
-            nix_cflags_compile: var("NIX_CFLAGS_COMPILE"),
-            nix_ldflags: var("NIX_LDFLAGS"),
+            path: var("PATH")?,
+            nix_cflags_compile: var("NIX_CFLAGS_COMPILE")?,
+            nix_ldflags: var("NIX_LDFLAGS")?,
         },
         frame,
         resolved: core::cell::OnceCell::new(),
