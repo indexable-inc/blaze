@@ -36,14 +36,14 @@
 use core::alloc::Allocator;
 
 use blaze_borrow::{
-    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, FactRefused, GenericArgs, ImplHead, ImplValue, Kind, NotSelected, Owner,
-    Refused, RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances, head_read,
+    Arg, Ask, Bad, Callee, ClauseIn, Columns, Constraints, Cx, FactRefused, GenericArgs, HeadNeed, ImplHead, ImplValue, Kind, NotSelected,
+    Owner, Refused, RegionTypes, Selected, Selection, Sig, Slot, SlotCount, SlotRange, Typed, Variances, head_read,
 };
 use blaze_query::Answer;
 use blaze_borrow::inst::{AskArgs, ImplWhere, Keyed, SelfHead, Unkeyed};
 use blaze_flow::{Origin, Place};
 use blaze_own::Vec;
-use blaze_typeck::region_facts::{ClauseView, Outlives};
+use blaze_typeck::region_facts::{ClauseView, Outlives, RegionsUnread};
 use blaze_typeck::regions::{Arity, Count, Region};
 use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy, PTys, Projected};
 
@@ -631,8 +631,19 @@ impl<F: Facts> CallSel<'_, F> {
     fn item_clauses(&self, item: ItemKey) -> blaze_borrow::Clauses<'_> {
         let regions = self.facts.regions();
         let views = head_read(regions.clauses(item))?;
-        let params = head_read(regions.lifetime_params(item))?;
-        Ok(params.zip(views).map(|(params, views)| (params.count(), views)))
+        let both = and_head(views, regions.lifetime_params(item))?;
+        Ok(both.map(|(views, params)| (params.count(), views)))
+    }
+}
+
+/// `answer` zipped with the next head read of one question ([`head_read`]): the answers
+/// [`Answer::zip`]ped (the first need kept), or a refused `next` that outranks `answer` and its
+/// need ([`Answer::outranked_by`]). In order, as `?` on each read was, but the answer already
+/// read is not dropped on the refusal's exit (it may hold a linear `Needed`).
+fn and_head<T, U>(answer: Answer<T, HeadNeed>, next: Result<U, RegionsUnread>) -> Result<Answer<(T, U), HeadNeed>, FactRefused> {
+    match head_read(next) {
+        Ok(next) => Ok(answer.zip(next)),
+        Err(refused) => Err(answer.outranked_by(refused)),
     }
 }
 
@@ -758,14 +769,14 @@ impl<F: Facts> Selected for CallSel<'_, F> {
         let Ok(ntypes) = u32::try_from(types.len()) else { return Err(FactRefused::Malformed { item: imp }) };
         let regions = self.facts.regions();
         // Every head read first, each an error or an answer; the first not filed is the need.
+        // Each read zipped into the one answer as it is read (`and_head`): a later refusal
+        // outranks the answer so far, never drops it.
         let header = head_read(regions.impl_header(imp))?;
-        let params = head_read(regions.lifetime_params(imp))?;
-        let impl_sig = head_read(regions.sig(impl_fn))?;
-        let trait_sig = head_read(regions.sig(info.trait_fn))?;
+        let header = and_head(header, regions.lifetime_params(imp))?;
+        let header = and_head(header, regions.sig(impl_fn))?;
+        let header = and_head(header, regions.sig(info.trait_fn))?;
         header
-            .zip(params)
-            .zip(impl_sig.zip(trait_sig))
-            .map(|(((_, trait_col), params), (impl_sig, trait_sig))| {
+            .map(|((((_, trait_col), params), impl_sig), trait_sig)| {
                 // A selected TRAIT impl whose header has no trait reference: malformed.
                 let Some(trait_col) = trait_col else { return Err(FactRefused::Malformed { item: imp }) };
                 let head = ImplHead {

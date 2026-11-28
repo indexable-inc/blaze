@@ -46,6 +46,8 @@
 //!   engine's cell), still a need.
 //! - [`Needed::hand_up`]: the one place a need becomes plain data, for the driver (and a stop
 //!   reason's `From`). Greppable; every caller is a place that makes or parks.
+//! - [`Answer::outranked_by`]: an answer held when a later read of the same question fails is
+//!   set aside for the error, which is passed up in its place (an error outranks a need).
 //!
 //! `Needed` is `#[blaze::linear]` (linear.md): once the linear check runs on the new layer, a
 //! need that is dropped (`let _ = ..`, an arm that does not move it) is an error at its line.
@@ -177,6 +179,24 @@ impl<T, Q> Answer<T, Q> {
             (Form::Need(n), Form::Have(_) | Form::Absent) | (Form::Have(_) | Form::Absent, Form::Need(n)) => Answer(Form::Need(n)),
             (Form::Absent, Form::Have(_) | Form::Absent) | (Form::Have(_), Form::Absent) => Answer(Form::Absent),
         }
+    }
+
+    /// This answer set aside because the caller stops on `error`, which it gives back: an error
+    /// is terminal and outranks a need met beside it (the driver would make the need for
+    /// nothing and meet the error on entering again). With [`Needed::before`], the one place a
+    /// need is set aside. For a caller that reads several fallible facts and meets an error
+    /// after an answer (blaze-flow-lower one_call.rs `and_head`), where `?` dropped the answer
+    /// it held, need and all.
+    #[blaze::consumes]
+    #[inline]
+    pub fn outranked_by<E>(self, error: E) -> E {
+        match self.0 {
+            Form::Have(_) | Form::Absent => {}
+            Form::Need(n) => {
+                let Needed { need: _ } = n;
+            }
+        }
+        error
     }
 
     /// The need in another world's words ([`Needed::map`]); have and absent kept.

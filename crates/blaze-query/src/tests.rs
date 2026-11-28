@@ -116,8 +116,24 @@ fn map_need_and_transpose_keep_the_need() {
     let back: Answer<&'static str, Q> = renamed.map(|_| "x").map_need(|(q, _)| q);
     assert!(read(back) == Err(Stop::Unmade(103)));
     let failed: Answer<Result<u8, Stop>, Q> = Answer::have(Err(Stop::Failed));
-    assert!(matches!(failed.transpose(), Err(Stop::Failed)));
+    // Matched by variant: `matches!`'s `_` arm dropped the `Ok` answer, a need and all.
+    match failed.transpose() {
+        Err(Stop::Failed) => {}
+        Err(Stop::Unmade(_)) => panic!("ORACLE: the fact's error became a need"),
+        Ok(kept) => panic!("ORACLE: the fact's error was kept in the answer (read: {})", read(kept.map(|_| "kept")).is_ok()),
+    }
     let need: Answer<Result<u8, Stop>, Q> = Answer::need(1);
     let Ok(need) = need.transpose() else { panic!("ORACLE: a need is not an error") };
     assert!(read(need.map(|_| "x")) == Err(Stop::Unmade(1)));
+}
+
+/// `outranked_by` gives back the error whatever the answer held: a need beside an error is set
+/// aside, never passed up. Control: the need read through `?` instead is the need (the error
+/// would be lost if `outranked_by` returned the need's stop).
+#[test]
+fn an_error_outranks_the_answer_beside_it() {
+    assert!(Answer::<u8, Q>::need(5).outranked_by(Stop::Failed) == Stop::Failed, "PLANTED: a need passed up over the error");
+    assert!(Answer::<u8, Q>::have(1).outranked_by(Stop::Failed) == Stop::Failed);
+    assert!(Answer::<u8, Q>::absent().outranked_by(Stop::Failed) == Stop::Failed);
+    assert!(read(Answer::<u8, Q>::need(5).map(|_| "x")) == Err(Stop::Unmade(5)), "the control: the same need read alone is the need");
 }
