@@ -35,6 +35,7 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 #[cfg(test)]

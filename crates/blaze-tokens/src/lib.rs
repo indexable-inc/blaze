@@ -20,7 +20,9 @@
 //! blaze-lower, blaze-scope, blaze-ladder), so no reader depends on the expander.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;

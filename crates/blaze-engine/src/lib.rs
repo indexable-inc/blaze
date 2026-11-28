@@ -24,6 +24,7 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 // The tests' oracles and messages: `alloc`'s collections and `format!`. Rust's `std` only for

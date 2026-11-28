@@ -28,6 +28,9 @@
 //! over them, on `core` alone: it allocates nothing.
 
 #![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 mod lang;
 mod lookup;
