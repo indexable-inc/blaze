@@ -25,6 +25,32 @@ pub fn read(text: &str, a: H) -> Result<Value, blaze_json::Error> {
     blaze_json::read_in(text.as_bytes(), LIMITS, a)
 }
 
+/// [`read`] of bytes (a file's): refused when they are not UTF-8.
+///
+/// # Errors
+/// The bytes are not UTF-8, not one JSON value, or pass [`LIMITS`].
+pub fn read_bytes(bytes: &[u8], a: H) -> Result<Value, blaze_json::Error> {
+    blaze_json::read_in(bytes, LIMITS, a)
+}
+
+/// `v` as indented JSON, two spaces a level, keys sorted (serde_json's `to_vec_pretty` of its sorted map): a config
+/// file another tool reads.
+///
+/// # Panics
+/// As [`line`].
+#[must_use]
+pub fn pretty(v: &Value, a: H) -> String {
+    let text = blaze_json::to_string_in(v, blaze_json::WriteOptions::PRETTY, a)
+        .expect("a value read from JSON or built of text, integers and booleans has nothing JSON cannot say");
+    text.as_str().to_owned()
+}
+
+/// `s` as a JSON string, quoted and escaped (serde_json's `to_string` of a `&str`; also a TOML basic string).
+#[must_use]
+pub fn quoted(s: &str, a: H) -> String {
+    line(&Value::Text(crate::proto::text(s, a)), a)
+}
+
 /// `v` as one line of compact JSON, keys sorted: a line to an agent, or a value shown in words.
 ///
 /// # Panics
