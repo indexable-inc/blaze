@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use crate::{profiles, types::Profile};
 
 /// The grammars blaze lints: its code, its manifests and configs, and its scripts.
@@ -36,17 +34,19 @@ impl Lang {
     }
 }
 
+/// The language of the file at `path`, a `/`-separated path's text: by its file name (the last
+/// component, trailing `/`s ignored; `Cargo.toml`), then by its extension (what follows the
+/// name's last `.`, when the name does not start with it: `rs` of `main.rs`, none of `.bashrc`).
 #[must_use]
-pub fn detect(path: &Path) -> Option<Lang> {
-    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-        for lang in Lang::all() {
-            if lang.profile().file_names.contains(&file_name) {
-                return Some(*lang);
-            }
+pub fn detect(path: &str) -> Option<Lang> {
+    let file_name = file_name(path)?;
+    for lang in Lang::all() {
+        if lang.profile().file_names.contains(&file_name) {
+            return Some(*lang);
         }
     }
 
-    let ext = path.extension()?.to_str()?;
+    let ext = extension(file_name)?;
     for lang in Lang::all() {
         if lang.profile().extensions.contains(&ext) {
             return Some(*lang);
@@ -54,6 +54,23 @@ pub fn detect(path: &Path) -> Option<Lang> {
     }
 
     None
+}
+
+/// The last component of `path`, trailing `/`s ignored; none for an empty one, `.` or `..`.
+fn file_name(path: &str) -> Option<&str> {
+    let name = path.trim_end_matches('/').rsplit('/').next()?;
+    match name {
+        "" | "." | ".." => None,
+        name => Some(name),
+    }
+}
+
+/// What follows the last `.` of `file_name`, unless that `.` is its first byte.
+fn extension(file_name: &str) -> Option<&str> {
+    match file_name.rsplit_once('.') {
+        Some(("", _)) | None => None,
+        Some((_, ext)) => Some(ext),
+    }
 }
 
 #[must_use]
