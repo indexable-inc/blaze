@@ -24,7 +24,8 @@ use std::collections::HashMap;
 use core::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use core::time::Duration;
+use std::time::{Instant, SystemTime};
 
 use block2::RcBlock;
 use objc2::rc::Retained;

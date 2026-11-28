@@ -348,7 +348,7 @@ impl FontSource for Font {
         // SAFETY: a plain getter on a live font.
         if let Some(dict) = unsafe { self.0.variation() } {
             let n = dict.count() as usize;
-            let (mut keys, mut values) = (vec![std::ptr::null(); n], vec![std::ptr::null(); n]);
+            let (mut keys, mut values) = (vec![core::ptr::null(); n], vec![core::ptr::null(); n]);
             // SAFETY: both buffers hold the dictionary's count; its keys and values are numbers.
             unsafe { dict.keys_and_values(keys.as_mut_ptr(), values.as_mut_ptr()) };
             for (k, v) in keys.into_iter().zip(values) {

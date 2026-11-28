@@ -179,7 +179,7 @@ const MATH_MAX: usize = 4000;
 /// is displayed. `$…$` and `\(…\)` are inline, `$$…$$` and `\[…\]` displayed; a backslash before a `$` is no delimiter (an
 /// escape: a dollar). A formula has something in it, and stops short of a blank line, of the next code span and of
 /// [`MATH_MAX`] bytes, so a delimiter never closed does not swallow the words.
-fn math_at(chars: &[char], i: usize) -> Option<(std::ops::Range<usize>, usize, bool)> {
+fn math_at(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, usize, bool)> {
     let (open, close, display) = match (chars[i], chars.get(i + 1)) {
         ('\\', Some('(')) => (2, close_of(chars, i + 2, &['\\', ')']), false),
         ('\\', Some('[')) => (2, close_of(chars, i + 2, &['\\', ']']), true),
@@ -636,7 +636,7 @@ fn code_span(chars: &[char], i: usize) -> Option<(String, usize)> {
 }
 
 /// The link `[words](url)` at `i`: its words' and url's ranges in `chars`, and where it ends.
-fn link(chars: &[char], i: usize) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, usize)> {
+fn link(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, core::ops::Range<usize>, usize)> {
     let j = i + 1 + chars[i + 1..].iter().position(|&t| t == ']')?;
     if chars.get(j + 1) != Some(&'(') {
         return None;
@@ -648,7 +648,7 @@ fn link(chars: &[char], i: usize) -> Option<(std::ops::Range<usize>, std::ops::R
 /// The autolink at `i` (CommonMark's): `<scheme:anything>` (a scheme of 2 to 32 letters, digits, `+`, `.` or `-` after a
 /// letter; no space, `<` or `>` in it), a link to itself, or `<someone@host>`, a `mailto:` link. Its words (the address,
 /// without the brackets), where it goes and where it ends.
-fn autolink(chars: &[char], i: usize) -> Option<(std::ops::Range<usize>, String, usize)> {
+fn autolink(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, String, usize)> {
     let end = i + 1 + chars[i + 1..].iter().position(|&t| t == '>' || t == '<' || t.is_whitespace() || t.is_control())?;
     if chars[end] != '>' || end == i + 1 {
         return None;
