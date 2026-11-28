@@ -50,7 +50,7 @@ pub enum Arrived {
 
 /// Why [`Barrier::wait`] gave no [`Arrived`]: the wait stopped before the last party came, and
 /// this task's arrival was taken back.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BarrierError {
     /// The barrier's name.
     pub barrier: &'static str,
