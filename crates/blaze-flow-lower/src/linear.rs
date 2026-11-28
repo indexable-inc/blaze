@@ -1017,7 +1017,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    fn aggregate(&mut self, st: &mut [u8], dest: Place, s: Stmt, ops: blaze_flow::Ops, out: Option<&mut Vec<LinearFinding, A>>) {
+    fn aggregate(&mut self, st: &mut [u8], dest: Place, s: Stmt, ops: blaze_flow::flow::Ops, out: Option<&mut Vec<LinearFinding, A>>) {
         let operands = self.flow.ops(ops);
         let mut snaps: Vec<(Place, Vec<(usize, u8), A>, bool), A> = Vec::new_in(self.alloc);
         for &o in operands {
@@ -1137,7 +1137,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     st[at.index()] &= !(M);
                 }
                 // What `at` still holds of variant `v` in parts no row covers.
-                let n = self.types.lin.field_count(k, v).unwrap_or(0);
+                // An unread count is filed as the check's refusal (`Types::field_count`), never
+                // taken as "no fields".
+                let n = self.types.field_count(k, v);
                 let base = self.child(at, Proj::Downcast(v));
                 let mut left = 0;
                 for f in 0..n {
