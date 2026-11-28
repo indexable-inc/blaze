@@ -140,12 +140,14 @@ shape:
 | file | passes |
 |---|---|
 | `10-constructors.yml` | Vec, String, map, set, deque, sorted-map/set, texts and lists constructors; `vec_in!`; `collect_in`; `to_vec_in` to `from_slice_in`; `format_in!` to `frame_format!`; `text_in` to `frame_text_in`, `text_exact_in` to `text_exact_in_arena`; `Box::new_in` to `FrameBox::new_in` (or `arena.put` under `into_bump_ref`); `alloc_val` |
-| `20-growth.yml` | growing calls take `&arena` first; `entry(k)` / `try_entry(k)` take `&arena` (`FrameMap::entry`, 41dd851635); `shrink_to*` deleted; `leak`/`into_bump_slice` to `into_slice`; `write!`/`writeln!`/`format_into!` through `.sink(&arena)` |
+| `20-growth.yml` | one rule per receiver kind (vec, string, deque, map/set, sorted, texts, lists; the driver reads the kind from the binding), each naming only the methods that Frame type has: growing calls take `&arena` first; `entry(k)` / `try_entry(k)` take `&arena` (map and sorted); `.clone()` / `clone_in(a)` to `clone_in(&arena)` (vec, string, map); `shrink_to*` deleted; `leak`/`into_bump_slice` to `into_slice` (vec), `leak`/`into_bump_str` to `into_str` (string); `write!`/`writeln!`/`format_into!` through `.sink(&arena)` (string, byte vec). A name bound to two kinds, or rebound by a closure, is logged per site, not rewritten |
 | `30-types.yml` | `AVec`, `Vec<T, Alloc>`, `AString`, `ADeque`, `HashMap`/`HashSet<.., Alloc>`, `ABox` to `FrameBox`, `ASortedMap`/`ASortedSet`, `ATexts`/`ALists` |
 | `40-parameters.yml` | the parameter becomes `arena: Arena<'a>`; the downgrade |
 | `50-struct-fields.yml` | the stored allocator field and its initializers |
 
-Their placeholders (`__P__`, `__V__`, `__S__`, `__F__`) match nothing when a rule is run raw.
+Their placeholders (`__P__`, `__S__`, `__F__`, and pass 20's per-kind `__VEC__`, `__STR__`,
+`__DEQ__`, `__MAP__`, `__SORTED__`, `__TEXTS__`, `__LISTS__`, `__SINK__`, `__ANY__`) match
+nothing when a rule is run raw.
 
 The driver is `conv/drive.py` in the lane's scratchpad (`uv run --script`; dry by default, into
 a copy, with `--diff`; `--apply` writes). It restricts each rule to the converting functions'
@@ -160,34 +162,44 @@ nothing more.
 
 Dry-run hit counts over the tree (each rule's matches inside converting functions):
 
-Whole-tree dry run (2026-11-27, against the v3 rules, after 688f595144): 329 files rewritten,
-in a copy, by ast-grep. Hits per rule:
+Whole-tree dry run (2026-11-27, against the v4 rules, at 14ba6d0975, on a `git archive` copy of
+the tree): 328 files rewritten, in a copy, by ast-grep. Hits per rule:
 
 | pass | hits |
 |---|---|
-| parameters | `param-alloc` 774, `param-bump` 154, `param-first` 821, `param-added` (methods of converted structs) 445, `param-added-caller` 11, `lifetime-named` 8 |
-| struct fields | `field-decl` 106, `field-init` 128; constructors `ctor-no-arena` 18, `ctor-renamed` 5, `ctor-call` 53 |
-| constructors | `vec-new` 1,245, `vec-with-capacity` 575, `vec-from-elem` 41, `vec-from-slice` 39, `vec-from-iter` 15, `collect-in` 2, `string-new` 122, `string-from-str` 157, `string-with-capacity` 12, `format-in` 25, `text-in` 1, `map-new` 40, `map-with-capacity` 1, `set-new` 3, `deque-*` 6, `sorted-map-new` 1, `box-new` 5, `bump-put*` 111 |
-| types | `type-avec` 1,186, `type-vec-alloc` 404, `type-astring` 210, `type-map` 56, `type-adeque` 3, `type-set` 3, `type-sorted` 2 |
-| growth | `grow` 4,095, `write`/`writeln`/`format-into` 56, `into-slice` 52, `entry` 2, `clone` 2 |
-| calls | `call-order` (signatures.tsv sites reordered) 5,347, `call-gained` 767 |
-| what is left | `downgrade-alloc` 602, `downgrade-self-alloc` 231 (passed down as `arena.alloc()`), `imports` 313 |
+| parameters | `param-alloc` 764, `param-bump` 153, `param-generic` 3, `param-first` 812, `param-added` (methods of converted structs) 451, `param-added-caller` 11, `lifetime-named` 8 |
+| struct fields | `field-decl` 106, `field-init` 127; constructors `ctor-no-arena` 17, `ctor-renamed` 4, `ctor-call` 52 |
+| constructors | `vec-new` 1,239, `vec-with-capacity` 560, `vec-from-elem` 41, `vec-from-slice` 39, `vec-from-iter` 14, `collect-in` 2, `string-new` 121, `string-from-str` 157, `string-with-capacity` 12, `format-in` 25 (+ `format-in-own` 27, `format-in-bstd` 1), `text-in` 1, `map-new` 35, `set-new` 2, `deque-*` 6, `sorted-map-new` 1, `box-new` 5, `bump-put*` 84 |
+| types | `type-avec` 1,178, `type-vec-alloc` 404, `type-astring` 210, `type-map` 56, `type-adeque` 3, `type-set` 3, `type-sorted` 2 |
+| growth | `grow-vec` 3,612, `grow-string` 253, `grow-map` 35, `grow-deque` 1, `write` 42, `format-into` 19, `into-slice` 36, `into-str` 8, `entry` 2, `clone`/`clone-in` 3 |
+| calls | `call-order` (signatures.tsv sites reordered) 5,454, `call-gained` 767 |
+| what is left | `downgrade-alloc` 597, `downgrade-self-alloc` 231 (passed down as `arena.alloc()`), `imports` 313 |
 
 Notes, which the writer acts on:
 
-- 340 generic-`A` parameters were left alone (step 6).
+- 339 generic-`A` parameters were left alone (step 6).
 - 182 callers of a method that gained the arena have no arena of their own.
-- 9,325 name-matched call sites were skipped because their arity differs: another family with
-  the same name. These are not edits.
-- One file failed to parse a generated rule, `crates/blaze-proc-macro/src/probe_clang.rs`, so it
-  is converted by hand.
+- 130 growth sites were logged, not rewritten: 49 on a name bound to two kinds (or to a Frame
+  and to something else), 81 inside a closure that rebinds the receiver's name.
+- 2 functions already had a parameter named `arena` (blaze-mem's `&Arena`, wasm64_compile.rs
+  `scan_wasm64_feature_rows`, `compile_unit_in`); their allocator parameter is left.
+- 9,328 calls whose name matches a converted signature have another arity (another family) and
+  10,483 more match a name but no row places them (`std::fs::write` against a converted
+  `write`): neither is an edit.
+- No driver errors. `probe_clang.rs` (a `"$OUT_DIR"` literal in a copied argument list, which
+  ast-grep read as a metavariable) now converts: copied text goes through a `replace` transform.
+- No crate lacks a dependency the converted files name (blaze-text, blaze-own, blaze-hash).
 
-A shadowed old name inside a closure body is downgraded too. The compiler names each such site.
+v4 changes against the v3 run: per-kind method lists drop the rewrites onto methods a type lacks;
+22 `grow-map` sites and 5 `map-new` were blaze-data's value `Map` (no longer matched); a
+string's freeze is `into_str`; `.clone()` becomes `clone_in(&arena)`; qualified `format_in!` and
+`format_into!(&mut v, ..)` are matched.
 
 **Against the two human ports.** Dry runs on the pre-port files (`b294d4e818^` blaze-tokens
 `build.rs`; `c7f4e81552^` blaze-expand `token_record.rs`):
 
-- `build.rs`: 46 of the human's 54 changed code lines reproduced exactly. Differences: an empty
+- `build.rs`: 47 of the human's 55 added non-comment lines reproduced exactly (v4 rules; v3: 46
+  of 54, counted with comments trimmed differently). Differences: an empty
   line where the field went, imports as a second `use` line, no `const fn`, no `Default` or size
   assert (human additions).
 - `token_record.rs`: the driver writes the no-bridge form (`arena: Arena<'b>` first,

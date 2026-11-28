@@ -277,3 +277,17 @@ Format for new entries:
 - **Kind**: `tooling`
 - **Friction / Bug**: the rewrite rules name methods by regex over any Frame receiver (`push|extend|insert|reserve_exact|split_off|clone_in|..`, `.leak()` to `into_slice()`), but most are defined only on `FrameVec`: `FrameString`, `FrameDeque`, `FrameMap`/`FrameSet`, `FrameSortedMap` lack `extend`, `clone_in` and others, and `FrameString` has `into_str`, not `into_slice`. Checking it meant listing every `pub fn` per file by hand, before 329 files are rewritten.
 - **Request**: an astlog check that resolves each rule's `fix` method against the receiver's converted type (from pass 30's type table) and lists every pair with no such method, run before the driver; or rules split per receiver type.
+
+### 2026-11-27 — unmanaged rewriter: a `$` in copied source text breaks an ast-grep fix
+
+- **Area**: the unmanaged driver (`conv/drive.py`), `tools/astlog/rules/unmanaged/*.yml`
+- **Kind**: `tooling`
+- **Friction / Bug**: ast-grep reads every `$NAME` in a rule's `fix` as a metavariable and has no escape for a literal `$` (`\$` and `$$` both fail: "Undefined meta var `OUT_DIR`"). The driver writes parameter and argument lists from source text into `fix`, so one string literal `"$OUT_DIR"` made the whole of `crates/blaze-proc-macro/src/probe_clang.rs` fail to convert, and it was listed as hand-converted. The work-around is a `replace` transform over the matched node, where `$$` is a literal `$`.
+- **Request**: astlog (blaze's own rewriter) takes a fix as a literal or as a template explicitly (`fix: {text: ..}`), so source text copied into a fix can never be read as a pattern.
+
+### 2026-11-27 — a lane edited Rust with a Python string replace
+
+- **Area**: lane rules (rule 72, edit-rust-by-syntax)
+- **Kind**: `strictness/lint`
+- **Friction / Bug**: three exact-text replacements in `crates/blaze-scope/src/crate_scope.rs` were made with a Python `str.replace` instead of the Edit tool. The result was the same text, but nothing stopped it: rule 72 is a prompt rule only.
+- **Request**: a pre-commit check (or a harness hook) that refuses a write to a `.rs` file from any process but the edit tools, astlog or ast-grep.
