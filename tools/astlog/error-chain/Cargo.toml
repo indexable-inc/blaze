@@ -1,14 +1,23 @@
 [package]
 name = "error-chain"
-description = "Render a Rust error and its sources as one message for the person running a command"
+description = "Render a Rust error and its sources as one message for the person running a command, and read its command line lent from bstd's `Args`"
 publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+# bstd's edition: `std` names bstd (crates/blaze-std).
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+
+[dependencies]
+# bstd: the `Args` capability the command line is lent from, and its `Vec`.
+blaze-std.workspace = true
+
+[dev-dependencies]
+# `blaze_own::testing::heap()`, the tests' root allocator.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
