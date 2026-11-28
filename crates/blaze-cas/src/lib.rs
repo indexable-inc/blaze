@@ -18,7 +18,7 @@
 
 pub mod plain;
 
-use std::fmt;
+use core::fmt;
 
 use blaze_core::FileName;
 use blaze_format::SchemaHash;
@@ -49,7 +49,26 @@ impl Key {
 pub struct Corrupt {
     pub key: Key,
     pub pack: FileName,
-    pub what: String,
+    pub what: CorruptWhy,
+}
+
+/// What is wrong with a [`Corrupt`] value, by kind: no text is made until it is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CorruptWhy {
+    /// Its index entry does not decode: what is wrong with the entry.
+    Entry(&'static str),
+    /// Its `len` bytes at `at` fail their CRC-32C `crc`: they changed on the disk after the
+    /// segment was proved.
+    Crc { len: u32, at: u64, crc: u32 },
+}
+
+impl fmt::Display for CorruptWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CorruptWhy::Entry(what) => f.write_str(what),
+            CorruptWhy::Crc { len, at, crc } => write!(f, "its {len} bytes at {at} fail their CRC-32C {crc:08x}: changed on the disk after the segment was proved"),
+        }
+    }
 }
 
 impl fmt::Display for Corrupt {
