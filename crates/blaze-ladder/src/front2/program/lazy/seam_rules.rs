@@ -273,7 +273,7 @@ pub(in crate::front2::program) fn nounwind_from<'n, S: NamesSource<'n>>(
         return Some(true);
     }
     let (lib, text) = fn_sig_text(names, keys, store, key)?;
-    let symbols = symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "").ok()?;
+    let symbols = symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "", store.work_alloc()).ok()?;
     Some(symbols.nounwind)
 }
 
@@ -291,7 +291,7 @@ pub(in crate::front2::program) fn track_caller_from<'n, S: NamesSource<'n>>(
             return Some(false);
         }
         let (lib, text) = fn_sig_text(names, keys, store, k)?;
-        symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "").ok().map(|symbols| symbols.track_caller)
+        symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "", store.work_alloc()).ok().map(|symbols| symbols.track_caller)
     })
 }
 

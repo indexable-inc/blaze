@@ -181,9 +181,10 @@ impl core::fmt::Display for EntryRefusal {
 }
 
 /// THE RUN'S ENTRY over any names source: the entry rule ([`exported_entry`]), then
-/// `start`. Reads only crate 0's items record (its rows, its fns' texts).
-pub fn run_entry<'n, S: NamesSource<'n>>(names: S, start: RootStart) -> Result<RunEntry, EntryRefusal> {
-    match exported_entry(names).map_err(EntryRefusal::Rule)? {
+/// `start`. Reads only crate 0's items record (its rows, its fns' texts). `alloc` holds the
+/// entry rule's lists for the call.
+pub fn run_entry<'n, S: NamesSource<'n>>(names: S, start: RootStart, alloc: Alloc<'n>) -> Result<RunEntry, EntryRefusal> {
+    match exported_entry(names, alloc).map_err(EntryRefusal::Rule)? {
         Some(Entry2::Hosted(lib)) => return Ok(RunEntry { key: checker_of(lib), lib, how: EntryHow::Hosted }),
         Some(Entry2::CMain(lib)) => return Ok(RunEntry { key: checker_of(lib), lib, how: EntryHow::CMain }),
         // `exported_entry` answers only the two exported arms.

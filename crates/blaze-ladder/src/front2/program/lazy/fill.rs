@@ -539,7 +539,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         };
         let (lib, text, in_container, has_body) = (head.lib, head.text, head.container.is_some(), head.has_body);
         let values_at = crate::front2::links::values_key(self.front.names, &self.store, lib);
-        let symbols = symbols_of(self.front.names, lib, values_at, text, &path).map_err(&refuse)?;
+        let symbols = symbols_of(self.front.names, lib, values_at, text, &path, self.alloc).map_err(&refuse)?;
         if symbols.extern_weak {
             return Err(refuse(Front2Refusal::Attrs {
                 function: path.as_str().into(),

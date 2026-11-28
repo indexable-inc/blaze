@@ -360,7 +360,9 @@ fn roots_with<'n, 'a, S: NamesSource<'n>>(
     tables: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Roots<'a>, RootsError> {
-    let start = start_of(names, alloc).map_err(RootsError::Start)?;
+    // The entry rule reads the names through its lists (`start_of` takes `Alloc<'n>`): the
+    // tables' allocator, which outlives them; `alloc` is the roots' own, of no tie to `'n`.
+    let start = start_of(names, tables).map_err(RootsError::Start)?;
     // The `sized` trait is the implied bound of a head's own type parameters; `main` declares
     // none (`rust_start` refuses one that does), so its head needs no lookup of it.
     let mut store = Store::new(None, frame, tables);

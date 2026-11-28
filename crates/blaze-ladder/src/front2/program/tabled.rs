@@ -89,7 +89,7 @@ fn row<'n>(
     let Some(head) = store.fns.get(&key) else {
         return Err(Front2Refusal::NoHead { function: function() });
     };
-    let symbols = symbols_of(names, head.lib, crate::front2::links::values_key(names, store, head.lib), head.text, path)?;
+    let symbols = symbols_of(names, head.lib, crate::front2::links::values_key(names, store, head.lib), head.text, path, store.work_alloc())?;
     if symbols.extern_weak {
         return Err(Front2Refusal::Attrs {
             function: function(),

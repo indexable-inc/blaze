@@ -1473,14 +1473,15 @@ pub enum StartOf {
 /// shelf-less program), which `RootStart` does not read. Reads crate 0's items and the linked
 /// crates' lang rows; no head, no body. [`Front2Program`]'s walk and `blaze run`'s choice of
 /// process (run.rs `entry_start`) both take it, so the two cannot disagree. `alloc` holds the
-/// link walk's lists for the call.
+/// link walk's and the entry rule's lists for the call (`'n`: the block exports' walk,
+/// nested_exports.rs `nested_entries`, reads the names in it).
 ///
 /// Generic over the names source (D124): over the solved names as the solved front asks it,
 /// and over the names RECORDS as `blaze run` asks it before anything is solved. The two give
 /// one answer by construction (tests/run_special.rs asserts it). A fact the source does not
 /// answer is [`Front2Refusal::StartFact`] naming it.
-pub fn start_of<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'_>) -> Result<StartOf, Front2Refusal> {
-    if let Some(e) = exported_entry(names)? {
+pub fn start_of<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'n>) -> Result<StartOf, Front2Refusal> {
+    if let Some(e) = exported_entry(names, alloc)? {
         return Ok(StartOf::Exported(e));
     }
     if names.crate_count() == 0 {
@@ -1502,9 +1503,10 @@ pub fn start_of<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'_
 /// each fn's attribute rows through its signature's lowering ([`symbols_of`]), the fns listed by
 /// the names library ([`Names::items`]); two fns under one symbol is [`Front2Refusal::TwoEntries`].
 /// The answer is a function of the program: candidates are ordered by key, never by the map.
-fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S) -> Result<Option<super::start::Entry2>, Front2Refusal> {
+/// `alloc` holds the candidate lists and each signature's lowering for the call.
+fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S, alloc: Alloc<'n>) -> Result<Option<super::start::Entry2>, Front2Refusal> {
     // Crate 0's fn rows, in key order (both sources list by key).
-    let mut fns: Vec<LibKey, Global> = Vec::new_in(Global);
+    let mut fns: Vec<LibKey, Alloc<'n>> = Vec::new_in(alloc);
     let listed = names.each_item(0, &mut |key, _module| {
         if names.kind_of_item(key) == Some(blaze_surface::ItemKind::Function) {
             fns.push(key);
@@ -1513,7 +1515,7 @@ fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S) -> Result<Opt
     if !listed {
         return Err(Front2Refusal::Unlisted { krate: 0 });
     }
-    let mut found: Vec<(u8, LibKey, Box<str>), Global> = Vec::new_in(Global);
+    let mut found: Vec<(u8, LibKey, Box<str>), Alloc<'n>> = Vec::new_in(alloc);
     for &key in fns.iter() {
         // A free fn: never a member of a trait or an impl.
         if names.member_owner(key).is_some() {
@@ -1524,7 +1526,7 @@ fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S) -> Result<Opt
         // `symbols_of` reads a `#[no_mangle]` fn's export from the NAME it is given: the bare
         // name here, never `shown` (which appends the place for the TwoEntries message).
         // A module-level free fn: its own key holds its value rows.
-        let export = symbols_of(names, key, key, it.text, name)?.export;
+        let export = symbols_of(names, key, key, it.text, name, alloc)?.export;
         let rank = match export.as_deref() {
             Some(HOSTED_START) => 0,
             Some("main") => 1,
@@ -1544,7 +1546,7 @@ fn exported_entry<'n, S: super::source::NamesSource<'n>>(names: S) -> Result<Opt
     // Exports declared inside bodies (super::nested_exports; the Reference, "Items": "Items
     // may be declared in a block", and `no_mangle` exports one wherever it is written): D104's
     // `bstd::main` expansion declares `bstd_hosted_start` in the process's `main` body.
-    super::nested_exports::nested_entries(names, Alloc::global(), &mut found)?;
+    super::nested_exports::nested_entries(names, alloc, &mut found)?;
     found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     match found.as_slice() {
         [] => Ok(None),
@@ -1704,13 +1706,14 @@ fn declared_identifier<'b>(v: &blaze_lower::View<'b>) -> Option<&'b str> {
 
 /// `values_at`: the key whose value rows a `link_name`/`export_name` written as a macro call
 /// reads (links.rs `values_key`: `lib` itself, or a body's foreign declaration's library twin).
-fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, values_at: LibKey, text: &str, path: &str) -> Result<Symbols, Front2Refusal> {
+/// `scratch` holds the signature's lowering for the call.
+fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, values_at: LibKey, text: &str, path: &str, scratch: Alloc<'_>) -> Result<Symbols, Front2Refusal> {
     let refuse = |why: String| Front2Refusal::Attrs { function: path.into(), why: why.into_boxed_str() };
     let krate = names.crate_of(lib).ok_or_else(|| refuse(format!("no crate holds {:x}", lib)))?;
     let atoms = names.cfg_atoms(krate).ok_or_else(|| refuse(format!("crate {krate}'s cfg atoms are not read")))?;
     let edition = names.edition_of(krate).ok_or_else(|| refuse(format!("crate {krate}'s edition is not read")))?;
     let extensions = names.blaze_extensions(krate);
-    let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg(atoms), Alloc::global())
+    let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg(atoms), scratch)
         .map_err(|_| refuse(String::from("its signature needs a `cfg` the crate does not answer")))?;
     let v = sig.view();
     // A body (`{ .. }`, not `;`) is the signature lowering's own flag (blaze-lower machine.rs
@@ -1818,7 +1821,7 @@ pub(super) fn foreign_static_symbol<'n, S: super::source::NamesSource<'n>>(names
     let (lib, text) = (head.lib, head.text);
     let row_path = super::row_path::RowPath::of(names, keys, store, k).map_err(|no| said(Front2Refusal::NoRowPath(no)))?;
     let values_at = super::links::values_key(names, store, lib);
-    let symbols = symbols_of(names, lib, values_at, text, row_path.text()).map_err(said)?;
+    let symbols = symbols_of(names, lib, values_at, text, row_path.text(), store.work_alloc()).map_err(said)?;
     let declared = super::panic_entry::local_name(store, k).map_err(|why| Box::<str>::from(why.form()))?;
     Ok(Some(Box::from(symbols.link_name.as_deref().or(declared).unwrap_or(row_path.ident()))))
 }

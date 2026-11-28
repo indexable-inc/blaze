@@ -135,7 +135,7 @@ fn text_named<'a>(c: &CrateNames<'a>, name: &str) -> ItemText<'a> {
 /// library item (links.rs `values_key` of a key with no `INNER` bit is the key).
 fn code_symbol(names: &'static Names<'static>, name: &str) -> Result<Option<std::string::String>, std::string::String> {
     let item = text_named(names.crates()[0], name);
-    super::symbols_of(names, item.key, item.key, item.text, name).map(|s| s.link_name.map(|l| l.into_string())).map_err(|e| std::format!("{e:?}"))
+    super::symbols_of(names, item.key, item.key, item.text, name, blaze_own::testing::heap().alloc()).map(|s| s.link_name.map(|l| l.into_string())).map_err(|e| std::format!("{e:?}"))
 }
 
 /// ring 0.17.14 src/prefixed.rs, its four macros as written (as blaze-scope attr_values.rs's

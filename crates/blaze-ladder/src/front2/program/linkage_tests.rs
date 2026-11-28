@@ -123,7 +123,7 @@ fn solved(text: &str) -> &'static Names<'static> {
 /// `symbols_of` of the item named `name`, as tabled.rs and lazy/fill.rs ask it of a library fn.
 fn symbols(names: &'static Names<'static>, name: &str) -> Result<super::Symbols, Front2Refusal> {
     let item = names.crates()[0].tables.texts.values().find(|(t, _)| t.name == Some(name)).map(|(t, _)| *t).unwrap_or_else(|| panic!("no item `{name}`"));
-    super::symbols_of(names, item.key, item.key, item.text, name)
+    super::symbols_of(names, item.key, item.key, item.text, name, blaze_own::testing::heap().alloc())
 }
 
 #[test]
