@@ -4,6 +4,11 @@
 //!
 //! A driver over the flecs C API (reflection's meta cursor writes the members). What it gathers and the errors it gives are
 //! made in the allocator the caller hands [`apply`] (a frame's scratch).
+#![no_std]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
 use core::ffi::CStr;
 
 use blaze_own::{Alloc, String, Vec};
