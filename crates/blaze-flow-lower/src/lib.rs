@@ -6691,7 +6691,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 | AdjustKind::UnsafeFnPointer
                 | AdjustKind::MutToConstPointer
                 | AdjustKind::Unsize => {
-                    if kind == AdjustKind::ClosureFnPointer {
+                    // A closure whose signature was laid from the very fn pointer it is coerced
+                    // to (closure.rs `sig_laid_from_fn_ptr`): its owner positions are that fn
+                    // pointer's free regions and its per-call ones its binder's, so tying them
+                    // slot by slot below (`relate_closure_fn_ptr`) erases nothing; any other
+                    // closure is held to `closure_sig_kept` first.
+                    let fn_ptr_laid = kind == AdjustKind::ClosureFnPointer && self.sig_laid_from_fn_ptr(v.ty.ty, e)?;
+                    if kind == AdjustKind::ClosureFnPointer && !fn_ptr_laid {
                         self.closure_sig_kept(v.ty.ty, e)?;
                     }
                     let op = self.operand(v, e)?;
@@ -6721,8 +6727,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                         } else if kind == AdjustKind::ClosureFnPointer && self.relate_closure_fn_ptr(p, v.ty.ty, tp, e)? {
                         } else {
+                            if fn_ptr_laid {
+                                // Laid from the fn pointer yet not tied slot by slot: the
+                                // erasure `closure_sig_kept` guards is possible again.
+                                self.closure_sig_kept(v.ty.ty, e)?;
+                            }
                             self.relate(p, tp, out, e)?;
                         }
+                    } else if fn_ptr_laid {
+                        self.closure_sig_kept(v.ty.ty, e)?;
                     }
                     if kind == AdjustKind::Unsize && !closure_sig_tied {
                         self.closure_sig_kept(v.ty.ty, e)?;

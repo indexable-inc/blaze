@@ -1137,14 +1137,45 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         use blaze_borrow::RegionTypes;
         use blaze_typeck::Def;
 
-        let unwrap_parens = |mut cur: ExprId| -> ExprId {
-            for _ in 0..16 {
+        // Whether the closure is the value of the operand `from`: itself, or through
+        // parentheses, a block's or an inline const's final expression, an `if`'s branches or a
+        // `match`'s arms, each a coercion site the operand's expected type reaches (the
+        // Reference, "Type coercions", "Coercion sites": "the final line of a block", "each
+        // arm"). std's `thread_local!` writes `LocalKey::new(const { if needs_drop::<T>() {
+        // |init| .. } else { |init| .. } })` (library/std/src/sys/thread_local/native/mod.rs).
+        // Past the walk's bound: not found, the stricter per-call reading `sig_slots` names.
+        let reaches = |from: ExprId| -> bool {
+            let mut stack: Vec<ExprId, A> = Vec::new_in(self.alloc);
+            stack.push(from);
+            let mut steps = 0u32;
+            while let Some(cur) = stack.pop() {
+                if cur == ce {
+                    return true;
+                }
+                steps += 1;
+                if steps > MOST_POSITIONS {
+                    return false;
+                }
                 match self.body.exprs.get(cur.ix()) {
-                    Some(&Expr::Paren(inner)) => cur = inner,
-                    _ => break,
+                    Some(&Expr::Paren(inner)) => stack.push(inner),
+                    Some(&(Expr::Block { tail: Some(t), .. } | Expr::ConstBlock { tail: Some(t), .. })) => stack.push(t),
+                    Some(&Expr::If { then, else_, .. }) => {
+                        stack.push(then);
+                        if let Some(x) = else_ {
+                            stack.push(x);
+                        }
+                    }
+                    Some(&Expr::Match { arms, .. }) => {
+                        if let Some(rows) = self.body.arms.get(arms.range()) {
+                            for arm in rows {
+                                stack.push(arm.body);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            cur
+            false
         };
 
         let facts: &'b F = self.facts;
@@ -1154,7 +1185,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             match *expr {
                 Expr::Struct { fields, .. } => {
                     let Some(fs) = self.body.field_inits.get(fields.range()) else { continue };
-                    let Some(f) = fs.iter().find(|f| unwrap_parens(f.expr) == ce) else { continue };
+                    let Some(f) = fs.iter().find(|f| reaches(f.expr)) else { continue };
                     let (adt, variant) = match self.expr_def(pe) {
                         Some(Def::Ctor { adt, variant, .. }) => (adt, variant),
                         Some(Def::Adt(adt)) if self.facts.adt(adt).is_some_and(|a| !a.is_enum) => (adt, 0),
@@ -1168,7 +1199,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 }
                 Expr::Call { callee, args } => {
                     let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
-                    let Some(arg_i) = es.iter().position(|&a| unwrap_parens(a) == ce) else { continue };
+                    let Some(arg_i) = es.iter().position(|&a| reaches(a)) else { continue };
                     match self.expr_def(callee) {
                         Some(Def::Ctor { adt, variant, .. }) => {
                             if let Ok(col) = facts.regions().field(adt, variant, to_u32(arg_i)) {
@@ -1191,7 +1222,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 }
                 Expr::MethodCall { args, .. } => {
                     let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
-                    let Some(arg_i) = es.iter().position(|&a| unwrap_parens(a) == ce) else { continue };
+                    let Some(arg_i) = es.iter().position(|&a| reaches(a)) else { continue };
                     let param_i = to_u32(arg_i + 1);
                     if let Some(pos) = self.ck.callees.column::<0>().iter().position(|&x| x == pe)
                         && let Some(&item) = self.ck.callees.column::<1>().get(pos)
@@ -2360,6 +2391,38 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         let Some(&ce) = self.ck.closures.column::<0>().get(row) else { return self.refuse(Form::Malformed, e) };
         let facts: &'b F = self.facts;
         Ok(facts.closure_requirements(ce).iter().any(|r| r.from.is_sig() || r.into.is_sig()))
+    }
+
+    /// Whether `t`, a closure of this body, has its signature laid from the fn pointer it is
+    /// expected as ([`SigFrom::FnPtr`] with [`Self::fn_ptr_expectation`] found, the reading
+    /// [`Self::sig_slots`] takes first): its owner positions are then the fn pointer's own free
+    /// regions (a type parameter's, `'static`) and its per-call positions the fn pointer's
+    /// binder, so a coercion to that fn pointer that ties them slot by slot erases no region
+    /// [`Self::closure_sig_kept`] guards. Any other type: `false`.
+    pub(crate) fn sig_laid_from_fn_ptr(&self, t: PTy, e: ExprId) -> Result<bool, Refusal> {
+        let PNode::Closure { owner, ordinal, .. } = self.node(t, e)? else { return Ok(false) };
+        if owner != self.body.owner {
+            return Ok(false);
+        }
+        let row = to_usize(ordinal);
+        let ck: &'c Checked<'c> = self.ck;
+        if ck.closures.column::<4>().get(row) != Some(&SigFrom::FnPtr) {
+            return Ok(false);
+        }
+        let (Some(&ce), Some(&sig)) = (ck.closures.column::<0>().get(row), ck.closures.column::<2>().get(row)) else {
+            return self.refuse(Form::Malformed, e);
+        };
+        let n_inputs = match self.node(sig, e)? {
+            PNode::FnPtr(l, _) => match self.list(l, e)?.len().checked_sub(1) {
+                Some(n) => n,
+                None => return self.refuse(Form::Malformed, e),
+            },
+            _ => return self.refuse(Form::Malformed, e),
+        };
+        let facts: &'b F = self.facts;
+        let arity = crate::one_call::FactsArity { facts };
+        let heads = blaze_borrow::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
+        Ok(self.fn_ptr_expectation(ce, n_inputs, &heads, e).is_some())
     }
 
     /// Whether closure row `row`'s signature was expected by a clause of the call `e` itself
