@@ -550,7 +550,11 @@ struct StoreLoad {
 
 impl StoreLoad {
     fn toolchain(&self, krate: usize, key: ContentId) -> Option<&'static [u8]> {
-        self.store.get(key).unwrap_or_else(|e| panic!("crate `{}`: {e}", self.crates[krate].name))
+        // Matched, not `unwrap_or_else`: that discards the must-handle error by its kind.
+        match self.store.get(key) {
+            Ok(found) => found,
+            Err(e) => panic!("crate `{}`: {e}", self.crates[krate].name),
+        }
     }
 }
 

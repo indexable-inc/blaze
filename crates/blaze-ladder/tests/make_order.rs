@@ -228,7 +228,11 @@ struct StdWorld {
 
 impl Program for StdWorld {
     fn reader(&self) -> NamesRecords<'static> {
-        let over = front_over_records(&self.shelf, self.user, alloc()).unwrap_or_else(|e| panic!("the std world: {e}"));
+        // Matched, not `unwrap_or_else`: that discards the must-handle error by its kind.
+        let over = match front_over_records(&self.shelf, self.user, alloc()) {
+            Ok(over) => over,
+            Err(e) => panic!("the std world: {e}"),
+        };
         NamesRecords { records: over.records, frame: over.frame, lang_crates: over.lang_crates, body_sources: None }
     }
 

@@ -55,7 +55,11 @@ fn user() -> &'static UserCrate<'static> {
 }
 
 fn world() -> OverRecords {
-    front_over_records(&shelf_dir(), user(), blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the std world: {e}"))
+    // Matched, not `unwrap_or_else`: that discards the must-handle error by its kind.
+    match front_over_records(&shelf_dir(), user(), blaze_own::testing::heap().alloc()) {
+        Ok(over) => over,
+        Err(e) => panic!("the std world: {e}"),
+    }
 }
 
 #[test]
