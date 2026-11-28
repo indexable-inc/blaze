@@ -250,7 +250,7 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, g)));
-    let mut front = Front2::from_records(records, frame, &lang_crates).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &lang_crates, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
 
     // 1. The real check: every fn of the root.
     let start = Instant::now();

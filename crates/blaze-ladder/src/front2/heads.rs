@@ -7662,7 +7662,7 @@ pub fn p(q: fn(&u8) -> &u8) {}
         let (names, sized, frame) = world_of(app);
         let (w, key) = want(names);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         store.ensure(names, &mut keys, w).map_err(|e| format!("ensure: {e:?}"))?;
         if let Some(why) = store.fn_gaps.get(&key) {
             return Err(format!("{why:?}"));
@@ -7871,7 +7871,7 @@ impl<'x> S<'x> {
             }
             let (w, key) = found.expect("`S::g`'s cell");
             let mut store = Store::new(sized, frame, a());
-            let mut keys = Keys::new();
+            let mut keys = Keys::new_in(a());
             store.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure: {e:?}"));
             assert!(store.fn_gaps.get(&key).is_none(), "`g` refused: {:?}", store.fn_gaps.get(&key));
             (store, key)
@@ -7939,7 +7939,7 @@ pub trait Deserializer<'de> {
         };
         // A fresh store asked for the member first.
         let mut fresh = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         fresh.ensure(names, &mut keys, Want::Members(deserializer)).unwrap_or_else(|e| panic!("ensure the members: {e:?}"));
         let first = laid(&fresh).unwrap_or_else(|e| panic!("ORACLE: asked first, `deserialize_seq`'s regions: {e}"));
         // `self: Self` and `v: V` hold none; `V::Value`'s one is the bound's `'de`, the
@@ -7947,13 +7947,13 @@ pub trait Deserializer<'de> {
         assert_eq!(first, [Region::Param(0)], "ORACLE: `V::Value`'s one slot is `Visitor<'de>`'s `'de`");
         // `Visitor`'s head alone, as its own cell freezes it: its record.
         let mut own = Store::new(sized, frame, a());
-        let mut own_keys = Keys::new();
+        let mut own_keys = Keys::new_in(a());
         own.ensure(names, &mut own_keys, Want::Head(visitor)).unwrap_or_else(|e| panic!("ensure `Visitor`'s head: {e:?}"));
         let bytes = head_record::encode(head_record::from_store(&own, HeadAt::Trait(visitor)).unwrap_or_else(|e| panic!("from the store: {e}")), own.tys.view(), a())
             .unwrap_or_else(|e| panic!("encode: {e}"));
         // A store seeded with that record, then asked for the member.
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         let opened = head_record::decode(&bytes, None, &store.tys, a()).unwrap_or_else(|e| panic!("decode: {e}"));
         assert!(matches!(opened, Head::Trait { .. }), "`Visitor`'s record is not a trait's");
         store.file_heads(Want::Head(visitor), [(HeadAt::Trait(visitor), opened)]).unwrap_or_else(|e| panic!("file `Visitor`'s head: {e:?}"));
@@ -7964,7 +7964,7 @@ pub trait Deserializer<'de> {
         // CONTROL: the names answer no count for `Visitor`; a fresh store refuses the column.
         names.plant_no_lifetimes(visitor);
         let mut planted = Store::new(sized, frame, a());
-        let mut planted_keys = Keys::new();
+        let mut planted_keys = Keys::new_in(a());
         let refused = match planted.ensure(names, &mut planted_keys, Want::Members(deserializer)) {
             Ok(()) => laid(&planted).expect_err("CONTROL: with `Visitor`'s count unanswered the member's regions were laid"),
             Err(e) => format!("ensure the members: {e:?}"),
@@ -8034,7 +8034,7 @@ impl<'a> Dup for Named<'a> {
         names.plant_no_lifetimes(item(names, "Named"));
         let (w, key) = the_impl(names);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         let ensured = store.ensure(names, &mut keys, w);
         assert!(store.regions.made(key).is_none(), "CONTROL: with `Named`'s count unanswered `dup`'s column was laid ({ensured:?})");
         // The refusal is the count's: the member's own walk (`Counts`), or the impl's header
@@ -8118,7 +8118,7 @@ impl<T: ?Sized> Mutex<T> {
         let (names, sized, frame) = world_of(two);
         let (w, key) = the_lock(names);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         let ensured = store.ensure(names, &mut keys, w);
         assert!(store.regions.made(key).is_none(), "CONTROL: `MutexGuard<'_, '_, T>` was laid ({ensured:?})");
         let gap = store.region_gaps.get(&key).unwrap_or_else(|| panic!("CONTROL: no gap filed for `lock` ({ensured:?})"));
@@ -8160,7 +8160,7 @@ impl<T: AsULE> AsRef2<ZeroSlice<T>> for &[T::ULE] {}
         let lib = lib.expect("the impl's cell");
         let ck = checker_of(lib);
         let mut fresh = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         fresh.ensure(names, &mut keys, Want::Impl(lib)).unwrap_or_else(|e| panic!("ensure the impl: {e:?}"));
         fresh.make_lives(names, &keys, &[HeadAt::Impl(ck)]);
         let made = fresh.regions.made(ck).unwrap_or_else(|| panic!("ORACLE: the impl's regions were not made fresh: {:?}", fresh.region_gaps.get(&ck)));
@@ -8219,7 +8219,7 @@ pub fn p<'a>(x: &u8) -> impl Tr + '_ { loop {} }
         use blaze_typeck::PClause;
         let (names, sized, frame) = world_of(ELIDED_BOUNDS);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         // A fn's return opaques are numbered from 0, from 1 in an `async fn` (opaque 0 is its
         // future): `fn_head`'s `first`. These fns are not async.
         let opaque_of = |name: &str| -> (ItemKey, ItemKey) {
@@ -8276,7 +8276,7 @@ impl<T> r#return<T> {
 ";
         let (names, sized, frame) = world_of(RAW);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         let mut impls = 0;
         for w in cells(names).iter() {
             if let Want::Impl(k) = *w {
@@ -8316,7 +8316,7 @@ pub struct B;
 ";
         let (names, sized, frame) = world_of(SRC);
         let mut store = Store::new(sized, frame, a());
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
         for name in ["A", "B"] {
             let lib = item(names, name);
             store.ensure(names, &mut keys, Want::Adt(lib)).unwrap_or_else(|e| panic!("ensure `{name}`: {e:?}"));
@@ -8447,7 +8447,7 @@ pub fn use_named<'a>(a: NamedActor<'a>) -> &'a str { a.name }
         };
         let sized = Some(find("Sized"));
         let mut store = Store::new(sized, &frame, g);
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(a());
 
         for name in ["Actor", "FlatActor", "Boss", "FlatBoss", "NamedActor"] {
             let lib = find(name);

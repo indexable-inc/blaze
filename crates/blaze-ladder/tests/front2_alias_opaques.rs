@@ -277,7 +277,7 @@ fn alias_head_round_trips_its_opaque_bounds() {
     for e in frozen.heads() {
         assert_eq!(&e.record[4..8], &head_record::VERSION.to_le_bytes());
     }
-    let front = Front2::from_records(fixture.records, fixture.frame, LANG).expect("reader front end");
+    let front = Front2::from_records(fixture.records, fixture.frame, LANG, blaze_own::testing::heap().alloc()).expect("reader front end");
     let mut store = Store::new(front.index.lang("sized"), fixture.frame, alloc());
     let table = fixture.table();
     let seed = table.view(fixture.records);
@@ -364,7 +364,7 @@ fn a_scalar_alias_cannot_fulfil_an_already_imported_opaque_reference() {
     *fixture.bytes(want) = head::export(scalar.names, &front.keys, &mut producer, want, Plant::None, alloc()).expect("scalar alias bytes").to_vec();
     let table = fixture.table();
     let seed = table.view(fixture.records);
-    let reader = Front2::from_records(fixture.records, fixture.frame, LANG).unwrap();
+    let reader = Front2::from_records(fixture.records, fixture.frame, LANG, blaze_own::testing::heap().alloc()).unwrap();
     let store = Store::new(reader.index.lang("sized"), fixture.frame, alloc());
     seed.seed(&store, &reader.keys, holder, alloc()).expect("register the holder's field reference");
     let refused = seed.seed(&store, &reader.keys, want, alloc()).expect_err("the alias owes the promised opaque row");
@@ -386,7 +386,7 @@ fn forged_opaque_owner_is_refused() {
     assert_eq!(positions.len(), 1, "the holder has one reference to the checker owner");
     bytes[positions[0]] ^= 1;
     let table = fixture.table();
-    let front = Front2::from_records(fixture.records, fixture.frame, LANG).expect("records front end");
+    let front = Front2::from_records(fixture.records, fixture.frame, LANG, blaze_own::testing::heap().alloc()).expect("records front end");
     let store = Store::new(front.index.lang("sized"), fixture.frame, alloc());
     let refusal = table.view(fixture.records).seed(&store, &front.keys, want, alloc()).expect_err("forged owner must be refused");
     assert!(matches!(refusal, SeedError::Freeze(FreezeError::Record { error: HeadRecordError::InvalidOpaqueOrigin { key, .. }, .. }) if key == opaque), "{refusal:?}");

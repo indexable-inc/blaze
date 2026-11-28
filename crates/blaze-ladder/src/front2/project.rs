@@ -240,7 +240,7 @@ impl<'n> ProjectWorld<'n, &'n source::Records<'n>> {
     /// `lang_crates`. What a record could not answer is in `records.errors()`: read it after
     /// each body, a verdict over a log that is not empty is void.
     pub fn from_records(records: &'n source::Records<'n>, frame: &'n blaze_mem::Frame, lang_crates: &[usize], alloc: Alloc<'static>) -> Result<ProjectWorld<'n, &'n source::Records<'n>>, FrontError> {
-        let front = Front2::from_records(records, frame, lang_crates)?;
+        let front = Front2::from_records(records, frame, lang_crates, alloc)?;
         let mut store = Store::new(front.index.lang("sized"), frame, alloc);
         store.pointers = super::receiver::Pointers::find(&front.index, front.resolver);
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();

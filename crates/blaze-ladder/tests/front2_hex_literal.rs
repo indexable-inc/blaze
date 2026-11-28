@@ -648,7 +648,7 @@ fn fixture<'engine>(provider: Provider, dep: &str, case: Case, previous: Option<
     let arena = keep_records.handle();
     let lang = [0, 2];
     let records = reader(&frame, arena, &keys, &labels, &saved);
-    let base = Front2::from_records(records, &frame, &lang).expect("records front end");
+    let base = Front2::from_records(records, &frame, &lang, blaze_own::testing::heap().alloc()).expect("records front end");
     let len = item(records, dep_index, len_path);
     let recorder = Recorder::new(RecorderOpts { alloc: arena });
     let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &lang, reads: &recorder });

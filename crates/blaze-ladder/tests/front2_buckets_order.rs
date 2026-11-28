@@ -323,7 +323,7 @@ fn ten_thousand_negative_goals_offer_each_dependency_once_and_derive_one_probe_i
     let root = NamesSource::root_module(records, CORE_AT).expect("core's root");
     let lib = walk(records, root, "Tr");
     let tr = checker_of(lib);
-    let keys = Keys::new();
+    let keys = Keys::new_in(blaze_own::testing::heap().alloc());
     let in_core = Home::In(CORE_AT, None);
     let home = Homes { all: in_core, bare: in_core, blanket: in_core, ..Homes::ANY };
     let core = NamesSource::crate_key(records, CORE_AT).expect("core's key");
@@ -371,7 +371,7 @@ fn a_question_with_no_library_key_is_its_own_refusal_and_the_next_still_answers(
     // A checker key no row of the key map holds and no crate's records begin (the fixture's
     // crate keys are content digests, none all ones).
     let nowhere = blaze_typeck::ItemKey(u128::MAX);
-    let keys = Keys::new();
+    let keys = Keys::new_in(blaze_own::testing::heap().alloc());
     let no_key = |got: &Result<usize, AdmitError>| matches!(got, Err(AdmitError::Question(ImplQuestionError::NoLibraryKey { key, .. })) if *key == nowhere);
 
     // The impl tables.
@@ -450,7 +450,7 @@ fn a_bodys_distinct_impl_reads_equal_the_physical_lookup_read_set() {
     let expected: BTreeSet<_> = notes.iter().filter_map(cells_of).collect();
     assert!(expected.len() > 1 && notes.iter().filter_map(cells_of).count() > expected.len(), "fixture has distinct and repeated cells");
 
-    let keys = Keys::new();
+    let keys = Keys::new_in(blaze_own::testing::heap().alloc());
     let sink = ImplOffers::default();
     let view = Tables::new(TablesOpts { records, impls: Some(tables), lang_crates: &[CORE_AT], reads: &sink });
     let buckets = Buckets::lazy_in(view, blaze_own::testing::heap().alloc());
@@ -472,7 +472,7 @@ fn impl_questions_answer_alike_in_any_order_and_look_each_bucket_up_once() {
     // Keep the synthetic store frame alive for the `'static` records used by this test.
     let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the store's frame")));
     let mut store: Store<'static> = Store::new(None, frame, a());
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(blaze_own::testing::heap().alloc());
 
     // The impls, by their rows; the traits and types, walked in the impl's module.
     let (a_tr, a_mod) = impl_key(records, A_AT, "A", Some("Tr"));

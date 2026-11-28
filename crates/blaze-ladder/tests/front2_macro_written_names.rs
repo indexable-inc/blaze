@@ -301,7 +301,7 @@ fn both(files: Files<'_>, feature: bool, cases: &[Case]) {
     let keys = records_frame.alloc(inputs.map(|c| c.key));
     let log = records_frame.alloc(Log::new(&["app", "dep", "macros"], records_alloc));
     let records = &*records_frame.alloc(Records::new(keys, &kept, log, &records_frame, records_alloc));
-    let mut front = Front2::from_records(records, &records_frame, &[0, 1]).expect("front end over records");
+    let mut front = Front2::from_records(records, &records_frame, &[0, 1], blaze_own::testing::heap().alloc()).expect("front end over records");
     check(&mut front, cases, "records", &host);
     assert!(records.errors().is_empty(), "{:?}", records.errors());
 }

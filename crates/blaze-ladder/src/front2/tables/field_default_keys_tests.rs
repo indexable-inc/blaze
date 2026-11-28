@@ -48,12 +48,12 @@ fn a_frozen_adt_s_field_defaults_lower_in_the_store_it_is_filed_into() {
         });
         let lib = lib.unwrap_or_else(|| panic!("`{adt}` in the fixture"));
         let mut maker = Store::new(sized, frame, a());
-        let mut maker_keys = Keys::new();
+        let mut maker_keys = Keys::new_in(a());
         maker.ensure(names, &mut maker_keys, Want::Adt(lib)).unwrap_or_else(|e| panic!("`{adt}`'s head: {e}"));
         let bytes = export(names, &maker_keys, &mut maker, Want::Adt(lib), Plant::None, a()).unwrap_or_else(|e| panic!("export `{adt}`: {e}"));
         let frozen = FrozenHead::read(&bytes).unwrap_or_else(|e| panic!("read `{adt}`: {e}"));
         let mut seeded = Store::new(sized, frame, a());
-        let mut seeded_keys = Keys::new();
+        let mut seeded_keys = Keys::new_in(a());
         file_frozen(names, Want::Adt(lib), frozen, &seeded, &seeded_keys, a()).unwrap_or_else(|e| panic!("file `{adt}`: {e}"));
         let mut made: AVec<'static, ItemKey> = AVec::new_in(a());
         made.extend(maker.field_defaults.get(&checker_of(lib)).expect("the maker's defaults").iter().flatten().copied());

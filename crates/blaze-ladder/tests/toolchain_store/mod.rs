@@ -682,7 +682,7 @@ pub fn front_over_records(shelf_dir: &str, user: &'static UserCrate<'static>, al
     }));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, alloc)));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, alloc)));
-    let front = Front2::from_records(records, frame, lang_crates).map_err(TestStoreError::Front)?;
+    let front = Front2::from_records(records, frame, lang_crates, blaze_own::testing::heap().alloc()).map_err(TestStoreError::Front)?;
     Ok(OverRecords {
         front,
         records,

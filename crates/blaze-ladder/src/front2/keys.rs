@@ -78,6 +78,11 @@ pub fn checker_of(key: LibKey) -> ItemKey {
 }
 
 impl Keys {
+    /// The old form, over the ambient process heap: kept only for the callers outside this
+    /// crate's lane (blaze-cli engine_bodies.rs, run/special.rs, run/special/test_roots.rs);
+    /// they move to [`Keys::new_in`], then this goes. No `Default`: nothing defaults an
+    /// allocator (D170 C1).
+    #[allow(clippy::new_without_default, reason = "the old form over the process heap, going once its outside callers move")]
     pub fn new() -> Keys {
         Keys::new_in(Alloc::global())
     }
@@ -320,11 +325,5 @@ impl Keys {
 
     pub fn len(&self) -> usize {
         self.origins.len()
-    }
-}
-
-impl Default for Keys {
-    fn default() -> Keys {
-        Keys::new()
     }
 }

@@ -425,9 +425,9 @@ fn main() {
     // from the OS (no global heap). Each worker thread makes its own (below).
     let held = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the program's frame");
     let held_erased = blaze_own::Erased::new(&held);
-    let alloc = held_erased.handle();
-    // The store's tables are `'static` (front2 heads.rs `Store::new`), which a frame made here is
-    // not: until a tool's main is handed its heap, the global allocator is the one it can name.
+    // The store's and the key map's tables are `'static` (front2 heads.rs `Store::new`, mod.rs
+    // `Front2::new`), which a frame made here is not: until a tool's main is handed its heap,
+    // the global allocator is the one it can name.
     let tables = blaze_own::Alloc::global();
     let start = Instant::now();
     let args: Vec<String> = std::env::args().collect();
@@ -462,7 +462,7 @@ fn main() {
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let t0 = Instant::now();
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
-        let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
+        let mut front = Front2::new(&names, &frame, &sources, tables).unwrap_or_else(|e| panic!("front2: {e}"));
     out.push_str(&format!("phase front2: Front2::new (keys filed, index) in {}\n", ms(ns(t0))));
     out.push_str(&format!(
         "sync: Names {} send {}; Front2 {} send {}; Store {} send {}; Buckets {} send {}; Consts {} send {}; Prepares {} send {}; Alloc {} send {}\n",
@@ -769,7 +769,9 @@ fn main() {
                             // main's cannot be shared.
                             let held = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the thread's frame");
                             let held_erased = blaze_own::Erased::new(&held);
-                            let alloc = held_erased.handle();
+                            // The `'static` tables' allocator (as main's `tables`): the handle is
+                            // not `Send`, so each thread names its own.
+                            let tables = blaze_own::Alloc::global();
                             let tc = Toolchain::open(&mut DirShelf::new(shelf_r.clone())).unwrap_or_else(|e| panic!("the toolchain: {e}"));
                             let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
                             let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
@@ -779,11 +781,10 @@ fn main() {
                             let names: Names<'_> = inputs.resolve(&crates, held_erased.bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
                             let srcs = [SourceFile { path: "src/main.rs", text: MAIN }];
                             let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
-                                let mut fr = Front2::new(&names, &frame, &srcs, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
+                                let mut fr = Front2::new(&names, &frame, &srcs, tables).unwrap_or_else(|e| panic!("front2: {e}"));
                             let front_ns = ns(f0);
                             let prep = Prepares::new_in(held_erased.bump());
-                            // The handle is not `Send`: each thread names its own, as main does.
-                            let mut st = St::new(fr.index.lang("sized"), fr.frame, blaze_own::Alloc::global());
+                            let mut st = St::new(fr.index.lang("sized"), fr.frame, tables);
                             let (mut low, mut chk, mut done) = (0u64, 0u64, 0usize);
                             for (i, (k, name)) in entries_r.iter().enumerate() {
                                 if i % n != t {

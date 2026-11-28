@@ -828,7 +828,7 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
         });
         let frozen = seeded.frozen(Want::Impl(impl_lib)).expect("freeze `impl Row`");
         let fresh = Store::new(sized, frame, a());
-        let keys = Keys::new();
+        let keys = Keys::new_in(a());
         file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()).expect("import frozen `impl Row`");
         let from_source_key = member_key_of(impl_ck, MemberKind::Const, "FROM_SOURCE");
         assert!(fresh.fns.contains_key(&from_source_key), "`Row::FROM_SOURCE` head missing after freeze/import");
@@ -870,7 +870,7 @@ impl Bad {
         });
         if let Ok(frozen) = seeded.frozen(Want::Impl(impl_lib)) {
             let fresh = Store::new(sized, frame, a());
-            let keys = Keys::new();
+            let keys = Keys::new_in(a());
             file_frozen(names, Want::Impl(impl_lib), frozen, &fresh, &keys, a()).expect("import frozen `impl Bad`");
             let a_key = member_key_of(impl_ck, MemberKind::Const, "A");
             assert!(fresh.fn_gaps.contains_key(&a_key), "refused `Bad::A` must preserve its fn_gaps entry across freeze, not drop to NoHead");

@@ -170,7 +170,7 @@ struct Outcome {
 
 /// Each fn of `fns` lowered and checked over a fresh front end on `records`.
 fn check_all(records: &'static Records<'static>, frame: &'static blaze_mem::Frame, lang_crates: &[usize], fns: &[ItemKey]) -> Vec<Outcome> {
-    let mut front = Front2::from_records(records, frame, lang_crates).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, lang_crates, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let (mut store, mut buckets, mut consts) = (Store::new(front.index.lang("sized"), frame, blaze_own::Alloc::global()), None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let mut out = Vec::new();

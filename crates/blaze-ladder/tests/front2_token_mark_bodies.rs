@@ -307,7 +307,7 @@ fn macro_written_bodies_resolve_by_their_marks() {
     println!("front2_token_mark_bodies names: {solved}");
 
     let (records, frame) = reader(keys, crate_names, kept_of(&names));
-    let mut front = Front2::from_records(records, frame, &[0, 1]).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &[0, 1], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let over_records = rows(records, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed);
     println!("front2_token_mark_bodies records: {over_records}");
     let errors: Vec<String> = records.errors().iter().map(|e| e.to_string()).collect();
@@ -359,7 +359,7 @@ fn counted_reads(planted: bool) -> (Vec<((usize, ItemKey), u32)>, u64, String) {
     if planted {
         records.plant_reread_origins();
     }
-    let mut front = Front2::from_records(records, frame, &[0, 1]).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &[0, 1], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let mut failed = Vec::new();
     let said = rows(records, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed);
     assert!(failed.is_empty(), "bodies that did not check clean: {failed:?}");
@@ -475,7 +475,7 @@ fn check_widths(dep: &str, planted: bool) {
     let from_names = width_diagnostics(&mut front, item);
     let keys = Vec::leak(crates.iter().map(|c| c.key).collect());
     let (records, frame) = reader(keys, &["marks", "dep"], kept_of(&names));
-    let mut front = Front2::from_records(records, frame, &[0, 1]).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &[0, 1], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let from_records = width_diagnostics(&mut front, item);
     assert_eq!(from_names, from_records, "both sources must agree on the widths");
     assert!(records.errors().is_empty(), "the scope and mark records must be readable");
@@ -617,7 +617,7 @@ fn macro_written_local_items_resolve_by_their_marks() {
     println!("front2_token_mark_bodies names: {solved}");
 
     let (records, frame) = reader(keys, crate_names, kept_of(&names));
-    let mut front = Front2::from_records(records, frame, &[0, 1]).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &[0, 1], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let over_records = rows(records, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed);
     println!("front2_token_mark_bodies records: {over_records}");
     let errors: Vec<String> = records.errors().iter().map(|e| e.to_string()).collect();
@@ -669,7 +669,7 @@ fn main() {}
     println!("front2_token_mark_bodies names: {solved}");
 
     let (records, frame) = reader(keys, crate_names, kept_of(&names));
-    let mut front = Front2::from_records(records, frame, &lang_crates).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &lang_crates, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let over_records = rows(records, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed);
     println!("front2_token_mark_bodies records: {over_records}");
     assert!(failed.is_empty(), "bodies that did not check clean: {failed:?}");
@@ -867,7 +867,7 @@ pub fn local_semi_err() -> u8 {
     assert!(local_names_err.starts_with("does not lower:"), "local macro with trailing `;` must be refused over names: {local_names_err}");
 
     let (records, frame) = reader(keys, crate_names, kept_of(&names));
-    let mut front = Front2::from_records(records, frame, &[0, 1, 2]).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &[0, 1, 2], blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
     let over_records = rows(records, &front.index, &mut front.keys, front.frame, front.index.lang("sized"), &fns, &mut failed);
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::testing::heap().alloc());

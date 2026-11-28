@@ -44,7 +44,7 @@ fn verdict(looked_up: bool) -> Result<(), MemberVerdict> {
     };
     let tys = Store::new(sized, frame, a());
     let mut today = Store::new(sized, frame, a());
-    let mut keys = crate::front2::keys::Keys::new();
+    let mut keys = crate::front2::keys::Keys::new_in(a());
     let mut found = None;
     // Why each head that did not freeze or import did not: named when no trait head is found
     // (first run, 2026-11-18: "froze no trait head" with nothing said).

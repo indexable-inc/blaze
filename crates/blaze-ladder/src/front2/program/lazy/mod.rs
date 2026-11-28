@@ -858,7 +858,7 @@ impl<'n> LazyProgram<'n, &'n crate::front2::source::Records<'n>> {
         entry: Option<ItemKey>,
         alloc: Alloc<'static>,
     ) -> Result<LazyProgram<'n, &'n crate::front2::source::Records<'n>>, Front2Refusal> {
-        let front = Front2::from_records(records, frame, lang_crates).map_err(Front2Refusal::Front)?;
+        let front = Front2::from_records(records, frame, lang_crates, alloc).map_err(Front2Refusal::Front)?;
         Self::over(front, entry, alloc, true)
     }
 

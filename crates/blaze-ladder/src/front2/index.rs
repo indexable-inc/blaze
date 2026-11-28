@@ -225,7 +225,7 @@ impl<'n> Index<'n> {
     }
 
     /// The lang items the crates `lang_crates` declare, from any source of names, and no impl
-    /// (`impls` stays empty: over records an impl is filed by `buckets::Buckets::lazy` when a
+    /// (`impls` stays empty: over records an impl is filed by `buckets::Buckets::lazy_in` when a
     /// question's home admits its crate, never listed up front). A proc-macro unit's lang rows
     /// are skipped as [`Index::new`] skips the unit. Crates are read in the order given, so
     /// which of two clashing declarations is `first` is a function of that order alone.
