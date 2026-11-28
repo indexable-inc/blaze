@@ -56,7 +56,7 @@ pub fn roots<A: Allocator + Clone>(places: Places<'_>, alloc: A) -> Result<Roots
         for bundle in BUNDLES {
             let path = PathBuf::from(bundle);
             let why = read_file(&path, &mut roots, alloc);
-            let found =!matches!(why, Why::Absent);
+            let found = !matches!(why, Why::Absent);
             looked.push(Looked { place: Place::File { path, from: None }, why });
             if found {
                 break;
