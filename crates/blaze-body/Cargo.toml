@@ -5,8 +5,9 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-# bstd's edition: `std` names bstd (crates/blaze-std); the library stays `#![no_std]` on core and
-# blaze-own, and its tests take the test heap from blaze-own, naming no `std`.
+# The blaze edition: `std` is bstd, given by the toolchain with no dependency line
+# (toolchain.md section 4: a line naming `bstd`/`blaze-std` is Cli rule 9's error). The library
+# stays `#![no_std]` on core and blaze-own; its tests take the test heap and name no `std`.
 edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
@@ -17,8 +18,6 @@ doctest = false
 
 # core only beside the crates it names; the allocator is a value the caller passes in.
 [dependencies]
-# bstd, the `std` of the blaze edition (the library names none of it: `#![no_std]`).
-blaze-std.workspace = true
 # `Vec`: every table, in the allocator the builder is given.
 blaze-own.workspace = true
 # `PTy`, `ItemKey`, `List`, `ExprId`, `PatId`, `Mutbl`: the checked record's portable types and
