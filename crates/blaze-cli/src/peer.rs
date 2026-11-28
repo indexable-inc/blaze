@@ -1693,7 +1693,11 @@ impl SegzPeerConn {
         let server_keep_alive = keep_alive && response_allows_keep_alive(head_str);
         if status != 200 {
             if server_keep_alive {
-                self.conn = Some(conn);
+                // `replace`, not an assignment: the old value (None, taken above) is handed back
+                // and finished, never dropped behind `&mut self`.
+                if let Some(old) = self.conn.replace(conn) {
+                    finish_conn(old);
+                }
             } else {
                 finish_conn(conn);
             }
@@ -1757,7 +1761,10 @@ impl SegzPeerConn {
             }
         }
         if server_keep_alive {
-            self.conn = Some(conn);
+            // As above: the old value (None, taken above) is handed back and finished.
+            if let Some(old) = self.conn.replace(conn) {
+                finish_conn(old);
+            }
         } else {
             finish_conn(conn);
         }
