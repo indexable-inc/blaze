@@ -345,6 +345,16 @@ fn ambiguous_framing_is_refused() {
     let mut r = Response::new_in(small, false, heap());
     let got = r.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &mut Vec::new_in(heap()));
     assert_eq!(got.map_err(|e| e.why), Err(Why::BodyOver { most: 4 }));
+    // The head a bound refused still says what it answered: a ranged request's 404 is named
+    // by its status (bstd tests requests_servers `Server::Missing`), never by a zero. Remove
+    // the bound's move to after `self.state` in `parse_head` and this reads 0.
+    let mut r = parser(small, Method::Other);
+    let got = r.feed(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nmissing", &mut Vec::new_in(heap()));
+    assert_eq!(got.map_err(|e| e.why), Err(Why::BodyOver { most: 4 }));
+    assert!(r.has_head(), "the refused head was read whole");
+    assert_eq!(r.status(), 404);
+    assert_eq!(r.body_len(), 0, "no byte of a refused body is taken");
+    assert_eq!(r.ranged(Range { first: 0, last: Some(1) }).map_err(|e| e.why), Err(Why::RangeStatus { status: 404 }));
     let small = Limits { most_chunk_line: 8, ..LIMITS };
     let mut r = parser(small, Method::Other);
     let got = r.feed(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;abcdefgh\r\n", &mut Vec::new_in(heap()));

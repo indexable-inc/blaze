@@ -583,6 +583,15 @@ impl<A: Allocator> Response<A> {
             Framing::Empty | Framing::Length { left: 0 } => State::Ended { whole, framing },
             _ => State::Body { whole, framing },
         };
+        // The bound is told after the head is recorded, so a refused head still says what it
+        // answered (`status`, the headers): a ranged request's 404 with a body longer than the
+        // range is named by its status (bstd requests.rs `read_answer`), not by a zero. No byte of
+        // its body is taken: `emit` holds the same bound if it is fed again.
+        if let Framing::Length { left } = framing
+            && left > self.limits.most_body
+        {
+            return Err(Why::BodyOver { most: self.limits.most_body });
+        }
         Ok(())
     }
 
@@ -610,12 +619,7 @@ impl<A: Allocator> Response<A> {
             _ if empty => Framing::Empty,
             (Some(coding), None) if coding.eq_ignore_ascii_case(b"chunked") => Framing::Chunked(NEW_CHUNK),
             (Some(_), None) => return Err(Why::TransferEncoding),
-            (None, Some(n)) => {
-                if n > self.limits.most_body {
-                    return Err(Why::BodyOver { most: self.limits.most_body });
-                }
-                Framing::Length { left: n }
-            }
+            (None, Some(n)) => Framing::Length { left: n },
             (None, None) => Framing::Close,
         };
         Ok((framing, length))
