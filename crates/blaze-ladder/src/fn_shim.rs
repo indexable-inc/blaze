@@ -11,7 +11,6 @@
 //! and the key below tells it apart from that fn's own instances). A self of any other type is
 //! no shim: it stays the typed refusal it is.
 
-use std::alloc::Global;
 use std::vec::Vec;
 
 use blaze_build::{Adts, BuildError, FnTrait, Instance};
@@ -147,7 +146,8 @@ pub(crate) fn self_is_fn(instance: Instance, ground: &PortableTys<'_>) -> Result
 pub(crate) fn fn_shim_key_args(instance: Instance, ground: &mut PortableTys<'_>) -> Result<List, BuildError> {
     let malformed = |_| BuildError::Malformed { what: "a fn shim instance's arguments past the ground table" };
     let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let mut all: Vec<PTy, Global> = Vec::new_in(Global);
+    // Scratch in the ground table's own allocator (D102): the list is interned and dropped.
+    let mut all = Vec::new_in(ground.alloc());
     all.push(ground.intern(PNode::FnDef(instance.item, List::EMPTY)).map_err(full)?);
     all.extend_from_slice(ground.view().list(instance.args).map_err(malformed)?);
     ground.intern_list(&all).map_err(full)

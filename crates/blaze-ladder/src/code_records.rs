@@ -47,7 +47,6 @@
 //! is a typed refusal ([`StoreError::TwoValues`], rule 21), never a second write.
 
 use core::fmt;
-use std::alloc::Global;
 use std::boxed::Box;
 
 use blaze_build::tls;
@@ -740,7 +739,7 @@ pub fn getter_parts() -> KeyParts {
 /// The thread-local getter's entry: its LIR emitted with its calls named as the C functions
 /// they are, declaring no instance.
 pub fn make_getter_entry<'a>(isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
-    let func = tls::index::getter(Global).map_err(CodeRecordError::Getter)?;
+    let func = tls::index::getter(alloc).map_err(CodeRecordError::Getter)?;
     let funcs = tls::index::GETTER_IMPORTS.map(Callee::C);
     let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
     let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
