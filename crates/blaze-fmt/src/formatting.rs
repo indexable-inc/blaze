@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::ops::Range;
+use core::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::ast;

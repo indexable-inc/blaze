@@ -22,8 +22,8 @@ macro_rules! config_type {
             $($variant $(($($field),*))?),*
         }
 
-        impl ::std::fmt::Display for $name {
-            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        impl ::core::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 $(
                     if matches!(self, $name::$variant { .. }) {
                         return f.write_str($crate::config::config_type_macro::config_type_value!(
@@ -62,7 +62,7 @@ macro_rules! config_type {
                 unreachable!()
             }
 
-            fn from_toml<A: ::std::alloc::Allocator>(
+            fn from_toml<A: ::core::alloc::Allocator>(
                 item: ::blaze_toml::Item<'_, '_, A>,
             ) -> Result<Self, $crate::config::config_type::OptionRefusal> {
                 use $crate::config::config_type::{OptionRefusal, Refusal};
@@ -105,7 +105,7 @@ macro_rules! config_type {
             }
         }
 
-        impl ::std::str::FromStr for $name {
+        impl ::core::str::FromStr for $name {
             type Err = &'static str;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {

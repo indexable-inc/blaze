@@ -3,7 +3,7 @@
 // Formatting top-level items - functions, structs, enums, traits, impls.
 
 use std::borrow::Cow;
-use std::cmp::{Ordering, max, min};
+use core::cmp::{Ordering, max, min};
 
 use crate::ast;
 use crate::ast::visit;
@@ -164,7 +164,7 @@ impl Rewrite for ast::Local {
                 // same line. The available space varies based on indentation so we clamp the width
                 // on the smaller of `shape.width` and `single_line_let_else_max_width`.
                 let max_width =
-                    std::cmp::min(shape.width, context.config.single_line_let_else_max_width());
+                    core::cmp::min(shape.width, context.config.single_line_let_else_max_width());
 
                 // If available_space hits zero we know for sure this will be a multi-lined block
                 let style_edition = context.config.style_edition();

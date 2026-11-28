@@ -3,9 +3,9 @@
 #![allow(unused_imports)]
 
 use std::collections::{HashSet, hash_set};
-use std::fmt;
+use core::fmt;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
+use core::str::FromStr;
 
 use crate::config::config_type_macro::config_type;
 use stdx::iter::IterExt;
@@ -356,7 +356,7 @@ impl WidthHeuristics {
     }
 }
 
-impl ::std::str::FromStr for WidthHeuristics {
+impl ::core::str::FromStr for WidthHeuristics {
     type Err = &'static str;
 
     fn from_str(_: &str) -> Result<Self, Self::Err> {
@@ -493,7 +493,7 @@ impl From<Edition> for StyleEdition {
 }
 
 impl PartialOrd for Edition {
-    fn partial_cmp(&self, other: &Edition) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Edition) -> Option<core::cmp::Ordering> {
         crate::span::edition::Edition::partial_cmp(&(*self).into(), &(*other).into())
     }
 }
@@ -555,13 +555,13 @@ impl From<StyleEdition> for crate::span::edition::Edition {
 }
 
 impl PartialOrd for StyleEdition {
-    fn partial_cmp(&self, other: &StyleEdition) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &StyleEdition) -> Option<core::cmp::Ordering> {
         // FIXME(ytmimi): Update `StyleEdition::Edition2027` logic when
         // `crate::span::edition::Edition::Edition2027` becomes available in the compiler
         match (self, other) {
-            (Self::Edition2027, Self::Edition2027) => Some(std::cmp::Ordering::Equal),
-            (_, Self::Edition2027) => Some(std::cmp::Ordering::Less),
-            (Self::Edition2027, _) => Some(std::cmp::Ordering::Greater),
+            (Self::Edition2027, Self::Edition2027) => Some(core::cmp::Ordering::Equal),
+            (_, Self::Edition2027) => Some(core::cmp::Ordering::Less),
+            (Self::Edition2027, _) => Some(core::cmp::Ordering::Greater),
             (Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024, _) => {
                 crate::span::edition::Edition::partial_cmp(&(*self).into(), &(*other).into())
             }

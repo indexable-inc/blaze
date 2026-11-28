@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write, stdout};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
+use core::str::FromStr;
 
 use crate::config::file_lines::FileLinesError;
 use crate::config::{ConfigError, ToTomlError};
@@ -104,8 +104,8 @@ pub(crate) enum OperationError {
     InvalidEmit,
 }
 
-impl std::fmt::Display for OperationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for OperationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             OperationError::UnknownHelpTopic(topic) => {
                 write!(f, "Unknown help topic: `{topic}`.")
@@ -209,7 +209,7 @@ impl From<ToTomlError> for OperationError {
     }
 }
 
-type Result<T, E = OperationError> = std::result::Result<T, E>;
+type Result<T, E = OperationError> = core::result::Result<T, E>;
 
 /// Arguments to `--help`
 enum HelpOp {

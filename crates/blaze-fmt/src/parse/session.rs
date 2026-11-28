@@ -2,7 +2,7 @@
 //! Apache-2.0), over blaze's source map: rustc's diagnostic context becomes a list of the parse
 //! errors met, which rustfmt only counts, resets and prints.
 
-use std::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;

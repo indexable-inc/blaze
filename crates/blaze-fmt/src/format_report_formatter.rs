@@ -3,7 +3,7 @@
 use crate::formatting::FormattingError;
 use crate::{ErrorKind, FormatReport};
 use annotate_snippets::{Annotation, AnnotationKind, Group, Level, Padding, Renderer, Snippet};
-use std::fmt::{self, Display};
+use core::fmt::{self, Display};
 
 /// A builder for [`FormatReportFormatter`].
 pub struct FormatReportFormatterBuilder<'a> {

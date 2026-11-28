@@ -2,7 +2,7 @@
 
 // A generic trait to abstract the rewriting of an element (of the AST).
 
-use std::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::span::Span;
@@ -37,8 +37,8 @@ pub(crate) enum MacroErrorKind {
     Unknown,
 }
 
-impl std::fmt::Display for MacroErrorKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for MacroErrorKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             MacroErrorKind::ParseFailure => write!(f, "(parse failure)"),
             MacroErrorKind::ReplaceMacroVariable => write!(f, "(replacing macro variables with $)"),
@@ -59,8 +59,8 @@ pub(crate) enum RewriteError {
     Unknown,
 }
 
-impl std::fmt::Display for RewriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RewriteError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RewriteError::SkipFormatting => {
                 f.write_str("Formatting was skipped due to skip attribute or out of file range.")

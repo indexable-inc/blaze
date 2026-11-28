@@ -20,12 +20,12 @@
     clippy::rc_buffer
 )]
 
-use std::cell::RefCell;
-use std::cmp::min;
+use core::cell::RefCell;
+use core::cmp::min;
 use std::collections::HashMap;
-use std::fmt;
+use core::fmt;
 use std::io::{self, Write};
-use std::mem;
+use core::mem;
 use std::panic;
 use std::path::PathBuf;
 use std::rc::Rc;

@@ -1,7 +1,7 @@
 // Follows `src/tools/rustfmt/src/attr/doc_comment.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use crate::comment::CommentStyle;
-use std::fmt::{self, Display};
+use core::fmt::{self, Display};
 
 /// Formats a string as a doc comment using the given [`CommentStyle`].
 pub(super) struct DocCommentFormatter<'a> {

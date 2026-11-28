@@ -3,7 +3,7 @@
 //! node, span, symbol or token that changes shows), and a qualified path's segments come out
 //! innermost qualifier first.
 
-use std::fmt::Write as _;
+use core::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use test_utils::expect_file;

@@ -42,8 +42,8 @@ impl From<u128> for Pu128 {
     }
 }
 
-impl std::fmt::Display for Pu128 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Pu128 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.0.fmt(f)
     }
 }

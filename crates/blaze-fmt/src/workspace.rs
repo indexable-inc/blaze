@@ -8,7 +8,7 @@
 //! - a target's kind is `lib`, `proc-macro`, `bin`, `test`, `example`, `bench` or
 //!   `custom-build`: a library's crate types are not read (the kind is only printed, by `-v`).
 
-use std::fmt;
+use core::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 

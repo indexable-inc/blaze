@@ -4,7 +4,7 @@
 
 use stdx::iter::IterExt;
 use std::alloc::Global;
-use std::{fmt, str};
+use core::{fmt, str};
 
 /// Defines the name of a macro.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -45,7 +45,7 @@ impl fmt::Display for MacroSelector {
 }
 
 impl str::FromStr for MacroSelector {
-    type Err = std::convert::Infallible;
+    type Err = core::convert::Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {

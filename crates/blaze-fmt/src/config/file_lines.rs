@@ -7,7 +7,7 @@ use std::alloc::{Allocator, Global};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::{cmp, fmt, iter, str};
+use core::{cmp, fmt, iter, str};
 
 use blaze_data::{Cursor, FromValue, ShapeError};
 

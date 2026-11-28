@@ -7,8 +7,8 @@
 //! which are themselves a single [`Token`] or a `Delimited` subsequence of tokens.
 
 use std::borrow::Cow;
-use std::hash::Hash;
-use std::mem;
+use core::hash::Hash;
+use core::mem;
 use std::sync::{Arc, LazyLock};
 
 use crate::ast::token::{self, Delimiter, Token, TokenKind};
@@ -296,7 +296,7 @@ impl FromIterator<TokenTree> for TokenStream {
 }
 
 #[derive(Clone)]
-pub struct TokenStreamIter<'t>(std::slice::Iter<'t, TokenTree>);
+pub struct TokenStreamIter<'t>(core::slice::Iter<'t, TokenTree>);
 
 impl<'t> TokenStreamIter<'t> {
     fn new(stream: &'t TokenStream) -> Self {

@@ -1,10 +1,11 @@
 // Follows `src/tools/rustfmt/src/config/mod.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use std::alloc::Global;
-use std::cell::Cell;
+use core::cell::Cell;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::{env, fmt, fs};
+use core::fmt;
+use std::{env, fs};
 
 use crate::config::config_type::ConfigType;
 #[allow(unreachable_pub)]

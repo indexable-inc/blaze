@@ -2,9 +2,9 @@
 
 use std::alloc::{Allocator, Global};
 use std::collections::HashSet;
-use std::fmt;
+use core::fmt;
 use std::path::PathBuf;
-use std::str::FromStr;
+use core::str::FromStr;
 
 use blaze_data::{Int, Map, Value};
 use blaze_toml::{Item, Kind};
@@ -412,7 +412,7 @@ macro_rules! create_config {
             /// The options of the rustfmt.toml `file`, whose text `text` is and whose root table
             /// `root` is, each read by its type's `ConfigType::from_toml`. Every key is an option:
             /// `refused_options` refuses the file otherwise, before this runs.
-            fn read_toml<A: ::std::alloc::Allocator>(
+            fn read_toml<A: ::core::alloc::Allocator>(
                 root: ::blaze_toml::Item<'_, '_, A>,
                 text: &str,
                 file: &Path,
@@ -748,7 +748,7 @@ macro_rules! create_config {
             #[allow(unreachable_pub)]
             pub fn print_docs(out: &mut impl Write, include_unstable: bool) {
                 let style_edition = StyleEdition::Edition2015;
-                use std::cmp;
+                use core::cmp;
                 let max = 0;
                 $( let max = cmp::max(max, stringify!($i).len()+1); )+
                 let space_str = " ".repeat(max);
@@ -1041,7 +1041,7 @@ pub(crate) fn is_stable_option_and_value<T>(
     option_value: &T,
 ) -> bool
 where
-    T: PartialEq + std::fmt::Debug + ConfigType,
+    T: PartialEq + core::fmt::Debug + ConfigType,
 {
     let nightly = crate::is_nightly_channel!();
     let variant_stable = option_value.stable_variant();
