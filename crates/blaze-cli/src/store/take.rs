@@ -207,19 +207,21 @@ pub(crate) enum PeerWhy {
 }
 
 impl PeerWhy {
-    fn of(error: &crate::peer::SegzFetchError) -> PeerWhy {
+    /// The peer's refusal as the wave's plain words: taken by value and matched by variant, so
+    /// the error is handled here, never dropped unread by a caller.
+    fn of(error: crate::peer::SegzFetchError) -> PeerWhy {
         use crate::peer::SegzFetchError as E;
         match error {
-            E::NotLanPeer(ip) => PeerWhy::NotLan(*ip),
+            E::NotLanPeer(ip) => PeerWhy::NotLan(ip),
             E::EmptyQuery => PeerWhy::EmptyQuery,
-            E::TooManyDigests(n) => PeerWhy::TooManyDigests(*n),
+            E::TooManyDigests(n) => PeerWhy::TooManyDigests(n),
             E::Net(_) => PeerWhy::Net,
             E::InvalidHost => PeerWhy::InvalidHost,
-            E::HttpStatus(code) => PeerWhy::Http(*code),
+            E::HttpStatus(code) => PeerWhy::Http(code),
             E::BadResponse(what) => PeerWhy::Response(what),
-            E::TooLarge { len, most } => PeerWhy::TooLarge { len: *len, most: *most },
+            E::TooLarge { len, most } => PeerWhy::TooLarge { len, most },
             E::Wire(_) => PeerWhy::Wire,
-            E::DigestMismatch { wanted, got } => PeerWhy::Digest { wanted: *wanted, got: *got },
+            E::DigestMismatch { wanted, got } => PeerWhy::Digest { wanted, got },
             E::NotPublic(_) => PeerWhy::NotPublic,
         }
     }
@@ -287,7 +289,7 @@ impl PeerUse {
                 None
             }
             (PeerUse::Unasked, Err(error)) => {
-                *self = PeerUse::ProbeFailed(PeerWhy::of(&error));
+                *self = PeerUse::ProbeFailed(PeerWhy::of(error));
                 None
             }
             (PeerUse::On { addr, off: None, .. }, Ok(Some(found))) if found.addr == addr => Some((addr, found.mask)),
@@ -295,7 +297,7 @@ impl PeerUse {
             // best): the origin's, by the decision.
             (PeerUse::On { off: None, .. }, Ok(_)) => None,
             (PeerUse::On { off: None, .. }, Err(error)) => {
-                self.served(LanWave { hits: 0, reopened: 0, failed: Some(PeerOff { step: PeerStep::Probe, segment: None, why: PeerWhy::of(&error), failures: 1 }) });
+                self.served(LanWave { hits: 0, reopened: 0, failed: Some(PeerOff { step: PeerStep::Probe, segment: None, why: PeerWhy::of(error), failures: 1 }) });
                 None
             }
             // Not asked ([`PeerUse::asks`]): nothing changes.
@@ -1113,17 +1115,22 @@ fn fetch_lan_chunk<'w>(
         if !wanted(local_i) {
             continue;
         }
-        let mut open = match conn.take() {
+        // `conn` is moved here and set again on every path that goes on (a `take` and a later
+        // `conn = Some(..)` overwrote a live value as far as the drop is concerned).
+        let mut open = match conn {
             Some(open) if open.is_open() => open,
             was => {
-                // `was` is a connection closed by the peer after the segment it served.
-                if was.is_some() {
+                // `was` is a connection closed by the peer after the segment it served: taken
+                // apart (its socket already gone), never dropped whole.
+                if let Some(closed) = was {
+                    closed.finish(cx, clock);
                     chunk.counted.reopened = chunk.counted.reopened.saturating_add(1);
                 }
                 match crate::peer::SegzPeerConn::connect(cx, net, clock, peer_addr) {
                     Ok(open) => open,
                     Err(error) => {
-                        chunk.counted.add(LanWave::failed(PeerStep::Connect, Some(row.segment), PeerWhy::of(&error)));
+                        chunk.counted.add(LanWave::failed(PeerStep::Connect, Some(row.segment), PeerWhy::of(error)));
+                        conn = None;
                         break;
                     }
                 }
@@ -1145,7 +1152,7 @@ fn fetch_lan_chunk<'w>(
                 }
             }
             Err(error) => {
-                chunk.counted.add(LanWave::failed(PeerStep::Fetch, Some(row.segment), PeerWhy::of(&error)));
+                chunk.counted.add(LanWave::failed(PeerStep::Fetch, Some(row.segment), PeerWhy::of(error)));
                 break;
             }
         }
