@@ -448,3 +448,101 @@ fn reads_and_writes_into_room_allocate_nothing() {
         assert!(read.finish().is_ok());
     });
 }
+
+/// One call of [`Put`], drawn from a tape: every method, the patches at an offset taken modulo
+/// what is written when they run (skipped while fewer than their width is written).
+#[derive(Clone, Debug)]
+enum Write {
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    U128(u128),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    Uleb(u64),
+    Sleb(i64),
+    Bytes(Vec<u8>),
+    BytesU32(Vec<u8>),
+    BytesU64(Vec<u8>),
+    BytesUleb(Vec<u8>),
+    Cstr(Vec<u8>),
+    Pad(usize),
+    PatchU32(usize, u32),
+    PatchU64(usize, u64),
+}
+
+fn write(tape: &Tape) -> Write {
+    match tape.int_in(0..=18u8, "write") {
+        0 => Write::U8(tape.int("u8")),
+        1 => Write::U16(tape.int("u16")),
+        2 => Write::U32(tape.int("u32")),
+        3 => Write::U64(tape.int("u64")),
+        4 => Write::U128(tape.u128("u128")),
+        5 => Write::I8(tape.int("i8")),
+        6 => Write::I16(tape.int("i16")),
+        7 => Write::I32(tape.int("i32")),
+        8 => Write::I64(tape.int("i64")),
+        9 => Write::Uleb(tape.int("uleb")),
+        10 => Write::Sleb(tape.int("sleb")),
+        11 => Write::Bytes(tape.bytes(0..=19, "bytes")),
+        12 => Write::BytesU32(tape.bytes(0..=19, "bytes_u32")),
+        13 => Write::BytesU64(tape.bytes(0..=19, "bytes_u64")),
+        14 => Write::BytesUleb(tape.bytes(0..=19, "bytes_uleb")),
+        15 => Write::Cstr(tape.vec(0..=11, "cstr", |tape| tape.int_in(1..=u8::MAX, "byte"))),
+        16 => Write::Pad(tape.int_in(1..=16, "pad")),
+        17 => Write::PatchU32(tape.int_in(0..=63, "at"), tape.int("u32")),
+        _ => Write::PatchU64(tape.int_in(0..=63, "at"), tape.int("u64")),
+    }
+}
+
+/// `write` into `out`, which holds `written` bytes (what the patches' offsets are taken modulo).
+fn put_one(out: &mut impl Put, write: &Write, written: usize) {
+    match write {
+        Write::U8(value) => out.put_u8(*value),
+        Write::U16(value) => out.put_u16(*value),
+        Write::U32(value) => out.put_u32(*value),
+        Write::U64(value) => out.put_u64(*value),
+        Write::U128(value) => out.put_u128(*value),
+        Write::I8(value) => out.put_i8(*value),
+        Write::I16(value) => out.put_i16(*value),
+        Write::I32(value) => out.put_i32(*value),
+        Write::I64(value) => out.put_i64(*value),
+        Write::Uleb(value) => out.put_uleb(*value),
+        Write::Sleb(value) => out.put_sleb(*value),
+        Write::Bytes(bytes) => out.put_bytes(bytes),
+        Write::BytesU32(bytes) => out.put_bytes_u32(bytes),
+        Write::BytesU64(bytes) => out.put_bytes_u64(bytes),
+        Write::BytesUleb(bytes) => out.put_bytes_uleb(bytes),
+        Write::Cstr(bytes) => out.put_cstr(bytes),
+        Write::Pad(multiple) => out.pad_to(*multiple),
+        Write::PatchU32(at, value) if written >= 4 => out.patch_u32(at % (written - 3), *value),
+        Write::PatchU64(at, value) if written >= 8 => out.patch_u64(at % (written - 7), *value),
+        Write::PatchU32(..) | Write::PatchU64(..) => {}
+    }
+}
+
+/// The arena sink (`FrameVec<u8>::sink`) writes, for any mix of calls, exactly the bytes the
+/// stored-allocator sinks write: `std`'s `Vec<u8>` (cursor.rs) and blaze-own's `Vec<u8, A>`
+/// (own.rs, here over the same arena downgraded). A fresh sink per call, as callers make them.
+#[test]
+fn the_arena_sink_writes_what_the_vec_sinks_write() {
+    blaze_sim::check(Config::DEFAULT, |tape| {
+        let writes = tape.vec(0..=31, "writes", write);
+        blaze_own::testing::with_arena(|arena| {
+            let mut reference = Vec::new();
+            let mut own = blaze_own::Vec::new_in(arena.alloc());
+            let mut frame = blaze_own::FrameVec::<u8>::new();
+            for write in &writes {
+                let written = reference.len();
+                put_one(&mut reference, write, written);
+                put_one(&mut own, write, written);
+                put_one(&mut frame.sink(&arena), write, written);
+                assert_eq!(own.as_slice(), &reference[..], "{write:?}");
+                assert_eq!(frame.as_slice(), &reference[..], "{write:?}");
+            }
+        });
+    });
+}

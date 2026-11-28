@@ -632,6 +632,7 @@ pub mod set {
 /// | form | in place of | size |
 /// |---|---|---|
 /// | [`arena::FrameVec`] | `Vec<T>` being built | 16 B |
+/// | [`arena::FrameBytes`] (`bytes.sink(&arena)`) | a `&mut Vec<u8>` handed to a blaze-format `Put` writer | 16 B, for one call |
 /// | [`arena::FrameString`], [`arena::frame_format!`](arena::frame_format), [`arena::text_in_arena`] | `String` being built, `format_in!`, `format!` | 16 B, a `&'a str` |
 /// | [`arena::FrameDeque`] | `VecDeque<T>` | 24 B |
 /// | [`arena::FrameBox`] | `Box<T>`, `Box<[T]>`, `Box<dyn Trait>` of a `T` that needs drop (`Arena::put` for one that does not) | 8 B, 16 B |
@@ -641,7 +642,7 @@ pub mod set {
 pub mod arena {
     pub use blaze_hash::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};
     pub use blaze_own::{
-        Arena, FrameBox, FrameDeque, FrameDrain, FrameIntoIter, FrameLists, FrameSink, FrameSortedEntry, FrameSortedMap,
+        Arena, FrameBox, FrameBytes, FrameDeque, FrameDrain, FrameIntoIter, FrameLists, FrameSink, FrameSortedEntry, FrameSortedMap,
         FrameSortedSet, FrameString, FrameTexts, FrameVec, OccupiedFrameSortedEntry, VacantFrameSortedEntry, frame_format,
     };
     /// One chain of writers to arena text (blaze-text put.rs).

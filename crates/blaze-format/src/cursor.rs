@@ -587,6 +587,7 @@ impl Put for std::vec::Vec<u8> {
     }
 }
 
+mod frame;
 mod own;
 #[cfg(test)]
 mod tests;
