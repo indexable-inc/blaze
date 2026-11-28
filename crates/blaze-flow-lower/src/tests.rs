@@ -8,7 +8,6 @@ use std::string::String;
 use std::vec;
 
 use blaze_flow::record::check;
-use blaze_own::Alloc;
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{Checked, ExprId, FnPtrHeader, InferCtx, ItemKey, Mutbl, Name, Needs, Outcome, PNode, PTy};
 
@@ -213,7 +212,7 @@ pub(crate) fn findings_with<F: Facts>(fx: &Fx, b: &Bb, owner: ItemKey, root: Exp
     let view = b.view(owner, root);
     // Through the call-rule oracle (oracle.rs): both rules, compared per call, production's flow.
     let lowered = crate::oracle::lower_checked(&view, &c, facts, plant, blaze_own::testing::heap().alloc())?;
-    let rec = check(&lowered.flow, Alloc::global()).expect("bounded");
+    let rec = check(&lowered.flow, blaze_own::testing::heap().alloc()).expect("bounded");
     let mut out = vec::Vec::new();
     for m in rec.moves.iter() {
         out.push(format!("move {:?} at {:?} span {}..{}", m.kind, m.at, m.span.lo, m.span.hi));
@@ -231,8 +230,8 @@ pub(crate) fn findings_laid<F: Declared>(fx: &Fx, b: &Bb, owner: ItemKey, root: 
 }
 
 fn checked<'b>(fx: &Fx, b: &'b Bb, owner: ItemKey, root: ExprId) -> Checked<'static> {
-    let mut cx = InferCtx::new_in(Alloc::global());
-    match blaze_typeck::check(&b.view(owner, root), fx, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+    match blaze_typeck::check(&b.view(owner, root), fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
         Ok(Outcome::Done(c)) => {
             assert!(c.diags.is_empty(), "the fixture type-checks clean: {:?}", c.diags);
             c
@@ -1299,15 +1298,15 @@ fn field(b: &mut Bb, p: blaze_typeck::PatId, base: ExprId, name: &str) -> ExprId
 fn update_findings<F: Facts>(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId, inits: &[blaze_typeck::FieldInit], facts: &F) -> Result<vec::Vec<String>, Refusal> {
     let mut view = b.view(owner, root);
     view.field_inits = inits;
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let c = match blaze_typeck::check(&view, fx, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+    let c = match blaze_typeck::check(&view, fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
         Ok(Outcome::Done(c)) => c,
         Ok(Outcome::Need(n)) => panic!("the world missed {:?}", n.questions),
         Err(e) => panic!("{e:?}"),
     };
     assert!(c.diags.is_empty(), "the fixture type-checks clean: {:?}", c.diags);
     let lowered = crate::oracle::lower_checked(&view, &c, facts, Plant::None, blaze_own::testing::heap().alloc())?;
-    let rec = check(&lowered.flow, Alloc::global()).expect("bounded");
+    let rec = check(&lowered.flow, blaze_own::testing::heap().alloc()).expect("bounded");
     let mut out = vec::Vec::new();
     for m in rec.moves.iter() {
         out.push(format!("move {:?} at {:?} span {}..{}", m.kind, m.at, m.span.lo, m.span.hi));
