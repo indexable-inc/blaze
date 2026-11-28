@@ -770,7 +770,7 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
         (LinearKind::InAsyncBlock, _) => {
             "a linear or must-handle value is named in an `async` closure: its body is not checked for linearity yet, so this is refused (an `async` block is checked as its own flow)"
         }
-        (LinearKind::FromConst, _) => "a linear or must-handle value is read from a `const` or `static`: each read is a new value no code consumes",
+        (LinearKind::FromConst, _) => "a linear or must-handle value is read from a `const` or `static`, or made by an inline `const { .. }` block: each evaluation is a new value no code consumes",
     }
 }
 

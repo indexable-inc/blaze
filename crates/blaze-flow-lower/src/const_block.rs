@@ -74,7 +74,6 @@ pub fn lower_const_block<A: Allocator + Copy, F: Facts>(
 /// Const block `block`'s body lowered as [`lower_const_block`] lowers it, with the linearity
 /// check's tables kept (linear.rs `check_linear`, as closure.rs `lower_closure_linear` keeps a
 /// closure's): the lowering and its flow.
-#[allow(dead_code, reason = "the linearity pass's hook for a const block's flow (linear.rs, its lane's to call)")]
 pub(crate) fn lower_const_block_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     body: &'b BodyView<'b>,
     ck: &'c Checked<'c>,

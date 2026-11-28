@@ -270,6 +270,13 @@ read list. The fixture `crates/blaze-real/extensions/a_linear.rs` expects a refu
      captures hold, so a future holding a linear capture dropped unrun is a finding. Still
      refused by kind (`InAsyncBlock`): a marked value named in an `async` closure, whose body
      the closure lowering does not lower as a coroutine yet.
+   - **Inline const blocks** (2026-11-28 round 5, uncompiled). Each `const { .. }` naming a
+     marked value is lowered again as its own flow (blaze-flow-lower const_block.rs
+     `lower_const_block_linear`; `Of::ConstBlock`, no arguments: it names none of the owner's
+     locals) and checked like any body. Its value is a constant of the owner (an anonymous
+     `const`), a new value at each evaluation, so a block whose type holds a marked value is
+     `FromConst`, as a `const` item's read is. A `super let` in its own statements is
+     `'static`, in no scope (super_let.rs, as a constant initializer's extended temporary).
 
 9. **Copy.** A `#[blaze::linear]` or `#[blaze::must_handle]` type must not be `Copy`. A copy is a
    second value made where nothing moves (`return Err(E::A)` leaves the temporary it copied

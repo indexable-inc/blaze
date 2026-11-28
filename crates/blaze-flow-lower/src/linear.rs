@@ -57,6 +57,12 @@
 //! owner, its future holds what its by-value captures hold ([`Types::futs`]), so a future
 //! holding a linear capture must be awaited, run or handed on like any linear value.
 //!
+//! **Inline const blocks** (2026-11-28 round 5, uncompiled): each that names a marked value is
+//! lowered again as its own flow (const_block.rs `lower_const_block_linear`), with no arguments
+//! (it names none of the owner's locals); its value, which the owner takes as a constant, is a
+//! new value at each evaluation, so a block whose type holds a marked value is
+//! [`LinearKind::FromConst`], as a `const` item's read is.
+//!
 //! **Proved empty behind a reference** ([`OPEN`]): a place behind a reference is untracked,
 //! but a switch that proves it holds nothing (`if self.x.is_none()`, `if let None = &self.x`,
 //! a tuple scrutinee `(&due, ..)` matched `(None, ..)`) lets the next write to it overwrite
@@ -226,7 +232,8 @@ pub enum LinearKind {
     /// Named inside an `async` closure: its body is not checked yet (a nested `async` block's
     /// is, as its own flow).
     InAsyncBlock,
-    /// Read from a `const` or `static` (a copy of a marked value).
+    /// Read from a `const` or `static` (a copy of a marked value), or the value of an inline
+    /// `const { .. }` block (an anonymous `const`: each evaluation site makes a new one).
     FromConst,
     /// A marked type that is `Copy` (linear.md "Copy"): every read of it makes a second value
     /// that must be ended, where no move is, so "ended once" means nothing for it.
@@ -533,6 +540,8 @@ enum Of {
     Closure(ExprId, ClosureKind),
     /// Nested `async` block `e`'s: its captures are its arguments.
     AsyncBlock(ExprId),
+    /// Inline const block `e`'s (const_block.rs): no arguments, its value its return place.
+    ConstBlock(ExprId),
 }
 
 /// What [`prepare_linear`] made.
@@ -623,13 +632,14 @@ fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     // The gate, and the kinds the flow does not follow.
     let mut out: Vec<LinearFinding, A> = Vec::new_in(alloc);
     let mut any = false;
-    // The nested bodies, by their expression's range: each closure and each async block but
-    // an `async fn`'s root block (its flow is the owner's, below), each its own flow below;
-    // `true`: an `async` closure, refused by kind.
+    // The nested bodies, by their expression's range: each closure, each inline const block and
+    // each async block but an `async fn`'s root block (its flow is the owner's, below), each its
+    // own flow below; `true`: an `async` closure, refused by kind.
     let mut nested: Vec<(u32, u32, ExprId, bool), A> = Vec::new_in(alloc);
     for (i, x) in body.exprs.iter().enumerate() {
         let is_async = match *x {
             Expr::Closure { is_async, .. } => is_async,
+            Expr::ConstBlock { .. } => false,
             Expr::AsyncBlock { .. } if !(body.coroutine.is_some() && ExprId(i as u32) == body.root) => false,
             _ => continue,
         };
@@ -668,6 +678,11 @@ fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
             && let Some(row) = crate::first_row(ck.expr_defs.column::<0>(), e)
             && matches!(ck.expr_defs.column::<1>()[row], Def::Const(_) | Def::Static(..))
         {
+            out.push(at(LinearKind::FromConst));
+        }
+        // An inline const block's value, a constant in the owner (const_block.rs: an anonymous
+        // `const`), is a new value at each evaluation, as a `const` item's read is.
+        if let Some(Expr::ConstBlock { .. }) = body.exprs.get(i) {
             out.push(at(LinearKind::FromConst));
         }
     }
@@ -735,6 +750,14 @@ fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
                 return Err(NotChecked::Bound { what: "the async block lowering's linearity tables (not kept)", limit: 0 });
             };
             flows.push(Checkable { lower: al, flow: aflow, hooks: ah, of: Of::AsyncBlock(ce) });
+            continue;
+        }
+        if let Some(Expr::ConstBlock { .. }) = body.exprs.get(ce.ix()) {
+            let (mut kl, kflow) = crate::const_block::lower_const_block_linear(body, ck, ce, facts, alloc).map_err(NotChecked::Lowering)?;
+            let Some(kh) = kl.lin.take() else {
+                return Err(NotChecked::Bound { what: "the const block lowering's linearity tables (not kept)", limit: 0 });
+            };
+            flows.push(Checkable { lower: kl, flow: kflow, hooks: kh, of: Of::ConstBlock(ce) });
             continue;
         }
         let malformed = NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, ce) });
@@ -805,6 +828,8 @@ fn check_prepared<F: Facts, A: Allocator + Copy>(
             // once, so no `Fn`-like reuse arises (a future dropped part-way is the
             // suspension's finding, rule 5).
             Of::AsyncBlock(_) => true,
+            // A const block has no arguments (it names none of the owner's locals).
+            Of::ConstBlock(_) => false,
             // A closure's arguments (the captures it owns, then its parameters) are live on
             // entry, whatever the owner is.
             Of::Closure(ce, kind) => {
@@ -831,7 +856,7 @@ fn check_prepared<F: Facts, A: Allocator + Copy>(
         };
         let of = match c.of {
             Of::Owner => None,
-            Of::Closure(e, _) | Of::AsyncBlock(e) => Some(e),
+            Of::Closure(e, _) | Of::AsyncBlock(e) | Of::ConstBlock(e) => Some(e),
         };
         check_flow(&c.flow, &c.hooks, &*c.lower, &mut types, args_live, &mut out, show.as_deref_mut(), of, alloc)?;
     }

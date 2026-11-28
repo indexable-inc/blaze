@@ -29,6 +29,9 @@
 //! - nested async blocks as flows: `async_block_consumes_capture`, `async_block_error_passed_up`
 //!   (accepted) / `async_block_future_dropped`, `async_block_capture_unconsumed`,
 //!   `async_block_held_across_await` (`linear`).
+//! - inline const blocks as flows: `const_block_consumes`, `const_block_plain_beside`,
+//!   `const_block_super_let` (accepted) / `const_block_drops` (`linear`),
+//!   `const_block_value_marked` (`FromConst`).
 //! - a split temporary: `split_question` (`let (a, n, b) = pair()?;`), `split_match` (the same
 //!   through `match pair() { Ok(v) => v, .. }`), both accepted / `split_one_left` (refused):
 //!   `b.commit();` removed.
@@ -70,6 +73,8 @@ use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
 
 const SOURCE: &str = r#"
+#![feature(super_let)]
+
 #[blaze::linear]
 pub struct Txn {
     id: u32,
@@ -803,6 +808,40 @@ fn tuple_written_between(a: Result<u8, E>, flag: bool) -> Result<(), E> {
     }
 }
 
+fn const_block_consumes() -> u32 {
+    const {
+        let t = Txn { id: 3 };
+        let Txn { id } = t;
+        id
+    }
+}
+
+fn const_block_drops() -> u32 {
+    const {
+        let _t = Txn { id: 3 };
+        0
+    }
+}
+
+fn const_block_value_marked() {
+    let t = const { Txn { id: 3 } };
+    t.commit();
+}
+
+fn const_block_plain_beside() {
+    let t = Txn::open();
+    let n = const { 2u32 + 3 };
+    let _ = n;
+    t.commit();
+}
+
+fn const_block_super_let() -> &'static u32 {
+    const {
+        super let x = 7u32;
+        &x
+    }
+}
+
 fn main() {}
 "#;
 
@@ -1235,6 +1274,30 @@ fn a_library_method_is_charged_per_argument() {
         found_saying(&rows, n, "may drop it without returning it");
         refused_by(&rows, n, "linear");
     }
+}
+
+/// Round 5: an inline const block is its own flow for the linearity check too (linear.rs
+/// `Of::ConstBlock`, blaze-flow-lower const_block.rs `lower_const_block_linear`), and its value
+/// in the owner is a constant (`FromConst`, as a `const` item's read). Accepted:
+/// `const_block_consumes` (a linear local destructured inside the block) and
+/// `const_block_plain_beside` (a plain const block in a body with a linear value). CONTROLS:
+/// `const_block_drops` (a linear local dropped at the block's end: `linear`, found in the
+/// block's flow, before this not looked at) and `const_block_value_marked` (the block's value is
+/// linear: `FromConst`, whatever the owner does with it). `const_block_super_let`: a `super let`
+/// in the block's own statements (blaze-flow-lower super_let.rs `block_of_stmt` now finds a
+/// const block; its binding `'static`, in no scope), borrowed by the `'static` result: clean,
+/// not refused `Malformed`.
+#[test]
+fn a_const_block_is_checked_as_its_own_flow() {
+    let rows = verdicts(&["const_block_consumes", "const_block_plain_beside", "const_block_drops", "const_block_value_marked", "const_block_super_let"]);
+    accepted(&rows, "const_block_consumes");
+    accepted(&rows, "const_block_plain_beside");
+    found_saying(&rows, "const_block_drops", "");
+    refused_by(&rows, "const_block_drops", "linear");
+    refused_by(&rows, "const_block_value_marked", "linear");
+    found_saying(&rows, "const_block_value_marked", "`const`");
+    let (codes, refused, _) = of(&rows, "const_block_super_let");
+    assert!(codes.is_empty() && refused.is_none(), "`const_block_super_let`: clean, not refused: {codes:?} {refused:?}");
 }
 
 /// P4 (linear.rs `OPEN`, `Pass::refs`, `Callee::Discriminates`): a place proved `None` is
