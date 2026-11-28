@@ -10,27 +10,63 @@
 //!
 //! The waits bounded by time read the caller's clock, handed in as `now` (rule 75): a
 //! monotonic reading as a length since any fixed start, the shape of blaze-core's
-//! `wait::Clock::now`. [`SpinWait::within`] and [`busy`] read std's clock themselves and are
-//! deprecated for [`SpinWait::within_on`] and [`busy_on`].
+//! `wait::Clock::now`. [`SpinWait::within`] and [`busy`] read the system's monotonic clock
+//! themselves (blaze-sys's `clock_gettime`) and are deprecated for [`SpinWait::within_on`] and
+//! [`busy_on`].
 //!
-//! Not yet `#![no_std]`: yielding the thread is a system call (`sched_yield`, or blaze-check's
-//! schedule point), and blaze-sys has no public call for it yet (wave-1124-sansio, W1 group a's
-//! report). With it, `std` here is only the two deprecated wrappers.
+//! Yielding the thread is blaze-sys's `sched_yield` (or blaze-check's schedule point). Only
+//! unix targets have one in blaze-sys; any other target is refused at compile time, naming
+//! what is missing (no fallback to a spin that never yields).
 
-#![feature(register_tool)]
+#![no_std]
+#![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// Not `blaze::std_use`: `std::thread::yield_now` and the deprecated wrappers' `Instant`, above.
+#![deny(blaze::std_use)]
 #![deny(blaze::implicit_allocator, blaze::process_static)]
 
 use core::time::Duration;
-use std::time::Instant;
 
 #[cfg(blaze_check)]
 use blaze_check::{hint, thread};
 #[cfg(not(blaze_check))]
 use core::hint;
-#[cfg(not(blaze_check))]
-use std::thread;
+
+#[cfg(all(not(blaze_check), not(unix)))]
+compile_error!(
+    "blaze-spin: no thread yield on this target: blaze-sys has `sched_yield` for unix only (a Windows `SwitchToThread` is not built)"
+);
+
+/// Gives the CPU to another runnable thread, if one waits: blaze-check's schedule point under
+/// the model checker.
+#[cfg(blaze_check)]
+fn yield_thread() {
+    thread::yield_now();
+}
+
+/// Gives the CPU to another runnable thread, if one waits (`sched_yield`). A refusal (a
+/// seccomp filter that forbids the call) is a panic naming it: a spin that cannot yield would
+/// burn its core for the whole wait.
+#[cfg(all(not(blaze_check), unix))]
+fn yield_thread() {
+    if let Err(errno) = blaze_sys::posix::proc::sched_yield() {
+        panic!("blaze-spin: sched_yield was refused ({errno:?}): the spin cannot give its thread up");
+    }
+}
+
+/// The system's monotonic clock as a length since its fixed start: the deprecated wrappers'
+/// own reading (rule 75 is why they are deprecated). An unreadable clock is a panic naming it.
+#[cfg(unix)]
+fn monotonic() -> Duration {
+    use blaze_sys::posix::io::{ClockId, clock_gettime};
+    let now = match clock_gettime(ClockId::Monotonic) {
+        Ok(now) => now,
+        Err(errno) => panic!("blaze-spin: CLOCK_MONOTONIC could not be read ({errno:?})"),
+    };
+    let (Ok(sec), Ok(nsec)) = (u64::try_from(now.sec), u32::try_from(now.nsec)) else {
+        panic!("blaze-spin: CLOCK_MONOTONIC read a negative time ({}s {}ns)", now.sec, now.nsec);
+    };
+    Duration::new(sec, nsec)
+}
 
 /// Rounds that spin, the `n`th `2^n` times, before rounds yield.
 const SPINS: u32 = 6;
@@ -68,7 +104,7 @@ impl SpinWait {
                 hint::spin_loop();
             }
         } else {
-            thread::yield_now();
+            yield_thread();
         }
         self.round += 1;
         true
@@ -108,7 +144,7 @@ impl SpinWait {
                 "a wait for {what} spun and yielded {LIMIT} rounds: the step it waits for is stuck"
             );
             if !spin.spin() {
-                thread::yield_now();
+                yield_thread();
             }
         }
     }
@@ -126,23 +162,20 @@ impl SpinWait {
         while !done() {
             assert!(now() < until, "timed out at {until:?} on the caller's clock waiting for {what}");
             if !spin.spin() {
-                thread::yield_now();
+                yield_thread();
             }
         }
     }
 
-    /// Waits until `done` for at most `long` of std's clock.
+    /// Waits until `done` for at most `long` of the system's monotonic clock.
     ///
     /// Deprecated: reads the clock itself (rule 75); use [`SpinWait::within_on`] with the
     /// caller's clock. Goes with its last caller (blaze-core's uring and kqueue tests,
     /// blaze-inproc's tests).
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test's or a tool's limit on the wall clock, which no core reads; deprecated"
-    )]
+    #[cfg(unix)]
     pub fn within(what: &str, long: Duration, done: impl FnMut() -> bool) {
-        let start = Instant::now();
-        SpinWait::within_on(what, long, || start.elapsed(), done);
+        let start = monotonic();
+        SpinWait::within_on(what, long, || monotonic().saturating_sub(start), done);
     }
 }
 
@@ -155,16 +188,13 @@ pub fn busy_on(until: Duration, mut now: impl FnMut() -> Duration) {
     }
 }
 
-/// Keeps this thread busy for `long` of std's clock.
+/// Keeps this thread busy for `long` of the system's monotonic clock.
 ///
 /// Deprecated: reads the clock itself (rule 75); use [`busy_on`] with the caller's clock. Goes
 /// with its last caller (blaze-core's iocp.rs and process spawn tests, syntax-tree's flat.rs,
 /// blaze-graph's re-export).
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a test's or a bench's wall-clock work, which no core reads; deprecated"
-)]
+#[cfg(unix)]
 pub fn busy(long: Duration) {
-    let start = Instant::now();
-    busy_on(long, || start.elapsed());
+    let start = monotonic();
+    busy_on(long, || monotonic().saturating_sub(start));
 }

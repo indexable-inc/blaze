@@ -13,6 +13,11 @@ repository.workspace = true
 [lib]
 doctest = false
 
+# `sched_yield` (the yield) and `clock_gettime` (the deprecated wrappers' clock): the system
+# calls' one home.
+[target.'cfg(unix)'.dependencies]
+blaze-sys.workspace = true
+
 [target.'cfg(blaze_check)'.dependencies]
 blaze-check.workspace = true
 
