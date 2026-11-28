@@ -1354,8 +1354,14 @@ mod tests {
     #[test]
     fn dual_font_icons_middle_truncation_and_scrollable_popups() {
         // 1. Modern MacBook Pro & server rack SVGs parse cleanly.
-        assert!(crate::svg_icons::get_svg("macbook_pro").is_some());
-        assert!(crate::svg_icons::get_svg("server_rack").is_some());
+        let svg_alloc = blaze_own::testing::heap().alloc();
+        for name in ["macbook_pro", "server_rack"] {
+            match crate::svg_icons::parse_vendored_svg(name, svg_alloc) {
+                Some(Ok(_)) => {}
+                Some(Err(why)) => panic!("vendored icon {name} does not parse: {}", blaze_text::Shown(why)),
+                None => panic!("no vendored icon named {name}"),
+            }
+        }
 
         // 2. Middle truncation preserves trailing filename for long nested paths.
         let mid = crate::view::truncate_middle("crates/blaze-shell/src/layout.rs", 20);
