@@ -182,7 +182,10 @@ mod tests {
         let root = Name::new(Kind::Script, ContentId([7; 32]));
         let said = words(root, Some(("a", true)), &frame);
         assert_eq!(read(said.as_str().as_bytes()).expect("its own form"), (root, "a (macro side)"));
-        assert!(read(b"not a name\x1fa").is_err());
+        match read(b"not a name\x1fa") {
+            Err(crate::CliError::Text { .. }) => {}
+            other => panic!("another form is refused by its words, not {other:?}"),
+        }
         let scope = |n: u8| Name::new(Kind::CrateScope, ContentId([n; 32]));
         let body = |n: u8| Name::new(Kind::BodyCheck, ContentId([n; 32]));
         let mut waits = blaze_own::Vec::new_in(&frame);

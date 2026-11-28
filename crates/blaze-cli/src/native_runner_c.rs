@@ -239,6 +239,21 @@ impl<'e> CTasks<'e> {
     }
 }
 
+/// Why native_runner_c.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// An error whose words the returned refusal holds.
+    SaidInWords,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInWords => "said-in-words: the C tasks' refusal (`CTaskWhy::Tasks`) is returned holding this error's words, and the store's failure with them when there was one",
+        }
+    }
+}
+
 fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
     crate::work::held_str(bstd::mem::format_in!(scratch, "{words}").as_str(), scratch)
 }
@@ -482,12 +497,16 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let run = match ran_tasks {
         Ok(run) => run,
         Err(error) => {
-            return Err(CTaskWhy::Tasks {
-                words: match on.failed.take() {
-                    Some(store) => kept(scratch, format_args!("{error}: {store}")),
-                    None => kept(scratch, format_args!("{error}")),
-                },
-            });
+            let words = match on.failed.take() {
+                Some(store) => {
+                    let words = kept(scratch, format_args!("{error}: {store}"));
+                    bstd::error::ignored(store, Ignore::SaidInWords);
+                    words
+                }
+                None => kept(scratch, format_args!("{error}")),
+            };
+            bstd::error::ignored(error, Ignore::SaidInWords);
+            return Err(CTaskWhy::Tasks { words });
         }
     };
     let built = c_tasks::built(&outputs, &run.made, &run.tree, alloc).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("its archives as stored files: {e:?}")) })?;

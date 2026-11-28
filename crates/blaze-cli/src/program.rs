@@ -20,6 +20,16 @@ use bstd::path::Path;
 
 use crate::CliError;
 
+/// Why program.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+struct SaidInRefusal;
+
+impl bstd::error::Why for SaidInRefusal {
+    fn id(self) -> &'static str {
+        "said-in-refusal: the verified cache's refusal is returned in words (`ParentError::BodyIds`), and the run does not start"
+    }
+}
+
 /// What `blaze run` hands the program: the specific capabilities the launcher uses (`fs`, `env`,
 /// `host`, `out`, `err`), which program (`-p`, `--bin`: run_package.rs), whether `--open` asked
 /// to open the Explore web page, the grants named on its command line (`--grant name=value`,
@@ -118,9 +128,12 @@ pub(crate) fn run<'h>(
     let run_verified_id = blaze_ids::ContentId::of(RUN_VERIFIED_DOMAIN, &today.name.id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
     if let Err(why) = verified.load_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest) {
+        let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "verified cache could not be read: {why:?}").as_str());
+        // Its words are the returned error's (the run's parent refusal shows them).
+        bstd::error::ignored(why, SaidInRefusal);
         return Err(CliError::OwnProcess(blaze_own::Box::new_in(
             crate::own_process::OwnError::Parent(crate::run_parent::ParentError::BodyIds {
-                shown: std::boxed::Box::from(bstd::mem::format_in!(frame, "verified cache could not be read: {why:?}").as_str()),
+                shown,
             }),
             heap.alloc(),
         )));
