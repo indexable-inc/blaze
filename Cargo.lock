@@ -244,12 +244,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
-name = "base64"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
 name = "bgit"
 version = "0.0.0"
 dependencies = [
@@ -259,7 +253,9 @@ dependencies = [
  "blaze-git",
  "blaze-git-fetch",
  "blaze-h2",
+ "blaze-hash",
  "blaze-own",
+ "blaze-sha1",
  "blaze-std",
  "rustls",
 ]
@@ -355,12 +351,16 @@ dependencies = [
 [[package]]
 name = "blaze-apple-sdk"
 version = "0.0.0"
+dependencies = [
+ "blaze-own",
+]
 
 [[package]]
 name = "blaze-arrow-ipc"
 version = "0.0.0"
 dependencies = [
  "blaze-columns",
+ "blaze-hash",
  "blaze-int",
  "blaze-own",
 ]
@@ -370,6 +370,7 @@ name = "blaze-ask"
 version = "0.0.0"
 dependencies = [
  "blaze-core",
+ "blaze-hex",
  "blaze-ids",
  "blaze-own",
  "blaze-sim",
@@ -381,6 +382,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-data",
  "blaze-fetch",
+ "blaze-hex",
  "blaze-json",
  "blaze-manifest",
  "blaze-own",
@@ -395,6 +397,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-data",
+ "blaze-hex",
  "blaze-json",
  "blaze-own",
  "blaze-pins",
@@ -420,6 +423,7 @@ name = "blaze-blake3"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "blaze-hex",
  "blaze-int",
  "blaze-sim",
 ]
@@ -430,6 +434,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-format-core",
  "blaze-hash",
+ "blaze-hex",
  "blaze-own",
  "blaze-typeck",
 ]
@@ -501,6 +506,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-flow",
  "blaze-own",
+ "blaze-query",
  "blaze-typeck",
 ]
 
@@ -538,12 +544,16 @@ dependencies = [
  "blaze-expand",
  "blaze-fetch",
  "blaze-git-fetch",
+ "blaze-hash",
+ "blaze-hex",
  "blaze-ids",
  "blaze-json",
+ "blaze-leb128",
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
  "blaze-pins",
+ "blaze-sha1",
  "blaze-sim",
  "blaze-spawn",
  "blaze-surface",
@@ -560,11 +570,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-bzip2"
+version = "0.0.0"
+dependencies = [
+ "blaze-own",
+ "blaze-sha256",
+ "blaze-sim",
+ "blaze-text",
+]
+
+[[package]]
 name = "blaze-c"
 version = "0.0.0"
 dependencies = [
  "blaze-format-core",
  "blaze-hash",
+ "blaze-hex",
  "blaze-ids",
  "blaze-own",
  "blaze-sim",
@@ -684,6 +705,7 @@ dependencies = [
 name = "blaze-cast"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
  "blaze-sim",
 ]
 
@@ -692,6 +714,7 @@ name = "blaze-cbor"
 version = "0.0.0"
 dependencies = [
  "blaze-data",
+ "blaze-hex",
  "blaze-mem",
  "blaze-own",
  "blaze-sim",
@@ -703,6 +726,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-c",
+ "blaze-hex",
  "blaze-own",
  "blaze-roots",
  "blaze-sim",
@@ -753,12 +777,14 @@ dependencies = [
  "blaze-git-fetch",
  "blaze-h1",
  "blaze-hash",
+ "blaze-hex",
  "blaze-http",
  "blaze-id",
  "blaze-ids",
  "blaze-keyed",
  "blaze-ladder",
  "blaze-launch",
+ "blaze-leb128",
  "blaze-lex",
  "blaze-lint",
  "blaze-lir",
@@ -774,6 +800,7 @@ dependencies = [
  "blaze-run",
  "blaze-scope",
  "blaze-screen",
+ "blaze-sha1",
  "blaze-sha256",
  "blaze-sim",
  "blaze-std",
@@ -803,7 +830,9 @@ dependencies = [
 name = "blaze-code"
 version = "0.0.0"
 dependencies = [
+ "blaze-hex",
  "blaze-ids",
+ "blaze-leb128",
  "blaze-own",
 ]
 
@@ -814,6 +843,7 @@ dependencies = [
  "blaze-deflate",
  "blaze-int",
  "blaze-kit",
+ "blaze-leb128",
  "blaze-own",
  "blaze-sim",
  "rustc_lexer",
@@ -881,6 +911,7 @@ dependencies = [
  "blaze-base64",
  "blaze-check",
  "blaze-hash",
+ "blaze-hex",
  "blaze-ids",
  "blaze-mem",
  "blaze-meter",
@@ -913,6 +944,7 @@ name = "blaze-cunit"
 version = "0.0.0"
 dependencies = [
  "blaze-code",
+ "blaze-hex",
  "blaze-ids",
  "blaze-native",
  "blaze-own",
@@ -923,6 +955,7 @@ dependencies = [
 name = "blaze-data"
 version = "0.0.0"
 dependencies = [
+ "blaze-hex",
  "blaze-own",
  "blaze-sim",
 ]
@@ -951,6 +984,7 @@ dependencies = [
  "blaze-format",
  "blaze-git-fetch",
  "blaze-hash",
+ "blaze-hex",
  "blaze-id",
  "blaze-ids",
  "blaze-manifest",
@@ -972,6 +1006,7 @@ name = "blaze-ecs"
 version = "0.0.0"
 dependencies = [
  "blaze-data",
+ "blaze-hex",
  "blaze-int",
  "blaze-json",
  "blaze-math",
@@ -994,10 +1029,21 @@ dependencies = [
 name = "blaze-ed25519"
 version = "0.0.0"
 dependencies = [
+ "blaze-hex",
  "blaze-int",
  "blaze-own",
  "blaze-sim",
  "ring",
+]
+
+[[package]]
+name = "blaze-effects"
+version = "0.0.0"
+dependencies = [
+ "blaze-body",
+ "blaze-int",
+ "blaze-own",
+ "blaze-ty",
 ]
 
 [[package]]
@@ -1031,8 +1077,10 @@ name = "blaze-expand"
 version = "0.0.0"
 dependencies = [
  "blaze-format",
+ "blaze-hash",
  "blaze-id",
  "blaze-ids",
+ "blaze-leb128",
  "blaze-mem",
  "blaze-own",
  "blaze-sim",
@@ -1046,6 +1094,8 @@ dependencies = [
 name = "blaze-explore-wasm"
 version = "0.0.0"
 dependencies = [
+ "blaze-hash",
+ "blaze-hex",
  "blaze-lex",
 ]
 
@@ -1056,7 +1106,9 @@ dependencies = [
  "blaze-build-script",
  "blaze-code",
  "blaze-hash",
+ "blaze-hex",
  "blaze-ids",
+ "blaze-leb128",
  "blaze-lir",
  "blaze-mem",
  "blaze-native",
@@ -1080,12 +1132,13 @@ dependencies = [
 name = "blaze-fetch"
 version = "0.0.0"
 dependencies = [
+ "blaze-bzip2",
  "blaze-core",
  "blaze-data",
  "blaze-deflate",
  "blaze-ed25519",
- "blaze-format",
  "blaze-git-fetch",
+ "blaze-hex",
  "blaze-http",
  "blaze-ids",
  "blaze-json",
@@ -1094,6 +1147,7 @@ dependencies = [
  "blaze-mem",
  "blaze-own",
  "blaze-semver",
+ "blaze-sha1",
  "blaze-sha256",
  "blaze-sim",
  "blaze-tar",
@@ -1110,7 +1164,9 @@ dependencies = [
  "blaze-expand",
  "blaze-format",
  "blaze-hash",
+ "blaze-hex",
  "blaze-ids",
+ "blaze-leb128",
  "blaze-lex",
  "blaze-mem",
  "blaze-memchr",
@@ -1136,6 +1192,7 @@ dependencies = [
  "blaze-borrow",
  "blaze-flow",
  "blaze-own",
+ "blaze-query",
  "blaze-typeck",
 ]
 
@@ -1146,6 +1203,7 @@ dependencies = [
  "annotate-snippets",
  "blaze-core",
  "blaze-data",
+ "blaze-hash",
  "blaze-json",
  "blaze-manifest",
  "blaze-own",
@@ -1170,7 +1228,9 @@ version = "0.0.0"
 dependencies = [
  "blaze-alloc-count",
  "blaze-format-core",
+ "blaze-hex",
  "blaze-ids",
+ "blaze-leb128",
  "blaze-own",
  "blaze-sim",
  "blaze-v2-proof",
@@ -1192,8 +1252,10 @@ dependencies = [
  "blaze-deflate",
  "blaze-git-fetch",
  "blaze-hash",
+ "blaze-leb128",
  "blaze-memchr",
  "blaze-own",
+ "blaze-sha1",
  "blaze-sim",
  "blaze-zstd",
 ]
@@ -1203,7 +1265,10 @@ name = "blaze-git-fetch"
 version = "0.0.0"
 dependencies = [
  "blaze-deflate",
+ "blaze-hex",
+ "blaze-leb128",
  "blaze-own",
+ "blaze-sha1",
  "blaze-sim",
 ]
 
@@ -1211,6 +1276,8 @@ dependencies = [
 name = "blaze-git-meta"
 version = "0.0.0"
 dependencies = [
+ "blaze-hash",
+ "blaze-hex",
  "blaze-own",
 ]
 
@@ -1231,6 +1298,7 @@ dependencies = [
  "blaze-core",
  "blaze-data",
  "blaze-hash",
+ "blaze-hex",
  "blaze-ids",
  "blaze-json",
  "blaze-kit",
@@ -1263,6 +1331,7 @@ dependencies = [
 name = "blaze-h2"
 version = "0.0.0"
 dependencies = [
+ "blaze-hex",
  "blaze-own",
  "blaze-sim",
 ]
@@ -1313,6 +1382,7 @@ dependencies = [
  "blaze-core",
  "blaze-deflate",
  "blaze-h1",
+ "blaze-hex",
  "blaze-own",
  "blaze-sha256",
  "blaze-sim",
@@ -1329,6 +1399,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-hash",
  "blaze-ids",
+ "blaze-own",
  "blaze-sim",
 ]
 
@@ -1342,11 +1413,14 @@ dependencies = [
  "blaze-check",
  "blaze-data",
  "blaze-hash",
+ "blaze-hex",
+ "blaze-int",
  "blaze-mem",
  "blaze-meter",
  "blaze-own",
  "blaze-radix",
  "blaze-rng",
+ "blaze-roots",
  "blaze-sim",
  "blaze-swiss",
 ]
@@ -1367,6 +1441,7 @@ dependencies = [
 name = "blaze-inproc"
 version = "0.0.0"
 dependencies = [
+ "blaze-code",
  "blaze-core",
  "blaze-ids",
  "blaze-inproc-rt",
@@ -1408,6 +1483,7 @@ name = "blaze-keyed"
 version = "0.0.0"
 dependencies = [
  "blaze-format",
+ "blaze-hex",
  "blaze-ids",
  "blaze-sim",
 ]
@@ -1418,6 +1494,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-hash",
  "blaze-int",
+ "blaze-leb128",
  "blaze-own",
  "blaze-sim",
 ]
@@ -1441,6 +1518,7 @@ dependencies = [
  "blaze-consteval",
  "blaze-core",
  "blaze-drive",
+ "blaze-effects",
  "blaze-emit",
  "blaze-engine",
  "blaze-expand",
@@ -1450,6 +1528,7 @@ dependencies = [
  "blaze-flow",
  "blaze-flow-lower",
  "blaze-hash",
+ "blaze-hex",
  "blaze-id",
  "blaze-ids",
  "blaze-impls",
@@ -1484,6 +1563,8 @@ name = "blaze-launch"
 version = "0.0.0"
 dependencies = [
  "blaze-cbor",
+ "blaze-hex",
+ "blaze-leb128",
  "blaze-own",
  "blaze-sim",
 ]
@@ -1493,18 +1574,22 @@ name = "blaze-launch-rt"
 version = "0.0.0"
 dependencies = [
  "blaze-alloc-count",
+ "blaze-base64",
  "blaze-blake3",
  "blaze-check",
  "blaze-code",
  "blaze-comptime-sys",
  "blaze-core",
  "blaze-export",
+ "blaze-hex",
  "blaze-launch",
+ "blaze-leb128",
  "blaze-mem",
  "blaze-native",
  "blaze-own",
  "blaze-queue",
  "blaze-run",
+ "blaze-sha1",
  "blaze-sim",
  "blaze-sys",
  "blaze-tier",
@@ -1520,6 +1605,7 @@ dependencies = [
  "blaze-comptime",
  "blaze-comptime-sys",
  "blaze-core",
+ "blaze-hex",
  "blaze-launch",
  "blaze-launch-rt",
  "blaze-own",
@@ -1571,6 +1657,7 @@ name = "blaze-lint-defs"
 version = "0.0.0"
 dependencies = [
  "blaze-ids",
+ "blaze-own",
  "blaze-phf",
  "blaze-swiss",
  "edition",
@@ -1582,6 +1669,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-format",
  "blaze-hash",
+ "blaze-hex",
  "blaze-ids",
  "blaze-own",
  "blaze-sim",
@@ -1680,6 +1768,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-code",
  "blaze-hash",
+ "blaze-leb128",
  "blaze-own",
 ]
 
@@ -1712,6 +1801,7 @@ dependencies = [
  "blaze-columns",
  "blaze-int",
  "blaze-kit",
+ "blaze-leb128",
  "blaze-own",
  "zstd",
 ]
@@ -1728,8 +1818,9 @@ dependencies = [
 name = "blaze-pg"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "blaze-base64",
  "blaze-cast",
+ "blaze-hex",
  "blaze-sha256",
  "blaze-sim",
  "blaze-sql",
@@ -1773,9 +1864,11 @@ dependencies = [
  "blaze-fetch",
  "blaze-file-items",
  "blaze-format",
+ "blaze-hex",
  "blaze-http",
  "blaze-id",
  "blaze-ids",
+ "blaze-leb128",
  "blaze-lex",
  "blaze-lir",
  "blaze-lower",
@@ -1807,6 +1900,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-ids",
  "blaze-own",
+ "blaze-std",
  "blaze-toml",
 ]
 
@@ -1819,6 +1913,10 @@ dependencies = [
  "blaze-kit",
  "blaze-own",
 ]
+
+[[package]]
+name = "blaze-query"
+version = "0.0.0"
 
 [[package]]
 name = "blaze-queue"
@@ -1846,6 +1944,7 @@ dependencies = [
  "blaze-expand",
  "blaze-fetch",
  "blaze-file-items",
+ "blaze-hex",
  "blaze-id",
  "blaze-ladder",
  "blaze-lex",
@@ -1889,6 +1988,7 @@ dependencies = [
  "blaze-data",
  "blaze-ed25519",
  "blaze-format",
+ "blaze-hex",
  "blaze-http",
  "blaze-ids",
  "blaze-json",
@@ -1906,6 +2006,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-cbor",
  "blaze-data",
+ "blaze-hex",
  "blaze-json",
  "blaze-lex",
  "blaze-own",
@@ -1929,6 +2030,7 @@ name = "blaze-roots"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
+ "blaze-glob",
  "blaze-own",
  "blaze-sim",
 ]
@@ -1940,6 +2042,7 @@ dependencies = [
  "blaze-blake3",
  "blaze-format",
  "blaze-hash",
+ "blaze-hex",
  "blaze-launch",
  "blaze-own",
  "blaze-sim",
@@ -1975,13 +2078,16 @@ version = "0.0.0"
 dependencies = [
  "blaze-build-script",
  "blaze-columns",
+ "blaze-core",
  "blaze-expand",
  "blaze-fetch",
  "blaze-file-items",
  "blaze-format",
  "blaze-hash",
+ "blaze-hex",
  "blaze-id",
  "blaze-ids",
+ "blaze-leb128",
  "blaze-manifest",
  "blaze-mem",
  "blaze-memchr",
@@ -2009,6 +2115,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-core",
  "blaze-data",
+ "blaze-hex",
  "blaze-json",
  "blaze-own",
  "blaze-pins",
@@ -2042,12 +2149,16 @@ dependencies = [
 [[package]]
 name = "blaze-sha1"
 version = "0.0.0"
+dependencies = [
+ "blaze-hex",
+]
 
 [[package]]
 name = "blaze-sha256"
 version = "0.0.0"
 dependencies = [
  "blaze-alloc-count",
+ "blaze-hex",
  "blaze-ids",
  "blaze-sim",
 ]
@@ -2064,6 +2175,8 @@ dependencies = [
  "blaze-dust",
  "blaze-git",
  "blaze-git-meta",
+ "blaze-hash",
+ "blaze-hex",
  "blaze-html",
  "blaze-json",
  "blaze-own",
@@ -2105,6 +2218,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-rng",
+ "blaze-text",
 ]
 
 [[package]]
@@ -2170,12 +2284,14 @@ name = "blaze-spin"
 version = "0.0.0"
 dependencies = [
  "blaze-check",
+ "blaze-sys",
 ]
 
 [[package]]
 name = "blaze-sql"
 version = "0.0.0"
 dependencies = [
+ "blaze-own",
  "blaze-sim",
 ]
 
@@ -2184,6 +2300,7 @@ name = "blaze-sqlite"
 version = "0.0.0"
 dependencies = [
  "blaze-cast",
+ "blaze-hex",
  "blaze-sim",
  "blaze-sql",
  "libsqlite3-sys",
@@ -2209,6 +2326,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-sim",
+ "blaze-std",
 ]
 
 [[package]]
@@ -2221,6 +2339,7 @@ dependencies = [
  "blaze-base64",
  "blaze-bitflags",
  "blaze-bytes",
+ "blaze-bzip2",
  "blaze-cbor",
  "blaze-check",
  "blaze-columns",
@@ -2236,11 +2355,13 @@ dependencies = [
  "blaze-h2",
  "blaze-hash",
  "blaze-hashcons",
+ "blaze-hex",
  "blaze-http",
  "blaze-ids",
  "blaze-int",
  "blaze-json",
  "blaze-kit",
+ "blaze-leb128",
  "blaze-math",
  "blaze-mem",
  "blaze-memchr",
@@ -2253,6 +2374,7 @@ dependencies = [
  "blaze-rng",
  "blaze-roots",
  "blaze-semver",
+ "blaze-sha1",
  "blaze-sha256",
  "blaze-sim",
  "blaze-sort",
@@ -2262,6 +2384,7 @@ dependencies = [
  "blaze-tar",
  "blaze-text",
  "blaze-toml",
+ "blaze-trace",
  "blaze-unicode",
  "blaze-units",
  "blaze-url",
@@ -2281,6 +2404,8 @@ dependencies = [
  "blaze-json",
  "blaze-own",
  "blaze-sim",
+ "blaze-sys",
+ "blaze-text",
 ]
 
 [[package]]
@@ -2289,6 +2414,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-format",
  "blaze-hash",
+ "blaze-hex",
  "blaze-id",
  "blaze-own",
  "blaze-sim",
@@ -2325,6 +2451,7 @@ name = "blaze-tab"
 version = "0.0.0"
 dependencies = [
  "blaze-data",
+ "blaze-hex",
  "blaze-json",
  "blaze-own",
 ]
@@ -2344,6 +2471,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-base64",
  "blaze-data",
+ "blaze-hex",
  "blaze-json",
  "blaze-own",
 ]
@@ -2352,6 +2480,7 @@ dependencies = [
 name = "blaze-text"
 version = "0.0.0"
 dependencies = [
+ "blaze-hex",
  "blaze-int",
  "blaze-own",
  "blaze-sim",
@@ -2389,6 +2518,7 @@ dependencies = [
  "blaze-id",
  "blaze-ids",
  "blaze-own",
+ "blaze-std",
  "blaze-surface",
  "parser",
 ]
@@ -2408,6 +2538,7 @@ name = "blaze-toolchain"
 version = "0.0.0"
 dependencies = [
  "blaze-fetch",
+ "blaze-hex",
  "blaze-own",
  "blaze-text",
  "blaze-unit-graph",
@@ -2477,6 +2608,7 @@ dependencies = [
  "blaze-cond",
  "blaze-fetch",
  "blaze-git-fetch",
+ "blaze-hex",
  "blaze-ids",
  "blaze-manifest",
  "blaze-own",
@@ -2511,8 +2643,10 @@ dependencies = [
  "blaze-alloc-count",
  "blaze-core",
  "blaze-graph",
+ "blaze-hex",
  "blaze-ids",
  "blaze-store-check",
+ "blaze-sys",
 ]
 
 [[package]]
@@ -2529,6 +2663,8 @@ version = "0.0.0"
 dependencies = [
  "blaze-base64",
  "blaze-deflate",
+ "blaze-hash",
+ "blaze-hex",
  "blaze-own",
  "blaze-sim",
  "blaze-unicode",
@@ -2545,7 +2681,10 @@ dependencies = [
 name = "blaze-watch"
 version = "0.0.0"
 dependencies = [
+ "blaze-base64",
  "blaze-cbor",
+ "blaze-hex",
+ "blaze-leb128",
  "blaze-own",
  "blaze-sim",
  "blaze-trace",
@@ -2560,6 +2699,7 @@ dependencies = [
  "blaze-expand",
  "blaze-fetch",
  "blaze-file-items",
+ "blaze-hex",
  "blaze-id",
  "blaze-ids",
  "blaze-lex",
@@ -2578,6 +2718,7 @@ dependencies = [
 name = "blaze-zstd"
 version = "0.0.0"
 dependencies = [
+ "blaze-hex",
  "blaze-own",
  "blaze-sim",
 ]
@@ -3674,7 +3815,7 @@ name = "harness"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
+ "blaze-base64",
  "blaze-data",
  "blaze-json",
  "blaze-own",
@@ -3837,7 +3978,6 @@ dependencies = [
  "png",
  "pulldown-cmark",
  "read-fonts",
- "serde",
  "serde_json",
  "unicode-bidi",
 ]
@@ -3992,6 +4132,9 @@ dependencies = [
 [[package]]
 name = "harness-native-scroll-physics"
 version = "0.0.0"
+dependencies = [
+ "blaze-math",
+]
 
 [[package]]
 name = "harness-native-shaders"
@@ -4086,6 +4229,7 @@ dependencies = [
 name = "harness-native-ui-look-api"
 version = "0.0.0"
 dependencies = [
+ "blaze-math",
  "harness-native-flecs",
  "hyperion-api-layouts",
 ]
@@ -4147,6 +4291,7 @@ dependencies = [
 name = "harness-native-ui-spring-api"
 version = "0.0.0"
 dependencies = [
+ "blaze-math",
  "harness-native-flecs",
 ]
 
@@ -4185,6 +4330,7 @@ dependencies = [
 name = "harness-native-ui-timeline-api"
 version = "0.0.0"
 dependencies = [
+ "blaze-math",
  "harness-native-flecs",
  "harness-native-ui-look-api",
  "hyperion-api-layouts",
@@ -4511,12 +4657,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae293c039020f9ec10710af98d29ce6aa2051486638b49c9a6409f3b4a9e98ad"
 
 [[package]]
-name = "id-arena"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
-
-[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4566,6 +4706,7 @@ dependencies = [
  "blaze-hash",
  "blaze-ids",
  "blaze-mem",
+ "blaze-own",
  "blaze-phf",
 ]
 
@@ -5413,6 +5554,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-alloc-count",
  "blaze-core",
+ "blaze-hash",
  "blaze-ids",
  "blaze-mem",
  "blaze-phf",
@@ -6210,7 +6352,11 @@ dependencies = [
  "blaze-data",
  "blaze-fetch",
  "blaze-git-fetch",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-leb128",
  "blaze-lex",
+ "blaze-lint",
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
@@ -6399,6 +6545,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 name = "site-render"
 version = "0.0.0"
 dependencies = [
+ "blaze-hex",
  "flecs-snapshot",
  "ipld-core",
  "regex-lite",
@@ -6594,6 +6741,7 @@ dependencies = [
  "blaze-hash",
  "blaze-ids",
  "blaze-mem",
+ "blaze-own",
  "blaze-phf",
  "blaze-std",
  "blaze-trace",
@@ -6633,6 +6781,7 @@ dependencies = [
 name = "target-features"
 version = "0.0.0"
 dependencies = [
+ "blaze-hash",
  "blaze-ids",
  "blaze-own",
  "blaze-phf",
@@ -6708,7 +6857,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4676b37242ccbd1aabf56edb093a4827dc49086c0ffd764a5705899e0f35f8f7"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64",
  "bitflags 2.13.2",
  "fancy-regex 0.11.0",
  "filedescriptor",
@@ -6748,12 +6897,10 @@ name = "test-utils"
 version = "0.0.0"
 dependencies = [
  "blaze-core",
- "blaze-hash",
  "blaze-sim",
  "blaze-text-size",
  "dissimilar",
  "paths",
- "stdx",
 ]
 
 [[package]]
@@ -6803,7 +6950,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2aeff724640cfe13037336ddf35befdffd2909cbdb65cf041cc8a4cf8c584cfa"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64",
  "bstr",
  "fancy-regex 0.19.2",
  "regex",
@@ -7214,18 +7361,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasm-metadata"
-version = "0.261.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b88de21560ecd49deb8d8f1616b9b695f66fc312c5eca503f43accdc5795339e"
-dependencies = [
- "anyhow",
- "indexmap",
- "wasm-encoder",
- "wasmparser",
-]
-
-[[package]]
 name = "wasmparser"
 version = "0.261.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7274,7 +7409,6 @@ dependencies = [
  "target-lexicon",
  "wasmparser",
  "wasmtime-environ",
- "wasmtime-internal-component-macro",
  "wasmtime-internal-core",
  "wasmtime-internal-cranelift",
  "wasmtime-internal-fiber",
@@ -7313,21 +7447,6 @@ dependencies = [
  "wasmprinter",
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
-]
-
-[[package]]
-name = "wasmtime-internal-component-macro"
-version = "50.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61479c89e12c716cc7a962e68574c01f3cf8bfd27fbeb6fc477b27b5096b8350"
-dependencies = [
- "anyhow",
- "proc-macro2",
- "quote",
- "syn 3.0.9",
- "wasmtime-internal-component-util",
- "wasmtime-internal-wit-bindgen",
- "wit-parser",
 ]
 
 [[package]]
@@ -7429,20 +7548,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "wasmtime-internal-wit-bindgen"
-version = "50.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df6397ebf5957c9d9c6001b7d9cd1586113f3556e7d1f9e0457c7166cf0a1da"
-dependencies = [
- "anyhow",
- "bitflags 2.13.2",
- "heck",
- "indexmap",
- "wit-component",
- "wit-parser",
 ]
 
 [[package]]
@@ -7724,44 +7829,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
-name = "wit-component"
-version = "0.261.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2818766842bd2321074c348fb5c15d8fdb105a9eb78374e6d77c7d4127e1f2f9"
-dependencies = [
- "anyhow",
- "bitflags 2.13.2",
- "indexmap",
- "log",
- "serde",
- "serde_derive",
- "serde_json",
- "wasm-encoder",
- "wasm-metadata",
- "wasmparser",
- "wit-parser",
-]
-
-[[package]]
-name = "wit-parser"
-version = "0.261.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "962e43c4db2da607b50839a531e5b63473268b40efdf8028d5c54b572ca4f6f6"
-dependencies = [
- "anyhow",
- "hashbrown 0.17.1",
- "id-arena",
- "indexmap",
- "log",
- "semver",
- "serde",
- "serde_derive",
- "serde_json",
- "unicode-ident",
- "wasmparser",
-]
-
-[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7938,27 +8005,3 @@ dependencies = [
  "libzstd-rs-sys",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "cranelift-object"
-version = "0.137.1"
-
-[[patch.unused]]
-name = "llvm-sys"
-version = "231.0.1"
-
-[[patch.unused]]
-name = "ra-ap-rustc_ast_ir"
-version = "0.179.0"
-
-[[patch.unused]]
-name = "ra-ap-rustc_pattern_analysis"
-version = "0.179.0"
-
-[[patch.unused]]
-name = "rsasm"
-version = "0.1.3"
-
-[[patch.unused]]
-name = "sonic-rs"
-version = "0.5.10"
