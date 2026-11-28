@@ -116,6 +116,8 @@ mod text_reader_ban_tests;
 
 pub mod coroutine;
 pub mod identity;
+/// The linearity check (`#[blaze::linear]`, `#[blaze::must_handle]`; docs/v2/plan/design/linear.md).
+pub mod linear;
 pub mod state_recipe;
 #[cfg(test)]
 mod coroutine_tests;
@@ -2412,6 +2414,9 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// Per local: what it stands for (identity.rs): the one table of identities, emitted in
     /// `LoweredAsync::identity`.
     identity: Vec<Identity, A>,
+    /// The linearity check's tables (linear.rs [`linear::Hooks`]): `Some` only when the check
+    /// lowers the body ([`linear::check_linear`]); every other lowering writes none.
+    lin: Option<linear::Hooks<A>>,
     /// Per `.await` being lowered, innermost last: `(operand, await)`, so the call that is the
     /// operand knows it is awaited (await_call.rs `awaited_shadow`).
     awaiting: Vec<(ExprId, ExprId), A>,
@@ -2545,6 +2550,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             field_places: Vec::new_in(alloc),
             points: Vec::new_in(alloc),
             identity: Vec::new_in(alloc),
+            lin: None,
             awaiting: Vec::new_in(alloc),
             awaited: Vec::new_in(alloc),
             coarse: core::cell::Cell::new(None),
@@ -3483,6 +3489,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.local_ty[i] = t;
         self.local_origs[i] = (start, n);
         let p = self.b.local(l.0);
+        if let Some(h) = self.lin.as_mut() {
+            h.place_ty(p, t.wrap.is_none().then_some(t.ty));
+        }
         self.ensure_pinfo(p, PInfo { start, len: n, exact: true, deref: 0, union_field: 0, parent: u32::MAX, local: l.0 });
     }
 
@@ -3521,6 +3530,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             mark
         };
         let p = self.b.project_in(parent, proj, mark);
+        if let Some(h) = self.lin.as_mut() {
+            h.place_ty(p, child.wrap.is_none().then_some(child.ty));
+        }
         let pi = self.info(parent);
         let union_field = if parent_ty.wrap.is_none()
             && let (Proj::Subslice { from, to, from_end: false }, PNode::Adt(k, _)) = (proj, self.node(parent_ty.ty, e)?)
@@ -5503,7 +5515,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let v = self.pop(e)?;
                 let p = self.as_place(v, e)?;
                 let bind = self.b.block();
-                self.b.switch(p, &[bind, f], self.span(e));
+                let switch = self.b.switch(p, &[bind, f], self.span(e));
+                if let Some(h) = self.lin.as_mut() {
+                    h.let_branch(switch, pat);
+                }
                 self.b.start(bind);
                 self.bind_pattern(pat, Val { at: At::Place(p), ty: v.ty })?;
                 self.b.goto(t, self.span(e));
@@ -8158,7 +8173,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let t = self.temp(ty, e)?;
         let tp = self.place_of(t);
-        self.b.aggregate(tp, &ops, self.span(e));
+        let made = self.b.aggregate(tp, &ops, self.span(e));
+        if let Some(h) = self.lin.as_mut() {
+            h.aggregate(made, e, fmt);
+        }
         let d = self.info(tp);
         // A tuple's element goes into its own field: related as an assignment to
         // that field is (the type of `(a, b)` is `(A, B)`: nothing relates `A`'s lifetimes to
@@ -11252,7 +11270,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let join = self.b.block();
         let unreachable = self.b.block();
-        self.b.switch(p, &binds, self.span(e));
+        let switch = self.b.switch(p, &binds, self.span(e));
+        if let Some(h) = self.lin.as_mut() {
+            h.match_arms(switch, e);
+        }
         let val = Val { at: At::Place(p), ty: v.ty };
         // Exec order per arm: start, scope, bindings, guard, body, arm end; then the join.
         let push = match dest {
@@ -12160,7 +12181,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                 }
                 let (bind, eb) = (self.b.block(), self.b.block());
-                self.b.switch(p, &[bind, eb], self.span(x));
+                let switch = self.b.switch(p, &[bind, eb], self.span(x));
+                if let Some(h) = self.lin.as_mut() {
+                    h.let_branch(switch, pat);
+                }
                 self.b.start(eb);
                 // Exec: the else block (it diverges), then the bindings in `bind`.
                 self.tasks.push(Task::BindPat(pat, Val { at: At::Place(p), ty: v.ty }));
