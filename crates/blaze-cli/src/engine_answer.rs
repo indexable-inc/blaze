@@ -69,6 +69,22 @@ use crate::store::{CommandStore, Sharing, Store as _};
 use crate::sweep::{Leaves, Rows};
 use crate::{CliError, seal};
 
+/// Why engine_answer.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A carried page's reach index the store does not hold (`RootNamesUnheld` for a key this
+    /// command did not index): the same failure is returned as `PagesError::Reach`, naming it.
+    SaidAsReach,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidAsReach => "said-as-reach: the store's RootNamesUnheld for a carried page's index is returned as PagesError::Reach naming the same key and owner",
+        }
+    }
+}
+
 /// The pointer's form inside its seal.
 /// BEL8: a file's lint row is ONE (engine_lints.rs, sparse rows: its units' keys in its record,
 /// no row a unit); a BEL7 answer's unit rows are an old home's, reported and rebuilt.
@@ -3752,19 +3768,28 @@ fn root_through_reach<D: Driver>(
 ) -> Result<(), CliError> {
     match lent.root_through(root_name, indexes, blaze_cas::plain::ROOT_LIFE_NS) {
         Ok(_) => Ok(()),
-        Err(blaze_cas::plain::LentError::Store {
-            why: blaze_keyed::store::StoreError::RootNamesUnheld { key, .. },
-            ..
-        }) if let Some(owner) = last_owner
-            && !known_beside.is_some_and(|map| map.values().any(|k| k.0 == key)) =>
-        {
-            Err(page_error(PagesError::Reach {
-                owner,
-                index: Key(key),
-                what: "a carried page's reach index is not in the store (its prior reach root was evicted or expired)",
-            }))
+        // The whole error bound, then looked into: the carried-index case says the same failure
+        // as `PagesError::Reach`, naming the key, and the store's words go to `ignored`.
+        Err(error) => {
+            let carried = match &error {
+                blaze_cas::plain::LentError::Store { why: blaze_keyed::store::StoreError::RootNamesUnheld { key, .. }, .. } => match last_owner {
+                    Some(owner) if !known_beside.is_some_and(|map| map.values().any(|k| k.0 == *key)) => Some((owner, *key)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match carried {
+                Some((owner, key)) => {
+                    bstd::error::ignored(error, Ignore::SaidAsReach);
+                    Err(page_error(PagesError::Reach {
+                        owner,
+                        index: Key(key),
+                        what: "a carried page's reach index is not in the store (its prior reach root was evicted or expired)",
+                    }))
+                }
+                None => Err(crate::store::PlaceError::from(error).into()),
+            }
         }
-        Err(error) => Err(crate::store::PlaceError::from(error).into()),
     }
 }
 
