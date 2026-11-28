@@ -179,6 +179,9 @@ fn a_server_that_flips_a_payload_byte_is_refused_and_nothing_is_rooted() {
     let cx = world.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
     let (_c, lent) = developer_home(&world.io, &cx, "/c", 7);
     let (taken, _) = over_http(&world, &cx, &lent, true);
-    assert!(matches!(taken, Err(TakeError::Segment { why: SegmentWhy::Check(_) | SegmentWhy::Wire(_), .. })), "a liar's segment: {taken:?}");
+    match taken {
+        Err(TakeError::Segment { why: SegmentWhy::Check(_) | SegmentWhy::Wire(_), .. }) => {}
+        other => panic!("a liar's segment: {other:?}"),
+    }
     assert!(!rooted(&lent), "a liar's set was rooted");
 }

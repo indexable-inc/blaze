@@ -56,7 +56,11 @@ fn a_record_not_of_the_form_is_refused() {
     // One crate written twice is refused at the write.
     let heap = blaze_own::testing::heap();
     let mut out = AVec::new_in(heap.alloc());
-    assert!(matches!(encode(graph(), &[(4, input(4)), (4, input(4))], &mut out, heap.alloc()), Err(RunNamesError::Form(FormError::Unsorted { row: 1 }))));
+    match encode(graph(), &[(4, input(4)), (4, input(4))], &mut out, heap.alloc()) {
+        Err(RunNamesError::Form(FormError::Unsorted { row: 1 })) => {}
+        Err(other) => panic!("one crate written twice, refused otherwise: {other:?}"),
+        Ok(()) => panic!("one crate written twice was taken"),
+    }
 }
 
 /// Cargo runs a harnessless test target's main exactly once, including when another package

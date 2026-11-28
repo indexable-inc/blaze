@@ -1004,7 +1004,8 @@ fn a_view_row_of_another_units_keys_is_refused() {
         Ok(_) => panic!("a view row of the library's keys was taken for the test build"),
     }
     let mut ok = views(true);
-    assert!(workspace_of(&cx, &mut ok.answer, tool, &ok.units, None, heap.alloc()).is_ok(), "control");
+    // The control: the same views over the test build's own keys are taken.
+    bstd::test::expect_ok(workspace_of(&cx, &mut ok.answer, tool, &ok.units, None, heap.alloc()));
 }
 
 // --- A workspace body's reads, BY NEED (the module doc, case 3) ---
