@@ -62,7 +62,9 @@ fn main_display() -> Option<Rect> {
 wrap_app! {
     pub struct HostApp {
         process: BrowserProcessHandler,
-        /// `$HARNESS_HOME/browser` (its `extensions` directory names the unpacked extensions to load).
+        // `$HARNESS_HOME/browser` (its `extensions` directory names the unpacked extensions to load). A plain comment:
+        // cef's `wrap_*!` field matcher (`$field_vis:vis $field_name:ident : $field_type:ty`) takes no attribute, and
+        // a `///` is `#[doc]`.
         dir: Vec<u8, Al>,
         alloc: Al,
     }
@@ -135,8 +137,8 @@ wrap_app! {
 
 wrap_browser_process_handler! {
     pub struct HostProcess {
-        /// Taken once, by the one `OnContextInitialized`. A Mutex because CEF's wrappers are shared across threads;
-        /// only the UI thread takes it.
+        // Taken once, by the one `OnContextInitialized`. A Mutex because CEF's wrappers are shared across threads;
+        // only the UI thread takes it. (A plain comment: the macro's fields take no `#[doc]`.)
         config: Mutex<Option<host::Config>>,
     }
 
