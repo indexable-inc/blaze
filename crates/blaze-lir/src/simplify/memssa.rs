@@ -34,7 +34,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, dead, each, filled},
+    dce::{Item, NONE, dead, each, filled, for_each_use},
 };
 use crate::{
     Block, Flags, Func, Op, Ty, View,
