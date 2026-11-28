@@ -1484,7 +1484,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn keep_body(&mut self, i: usize, made: Body<'n>, function: &str) -> Result<(), LazyRefusal> {
         #[cfg(test)]
         let made = if self.lowerings.refork.is_some() { self.refork(&made, function)? } else { made };
-        let lits = literals(&made, function).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
+        let lits = literals(&made, function, self.store.tys.alloc()).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
         let live = Live { row: i as u32, made, lits };
         let slot = if self.counts.live as usize == self.live.len() {
             self.live.push(Some(live));

@@ -268,21 +268,37 @@ struct Tabled<'n> {
 }
 
 /// A body's literals as the back half reads them: each value by its id, sorted, and their
-/// texts (as the old front's `BodyRow`).
-#[derive(Default)]
+/// texts (as the old front's `BodyRow`). The values are in the allocator the program keeps
+/// them in for as long as it holds the body ([`Literals::new`]: the store's `tys.alloc()`).
 struct Literals {
     texts: LitTexts,
-    ints: Vec<(ExprId, u128), Global>,
-    int_pats: Vec<(PatId, u128), Global>,
-    strings: Vec<(ExprId, Box<[u8], Global>), Global>,
+    ints: Vec<(ExprId, u128), Alloc<'static>>,
+    int_pats: Vec<(PatId, u128), Alloc<'static>>,
+    strings: Vec<(ExprId, Box<[u8], Alloc<'static>>), Alloc<'static>>,
     /// Each float literal: its text rounded to the nearest `f64` and `f32` ([`float_bits`]).
-    floats: Vec<(ExprId, (u64, u32)), Global>,
+    floats: Vec<(ExprId, (u64, u32)), Alloc<'static>>,
     /// Each float literal pattern's magnitude (the `-` of a `NegLit` dropped), as `floats`.
-    float_pats: Vec<(PatId, (u64, u32)), Global>,
+    float_pats: Vec<(PatId, (u64, u32)), Alloc<'static>>,
     /// Each string or byte string literal pattern's bytes, unescaped.
-    str_pats: Vec<(PatId, Box<[u8], Global>), Global>,
+    str_pats: Vec<(PatId, Box<[u8], Alloc<'static>>), Alloc<'static>>,
     /// Each `format_args!` template the builder reads (fmt_template.rs), by expression, sorted.
-    templates: Vec<(ExprId, super::fmt_template::Template), Global>,
+    templates: Vec<(ExprId, super::fmt_template::Template), Alloc<'static>>,
+}
+
+impl Literals {
+    /// No literal, its tables in `alloc`.
+    fn new(alloc: Alloc<'static>) -> Literals {
+        Literals {
+            texts: LitTexts::default(),
+            ints: Vec::new_in(alloc),
+            int_pats: Vec::new_in(alloc),
+            strings: Vec::new_in(alloc),
+            floats: Vec::new_in(alloc),
+            float_pats: Vec::new_in(alloc),
+            str_pats: Vec::new_in(alloc),
+            templates: Vec::new_in(alloc),
+        }
+    }
 }
 
 /// A float literal's text (`1.5`, `2e-3_f32`, `1_000.0`) rounded once to the nearest `f64`
@@ -1391,7 +1407,7 @@ impl<'n> Front2Program<'n> {
             by_key.insert(key, fns.len());
             let at = head_abi::placed_ctor(names, front.keys.library_in(names, key));
             let none = Box::<str>::from("");
-            fns.push(Tabled { key, body: None, checked: None, kind: FnKind::Ctor, path: path.into_text(), at, abi: Abi::Rust, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), symbol: none, export: None, lits: Literals::default(), intrinsic: None });
+            fns.push(Tabled { key, body: None, checked: None, kind: FnKind::Ctor, path: path.into_text(), at, abi: Abi::Rust, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), symbol: none, export: None, lits: Literals::new(alloc), intrinsic: None });
         }
         let mut langs = [(LangItem::Drop, None); SEAM_LANGS.len()];
         for (slot, item) in langs.iter_mut().zip(SEAM_LANGS) {
@@ -1873,17 +1889,18 @@ pub struct Unplaced {
 }
 
 /// Every literal's text and value of `body`, read through its lowering's view (the checker's
-/// ids are the view's), as the old front's `bodies` reads them.
-fn literals(body: &Body<'_>, path: &str) -> Result<Literals, Front2Refusal> {
+/// ids are the view's), as the old front's `bodies` reads them. The values are in `alloc`,
+/// which the program keeps them in while it holds the body (the store's `tys.alloc()`).
+fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Literals, Front2Refusal> {
     let view = body.lowered.view();
     let t = &body.typeck;
-    let templates = super::fmt_template::templates(body).map_err(|u| Front2Refusal::Literal {
+    let templates = super::fmt_template::templates(body, alloc).map_err(|u| Front2Refusal::Literal {
         function: path.into(),
         what: "a `format_args!` whose lowering's rows (expression, `FormatArgs`, pieces or their text) the view does not hold",
         // `u.expr` is an index of `t.exprs`, which `expr_ranges` parallels (as below).
         range: t.expr_ranges[u.expr.0 as usize],
     })?;
-    let mut out = Literals { templates, ..Literals::default() };
+    let mut out = Literals { templates, ..Literals::new(alloc) };
     for (e, x) in t.exprs.iter().enumerate() {
         let tc::Expr::Lit(lit) = x else { continue };
         let id = ExprId(e as u32);
@@ -1896,12 +1913,12 @@ fn literals(body: &Body<'_>, path: &str) -> Result<Literals, Front2Refusal> {
         out.texts.expr_ranges.push(tc::Range { start, end: out.texts.text.len() as u32 });
         match lit {
             tc::Lit::Str | tc::Lit::ByteStr(_) => {
-                let bytes = string_bytes(text).ok_or_else(|| refuse("this escape in a string literal"))?;
+                let bytes = string_bytes(text, alloc).ok_or_else(|| refuse("this escape in a string literal"))?;
                 out.strings.push((id, bytes.into_boxed_slice()));
             }
             // `c".."` / `cr".."`: the bytes without the nul the builder adds (its `byte_str`).
             tc::Lit::CStr => {
-                let bytes = string_bytes(text).ok_or_else(|| refuse("this escape in a C string literal"))?;
+                let bytes = string_bytes(text, alloc).ok_or_else(|| refuse("this escape in a C string literal"))?;
                 out.strings.push((id, bytes.into_boxed_slice()));
             }
             tc::Lit::Int(_) | tc::Lit::Char => out.ints.push((id, int_value(text).ok_or_else(|| refuse("this integer or char literal"))?)),
@@ -1941,7 +1958,7 @@ fn literals(body: &Body<'_>, path: &str) -> Result<Literals, Front2Refusal> {
             }
             // `".."` and `b".."` alike (`string_bytes` reads both forms, as for expressions).
             tc::Lit::Str | tc::Lit::ByteStr(_) => {
-                let bytes = string_bytes(text).ok_or_else(|| refuse("this escape in a string literal pattern"))?;
+                let bytes = string_bytes(text, alloc).ok_or_else(|| refuse("this escape in a string literal pattern"))?;
                 out.str_pats.push((id, bytes.into_boxed_slice()));
             }
             // The builder asks no other literal pattern's value (a C string's, a `bool`'s).

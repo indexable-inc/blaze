@@ -165,7 +165,7 @@ impl BackNeeds {
         // (`c.types`). A type read through this view is refused as past an empty table.
         let view = body.typeck.view(tc::PTys::EMPTY);
         let mut wanted = placeholder_traits(body);
-        wanted.retain(|&t| !core::mem::replace(&mut self.fmt_done[fmt_slot(t)], true));
+        wanted.retain(|t| !core::mem::replace(&mut self.fmt_done[fmt_slot(*t)], true));
         for x in view.exprs.iter() {
             match *x {
                 tc::Expr::Index { base, .. } if !self.overloaded_index => {

@@ -8,6 +8,7 @@ use std::alloc::Global;
 use std::vec::Vec;
 
 use blaze_build::layout::{IntRepr, ReprAttrs};
+use blaze_own::Alloc;
 use blaze_surface::ItemDetail;
 use blaze_typeck as tc;
 
@@ -96,8 +97,9 @@ fn strip_raw_quotes(raw: &str) -> Option<&str> {
 ///
 /// Decodes via `parser::unescape` (rustc's exact rules): `\<LF>` and `\<CR><LF>` line
 /// continuations, `<CR><LF>` normalized to `<LF>` in quoted and raw literals, bare `<CR>` and
-/// invalid escapes refused; continuation whitespace warnings are not fatal.
-pub(crate) fn string_bytes(text: &str) -> Option<Vec<u8, Global>> {
+/// invalid escapes refused; continuation whitespace warnings are not fatal. The bytes are in
+/// `alloc`.
+pub(crate) fn string_bytes<'a>(text: &str, alloc: Alloc<'a>) -> Option<Vec<u8, Alloc<'a>>> {
     use parser::unescape::{
         MixedUnit, check_raw_byte_str, check_raw_c_str, check_raw_str, unescape_byte_str,
         unescape_c_str, unescape_str,
@@ -120,7 +122,7 @@ pub(crate) fn string_bytes(text: &str) -> Option<Vec<u8, Global>> {
     } else {
         (Kind::Str, text)
     };
-    let mut out = Vec::new_in(Global);
+    let mut out = Vec::new_in(alloc);
     let mut ok = true;
     if let Some(raw) = rest.strip_prefix('r') {
         let inner = strip_raw_quotes(raw)?;
@@ -286,7 +288,7 @@ mod tests {
 
     #[test]
     fn string_bytes_continuations_crlf_and_escapes() {
-        let sb = |s| string_bytes(s).map(|v| v.to_vec());
+        let sb = |s| string_bytes(s, blaze_own::testing::heap().alloc()).map(|v| v.to_vec());
 
         // Exact vcpkg-0.2.15 `find_vcpkg_root` pattern (`\<CR><LF>` + indentation).
         let vcpkg = "\"No vcpkg installation found. Set the VCPKG_ROOT environment \\\r\n             variable or run 'vcpkg integrate install'\"";

@@ -114,7 +114,7 @@ fn row<'n>(
             fn_attrs: symbols.fn_attrs,
             symbol: llvm.symbol.into(),
             export: symbols.export,
-            lits: Literals::default(),
+            lits: Literals::new(store.tys.alloc()),
             intrinsic: Some(llvm.intrinsic),
         });
     }
@@ -141,21 +141,21 @@ fn row<'n>(
     let bound = lazy::seam_rules::bound_decl_row(names, store, key, panic_entry, alloc_shim, export_bound, path)?;
     let (body, checked, kind, symbol, lits) = match (body, bound) {
         (Some((body, checked)), _) => {
-            let lits = literals(&body, path)?;
+            let lits = literals(&body, path, alloc)?;
             (Some(body), Some(checked), FnKind::Free, Box::<str>::from(""), lits)
         }
         // Tabled for its ABI alone (the builder reads a call's ABI from the item the call
         // names): no body, no symbol, never `Foreign`.
-        (None, Some((kind, symbol))) => (None, None, kind, symbol.into(), Literals::default()),
+        (None, Some((kind, symbol))) => (None, None, kind, symbol.into(), Literals::new(alloc)),
         // A declaration in an `extern` block is called by its symbol: its `#[link_name]`,
         // else its name.
         (None, None) if foreign.is_some() && head.container.is_none() => {
             let symbol = symbols.link_name.unwrap_or_else(|| declared_name.unwrap_or(row_path.ident()).into());
-            (None, None, FnKind::Foreign, symbol, Literals::default())
+            (None, None, FnKind::Foreign, symbol, Literals::new(alloc))
         }
         (None, None) => {
             let kind = lazy::seam_rules::rust_row_kind(of_trait, symbols.intrinsic, path)?;
-            (None, None, kind, Box::<str>::from(""), Literals::default())
+            (None, None, kind, Box::<str>::from(""), Literals::new(alloc))
         }
     };
     let intrinsic = match (symbols.intrinsic, &body) {
