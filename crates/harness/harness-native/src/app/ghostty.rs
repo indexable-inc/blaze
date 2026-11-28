@@ -68,14 +68,15 @@ fn derived(t: &term::Theme) -> [term::Rgba; 1] {
 
 /// Token `token`'s value (`export mut`), None when the scene has no such token or it is not a Fill.
 fn token(w: WorldRef<'_>, token: &str, alloc: blaze_own::Alloc<'_>) -> Option<Fill> {
-    fill_of(&serde_json::from_str(w.var_json_in(token, alloc)?.as_str()).ok()?)
+    let text = w.var_json_in(token, alloc)?;
+    fill_of(&blaze_json::read_in(text.as_str().as_bytes(), super::world::FLECS_JSON, alloc).ok()?)
 }
 
 /// `v` as a Fill, when it is one as flecs writes it (`{dark: {r, g, b, a}, light: {...}}`).
-pub(super) fn fill_of(v: &serde_json::Value) -> Option<Fill> {
+pub(super) fn fill_of<A: core::alloc::Allocator>(v: &blaze_data::Value<A>) -> Option<Fill> {
     let c = |k: &str| {
-        let c = &v[k];
-        let n = |m: &str| c[m].as_f64().map(|x| x as f32);
+        let c = v.get(k)?;
+        let n = |m: &str| c.get(m).and_then(blaze_data::Value::as_f64).map(|x| x as f32);
         Some(Rgba { r: n("r")?, g: n("g")?, b: n("b")?, a: n("a")? })
     };
     Some(Fill { dark: c("dark")?, light: c("light")? })

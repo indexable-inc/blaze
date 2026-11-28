@@ -186,15 +186,20 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let mut frames = 0u32;
     // A replay of explicit live world calls for visual checks (the same typed API as the native window).
     // HARNESS_NATIVE_SHOT_CALLS names JSON [{at: seconds, call: <world_api::Call>}]; these are never journaled.
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
+    // Read strictly (serde's `deny_unknown_fields`); `at` a number, an integer too (serde's f32 took one).
     struct ShotCall { at: f32, call: crate::world_api::Call }
+    impl blaze_data::FromValue<crate::proto::H> for ShotCall {
+        fn from_value(c: &blaze_data::Cursor<'_, '_, crate::proto::H>) -> Result<Self, blaze_data::ShapeError<crate::proto::H>> {
+            c.fields(|f| Ok::<_, blaze_data::ShapeError<crate::proto::H>>(ShotCall { at: f.cursor("at")?.f64_or_int()? as f32, call: f.take("call")? }))
+        }
+    }
     let mut calls: Vec<ShotCall> = match cfg.get(Var::ShotCalls) {
         Some(path) => {
             let size = std::fs::metadata(&path).map_err(|e| format!("shot calls {path}: {e}"))?.len();
             if size > 1024 * 1024 { return Err(format!("shot calls {path} exceeds 1 MiB")); }
-            let source = std::fs::read_to_string(&path).map_err(|e| format!("shot calls {path}: {e}"))?;
-            let mut calls: Vec<ShotCall> = serde_json::from_str(&source).map_err(|e| format!("shot calls {path}: {e}"))?;
+            let source = std::fs::read(&path).map_err(|e| format!("shot calls {path}: {e}"))?;
+            let mut calls: Vec<ShotCall> = blaze_json::from_slice_in(&source, blaze_json::Limits::SHIPPED, app.shared())
+                .map_err(|e| format!("shot calls {path}: {e}"))?;
             if calls.len() > 128 || calls.iter().any(|c| !c.at.is_finite() || c.at < 0.0 || c.at > secs) {
                 return Err(format!("shot calls {path}: at most 128 calls, each between 0 and {secs} seconds"));
             }
