@@ -516,7 +516,7 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
     /// holds the container's: what `T::X` is looked up through. Each is lowered with the ones
     /// before it in scope. Only the trait and its arguments are read here; the bound's other
     /// parts (`Name = Type`, `?Sized`, `!Trait`) are [`Builder::predicates`]'s to take or refuse.
-    pub fn param_bounds<A: core::alloc::Allocator>(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, base: u32, out: &mut Vec<ParamBound, A>) -> Result<(), Why> {
+    pub fn param_bounds(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'n>, base: u32, out: &mut Vec<ParamBound, Alloc<'_>>) -> Result<(), Why> {
         self.param_bounds_out(tys, env, v, base, out, None)
     }
 
@@ -527,13 +527,13 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
 
     /// [`Builder::param_bounds`] for a fn head: a bound whose trait the library decided names
     /// nothing is pushed on `misses` (as [`Preds::trait_misses`]) and declares nothing.
-    pub fn param_bounds_kept<A: core::alloc::Allocator>(
+    pub fn param_bounds_kept(
         &self,
         tys: &mut PortableTys<'_>,
         env: &Env<'_>,
         v: &View<'n>,
         base: u32,
-        out: &mut Vec<ParamBound, A>,
+        out: &mut Vec<ParamBound, Alloc<'_>>,
         misses: Option<&mut OwnVec<(PathError, Range), Mem>>,
     ) -> Result<(), Why> {
         self.param_bounds_out(tys, env, v, base, out, misses)
