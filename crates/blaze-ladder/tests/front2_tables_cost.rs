@@ -709,7 +709,7 @@ fn cost_of_one_body() {
     //     body; then THE PLANTED BUG (a hit without its read) must be caught by the audit.
     let shared_pass = |opts: blaze_solve::share::ShareOpts, reversed: bool| -> (Vec<String>, usize, Vec<(String, usize)>) {
         use blaze_ladder::front2::tables::goals::{GoalTable, GoalTableOpts, MOST_GOALS};
-        let table: &'static GoalTable = Box::leak(Box::new(GoalTable::new(GoalTableOpts { share: opts, most: MOST_GOALS })));
+        let table: &'static GoalTable<blaze_own::SharedAlloc<'static>> = Box::leak(Box::new(GoalTable::new_in(GoalTableOpts { share: opts, most: MOST_GOALS }, blaze_own::testing::heap().shared())));
         let mut order: Vec<&(ItemKey, Vec<u8>, String)> = kept_outs.iter().collect();
         if reversed {
             order.reverse();
