@@ -449,7 +449,7 @@ mod heap {
     /// The invariant: an element is written before it is read. The builder reads element `i`
     /// only below its `len`, and writes each one when it pushes it (`Builder::push`) or copies
     /// it while growing, so no uninitialized element is read.
-    const fn alloc<T>(len: usize) -> Raw {
+    const fn block<T>(len: usize) -> Raw {
         let Some(bytes) = len.checked_mul(size_of::<T>()) else {
             panic!("const_ast::Builder: allocation size overflow");
         };
@@ -461,14 +461,14 @@ mod heap {
     }
 
     pub(crate) const fn u16s(len: usize) -> &'static mut [u16] {
-        let raw = alloc::<u16>(len);
+        let raw = block::<u16>(len);
         // SAFETY: `raw` is a fresh block of `len` `u16`s, aligned for `u16`, that nothing else
-        // points to; `alloc`'s invariant is why its uninitialized elements are never read.
+        // points to; `block`'s invariant is why its uninitialized elements are never read.
         unsafe { core::mem::transmute::<Raw, &'static mut [u16]>(raw) }
     }
 
     pub(crate) const fn u32s(len: usize) -> &'static mut [u32] {
-        let raw = alloc::<u32>(len);
+        let raw = block::<u32>(len);
         // SAFETY: as `u16s`, for `u32`.
         unsafe { core::mem::transmute::<Raw, &'static mut [u32]>(raw) }
     }
@@ -476,7 +476,7 @@ mod heap {
     /// `len` texts, of any lifetime: the builder's arrays are `&'a mut [&'a str]`, which a
     /// `&'static mut [&'static str]` is not (`&mut` is invariant in what it points to).
     pub(crate) const fn strs<'t>(len: usize) -> &'t mut [&'t str] {
-        let raw = alloc::<&'t str>(len);
+        let raw = block::<&'t str>(len);
         // SAFETY: as `u16s`, for `&str`; an element is a text the builder was given, written
         // before it is read. The block lives for the whole evaluation, so for any `'t`.
         unsafe { core::mem::transmute::<Raw, &'t mut [&'t str]>(raw) }
@@ -493,7 +493,7 @@ mod heap {
             };
             i += 1;
         }
-        let raw = alloc::<u8>(total);
+        let raw = block::<u8>(total);
         let (ptr, len) = (raw.ptr, raw.len);
         // SAFETY: as `u16s`, for `u8`; every byte is written below before the text is made.
         let bytes = unsafe { core::mem::transmute::<Raw, &'static mut [u8]>(raw) };
@@ -520,7 +520,7 @@ mod heap {
     pub(crate) const fn decimal(n: u128) -> &'static str {
         let (buf, start) = super::decimal_bytes(n);
         let len = buf.len() - start;
-        let raw = alloc::<u8>(len);
+        let raw = block::<u8>(len);
         let ptr = raw.ptr;
         // SAFETY: as `u16s`, for `u8`; every byte is written below before the text is made.
         let out = unsafe { core::mem::transmute::<Raw, &'static mut [u8]>(raw) };
