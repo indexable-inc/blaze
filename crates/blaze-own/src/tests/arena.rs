@@ -35,7 +35,7 @@ use blaze_sim::{Broke, Tape};
 
 use super::{Counting, Token, bounds, cases, panics, same, tokens};
 use crate::{
-    Alloc, AllocFailure, Arena, Erased, FrameDeque, FrameString, FrameVec, Inline,
+    Alloc, AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameString, FrameVec, Inline,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
 };
@@ -413,6 +413,56 @@ fn frame_vec_stays_whole_when_user_code_panics() -> Result<(), Broke> {
     })
 }
 
+/// A `FrameBox` drops what it owns, once, and frees nothing: one value, a slice of clones, a
+/// collected slice, a vector's elements, a value moved out (not dropped by the box), and a
+/// value behind `dyn` (the vtable's drop); `put`'s owning twin. The sizes are const asserts in
+/// frame_box.rs.
+#[test]
+fn a_frame_box_drops_what_it_owns_once() -> Result<(), Broke> {
+    tokens::fresh();
+    in_arena(|arena| {
+        let one = FrameBox::new_in(&arena, Token::new(7));
+        tokens::check(1)?;
+        same("a box's value", [one.value].into_iter(), [7].into_iter())?;
+        drop(one);
+        tokens::check(0)?;
+
+        let items: StdVec<Token> = (0..4).map(Token::new).collect();
+        let mut cloned = FrameBox::from_slice_clone_in(&arena, &items);
+        cloned[1] = Token::new(40);
+        tokens::check(8)?;
+        drop(items);
+        same("a box of clones", cloned.iter().map(|t| t.value), [0, 40, 2, 3].into_iter())?;
+        drop(cloned);
+        tokens::check(0)?;
+
+        let collected = FrameBox::from_iter_in(&arena, (0..3).map(Token::new));
+        let none = FrameBox::from_iter_in(&arena, core::iter::empty::<Token>());
+        same("a collected box", collected.iter().map(|t| t.value), 0..3)?;
+        same("an empty box", [none.len()].into_iter(), [0].into_iter())?;
+        drop((collected, none));
+        tokens::check(0)?;
+
+        let boxed = ten(&arena).into_boxed_slice();
+        tokens::check(10)?;
+        same("a vector's box", boxed.iter().map(|t| t.value), 0..10)?;
+        drop(boxed);
+        tokens::check(0)?;
+
+        let out = FrameBox::into_inner(FrameBox::new_in(&arena, Token::new(3)));
+        tokens::check(1)?;
+        drop(out);
+        tokens::check(0)?;
+
+        let shown: FrameBox<'_, dyn core::fmt::Debug> = FrameBox::new_in(&arena, Token::new(5));
+        let array: FrameBox<'_, [Token]> = FrameBox::new_in(&arena, [Token::new(1), Token::new(2)]);
+        tokens::check(3)?;
+        same("an unsized array box", [array.len()].into_iter(), [2].into_iter())?;
+        drop((shown, array));
+        tokens::check(0)
+    })
+}
+
 /// An iterator whose `len()` is `said` and which gives `gives` tokens.
 struct Liar {
     said: usize,
@@ -491,18 +541,19 @@ fn frame_vec_additions_stay_whole_when_user_code_panics() -> Result<(), Broke> {
         panics(|| drop(it))?;
         tokens::check(0)?;
 
-        // A clone that panics in `put_slice_clone`: the clones before it dropped.
+        // A clone that panics in `FrameBox::from_slice_clone_in` (the one path of
+        // `put_slice_clone`): the clones before it dropped.
         let items: StdVec<Token> = (0..5).map(Token::new).collect();
         tokens::panic_on_clone(3);
-        panics(|| drop(arena.put_slice_clone(&items)))?;
+        panics(|| drop(FrameBox::from_slice_clone_in(&arena, &items)))?;
         tokens::check(5)?;
         drop(items);
 
-        // An iterator that lies about its length to `put_iter`, short or long: a panic, and
-        // every item it gave dropped.
-        panics(|| drop(arena.put_iter(Liar { said: 5, gives: 3, given: 0 })))?;
+        // An iterator that lies about its length to `FrameBox::from_iter_in` (the one path of
+        // `put_iter`), short or long: a panic, and every item it gave dropped.
+        panics(|| drop(FrameBox::from_iter_in(&arena, Liar { said: 5, gives: 3, given: 0 })))?;
         tokens::check(0)?;
-        panics(|| drop(arena.put_iter(Liar { said: 2, gives: 3, given: 0 })))?;
+        panics(|| drop(FrameBox::from_iter_in(&arena, Liar { said: 2, gives: 3, given: 0 })))?;
         tokens::check(0)
     })
 }

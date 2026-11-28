@@ -1631,19 +1631,18 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     }
 
     /// The elements as a slice that lives as long as the arena borrow: the vector is
-    /// consumed, its block left to the arena (which frees it in bulk). For `T: Copy` only, so
-    /// no element has a drop to lose; a type whose drop matters stays in a `FrameVec`.
+    /// consumed, its block left to the arena (which frees it in bulk). A `T` that needs drop is
+    /// refused at compile time, so no element has a drop to lose; such a vector becomes a
+    /// [`FrameBox`](crate::FrameBox) (`into_boxed_slice`), whose drop drops the elements.
     #[inline]
-    pub fn into_slice(self) -> &'id mut [T]
-    where
-        T: Copy,
-    {
+    pub fn into_slice(self) -> &'id mut [T] {
+        const { assert!(!core::mem::needs_drop::<T>(), "FrameVec::into_slice: elements that need drop go in into_boxed_slice") };
         let this = ManuallyDrop::new(self);
         // SAFETY: slots `0..len` hold initialized values; the block is the arena's, live for
         // `'id` (`Arena`'s points 1 to 4: the vector grew only through an `Arena<'id>`, and no
-        // arena container frees), and the one owner is consumed here without its drop, which
-        // `T: Copy` does not need. An empty vector's pointer is dangling and aligned, a valid
-        // empty slice.
+        // arena container frees), and the one owner is consumed here without its drop, which a
+        // `T` that needs no drop does not need. An empty vector's pointer is dangling and
+        // aligned, a valid empty slice.
         unsafe { slice::from_raw_parts_mut(this.raw.ptr_non_null().as_ptr(), this.raw.len()) }
     }
 

@@ -32,7 +32,7 @@
 //! | [`Inline`] | an allocator over a buffer inside itself (`&Inline<BYTES>`), so any of these lives on the stack; refuses when full, never falls back |
 //! | [`Brand`], [`BrandedAlloc`], [`BrandedBump`], [`DropWith`] | invariant lifetime brands (`with_brand`) and contextual teardown for unmanaged linear types (`docs/v2/plan/design/drop-with.md`) |
 //! | [`FrameVec`], [`UnmanagedVec`], [`LenIdx`] | branded unmanaged vectors (`16 B` default `u32`, `12 B` `Small*` `u16` packing `(u32, Small*)` into `16 B`, `24 B` `Large*` `usize`; `Option` niche preserved) |
-//! | [`Arena`], [`FrameString`], [`FrameSink`], [`FrameDeque`] | arena-lived data that does not carry its allocator: the arena borrow as a one-word value whose lifetime is the brand (`put`, `put_slice`, `put_str`), a `16 B` string (`sink(&arena)` is its `Put`), a `24 B` ring; `blaze_hash::FrameMap`/`FrameSet` the maps (`UNMANAGED-RULES`) |
+//! | [`Arena`], [`FrameString`], [`FrameSink`], [`FrameDeque`], [`FrameBox`] | arena-lived data that does not carry its allocator: the arena borrow as a one-word value whose lifetime is the brand (`put`, `put_slice`, `put_str`, for values that need no drop), a `16 B` string (`sink(&arena)` is its `Put`), a `24 B` ring, an owning box whose drop runs the value's destructor and frees nothing (`8 B`, `16 B` for `[T]` and `dyn`); `blaze_hash::FrameMap`/`FrameSet` the maps (`UNMANAGED-RULES`) |
 //! | [`ArenaBase`], [`Ref32`], [`ArenaVec`] | compressed 32-bit offset tier over a base-anchored 32 GiB slab (`4 B` `Ref32` & `Option<Ref32>`, `8 B` `ArenaVec<T, u16>` in one register) |
 //! | [`OsStr`], [`HostPath`], [`RootedPath`], [`EnvView`] | text and paths as the host spells them (any bytes), unsized and borrowed; a rooted path is a checked proof; an environment handed down as pairs ([`os_str`]) |
 //! | [`Alloc`], [`Erased`], [`AVec`] and friends | the allocator as a value of one type, one word: what a function takes (`alloc: Alloc<'_>`) instead of a type parameter; [`Erased`] makes any allocator hand one out ([`alloc_ref`]) |
@@ -152,6 +152,7 @@ mod error;
 pub mod fixed;
 // A lookup's answer across a crate: Known, Absent or Unknown (D193 point 5).
 pub mod found;
+pub mod frame_box;
 pub mod frame_deque;
 pub mod frame_string;
 pub mod frame_vec;
@@ -212,6 +213,7 @@ pub use arena_ptr::{ArenaBase, ArenaVec, Ref32};
 pub use bit_col::{BitCol, OnesIter, SmallTagCol};
 pub use boxed::{Box, CallOnce};
 pub use brand::{Arena, Brand, BrandedAlloc, BrandedBump, DropWith, with_brand};
+pub use frame_box::FrameBox;
 pub use frame_deque::FrameDeque;
 pub use frame_string::{FrameSink, FrameString};
 pub use btree::{BTreeMap, BTreeSet};

@@ -354,8 +354,9 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
         self.alloc.alloc()
     }
 
-    /// `value` moved into the arena, for `'a`: the arena's `Box`. Its destructor never runs
-    /// (the arena frees in bulk): give it only values whose drop does nothing that matters.
+    /// `value` moved into the arena, for `'a`. Its destructor would never run (the arena frees
+    /// in bulk), so a `T` that needs drop is refused at compile time: such a value goes in a
+    /// [`FrameBox`](crate::FrameBox), whose drop runs it.
     #[inline]
     #[track_caller]
     pub fn put<T>(self, value: T) -> &'a mut T {
@@ -368,6 +369,14 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     /// [`Arena::put`], the value given back with why when the arena refuses.
     #[inline]
     pub fn try_put<T>(self, value: T) -> Result<&'a mut T, Refused<T>> {
+        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put: a value that needs drop goes in a FrameBox") };
+        self.try_place(value)
+    }
+
+    /// `value` moved into the arena, for `'a`, any `T`: the one placing path of [`Arena::put`]
+    /// and [`FrameBox`](crate::FrameBox), whichever owns the drop.
+    #[inline]
+    pub(crate) fn try_place<T>(self, value: T) -> Result<&'a mut T, Refused<T>> {
         let layout = Layout::new::<T>();
         if layout.size() == 0 {
             // SAFETY: a zero-sized `T` is read and written at any aligned non-null address,
@@ -404,8 +413,9 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
         }
     }
 
-    /// Clones of `items` in the arena, for `'a`. Their destructors never run (as
-    /// [`Arena::put`]'s); a clone that panics drops the clones made before it.
+    /// Clones of `items` in the arena, for `'a`. A `T` that needs drop is refused at compile
+    /// time (as [`Arena::put`]'s; `FrameBox::from_slice_clone_in` is its owning form); a clone
+    /// that panics drops the clones made before it.
     #[inline]
     #[track_caller]
     pub fn put_slice_clone<T: Clone>(self, items: &[T]) -> &'a mut [T] {
@@ -417,14 +427,22 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
 
     /// [`Arena::put_slice_clone`], with a refusal returned (no clone made).
     pub fn try_put_slice_clone<T: Clone>(self, items: &[T]) -> Result<&'a mut [T], AllocFailure> {
+        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put_slice_clone: values that need drop go in a FrameBox") };
+        self.try_place_slice_clone(items)
+    }
+
+    /// Clones of `items` in the arena, any `T`: the one path of [`Arena::put_slice_clone`] and
+    /// `FrameBox::from_slice_clone_in`.
+    pub(crate) fn try_place_slice_clone<T: Clone>(self, items: &[T]) -> Result<&'a mut [T], AllocFailure> {
         let dst = self.try_block::<T>(items.len())?;
         // SAFETY: the block is fresh (or zero bytes), sized and aligned for `items.len()` `T`s,
         // live for `'a` (`Arena`'s point 2), and handed out here only.
         Ok(unsafe { fill(dst, items.len(), |at| items[at].clone()) })
     }
 
-    /// The items of a known-length iterator in the arena, for `'a`, in order. Their destructors
-    /// never run (as [`Arena::put`]'s); an iterator that panics drops the items placed before.
+    /// The items of a known-length iterator in the arena, for `'a`, in order. A `T` that needs
+    /// drop is refused at compile time (as [`Arena::put`]'s; `FrameBox::from_iter_in` is its
+    /// owning form); an iterator that panics drops the items placed before.
     ///
     /// # Panics
     ///
@@ -449,6 +467,21 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     /// When the iterator gives fewer or more items than its `len()` said.
     #[track_caller]
     pub fn try_put_iter<T, It>(self, items: It) -> Result<&'a mut [T], AllocFailure>
+    where
+        It: IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    {
+        const { assert!(!core::mem::needs_drop::<T>(), "Arena::put_iter: values that need drop go in a FrameBox") };
+        self.try_place_iter(items)
+    }
+
+    /// The items of a known-length iterator in the arena, any `T`: the one path of
+    /// [`Arena::put_iter`] and `FrameBox::from_iter_in`.
+    ///
+    /// # Panics
+    ///
+    /// When the iterator gives fewer or more items than its `len()` said.
+    #[track_caller]
+    pub(crate) fn try_place_iter<T, It>(self, items: It) -> Result<&'a mut [T], AllocFailure>
     where
         It: IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     {
