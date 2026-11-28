@@ -341,6 +341,65 @@ fn a_static_mut_in_a_fn_body_is_written_then_read() {
     );
 }
 
+/// dedup-1127 (blaze-own's four drop-count tests, `thin_arc::tests::zst_drop_count` and the
+/// rest, each "left: 0"): a `static` declared in a fn body is ONE static to every body in its
+/// block's scope (the Reference, "Item declarations": "otherwise identical in meaning to
+/// declaring the item outside the statement block"). Each failing test declares the counter
+/// static in the test fn, bumps it from a `Drop` impl declared beside it, and reads it in the
+/// test fn; the module-level counter of `tests.rs` (`UNIT_DROPS`) and a counter handed in
+/// through an `Arc` (`thin_vec::tests::drop_counts_and_panic_safety`) both pass. Here a nested
+/// fn item writes the static and the outer fn reads it: a key of the static made relative to
+/// the body that names it gives the nested fn a static of its own and the run status 0.
+#[test]
+fn a_static_in_a_fn_body_written_by_a_nested_fn_is_the_one_read() {
+    runs_to_three(
+        "written by a nested fn",
+        "fn outer() -> i32 {
+    static mut N: i32 = 0;
+    fn set() {
+        unsafe {
+            let p = &raw mut N;
+            *p = 3;
+        }
+    }
+    set();
+    unsafe {
+        let p = &raw mut N;
+        *p
+    }
+}",
+        "outer()",
+    );
+}
+
+/// The same written by a method of an impl declared in the same body (the drop-count tests'
+/// shape: `struct ZstDrop; impl Drop for ZstDrop { fn drop(&mut self) { ZST_DROPS... } }`),
+/// called on a unit struct of that body.
+#[test]
+fn a_static_in_a_fn_body_written_by_a_nested_impls_method_is_the_one_read() {
+    runs_to_three(
+        "written by a nested impl's method",
+        "fn outer() -> i32 {
+    static mut N: i32 = 0;
+    struct Setter;
+    impl Setter {
+        fn set(self) {
+            unsafe {
+                let p = &raw mut N;
+                *p = 3;
+            }
+        }
+    }
+    Setter.set();
+    unsafe {
+        let p = &raw mut N;
+        *p
+    }
+}",
+        "outer()",
+    );
+}
+
 /// A static declared in a closure's body, the closure called.
 #[test]
 fn a_static_in_a_closure_body_is_read() {
