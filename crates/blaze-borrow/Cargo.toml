@@ -5,7 +5,9 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+# The blaze edition: `std` names bstd. The crate is `#![no_std]` (core and blaze-own only), so
+# bstd is named only by the manifest line below until blaze ships it (std.md, row S5d).
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -13,16 +15,18 @@ repository.workspace = true
 [lib]
 doctest = false
 
-# core and alloc only beside the two crates it joins; the allocator is a value the caller passes.
+# core and blaze-own only beside the crates it joins; the allocator is a value the caller passes.
 [dependencies]
+blaze-std.workspace = true
 blaze-flow.workspace = true
 blaze-typeck.workspace = true
 blaze-own.workspace = true
 blaze-query.workspace = true
 
 [dev-dependencies]
-# `testing::heap()`: the tests' root allocator (D102).
-blaze-own = { workspace = true, features = ["std", "testing"] }
+# `testing::heap()`: the tests' root allocator (D102); the tables' lists and sets are blaze-own's
+# in it.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
