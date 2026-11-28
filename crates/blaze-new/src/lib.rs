@@ -15,10 +15,10 @@
 
 #![feature(allocator_api)]
 
+use core::fmt;
 use std::alloc::Global;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -716,7 +716,7 @@ impl IgnoreList {
         let mut existing_items = Vec::new();
         for (i, line) in existing.split(|it| *it == b'\n').enumerate() {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            match std::str::from_utf8(line) {
+            match core::str::from_utf8(line) {
                 Ok(s) => existing_items.push(s.to_owned()),
                 Err(_) => return Err(NewError::IgnoreNotUtf8 { line: i }),
             }
@@ -959,7 +959,7 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
     let edition = opts.edition.unwrap_or(default_edition(opts.bstd.is_some()));
     // A blaze edition's, when the package is of one; a value that is no edition's is the
     // command line's to refuse, and is written as asked, as cargo writes it.
-    let blaze = edition::BlazeEdition::from_manifest(edition).ok().flatten();
+    let blaze = edition::BlazeEdition::of_manifest(edition).ok().flatten();
     if blaze.is_some() && !BSTD_SHIPS && opts.bstd.is_none() {
         return Err(NewError::NeedsBstd { edition: edition.to_owned() });
     }
