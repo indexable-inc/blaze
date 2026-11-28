@@ -1497,6 +1497,39 @@ fn key_of(tests: &TestRows<'_>, row: u32) -> Result<LibKey, OneError> {
     found.map(|row| row.key).ok_or(OneError::NoRow { row })
 }
 
+/// The last segment `blaze_sim::kind_test!` gives a process test's path (blaze-sim kind.rs
+/// `Kind::Process.leaf()`, the one home; `the_process_leaf_is_blaze_sims` pins this copy to it,
+/// since blaze-sim is a dev-dependency of this crate only).
+#[cfg(any(target_os = "macos", test))]
+const PROCESS_LEAF: &str = "kind_process";
+
+/// Whether row `row` is a process test (blaze-sim kind.rs `Kind::Process`: "a real child
+/// process, a real disk"), which starts and confines its own children. On macOS it runs
+/// outside the runner's seatbelt, since a process under a seatbelt cannot apply another
+/// (`sandbox-exec: sandbox_apply: Operation not permitted`, exit 71), and its pass is not kept
+/// (`NotKept::Unsandboxed`, test.md "Not kept, refused, own": "Not sandboxed"). Decided from
+/// the declared kind before the start, never after a refusal (rule 3). Linux: Landlock and
+/// namespaces nest, so a process test there stays under the runner's sandbox.
+#[cfg(target_os = "macos")]
+fn confines_itself(tests: &TestRows<'_>, row: u32) -> Result<bool, OneError> {
+    let found = tests.row(row as usize).map_err(OneError::Record)?;
+    let found = found.ok_or(OneError::NoRow { row })?;
+    Ok(found.path.rsplit("::").next() == Some(PROCESS_LEAF))
+}
+
+#[cfg(test)]
+mod process_kind_tests {
+    use super::PROCESS_LEAF;
+
+    /// The copy is the kind's own leaf; a renamed kind fails here, not as tests that refuse
+    /// their own sandbox under the runner's.
+    #[test]
+    fn the_process_leaf_is_blaze_sims() {
+        assert_eq!(PROCESS_LEAF, blaze_sim::Kind::Process.leaf());
+        assert_eq!(blaze_sim::Kind::of_test("procs::hermetic::process_tests::seatbelt_x::kind_process"), Some(blaze_sim::Kind::Process));
+    }
+}
+
 #[cfg(test)]
 mod pool_tests {
     use super::*;
@@ -3787,6 +3820,15 @@ impl<'c> Launched<'c, '_, '_> {
         } else {
             Ok(())
         };
+        // A process test that confines its own child (macOS forbids a second seatbelt inside
+        // one: `sandbox_apply` is refused EPERM) runs outside the runner's, decided here from
+        // its declared kind before it starts; its pass is never kept ([`confines_itself`]).
+        #[cfg(target_os = "macos")]
+        let own_sandbox = confines_itself(&self.tests, row)?;
+        #[cfg(target_os = "macos")]
+        if own_sandbox {
+            keep = Err(NotKept::Unsandboxed);
+        }
         let mut entered_fns: AVec<'_, crate::test_cache::EnteredFn<'_>> = Vec::new_in(self.cache_alloc);
         // If this test is already impure at launch (eager native C image or custom harness), batch
         // pre-publish the suite's warm functions into `ahead` before spawning.
@@ -3893,7 +3935,11 @@ impl<'c> Launched<'c, '_, '_> {
         let _ = &bin_dir_text;
         // 4. Sandbox + spawn.
         #[cfg(target_os = "macos")]
-        let Started { child: mut run, pipes: given } = {
+        let Started { child: mut run, pipes: given } = if own_sandbox {
+            let spec = RunSpec { program: self.launcher, arg0: None, args: self.args, env: vars.as_slice(), dir: self.place.dir, streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST };
+            signals.begin(Doing::Starting);
+            self.spawner.start_served(cx, &spec).map_err(OneError::Start)?
+        } else {
             let profile = seatbelt_profile(
                 temp.as_str(),
                 self.store,
