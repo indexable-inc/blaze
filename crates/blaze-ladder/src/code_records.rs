@@ -1222,27 +1222,41 @@ pub struct RecordRun<'s> {
     pub seen: Option<&'s mut dyn LirSeen>,
     /// What the instance being built read beyond its key ([`reads::Recorded`]), cleared before
     /// each build and sealed into its entry.
-    pub reads: reads::ReadLog,
+    pub reads: reads::ReadLog<'static>,
     /// Entries found and then built again because a read-list row answered otherwise.
     pub stale: usize,
 }
 
 impl<'s> RecordRun<'s> {
     /// A walk over `store` for `builder`, refused when the builder names a tier whose emitter
-    /// does not make entries ([`Builder::emits`]).
+    /// does not make entries ([`Builder::emits`]). `alloc` holds its read log
+    /// ([`reads::ReadLog`]), kept across the walk's builds.
+    pub fn new_in(store: &'s mut dyn CodeStore, builder: Builder, alloc: Alloc<'static>) -> Result<RecordRun<'s>, NotEmitting> {
+        RecordRun::planted(store, builder, reads::ReadPlant::None, alloc)
+    }
+
+    /// [`RecordRun::new_in`] for the callers outside blaze-ladder not yet handing an allocator
+    /// (tools/switches.txt: blaze-cli src/code_store_tests.rs).
     pub fn new(store: &'s mut dyn CodeStore, builder: Builder) -> Result<RecordRun<'s>, NotEmitting> {
-        RecordRun::planted(store, builder, reads::ReadPlant::None)
+        RecordRun::new_in(store, builder, Alloc::global())
     }
 
-    /// [`RecordRun::new`] with `plant` in its recorder.
-    pub fn planted(store: &'s mut dyn CodeStore, builder: Builder, plant: reads::ReadPlant) -> Result<RecordRun<'s>, NotEmitting> {
-        Ok(RecordRun { store, builder: builder.emits()?, met: std::vec::Vec::new(), seen: None, reads: reads::ReadLog::new(plant), stale: 0 })
+    /// [`RecordRun::new_in`] with `plant` in its recorder.
+    pub fn planted(store: &'s mut dyn CodeStore, builder: Builder, plant: reads::ReadPlant, alloc: Alloc<'static>) -> Result<RecordRun<'s>, NotEmitting> {
+        Ok(RecordRun { store, builder: builder.emits()?, met: std::vec::Vec::new(), seen: None, reads: reads::ReadLog::new(plant, alloc), stale: 0 })
     }
 
-    /// A census walk: as [`RecordRun::new`], but each instance built is handed to `seen` and no
-    /// record is made for it (the thread-local getter and ender, made from no text, still are).
+    /// A census walk: as [`RecordRun::new_in`], but each instance built is handed to `seen` and
+    /// no record is made for it (the thread-local getter and ender, made from no text, still
+    /// are).
+    pub fn census_in(store: &'s mut dyn CodeStore, builder: Builder, seen: &'s mut dyn LirSeen, alloc: Alloc<'static>) -> Result<RecordRun<'s>, NotEmitting> {
+        Ok(RecordRun { store, builder: builder.emits()?, met: std::vec::Vec::new(), seen: Some(seen), reads: reads::ReadLog::new(reads::ReadPlant::None, alloc), stale: 0 })
+    }
+
+    /// [`RecordRun::census_in`] for the callers outside blaze-ladder not yet handing an
+    /// allocator (tools/switches.txt: blaze-rung-tiers tests/rung_tiers.rs).
     pub fn census(store: &'s mut dyn CodeStore, builder: Builder, seen: &'s mut dyn LirSeen) -> Result<RecordRun<'s>, NotEmitting> {
-        Ok(RecordRun { store, builder: builder.emits()?, met: std::vec::Vec::new(), seen: Some(seen), reads: reads::ReadLog::new(reads::ReadPlant::None), stale: 0 })
+        RecordRun::census_in(store, builder, seen, Alloc::global())
     }
 
     /// The special record `which` (run/special.rs: the shim, the getter, the ender): found in

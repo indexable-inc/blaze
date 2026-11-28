@@ -588,10 +588,10 @@ struct Work {
     /// so a build made again after a retry keeps only its own answers (a lazy front's default
     /// `repr` before a head was made is never kept), then sealed into the entry's read list
     /// (code_reads.rs).
-    reads: ReadLog,
+    reads: ReadLog<'static>,
     /// Phase 2's reusable per-round read log (cleared each round without freeing capacity, then
     /// absorbed into `reads` once Phase 2 finishes with no gaps).
-    ref_reads: ReadLog,
+    ref_reads: ReadLog<'static>,
     /// The read-list answers found holding this run, by question ([`verify_instance`]): a
     /// question many found entries ask is asked of the front end once.
     answers: Answers<'static>,
@@ -840,8 +840,8 @@ impl MakerState {
             times: MakeTimes::default(),
             last_make: None,
             last_make_reportable: false,
-            reads: ReadLog::new(ReadPlant::None),
-            ref_reads: ReadLog::new(ReadPlant::None),
+            reads: ReadLog::new(ReadPlant::None, alloc),
+            ref_reads: ReadLog::new(ReadPlant::None, alloc),
             answers: Answers::new_in(alloc),
             query_cache: core::cell::RefCell::new(QueryCache::new_in(alloc)),
             poly_cache: blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None }),
@@ -860,7 +860,7 @@ impl MakerState {
     /// The read-list tests' planted bug (code_reads.rs `ReadPlant`, rule 23): every build after
     /// this records with `plant`.
     pub fn plant_reads(&mut self, plant: ReadPlant) {
-        self.core.work.reads = ReadLog::new(plant);
+        self.core.work.reads = ReadLog::new(plant, self.core.work.alloc);
     }
 
     /// Times every later make on `clock`, and keeps a large or slow one's [`MakeSizes`] for
@@ -2177,7 +2177,7 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
 /// own methods, each logged in `log` as it is answered.
 struct Asking<'w, P> {
     front: CachedFront<'w, P>,
-    log: &'w ReadLog,
+    log: &'w ReadLog<'static>,
 }
 
 impl<'w, P: FrontEnd> Asking<'w, P> {
@@ -2187,13 +2187,13 @@ impl<'w, P: FrontEnd> Asking<'w, P> {
         langs: &'w BackLangs,
         bodies: &'w Bodies<'w>,
         cache: &'w core::cell::RefCell<QueryCache>,
-        log: &'w ReadLog,
+        log: &'w ReadLog<'static>,
     ) -> Asking<'w, P> {
         Asking { front: CachedFront { front: FrontAdts(program, i, &[], langs, bodies), cache }, log }
     }
 
     /// The build's facts, each answer logged.
-    fn world(&self) -> Recorded<'_> {
+    fn world(&self) -> Recorded<'_, 'static> {
         Recorded::new(&self.front, self.log)
     }
 
@@ -2855,7 +2855,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
                 // (preserving already-laid child shapes) so `lay_and_build_one` lays and builds
                 // only `of` itself into `work.stash`.
                 bodies.coroutines.states.forget(of.owner, of.ordinal, &args);
-                match lay_and_build_one(program, &[], &work.langs, bodies, &work.query_cache, &mut work.ground, &mut work.layouts, &mut work.stash, i, of, true, fn_alloc)? {
+                match lay_and_build_one(program, &[], &work.langs, bodies, &work.query_cache, &mut work.ground, &mut work.layouts, &mut work.stash, i, of, true, work.alloc, fn_alloc)? {
                     Lay::Done => {}
                     Lay::Unchecked(owner) => return Ok(Phase1::Check(owner)),
                     Lay::PullConstants(missing) => return Ok(Phase1::PullConstants(missing)),
@@ -3878,7 +3878,7 @@ fn poly_arg_info<'f, P: FrontEnd>(
     ty: PTy,
     need_level: crate::front2::poly_canon::CanonLevel,
     program: &P,
-    world: &Recorded<'_>,
+    world: &Recorded<'_, '_>,
     ground: &mut PortableTys<'static>,
     layouts: &mut Layouts<Alloc<'f>>,
     alloc: Alloc<'f>,
@@ -3990,7 +3990,7 @@ fn poly_arg_info<'f, P: FrontEnd>(
 fn canonicalize_callee<'f, P: FrontEnd>(
     program: &P,
     asking: &Asking<'_, P>,
-    world: &Recorded<'_>,
+    world: &Recorded<'_, '_>,
     ground: &mut PortableTys<'static>,
     layouts: &mut Layouts<Alloc<'f>>,
     poly_cache: &blaze_hash::Map<ItemKey, PolyCached, blaze_hash::FixedState, Alloc<'static>>,

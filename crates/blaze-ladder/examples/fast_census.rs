@@ -441,7 +441,7 @@ fn census(heap: &'static blaze_own::Heap) -> Result<i32, CensusError> {
     let mut store = MemoryStore::new_in(alloc);
     let mut collect = Collect { bodies: Vec::new_in(Global) };
     let (walked, reached) = {
-        let mut run = RecordRun::census(&mut store, builder, &mut collect).expect("the builder names the emitting tier");
+        let mut run = RecordRun::census_in(&mut store, builder, &mut collect, alloc).expect("the builder names the emitting tier");
         let walked: Result<(), RunError> = build_records_new(&files, "src/main.rs", new, &mut run, alloc);
         (walked, run.met.len())
     };

@@ -130,7 +130,7 @@ fn walk_reading(files: &[(String, String)], edition: &str, store: &mut dyn CodeS
     let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
     let shelf = edition.starts_with("blaze-").then(|| format!("{}/.blaze/v2/toolchain", std::env::var("HOME").expect("HOME")));
     let new = NewFront { package: "ladder", edition, shelf: shelf.as_deref(), overflow };
-    let mut run = RecordRun::planted(store, builder_of(tier, overflow, edition), plant).map_err(|e| e.to_string())?;
+    let mut run = RecordRun::planted(store, builder_of(tier, overflow, edition), plant, blaze_own::testing::heap().alloc()).map_err(|e| e.to_string())?;
     build_records_new(&views, "src/main.rs", new, &mut run, blaze_own::Alloc::global()).map_err(|e| e.to_string())?;
     let summary = run.summary();
     let stale = run.stale;
@@ -383,7 +383,7 @@ fn an_edit_moves_exactly_its_keys() {
 fn the_tier_moves_every_key() {
     let (fast, _) = walk_program(PROGRAM, &mut MemoryStore::new_in(Alloc::global()), TierName::Reference);
     let mut store = MemoryStore::new_in(Alloc::global());
-    assert!(RecordRun::new(&mut store, builder(TierName::Optimized, PROGRAM_OVERFLOW)).is_err(), "a walk keyed as Optimized was let make Reference code");
+    assert!(RecordRun::new_in(&mut store, builder(TierName::Optimized, PROGRAM_OVERFLOW), blaze_own::testing::heap().alloc()).is_err(), "a walk keyed as Optimized was let make Reference code");
     let moved = fast.iter().filter(|m| code_key(&m.parts, &builder(TierName::Optimized, PROGRAM_OVERFLOW)) != m.key).count();
     for m in &fast {
         assert_eq!(code_key(&m.parts, &builder(TierName::Reference, PROGRAM_OVERFLOW)), m.key, "`{}`: the walk's key is `code_key` of its parts", m.function);
@@ -440,7 +440,7 @@ fn a_census_walk_hands_over_every_instance_and_makes_no_record() {
     {
         let views: Vec<SourceFile<'_>> = files.iter().map(|(path, text)| SourceFile { path, text }).collect();
         let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: PROGRAM_OVERFLOW };
-        let mut run = RecordRun::census(&mut store, builder(TierName::Reference, PROGRAM_OVERFLOW), &mut seen).expect("the builder names the emitting tier");
+        let mut run = RecordRun::census_in(&mut store, builder(TierName::Reference, PROGRAM_OVERFLOW), &mut seen, blaze_own::testing::heap().alloc()).expect("the builder names the emitting tier");
         build_records_new(&views, "src/main.rs", new, &mut run, Alloc::global()).unwrap_or_else(|e| panic!("the census walk: {e}"));
     }
     let in_order = seen.0.iter().map(|s| s.0).eq(made.iter().map(|m| m.symbol));

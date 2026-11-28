@@ -697,7 +697,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
                 h.update(&s.trait_.0.to_le_bytes()).update(&below).update(&s.args.len.to_le_bytes());
                 let list = super_view.list(s.args).map_err(|e| err_super(s.trait_, format_args!("arguments: {e:?}")))?;
                 for &a in list {
-                    crate::code_records::reads::term(&mut h, a, super_view)
+                    crate::code_records::reads::term(&mut h, a, super_view, r.store.work_alloc())
                         .map_err(|e| err_super(s.trait_, format_args!("argument digest: {e:?}")))?;
                 }
             }

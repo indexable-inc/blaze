@@ -274,27 +274,33 @@ struct Asked {
 }
 
 /// Flat reusable backing buffers for [`ReadLog`]: cleared without freeing capacity between
-/// functions so steady-state logging makes zero `Global` heap allocations.
-struct LogBuf {
-    asked: Vec<Asked, Global>,
-    args: Vec<PTy, Global>,
+/// functions so steady-state logging makes no allocation; both in the log's allocator.
+struct LogBuf<'a> {
+    asked: Vec<Asked, Alloc<'a>>,
+    args: Vec<PTy, Alloc<'a>>,
 }
 
-/// The questions one build asked ([`Recorded`]), in the order asked.
-pub struct ReadLog {
-    buf: RefCell<LogBuf>,
+/// The questions one build asked ([`Recorded`]), in the order asked. `'a` is its allocator's:
+/// `'static` for a log kept across builds (the record walk's, the maker's, a coroutine's
+/// stashed parts), a verify's scratch for the log [`verify_today`] asks through.
+pub struct ReadLog<'a> {
+    buf: RefCell<LogBuf<'a>>,
     /// The first question whose answer could not be digested: the build's read list is then
     /// refused ([`ReadLog::seal`]), never made short.
     stopped: Cell<Option<ReadsError>>,
     plant: ReadPlant,
+    /// The log's allocator: its buffers', and the node stack of each answer it digests
+    /// ([`term`]).
+    alloc: Alloc<'a>,
 }
 
-impl ReadLog {
-    pub fn new(plant: ReadPlant) -> ReadLog {
+impl<'a> ReadLog<'a> {
+    pub fn new(plant: ReadPlant, alloc: Alloc<'a>) -> ReadLog<'a> {
         ReadLog {
-            buf: RefCell::new(LogBuf { asked: Vec::new_in(Global), args: Vec::new_in(Global) }),
+            buf: RefCell::new(LogBuf { asked: Vec::new_in(alloc), args: Vec::new_in(alloc) }),
             stopped: Cell::new(None),
             plant,
+            alloc,
         }
     }
 
@@ -398,7 +404,7 @@ impl ReadLog {
     /// its stop if it stopped: a coroutine's build is logged apart (run/lay_states.rs
     /// `build_laid`, once for its three functions), and each part's make takes its rows into
     /// its own read list.
-    pub fn absorb(&self, other: &ReadLog) {
+    pub fn absorb(&self, other: &ReadLog<'_>) {
         if let Some(error) = other.stopped.get() {
             self.stop(error);
         }
@@ -555,7 +561,7 @@ impl core::hash::Hasher for Fed<'_> {
 }
 
 /// `list`'s children pushed so the first is popped first; its length.
-fn kids(stack: &mut Vec<PTy, Global>, types: PTys<'_>, list: List) -> Result<u32, Stop> {
+fn kids(stack: &mut Vec<PTy, Alloc<'_>>, types: PTys<'_>, list: List) -> Result<u32, Stop> {
     let all = types.list(list).map_err(|_| Stop::Malformed)?;
     stack.extend(all.iter().rev().copied());
     Ok(all.len() as u32)
@@ -585,9 +591,9 @@ impl TermOut for PartWriter<'_> {
 /// its lists' lengths, then its children. No handle of the table is written, so one type in
 /// two tables (or two runs) digests the same; at most [`TERM_NODES`] nodes. Each node's tag
 /// fixes its scalars and its children's count, so the nodes of a type are one self-delimiting
-/// value.
-pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>) -> Result<(), Stop> {
-    let mut stack: Vec<PTy, Global> = Vec::new_in(Global);
+/// value. `scratch` holds the walk's node stack.
+pub(crate) fn term(out: &mut impl TermOut, t: PTy, types: PTys<'_>, scratch: Alloc<'_>) -> Result<(), Stop> {
+    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     stack.push(t);
     let mut seen = 0usize;
     while let Some(t) = stack.pop() {
@@ -864,7 +870,9 @@ fn answer_with(kind: ReadKind, fill: impl FnOnce(&mut PartWriter<'_>) -> Result<
     Ok(key.finish())
 }
 
-fn adt_answer(adt: Option<Adt<'_>>) -> Result<ContentId, Stop> {
+/// An `Adt` answer: none, or the ADT's shape, each field's type by its structure ([`term`],
+/// its node stack in `scratch`).
+fn adt_answer(adt: Option<Adt<'_>>, scratch: Alloc<'_>) -> Result<ContentId, Stop> {
     answer_with(ReadKind::Adt, |w| {
         let Some(adt) = adt else {
             w.part(&None::<()>);
@@ -878,7 +886,7 @@ fn adt_answer(adt: Option<Adt<'_>>) -> Result<ContentId, Stop> {
             })?;
             w.seq_with(adt.fields, |w, field| {
                 w.part(&NameOf(field.name));
-                term(w, field.ty, adt.types)
+                term(w, field.ty, adt.types, scratch)
             })?;
             Ok::<(), Stop>(())
         })?;
@@ -891,11 +899,11 @@ fn repr_answer(r: ReprAttrs) -> ContentId {
 }
 
 /// A type answer of `kind` (`Normalize`, `OpaqueHidden`): the type by its structure, or the
-/// refusal by its kind.
-fn ty_answer(kind: ReadKind, answer: &Result<PTy, BuildError>, ground: PTys<'_>) -> Result<ContentId, Stop> {
+/// refusal by its kind; the type's node stack in `scratch`.
+fn ty_answer(kind: ReadKind, answer: &Result<PTy, BuildError>, ground: PTys<'_>, scratch: Alloc<'_>) -> Result<ContentId, Stop> {
     answer_with(kind, |w| match answer {
         Ok(t) => {
-            w.have_with(|w| term(w, *t, ground))?;
+            w.have_with(|w| term(w, *t, ground, scratch))?;
             Ok(())
         }
         Err(why) => {
@@ -1030,22 +1038,22 @@ fn static_answer(answer: Option<StaticItem>) -> ContentId {
 }
 
 /// The world handed to the builder, recorded ([`ReadLog`]; the module doc says which methods
-/// are).
-pub struct Recorded<'w> {
+/// are). `'a` is the log's allocator's ([`ReadLog`]).
+pub struct Recorded<'w, 'a> {
     world: &'w dyn Adts,
-    log: &'w ReadLog,
+    log: &'w ReadLog<'a>,
 }
 
-impl<'w> Recorded<'w> {
-    pub fn new(world: &'w dyn Adts, log: &'w ReadLog) -> Recorded<'w> {
+impl<'w, 'a> Recorded<'w, 'a> {
+    pub fn new(world: &'w dyn Adts, log: &'w ReadLog<'a>) -> Recorded<'w, 'a> {
         Recorded { world, log }
     }
 }
 
-impl LayoutFacts for Recorded<'_> {
+impl LayoutFacts for Recorded<'_, '_> {
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         let answer = self.world.facts().adt(key);
-        self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer));
+        self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer, self.log.alloc));
         answer
     }
 
@@ -1077,7 +1085,7 @@ impl LayoutFacts for Recorded<'_> {
 
     fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
         let answer = self.world.facts().normalize(trait_, name, args, ground);
-        self.log.ask(ReadKind::Normalize, trait_, name.0, args, ty_answer(ReadKind::Normalize, &answer, ground.view()));
+        self.log.ask(ReadKind::Normalize, trait_, name.0, args, ty_answer(ReadKind::Normalize, &answer, ground.view(), self.log.alloc));
         answer
     }
 
@@ -1109,17 +1117,17 @@ impl LayoutFacts for Recorded<'_> {
     fn opaque_hidden(&self, opaque: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
         let answer = self.world.facts().opaque_hidden(opaque, args, ground);
         match self.world.opaque_of(opaque) {
-            Some((owner, index)) => self.log.ask(ReadKind::OpaqueHidden, owner, u64::from(index), args, ty_answer(ReadKind::OpaqueHidden, &answer, ground.view())),
+            Some((owner, index)) => self.log.ask(ReadKind::OpaqueHidden, owner, u64::from(index), args, ty_answer(ReadKind::OpaqueHidden, &answer, ground.view(), self.log.alloc)),
             None => self.log.ask(ReadKind::OpaqueHidden, opaque, 0, args, Err(Stop::Unmade(opaque))),
         }
         answer
     }
 }
 
-impl Adts for Recorded<'_> {
+impl Adts for Recorded<'_, '_> {
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         let answer = self.world.adt(key);
-        self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer));
+        self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer, self.log.alloc));
         answer
     }
 
@@ -1451,7 +1459,7 @@ pub fn verify_today(
     ground: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<Verified, ReadsError> {
-    let log = ReadLog::new(ReadPlant::None);
+    let log = ReadLog::new(ReadPlant::None, scratch);
     let recorded = Recorded::new(world, &log);
     let mut args: AVec<'_, PTy> = blaze_own::Vec::new_in(scratch);
     let mut out = Verified { verdict: Verdict::Holds, asked: 0, known: 0 };
@@ -1678,7 +1686,7 @@ mod tests {
         let ground = PortableTys::new_in(alloc);
         let called = Instance { item: ItemKey(5), args: List::EMPTY };
         let answer_of = |resolved: Result<(ItemKey, List), ResolveError>| {
-            let log = ReadLog::new(ReadPlant::None);
+            let log = ReadLog::new(ReadPlant::None, alloc);
             log.ask_resolve(called, resolved, ground.view(), alloc);
             log.only_answer(ReadKind::Resolve, called.item)
         };
@@ -1778,11 +1786,11 @@ mod tests {
         by_kind.push((ReadKind::DropImpl, drop));
 
         let mut ty = std::vec![
-            (label("normalize", "bool"), ty_answer(ReadKind::Normalize, &Ok(bool_ty), ground.view()).expect("bool digests")),
-            (label("normalize", "char"), ty_answer(ReadKind::Normalize, &Ok(char_ty), ground.view()).expect("char digests")),
+            (label("normalize", "bool"), ty_answer(ReadKind::Normalize, &Ok(bool_ty), ground.view(), alloc).expect("bool digests")),
+            (label("normalize", "char"), ty_answer(ReadKind::Normalize, &Ok(char_ty), ground.view(), alloc).expect("char digests")),
         ];
         for (i, (_, error)) in build_refusals().into_iter().enumerate() {
-            ty.push((label("normalize refused", i), ty_answer(ReadKind::Normalize, &Err(error), ground.view()).expect("a refusal digests")));
+            ty.push((label("normalize refused", i), ty_answer(ReadKind::Normalize, &Err(error), ground.view(), alloc).expect("a refusal digests")));
         }
         by_kind.push((ReadKind::Normalize, ty));
 
@@ -1822,10 +1830,10 @@ mod tests {
 
         let empty = Adt { kind: blaze_typeck::AdtKind::Struct, generics: 0, variants: &[], fields: &[], types: PTys::EMPTY };
         let adt = std::vec![
-            (label("adt", "none"), adt_answer(None).expect("none digests")),
-            (label("adt", "struct"), adt_answer(Some(empty)).expect("an adt digests")),
-            (label("adt", "enum"), adt_answer(Some(Adt { kind: blaze_typeck::AdtKind::Enum, ..empty })).expect("an adt digests")),
-            (label("adt", "generic"), adt_answer(Some(Adt { generics: 1, ..empty })).expect("an adt digests")),
+            (label("adt", "none"), adt_answer(None, alloc).expect("none digests")),
+            (label("adt", "struct"), adt_answer(Some(empty), alloc).expect("an adt digests")),
+            (label("adt", "enum"), adt_answer(Some(Adt { kind: blaze_typeck::AdtKind::Enum, ..empty }), alloc).expect("an adt digests")),
+            (label("adt", "generic"), adt_answer(Some(Adt { generics: 1, ..empty }), alloc).expect("an adt digests")),
         ];
         by_kind.push((ReadKind::Adt, adt));
 

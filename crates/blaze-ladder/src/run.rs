@@ -495,7 +495,7 @@ struct BuiltParts {
     laid: ContentId,
     /// What its build asked (run/lay_states.rs `build_laid`), one log for the three parts:
     /// each part's make takes these rows into its read list (run/make_one.rs `build_one`).
-    reads: crate::code_records::reads::ReadLog,
+    reads: crate::code_records::reads::ReadLog<'static>,
 }
 
 /// The most owner fns one instance's coroutine lay may have checked on demand (make_one.rs's
@@ -2876,7 +2876,7 @@ fn build_from<P: FrontEnd>(
                     // into its state (run/lay_states.rs).
                     let mut rounds = 0usize;
                     let laid_res: Result<Option<ItemKey>, RunError> = loop {
-                        let laid = lay_states::lay_and_build(&*program_mut, &consts, &langs, &checked_bodies, &query_cache, &mut ground, &mut layouts, &mut coroutine_stash, i, &[of], false, alloc);
+                        let laid = lay_states::lay_and_build(&*program_mut, &consts, &langs, &checked_bodies, &query_cache, &mut ground, &mut layouts, &mut coroutine_stash, i, &[of], false, alloc, alloc);
                         match laid {
                             Ok(lay_states::Lay::Done) => break Ok(None),
                             Ok(lay_states::Lay::Unchecked(owner)) => break Ok(Some(owner)),
@@ -2933,7 +2933,7 @@ fn build_from<P: FrontEnd>(
             if !roots.is_empty() {
                 let mut rounds = 0usize;
                 let laid_res: Result<Option<ItemKey>, RunError> = loop {
-                    let laid = lay_states::lay_and_build(&*program_mut, &consts, &langs, &checked_bodies, &query_cache, &mut ground, &mut layouts, &mut coroutine_stash, i, &roots, false, alloc);
+                    let laid = lay_states::lay_and_build(&*program_mut, &consts, &langs, &checked_bodies, &query_cache, &mut ground, &mut layouts, &mut coroutine_stash, i, &roots, false, alloc, alloc);
                     match laid {
                         Ok(lay_states::Lay::Done) => break Ok(None),
                         Ok(lay_states::Lay::Unchecked(owner)) => break Ok(Some(owner)),
