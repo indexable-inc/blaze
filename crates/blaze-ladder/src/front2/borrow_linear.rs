@@ -465,7 +465,10 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
         }
         (LinearKind::InClosure, _) => "a linear or must-handle value is named in a closure body: closure bodies are not checked for linearity yet, so this is refused",
         (LinearKind::InCoroutine, _) => {
-            "an `async` body holds a linear or must-handle value: the future may be dropped at any `.await`, where no code of the body runs to consume it (linear.md rule 5)"
+            "a linear value is live at this `.await`: the future may be dropped here, where no code of the body runs to consume it (linear.md rule 5); consume it before the `.await`"
+        }
+        (LinearKind::InAsyncBlock, _) => {
+            "a linear or must-handle value is named in an `async` block nested in the body: those blocks are not checked for linearity yet, so this is refused"
         }
         (LinearKind::FromConst, _) => "a linear or must-handle value is read from a `const` or `static`: each read is a new value no code consumes",
     }

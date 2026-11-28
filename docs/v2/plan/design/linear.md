@@ -162,9 +162,10 @@ read list. The fixture `crates/blaze-real/extensions/a_linear.rs` expects a refu
    is linear cannot go through `?` (`E` is not marked in `FromResidual`: `From::from` is not).
    The rule for moving a method into a marked impl: its body, checked with the parameter
    linear, reports nothing.
-5. **Async.** A coroutine body (an `async fn` or `async` block) that holds a linear value in any
-   local is refused. The future can be dropped at any `.await`, and no code of the body runs to
-   consume it.
+5. **Async.** A linear value live at an `.await` of a coroutine body (an `async fn` or `async`
+   block) is refused. The future can be dropped at any `.await`, and no code of the body runs to
+   consume it. The cancel edge (the future dropped there) is not the body's drop of a
+   must-handle error: it is followed holding nothing, as an unwind is.
 
 6. **An error exit abandons.** In a body that returns a `Result` or an `Option`, the exit
    that returns the failure abandons the live values that have an abandonment path: they are
@@ -277,13 +278,16 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   parts): scope end, temporaries, overwrite (`Overwritten`), partial-move remains, `?` and every
   other early exit are drop points (rule 1); a move consumes (rule 2); `mem::forget`,
   `mem::drop`, `ManuallyDrop::new`, `Box::leak` and reads of a `const`/`static` are refused
-  (rule 3); writes behind a reference to a holding place are refused; `async` bodies holding
-  one are refused (rule 5); `#[blaze::consumes]` on the owner leaves its parameters untracked;
+  (rule 3); writes behind a reference to a holding place are refused; an `async fn`'s root block
+  is lowered as the borrow check lowers it and checked like any body, a linear value live at a
+  `Suspend` refused and the cancel edge followed holding nothing (rule 5; 2026-11-28); a switch
+  edge narrows by its whole pattern (nested variants, or-patterns, tuples, `x @ P`; a failed
+  unguarded arm rules its variant out at the element row of a tuple too); `#[blaze::consumes]` on the owner leaves its parameters untracked;
   `#[blaze::holds]` types hold every argument.
 - **Not built, stricter.** Rule 6 abandonment: `?` with a live value is an error (bstd `Task`,
   `ReadWrite`, and every guarded type alike). Rule 7: a linear type's own non-consuming methods
-  that move out of `self` are checked like any body. Closure bodies naming a marked value are
-  refused by kind. A bound past its limit refuses the body by name.
+  that move out of `self` are checked like any body. Closure bodies and `async` blocks nested in a body
+  naming a marked value are refused by kind. A bound past its limit refuses the body by name.
 - **Not built, lenient (the one hole).** Rule 4: a marked value moved into any call is taken as
   consumed, a generic callee included (`Vec::push`, `keep<T>`): blaze-lower drops attributes on
   generic parameters, so `#[blaze::linear] T` cannot be read. Associated-type fields hold

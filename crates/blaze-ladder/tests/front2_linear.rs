@@ -19,6 +19,12 @@
 //! - must-handle: `let_discard` (`let _ = f();`, refused), `ok_discard` (`f().ok();`, refused),
 //!   `match_variants` (every `Err` handled by variant or passed up, accepted), `question`
 //!   (`f()?`, accepted).
+//! - patterns (each accepted case / its control with one subpattern made `_`):
+//!   `nested_variants` / `nested_wild` (`Err(Outer::Inner(E::NotFound))`), `or_variants`,
+//!   `or_binding` / `or_binding_wild` (an or-pattern that binds), `tuple_variants` /
+//!   `tuple_wild` (a tuple of results), `let_else_nested` / `let_else_wild`.
+//! - async: `async_handled` / `async_dropped` (`let _ = f();`), `async_consumed_first` /
+//!   `async_across_await` (`t.commit();` below the `.await`), `in_async_block` (refused by kind).
 //! - `plain`: a program with no mark, unchanged (no finding, not refused).
 //! - Generic instantiation (rule 4): `unmarked_generic` (refused by the spec) /
 //!   `marked_generic` (accepted): their own test, red until blaze-lower keeps a generic
@@ -182,6 +188,113 @@ fn question() -> Result<u8, E> {
     Ok(v)
 }
 
+pub enum Outer {
+    Inner(E),
+    Plain,
+}
+
+pub fn g() -> Result<u32, E> {
+    Ok(1)
+}
+
+fn nested_variants(r: Result<u8, Outer>) -> u8 {
+    match r {
+        Ok(v) => v,
+        Err(Outer::Inner(E::NotFound)) => 0,
+        Err(Outer::Inner(E::Other(_))) => 1,
+        Err(Outer::Plain) => 2,
+    }
+}
+
+fn nested_wild(r: Result<u8, Outer>) -> u8 {
+    match r {
+        Ok(v) => v,
+        Err(Outer::Inner(_)) => 0,
+        Err(Outer::Plain) => 2,
+    }
+}
+
+fn or_variants() -> u8 {
+    match f() {
+        Ok(v) => v,
+        Err(E::NotFound | E::Other(_)) => 0,
+    }
+}
+
+fn or_binding() -> u32 {
+    match g() {
+        Ok(v) | Err(E::Other(v)) => v,
+        Err(E::NotFound) => 0,
+    }
+}
+
+fn or_binding_wild() -> u32 {
+    match g() {
+        Ok(v) | Err(E::Other(v)) => v,
+        Err(_) => 0,
+    }
+}
+
+fn tuple_variants() -> Result<u8, E> {
+    match (f(), f()) {
+        (Ok(a), Ok(b)) => Ok(a + b),
+        (Err(e), Ok(_)) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+        (Err(e), Err(E::NotFound)) => Err(e),
+        (Err(e), Err(E::Other(_))) => Err(e),
+    }
+}
+
+fn tuple_wild() -> Result<u8, E> {
+    match (f(), f()) {
+        (Ok(a), Ok(b)) => Ok(a + b),
+        (Err(e), Ok(_)) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+        (Err(e), Err(_)) => Err(e),
+    }
+}
+
+fn let_else_nested(r: Result<u8, Outer>) -> u8 {
+    let Err(Outer::Inner(E::NotFound)) = r else { panic!("not the one") };
+    0
+}
+
+fn let_else_wild(r: Result<u8, Outer>) -> u8 {
+    let Err(Outer::Inner(_)) = r else { panic!("not the one") };
+    0
+}
+
+async fn ready() {}
+
+async fn async_handled() -> Result<u8, E> {
+    ready().await;
+    let v = f()?;
+    Ok(v)
+}
+
+async fn async_dropped() {
+    ready().await;
+    let _ = f();
+}
+
+async fn async_consumed_first() {
+    let t = Txn::open();
+    t.commit();
+    ready().await;
+}
+
+async fn async_across_await() {
+    let t = Txn::open();
+    ready().await;
+    t.commit();
+}
+
+fn in_async_block() {
+    let _later = async {
+        let _ = f();
+    };
+}
+
 fn plain(xs: &[u8], s: String) -> usize {
     let mut n = 0;
     for x in xs {
@@ -299,6 +412,44 @@ fn must_handle_errors_are_matched_or_passed_up() {
     for n in ["let_discard", "ok_discard"] {
         refused_by(&rows, n, "must_handle");
     }
+}
+
+/// A switch edge proves its whole pattern (linear.rs `Pass::narrow`): each accepted case beside
+/// the control where one subpattern became `_` (the error the `_` drops is the finding).
+#[test]
+fn patterns_narrow_by_their_whole_shape() {
+    let rows = verdicts(&[
+        "nested_variants",
+        "nested_wild",
+        "or_variants",
+        "or_binding",
+        "or_binding_wild",
+        "tuple_variants",
+        "tuple_wild",
+        "let_else_nested",
+        "let_else_wild",
+    ]);
+    for n in ["nested_variants", "or_variants", "or_binding", "tuple_variants", "let_else_nested"] {
+        accepted(&rows, n);
+    }
+    for n in ["nested_wild", "or_binding_wild", "tuple_wild", "let_else_wild"] {
+        refused_by(&rows, n, "must_handle");
+    }
+}
+
+/// An `async fn`'s root block is checked as a flow (linear.rs, rule 5): a must-handle error
+/// passed up across an `.await` is fine, one dropped is not; a linear value consumed before the
+/// `.await` is fine, one live across it is not (`t.commit();` moved below the `.await` flips
+/// it). A nested `async` block is refused by kind.
+#[test]
+fn async_bodies_are_checked_as_flows() {
+    let rows = verdicts(&["async_handled", "async_dropped", "async_consumed_first", "async_across_await", "in_async_block"]);
+    for n in ["async_handled", "async_consumed_first"] {
+        accepted(&rows, n);
+    }
+    refused_by(&rows, "async_dropped", "must_handle");
+    refused_by(&rows, "async_across_await", "linear");
+    refused_by(&rows, "in_async_block", "must_handle");
 }
 
 #[test]
