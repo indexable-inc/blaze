@@ -427,11 +427,11 @@ impl MappedRing {
             )
         };
         if fd < 0 {
-            return Err(TelemetryError::Os { call: "open(create)", errno: last_errno() });
+            return Err(TelemetryError::Os { call: "open(create)", errno: crate::sys::errno() });
         }
         // SAFETY: valid open writable descriptor.
         if unsafe { libc::ftruncate(fd, bytes as libc::off_t) } != 0 {
-            let errno = last_errno();
+            let errno = crate::sys::errno();
             unsafe { libc::close(fd) };
             return Err(TelemetryError::Os { call: "ftruncate", errno });
         }
@@ -455,7 +455,7 @@ impl MappedRing {
         // SAFETY: `path` is a live NUL-terminated string.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
         if fd < 0 {
-            return Err(match last_errno() {
+            return Err(match crate::sys::errno() {
                 libc::ENOENT => TelemetryError::Absent,
                 errno => TelemetryError::Os { call: "open(attach)", errno },
             });
@@ -463,7 +463,7 @@ impl MappedRing {
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         // SAFETY: `fd` is open and `st` is valid writable memory.
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
-            let errno = last_errno();
+            let errno = crate::sys::errno();
             unsafe { libc::close(fd) };
             return Err(TelemetryError::Os { call: "fstat", errno });
         }
@@ -523,13 +523,9 @@ fn map_fd(fd: libc::c_int, bytes: usize) -> Result<NonNull<u8>, TelemetryError> 
         )
     };
     if ptr == libc::MAP_FAILED || ptr.is_null() {
-        return Err(TelemetryError::Os { call: "mmap", errno: last_errno() });
+        return Err(TelemetryError::Os { call: "mmap", errno: crate::sys::errno() });
     }
     Ok(unsafe { NonNull::new_unchecked(ptr.cast::<u8>()) })
-}
-
-fn last_errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 // --- Process-global active telemetry sink (single Acquire load when disabled) ---

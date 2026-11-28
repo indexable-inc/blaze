@@ -1761,9 +1761,7 @@ impl RecordSource for Folder<'_> {
     }
 }
 
-fn errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
+use crate::sys::errno;
 
 /// The run's one mapping, by offset from its base: the slot words, the address words (each a
 /// slot's thunk address), the C names' words, the stubs' head and stubs, the entry thunks, the
