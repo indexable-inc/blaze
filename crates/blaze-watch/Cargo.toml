@@ -31,6 +31,8 @@ blaze-trace.workspace = true
 [dev-dependencies]
 # `check` and `control`: every machine's simulation and its planted-bug controls.
 blaze-sim.workspace = true
+# `testing::TestHeap`: the tests' root allocator, in place of `Global` (D102).
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
