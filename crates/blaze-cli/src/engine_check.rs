@@ -5979,9 +5979,9 @@ fn certificate_checked(
     if ignore == CheckoutIgnore::Ensure {
         crate::print::ensure_checkout_ignore(cx, root)?;
     }
-    let file = root.create(cx, &Path::new(print::PROFILE)?)?;
-    file.append(cx, text.as_bytes(), bstd::fs::Durable::No)?;
-    file.close(cx, bstd::fs::Durable::No)?;
+    // Published whole, as the profile is everywhere else (an open file is linear: an append's
+    // `?` would have dropped it open).
+    root.publish(cx, &Path::new(print::PROFILE)?, bstd::fs::Content::bytes(text.as_bytes()), bstd::fs::Durable::No)?;
     // PHASE-MEM-DEBT(CHECKED): `Checked` outlives the request (main.rs prints it, the tests read
     // it) and has no lifetime, so its lists are on the process heap; boxed there ([`BoxedChecked`]).
     Ok(blaze_own::Box::new_in(Checked {

@@ -75,6 +75,40 @@ const WATCHDOG_STOP_TICK: Duration = Duration::from_millis(20);
 const CONN_WAIT: Duration = Duration::from_secs(5);
 /// Shutdown close timeout for sockets.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Why peer.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A server socket closed as the server ends, whether it served or failed before.
+    SocketAtEnd,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SocketAtEnd => "socket-at-end: the peer server is ending; a failed close of its socket leaves nothing a later run reads",
+        }
+    }
+}
+
+/// The server's sockets closed at its end, each linear socket taken: the one place they end,
+/// after a serve or on a failure before one.
+fn close_server(cx: &Cx, clock: &Clock, listener: Listener, udp: Option<Datagrams>, first_conn: Option<Conn>) {
+    let close_cx = cx.until(clock.after(CLOSE_WAIT));
+    if let Some(conn) = first_conn
+        && let Err(why) = conn.finish(&close_cx)
+    {
+        bstd::error::ignored(why, Ignore::SocketAtEnd);
+    }
+    if let Some(udp) = udp
+        && let Err(why) = udp.close(&close_cx)
+    {
+        bstd::error::ignored(why, Ignore::SocketAtEnd);
+    }
+    if let Err(why) = listener.close(&close_cx) {
+        bstd::error::ignored(why, Ignore::SocketAtEnd);
+    }
+}
 /// Maximum concurrent HTTP worker tasks serving accepted TCP clients (rule 18: bounded pool).
 const PEER_WORKERS_MOST: usize = 16;
 /// Maximum queued accepted TCP connections awaiting a peer HTTP worker (rule 18).
@@ -1159,12 +1193,10 @@ fn serve_loop(
         idle_expiry,
         stop,
         corrupt_for_test,
-    )?;
-    // The server's sockets at its end: a failed close leaves nothing a later run reads.
-    let close_cx = cx.until(clock.after(CLOSE_WAIT));
-    let _ = udp.close(&close_cx);
-    let _ = listener.close(&close_cx);
-    Ok(served)
+    );
+    // The server's sockets at its end, served or failed: closed before its error is returned.
+    close_server(cx, clock, listener, Some(udp), None);
+    served
 }
 
 #[expect(clippy::too_many_arguments, reason = "peer server loop takes explicit capabilities and shared cache (rule 75)")]
@@ -1575,11 +1607,6 @@ impl SegzPeerConn {
         self.conn.is_some()
     }
 
-    fn close_now(&mut self, cx: &Cx, clock: &Clock) {
-        if let Some(conn) = self.conn.take() {
-            let _ = conn.finish(&cx.until(clock.after(CLOSE_WAIT)));
-        }
-    }
 
     /// Fetches one `BZS1` segment over this connection (sending `Connection: keep-alive` when
     /// `keep_alive == true`, or `Connection: close` otherwise) and cryptographically verifies its
@@ -1748,8 +1775,13 @@ impl SegzPeerConn {
     }
 
     /// Explicitly finishes the linear TCP connection.
-    pub(crate) fn finish(mut self, cx: &Cx, clock: &Clock) {
-        self.close_now(cx, clock);
+    /// Taken apart, not closed through `&mut self`: the linear connection is moved out of its
+    /// field, so no `SegzPeerConn` is left holding it when `self` ends.
+    pub(crate) fn finish(self, cx: &Cx, clock: &Clock) {
+        let SegzPeerConn { peer: _, conn } = self;
+        if let Some(conn) = conn {
+            let _ = conn.finish(&cx.until(clock.after(CLOSE_WAIT)));
+        }
     }
 }
 
@@ -1810,11 +1842,18 @@ pub(crate) fn run(
     };
     let (listener, tcp_port, first_conn) =
         open_listener(cx, net, clock, rng, cfg.bind_ip, cfg.bind_port, frame).map_err(CliError::Peer)?;
-    let (udp, joined_mcast) =
-        open_udp(cx, net, cfg.udp_ip, cfg.udp_port, frame).map_err(CliError::Peer)?;
+    // From here the listener (and the first connection) are linear: each failure closes them
+    // before its error is returned.
+    let (udp, joined_mcast) = match open_udp(cx, net, cfg.udp_ip, cfg.udp_port, frame) {
+        Ok(opened) => opened,
+        Err(why) => {
+            close_server(cx, clock, listener, None, first_conn);
+            return Err(CliError::Peer(why));
+        }
+    };
 
     let mcast_note = if joined_mcast { "multicast 239.255.77.77 + broadcast" } else { "unicast/broadcast" };
-    out.line(
+    let said = out.line(
         cx,
         format_args!(
             "blaze peer: serving {} crate(s) and {} BZS1 segment(s) from {}/{CARGO_CACHE} on http://{}:{tcp_port} (udp {}:{}, {mcast_note}, idle expiry {}s)",
@@ -1826,7 +1865,11 @@ pub(crate) fn run(
             cfg.udp_port,
             cfg.idle_expiry.as_secs(),
         ),
-    )?;
+    );
+    if let Err(why) = said {
+        close_server(cx, clock, listener, Some(udp), first_conn);
+        return Err(why.into());
+    }
 
     let served = serve_loop(
         cx,

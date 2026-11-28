@@ -206,10 +206,20 @@ fn serve(
                     let cx = cx.span("journal helper: its socket closed");
                     listener.close(&cx.until(clock.after(END_WAIT)))
                 };
-                if let Err(error) = closed {
-                    out.line(&cx, format_args!("journal helper: closing the home's {}/{}: {error}", crate::store::HOME_FOLDER, socket.as_str()))?;
+                // The close's refusal is said, and the saying's own failure returned, only after
+                // the life's result is had: a `?` here dropped `lived` (its must-handle error).
+                // A life that failed is the error returned; the output's then is not.
+                let said = match closed {
+                    Ok(()) => Ok(()),
+                    Err(error) => out.line(&cx, format_args!("journal helper: closing the home's {}/{}: {error}", crate::store::HOME_FOLDER, socket.as_str())),
+                };
+                match lived {
+                    Err(error) => Err(error),
+                    Ok(death) => {
+                        said?;
+                        Ok(death)
+                    }
                 }
-                lived
             }
         },
     };
