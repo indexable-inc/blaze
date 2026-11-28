@@ -294,6 +294,21 @@ pub(crate) enum RunPlant {
     ExitBeforeDrain,
 }
 
+/// Why test_run.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The kill a due stop asked of the zygote failed; the stop's own cause is returned.
+    KillForDue,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::KillForDue => "kill-for-due: the zygote was due a kill for a cause the runner returns (silent, not ready, channel held), which stops the suite and names the row or test due; the kill's own failure came of that stop, second to it",
+        }
+    }
+}
+
 /// Why the runner stopped the command. Each names the suite and the row or test where there is
 /// one, and the bound that was passed.
 /// Not `PartialEq`: [`RunError::ResultStore`] carries the store's `LentError`, which is not; a
@@ -876,7 +891,11 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
         }
         match due {
             Some(error) => {
-                self.zygotes.kill()?;
+                // The cause is returned when the kill fails too (a `?` here dropped it).
+                if let Err(kill) = self.zygotes.kill() {
+                    bstd::error::ignored(kill, Ignore::KillForDue);
+                    return Err(error);
+                }
                 self.reset();
                 Err(error)
             }
