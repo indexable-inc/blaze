@@ -12,6 +12,7 @@
 //! | `FrameString` | `Plant::FrameStringTruncateKeepsLen` | frame_string.rs, `FrameString::truncate`: `return;` under the plant |
 //! | `FrameString` | `Plant::FrameStringExtendTrustsHint` | frame_string.rs, `FrameString::try_extend`: the `items.take(..)` under the plant |
 //! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant, and `grow_in_place`'s early return |
+//! | `FrameDeque` | `Plant::FrameDequeExtendWrapsToFront` | frame_deque.rs, `FrameDeque::try_extend`: the write before the head under the plant |
 //! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
 //! | `FrameSortedMap` | `Plant::FrameSortedInsertAppends` | frame_sorted.rs, `FrameSortedMap::put`: the `at` the search gave (the plant puts a new key at the end) |
 //! | `FrameLists` | `Plant::FrameListsPopKeepsItems` | frame_flat.rs, `FrameLists::pop_row`: `self.items.truncate(start)` |
@@ -904,10 +905,24 @@ fn frame_deque_case(tape: &Tape) -> Result<(), Broke> {
             let mut model: StdDeque<u64> = StdDeque::new();
             for _ in 0..tape.index(64, "steps") {
                 let v = tape.below(1000, "value");
-                match tape.below(7, "op") {
+                match tape.below(9, "op") {
                     0 | 1 => {
                         ours.push_back(&arena, Token::new(v));
                         model.push_back(v);
+                    }
+                    6 => {
+                        // An exact hint: one reserve, then the items run across the block's end
+                        // when the ring wraps.
+                        let k = tape.index(9, "k") as u64;
+                        ours.extend(&arena, (0..k).map(|i| Token::new(v + i)));
+                        model.extend((0..k).map(|i| v + i));
+                    }
+                    7 => {
+                        // A filter promises nothing: the ring grows part way through.
+                        let k = tape.index(9, "k") as u64;
+                        ours.try_extend(&arena, (0..k).filter(|i| i % 3 != 2).map(|i| Token::new(v + i)))
+                            .map_err(|failure| Broke::Oracle(format!("try_extend of {k} refused: {failure:?}")))?;
+                        model.extend((0..k).filter(|i| i % 3 != 2).map(|i| v + i));
                     }
                     2 | 3 => {
                         ours.push_front(&arena, Token::new(v));
@@ -935,8 +950,9 @@ fn frame_deque_case(tape: &Tape) -> Result<(), Broke> {
     })
 }
 
-/// The refinement: `FrameDeque` matches std's `VecDeque` through wraps and growth, runs every
-/// drop once, and never calls the arena back.
+/// The refinement: `FrameDeque` matches std's `VecDeque` through wraps and growth (an `extend`
+/// across the wrap, and one that grows part way), runs every drop once, and never calls the
+/// arena back.
 #[test]
 fn frame_deque_matches_std() {
     blaze_sim::check(cases(300), frame_deque_case);
@@ -947,6 +963,13 @@ fn frame_deque_matches_std() {
 fn the_oracle_catches_a_deque_growth_that_keeps_the_wrap() {
     let run = |tape: &Tape, p: Plant| plant::with(p, || frame_deque_case(tape));
     blaze_sim::control(cases(300), Plant::Clean, Plant::FrameDequeGrowKeepsWrap, "differs from the model", run);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_deque_matches_std`")]
+fn the_oracle_catches_a_deque_extend_that_wraps_to_the_front() {
+    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_deque_case(tape));
+    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameDequeExtendWrapsToFront, "differs from the model", run);
 }
 
 #[test]

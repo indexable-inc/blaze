@@ -39,6 +39,9 @@ pub(crate) enum Plant {
     FrameStringExtendTrustsHint,
     /// `FrameDeque`'s growth copies a full ring as it lies in the block, as if it never wrapped.
     FrameDequeGrowKeepsWrap,
+    /// `FrameDeque::extend` puts each item it writes past the block's end at the front of the
+    /// ring (the free slot before the head), not after the back.
+    FrameDequeExtendWrapsToFront,
     /// `FrameVec::replace_range` leaves the new items at the end, never moved to the range.
     FrameReplaceRangeAppends,
     /// An `Inline` buffer grows any of its blocks in place (`ExtendTop`), not only the newest:

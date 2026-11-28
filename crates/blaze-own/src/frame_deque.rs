@@ -246,6 +246,47 @@ impl<'a, T> FrameDeque<'a, T> {
         }
     }
 
+    /// Every item of `items` at the back, in order, room reserved first for the size hint's
+    /// lower bound; a refused growth is returned, the ring holding what it held and every item
+    /// pushed before (the item that did not fit and the rest of the iterator are dropped), as
+    /// `FrameVec::try_extend`.
+    pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = T>) -> Result<(), AllocFailure> {
+        let mut items = items.into_iter();
+        self.try_reserve(arena, items.size_hint().0)?;
+        while let Some(value) = items.next() {
+            if self.len == self.cap {
+                // Past the hint: room for this item and what the rest still promises. A
+                // zero-sized `T` is full only at `MAX_CAP`, which `try_reserve` refuses.
+                self.try_reserve(arena, items.size_hint().0.saturating_add(1))?;
+            }
+            // The plant writes an item that would go past the block's end before the head.
+            #[cfg(test)]
+            if plant::on(Plant::FrameDequeExtendWrapsToFront)
+                && size_of::<T>() > 0
+                && self.head as usize + self.len() >= self.capacity()
+            {
+                // `len < cap` (above), so `cap > 0` and the slot before the head is free.
+                self.head = self.head.wrapping_sub(1) & (self.cap - 1);
+                // SAFETY: that free slot, written once.
+                unsafe { self.slot(0).write(value) };
+                self.len += 1;
+                continue;
+            }
+            // SAFETY: `len < cap` (the reserve above): the slot after the back is free.
+            unsafe { self.slot(self.len).write(value) };
+            self.len += 1;
+        }
+        Ok(())
+    }
+
+    /// [`FrameDeque::try_extend`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = T>) {
+        if let Err(failure) = self.try_extend(arena, items) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
     /// `value` at the front; a refused growth gives it back with why, the ring as it was.
     pub fn try_push_front(&mut self, arena: &Arena<'a>, value: T) -> Result<(), Refused<T>> {
         if let Err(why) = self.try_room(arena) {
