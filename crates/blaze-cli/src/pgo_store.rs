@@ -112,7 +112,14 @@ pub(crate) fn record_jit_pgo<D: Driver>(
     let encoded = merge_jit_symbols(existing, executed_symbols, alloc).map_err(PgoStoreError::Decode)?;
     let rec_key = CasKey(ContentId::of(PGO_REC_DOMAIN, encoded.as_slice()));
     let tag = ReservedTag::Drive.tag();
-    if !matches!(lent.pointed(tag, ptr_key), Ok(Some(cur)) if cur == rec_key) {
+    // A failed read of the pointer is the store's error, not "points elsewhere". A pointer whose
+    // target compaction let go is pointed again below, over the record put anew.
+    let current = match lent.pointed(tag, ptr_key) {
+        Ok(current) => current,
+        Err(blaze_cas::plain::LentError::TargetGone { .. }) => None,
+        Err(why) => return Err(PgoStoreError::Store(why)),
+    };
+    if current != Some(rec_key) {
         lent.put(&rec_key, Namespace::LOCAL, tag, encoded.as_slice()).map_err(PgoStoreError::Store)?;
         lent.point(tag, ptr_key, &rec_key).map_err(PgoStoreError::Store)?;
     }
