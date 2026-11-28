@@ -19,6 +19,10 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+// Shipped code names no `std` or `alloc` path. Not yet on the blaze edition only because the
+// tests print with Rust std's `println!` (tests.rs, datum_tests.rs, place_tests.rs,
+// eh_tests.rs) and build text with `format!` (record_align_tests.rs).
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 pub mod a64;

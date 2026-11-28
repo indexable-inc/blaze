@@ -94,7 +94,7 @@ impl Reason {
     /// What it says in a report.
     pub fn says(self) -> &'static str {
         match self {
-            Reason::Abort => "an abort (`core::intrinsics::abort`: a panic with no unwinder, a `#[panic_handler]` that aborts, or `std::process::abort`)",
+            Reason::Abort => "an abort (`core::intrinsics::abort`: a panic with no unwinder, a `#[panic_handler]` that aborts, or Rust std's `process::abort`)",
             Reason::NoMemory => "a thread's thread-local table could not be allocated",
             Reason::SetFailed => "`pthread_setspecific` failed in the thread-local getter",
             Reason::BadRow => "a thread-local descriptor row is malformed (its initial bytes exceed its size)",

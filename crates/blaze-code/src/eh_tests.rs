@@ -5,9 +5,7 @@
 //! the pinned library's `find_eh_action` (library/std/src/sys/personality/dwarf/eh.rs,
 //! nightly-2026-10-27), quoted in eh.rs. A planted bug, a pad one instruction late, is caught.
 
-use std::vec::Vec as StdVec;
-
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AString, AVec, Alloc, CollectIn, Vec, format_in, vec_in};
 
 use crate::eh::{self, EhError, Placed};
 use crate::record::{CodeRecord, CodeView, Pad};
@@ -58,7 +56,7 @@ fn rows_round_trip_and_every_break_is_refused() {
     let view = CodeView::read(&bytes).unwrap();
     let read = unwind::read(view).unwrap();
     assert_eq!(read.frame(), Some(frame));
-    let back: StdVec<Row> = (0..read.rows()).map(|i| read.row(i)).collect();
+    let back: AVec<'static, Row> = (0..read.rows()).map(|i| read.row(i)).collect_in(alloc);
     // Sealed: sorted by start.
     assert_eq!(back, [rows[1], rows[0], rows[2]]);
     assert_eq!(Frame::of_word(frame.word().unwrap()).unwrap(), Some(frame));
@@ -69,15 +67,15 @@ fn rows_round_trip_and_every_break_is_refused() {
 
     let word = Frame::PLAIN.word().unwrap();
     let pad = |start, len, landing, action| Pad { start, len, landing, action };
-    let cases: [(u32, StdVec<Pad>, UnwindError); 8] = [
-        (0, vec![pad(8, 4, 0, 0)], UnwindError::PadsWithoutFrame { pads: 1 }),
-        (word, vec![pad(8, 4, 16, 9)], UnwindError::PadAction { start: 8, action: 9 }),
-        (word, vec![pad(8, 0, 0, 0)], UnwindError::PadShape { start: 8, len: 0 }),
-        (word, vec![pad(10, 4, 0, 0)], UnwindError::PadShape { start: 10, len: 4 }),
-        (word, vec![pad(4, 4, 0, 0)], UnwindError::PadInPrologue { start: 4, prologue: 8 }),
-        (word, vec![pad(8, 8, 0, 0), pad(12, 4, 0, 0)], UnwindError::PadsOverlap { start: 12 }),
-        (word, vec![pad(8, 4, 0, 1)], UnwindError::PadLanding { start: 8, landing: 0, action: Action::Cleanup }),
-        (word, vec![pad(8, 4, 16, 0)], UnwindError::PadLanding { start: 8, landing: 16, action: Action::Continue }),
+    let cases: [(u32, AVec<'static, Pad>, UnwindError); 8] = [
+        (0, vec_in![alloc; pad(8, 4, 0, 0)], UnwindError::PadsWithoutFrame { pads: 1 }),
+        (word, vec_in![alloc; pad(8, 4, 16, 9)], UnwindError::PadAction { start: 8, action: 9 }),
+        (word, vec_in![alloc; pad(8, 0, 0, 0)], UnwindError::PadShape { start: 8, len: 0 }),
+        (word, vec_in![alloc; pad(10, 4, 0, 0)], UnwindError::PadShape { start: 10, len: 4 }),
+        (word, vec_in![alloc; pad(4, 4, 0, 0)], UnwindError::PadInPrologue { start: 4, prologue: 8 }),
+        (word, vec_in![alloc; pad(8, 8, 0, 0), pad(12, 4, 0, 0)], UnwindError::PadsOverlap { start: 12 }),
+        (word, vec_in![alloc; pad(8, 4, 0, 1)], UnwindError::PadLanding { start: 8, landing: 0, action: Action::Cleanup }),
+        (word, vec_in![alloc; pad(8, 4, 16, 0)], UnwindError::PadLanding { start: 8, landing: 16, action: Action::Continue }),
     ];
     for (word, pads, want) in &cases {
         let bytes = raw(8, *word, pads, alloc);
@@ -131,7 +129,7 @@ impl Bytes<'_> {
 #[derive(Debug)]
 struct Unwound {
     cfa: (u64, i64),
-    saved: StdVec<(u64, i64)>,
+    saved: AVec<'static, (u64, i64)>,
     pc_begin: u64,
     pc_range: u64,
     personality: Option<u64>,
@@ -141,12 +139,13 @@ struct Unwound {
 /// Reads the run of entries in `b` (at `ENTRY_AT`): one CIE, one FDE, then a zero length; runs
 /// the CIE's and the FDE's instructions up to `pc`.
 fn unwind_at(b: &[u8], pc: u64) -> Unwound {
+    let alloc = blaze_own::testing::heap().alloc();
     let mut r = Bytes { b, at: 0 };
     let cie_len = r.u32() as usize;
     let cie_end = 4 + cie_len;
     assert_eq!(r.u32(), 0, "CIE id");
     assert_eq!(r.u8(), 1, "CIE version");
-    let mut aug = StdVec::new();
+    let mut aug = Vec::new_in(alloc);
     loop {
         match r.u8() {
             0 => break,
@@ -199,7 +198,7 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
     let fde_program = (r.at, fde_end);
     assert_eq!(u32::from_le_bytes(b[fde_end..fde_end + 4].try_into().unwrap()), 0, "the run ends");
     let mut cfa = (0u64, 0i64);
-    let mut saved = StdVec::new();
+    let mut saved = Vec::new_in(alloc);
     let mut loc = pc_begin;
     'run: for (start, end) in [cie_program, fde_program] {
         let mut p = Bytes { b, at: start };
@@ -231,7 +230,8 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
             }
         }
     }
-    saved.sort();
+    // Registers are unique (each is retained out before it is pushed), so unstable is exact.
+    saved.sort_unstable();
     Unwound { cfa, saved, pc_begin, pc_range, personality, lsda }
 }
 
@@ -306,14 +306,14 @@ fn expected(row: Row) -> Found {
 /// Builds `rows`' entry (its pads written as `planted` says) and checks every call: each row's
 /// call (its return address the instruction after it) finds its action; a call at `unlisted`
 /// finds `Terminate`. Gives the first mismatch.
-fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u32]) -> Result<StdVec<u8>, String> {
+fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u32]) -> Result<AVec<'static, u8>, AString<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
     let bytes = encoded(insts, frame, planted, alloc);
     let read = unwind::read(CodeView::read(&bytes).unwrap()).unwrap();
     let mut out = Vec::new_in(alloc);
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
     let made = eh::entry(&read, placed, &mut out).unwrap();
-    let b = out.to_vec();
+    let b = out;
     let body = unwind_at(&b, CODE_AT + u64::from(frame.prologue()));
     assert_eq!((body.pc_begin, body.pc_range), (CODE_AT, u64::from(insts) * 4));
     assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + at as u64));
@@ -323,13 +323,13 @@ fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u3
             None => Found::None,
         };
         if found != expected(*r) {
-            return Err(format!("the call at {} finds {found:?}, not {:?}", r.start, expected(*r)));
+            return Err(format_in!(alloc, "the call at {} finds {found:?}, not {:?}", r.start, expected(*r)));
         }
     }
     for &at in unlisted {
         let found = find_action(&b, body.lsda.unwrap(), body.pc_begin, CODE_AT + u64::from(at) + 4);
         if found != Found::Terminate {
-            return Err(format!("the unlisted call at {at} finds {found:?}, not Terminate"));
+            return Err(format_in!(alloc, "the unlisted call at {at} finds {found:?}, not Terminate"));
         }
     }
     Ok(b)
@@ -383,6 +383,6 @@ fn a_pad_one_instruction_late_is_caught() {
     let late = [Row { start: 24, ..rows[0] }];
     check(16, Frame::PLAIN, &rows, &rows, &[]).unwrap();
     let caught = check(16, Frame::PLAIN, &rows, &late, &[]).unwrap_err();
-    assert!(caught.contains("finds Terminate"), "{caught}");
+    assert!(caught.contains("the call at 20 finds Terminate, not Cleanup("), "{caught}");
     println!("eh: a pad one instruction late is caught: {caught}");
 }

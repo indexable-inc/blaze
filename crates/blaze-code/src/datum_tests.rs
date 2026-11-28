@@ -1,7 +1,7 @@
 //! [`crate::datum`]: a static's datum seals into one form, reads back in place, refuses what
 //! breaks the form, and fills at its address against the run's words.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Vec};
 
 use crate::datum::{Datum, DatumError, DatumView, FillError, OWN_DATUM, Place, fill};
 use crate::image::ImageError;
@@ -38,7 +38,7 @@ impl Words for Run {
 
 fn encode(d: Datum<'static>) -> AVec<'static, u8> {
     let sealed = d.seal().expect("the datum seals");
-    let mut out = Vec::new_in(Alloc::global());
+    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
     sealed.encode(&mut out);
     out
 }
@@ -49,7 +49,7 @@ fn encode(d: Datum<'static>) -> AVec<'static, u8> {
 /// and fill".
 #[test]
 fn a_datum_round_trips_and_fills() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut plain = Datum::new_in(Place::ReadOnly, 0, alloc);
     plain.bytes.extend_from_slice(b"Hello, world!\n");
     let bytes = encode(plain);
@@ -94,7 +94,7 @@ fn a_datum_round_trips_and_fills() {
 /// its control".
 #[test]
 fn a_datum_that_breaks_the_form_is_refused_by_name() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let base = || {
         let mut d = Datum::new_in(Place::Writable, 3, alloc);
         d.bytes.extend_from_slice(&[0; 16]);
@@ -162,7 +162,7 @@ fn a_datum_that_breaks_the_form_is_refused_by_name() {
 /// refused; a forged space and order refused".
 #[test]
 fn bytes_that_are_no_datum_do_not_read() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut d = Datum::new_in(Place::ReadOnly, 3, alloc);
     d.bytes.extend_from_slice(&[0; 16]);
     let a = d.target(func("f"));

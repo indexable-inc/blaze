@@ -25,8 +25,8 @@ blaze-leb128.workspace = true
 blaze-hex.workspace = true
 
 [dev-dependencies]
-# `Alloc::global()`, the handle the tests hand every function.
-blaze-own = { workspace = true, features = ["std", "testing"] }
+# `blaze_own::testing::heap()`, the tests' root allocator (D102), in place of `Alloc::global()`.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
