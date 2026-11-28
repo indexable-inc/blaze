@@ -43,6 +43,11 @@ enum Ignore {
     SaidInRefusal,
     /// A second failure of one command, said on stderr by name, while the first is returned.
     SaidBeforeAnother,
+    /// A later store read of one decode failed after the first read's failure was kept.
+    AfterFirstRead,
+    /// The error's words are the start's refusal returned: the error borrows the start's frame
+    /// or crate list, or its holder is words by design.
+    KeptAsWords,
 }
 
 impl bstd::error::Why for Ignore {
@@ -50,6 +55,8 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SaidInRefusal => "said-in-refusal: the error is written into a refusal of words by design, handed to each user of it (`ProcsByNeed::procs` to every proc-macro call, a suite's `native` to each of its tests' refusals); nothing goes on as if it had not failed",
             Ignore::SaidBeforeAnother => "said-before-another: the command already fails with another error, which is returned; this one is said on stderr by name first",
+            Ignore::AfterFirstRead => "after-first-read: a decode's store reads already failed once and that first error is returned when the decode ends; a later read's failure comes after the decode is already refused",
+            Ignore::KeptAsWords => "kept-as-words: the start's refusal holds the error's words, which are returned: the error borrows the start's frame or crate list (`RunIdsError<'_>`, `NativeError<'r>`) and the command's error outlives both, or its holder is words by design (run_parent.rs `ParentError::Names`)",
         }
     }
 }
@@ -200,7 +207,11 @@ impl<'n> RunProcs<'n, '_> {
         let mut rows = crate::sweep::Rows::new_in(frame);
         let erased = blaze_own::Erased::new(frame);
         let laid = crate::units::lay(cx, self.root, &stamps, &mut rows, env.toolchain, env.heap, frame, erased.handle())
-            .map_err(|error| said(format_args!("no proc-macro runner: the workspace's layout: {error}")))?;
+            .map_err(|error| {
+                let refusal = said(format_args!("no proc-macro runner: the workspace's layout: {error}"));
+                bstd::error::ignored(error, Ignore::SaidInRefusal);
+                refusal
+            })?;
         let Some(lockfile) = laid.lock.as_ref() else {
             return Err(said(format_args!("no proc-macro runner: the workspace has no `Cargo.lock` the units read, so no macro crate is located (units.rs `Laid::lock`)")));
         };
@@ -215,7 +226,11 @@ impl<'n> RunProcs<'n, '_> {
                 .filter(|&at| list.proc_macro(at))
                 .map(|at| (list.package(at), list.version(at)));
             crate::units::emit_proc_macro_lock_files(cx, self.root, &stamps, proc_macros, lockfile.lock, checkout_dirs, None, &mut rows, frame)
-                .map_err(|error| said(format_args!("no proc-macro runner: macro files: {error}")))?;
+                .map_err(|error| {
+                    let refusal = said(format_args!("no proc-macro runner: macro files: {error}"));
+                    bstd::error::ignored(error, Ignore::SaidInRefusal);
+                    refusal
+                })?;
         }
         let side = crate::proc_runner::MacroSide { lock: lockfile, place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows }, heap: env.heap };
         crate::proc_runner::make(world, *names.list(), &side).map_err(|error| said(format_args!("no proc-macro runner: {error} (proc_runner.rs `make`)")))
@@ -331,7 +346,12 @@ pub(crate) fn command(
                 },
                 Command::Check => Err(CliError::Usage("`check` is engine_check.rs's; engine_start.rs starts `run` and `test`")),
             };
-            write_start_profile(cx, root, phases, frame)?;
+            // A profile that cannot be written fails the command; the run's own error, when it
+            // failed too, is said by name first (a `?` here dropped it).
+            if let Err(why) = write_start_profile(cx, root, phases, frame) {
+                let said_as = if command == Command::Run { "run" } else { "test" };
+                return Err(first_of(cx, err, said_as, why, started));
+            }
             started
         })
     });
@@ -764,7 +784,10 @@ fn decode_root_from_store<'a, 'm>(
         |sub_key| match store.get(cx, sub_key) {
             Ok(found) => found.map(|h| Ok(blaze_engine::pages::Sealed::by_store(sub_key, h.bytes, h.proof))),
             Err(err) => {
-                store_err.get_or_insert(err);
+                match store_err {
+                    None => store_err = Some(err),
+                    Some(_) => bstd::error::ignored(err, Ignore::AfterFirstRead),
+                }
                 None
             }
         },
@@ -944,7 +967,11 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
 ) -> Result<(RunIds<'a>, Option<blaze_engine::pages::Root<'static>>), CliError> {
     let alloc = bump.alloc();
     let frame = standing.frame;
-    let refused = |error: RunIdsError<'_>| CliError::Start(StartError::BodyIds { shown: bstd::mem::format_in!(frame, "{error}").as_str().into() });
+    let refused = |error: RunIdsError<'_>| {
+        let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+        bstd::error::ignored(error, Ignore::KeptAsWords);
+        CliError::Start(StartError::BodyIds { shown })
+    };
     let cert = body_ids_cert(standing.root, standing.scope);
     let (toolchain, tools): (_, [Tool; KINDS]) = (standing.toolchain, standing.tools);
     let table_cas_key = crate::run_ids::table_key(cert, toolchain, &tools);
@@ -1282,13 +1309,17 @@ fn run_program_with(
     let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame).map_err(CliError::RunNames)?;
     let owner = run_names::Owner::At(at);
     let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame).map_err(CliError::RunNames)?;
-    let program_found = found.program().ok_or(CliError::Start(StartError::NoProgram))?;
-    let list = found.list().ok_or(CliError::Start(StartError::NoProgram))?;
+    let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
+    let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     // The program's crate first, then its scope's: from the crate list the walk read, so the
     // unit graph is not read again here (pure-Rust programs hit the CAS memo with zero store reads).
     let closure = program_found.closure_in(alloc);
     let native = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame)
-        .map_err(|error| CliError::Start(StartError::Native { shown: bstd::mem::format_in!(frame, "{error}").as_str().into() }))?;
+        .map_err(|error| {
+            let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+            bstd::error::ignored(error, Ignore::KeptAsWords);
+            CliError::Start(StartError::Native { shown })
+        })?;
     phases.mark_cx(cx, "run_inventory", frame);
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
     let asked = crate::run_ids::Asked::default();
@@ -1317,7 +1348,7 @@ fn run_program_with(
         overrides.pgo_key = Some(crate::pgo_store::pgo_ptr_key(pgo_shape));
     }
     // The units' record: the entry's crate list, as the effect's `units` key was.
-    let units = (standing.names)(blaze_drive::Name::units()).ok_or(CliError::Start(StartError::NoUnits))?.at;
+    let units = (standing.names)(blaze_drive::Name::units()).ok_or_else(|| CliError::Start(StartError::NoUnits))?.at;
     let lent = standing.lent;
     // What the run reads each body's checked columns from (engine_body_record.rs `TypedFrom`):
     // the check's typed records, found through the answer's records in the command's store,
@@ -1333,7 +1364,11 @@ fn run_program_with(
     let (bodies, reads, seen_ref, dirs_ref) = (&mut facts.bodies, &mut read, &seen, &pack_dirs);
     let mut names = || {
         run_names::names_of_by_need(cx, root, &found, owner, &mut *store, &mut *bodies, &mut *reads, &scope_records, env, dirs_ref, procs, seen_ref, frame, heap)
-            .map_err(|error| crate::run_parent::ParentError::Names { shown: std::boxed::Box::from(bstd::mem::format_in!(frame, "{error}").as_str()) })
+            .map_err(|error| {
+                let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{error}").as_str());
+                bstd::error::ignored(error, Ignore::KeptAsWords);
+                crate::run_parent::ParentError::Names { shown }
+            })
     };
     let mut ids = || made.take().ok_or_else(|| crate::run_parent::ParentError::BodyIds { shown: std::boxed::Box::from("the body ids were asked a second time (run_parent.rs `CommandFront` asks once)") });
     if let Some(status_out) = status_out {
@@ -1619,7 +1654,7 @@ pub(crate) fn run_tests_status(
         crate::test_drive::list(cx, &inventory.suites, config, &out, frame).map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?
     } else {
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
-        let list = inventory.list().ok_or(CliError::Start(StartError::NoProgram))?;
+        let list = inventory.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
         // Up front, before a body id is walked: a test program over dependencies built to abort
         // is refused by name (rule 3), never linked into an unwinding image.
         let (profile, overflow) = dev_profile_settings(cx, root, frame)?;
@@ -1691,7 +1726,11 @@ pub(crate) fn run_tests_status(
                     let closure = suite_closure(list, unit.at, alloc);
                     let image = native_image_for_cached(cx, &mut standing, list, &closure, false, watch, frame)
                         .map(|image| image.send)
-                        .map_err(|error| crate::work::held_str(bstd::mem::format_in!(frame, "{error}").as_str(), frame));
+                        .map_err(|error| {
+                            let refusal = crate::work::held_str(bstd::mem::format_in!(frame, "{error}").as_str(), frame);
+                            bstd::error::ignored(error, Ignore::SaidInRefusal);
+                            refusal
+                        });
                     images.push(image);
                 }
                 // One runner for every dirty suite, made at the first proc-macro call any body meets
