@@ -4972,7 +4972,6 @@ fn crate_setup<'p>(
     let lang_recorder = Recorder::new(RecorderOpts { alloc: fa });
     let index_in = blaze_ladder::front2::index::IndexIn::from_source_in(base.reading_into(&lang_recorder), lang, heap.shared())
         .map_err(|_| "two crates of its scope declare one lang item, so its constants have no index (front2 index.rs `LangTwice`)")?;
-    let index = index_in.borrow();
     // The scope names of the job's crates that are members, sorted: every other crate's names
     // reads are kept at its record's `WHOLE` (engine_heads_once.rs `coarse`).
     let mut members: SVec<'p, Name> = SVec::new_in(at_phase);
@@ -5010,7 +5009,10 @@ fn crate_setup<'p>(
     // every cell's read (engine_heads_once.rs `JobCx::pointer_reads`); the lang rows they take are
     // `lang_reads`', which every cell then reads too.
     let pointer_recorder = Recorder::new(RecorderOpts { alloc: fa });
-    let pointers = blaze_ladder::front2::receiver::Pointers::find(&index, blaze_ladder::resolve::Paths { names: base.reading_into(&pointer_recorder) });
+    // The borrowed view is a temporary of this statement: an `Index<'n>`'s drop glue reaches
+    // its `Alloc<'n>` (front2 index.rs IndexOwned; Vec's `Drop` takes no `#[may_dangle]`
+    // allocator), so a view kept in scope where `index_in` moves into the setup is E0505.
+    let pointers = blaze_ladder::front2::receiver::Pointers::find(&index_in.borrow(), blaze_ladder::resolve::Paths { names: base.reading_into(&pointer_recorder) });
     let mut pointer_reads: SVec<'p, CellId> = SVec::with_capacity_in(lang_reads.len(), at_phase);
     pointer_reads.extend_from_slice(&lang_reads);
     for one in pointer_recorder.finish().map_err(|_| "finding its receiver pointer types read more names cells than the recorder holds (front2 tables/recorder.rs)")?.iter() {

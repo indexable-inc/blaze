@@ -558,13 +558,18 @@ impl StretchFront {
         let lang_crates = view.lang_crates();
         let index = super::super::index::IndexIn::from_source_in(view, lang_crates, alloc).map_err(TaskError::Lang)?;
         view.records().name_lang_crates(lang_crates);
-        let borrowed = index.borrow();
-        let pointers = super::super::receiver::Pointers::find(&borrowed, crate::resolve::Paths { names: view });
+        // The borrowed view ends in this block: an `Index<'n>`'s drop glue reaches its
+        // `Alloc<'n>` (IndexOwned's tables; Vec's `Drop` takes no `#[may_dangle]` allocator), so
+        // a view still in scope where `index` moves into `Self` is a move while borrowed (E0505).
+        let (pointers, lang_count) = {
+            let borrowed = index.borrow();
+            (super::super::receiver::Pointers::find(&borrowed, crate::resolve::Paths { names: view }), borrowed.lang_count())
+        };
         let (recorded, _) = recorder.take_item().map_err(TaskError::Full)?;
         let mut reads = blaze_own::Vec::with_capacity_in(recorded.len(), alloc);
         reads.extend_from_slice(&recorded);
         reads.sort_unstable();
-        let mut langs = blaze_own::Vec::with_capacity_in(borrowed.lang_count(), alloc);
+        let mut langs = blaze_own::Vec::with_capacity_in(lang_count, alloc);
         for &krate in lang_crates {
             if tables.records().proc_macro(krate) == Some(true) {
                 continue;
