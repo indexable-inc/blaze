@@ -161,7 +161,10 @@ impl<'a> NativeInputs<'a> {
     }
 
     /// Each input `package`'s script is given, `on` saying which of its features are on.
-    pub fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s NativeInput<'a>> + 's {
+    pub fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s NativeInput<'a>> + 's
+    where
+        'a: 's,
+    {
         self.inputs.iter().filter(move |input| input.granted(package, on))
     }
 }
