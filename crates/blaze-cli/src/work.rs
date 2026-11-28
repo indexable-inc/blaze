@@ -158,6 +158,31 @@ impl From<PayloadHeld> for CliError {
     }
 }
 
+/// [`Record::payload_bytes`] refused: the record's payload was freed once it was put
+/// ([`Record::release_handed`]), so it is read from the store now, never from the record (rule
+/// 51). Plain and `Send` (a record and a length, no frame-allocated part), so a pool worker's
+/// answer can carry it across threads (engine_names.rs `WorkerError::Payload`); it becomes
+/// [`CliError::Input`] with [`InputWhy::Released`] where it is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadReleased {
+    /// The record whose payload was read after its release.
+    pub(crate) name: Name,
+    /// How many payload bytes were freed.
+    pub(crate) bytes: usize,
+}
+
+impl core::fmt::Display for PayloadReleased {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the record {:?}: {}", self.name, InputWhy::Released { bytes: self.bytes })
+    }
+}
+
+impl From<PayloadReleased> for CliError {
+    fn from(PayloadReleased { name, bytes }: PayloadReleased) -> CliError {
+        CliError::Input { name, why: InputWhy::Released { bytes } }
+    }
+}
+
 /// A record's handed payload, in its three states: none handed (the built payload is the
 /// record's), handed and kept, or freed after its put. The freed state keeps only the length, so
 /// a reader must match it and cannot be answered empty bytes (rule 76).
@@ -228,12 +253,12 @@ impl<A: Allocator + Copy> Record<A> {
 
     /// The record's payload: the bytes handed to it ([`Record::hand`]), else those it built.
     /// The one read of a record's payload (the store's write, a test's digest). A payload freed
-    /// after its put is refused, naming the record ([`InputWhy::Released`]), never read as empty.
-    pub(crate) fn payload_bytes(&self) -> Result<&[u8], CliError> {
+    /// after its put is refused, naming the record ([`PayloadReleased`]), never read as empty.
+    pub(crate) fn payload_bytes(&self) -> Result<&[u8], PayloadReleased> {
         match &self.handed {
             Handed::Kept(handed) => Ok(&**handed),
             Handed::None => Ok(&*self.payload),
-            Handed::Released { bytes } => Err(CliError::Input { name: self.name, why: InputWhy::Released { bytes: *bytes } }),
+            Handed::Released { bytes } => Err(PayloadReleased { name: self.name, bytes: *bytes }),
         }
     }
 
