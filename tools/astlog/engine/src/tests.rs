@@ -1,8 +1,11 @@
 //! The engine against a synthetic source: a graph whose `(edge a b)` rows the test chooses and
 //! whose `(succ a b)` is demand-driven on `a`.
 
-use std::borrow::Cow;
+use std::borrow::{Cow, ToOwned};
 use std::cell::Cell;
+use std::string::{String, ToString};
+use std::vec::Vec;
+use std::{format, vec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 

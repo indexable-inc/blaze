@@ -5,6 +5,8 @@
 
 use std::alloc::Global;
 use std::collections::{BTreeMap, BTreeSet};
+use std::string::String;
+use std::vec::Vec;
 
 use blaze_hash::HashMap;
 

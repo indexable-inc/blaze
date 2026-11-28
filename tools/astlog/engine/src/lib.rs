@@ -5,6 +5,17 @@
 //! become [`Planned`] actions the source turns into edits; lints become rows the source locates.
 //! The tree-sitter source is `astlog-core`; blaze's own front end is `blaze-astlog`. See
 //! `tools/astlog/README.md` for the language.
+//!
+//! The crate is `no_std`: nothing here reads the file system, the clock or the environment. Its
+//! values still live on Rust's `alloc` heap (`String`, `Vec`, `Arc`, `Rc`, `Global` tables); the
+//! move to a handed allocator changes [`Value`], [`Binding`] and [`Facts`], so it lands together
+//! with astlog-core and the languages that implement them.
+
+#![no_std]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod error;
 mod eval;
@@ -16,7 +27,8 @@ mod naive;
 #[cfg(test)]
 mod tests;
 
-use std::alloc::Global;
+use alloc::alloc::Global;
+use alloc::{string::String, sync::Arc, vec::Vec};
 
 pub use crate::error::*;
 pub use crate::eval::{
@@ -123,7 +135,7 @@ fn plan<'p, F: Facts>(
                     Term::Var(var) => binding.get(var).cloned().ok_or_else(|| {
                         Error::TemplateVar { var: var.clone(), line: source.line }
                     }),
-                    Term::Text(text) => Ok(Value::Text(std::sync::Arc::from(text.as_str()))),
+                    Term::Text(text) => Ok(Value::Text(Arc::from(text.as_str()))),
                     Term::Int(int) => Ok(Value::Int(*int)),
                 })
                 .collect::<Result<_, FError<F>>>()?;
