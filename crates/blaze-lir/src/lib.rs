@@ -76,6 +76,12 @@ pub mod coroutine;
 pub mod eval;
 pub mod flags;
 pub mod func;
+/// The one generator of random LIR functions for tests (rule 30): the tier fuzzer's flat
+/// programs and the simplify passes' structured inputs, each drawn from a `blaze_sim` tape.
+/// In this crate's tests, and for a backend's tests through the `random` feature. Never in a
+/// build. (Not `gen`: a reserved word in edition 2024.)
+#[cfg(any(test, feature = "random"))]
+pub mod random;
 /// The trivial inliner (D98's first point): small loop-free bodies and `#[inline(always)]`
 /// spliced in front of the fast tier.
 pub mod inline;

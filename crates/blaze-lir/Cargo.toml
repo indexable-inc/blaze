@@ -24,11 +24,16 @@ blaze-hex.workspace = true
 blaze-ids.workspace = true
 # `Vec<T, A>` for the simplify passes' scratch: blaze's own, never std's (std-alloc ratchet).
 blaze-own.workspace = true
+# `Tape`: what `blaze_lir::random`'s generated functions are drawn from; only under `random`.
+blaze-sim = { workspace = true, optional = true }
 
 [features]
 # `blaze_lir::eval`, the reference evaluator, for a backend's tests (its dev-dependency turns
 # it on); this crate's own tests have it always. Never on in a build.
 eval = []
+# `blaze_lir::random`, the one generator of random LIR functions, for a backend's tests (its
+# dev-dependency turns it on); this crate's own tests have it always. Never on in a build.
+random = ["eval", "dep:blaze-sim"]
 
 [dev-dependencies]
 blaze-sim.workspace = true

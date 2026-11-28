@@ -83,7 +83,7 @@ pub use memssa::{
     AliasAnalysis, MemLoc, MemNodeKind, MemSsaGraph, MemSsaOutput, MemSsaStats, MemVersion,
     SlotEscape, compact_dead_slots, optimize_memssa,
 };
-pub use modulo_sched::{ModuloSchedOpts, ModuloSchedOutput, ModuloSchedStats, swing_modulo_schedule};
+pub use modulo_sched::{ModuloSchedOpts, ModuloSchedOutput, ModuloSchedStats, NotPipelined, swing_modulo_schedule};
 pub use prefetch::{
     PREFETCH_READ_L1_INTRINSIC, PrefetchOutput, PrefetchStats, build_fast_utoa_u64, build_swisstable_probe_16b,
     insert_software_prefetch,
@@ -121,6 +121,8 @@ pub use vectorize::{VectorizeOutput, VectorizeStats, auto_vectorize_loops, auto_
 
 #[cfg(test)]
 mod prop_tests;
+#[cfg(test)]
+mod sound_tests;
 #[cfg(test)]
 mod sroa_tests;
 

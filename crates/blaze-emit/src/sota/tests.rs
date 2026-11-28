@@ -344,12 +344,12 @@ fn sota_matches_evaluator_across_150_random_lir_programs() {
     use blaze_lir::{Block, Value};
     use blaze_sim::{Broke, Config, Tape};
 
-    use crate::tests::{FUEL, mask, random, run};
+    use crate::tests::{FUEL, mask, run};
 
     let standalone_compared = core::cell::Cell::new(0u32);
 
     blaze_sim::check(Config::cases(150), |tape: &Tape| {
-        let (func, args) = random::program(tape).map_err(|why| Broke::Harness(format!("build: {why:?}")))?;
+        let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, Global).map_err(|why| Broke::Harness(format!("build: {why:?}")))?;
         let view = func.view();
         let v = verify(view).map_err(|why| Broke::Harness(format!("verify: {why:?}")))?;
         let want = match eval::run_in(view, &args, FUEL, Global) {

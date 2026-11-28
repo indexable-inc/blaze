@@ -2361,7 +2361,6 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape};
     use super::*;
     use crate::{
-        BuildError,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
         func::{Conv, SlotKind},
@@ -3069,9 +3068,10 @@ mod tests {
     /// The planted control: the rewiring before the fix (the header parameter used past the
     /// loop not made an exit parameter) on the same input fails verify with the dominance rule
     /// the launcher build hit. And the cause: the old operand-only scan does not see `s` on the
-    /// exit's `jump`; the full use walk does. Remove `promoted_params.clear()` and the rewrite
-    /// verifies; replace `for_each_use` in `plan_rotation`'s escape scan with an
-    /// `Item::Value`-only match and the first test above fails the same way.
+    /// exit's `jump` (`for_each_operand_use`); the full use walk does. Remove
+    /// `promoted_params.clear()` and the rewrite verifies; replace `for_each_use` in
+    /// `plan_rotation`'s escape scan with `for_each_operand_use` and the first test above fails
+    /// the same way.
     #[test]
     fn rotate_loops_old_rewiring_of_an_exit_jump_argument_fails_verify() {
         let func = exit_jump_passes_header_param();
@@ -3079,10 +3079,8 @@ mod tests {
         let s = to_u32(view.params(Block(1)).start + 1);
         let exit_term = view.terminator(Block(3));
         let mut seen_as_operand = false;
-        each(&view, exit_term, |item| {
-            if let Item::Value(v) = item
-                && v == s
-            {
+        super::super::dce::for_each_operand_use(&view, exit_term, |v| {
+            if v == s {
                 seen_as_operand = true;
             }
         });
@@ -3290,180 +3288,17 @@ mod tests {
         Ok(view.to_func_in(TestHeap))
     }
 
-    /// A random loop nest `f(n)` of depth one or two. Each loop is `header(i, acc)` guarded by
-    /// `i < bound`, its value reaching the code after it in one of three forms the tape picks:
-    /// an exit argument, an operand of the exit block, or an argument of the exit block's
-    /// `jump` (the 2026-11-28 shape). A depth-one loop may also have a `break` exit carrying a
-    /// body value, or two latches. The inner loop of a nest exits to the outer latch.
-    fn random_loop_nest(tape: &Tape) -> Result<Func<TestHeap>, BuildError> {
-        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
-        b.set_signature(sig);
-        let op = |pick: bool| if pick { Op::Xor } else { Op::Add };
-        let seed_v = u128::from(tape.int_in(0u64..=255, "seed"));
-        let step_v = u128::from(tape.int_in(1u64..=9, "step"));
-        if !tape.coin("nested") {
-            // 0 plain, 1 a break exit, 2 two latches.
-            let shape = tape.int_in(0u8..=2, "shape");
-            let style = tape.int_in(0u8..=2, "exit style");
-            let body_op = op(tape.coin("body op"));
-            let entry = b.create_block(BlockKind::Normal);
-            let header = b.create_block(BlockKind::Normal);
-            let body = b.create_block(BlockKind::Normal);
-            let latch_a = b.create_block(BlockKind::Normal);
-            let latch_b = (shape == 2).then(|| b.create_block(BlockKind::Normal));
-            let exit = b.create_block(BlockKind::Normal);
-            let brk = (shape == 1).then(|| b.create_block(BlockKind::Normal));
-            let join = b.create_block(BlockKind::Normal);
-
-            b.begin(entry);
-            let n = b.param(Ty::I64);
-            let z = b.iconst(Ty::I64, 0);
-            let seed = b.iconst(Ty::I64, seed_v);
-            b.jump((header, &[z, seed]));
-
-            b.begin(header);
-            let i = b.param(Ty::I64);
-            let acc = b.param(Ty::I64);
-            let keep = b.icmp(IntCond::Ult, i, n);
-            if style == 0 {
-                b.br(Flags::NONE, keep, (body, &[]), (exit, &[acc]));
-            } else {
-                b.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
-            }
-
-            b.begin(body);
-            let k = b.iconst(Ty::I64, step_v);
-            let x = b.binary(Op::Add, Flags::NONE, i, k);
-            let t = b.binary(body_op, Flags::NONE, acc, x);
-            match (brk, latch_b) {
-                (Some(brk), _) => {
-                    let seven = b.iconst(Ty::I64, 7);
-                    let three = b.iconst(Ty::I64, 3);
-                    let low = b.binary(Op::And, Flags::NONE, t, seven);
-                    let out = b.icmp(IntCond::Eq, low, three);
-                    b.br(Flags::NONE, out, (brk, &[t]), (latch_a, &[]));
-                }
-                (None, Some(latch_b)) => {
-                    let one = b.iconst(Ty::I64, 1);
-                    let bit = b.binary(Op::And, Flags::NONE, i, one);
-                    let odd = b.icmp(IntCond::Eq, bit, one);
-                    b.br(Flags::NONE, odd, (latch_a, &[]), (latch_b, &[]));
-                }
-                (None, None) => b.jump((latch_a, &[])),
-            }
-
-            b.begin(latch_a);
-            let c1 = b.iconst(Ty::I64, 1);
-            let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
-            b.jump((header, &[i2, t]));
-
-            if let Some(latch_b) = latch_b {
-                b.begin(latch_b);
-                let c1 = b.iconst(Ty::I64, 1);
-                let i2 = b.binary(Op::Add, Flags::NONE, i, c1);
-                let u = b.binary(Op::Xor, Flags::NONE, t, c1);
-                b.jump((header, &[i2, u]));
-            }
-
-            b.begin(exit);
-            match style {
-                0 => {
-                    let r = b.param(Ty::I64);
-                    b.jump((join, &[r]));
-                }
-                1 => {
-                    let r = b.binary(Op::Xor, Flags::NONE, acc, i);
-                    b.jump((join, &[r]));
-                }
-                _ => b.jump((join, &[acc])),
-            }
-
-            if let Some(brk) = brk {
-                b.begin(brk);
-                let bv = b.param(Ty::I64);
-                b.jump((join, &[bv]));
-            }
-
-            b.begin(join);
-            let res = b.param(Ty::I64);
-            b.ret(&[res]);
-            return b.finish_checked();
-        }
-
-        let outer_style = tape.int_in(0u8..=2, "outer exit style");
-        let inner_style = tape.int_in(0u8..=2, "inner exit style");
-        let inner_op = op(tape.coin("inner op"));
-        let inner_to_n = tape.coin("inner bound is n");
-        let [entry, oh, ob, ih, ib, ol, oexit, join] = [(); 8].map(|_| b.create_block(BlockKind::Normal));
-
-        b.begin(entry);
-        let n = b.param(Ty::I64);
-        let z = b.iconst(Ty::I64, 0);
-        let seed = b.iconst(Ty::I64, seed_v);
-        b.jump((oh, &[z, seed]));
-
-        b.begin(oh);
-        let q = b.param(Ty::I64);
-        let acc = b.param(Ty::I64);
-        let kq = b.icmp(IntCond::Ult, q, n);
-        if outer_style == 0 {
-            b.br(Flags::NONE, kq, (ob, &[]), (oexit, &[acc]));
-        } else {
-            b.br(Flags::NONE, kq, (ob, &[]), (oexit, &[]));
-        }
-
-        b.begin(ob);
-        b.jump((ih, &[z, acc]));
-
-        b.begin(ih);
-        let j = b.param(Ty::I64);
-        let s = b.param(Ty::I64);
-        let kj = b.icmp(IntCond::Ult, j, if inner_to_n { n } else { q });
-        if inner_style == 0 {
-            b.br(Flags::NONE, kj, (ib, &[]), (ol, &[s]));
-        } else {
-            b.br(Flags::NONE, kj, (ib, &[]), (ol, &[]));
-        }
-
-        b.begin(ib);
-        let k = b.iconst(Ty::I64, step_v);
-        let x = b.binary(Op::Add, Flags::NONE, j, k);
-        let t = b.binary(inner_op, Flags::NONE, s, x);
-        let c1 = b.iconst(Ty::I64, 1);
-        let j2 = b.binary(Op::Add, Flags::NONE, j, c1);
-        b.jump((ih, &[j2, t]));
-
-        b.begin(ol);
-        let r = match inner_style {
-            0 => b.param(Ty::I64),
-            1 => b.binary(Op::Xor, Flags::NONE, s, j),
-            _ => s,
-        };
-        let one = b.iconst(Ty::I64, 1);
-        let q2 = b.binary(Op::Add, Flags::NONE, q, one);
-        b.jump((oh, &[q2, r]));
-
-        b.begin(oexit);
-        let rr = match outer_style {
-            0 => b.param(Ty::I64),
-            1 => b.binary(Op::Xor, Flags::NONE, acc, q),
-            _ => acc,
-        };
-        b.jump((join, &[rr]));
-
-        b.begin(join);
-        let res = b.param(Ty::I64);
-        b.ret(&[res]);
-        b.finish_checked()
-    }
-
-    /// The property: `rewire` on a random loop nest gives LIR that verifies and returns what
-    /// the input returns for every `n` in `0..=5`.
+    /// The property: `rewire` on the crate's one generator's pass inputs
+    /// ([`crate::random::pass_input`]: loop nests to depth 3 whose header values reach the code
+    /// after them as exit arguments, exit operands and arguments of the exit's `jump`, the
+    /// 2026-11-28 shape) gives LIR that verifies and runs as the input does on every argument
+    /// vector of [`crate::random::pass_args`]. The pass itself, over every pass input, is
+    /// `rotate_loops_is_sound` (src/simplify/sound_tests.rs); this is its control's half that
+    /// needs the planner's internals.
     fn rotation_agrees(tape: &Tape, rewire: Rewire) -> Result<(), Broke> {
-        let func = random_loop_nest(tape)
-            .map_err(|why| Broke::Harness(format!("a generated loop nest does not build: {why:?}")))?;
-        let view = func.view();
+        let input = crate::random::pass_input(tape, TestHeap)
+            .map_err(|why| Broke::Harness(format!("a generated pass input does not build: {why:?}")))?;
+        let view = input.func.view();
         let rotated = match rewire {
             Rewire::Pass => rotate_loops(view, TestHeap).map(|out| out.func),
             Rewire::DropExitParams => rotate_dropping_exit_params(view),
@@ -3471,26 +3306,26 @@ mod tests {
         .map_err(|why| Broke::Oracle(format!("rotation failed: {why:?}\n{}", crate::print(view))))?;
         verify(rotated.view())
             .map_err(|why| Broke::Oracle(format!("the rotated function is not LIR: {why}\n{}", crate::print(view))))?;
-        for n in 0..=5u128 {
-            let args = [Val::Int(n)];
-            let a = eval::run_in(view, &args, 50_000, TestHeap)
-                .map_err(|why| Broke::Harness(format!("the evaluator refused a generated loop nest: {why:?}")))?;
-            let b = eval::run_in(rotated.view(), &args, 50_000, TestHeap)
+        let callees = input.callees();
+        for args in crate::random::pass_args() {
+            let run = |v: View<'_>, fuel: u64| {
+                eval::run_calls_in(v, crate::random::ROOT, &args, fuel, &callees, TestHeap)
+            };
+            let a = run(view, 2_000_000)
+                .map_err(|why| Broke::Harness(format!("the evaluator refused a generated pass input: {why:?}")))?;
+            if matches!(a, Outcome::Undefined { .. } | Outcome::OutOfFuel) {
+                continue;
+            }
+            let b = run(rotated.view(), 8_000_000)
                 .map_err(|why| Broke::Oracle(format!("the evaluator refused the rotated function: {why:?}")))?;
             if a != b {
                 return Err(Broke::Oracle(format!(
-                    "the rotated function differs at n={n}: {b:?} against {a:?}\n{}",
+                    "the rotated function differs at {args:?}: {b:?} against {a:?}\n{}",
                     crate::print(view)
                 )));
             }
         }
         Ok(())
-    }
-
-    /// Rotate, verify, compare on the evaluator, over random loop nests.
-    #[test]
-    fn rotate_loops_keeps_random_loop_nests_lir_and_their_results() {
-        blaze_sim::check(Config::cases(512), |tape| rotation_agrees(tape, Rewire::Pass));
     }
 
     /// The oracle catches the old rewiring (no exit parameter for a header parameter live past

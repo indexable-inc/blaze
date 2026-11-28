@@ -88,6 +88,32 @@ pub struct ModuloSchedStats {
     pub loads_hoisted: u32,
     pub res_mii: u32,
     pub rec_mii: u32,
+    /// Functions left as they were because some use comes before its definition in layout
+    /// order ([`NotPipelined::UseBeforeDefInLayout`]); 0 or 1.
+    pub declined_use_before_def: u32,
+}
+
+/// Why [`swing_modulo_schedule`] left a whole function as it was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NotPipelined {
+    /// An instruction uses a value laid out after it. LIR asks only that a definition dominate
+    /// its uses, so a block may be laid out before the block that dominates it; the rewrite
+    /// copies blocks in layout order through one value map, and such a use would be copied
+    /// before its definition has a new number (an unset operand the verifier refuses, which
+    /// fails the build).
+    UseBeforeDefInLayout,
+}
+
+/// The first reason the rewrite cannot copy `view`, if there is one.
+fn not_pipelined(view: &View<'_>) -> Option<NotPipelined> {
+    let mut later = false;
+    for inst in 0..view.len() {
+        for_each_use(view, inst, |v| later |= to_idx(v) >= inst);
+        if later {
+            return Some(NotPipelined::UseBeforeDefInLayout);
+        }
+    }
+    None
 }
 
 /// Output of [`swing_modulo_schedule`].
@@ -1835,6 +1861,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
         loads_hoisted: to_u32(plan.stage0_loads.len()),
         res_mii: plan.res_mii,
         rec_mii: plan.rec_mii,
+        declined_use_before_def: 0,
     };
     Ok(Some((func, stats)))
 }
@@ -1850,6 +1877,13 @@ pub fn swing_modulo_schedule<A: Allocator + Copy>(
     let mut cur = view.to_func_in(alloc);
     let mut stats = ModuloSchedStats::default();
     for _ in 0..MAX_PIPELINED_LOOPS {
+        match not_pipelined(&cur.view()) {
+            Some(NotPipelined::UseBeforeDefInLayout) => {
+                stats.declined_use_before_def = 1;
+                break;
+            }
+            None => {}
+        }
         let Some((next, one)) = pipeline_one_loop(cur.view(), opts, alloc)? else {
             break;
         };
