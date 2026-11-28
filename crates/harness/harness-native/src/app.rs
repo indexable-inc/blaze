@@ -1340,7 +1340,7 @@ impl App {
                     .map(|n| n.s.as_str().to_owned())
                     .unwrap_or_default();
                 let cwd =
-                    o.try_cloned::<&model::Cwd>().map(|n| tilde(me.config.home(), n.s.as_str())).unwrap_or_default();
+                    o.try_cloned::<&model::Cwd>().map(|n| tilde(self.config.home(), n.s.as_str())).unwrap_or_default();
                 let code = o.try_cloned::<&model::ExitCode>().map(|c| c.code);
                 let join = |v: Vec<String>| {
                     v.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  \u{00B7}  ")
@@ -2096,7 +2096,7 @@ impl App {
         let title = self.agent_titles().remove(&kind).unwrap_or_else(|| kind.clone());
         let why = match (&c.model, entry, &c.effort) {
             (Some(m), Some(None), _) => Some(format!("{m}, the model last used, is no longer offered by {title}. Pick one.")),
-            (Some(m), Some(Some(x)), Some(e)) if !x.efforts.contains(e) => {
+            (Some(m), Some(Some(x)), Some(e)) if !x.efforts.iter().any(|f| *f == e.as_str()) => {
                 Some(format!("{m} no longer takes effort {e}, the effort last used. Pick a model."))
             }
             _ => None,
