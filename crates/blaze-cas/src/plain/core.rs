@@ -30,11 +30,10 @@
 // The process heap only where bytes cross into blaze-core's effects, which own process-heap
 // vectors (`Effect::Append { bytes: Vec<u8> }`): a batch's payloads, a segment's pieces, a
 // manifest's encoding. Everything else the store keeps is in the caller's `A` (rule 75).
-use std::alloc::Allocator;
+use core::{alloc::Allocator, time::Duration};
 use std::{
     alloc::Global,
     collections::{BTreeMap, BTreeSet},
-    time::Duration,
 };
 
 use blaze_core::{Completion, Done, Effect, Extent, FileName, LockMode, Tag as EffectTag};
@@ -860,8 +859,8 @@ impl<A: Allocator + Clone> PartialEq for PlainConfig<A> {
 
 impl<A: Allocator + Clone> Eq for PlainConfig<A> {}
 
-impl<A: Allocator + Clone> std::fmt::Debug for PlainConfig<A> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<A: Allocator + Clone> core::fmt::Debug for PlainConfig<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("PlainConfig")
             .field("dir", &self.dir)
             .field("tags", &self.tags)
@@ -968,8 +967,8 @@ impl PutError {
     }
 }
 
-impl std::fmt::Display for PutError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for PutError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             PutError::NotWritable { namespace } => write!(f, "a put names namespace {:x}, which this store does not write: a machine that is not a trusted writer writes only the local namespace", namespace.0),
             PutError::Mismatch(two) => write!(f, "{two}"),
@@ -1045,8 +1044,8 @@ impl<A: Allocator + Clone> PartialEq for Committed<A> {
 
 impl<A: Allocator + Clone> Eq for Committed<A> {}
 
-impl<A: Allocator + Clone> std::fmt::Debug for Committed<A> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<A: Allocator + Clone> core::fmt::Debug for Committed<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Committed").field("generation", &self.generation).field("segments", &self.segments).finish()
     }
 }
@@ -1988,7 +1987,7 @@ impl<A: Allocator + Clone> Stream<A> {
 
 /// The proof a written segment reaches its flip with (states.md item 21).
 mod proof {
-    use std::alloc::Allocator;
+    use core::alloc::Allocator;
 
     use super::Writing;
 
@@ -2233,7 +2232,7 @@ pub struct Plain<A: Allocator + Clone> {
     /// The boot every proof here holds for.
     boot: Boot,
     /// Full checks made by this process, and reads (the per-read count stays zero).
-    checks: std::cell::Cell<Checks>,
+    checks: core::cell::Cell<Checks>,
     /// Each segment this process checked in full, in order: for the oracle, which fails on a
     /// segment checked twice in one boot.
     checked_ids: Vec<u64, A>,
@@ -2599,7 +2598,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// its cursors), cleared: what the merge meter checks beside the writes in flight.
     #[cfg(test)]
     pub(crate) fn take_merge_held_most(&mut self) -> u64 {
-        std::mem::take(&mut self.merge_held_most)
+        core::mem::take(&mut self.merge_held_most)
     }
 
     #[cfg(test)]
@@ -2696,7 +2695,7 @@ impl<A: Allocator + Clone> Plain<A> {
             last_hit: None,
             hint_gen: None,
             boot: Boot(cfg.boot),
-            checks: std::cell::Cell::new(Checks::default()),
+            checks: core::cell::Cell::new(Checks::default()),
             checked_ids: Vec::new_in(a()),
             sealed_ids: Vec::new_in(a()),
             scrubbing: None,
@@ -3715,7 +3714,7 @@ impl<A: Allocator + Clone> Plain<A> {
             let kept = held.batch.payload(&entry);
             return Err(PutError::Mismatch(two_values(&key, Holder::ThisProcess, entry.tag, kept, tag, value)));
         }
-        if let Some((mapped, entry)) = self.find_in(std::slice::from_ref(&namespace), &key) {
+        if let Some((mapped, entry)) = self.find_in(core::slice::from_ref(&namespace), &key) {
             if same(&entry) {
                 return Ok(Put::Same);
             }
@@ -7164,7 +7163,7 @@ impl<A: Allocator + Clone> Plain<A> {
         stats: Sliced,
         effects: &mut Vec<Effect>,
     ) {
-        if std::mem::take(&mut self.fold_asked) {
+        if core::mem::take(&mut self.fold_asked) {
             self.folding = Some(Folded { seg, candidates, orphans, evict, stats });
             self.phase = Phase::Ready;
             return;
@@ -7315,7 +7314,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// The new generation, built on `base` (read under the lock): the change, what the open
     /// found, and what is retired past its grace.
     fn build(&mut self, base: Base, fresh: bool, now_ns: u64, effects: &mut Vec<Effect>) {
-        let Phase::Flipping(mut flip) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("a build is a flip's") };
+        let Phase::Flipping(mut flip) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("a build is a flip's") };
         let base_gen = base.manifest.generation;
         // Preserve the unmodified on-disk `(slot, manifest)` for in-place refresh if a compaction
         // slice aborts due to a concurrent commit (avoids dropping/reopening the store and keeps
@@ -7345,7 +7344,7 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         let current_log = base.slot.map(|it| it.log);
         let empty_orphans = self.alloc_vec();
-        let orphans: Vec<(u64, bool), A> = std::mem::replace(&mut self.orphans, empty_orphans);
+        let orphans: Vec<(u64, bool), A> = core::mem::replace(&mut self.orphans, empty_orphans);
         let adopt_orphans = |m: &mut Manifest, list: &[(u64, bool)]| {
             for &(id, log) in list {
                 let named = if log { Some(id) == current_log } else { m.segments.iter().any(|it| it.id == id) };
@@ -7683,7 +7682,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // Marks of losses whose report this process handed to its caller are cleared (rows
         // another process cleared already, or that a commit named again, need nothing); a
         // mark not yet written stays clearable for the flip after the one that writes it.
-        let clearable = std::mem::replace(&mut self.clearable, Vec::new_in(self.alloc.clone()));
+        let clearable = core::mem::replace(&mut self.clearable, Vec::new_in(self.alloc.clone()));
         for id in clearable {
             if self.marks.iter().any(|(it, _)| *it == id) {
                 self.clearable.push(id);
@@ -7696,7 +7695,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // The losses this open found are marked in the rows this same manifest retires them
         // with: on disk with the retirement, so a failure or a crash anywhere after the slot
         // lands leaves them for the next open to report.
-        for (id, mark) in std::mem::replace(&mut self.marks, Vec::new_in(self.alloc.clone())) {
+        for (id, mark) in core::mem::replace(&mut self.marks, Vec::new_in(self.alloc.clone())) {
             if let Some(row) = m.retired.iter_mut().find(|it| it.id == id && !it.log) {
                 row.lost = if self.plant() == Plant::ClearMarkAtOnce { None } else { Some(mark) };
             }
@@ -7854,7 +7853,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// Unlocked: the new generation is this process's; files past their grace are unlinked,
     /// then what it names and this process has not mapped is mapped.
     fn flipped(&mut self, effects: &mut Vec<Effect>) {
-        let Phase::Flipping(flip) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("an unlock is a flip's") };
+        let Phase::Flipping(flip) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("an unlock is a flip's") };
         let flip = *flip;
         if let Some(staged) = flip.bloom_staged {
             effects.push(Effect::Remove { file: staged.file, tag: self.tag(BLOOM_CLEANUP, 0) });
@@ -8006,7 +8005,7 @@ impl<A: Allocator + Clone> Plain<A> {
         // The slot names the log this flip wrote its manifest to.
         self.log_lost = false;
         if self.commit_durability.orders_before_flip() && (self.plant() == Plant::FlipBeforeSync || self.plant() == Plant::MergeFlipsBeforeSync) {
-            for (i, file) in std::mem::replace(&mut self.late_sync, Vec::new_in(self.alloc.clone())).into_iter().enumerate() {
+            for (i, file) in core::mem::replace(&mut self.late_sync, Vec::new_in(self.alloc.clone())).into_iter().enumerate() {
                 effects.push(Effect::Barrier { file, tag: self.tag(LATE_SYNC, i.saturate::<u32>()) });
             }
         }
@@ -8025,7 +8024,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// A refused commit's outcome: `why`, its roots and held records kept for the next.
     fn commit_refused(&mut self, why: StoreError, roots: Vec<RootEdit, A>) {
         self.committed = Some(Err(why));
-        let later = std::mem::replace(&mut self.roots_pending, roots);
+        let later = core::mem::replace(&mut self.roots_pending, roots);
         self.roots_pending.extend(later);
         self.sealed_back();
         self.phase = Phase::Ready;
@@ -8042,7 +8041,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// [`Plain::carried`].
     fn carry(&mut self, segs: Vec<(Segment, FileName), A>, started_ns: u64, roots: Vec<RootEdit, A>, effects: &mut Vec<Effect>) {
         self.carry_rounds += 1;
-        let carrying = std::mem::replace(&mut self.carrying, Vec::new_in(self.alloc.clone()));
+        let carrying = core::mem::replace(&mut self.carrying, Vec::new_in(self.alloc.clone()));
         let mut out = Batch::new(Namespace::LOCAL);
         for &(segment, key) in carrying.iter() {
             // Each key once: `reused` lists it with the one segment its lookup found.
@@ -8087,7 +8086,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// A refused commit's held records are held again, for the next.
     fn sealed_back(&mut self) {
-        let sealed = std::mem::replace(&mut self.sealed, Vec::new_in(self.alloc.clone()));
+        let sealed = core::mem::replace(&mut self.sealed, Vec::new_in(self.alloc.clone()));
         for old in &sealed {
             let held = self.held.iter_mut().find(|it| it.batch.namespace == old.batch.namespace).expect("one held batch for each namespace written");
             for entry in &old.batch.entries {
@@ -8291,7 +8290,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// times, and more than once only across a crash or a failure between its report and the
     /// flip that clears it.
     pub fn handed(&mut self) {
-        let reported = std::mem::replace(&mut self.unreported, Vec::new_in(self.alloc.clone()));
+        let reported = core::mem::replace(&mut self.unreported, Vec::new_in(self.alloc.clone()));
         for id in reported {
             if !self.clearable.contains(&id) {
                 self.clearable.push(id);
@@ -8449,7 +8448,7 @@ impl<A: Allocator + Clone> Plain<A> {
         self.order_view();
         match then {
             Then::Commit => {
-                let segments = std::mem::replace(&mut self.committing, Vec::new_in(self.alloc.clone()));
+                let segments = core::mem::replace(&mut self.committing, Vec::new_in(self.alloc.clone()));
                 for id in segments.iter() {
                     if let Some(row) = self.manifest.segments.iter().find(|it| it.id == *id) {
                         self.written_here += row.file_len();
@@ -8748,7 +8747,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             }
             (LIST, Phase::CheckLog { .. }) => {
-                let Phase::CheckLog { ctx, slots, at, why } = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let Phase::CheckLog { ctx, slots, at, why } = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
                 let Done::Listed(listed) = done else {
                     return Err(fail("listing", &self.cfg.dir, &done).unwrap_or_else(|| unexpected("listing")));
                 };
@@ -8828,7 +8827,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Err(fail("listing", &self.cfg.dir, &done).unwrap_or_else(|| unexpected("listing")));
                 };
                 let generation = self.manifest.generation;
-                for (seg, file, why) in std::mem::replace(&mut self.unopened, Vec::new_in(self.alloc.clone())) {
+                for (seg, file, why) in core::mem::replace(&mut self.unopened, Vec::new_in(self.alloc.clone())) {
                     let leaf = file.as_str().rsplit('/').next().unwrap_or(file.as_str());
                     if listed.iter().any(|(name, _)| name.as_str().rsplit('/').next() == Some(leaf)) {
                         // Here, and its map failed: the failure, by name, never a loss.
@@ -8851,7 +8850,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Err(unexpected("sealing"));
                 }
                 if left == 0 {
-                    let Phase::Sealing { ids, .. } = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("sealing") };
+                    let Phase::Sealing { ids, .. } = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!("sealing") };
                     self.start_flip(Change::Seal { ids }, effects);
                 }
                 Ok(())
@@ -8884,7 +8883,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if let Some(why) = fail("making a segment", &writing.file, &done) {
                     return Err(why);
                 }
-                let pieces = std::mem::replace(&mut writing.pieces, Vec::new_in(self.alloc.clone()));
+                let pieces = core::mem::replace(&mut writing.pieces, Vec::new_in(self.alloc.clone()));
                 writing.left = pieces.len() as u32;
                 let file = writing.file.share();
                 for (i, (at, bytes)) in pieces.into_iter().enumerate() {
@@ -8922,7 +8921,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if writing.left > 0 {
                     return Ok(());
                 }
-                let Phase::Writing(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let Phase::Writing(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
                 if writing.stream.is_some() {
                     // A copy, under its temporary name: named by its digest now.
                     self.named_copy(*writing, *why, effects);
@@ -8935,7 +8934,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if let Some(why) = fail("renaming a merge's copy to its digest's name", &writing.file, &done) {
                     return Err(why);
                 }
-                let Phase::Renaming(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let Phase::Renaming(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
                 self.segment_done(*writing, *why, batches, records, effects);
                 Ok(())
             }
@@ -8943,7 +8942,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if let Some(why) = fail("removing a merge's copy whose bytes are named already", temp, &done) {
                     return Err(why);
                 }
-                let Phase::Unwriting { writing, why, .. } = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let Phase::Unwriting { writing, why, .. } = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
                 if let Why::Compact { candidates, stats } = &*why
                     && candidates.contains(&writing.seg.id)
                 {
@@ -8975,7 +8974,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if !matches!(done, Done::Ordered | Done::Synced) {
                     return Err(unexpected("ordering a segment"));
                 }
-                let Phase::SyncingSegment(writing, why) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+                let Phase::SyncingSegment(writing, why) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
                 self.segment_written(Synced::by_sync(*writing), *why, batches, records, effects);
                 Ok(())
             }
@@ -9025,7 +9024,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if let Some(why) = fail("making a manifest log", &flip.log, &done) {
                     return Err(why);
                 }
-                let bytes = std::mem::take(&mut flip.manifest_bytes);
+                let bytes = core::mem::take(&mut flip.manifest_bytes);
                 effects.push(Effect::WriteAt { file: flip.log.share(), at: 0, bytes, tag: self.tag(LOG_WRITE, 0) });
                 Ok(())
             }
@@ -9154,7 +9153,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// The flip lock is held: the head is read again, under it.
     fn phase_ctx_read_head(&mut self, effects: &mut Vec<Effect>) {
-        let Phase::Flipping(flip) = std::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
+        let Phase::Flipping(flip) = core::mem::replace(&mut self.phase, Phase::Broken) else { unreachable!() };
         self.flip_parked = Some(flip);
         self.phase = Phase::ReadHead(Ctx::Flip);
         effects.push(Effect::ReadAll { file: self.head.share(), tag: self.tag(HEAD_READ, 0) });
@@ -9265,7 +9264,7 @@ impl<A: Allocator + Clone> Plain<A> {
 /// The list of pieces in `alloc`, the store's.
 fn laid_of<A: Allocator + Clone>(mut out: Batch, alloc: A) -> Result<Laid<A>, StoreError> {
     let namespace = out.namespace;
-    let mut entries = std::mem::take(&mut out.entries);
+    let mut entries = core::mem::take(&mut out.entries);
     for entry in entries.iter_mut() {
         entry.at += HEADER as u64;
     }
