@@ -3662,25 +3662,28 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                             tokens: FragmentTokens::from_option(tokens),
                             synthetic_blocks: &synthetic_blocks,
                         };
-                        let mut work = |s: Alloc<'_>| {
-                            make_modules(self.base, self.run, src.module, &mods, place, src.depth.saturating_add(1), &mut bodies, s);
+                        // The hook hands an arena (23f3e85b72); `make_modules` stays
+                        // allocator-general and takes the downgrade. Kept: the crate's own bump,
+                        // as `expand_decls`'s.
+                        let mut work = |s: Arena<'_>| {
+                            make_modules(self.base, self.run, src.module, &mods, place, src.depth.saturating_add(1), &mut bodies, s.alloc());
                         };
                         if (self.scratch)(&mut work) == crate::task::Scratch::Kept {
-                            work(home);
+                            work(Arena::of(self.base.bump));
                         }
                     }
                     add_lowered(self.run, call, At::Expansion(call), out);
                     if !bodies.is_empty() {
-                        let mut work = |s: Alloc<'_>| {
+                        let mut work = |s: Arena<'_>| {
                             if let Some(tok) = tokens {
                                 let deferred = || tok;
-                                blocks_of(self.base, self.run, &bodies, Some(made), s, Some(&deferred));
+                                blocks_of(self.base, self.run, &bodies, Some(made), s.alloc(), Some(&deferred));
                             } else {
-                                blocks_of(self.base, self.run, &bodies, Some(made), s, None);
+                                blocks_of(self.base, self.run, &bodies, Some(made), s.alloc(), None);
                             }
                         };
                         if (self.scratch)(&mut work) == crate::task::Scratch::Kept {
-                            work(home);
+                            work(Arena::of(self.base.bump));
                         }
                     }
                     if (!mods.is_empty() || !bodies.is_empty())
