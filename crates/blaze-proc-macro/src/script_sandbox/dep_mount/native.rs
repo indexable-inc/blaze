@@ -175,7 +175,14 @@ pub fn lay_with_area<'a>(work: &str, rel: &str, file_area: Option<&Path>, produc
             let at = format!("{under}/{name}");
             let path = bstd::path::Path::new(&at).map_err(|_| failed(format!("{name}: not a relative path")))?;
             let file = world.create(&cx, &path).map_err(|e| failed(format!("{name}: {e}")))?;
-            file.write_at(&cx, 0, bytes, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
+            // A failed write closes the file before its error is told: the handle is linear,
+            // and `?` on the write left it open, dropped.
+            if let Err(e) = file.write_at(&cx, 0, bytes, Durable::No) {
+                return Err(match file.close(&cx, Durable::No) {
+                    Ok(_) => failed(format!("{name}: {e}")),
+                    Err(closed) => failed(format!("{name}: {e}; and its close: {closed}")),
+                });
+            }
             file.close(&cx, Durable::No).map_err(|e| failed(format!("{name}: {e}")))?;
         }
         if let Some(area) = file_area {
