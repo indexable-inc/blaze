@@ -23,6 +23,8 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+// Below bstd (bstd's `map` re-exports it): core and blaze-own only outside the tests.
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 // The tests' models and printing.
