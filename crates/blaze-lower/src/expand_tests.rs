@@ -105,7 +105,7 @@ struct Def<'b> {
 
 fn expanding_defs<'t>(defs: &[Def<'_>], text: &'t str) -> Lowered<'static, 't> {
     let mut expander = by_name(defs);
-    let l = match lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()) {
+    let l = match lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     };
@@ -121,7 +121,7 @@ fn by_name(defs: &[Def<'_>]) -> ByName<'static, 'static, Host> {
 fn by_name_with<C: ExpandCx>(defs: &[Def<'_>], host: C) -> ByName<'static, 'static, C> {
     let mut rules: StdVec<(&'static str, Prepared<'static>)> = StdVec::new();
     for d in defs {
-        let stream = lex(d.body, Edition::E2024, Alloc::global()).expect("the rules lex");
+        let stream = lex(d.body, Edition::E2024, blaze_own::testing::heap().alloc()).expect("the rules lex");
         let def_at = if d.external { external_at() } else { at() };
         let def = match d.macro2 {
             false => MacroDefinition::rules(stream, def_at),
@@ -131,7 +131,7 @@ fn by_name_with<C: ExpandCx>(defs: &[Def<'_>], host: C) -> ByName<'static, 'stat
         rules.push((d.name, prepare(def).expect("the rules compile")));
     }
     let rules: &'static [(&'static str, Prepared<'static>)] = Box::leak(rules.into_boxed_slice());
-    ByName::new(rules, at(), host, Alloc::global())
+    ByName::new(rules, at(), host, blaze_own::testing::heap().alloc())
 }
 
 /// A body's host as the ladder's is (front2 body_host.rs): `file!()` is `src/lib.rs`, and
@@ -171,7 +171,7 @@ impl ExpandCx for Placing {
 fn placed_dump(defs: &[(&'static str, &str)], text: &str) -> String {
     let defs: StdVec<Def> = defs.iter().map(|&(name, body)| Def { name, body, macro2: false, external: false }).collect();
     let mut expander = by_name_with(&defs, Placing);
-    let l = match lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()) {
+    let l = match lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     };
@@ -203,7 +203,7 @@ fn line_in_eager_input_is_placed_at_the_written_call() {
 
 pub(crate) fn dump_of(l: &Lowered<'_, '_>) -> String {
     let mut out = String::new();
-    crate::dump::dump(&l.view(), Alloc::global(), &mut out).expect("a String takes every write");
+    crate::dump::dump(&l.view(), blaze_own::testing::heap().alloc(), &mut out).expect("a String takes every write");
     out
 }
 
@@ -330,14 +330,14 @@ fn a_body_that_fans_out_is_refused_at_the_budget() {
 fn lower_items(defs: &[(&'static str, &str)], text: &str) -> (crate::FileStats, Records) {
     let mut rules: StdVec<(&'static str, Prepared<'static>)> = StdVec::new();
     for (name, body) in defs {
-        let stream = lex(body, Edition::E2024, Alloc::global()).expect("the rules lex");
+        let stream = lex(body, Edition::E2024, blaze_own::testing::heap().alloc()).expect("the rules lex");
         let def: &'static MacroDefinition<'static> = Box::leak(Box::new(MacroDefinition::rules(stream, at())));
         rules.push((name, prepare(def).expect("the rules compile")));
     }
     let rules: &'static [(&'static str, Prepared<'static>)] = Box::leak(rules.into_boxed_slice());
-    let mut expander = ByName::new(rules, at(), Host, Alloc::global());
+    let mut expander = ByName::new(rules, at(), Host, blaze_own::testing::heap().alloc());
     let mut records = Records::default();
-    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, Alloc::global());
+    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, blaze_own::testing::heap().alloc());
     (stats, records)
 }
 
@@ -454,8 +454,8 @@ fn a_format_argument_may_be_a_format_call() {
             Ok(0)
         }
     }
-    let mut tys = blaze_typeck::PortableTys::new_in(Alloc::global());
-    let converted = crate::typeck::to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, Alloc::global());
+    let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let converted = crate::typeck::to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut Infer, blaze_own::testing::heap().alloc());
     assert!(converted.is_ok(), "{:?}\n{dump}", converted.err());
 }
 
@@ -484,8 +484,8 @@ fn converts(l: &Lowered<'_, '_>) -> Result<(), String> {
     if !unhandled.is_empty() || !v.diags.is_empty() {
         return Err(format!("unhandled {unhandled:?}, diagnostics {:?}\n{}", v.diags, dump_of(l)));
     }
-    let mut tys = blaze_typeck::PortableTys::new_in(Alloc::global());
-    match crate::typeck::to_typeck(&v, blaze_typeck::ItemKey(0), &mut tys, &mut Infer, Alloc::global()) {
+    let mut tys = blaze_typeck::PortableTys::new_in(blaze_own::testing::heap().alloc());
+    match crate::typeck::to_typeck(&v, blaze_typeck::ItemKey(0), &mut tys, &mut Infer, blaze_own::testing::heap().alloc()) {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("{e:?}\n{}", dump_of(l))),
     }
@@ -620,7 +620,7 @@ impl crate::Sink for Records {
     fn record(&mut self, item: &crate::ItemRef<'_>, what: crate::What, _: ContentId, outcome: crate::Outcome<'_, '_>) {
         let crate::Outcome::Record { view, .. } = outcome else { panic!("{}: needs cfg", item.item_text()) };
         let mut out = String::new();
-        crate::dump::dump(&view, Alloc::global(), &mut out).expect("a String takes every write");
+        crate::dump::dump(&view, blaze_own::testing::heap().alloc(), &mut out).expect("a String takes every write");
         let unhandled: StdVec<_> = view.unhandled().collect();
         if !(unhandled.is_empty() && view.diags.is_empty()) {
             out = format!("UNCLEAN {unhandled:?} {:?}\n{out}", view.diags);
@@ -656,9 +656,9 @@ enum Reach {
 }
 ";
     let rules: &'static [(&'static str, Prepared<'static>)] = &[];
-    let mut expander = ByName::new(rules, at(), Host, Alloc::global());
+    let mut expander = ByName::new(rules, at(), Host, blaze_own::testing::heap().alloc());
     let mut records = Records::default();
-    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, Alloc::global());
+    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, blaze_own::testing::heap().alloc());
     assert_eq!((stats.macro_calls_expanded, stats.macro_calls_unsupported, stats.macro_calls_failed), (2, 0, 0));
     let unclean: StdVec<_> = records.0.iter().filter(|(_, _, d)| d.starts_with("UNCLEAN")).collect();
     assert!(unclean.is_empty(), "{unclean:#?}");
@@ -738,14 +738,14 @@ pub fn main(cx: &Cx, out: Out) -> Result<(), Error> {
 ";
     let mut rules: StdVec<(&'static str, Prepared<'static>)> = StdVec::new();
     for (name, body) in [("main", BSTD_MAIN), ("launch_body", LAUNCH_BODY)] {
-        let stream = lex(body, Edition::E2024, Alloc::global()).expect("the rules lex");
+        let stream = lex(body, Edition::E2024, blaze_own::testing::heap().alloc()).expect("the rules lex");
         let def: &'static MacroDefinition<'static> = Box::leak(Box::new(MacroDefinition::rules(stream, at())));
         rules.push((name, prepare(def).expect("the rules compile")));
     }
     let rules: &'static [(&'static str, Prepared<'static>)] = Box::leak(rules.into_boxed_slice());
-    let mut expander = ByName::new(rules, at(), Host, Alloc::global());
+    let mut expander = ByName::new(rules, at(), Host, blaze_own::testing::heap().alloc());
     let mut records = Records::default();
-    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, Alloc::global());
+    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, blaze_own::testing::heap().alloc());
     let unclean: StdVec<_> = records.0.iter().filter(|(_, _, d)| d.starts_with("UNCLEAN")).collect();
     assert!(unclean.is_empty(), "{unclean:#?}");
     assert_eq!((stats.macro_calls_expanded, stats.macro_calls_failed), (1, 0), "{:#?}", records.0);
@@ -811,7 +811,7 @@ fn an_expanded_bodys_ranges_read_their_own_bytes() {
     let r = v.expr_range(ExprId(0)).expect("a range");
     assert!(matches!(other.view().text_at(r), Err(crate::TextAt::OtherView(_))));
     // A record opened with a text other than its own: refused once, at the open.
-    let record = l.columns.to_record(Alloc::global());
+    let record = l.columns.to_record(blaze_own::testing::heap().alloc());
     assert!(matches!(crate::open(&record, other_text), Err(crate::Open::ItemText { .. })));
     let reopened = crate::open(&record, text).expect("the record opens with its own text");
     let r = reopened.expr_range(ExprId(0)).expect("a range");
@@ -837,9 +837,9 @@ struct G<X> { a: X }
 
 fn derived(text: &str) -> (crate::FileStats, Records) {
     let rules: &'static [(&'static str, Prepared<'static>)] = &[];
-    let mut expander = ByName::new(rules, at(), Host, Alloc::global());
+    let mut expander = ByName::new(rules, at(), Host, blaze_own::testing::heap().alloc());
     let mut records = Records::default();
-    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, Alloc::global());
+    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, blaze_own::testing::heap().alloc());
     (stats, records)
 }
 
@@ -1182,9 +1182,9 @@ fn f() -> u32 { seven!() }
 fn g() {}
 ";
     let lists = crate::by_name::Lists { rules: &[], builtin_at: at(), then: Some(&Procs) };
-    let mut expander = ByName::with_names(&lists, ProcHost, Alloc::global());
+    let mut expander = ByName::with_names(&lists, ProcHost, blaze_own::testing::heap().alloc());
     let mut records = Records::default();
-    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, Alloc::global());
+    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, blaze_own::testing::heap().alloc());
     assert_eq!((stats.macro_calls_expanded, stats.macro_calls_failed), (2, 0), "{stats:#?}");
     assert_eq!(stats.body_calls_expanded, 1, "{stats:#?}");
     let unclean: StdVec<_> = records.0.iter().filter(|(_, _, d)| d.starts_with("UNCLEAN")).collect();
@@ -1271,8 +1271,8 @@ fn a_braced_cfg_select_in_a_block_is_answered_by_the_body_s_cfg_set() {
     }
 }";
     let rules: &'static [(&'static str, Prepared<'static>)] = &[];
-    let mut expander = ByName::new(rules, at(), Host, Alloc::global());
-    let Ok(l) = lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()) else { panic!("needs a cfg") };
+    let mut expander = ByName::new(rules, at(), Host, blaze_own::testing::heap().alloc());
+    let Ok(l) = lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()) else { panic!("needs a cfg") };
     let f = expander.findings();
     assert!(f.is_empty(), "{f:#?}\n{}", dump_of(&l));
     assert_eq!(l.view().unhandled().count(), 0, "{}", dump_of(&l));
@@ -1291,9 +1291,9 @@ fn an_item_position_cfg_select_is_answered_by_the_file_s_cfg_set() {
 }
 ";
     let rules: &'static [(&'static str, Prepared<'static>)] = &[];
-    let mut expander = ByName::new(rules, at(), Host, Alloc::global());
+    let mut expander = ByName::new(rules, at(), Host, blaze_own::testing::heap().alloc());
     let mut records = Records::default();
-    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, Alloc::global());
+    let stats = crate::lower_file(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, &mut records, blaze_own::testing::heap().alloc());
     assert_eq!((stats.macro_calls_expanded, stats.macro_calls_unsupported, stats.macro_calls_failed), (1, 0, 0));
     let made: StdVec<&String> = records.0.iter().filter(|(_, w, _)| *w == crate::What::Signature).map(|(t, _, _)| t).collect();
     assert!(made.iter().any(|t| t.contains("on_unix")) && !made.iter().any(|t| t.contains("elsewhere")), "{made:#?}");
@@ -1330,8 +1330,8 @@ fn an_expression_cfg_select_with_a_block_arm_lowers() {
     }
 }";
     let rules: &'static [(&'static str, Prepared<'static>)] = &[];
-    let mut expander = ByName::new(rules, at(), Host, Alloc::global());
-    let Ok(l) = lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()) else { panic!("needs a cfg") };
+    let mut expander = ByName::new(rules, at(), Host, blaze_own::testing::heap().alloc());
+    let Ok(l) = lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()) else { panic!("needs a cfg") };
     let f = expander.findings();
     assert!(f.is_empty(), "{f:#?}\n{}", dump_of(&l));
     let v = l.view();
@@ -1383,7 +1383,7 @@ fn an_expanded_panic_block_checks_as_never() {
         let l = expanding(&[panic], text);
         let v = l.view();
         assert_eq!(v.unhandled().count(), 0, "{}", dump_of(&l));
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut tys = PortableTys::new_in(alloc);
         let body = match crate::typeck::to_typeck(&v, owner, &mut tys, &mut NoTypes, alloc) {
             Ok(b) => b,
@@ -1406,9 +1406,9 @@ fn an_expanded_panic_block_checks_as_never() {
 #[test]
 fn a_failed_body_call_is_a_finding_naming_its_path_and_error() {
     let rules: &'static [(&'static str, Prepared<'static>)] = &[];
-    let mut expander = ByName::new(rules, at(), Host, Alloc::global());
+    let mut expander = ByName::new(rules, at(), Host, blaze_own::testing::heap().alloc());
     let text = "fn f() { compile_error!(\"no way\") }";
-    let Ok(_) = lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()) else { panic!("needs a cfg") };
+    let Ok(_) = lower_body_expanding(text, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()) else { panic!("needs a cfg") };
     let f = expander.findings();
     assert_eq!(f.len(), 1, "{f:#?}");
     assert_eq!(f[0].path.as_str(), "compile_error");
@@ -1449,7 +1449,7 @@ fn const_set_pattern_types_parse_and_lower_to_ty_pat_in() {
     let src = "fn f(x: SemVer is in [V1, V2, V3]) -> SemVer is in VERSIONS { let a: SemVer is in VERSIONS = x; let b: pattern_type!(SemVer is in [V1, V2, V3]) = a; b }";
 
     // Signature lowering: parameter and return type (`-> SemVer is in VERSIONS { ... }` must not consume the body).
-    let sig = crate::lower_signature(src, Edition::E2024, &mut Unix, Alloc::global()).expect("lower signature");
+    let sig = crate::lower_signature(src, Edition::E2024, &mut Unix, blaze_own::testing::heap().alloc()).expect("lower signature");
     let sv = sig.view();
     let sig_unhandled: StdVec<_> = sv.unhandled().collect();
     assert!(sig_unhandled.is_empty(), "unhandled {sig_unhandled:?}\n{}", dump_of(&sig));
@@ -1552,11 +1552,11 @@ fn expanding_marked<'t>(defs: &[(&'static str, &str)], text: &'t str, marked: &[
     let mut expander = by_name(&defs);
     let mark = crate::mark_site::TextMark { site: at().site, transparency: blaze_expand::Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false };
     let rows: StdVec<(u32, crate::mark_site::TextMark)> = marked.iter().map(|&at| (at, mark)).collect();
-    let column = crate::mark_site::column_of_copy(text, &rows, Alloc::global()).expect("the copy's column writes");
+    let column = crate::mark_site::column_of_copy(text, &rows, blaze_own::testing::heap().alloc()).expect("the copy's column writes");
     let column: &'static [u8] = Box::leak(StdVec::from(&column[..]).into_boxed_slice());
     let (column, _) = blaze_expand::origin_column::OriginsRef::open(column).expect("the copy's column opens");
     let marks = crate::mark_site::ItemMarks::of(text, blaze_scope::crate_roots::TextMarks { text, column }).expect("the marks are of the text");
-    match crate::lower_body_expanding_marked(marks, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()) {
+    match crate::lower_body_expanding_marked(marks, Edition::E2024, &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     }

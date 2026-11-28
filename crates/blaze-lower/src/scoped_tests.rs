@@ -221,8 +221,8 @@ fn lowered(text: &str) -> (String, usize, StdVec<(String, u32, String)>) {
 fn lowered_in(krate: usize, text: &str) -> (String, usize, StdVec<(String, u32, String)>) {
     let names = names();
     let scoped = Scoped { names, module: names.root(krate), prepared: Some(Prepares::new_in(test_bump())) };
-    let mut expander = ByName::with_names(&scoped, Host, Alloc::global());
-    let l = lower_body_expanding(text, names.edition(krate), &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
+    let mut expander = ByName::with_names(&scoped, Host, blaze_own::testing::heap().alloc());
+    let l = lower_body_expanding(text, names.edition(krate), &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
     let findings = expander.findings().iter().map(|f| (String::from(&*f.path), f.at.start, std::format!("{}", f.why))).collect();
     (dump_of(&l), l.view().unhandled().count(), findings)
 }
@@ -352,7 +352,7 @@ fn item_of(krate: usize, segments: &[&str]) -> blaze_id::ItemKey {
     use blaze_scope::names::{self, Written};
     use blaze_scope::{Namespace, PathKind};
     let names = names();
-    names::path(names, names.root(krate), Namespace::Values, Written { kind: PathKind::Crate, segments }, Alloc::global())
+    names::path(names, names.root(krate), Namespace::Values, Written { kind: PathKind::Crate, segments }, blaze_own::testing::heap().alloc())
         .unwrap_or_else(|e| panic!("`crate::{}` of crate {krate}: {e:?}", segments.join("::")))
         .def
         .key
@@ -379,13 +379,13 @@ fn asked_paths(krate: usize, text: &str) -> (StdVec<(String, Option<blaze_id::It
             let hit = match crate::mark_site::site_of(mark, first, absolute, self.0.root(self.1)) {
                 Ok(site) => {
                     // `$crate` names the mark's crate; `self.2` is read for no other path.
-                    let mut p = to_path(absolute, segments, site.dollar_crate.unwrap_or(self.2), Alloc::global());
+                    let mut p = to_path(absolute, segments, site.dollar_crate.unwrap_or(self.2), blaze_own::testing::heap().alloc());
                     // token-mark-2: an item text writes `crate` for another crate's `$crate`; its
                     // mark's crate is `site.dollar_crate` (blaze-scope `crate_roots::root_by_mark`).
                     if let (Some(k), false, Some(&"crate")) = (site.dollar_crate, absolute, segments.first()) {
                         p.kind = blaze_scope::PathKind::DollarCrate(k);
                     }
-                    match names::path(self.0, site.module, ns, Written { kind: p.kind, segments: &p.segments }, Alloc::global()) {
+                    match names::path(self.0, site.module, ns, Written { kind: p.kind, segments: &p.segments }, blaze_own::testing::heap().alloc()) {
                         Ok(r) if r.consumed == p.segments.len() => Some(r.def.key),
                         _ => None,
                     }
@@ -401,12 +401,12 @@ fn asked_paths(krate: usize, text: &str) -> (StdVec<(String, Option<blaze_id::It
     }
     let names = names();
     let scoped = Scoped { names, module: names.root(krate), prepared: Some(Prepares::new_in(test_bump())) };
-    let mut expander = ByName::with_names(&scoped, Host, Alloc::global());
-    let l = lower_body_expanding(text, names.edition(krate), &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
+    let mut expander = ByName::with_names(&scoped, Host, blaze_own::testing::heap().alloc());
+    let l = lower_body_expanding(text, names.edition(krate), &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
     let name = ["user", "dep", "old"][krate];
     let key = CrateItemKey(ContentId::of("blaze-lower scoped test crate", name.as_bytes()));
     let mut ask = Ask(names, krate, key, StdVec::new());
-    resolve(&l.view(), &mut ask, Alloc::global()).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    resolve(&l.view(), &mut ask, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{text}: {e:?}"));
     (ask.3, std::format!("{text}\n{}", dump_of(&l)))
 }
 
@@ -454,9 +454,9 @@ fn a_path_fragment_naming_no_macro_is_a_finding() {
 fn an_environment_read_joins_the_body_s_read_list() {
     let names = names();
     let scoped = Scoped { names, module: names.root(0), prepared: Some(Prepares::new_in(test_bump())) };
-    let mut expander = ByName::with_names(&scoped, Host, Alloc::global());
+    let mut expander = ByName::with_names(&scoped, Host, blaze_own::testing::heap().alloc());
     let text = "fn r() { let _ = dep::option_env!(\"ABSENT\"); }";
-    let l = lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
+    let l = lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
     assert_eq!(l.view().unhandled().count(), 0, "{}", dump_of(&l));
     let reads = expander.reads();
     let seen: StdVec<(blaze_expand::ReadKind, &str)> = reads.list().iter().map(|r| (r.kind, reads.subject(r))).collect();
@@ -471,9 +471,9 @@ fn an_environment_read_joins_the_body_s_read_list() {
 fn a_call_past_the_read_list_s_cap_is_a_finding_naming_the_cap() {
     let names = names();
     let scoped = Scoped { names, module: names.root(0), prepared: Some(Prepares::new_in(test_bump())) };
-    let mut expander = ByName::with_names(&scoped, Host, Alloc::global()).with_read_cap(1);
+    let mut expander = ByName::with_names(&scoped, Host, blaze_own::testing::heap().alloc()).with_read_cap(1);
     let text = "fn r() { let _ = dep::option_env!(\"A\"); let _ = dep::option_env!(\"B\"); }";
-    let l = lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
+    let l = lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
     assert_eq!(l.view().unhandled().count(), 1, "{}", dump_of(&l));
     let reads = expander.reads();
     let seen: StdVec<&str> = reads.list().iter().map(|r| reads.subject(r)).collect();
@@ -508,7 +508,7 @@ impl blaze_expand::ExpandCx for FileHost {
         Ok(false)
     }
     fn include(&self, written: &str, _: blaze_expand::IncludeAs) -> Result<blaze_expand::Included<'_>, blaze_expand::HostError> {
-        let Ok(target) = blaze_expand::include_target(self.root, "src", written, Alloc::global()) else {
+        let Ok(target) = blaze_expand::include_target(self.root, "src", written, blaze_own::testing::heap().alloc()) else {
             return Ok(blaze_expand::Included::Outside);
         };
         let path = target.join("/");
@@ -539,8 +539,8 @@ fn included(text: &str) -> (usize, StdVec<(blaze_expand::ReadKind, String)>) {
 fn included_over<C: blaze_expand::ExpandCx>(text: &str, cx: C) -> (usize, StdVec<(blaze_expand::ReadKind, String)>) {
     let names = names();
     let scoped = Scoped { names, module: names.root(0), prepared: Some(Prepares::new_in(test_bump())) };
-    let mut expander = ByName::with_names(&scoped, cx, Alloc::global());
-    let l = lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
+    let mut expander = ByName::with_names(&scoped, cx, blaze_own::testing::heap().alloc());
+    let l = lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
     let reads = expander.reads();
     (l.view().unhandled().count(), reads.list().iter().map(|r| (r.kind, String::from(reads.subject(r)))).collect())
 }
@@ -592,9 +592,9 @@ fn an_include_reads_under_the_unit_s_source_root_and_is_refused_past_it() {
     let names = names();
     let scoped = Scoped { names, module: names.root(0), prepared: Some(Prepares::new_in(test_bump())) };
     let past = FileHost { root: ReadRoot { origin: Package, package: "reg" }, files: &[] };
-    let mut expander = ByName::with_names(&scoped, past, Alloc::global());
+    let mut expander = ByName::with_names(&scoped, past, blaze_own::testing::heap().alloc());
     let text = call("../../x");
-    lower_body_expanding(&text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()).unwrap_or_else(|need| panic!("needs {:?}", need.atoms));
+    lower_body_expanding(&text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()).unwrap_or_else(|need| panic!("needs {:?}", need.atoms));
     let why: StdVec<String> = expander.findings().iter().map(|f| std::format!("{}", f.why)).collect();
     assert_eq!(why, [String::from("its expansion's error Include (the path leaves the unit's source root: decision D60): `../../x`")]);
 }
@@ -611,9 +611,9 @@ fn an_edit_of_an_included_file_changes_only_the_including_body_s_reads() {
         let names = names();
         let scoped = Scoped { names, module: names.root(0), prepared: Some(Prepares::new_in(test_bump())) };
         let host = FileHost { root: ReadRoot { origin: Checkout, package: "a" }, files: std::vec![("b/g.json", bytes)].leak() };
-        let mut expander = ByName::with_names(&scoped, host, Alloc::global());
-        lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()).unwrap_or_else(|need| panic!("needs {:?}", need.atoms));
-        let mut bytes = blaze_own::Vec::new_in(Alloc::global());
+        let mut expander = ByName::with_names(&scoped, host, blaze_own::testing::heap().alloc());
+        lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()).unwrap_or_else(|need| panic!("needs {:?}", need.atoms));
+        let mut bytes = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
         expander.reads().encode(&mut bytes);
         StdVec::from(&bytes[..])
     };
@@ -635,7 +635,7 @@ fn an_include_of_out_dir_reads_the_script_record_s_file() {
     use blaze_build_script::instr::OutputLimits;
     use blaze_expand::ReadKind::{Env, IncludeStr};
     const OUT: &str = "/target/debug/build/a-0123456789abcdef/out";
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut out = Outputs::read(b"", OUT, OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     out.add_file("x.rs", b"40 + 2", FileLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
     let mut bytes = blaze_own::Vec::new_in(alloc);
@@ -686,7 +686,7 @@ fn an_unresolved_macro_is_a_finding_at_the_call() {
     // The typed cause, not only its text.
     let names = names();
     let scoped = Scoped { names, module: names.root(0), prepared: None };
-    let why = crate::by_name::MacroNames::resolve(&scoped, "dep::nothing", Default::default(), blaze_expand::ProcKind::FnLike, Alloc::global())
+    let why = crate::by_name::MacroNames::resolve(&scoped, "dep::nothing", Default::default(), blaze_expand::ProcKind::FnLike, blaze_own::testing::heap().alloc())
         .map(|_| ());
     assert!(matches!(why, Err(NoMacro::Names(MacroDefError::Path(_)))), "{why:?}");
 }
@@ -772,8 +772,8 @@ fn read_at(text: &str) -> StdVec<(String, Option<blaze_surface::Range>)> {
         inner: Scoped { names, module: names.root(0), prepared: Some(Prepares::new_in(test_bump())) },
         seen: core::cell::RefCell::new(StdVec::new()),
     };
-    let mut expander = ByName::with_names(&recorded, Host, Alloc::global());
-    lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, Alloc::global()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
+    let mut expander = ByName::with_names(&recorded, Host, blaze_own::testing::heap().alloc());
+    lower_body_expanding(text, names.edition(0), &mut Unix, &mut crate::NoModule, &mut expander, blaze_own::testing::heap().alloc()).unwrap_or_else(|need| panic!("{text}: needs {:?}", need.atoms));
     drop(expander);
     recorded.seen.into_inner()
 }

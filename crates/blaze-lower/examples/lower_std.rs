@@ -27,7 +27,7 @@ use blaze_lower::by_name::ByName;
 use blaze_lower::{
     Cfg, CfgAnswer, Edition, Expand, Expansion, FileStats, ItemRef, Outcome, Sink, What, lower_file,
 };
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Heap};
 
 /// A cfg set like a 64-bit Unix host's, answering every atom (no `Need`).
 struct Host;
@@ -95,15 +95,15 @@ impl Expand for NoExpand {
 
 /// The census's host for expansions: an empty environment, no files to include, and no
 /// answer for a position (each such call is counted as failed, never guessed); `cfg!` answered
-/// under [`Host`]'s cfg set.
-struct Census;
+/// under [`Host`]'s cfg set. It holds the process heap `main` handed down.
+struct Census(&'static Heap);
 
 impl ExpandCx for Census {
     fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
         Ok(None)
     }
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        blaze_lower::cfg_outcome(predicate, &mut Host, Alloc::global())
+        blaze_lower::cfg_outcome(predicate, &mut Host, self.0.alloc())
     }
     fn include(&self, _: &str, _: IncludeAs) -> Result<Included<'_>, HostError> {
         Ok(Included::Missing)
@@ -132,24 +132,26 @@ fn def_at() -> DefAt {
 }
 
 /// Every `macro_rules!` definition in `texts`, by name, compiled once (leaked: they live as
-/// long as the run). A definition `prepare` refuses is counted and left out.
-fn definitions(texts: &[String]) -> (&'static [(&'static str, Prepared<'static>)], usize) {
+/// long as the run). A definition `prepare` refuses is counted and left out. Every stream and
+/// copy is made in `heap`, the process heap `main` handed down.
+fn definitions(texts: &[String], heap: &'static Heap) -> (&'static [(&'static str, Prepared<'static>)], usize) {
+    let alloc = heap.alloc();
     let mut defs = Vec::new();
     let mut refused = 0;
     for text in texts {
-        let Ok(stream) = lex(text, Edition::E2024, Alloc::global()) else { continue };
+        let Ok(stream) = lex(text, Edition::E2024, alloc) else { continue };
         let stream: &'static TokenStream<'static> = Box::leak(Box::new(stream));
-        let Ok(found) = find_calls(stream, Alloc::global()) else { continue };
+        let Ok(found) = find_calls(stream, alloc) else { continue };
         for call in found.iter() {
             let Some(name_at) = call.name else { continue };
             let inner = call.inner();
-            let Ok(body) = stream.copy_in(inner.start as usize..inner.end as usize, Alloc::global()) else { continue };
+            let Ok(body) = stream.copy_in(inner.start as usize..inner.end as usize, alloc) else { continue };
             let def = match call.kind {
                 NestedKind::MacroRules => MacroDefinition::rules(body, def_at()),
                 NestedKind::Macro2 => {
                     let params = match call.params {
                         None => None,
-                        Some(p) => match stream.copy_in(p.start as usize + 1..p.end as usize - 1, Alloc::global()) {
+                        Some(p) => match stream.copy_in(p.start as usize + 1..p.end as usize - 1, alloc) {
                             Ok(params) => Some(params),
                             Err(_) => continue,
                         },
@@ -227,6 +229,8 @@ fn add(into: &mut FileStats, s: &FileStats) {
 }
 
 fn main() {
+    // The program's entry takes the process heap once and hands it down (blaze-own `Heap::process`).
+    let heap = Heap::process();
     let mut args = std::env::args_os().skip(1).peekable();
     let expanding = if args.peek().is_some_and(|a| a == "--no-expand") {
         args.next();
@@ -296,7 +300,7 @@ fn main() {
         static RULES: std::cell::OnceCell<(&'static [(&'static str, Prepared<'static>)], usize)> =
             const { std::cell::OnceCell::new() };
     }
-    let rules_of = || RULES.with(|r| *r.get_or_init(|| if expanding { definitions(&texts) } else { (&[][..], 0) }));
+    let rules_of = || RULES.with(|r| *r.get_or_init(|| if expanding { definitions(&texts, heap) } else { (&[][..], 0) }));
     let (rule_count, refused_rules) = {
         let (rules, refused) = rules_of();
         (rules.len(), refused)
@@ -306,9 +310,9 @@ fn main() {
     let tally = Mutex::new(Tally::default());
     let took = run(&texts, threads, |text| {
         let mut mine = Tally::default();
-        let mut by_name = ByName::new(rules_of().0, def_at(), Census, Alloc::global());
+        let mut by_name = ByName::new(rules_of().0, def_at(), Census(heap), heap.alloc());
         let expand: &mut dyn Expand = if expanding { &mut by_name } else { &mut NoExpand };
-        let stats = lower_file(text, Edition::E2024, &mut Host, &mut blaze_lower::NoModule, expand, &mut mine, Alloc::global());
+        let stats = lower_file(text, Edition::E2024, &mut Host, &mut blaze_lower::NoModule, expand, &mut mine, heap.alloc());
         add(&mut total.lock().expect("no thread panicked holding the stats"), &stats);
         let mut all = tally.lock().expect("no thread panicked holding the tally");
         all.needs += mine.needs;
