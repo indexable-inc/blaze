@@ -168,11 +168,14 @@ impl<T, Q> Answer<T, Q> {
     /// the first need when either is not made ([`Needed::before`]), else absent.
     #[inline]
     pub fn zip<U>(self, other: Answer<U, Q>) -> Answer<(T, U), Q> {
+        // Each arm names the other side's variants: a `_` beside a `Need` arm would read, to the
+        // linearity check, as a `Needed` that may be dropped (it sees one place at a time, not
+        // that the arm above took `(Need, Need)`).
         match (self.0, other.0) {
             (Form::Have(t), Form::Have(u)) => Answer(Form::Have((t, u))),
             (Form::Need(n), Form::Need(later)) => Answer(Form::Need(n.before(later))),
-            (Form::Need(n), _) | (_, Form::Need(n)) => Answer(Form::Need(n)),
-            (Form::Absent, _) | (_, Form::Absent) => Answer(Form::Absent),
+            (Form::Need(n), Form::Have(_) | Form::Absent) | (Form::Have(_) | Form::Absent, Form::Need(n)) => Answer(Form::Need(n)),
+            (Form::Absent, Form::Have(_) | Form::Absent) | (Form::Have(_), Form::Absent) => Answer(Form::Absent),
         }
     }
 

@@ -962,8 +962,15 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         capacity: usize,
     ) -> Result<Self, AllocFailure> {
         let mut vec = Self::new();
-        vec.try_reserve_exact(alloc, capacity)?;
-        Ok(vec)
+        match vec.try_reserve_exact(alloc, capacity) {
+            Ok(()) => Ok(vec),
+            Err(failure) => {
+                // The vector is linear: ended through its one end (`free`, which frees nothing
+                // of an empty one) before the refusal is returned.
+                vec.free(alloc);
+                Err(failure)
+            }
+        }
     }
 
     /// Creates an empty `UnmanagedVec` with room for at least `capacity` elements; panics with

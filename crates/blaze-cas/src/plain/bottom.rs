@@ -263,6 +263,17 @@ impl fmt::Display for BottomError {
     }
 }
 
+impl BottomError {
+    /// The refusal as the driver's completion error, its words kept: the one way a bottom's
+    /// refusal is answered to a caller that waits on a [`Done`] (`refuse`). It takes the error,
+    /// so the refusal is handed on, not dropped after its words were read.
+    #[blaze::consumes]
+    pub fn into_io(self) -> IoError {
+        // alloc: an error's message.
+        IoError(self.to_string())
+    }
+}
+
 /// How long an open waits for one completion of its own.
 pub const STALL: Duration = Duration::from_secs(60);
 
@@ -1086,8 +1097,7 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
     }
 
     fn refuse(&mut self, tag: Tag, why: BottomError) {
-        // alloc: an error's message.
-        self.answer(tag, Done::Failed(IoError(why.to_string())));
+        self.answer(tag, Done::Failed(why.into_io()));
     }
 
     // ---- flips ----
