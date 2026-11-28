@@ -29,7 +29,7 @@
 
 use std::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Vec};
 use blaze_sim::{Broken, Config, Tape, controls, plants};
 
 use crate::Nanos;
@@ -165,8 +165,8 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
         .collect();
     let stop_after = if tape.one_in(6, "the command stops") { Some(tape.below(60, "stop after")) } else { None };
 
-    let mut serve: ServeLoop<'_, Sim, ServePlant> = ServeLoop::planted(workers, Alloc::global(), plant).map_err(harness)?;
-    let mut effects: AVec<'_, Effect<Sim>> = Vec::new_in(Alloc::global());
+    let mut serve: ServeLoop<'_, Sim, ServePlant> = ServeLoop::planted(workers, blaze_own::testing::heap().alloc(), plant).map_err(harness)?;
+    let mut effects: AVec<'_, Effect<Sim>> = Vec::new_in(blaze_own::testing::heap().alloc());
     let mut kids: std::vec::Vec<Kid> = (0..n).map(|_| Kid::default()).collect();
     let mut busy: std::vec::Vec<Option<Token>> = vec![None; workers as usize];
     let mut next = 0usize;
@@ -335,8 +335,8 @@ fn serving_answers_each_ask_once_in_order_and_ends() {
 /// The one time value: the earliest live child's deadline, and a wake at it kills that child.
 #[test]
 fn the_next_wake_is_the_earliest_live_deadline() {
-    let mut serve: ServeLoop<'_, Sim> = ServeLoop::new(1, Alloc::global()).expect("one worker");
-    let mut effects: AVec<'_, Effect<Sim>> = Vec::new_in(Alloc::global());
+    let mut serve: ServeLoop<'_, Sim> = ServeLoop::new(1, blaze_own::testing::heap().alloc()).expect("one worker");
+    let mut effects: AVec<'_, Effect<Sim>> = Vec::new_in(blaze_own::testing::heap().alloc());
     assert_eq!(serve.next_wake(), None, "no child: nothing due");
     serve.step(Nanos(0), Event::Started { child: ChildId(0), deadline: Nanos(500) }, &mut effects).expect("starts");
     serve.step(Nanos(0), Event::Started { child: ChildId(1), deadline: Nanos(200) }, &mut effects).expect("starts");

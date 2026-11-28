@@ -36,8 +36,9 @@ blaze-sim.workspace = true
 [dev-dependencies]
 # `check` and `control`: every machine's simulation and its planted-bug controls.
 blaze-sim.workspace = true
-# `Alloc::global()`, the handle the simulations hand every machine.
-blaze-own = { workspace = true, features = ["std"] }
+# `blaze_own::testing::heap().alloc()`, the tests' root allocator the simulations hand every
+# machine.
+blaze-own = { workspace = true, features = ["testing"] }
 # `sim/declare.rs`: the run wire's bytes (`blaze_launch::wire::run`) between the parent and
 # the simulated program.
 blaze-launch.workspace = true
