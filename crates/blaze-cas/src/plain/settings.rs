@@ -1,7 +1,7 @@
 //! How a root's plain store is kept: `<root>/store.json`, one typed value. No file is every
 //! default. The packs' store is gone, so an old file naming `"form"` is refused naming it.
 
-use std::alloc::Allocator;
+use core::{alloc::Allocator, fmt};
 use std::{alloc::Global, path::Path};
 
 use blaze_data::{Cursor, FromValue, ShapeError};
@@ -46,23 +46,41 @@ impl<A: core::alloc::Allocator + Clone> FromValue<A> for Settings {
 /// The file's name under a root.
 pub const FILE: &str = "store.json";
 
+/// Why the bytes of [`FILE`] are not [`Settings`] ([`Settings::parse`]).
+pub enum SettingsError<A: Allocator> {
+    /// They are not JSON.
+    Json(blaze_json::Error),
+    /// They are JSON of another shape.
+    Shape(ShapeError<A>),
+}
+
+impl<A: Allocator> fmt::Display for SettingsError<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SettingsError::Json(error) => write!(f, "{error}")?,
+            SettingsError::Shape(error) => write!(f, "{error}")?,
+        }
+        f.write_str(": it is `{\"cap_mib\": N, \"max_store_bytes\": N, \"durable\": bool, \"org\": \"name\", \"trusted_writer\": bool}`")
+    }
+}
+
 impl Settings {
+    /// The settings `bytes` (the text of [`FILE`]) hold, sans-IO: the JSON tree is read in
+    /// `alloc`, the caller's, and dropped before this returns.
+    pub fn parse<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Settings, SettingsError<A>> {
+        let value = blaze_json::read_in(bytes, blaze_json::Limits::DEFAULT, alloc.clone()).map_err(SettingsError::Json)?;
+        Cursor::root(&value, alloc).get::<Settings>().map_err(SettingsError::Shape)
+    }
+
     /// The settings of `root`: the default when there is no file; a file that does not parse
-    /// is an error naming it.
+    /// is an error naming it. The driver over [`Settings::parse`]; its read is Rust std's
+    /// (bstd gap: the store's settings read through a handed `Dir`).
     pub fn read(root: &Path) -> Result<Settings, String> {
         let path = root.join(FILE);
         match std::fs::read(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(error) => Err(format!("{}: {error}", path.display())),
-            Ok(bytes) => blaze_json::read_in(&bytes, blaze_json::Limits::DEFAULT, Global)
-                .map_err(|error| error.to_string())
-                .and_then(|value| Cursor::root(&value, Global).get::<Settings>().map_err(|error| error.to_string()))
-                .map_err(|error| {
-                    format!(
-                        "{}: {error}: it is `{{\"cap_mib\": N, \"max_store_bytes\": N, \"durable\": bool, \"org\": \"name\", \"trusted_writer\": bool}}`",
-                        path.display()
-                    )
-                }),
+            Ok(bytes) => Settings::parse(&bytes, Global).map_err(|error| format!("{}: {error}", path.display())),
         }
     }
 
