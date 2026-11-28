@@ -534,6 +534,24 @@ pub trait Adts {
         None
     }
 
+    /// [`Adts::const_value`] read through [`data::DataRead`], so the world keeps its records in
+    /// the allocator it chooses: what the walk asks. Until every world answers here, the default
+    /// reads the old method's answer; when the last is ported the old method goes and this
+    /// default answers none (tools/switches.txt).
+    fn const_record(&self, item: ItemKey, args: &[PTy]) -> Option<&dyn data::DataRead> {
+        self.const_value(item, args).map(|r| r as &dyn data::DataRead)
+    }
+
+    /// [`Adts::const_block_value`] read through [`data::DataRead`], as [`Adts::const_record`].
+    fn const_block_record(&self, owner: ItemKey, block: ExprId, args: &[PTy]) -> Option<&dyn data::DataRead> {
+        self.const_block_value(owner, block, args).map(|r| r as &dyn data::DataRead)
+    }
+
+    /// [`Adts::promoted_value`] read through [`data::DataRead`], as [`Adts::const_record`].
+    fn promoted_record(&self, owner: ItemKey, borrow: ExprId, args: &[PTy]) -> Option<&dyn data::DataRead> {
+        self.promoted_value(owner, borrow, args).map(|r| r as &dyn data::DataRead)
+    }
+
     /// The fn instance that key `key` names in an evaluated constant's record (a
     /// `DataTarget::Fn(key)` of a [`Adts::const_value`] or [`Adts::const_block_value`] answer:
     /// `const F: fn() = f::<u8>;`), its arguments interned in `ground`. The fn is named in the

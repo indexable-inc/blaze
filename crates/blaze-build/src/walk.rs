@@ -4,8 +4,6 @@
 
 use core::alloc::Allocator;
 
-use std::alloc::Global;
-
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Ext, ParamFactsRec, RefId, RefKind, SlotId, SlotKind};
 use blaze_lir::{Block, Builder, Flags, Full, IntCond, Op, Ty, Value};
@@ -18,7 +16,7 @@ use blaze_typeck::{
 
 use crate::abi::Pass;
 use crate::cabi::{self, CAbiError, Class};
-use crate::data::DataRecord;
+use crate::data::DataRead;
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, Which};
 use crate::layout::{LayoutCx, LayoutError, LayoutId, Layouts, Prim, Refusal, Tail, Variants};
 use crate::vtable::ObjectRead;
@@ -6127,7 +6125,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     pub(super) fn const_value(&mut self, e: ExprId, item: ItemKey) -> Result<V, BuildError> {
         let args = self.const_path_args(e)?;
         let adts = self.adts;
-        let record = adts.const_value(item, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item })?;
+        let record = adts.const_record(item, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item })?;
         self.const_record_value(e, record)
     }
 
@@ -6182,12 +6180,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let record = match self.expr(x)? {
             Expr::ConstBlock { .. } => {
                 let owner = self.body.owner;
-                adts.const_block_value(owner, x, self.args).ok_or(BuildError::NoConstBlockValue { expr: x, owner })?
+                adts.const_block_record(owner, x, self.args).ok_or(BuildError::NoConstBlockValue { expr: x, owner })?
             }
             Expr::Path(_) => match self.expr_def(x) {
                 Some(Def::Const(item)) => {
                     let args = self.const_path_args(x)?;
-                    adts.const_value(item, &args[..]).ok_or(BuildError::NoConstValue { expr: x, item })?
+                    adts.const_record(item, &args[..]).ok_or(BuildError::NoConstValue { expr: x, item })?
                 }
                 _ => return Ok(None),
             },
@@ -6201,17 +6199,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// root's bytes, little-endian at the type's width; anything else is the place of the root's
     /// data row, its relocations to the record's other allocations (each a data row of its own),
     /// to statics and to fns.
-    pub(super) fn const_record_value(&mut self, e: ExprId, record: &DataRecord<Global>) -> Result<V, BuildError> {
+    pub(super) fn const_record_value(&mut self, e: ExprId, record: &dyn DataRead) -> Result<V, BuildError> {
         let repr = self.expr_repr(e)?;
         self.const_record_value_as(e, repr, record)
     }
 
     /// [`Self::const_record_value`] of a value held as `repr` (a field default's, the field's
     /// representation), read for expression `e`.
-    fn const_record_value_as(&mut self, e: ExprId, repr: Repr, record: &DataRecord<Global>) -> Result<V, BuildError> {
+    fn const_record_value_as(&mut self, e: ExprId, repr: Repr, record: &dyn DataRead) -> Result<V, BuildError> {
         let bad = |why| BuildError::Malformed { what: why };
         record.check().map_err(|_| bad("a const's record that breaks the data form"))?;
-        let root = record.allocs.first().ok_or(bad("a const's record with no allocation"))?;
+        let root = record.alloc(0).ok_or(bad("a const's record with no allocation"))?;
         match repr {
             Repr::None => return Ok(V::None),
             Repr::Agg(_) => {}
@@ -6270,7 +6268,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 return Err(malformed("a field default past its variant's fields"));
             }
             let (_, off, frepr) = self.layout_fields[(first + i) as usize];
-            let record = adts.const_value(key, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item: key })?;
+            let record = adts.const_record(key, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item: key })?;
             let v = self.const_record_value_as(e, frepr, record)?;
             self.store(v, frepr, (p, at + off as i32))?;
         }
@@ -6748,7 +6746,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::ConstBlock { .. } => {
                 let adts = self.adts;
                 let owner = self.body.owner;
-                let record = adts.const_block_value(owner, e, self.args).ok_or(BuildError::NoConstBlockValue { expr: e, owner })?;
+                let record = adts.const_block_record(owner, e, self.args).ok_or(BuildError::NoConstBlockValue { expr: e, owner })?;
                 let v = self.const_record_value(e, record)?;
                 self.push_val(v, None);
             }
