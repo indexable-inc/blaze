@@ -72,9 +72,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
-    use blaze_own::{AVec, Alloc};
+    use blaze_own::AVec;
 
     use super::*;
 
@@ -82,11 +80,11 @@ mod tests {
     /// changes every key, and this test names it.
     #[test]
     fn tree_digest_is_the_proc_macro_routes_encoding() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = AVec::new_in(alloc);
         let files: [(&[u8], &[u8]); 2] = [(b"a.rs", b"fn a() {}"), (b"src/b.rs", b"")];
         let got = tree_digest(files, &mut scratch).unwrap();
-        let mut want = std::vec::Vec::new();
+        let mut want = AVec::new_in(alloc);
         for (path, bytes) in files {
             want.extend_from_slice(&(path.len() as u32).to_le_bytes());
             want.extend_from_slice(path);
@@ -97,7 +95,7 @@ mod tests {
 
     #[test]
     fn an_unsorted_tree_is_refused() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut scratch = AVec::new_in(alloc);
         let files: [(&[u8], &[u8]); 2] = [(b"b", b""), (b"a", b"")];
         assert_eq!(tree_digest(files, &mut scratch), Err(TreeError::Unsorted { at: 1 }));
