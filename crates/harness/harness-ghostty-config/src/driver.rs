@@ -3,21 +3,90 @@
 //! reads `$HOME` and friends into [`Places`], runs the watch thread and asks macOS for its
 //! appearance. It decides nothing: what to read, in what order, and what changed are the core's.
 //!
-//! std stays here because the harness has no bstd `main` yet (no `Cx`, no `Fs`/`Env`
-//! grants): each std call below is one bstd capability call once it does (the report lists
-//! them as signatures).
+//! The environment comes from the caller's `bstd::env::Env` grant ([`places_from`],
+//! [`Live::from_env`], [`watch_from`], [`Appearance::from_grant`]). The forms that read std's
+//! environment in place ([`EnvPlaces::read`], [`Live::new`], [`watch`], [`Appearance::from_env`])
+//! stay for the callers outside this crate until they hand the grant down
+//! (`tools/switches.txt`), then go.
+//!
+//! The file system, the watch thread and its clock stay on std: bstd's `Fs` has no
+//! canonicalisation and no modification time of a host path (its `Meta::stamp` compares
+//! versions of one name under a granted root), and no thread is spawned through bstd from a
+//! caller with no `Cx` (the report lists them as signatures).
 
 use blaze_own::{Alloc, AllocFailure, HostPath, SharedAlloc, Vec};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
+use bstd::env::Env;
 
 use crate::config::{Cadence, Config, Forced, PathBytes, Places, Sources, join_in};
 use crate::load::{Event, Load, LoadError, Loaded, Need};
+
+/// A variable of the environment this crate reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Var {
+    Home,
+    XdgConfigHome,
+    HarnessHome,
+    GhosttyResourcesDir,
+    /// `HARNESS_NATIVE_APPEARANCE`: `light` or `dark` forces the appearance.
+    NativeAppearance,
+}
+
+impl Var {
+    /// The variable's name in the environment.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Var::Home => "HOME",
+            Var::XdgConfigHome => "XDG_CONFIG_HOME",
+            Var::HarnessHome => "HARNESS_HOME",
+            Var::GhosttyResourcesDir => "GHOSTTY_RESOURCES_DIR",
+            Var::NativeAppearance => "HARNESS_NATIVE_APPEARANCE",
+        }
+    }
+
+    /// Its value in `env` as the host spells it, `None` when unset; [`EnvError::NotAllowed`]
+    /// when `env` was narrowed away from it.
+    fn read(self, env: &Env) -> Result<Option<&[u8]>, EnvError> {
+        let name = match self {
+            Var::Home => bstd::var!("HOME"),
+            Var::XdgConfigHome => bstd::var!("XDG_CONFIG_HOME"),
+            Var::HarnessHome => bstd::var!("HARNESS_HOME"),
+            Var::GhosttyResourcesDir => bstd::var!("GHOSTTY_RESOURCES_DIR"),
+            Var::NativeAppearance => bstd::var!("HARNESS_NATIVE_APPEARANCE"),
+        };
+        match env.get_os(&name) {
+            Ok(value) => Ok(value.map(blaze_own::OsStr::as_bytes)),
+            Err(_) => Err(EnvError::NotAllowed { var: self }),
+        }
+    }
+}
 
 /// Why the environment gave no places.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EnvError {
     /// `$HOME` is not set: `~/` and Ghostty's places have no meaning.
     NoHome,
+    /// The caller's `Env` grant may not read `var`.
+    NotAllowed { var: Var },
+}
+
+/// [`Places`] from the caller's `Env` grant: `$HOME` (not empty), `$XDG_CONFIG_HOME` (when not
+/// empty), `$HARNESS_HOME`, `$GHOSTTY_RESOURCES_DIR`, each borrowed from `env`.
+pub fn places_from(env: &Env) -> Result<Places<'_>, EnvError> {
+    let home = Var::Home.read(env)?.filter(|h| !h.is_empty()).ok_or(EnvError::NoHome)?;
+    Ok(Places {
+        home,
+        xdg_config_home: Var::XdgConfigHome.read(env)?.filter(|v| !v.is_empty()),
+        harness_home: Var::HarnessHome.read(env)?,
+        ghostty_resources_dir: Var::GhosttyResourcesDir.read(env)?,
+    })
+}
+
+/// Ghostty's own places on this machine, from the caller's `Env` grant.
+pub fn standard_sources_from<'a>(env: &Env, alloc: Alloc<'a>) -> Result<Sources<'a>, LiveError> {
+    let places = places_from(env).map_err(LiveError::Env)?;
+    Ok(Sources::standard(&places, alloc)?)
 }
 
 /// Why the live config stopped.
@@ -45,6 +114,9 @@ impl Show for LiveError {
         match self {
             LiveError::Env(EnvError::NoHome) => {
                 out.str("harness-ghostty-config: $HOME is not set, so Ghostty's config has no place");
+            }
+            LiveError::Env(EnvError::NotAllowed { var }) => {
+                out.str("harness-ghostty-config: the environment grant may not read $").str(var.name());
             }
             LiveError::Load(e) => {
                 out.show(e);
@@ -154,9 +226,15 @@ pub struct Live<'a> {
 }
 
 impl<'a> Live<'a> {
-    /// The config from Ghostty's standard places.
+    /// The config from Ghostty's standard places, read from std's environment in place. The
+    /// old form of [`Live::from_env`]: goes when its callers hand down their `Env` grant.
     pub fn new(alloc: Alloc<'a>) -> Result<Live<'a>, LiveError> {
         Live::with(standard_sources(alloc)?, alloc)
+    }
+
+    /// The config from Ghostty's standard places, found through the caller's `Env` grant.
+    pub fn from_env(env: &Env, alloc: Alloc<'a>) -> Result<Live<'a>, LiveError> {
+        Live::with(standard_sources_from(env, alloc)?, alloc)
     }
 
     pub fn with(src: Sources<'a>, alloc: Alloc<'a>) -> Result<Live<'a>, LiveError> {
@@ -213,11 +291,29 @@ impl Show for WatchError {
 /// Calls `on` (on a thread of its own, checking once a second) whenever the config read from
 /// Ghostty's places changes: an idle window wakes to re-read it. The thread's config lives in
 /// `alloc`, which may cross threads.
-pub fn watch(alloc: SharedAlloc<'static>, mut on: impl FnMut(Watched) + Send + 'static) -> Result<(), WatchError> {
+///
+/// Reads std's environment in place: the old form of [`watch_from`], which goes when its
+/// callers hand down their `Env` grant.
+pub fn watch(alloc: SharedAlloc<'static>, on: impl FnMut(Watched) + Send + 'static) -> Result<(), WatchError> {
+    watch_live(alloc, Live::new, on)
+}
+
+/// [`watch`], with Ghostty's places found through the caller's `Env` grant, which the thread
+/// takes.
+pub fn watch_from(env: Env, alloc: SharedAlloc<'static>, on: impl FnMut(Watched) + Send + 'static) -> Result<(), WatchError> {
+    watch_live(alloc, move |alloc| Live::from_env(&env, alloc), on)
+}
+
+/// The watch thread: `make` reads the first config on it, in the thread's `alloc`.
+fn watch_live(
+    alloc: SharedAlloc<'static>,
+    make: impl FnOnce(Alloc<'static>) -> Result<Live<'static>, LiveError> + Send + 'static,
+    mut on: impl FnMut(Watched) + Send + 'static,
+) -> Result<(), WatchError> {
     let spawned = std::thread::Builder::new().name("ghostty-config-watch".into()).spawn(move || {
         let alloc = alloc.local();
         let origin = std::time::Instant::now();
-        let mut live = match Live::new(alloc) {
+        let mut live = match make(alloc) {
             Ok(live) => live,
             Err(e) => return on(Watched::Stopped(e)),
         };
@@ -261,11 +357,17 @@ pub struct Appearance {
 }
 
 impl Appearance {
-    /// Reads `HARNESS_NATIVE_APPEARANCE` once.
+    /// Reads `HARNESS_NATIVE_APPEARANCE` once, from std's environment in place: the old form of
+    /// [`Appearance::from_grant`], which goes when its callers hand down their `Env` grant.
     #[must_use]
     pub fn from_env() -> Appearance {
         let v = std::env::var_os("HARNESS_NATIVE_APPEARANCE");
         Appearance::new(Forced::from_var(v.as_deref().map(std::ffi::OsStr::as_encoded_bytes)))
+    }
+
+    /// Reads `HARNESS_NATIVE_APPEARANCE` once, through the caller's `Env` grant.
+    pub fn from_grant(env: &Env) -> Result<Appearance, EnvError> {
+        Ok(Appearance::new(Forced::from_var(Var::NativeAppearance.read(env)?)))
     }
 
     #[must_use]

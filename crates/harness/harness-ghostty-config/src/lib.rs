@@ -9,7 +9,7 @@
 //!   dark:X,light:Y` (or one name) against `$XDG_CONFIG_HOME/ghostty/themes`, then Ghostty.app's themes, and
 //!   `$HARNESS_HOME/theme` (same syntax) last. Within a layer the theme's colours go down first and the layer's own
 //!   colour keys over them; later lines win.
-//! - [`driver`] (driver over std's fs, env, threads and CoreFoundation): [`Live`] re-reads when any file it read (or
+//! - [`driver`] (driver over the caller's `bstd::env::Env` grant, std's fs, threads and clock, and CoreFoundation): [`Live`] re-reads when any file it read (or
 //!   looked for) changes; [`watch`] wakes a caller from a thread of its own; [`Appearance`] is the system appearance.
 //!
 //! Keys taken: background, foreground, palette (0..=255), cursor-color, cursor-text, selection-background,
@@ -26,7 +26,10 @@ pub use config::{
     BUILTIN_ANSI, BUILTIN_BG, BUILTIN_FG, Cadence, Colors, Config, Forced, Places, Rgb, Sources, Theme, Themes, builtin,
     parse_rgb, xterm_256,
 };
-pub use driver::{Appearance, AppearanceError, EnvError, Live, LiveError, WatchError, Watched, standard_sources, watch};
+pub use driver::{
+    Appearance, AppearanceError, EnvError, Live, LiveError, Var, WatchError, Watched, places_from, standard_sources,
+    standard_sources_from, watch, watch_from,
+};
 
 #[cfg(test)]
 mod tests {
@@ -148,6 +151,28 @@ mod tests {
         assert!(s.configs[3].as_slice() == b"/Users/u/Library/Application Support/com.mitchellh.ghostty/config");
         assert!(s.overrides[0].as_slice() == b"/h/theme");
         assert_eq!(s.theme_dirs.len(), 2);
+    }
+
+    /// The places come from the `Env` grant handed in: an empty `$XDG_CONFIG_HOME` is unset, a
+    /// missing `$HOME` is [`EnvError::NoHome`], and a grant narrowed away from a variable is
+    /// [`EnvError::NotAllowed`] naming it, never read as unset.
+    #[test]
+    fn places_follow_the_env_grant() {
+        use bstd::env::{Env, Vars};
+        let shared = blaze_own::testing::heap().shared();
+        let env = Env::from_vars(Vars::from_pairs_in(&[("HOME", "/Users/u"), ("XDG_CONFIG_HOME", ""), ("HARNESS_HOME", "/h")], shared));
+        let places = places_from(&env).ok().expect("every variable may be read");
+        assert!(places.home == b"/Users/u");
+        assert!(places.xdg_config_home.is_none(), "an empty $XDG_CONFIG_HOME is unset");
+        assert!(places.harness_home == Some(&b"/h"[..]));
+        assert!(places.ghostty_resources_dir.is_none());
+        let homeless = Env::from_vars(Vars::from_pairs_in(&[("HARNESS_HOME", "/h")], shared));
+        assert!(matches!(places_from(&homeless), Err(EnvError::NoHome)));
+        let narrowed = env.only(&[bstd::var!("HOME")]);
+        assert!(matches!(places_from(&narrowed), Err(EnvError::NotAllowed { var: Var::XdgConfigHome })));
+        let dark = Env::from_vars(Vars::from_pairs_in(&[("HARNESS_NATIVE_APPEARANCE", "dark")], shared));
+        let mut appearance = Appearance::from_grant(&dark).ok().expect("may read the appearance");
+        assert_eq!(appearance.dark(0).ok(), Some(true));
     }
 
     #[test]
