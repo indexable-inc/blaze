@@ -456,8 +456,6 @@ pub mod bytes {
 pub mod text {
     pub use blaze_bytes::{Text, text_of};
     pub use blaze_own::{FixedString, Overflow, SortedTexts, Texts};
-    /// The arena's string, as [`super::vec::FrameVec`]: `s.push_str(&arena, text)`.
-    pub use blaze_own::{FrameSink, FrameString};
 }
 
 /// The vectors, one per need (blaze-own, blaze-kit); every one is made in an allocator the
@@ -475,9 +473,6 @@ pub mod text {
 pub mod vec {
     pub use blaze_kit::InlineVec;
     pub use blaze_own::{Appender, CollectIn, FixedVec, Full, Pack, Packed, Refused, Segs, SharedSegs, Vec, vec_in};
-    /// The arena's vector: it holds no allocator, so each growing call takes the arena first
-    /// (`v.push(&arena, x)`), and it never frees (the arena does, in bulk).
-    pub use blaze_own::{FrameDrain, FrameIntoIter, FrameVec};
 }
 
 /// One value in a block (blaze-own): [`boxed::Box`] owns it, [`boxed::Rc`] and [`boxed::Arc`]

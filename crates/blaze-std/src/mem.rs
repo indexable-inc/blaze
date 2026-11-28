@@ -46,10 +46,14 @@ use core::alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator
 use core::ptr::NonNull;
 
 pub use blaze_own::{
-    Alloc, Arena, BBox, BString, BVec, Bump, BumpAlloc, CloneIn, DefaultIn, Erased, FrameDeque,
-    FrameDrain, FrameSink, FrameString, FrameVec, FromIn, FromStrIn, IntoIn, LocalShare, ParseIn,
-    Share, SharedAlloc, ToOwnedIn,
+    Alloc, BBox, BString, BVec, Bump, BumpAlloc, CloneIn, DefaultIn, Erased, FrameDeque,
+    FrameDrain, FrameIntoIter, FrameSink, FrameString, FrameVec, FromIn, FromStrIn, IntoIn,
+    LocalShare, ParseIn, Share, SharedAlloc, ToOwnedIn,
 };
+/// blaze-own's arena handle, the one the `Frame*` containers take first (`v.push(&arena, x)`),
+/// named so beside bstd's own [`Arena`] (a named arena with a limit, whose handle it is:
+/// [`Arena::as_arena`]), as [`RequestArena`] is.
+pub use blaze_own::Arena as FrameArena;
 pub use blaze_own::pod::{
     self, AnyBitPattern, CastError, CheckedBitPattern, NoUninit, Pod, TransparentWrapper, Zeroable,
 };
@@ -395,6 +399,13 @@ impl Arena {
     #[blaze::nonblocking]
     pub fn alloc(&self) -> &Frame {
         &self.frame
+    }
+
+    /// The arena handle for the `Frame*` containers (`FrameVec`, `FrameString`, `FrameMap`):
+    /// what they hold lives while the arena is borrowed, within its limit.
+    #[blaze::nonblocking]
+    pub fn as_arena(&self) -> FrameArena<'_> {
+        self.frame.arena()
     }
 
     /// Copies `text` into this arena, returning a `&mut str` reclaimed when the arena drops.
