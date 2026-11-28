@@ -5,7 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -16,6 +16,8 @@ doctest = false
 [dependencies]
 
 [dev-dependencies]
+# `FixedVec`: each type's boundary values, on the stack.
+blaze-own.workspace = true
 blaze-sim.workspace = true
 
 [lints]
