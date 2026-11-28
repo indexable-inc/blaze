@@ -63,12 +63,27 @@ enum Ignore {
     /// A record for the next run (the verified cache, the PGO profile, the start list, the
     /// program's or the toolchain's root) not kept after the program ended, said on stderr.
     KeptAfterRun,
+    /// A stderr line that failed before the run's own error was returned in its place, or after
+    /// an earlier failed line was kept ([`keep_unsaid`]).
+    Unsaid,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::KeptAfterRun => "kept-after-run: the program has ended and its status is the answer; the failure is said on stderr by name, and the next run builds or verifies what was not kept (the module doc: the list is a hint)",
+            Ignore::Unsaid => "unsaid: a line to stderr failed while the run's own outcome was still to be returned; the run's error, or the first failed line when the run did not fail, is returned instead",
+        }
+    }
+}
+
+/// Keeps `told`'s failure in `unsaid`: the first failed stderr line kept, a later one ignored by
+/// name ([`Ignore::Unsaid`]).
+fn keep_unsaid(unsaid: &mut Option<bstd::out::OutError>, told: Result<(), bstd::out::OutError>) {
+    if let Err(why) = told {
+        match *unsaid {
+            None => *unsaid = Some(why),
+            Some(_) => bstd::error::ignored(why, Ignore::Unsaid),
         }
     }
 }
@@ -276,7 +291,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // library is a file there, engine_native.rs).
     let home: &str = match overrides.store_home {
         Some(h) => h,
-        None => own_var(env, "HOME")?.ok_or(OwnError::Parent(ParentError::NoHome))?,
+        None => own_var(env, "HOME")?.ok_or_else(|| OwnError::Parent(ParentError::NoHome))?,
     };
     let records = Path::new(RECORDS).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
     let folder = fs.home(cx, home, &records).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
@@ -513,8 +528,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // The walk is over: what the code store served and made is final (the program root's half).
     let verified = lazy.take_verified();
     drop(lazy);
+    // A stderr line that fails before the run's own outcome is read is kept, not `?`-returned
+    // (which dropped the run's error): the run's error, when it failed, is the one returned.
+    let mut unsaid = None;
     if let Err(why) = codes.ensure_persisted() {
-        err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}")).map_err(OwnError::Out)?;
+        let told = err.line(cx, format_args!("blaze run: refreshing persisted code entries before rooting failed: {why}"));
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
+        keep_unsaid(&mut unsaid, told);
     }
     let mut walked = codes.reached();
     let toolchain_made = codes.toolchain_made();
@@ -523,7 +543,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     {
         let told = err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}"));
         bstd::error::ignored(why, Ignore::KeptAfterRun);
-        told.map_err(OwnError::Out)?;
+        keep_unsaid(&mut unsaid, told);
     }
     let ran = ran.map_err(|error| match error {
         LoopError::Start(error) => OwnError::NotStarted {
@@ -533,7 +553,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             error,
         },
         other => OwnError::Loop(other),
-    })?;
+    });
+    let ran = match (ran, unsaid) {
+        (Ok(ran), None) => ran,
+        (Ok(_), Some(unsaid)) => return Err(OwnError::Out(unsaid)),
+        (Err(run), None) => return Err(run),
+        (Err(run), Some(unsaid)) => {
+            bstd::error::ignored(unsaid, Ignore::Unsaid);
+            return Err(run);
+        }
+    };
     if let Some(crash) = &crash {
         err.line(cx, format_args!("{crash}")).map_err(OwnError::Out)?;
     }
