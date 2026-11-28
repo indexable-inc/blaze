@@ -1402,7 +1402,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
         Text(String),
     }
     /// `items` in order, `sep` between them, onto `seq`.
-    fn joined(seq: &mut Vec<Step, Global>, items: &[tc::PTy], sep: &'static str) {
+    fn joined(seq: &mut Vec<Step, blaze_own::Alloc<'static>>, items: &[tc::PTy], sep: &'static str) {
         for (i, &k) in items.iter().enumerate() {
             if i > 0 {
                 seq.push(Step::Lit(sep));
@@ -1411,7 +1411,9 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
         }
     }
     let mut out = String::with_capacity(64);
-    let mut todo = Vec::new_in(Global);
+    // Scratch of this call only: the store's per-body work allocator.
+    let work = r.store.work_alloc();
+    let mut todo = Vec::new_in(work);
     todo.push(Step::Ty(t));
     // Each node is visited once per occurrence; the cap bounds a malformed (cyclic) table.
     let mut steps = 0u32;
@@ -1433,7 +1435,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
             Step::Ty(t) => t,
         };
         // What the node prints as, in order; pushed onto the work list reversed.
-        let mut seq: Vec<Step, Global> = Vec::new_in(Global);
+        let mut seq: Vec<Step, blaze_own::Alloc<'static>> = Vec::new_in(work);
         let list = |l: tc::List| tys.list(l).unwrap_or(&[]);
         match tys.node(t) {
             Ok(tc::PNode::Adt(k, l)) => {
@@ -1790,9 +1792,9 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 tc::Because::NoSegment => String::from("the path written here (the body keeps no segment of it to name)"),
                 tc::Because::Unmet { .. } | tc::Because::NoLangItem(_) | tc::Because::Path(_) | tc::Because::Unsafe(_) => format!("{other:?}"),
             };
-            node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)))
+            node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc())
         }
-        None => node_about(None, ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n))),
+        None => node_about(None, ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc()),
     };
     let mut s = s;
     // Rule 19: the finding's kind by its code, so a finding with little else in it (`found
@@ -2068,8 +2070,8 @@ fn name_about<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, spell: &Spelling<'
 /// expected and the name looked up (spelled by [`name_about`]), each only where the finding
 /// holds it. A finding holding none of them is not built (blaze-typeck diag/about.rs); one met
 /// anyway is said to be empty, never printed as `None`s.
-fn node_about(why: Option<String>, found: Option<String>, expected: Option<String>, name: Option<String>) -> String {
-    let mut parts: Vec<String, Global> = Vec::new_in(Global);
+fn node_about(why: Option<String>, found: Option<String>, expected: Option<String>, name: Option<String>, alloc: blaze_own::Alloc<'_>) -> String {
+    let mut parts: Vec<String, blaze_own::Alloc<'_>> = Vec::new_in(alloc);
     parts.extend(why);
     parts.extend(found.map(|t| format!("found `{t}`")));
     parts.extend(expected.map(|t| format!("expected `{t}`")));
@@ -2093,8 +2095,12 @@ fn trait_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
     let this = item_shown(r, trait_);
     // The goal's arguments shown, `Self` first: `{Self}` is the first, a parameter's name
     // (`{Rhs}`) its own, by the index the trait's header gives it (heads.rs `param_names`).
-    let shown: Vec<String, Global> = tys.list(args).map(|l| l.iter().map(|&t| ty_shown(r, tys, t)).collect()).unwrap_or_default();
-    let mut params: Vec<(Name, u32), Global> = Vec::new_in(Global);
+    let work = r.store.work_alloc();
+    let mut shown: Vec<String, blaze_own::Alloc<'static>> = Vec::new_in(work);
+    if let Ok(l) = tys.list(args) {
+        shown.extend(l.iter().map(|&t| ty_shown(r, tys, t)));
+    }
+    let mut params: Vec<(Name, u32), blaze_own::Alloc<'static>> = Vec::new_in(work);
     let params_read = super::heads::lower_alloc(r.names, lib, text.text, r.store.work_alloc())
         .map_err(|e| format!("{e:?}"))
         .and_then(|low| super::heads::param_names(&low.view(), 1, &mut params, super::heads::Consts::Keep).map_err(|e| format!("{e:?}")));
