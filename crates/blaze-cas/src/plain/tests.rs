@@ -3964,7 +3964,8 @@ fn find_many_equals_find_by_for_every_key() {
             }
         }
         let at = |i: usize| &run[i * ENTRY..i * ENTRY + 32];
-        let many = format::find_many(count, &keys, at);
+        let root = test_root();
+        let many = format::find_many(count, &keys, at, &root);
         for (k, got) in keys.iter().zip(&many) {
             assert_eq!(*got, format::find_by(count, k, at), "{k:?} in a run of {n}");
         }
@@ -3985,11 +3986,17 @@ fn batch_pages(run: &[u8], keys: &[ContentId]) -> [(usize, usize); 3] {
         });
     }
     let mut many = (BTreeSet::new(), 0usize);
-    let found = format::find_many(count, keys, |i| {
-        many.0.insert(i * ENTRY / PAGE);
-        many.1 += 1;
-        &run[i * ENTRY..i * ENTRY + 32]
-    });
+    let root = test_root();
+    let found = format::find_many(
+        count,
+        keys,
+        |i| {
+            many.0.insert(i * ENTRY / PAGE);
+            many.1 += 1;
+            &run[i * ENTRY..i * ENTRY + 32]
+        },
+        &root,
+    );
     // The floor with a filter: the pages held keys live on. Without one: those, and the page
     // an absent key's neighbours are on, which a lookup must read to say it is absent.
     let held: BTreeSet<usize> = found.iter().flatten().map(|i| i * ENTRY / PAGE).collect();

@@ -832,8 +832,11 @@ pub(crate) fn seal_entries_par<'p, P: Par, A: core::alloc::Allocator + Copy>(
 ///
 /// A segment of zero records is valid: header, no payloads, an empty index at [`HEADER`], the
 /// footer (176 bytes); [`check_segment`] accepts it and reads no record from it.
-pub fn seal_segment<A: core::alloc::Allocator>(namespace: Namespace, records: &[(RecordRef, &[u8])], out: &mut Vec<u8, A>) -> Result<Described, StoreError> {
-    let mut order: Vec<usize, Global> = Vec::with_capacity_in(records.len(), Global);
+///
+/// Its working lists (the order, the entries, the index) are in `out`'s allocator.
+pub fn seal_segment<A: core::alloc::Allocator + Clone>(namespace: Namespace, records: &[(RecordRef, &[u8])], out: &mut Vec<u8, A>) -> Result<Described, StoreError> {
+    let alloc = out.allocator().clone();
+    let mut order: Vec<usize, A> = Vec::with_capacity_in(records.len(), alloc.clone());
     order.extend(0..records.len());
     // Stable: of two records of one key the first given stays first, and is the one kept.
     order.sort_by(|a, b| records[*a].0.key.cmp(&records[*b].0.key));
@@ -841,7 +844,7 @@ pub fn seal_segment<A: core::alloc::Allocator>(namespace: Namespace, records: &[
     // The payloads lie in key order, as a commit lays them: the bytes are the records', not
     // the order they came in (rule 25).
     let laid = order;
-    let mut entries: Vec<Entry, Global> = Vec::with_capacity_in(laid.len(), Global);
+    let mut entries: Vec<Entry, A> = Vec::with_capacity_in(laid.len(), alloc.clone());
     let mut at = HEADER as u64;
     for &i in &laid {
         let (record, payload) = records[i];
@@ -856,7 +859,7 @@ pub fn seal_segment<A: core::alloc::Allocator>(namespace: Namespace, records: &[
     }
     let index_at = at;
     entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-    let mut run: Vec<u8, Global> = Vec::with_capacity_in(entries.len() * ENTRY, Global);
+    let mut run: Vec<u8, A> = Vec::with_capacity_in(entries.len() * ENTRY, alloc);
     for entry in &entries {
         entry.encode_into(&mut run);
     }
@@ -1635,7 +1638,7 @@ impl Manifest {
             let expires_ns = u64_at(bytes, at + 40);
             let len = u16::from_le_bytes([bytes[at + 48], bytes[at + 49]]) as usize;
             let Some(name) = bytes.get(at + 50..at + 50 + len) else { return Err(short()) };
-            let name = std::str::from_utf8(name).map_err(|_| bad("a root's name is not UTF-8", at + 50))?.to_owned();
+            let name = core::str::from_utf8(name).map_err(|_| bad("a root's name is not UTF-8", at + 50))?.to_owned();
             roots.push(Root { name, key, generation, expires_ns });
             at = (at + 50 + len).div_ceil(8) * 8;
         }
@@ -1742,13 +1745,13 @@ pub(crate) fn find_by<'a>(n: usize, key: &ContentId, key_of: impl FnMut(usize) -
 /// the run's pages are touched in ascending order, a page the keys share probed once for all of
 /// them, where one lookup a key starts each from the whole run (store-next.md, "Batches").
 /// Public for the shared cache's reader (blaze-remote's `read`), which seeks a fetched index
-/// page of another stride with it (remote-read.md): one interpolation, one home.
-pub fn find_many<'a>(n: usize, keys: &[ContentId], mut key_of: impl FnMut(usize) -> &'a [u8]) -> Vec<Option<usize>, Global> {
-    // alloc: once per batch, the order its keys are sought in and its answers
-    let mut order: Vec<usize, Global> = Vec::with_capacity_in(keys.len(), Global);
+/// page of another stride with it (remote-read.md): one interpolation, one home. The order its
+/// keys are sought in and its answers are in `alloc`, the caller's.
+pub fn find_many<'a, A: core::alloc::Allocator + Clone>(n: usize, keys: &[ContentId], mut key_of: impl FnMut(usize) -> &'a [u8], alloc: A) -> Vec<Option<usize>, A> {
+    let mut order: Vec<usize, A> = Vec::with_capacity_in(keys.len(), alloc.clone());
     order.extend(0..keys.len());
     order.sort_unstable_by(|a, b| keys[*a].cmp(&keys[*b]));
-    let mut found: Vec<Option<usize>, Global> = Vec::with_capacity_in(keys.len(), Global);
+    let mut found: Vec<Option<usize>, A> = Vec::with_capacity_in(keys.len(), alloc);
     found.resize(keys.len(), None);
     // Each key sought from where the one before it ended: every entry before has a key below.
     let mut seeker = rows::Seeker::new();
