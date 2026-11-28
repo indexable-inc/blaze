@@ -42,7 +42,7 @@ constraints:
   P: {regex: '^&?(__P__)$'}
 fix: FrameVec::from_elem_in(&arena, $X, $N)
 ---
-# `FrameVec::from_slice_in` is first-step library work (it does not exist yet).
+# `FrameVec::from_slice_in(&arena, items)` clones each item once into an exact block (24cc59f02c).
 id: unmanaged-vec-from-slice
 language: rust
 rule:
@@ -98,7 +98,11 @@ constraints:
   P: {regex: '^&?(__P__)$'}
 fix: FrameString::from_str_in(&arena, $S)
 ---
-# `frame_format!` and `blaze_text::text_frame` / `text_exact_frame` are first-step library work.
+# `frame_format!(arena, ..)` is a `FrameString` (blaze-own macros.rs, 24cc59f02c; `#[macro_export]`,
+# so the driver adds `use blaze_own::frame_format;`, `use crate::frame_format;` in blaze-own, or
+# `use bstd::arena::frame_format;` where the file took `format_in` from bstd). The text forms are
+# `blaze_text::frame_text_in` and `text_exact_in_arena` (1712aad0fc). A path-qualified call keeps
+# its crate: `bstd::mem::format_in!` becomes `bstd::arena::frame_format!`.
 id: unmanaged-format-in
 language: rust
 rule:
@@ -106,6 +110,30 @@ rule:
 constraints:
   P: {regex: '^&?(__P__)$'}
 fix: frame_format!(arena, $$$R)
+---
+id: unmanaged-format-in-own
+language: rust
+rule:
+  pattern: blaze_own::format_in!($P, $$$R)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: blaze_own::frame_format!(arena, $$$R)
+---
+id: unmanaged-format-in-bstd
+language: rust
+rule:
+  pattern: bstd::mem::format_in!($P, $$$R)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: bstd::arena::frame_format!(arena, $$$R)
+---
+id: unmanaged-format-in-crate
+language: rust
+rule:
+  pattern: crate::format_in!($P, $$$R)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: crate::frame_format!(arena, $$$R)
 ---
 id: unmanaged-text-in
 language: rust
