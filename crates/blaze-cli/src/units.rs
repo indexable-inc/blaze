@@ -44,13 +44,14 @@ pub const STD_NOT_BSTD: u16 = 49;
 /// The workspace's lock, at its root.
 const LOCK: &str = "Cargo.lock";
 
+/// 8: a member named in `std-vendored-upstream` meets the gate as [`StdMet::VendoredUpstream`];
 /// 7: any Rust-edition library is decided by its root marks ([`StdMet::CoreOnly`] beside
 /// [`StdMet::BelowBstd`]), and a shipped `blaze::std_use` hatch in the root refuses it;
 /// 6: the member's [`StdGate`] (why it meets `[workspace.metadata.blaze] std = "bstd"`, or that
 /// it does not) in place of the bare policy flag, a crate below bstd its own answer (rule 21);
 /// 5: includes the workspace `std` policy flag for the member; 4: a member's units list the
 /// units of each workspace member it depends on (`member_units`).
-const UNITS_OUT_DOMAIN: &str = "blaze-cli units out 7";
+const UNITS_OUT_DOMAIN: &str = "blaze-cli units out 8";
 /// The package name of bstd: a workspace member of this name is the crate whose own dependency
 /// closure is "below bstd" ([`below_bstd`]). The spelling graph.rs `toolchain_line` knows bstd's
 /// package by.
@@ -675,20 +676,26 @@ fn deps_first<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<usize
 /// `Cargo.toml`:
 /// - `std = "bstd"` requires every internal workspace member to have bstd as its `std`, or a
 ///   reason it need not ([`StdMet`]: a pure proc-macro crate, a library whose root marks say it
-///   is core-only (below bstd or not), or a member named in `std-allow-rust`).
+///   is core-only (below bstd or not), a member named in `std-vendored-upstream`, or one named in
+///   `std-allow-rust`).
 /// - `std = "rust"` (or absent) preserves ordinary Rust workspaces.
 struct StdPolicy<'f> {
     require_bstd: bool,
     allow_rust: Vec<&'f str, &'f Frame>,
+    vendored_upstream: Vec<&'f str, &'f Frame>,
 }
 
 impl<'f> StdPolicy<'f> {
     fn rust(frame: &'f Frame) -> StdPolicy<'f> {
-        StdPolicy { require_bstd: false, allow_rust: Vec::new_in(frame) }
+        StdPolicy { require_bstd: false, allow_rust: Vec::new_in(frame), vendored_upstream: Vec::new_in(frame) }
     }
 
     fn allows_rust(&self, member_name: &str) -> bool {
         self.allow_rust.iter().any(|allowed| *allowed == member_name)
+    }
+
+    fn vendored_upstream(&self, member_name: &str) -> bool {
+        self.vendored_upstream.iter().any(|vendored| *vendored == member_name)
     }
 }
 
@@ -699,6 +706,13 @@ enum StdMet {
     NotAsked,
     /// Named in `std-allow-rust` (a list that only shrinks).
     Allowed,
+    /// Named in `std-vendored-upstream`: a member whose source is upstream's, copied verbatim
+    /// (rustc_abi and rustc_lexer, which harness/toolchain_bump.py re-copies from rust-lang/rust's
+    /// `compiler/` at every toolchain bump). Its std use is upstream's, so a rewrite to core would
+    /// be undone by the next copy: it is not a debt of blaze's and is kept apart from the
+    /// shrinking `std-allow-rust`. A member leaves this list when blaze owns its source (a port,
+    /// which then meets the gate like any other) or upstream's own root is `#![no_std]`.
+    VendoredUpstream,
     /// A pure proc-macro crate: its targets are host-side units by `blaze-unit-graph::implicit`.
     ProcMacro,
     /// A blaze edition: its `std` is bstd.
@@ -747,6 +761,7 @@ impl StdGate {
             StdGate::RootUnread(RootUnread::Absent) => 6,
             StdGate::RootUnread(RootUnread::NotUtf8) => 7,
             StdGate::Met(StdMet::CoreOnly) => 8,
+            StdGate::Met(StdMet::VendoredUpstream) => 9,
         }
     }
 }
@@ -767,6 +782,9 @@ enum StdLook<'m> {
 fn std_look<'m>(policy: &StdPolicy<'_>, member: &'m layout::Member<'_>, below: bool) -> StdLook<'m> {
     if !policy.require_bstd {
         return StdLook::Decided(StdGate::Met(StdMet::NotAsked));
+    }
+    if policy.vendored_upstream(member.name.as_str()) {
+        return StdLook::Decided(StdGate::Met(StdMet::VendoredUpstream));
     }
     if policy.allows_rust(member.name.as_str()) {
         return StdLook::Decided(StdGate::Met(StdMet::Allowed));
@@ -858,7 +876,8 @@ fn span_u32(span: core::ops::Range<usize>) -> (u32, u32) {
     (u32::try_from(span.start).unwrap_or(u32::MAX), u32::try_from(span.end).unwrap_or(u32::MAX))
 }
 
-/// Parse `[workspace.metadata.blaze]` `std` and `std-allow-rust` from the root `Cargo.toml` text.
+/// Parse `[workspace.metadata.blaze]` `std`, `std-allow-rust` and `std-vendored-upstream` from the
+/// root `Cargo.toml` text.
 /// Any malformed value emits a hard [`UNREAD`] finding on `root_made` at the TOML item's byte
 /// span (rules 3 and 19).
 fn parse_std_policy<'f>(manifest: &str, root_made: &mut Made<'f>, frame: &'f Frame) -> StdPolicy<'f> {
@@ -893,30 +912,45 @@ fn parse_std_policy<'f>(manifest: &str, root_made: &mut Made<'f>, frame: &'f Fra
             }
         }
     }
-    let mut allow_rust = Vec::new_in(frame);
-    if let Some(allow) = blaze.get("std-allow-rust") {
-        if !allow.is_array() {
-            root_made.find(
-                UNREAD,
-                span_u32(allow.span()),
-                &["`[workspace.metadata.blaze] std-allow-rust` is not an array: write member package names, `std-allow-rust = [\"crate-a\"]`"],
-            );
-        } else {
-            for entry in allow.children() {
-                match entry.as_str() {
-                    Some(name) => allow_rust.push(&*frame.alloc_str(name)),
-                    None => {
-                        root_made.find(
-                            UNREAD,
-                            span_u32(entry.span()),
-                            &["an entry of `[workspace.metadata.blaze] std-allow-rust` is not a string: write a workspace member package name"],
-                        );
-                    }
-                }
+    let allow_rust = member_names(&blaze, "std-allow-rust", root_made, frame);
+    let vendored_upstream = member_names(&blaze, "std-vendored-upstream", root_made, frame);
+    StdPolicy { require_bstd, allow_rust, vendored_upstream }
+}
+
+/// The member package names of the array `key` in `[workspace.metadata.blaze]` (`std-allow-rust`,
+/// `std-vendored-upstream`), empty when absent. A value that is not an array, or an entry that is
+/// not a string, emits a hard [`UNREAD`] finding at its span (rule 3).
+fn member_names<'f, A: core::alloc::Allocator>(
+    blaze: &blaze_toml::Item<'_, '_, A>,
+    key: &str,
+    root_made: &mut Made<'f>,
+    frame: &'f Frame,
+) -> Vec<&'f str, &'f Frame> {
+    let mut names = Vec::new_in(frame);
+    let Some(list) = blaze.get(key) else {
+        return names;
+    };
+    if !list.is_array() {
+        let words = bstd::mem::format_in!(
+            frame,
+            "`[workspace.metadata.blaze] {key}` is not an array: write member package names, `{key} = [\"crate-a\"]`"
+        );
+        root_made.find(UNREAD, span_u32(list.span()), &[words.as_str()]);
+        return names;
+    }
+    for entry in list.children() {
+        match entry.as_str() {
+            Some(name) => names.push(&*frame.alloc_str(name)),
+            None => {
+                let words = bstd::mem::format_in!(
+                    frame,
+                    "an entry of `[workspace.metadata.blaze] {key}` is not a string: write a workspace member package name"
+                );
+                root_made.find(UNREAD, span_u32(entry.span()), &[words.as_str()]);
             }
         }
     }
-    StdPolicy { require_bstd, allow_rust }
+    names
 }
 
 /// The manifest spelling of a Rust edition (`2015`, `2018`, `2021`, `2024`).
@@ -1607,6 +1641,32 @@ version = \"0.1.0\"
         );
     }
 
+    /// A member named in `std-vendored-upstream` meets the gate whatever its root says, and with a
+    /// gate byte of its own: the same member, root and manifest named in `std-allow-rust` instead
+    /// has another units output. The control, named in neither, is refused.
+    #[test]
+    fn std_bstd_vendored_upstream_meets_the_gate_apart_from_allow_rust() {
+        const UPSTREAM: &str = "[package]\nname = \"upstream\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        const ROOT_TEXT: &str = "use std::fmt;\npub fn f(_: &dyn fmt::Debug) {}\n";
+        let under = |list: &str| {
+            let root = format!("[workspace]\nmembers = [\"upstream\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\n{list}");
+            let mut got = None;
+            laid_of(&[("Cargo.toml", root.as_str()), ("upstream/Cargo.toml", UPSTREAM), ("upstream/src/lib.rs", ROOT_TEXT)], |laid| {
+                assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+                let (_, member) = laid.members.iter().find(|(name, _)| *name == Name::manifest(b"upstream/Cargo.toml")).expect("upstream member");
+                got = Some((member.findings.iter().map(|finding| finding.0).collect::<std::vec::Vec<u16>>(), member.out));
+            });
+            got.expect("laid")
+        };
+        let (vendored_rules, vendored_out) = under("std-vendored-upstream = [\"upstream\"]\n");
+        let (allowed_rules, allowed_out) = under("std-allow-rust = [\"upstream\"]\n");
+        let (bare_rules, _) = under("");
+        assert!(vendored_rules.is_empty(), "a vendored upstream member is met: {vendored_rules:?}");
+        assert!(allowed_rules.is_empty(), "an allowed member is met: {allowed_rules:?}");
+        assert_ne!(vendored_out, allowed_out, "the two lists are two gate bytes in the units output (rule 21)");
+        assert_eq!(bare_rules, [STD_NOT_BSTD], "control: named in neither list, a std-naming root is refused");
+    }
+
     /// A core-only root: `#![no_std]` and the deny that makes the lint's `std`/`alloc` counter
     /// an error in the root (a module file is under its own top: [`root_marks_gate`]'s doc).
     const BELOW: &str = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\nextern crate std;\n\npub fn f() {}\n";
@@ -1744,6 +1804,16 @@ version = \"0.1.0\"
                 "[workspace]\nmembers = [\"app\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\nstd-allow-rust = [\"ok\", 99]\n",
                 "99",
                 "[workspace.metadata.blaze] std-allow-rust",
+            ),
+            (
+                "[workspace]\nmembers = [\"app\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\nstd-vendored-upstream = \"rustc_abi\"\n",
+                "\"rustc_abi\"",
+                "[workspace.metadata.blaze] std-vendored-upstream",
+            ),
+            (
+                "[workspace]\nmembers = [\"app\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\nstd-vendored-upstream = [7]\n",
+                "7",
+                "[workspace.metadata.blaze] std-vendored-upstream",
             ),
         ];
 
