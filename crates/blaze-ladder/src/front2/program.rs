@@ -943,7 +943,7 @@ impl<'n> Front2Program<'n> {
         // root is lowered by the one loop that evaluates what a lowering needs and lowers
         // again (front2/lower_made.rs), as every reached fn is (reach.rs); a bare `lower_fn`
         // here returned the need as `main`'s refusal.
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(store.tys.alloc());
         let mut records = Records {
             names,
             keys: &mut front.keys,
