@@ -1084,7 +1084,11 @@ fn folder(path: &str, n: usize, alloc: Alloc<'static>) -> Peeked {
         return Peeked::Note(said("Empty folder", alloc));
     }
     // Folders first, then by the name whatever its case, then by the name as written.
-    let folded = |s: &str| s.chars().flat_map(char::to_lowercase);
+    // A fn, not a closure: its result borrows its argument, which a closure's inferred return type cannot name
+    // (`|s: &str| s.chars()..` is refused by rustc too: E0521/"lifetime may not live long enough").
+    fn folded(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().flat_map(char::to_lowercase)
+    }
     all.sort_unstable_by(|(fa, a), (fb, b)| fa.cmp(fb).then_with(|| folded(a).cmp(folded(b))).then_with(|| a.cmp(b)));
     let more = all.len().saturating_sub(n);
     let mut entries = AVec::with_capacity_in(all.len().min(n), alloc);

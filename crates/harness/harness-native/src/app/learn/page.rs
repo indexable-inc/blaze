@@ -73,7 +73,11 @@ fn step(l: &Learn, run: &Run) -> Value {
     let Some(s) = run.view() else { return value!(in a; {"kind": "start", "note": "", "continue": []}) };
     let course = l.course(run.course_id());
     let lesson = run.lesson_id().and_then(|id| course.and_then(|c| c.lesson(id))).map_or("Review", |x| x.title.as_str());
-    let words = |v: &[crate::proto::Str]| v.iter().map(|w| w.as_str()).collect::<Vec<&str>>(); // alloc: one step's options, for its JSON
+    // A fn, not a closure: its result borrows its argument, which a closure's inferred return type cannot name
+    // (rustc refuses the closure form too).
+    fn words(v: &[crate::proto::Str]) -> Vec<&str> {
+        v.iter().map(|w| w.as_str()).collect::<Vec<&str>>() // alloc: one step's options, for its JSON
+    }
     let (shown, answer) = match s.step {
         Step::Read { title, body, code } => {
             (value!(in a; {"kind": "read", "title": title.as_str(), "body": body.as_str(), "code": code.as_str()}), String::new())
