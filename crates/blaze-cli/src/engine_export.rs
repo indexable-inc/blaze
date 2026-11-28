@@ -60,9 +60,6 @@ use crate::{CliError, program, run_names, run_package};
 /// Why engine_export.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
-    /// The error is written into the words of the failure that is returned or sent (the LTO
-    /// cache's `io_error`, an `ExportCliError::Pgo`, an export worker's `Fatal`): those carry words.
-    SaidInRefusal,
     /// A worker's message could not be sent because the dispatcher closed the done channel: it
     /// ended first (the export already returned its result or its error), so no one waits for it.
     DispatcherEnded,
@@ -80,7 +77,6 @@ impl bstd::error::Why for Ignore {
             Ignore::DispatcherEnded => "dispatcher-ended: the done channel was closed by the dispatcher, which ended first; no one waits for the message",
             Ignore::CommandStopped => "command-stopped: the command was cancelled; the dispatcher's own cx.check ends its wait on the same stop",
             Ignore::AfterFailure => "after-failure: a worker's failure found while ending an export that already stopped with an error; the first error is returned",
-            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the failure that is returned or sent; nothing goes on as if it had not failed",
         }
     }
 }
@@ -321,6 +317,8 @@ pub enum ExportCliError {
     WorkerFrame { worker: usize, why: bstd::mem::MemError },
     /// Whole-program cross-function LIR inlining and LTO emission failed.
     Lto { shown: AString<'static> },
+    /// The local LTO cache's store refused (the first fault of the run, [`LtoCacheFault`]).
+    LtoCache(LtoCacheFault),
     /// Making a special record (TLS getter or ender) failed.
     Special { what: &'static str, shown: AString<'static> },
     /// Reading a code or datum entry from the store failed.
@@ -341,8 +339,8 @@ pub enum ExportCliError {
     JitManifest { shown: AString<'static> },
     /// Preparing or patching the JIT-on-call launcher executable failed.
     JitLauncher { shown: AString<'static> },
-    /// Reading or persisting the cross-run `BPG1` PGO profile failed.
-    Pgo { shown: AString<'static> },
+    /// Reading the cross-run `BPG1` PGO profile failed: the store's refusal or the record's.
+    Pgo(crate::pgo_store::PgoStoreError),
     /// Persisting the closing program or toolchain store root failed (Rule 3: never silently drop roots).
     KeepRoots { class: &'static str, shown: AString<'static> },
     /// Invalid output path supplied via `-o` / `--output`.
@@ -356,6 +354,31 @@ pub enum ExportCliError {
     /// Marking the published file executable (`0o755`) failed.
     #[cfg(unix)]
     Chmod { path: AString<'static>, errno: blaze_sys::Errno },
+}
+
+/// Why the local LTO cache ([`HomeLtoCache`]) stopped: its first store fault, kept and returned
+/// after the LTO pass, each naming the key and the store's own error.
+#[derive(Debug)]
+pub(crate) enum LtoCacheFault {
+    /// The record under `key` is not a code record.
+    Tag { key: [u8; 32], tag: blaze_keyed::kind::Tag },
+    /// The store refused the read of `key`.
+    Read { key: [u8; 32], why: blaze_cas::plain::LentError },
+    /// The store refused to commit the cache's arena.
+    Commit { why: blaze_cas::plain::LentError },
+    /// The store refused the write of `key`.
+    Write { key: [u8; 32], why: blaze_cas::plain::LentError },
+}
+
+impl fmt::Display for LtoCacheFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LtoCacheFault::Tag { key, tag } => write!(f, "local LTO cache key {} has unexpected tag {tag:?}", Hex(key)),
+            LtoCacheFault::Read { key, why } => write!(f, "reading local LTO cache key {}: {why}", Hex(key)),
+            LtoCacheFault::Commit { why } => write!(f, "committing local LTO cache arena: {why}"),
+            LtoCacheFault::Write { key, why } => write!(f, "writing local LTO cache key {}: {why}", Hex(key)),
+        }
+    }
 }
 
 struct Hex<'a>(&'a [u8; 32]);
@@ -388,6 +411,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::WorkerNames { worker, why } => write!(f, "blaze build: code worker {worker} made no names records, so it compiles nothing: {why} (engine_export.rs `run_export_worker_epoch`)"),
             ExportCliError::WorkerFrame { worker, why } => write!(f, "blaze build: code worker {worker} could not reserve its frame, so it compiles nothing: {why} (engine_export.rs `run_export_code_worker`)"),
             ExportCliError::Lto { shown } => write!(f, "blaze build: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::LtoCache(fault) => write!(f, "blaze build: {fault} (engine_export.rs `HomeLtoCache`)"),
             ExportCliError::Special { what, shown } => write!(f, "blaze build: building {what}: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::Store { symbol, shown } => write!(f, "blaze build: reading code entry {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
             ExportCliError::MissingEntry { symbol } => write!(f, "blaze build: code entry {} missing from store after step (engine_export.rs)", Hex(symbol)),
@@ -398,7 +422,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::Wasm64 { shown } => write!(f, "blaze build --target wasm64: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::JitManifest { shown } => write!(f, "blaze jit-exec: manifest: {} (jit_exec.rs)", shown.as_str()),
             ExportCliError::JitLauncher { shown } => write!(f, "blaze build: jit launcher: {} (engine_export.rs)", shown.as_str()),
-            ExportCliError::Pgo { shown } => write!(f, "blaze build: {} (pgo_store.rs)", shown.as_str()),
+            ExportCliError::Pgo(why) => write!(f, "blaze build: {why} (pgo_store.rs)"),
             ExportCliError::KeepRoots { class, shown } => write!(f, "blaze build: keeping {class} root failed: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::BadOutputPath { path, why } => write!(f, "blaze build: invalid output path `{}`: {why} (engine_export.rs)", path.as_str()),
             ExportCliError::OutputHome(error) => write!(f, "blaze build: output directory: {error} (engine_export.rs)"),
@@ -1465,7 +1489,7 @@ impl ExportRunner for CliExportRunner<'_> {
 /// `ReservedTag::Code`), keeping pre-LTO [`BuiltLir`] and post-LTO emitted host-ISA bodies
 /// across incremental `blaze build` invocations and tracking every read/written key so
 /// `checkpoint_export_roots` roots them against GC (Rule 21, Rule 51).
-struct HomeLtoCache<'m, 'w, 'o, 'i, 'p, 'f, D: blaze_core::Driver> {
+struct HomeLtoCache<'m, 'w, 'o, 'i, 'p, D: blaze_core::Driver> {
     lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     walk: &'w Walk<'w>,
     outcomes: &'o [RowOutcome<'o>],
@@ -1473,15 +1497,12 @@ struct HomeLtoCache<'m, 'w, 'o, 'i, 'p, 'f, D: blaze_core::Driver> {
     producer_digest: [u8; 32],
     phases: &'p Phases,
     began: bstd::clock::Instant,
-    frame: &'f Frame,
-    heap: &'static blaze_own::Heap,
     touched_program: core::cell::RefCell<blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>>,
     touched_toolchain: core::cell::RefCell<blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>>,
-    io_error: core::cell::RefCell<Option<AString<'static>>>,
+    io_error: core::cell::RefCell<Option<LtoCacheFault>>,
 }
 
-impl<'m, 'w, 'o, 'i, 'p, 'f, D: blaze_core::Driver> HomeLtoCache<'m, 'w, 'o, 'i, 'p, 'f, D> {
-    #[expect(clippy::too_many_arguments, reason = "local LTO cache borrows store, walk, outcomes, ids, producer digest, clock, and allocators")]
+impl<'m, 'w, 'o, 'i, 'p, D: blaze_core::Driver> HomeLtoCache<'m, 'w, 'o, 'i, 'p, D> {
     fn new(
         lent: &'m blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
         walk: &'w Walk<'w>,
@@ -1490,8 +1511,6 @@ impl<'m, 'w, 'o, 'i, 'p, 'f, D: blaze_core::Driver> HomeLtoCache<'m, 'w, 'o, 'i,
         producer_digest: [u8; 32],
         phases: &'p Phases,
         began: bstd::clock::Instant,
-        frame: &'f Frame,
-        heap: &'static blaze_own::Heap,
     ) -> Self {
         Self {
             lent,
@@ -1501,15 +1520,13 @@ impl<'m, 'w, 'o, 'i, 'p, 'f, D: blaze_core::Driver> HomeLtoCache<'m, 'w, 'o, 'i,
             producer_digest,
             phases,
             began,
-            frame,
-            heap,
             touched_program: core::cell::RefCell::new(blaze_own::Vec::new_in(*lent.alloc())),
             touched_toolchain: core::cell::RefCell::new(blaze_own::Vec::new_in(*lent.alloc())),
             io_error: core::cell::RefCell::new(None),
         }
     }
 
-    fn take_error(&self) -> Option<AString<'static>> {
+    fn take_error(&self) -> Option<LtoCacheFault> {
         self.io_error.borrow_mut().take()
     }
 
@@ -1531,7 +1548,7 @@ impl<'m, 'w, 'o, 'i, 'p, 'f, D: blaze_core::Driver> HomeLtoCache<'m, 'w, 'o, 'i,
     }
 }
 
-impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, '_, D> {
+impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, D> {
     fn lir_key(&self, row: usize, machine: ExportLtoMachine) -> Option<[u8; 32]> {
         let RowOutcome::Keyed(content_key) = *self.outcomes.get(row)? else {
             return None;
@@ -1563,11 +1580,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         match self.lent.get(&cas_key) {
             Ok(Some(rec)) => {
                 if !blaze_keyed::kind::ReservedTag::Code.is(rec.tag) {
-                    *self.io_error.borrow_mut() = Some(owned_fmt(
-                        format_args!("local LTO cache key {} has unexpected tag {:?}", Hex(&key), rec.tag),
-                        self.frame,
-                        self.heap.alloc(),
-                    ));
+                    *self.io_error.borrow_mut() = Some(LtoCacheFault::Tag { key, tag: rec.tag });
                     return None;
                 }
                 self.touched_program.borrow_mut().push(cas_key);
@@ -1577,12 +1590,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             }
             Ok(None) => None,
             Err(why) => {
-                *self.io_error.borrow_mut() = Some(owned_fmt(
-                    format_args!("reading local LTO cache key {}: {why}", Hex(&key)),
-                    self.frame,
-                    self.heap.alloc(),
-                ));
-                bstd::error::ignored(why, Ignore::SaidInRefusal);
+                *self.io_error.borrow_mut() = Some(LtoCacheFault::Read { key, why });
                 None
             }
         }
@@ -1596,11 +1604,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         match self.lent.get(&cas_key) {
             Ok(Some(rec)) => {
                 if !blaze_keyed::kind::ReservedTag::Code.is(rec.tag) {
-                    *self.io_error.borrow_mut() = Some(owned_fmt(
-                        format_args!("local LTO cache key {} has unexpected tag {:?}", Hex(&key), rec.tag),
-                        self.frame,
-                        self.heap.alloc(),
-                    ));
+                    *self.io_error.borrow_mut() = Some(LtoCacheFault::Tag { key, tag: rec.tag });
                     return Some(false);
                 }
                 on_hit(rec.bytes);
@@ -1608,12 +1612,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             }
             Ok(None) => Some(false),
             Err(why) => {
-                *self.io_error.borrow_mut() = Some(owned_fmt(
-                    format_args!("reading local LTO cache key {}: {why}", Hex(&key)),
-                    self.frame,
-                    self.heap.alloc(),
-                ));
-                bstd::error::ignored(why, Ignore::SaidInRefusal);
+                *self.io_error.borrow_mut() = Some(LtoCacheFault::Read { key, why });
                 Some(false)
             }
         }
@@ -1631,12 +1630,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         if self.lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES
             && let Err(why) = self.lent.commit()
         {
-            *self.io_error.borrow_mut() = Some(owned_fmt(
-                format_args!("committing local LTO cache arena: {why}"),
-                self.frame,
-                self.heap.alloc(),
-            ));
-            bstd::error::ignored(why, Ignore::SaidInRefusal);
+            *self.io_error.borrow_mut() = Some(LtoCacheFault::Commit { why });
             return;
         }
         match self.lent.put(
@@ -1649,12 +1643,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
                 self.record_touched(is_toolchain, cas_key);
             }
             Err(why) => {
-                *self.io_error.borrow_mut() = Some(owned_fmt(
-                    format_args!("writing local LTO cache key {}: {why}", Hex(&key)),
-                    self.frame,
-                    self.heap.alloc(),
-                ));
-                bstd::error::ignored(why, Ignore::SaidInRefusal);
+                *self.io_error.borrow_mut() = Some(LtoCacheFault::Write { key, why });
             }
         }
     }
@@ -3366,11 +3355,7 @@ fn build_jit_program<'f>(
             true
         }
         Ok(None) => false,
-        Err(why) => {
-            let shown = owned_fmt(format_args!("{why}"), frame, heap.alloc());
-            bstd::error::ignored(why, Ignore::SaidInRefusal);
-            return Err(box_err(ExportCliError::Pgo { shown }, heap));
-        }
+        Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
     };
     // Root JIT boot tables (`ids_table`, `native.key`, `pgo`) under `JIT_BUILD_SHAPE`, and renew
     // `RUN_SHAPE` + `toolchain` in O(1) without overwriting or unrooting `blaze run` / `jit-exec`'s
@@ -3704,11 +3689,7 @@ fn export_program<'f>(
             Some(copied)
         }
         Ok(None) => None,
-        Err(why) => {
-            let shown = owned_fmt(format_args!("{why}"), frame, heap.alloc());
-            bstd::error::ignored(why, Ignore::SaidInRefusal);
-            return Err(box_err(ExportCliError::Pgo { shown }, heap));
-        }
+        Err(why) => return Err(box_err(ExportCliError::Pgo(why), heap)),
     };
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, alloc);
     let export_verified_id = blaze_ids::ContentId::of(EXPORT_VERIFIED_DOMAIN, &today.name.id().0);
@@ -3999,8 +3980,6 @@ fn export_program<'f>(
         lto_producer_digest,
         phases,
         lto_began,
-        frame,
-        heap,
     );
     let lto_out = {
         let _lto_span = cx.span("export: all-crate LTO");
@@ -4045,7 +4024,7 @@ fn export_program<'f>(
     };
     drop(row_code_records);
     if let Some(cache_err) = lto_cache.take_error() {
-        return Err(box_err(ExportCliError::Lto { shown: cache_err }, heap));
+        return Err(box_err(ExportCliError::LtoCache(cache_err), heap));
     }
     let (lto_touched_keys, lto_touched_toolchain) = lto_cache.into_touched_keys();
     dep_typed_toolchain.extend_from_slice(lto_touched_toolchain.as_slice());
