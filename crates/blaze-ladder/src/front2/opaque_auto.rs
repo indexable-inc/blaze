@@ -900,8 +900,7 @@ fn reads_send_of_bad() { require_send(spawns_local_bad()); }
 fn main() {}
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let home = std::env::var("HOME").expect("HOME");
-        let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("fixture toolchain");
+        let tc = fixture_toolchain();
         let files = [("/spawned/src/main.rs".to_owned(), SOURCE.to_owned())];
         let user = UserCrate {
             name: "spawned", dir: "/spawned/", root: "/spawned/src/main.rs", files: &files,
