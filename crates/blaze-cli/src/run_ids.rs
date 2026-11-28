@@ -1843,8 +1843,6 @@ pub(crate) enum RunIdsError<'n> {
     EngineBody { check: Name, what: &'static str },
     /// The engine's stored answer could not be read for `name`: `what`.
     EngineAnswer { name: Name, what: &'static str },
-    /// The stored answer's page that holds `name`'s record was refused: `why` (engine_ready_edit.rs `page`).
-    EnginePage { name: Name, why: CliError },
     /// The table record's bytes are not a table of this form.
     Table(TableError),
     /// Two digests of one fact today: a row carried from the last answer's table read a fact
@@ -1906,7 +1904,6 @@ impl fmt::Display for RunIdsError<'_> {
                 ContentId(*fact)
             ),
             RunIdsError::TableStore { cert, why } => write!(f, "the store, at the body id table of certificate {:?}: {why} {rule}", cert.0),
-            RunIdsError::EnginePage { name, why } => write!(f, "the engine's stored answer, reading the page of {name}: {why} (blaze-cli engine_run_answer.rs `Records::record`)"),
             RunIdsError::AnswerStore { name, why } => write!(f, "the store, reading the answer's record of {name}: {why} (blaze-cli run_ids.rs `workspace_of`)"),
             RunIdsError::AnswerGone { name } => write!(f, "the answer has a row for {name} whose record the store does not hold (blaze-cli run_ids.rs `workspace_of`)"),
             RunIdsError::AnswerRecord { name, why } => write!(f, "the answer's record of {name}: {why} (blaze-cli run_ids.rs `workspace_of`)"),
