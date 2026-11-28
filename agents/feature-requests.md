@@ -270,3 +270,10 @@ Format for new entries:
 - **Kind**: `tooling` + `strictness/lint`
 - **Friction / Bug**: nine commits of new unsafe and generic code (min_specialization impls, `CoerceUnsized`, `#[may_dangle]`, inline-const no-drop asserts, `default_field_values` at use sites) were written without one `blaze check`, so a wrong bound or a feature missing at a use site shows only at the coordinator's build. An options struct with `..` defaults compiles in its crate and fails in a caller's crate without the feature (found by reading, `TestArenaOpts { .. }` in blaze-text).
 - **Request**: (1) a per-file, seconds-long `blaze check --file <path>` a write-only lane may run (no build, no codegen), so signatures and bounds are checked as they are written. (2) A lint on a public `#[derive(Default)]`-with-defaults options struct naming the feature callers need, or bstd enabling `default_field_values` tree-wide. (3) Arena forms still missing: `FrameVec<'a, u8>` as a `blaze_format::cursor::Put` sink (in blaze-format), `ToValue` for the frame types (blaze-data), `Frame: Headed` (blaze-mem).
+
+### 2026-11-27 — unmanaged rewriter: rule targets are checked against the API by hand
+
+- **Area**: `tools/astlog/rules/unmanaged/*.yml`, `crates/blaze-own/src/frame_*.rs`, `crates/blaze-hash/src/frame_map.rs`
+- **Kind**: `tooling`
+- **Friction / Bug**: the rewrite rules name methods by regex over any Frame receiver (`push|extend|insert|reserve_exact|split_off|clone_in|..`, `.leak()` to `into_slice()`), but most are defined only on `FrameVec`: `FrameString`, `FrameDeque`, `FrameMap`/`FrameSet`, `FrameSortedMap` lack `extend`, `clone_in` and others, and `FrameString` has `into_str`, not `into_slice`. Checking it meant listing every `pub fn` per file by hand, before 329 files are rewritten.
+- **Request**: an astlog check that resolves each rule's `fix` method against the receiver's converted type (from pass 30's type table) and lists every pair with no such method, run before the driver; or rules split per receiver type.
