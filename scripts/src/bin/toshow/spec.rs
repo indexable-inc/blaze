@@ -145,7 +145,8 @@ fn unescape(body: &str) -> Option<String> {
                 if v > 0x7f {
                     return None;
                 }
-                out.push(char::from_u32(v)?);
+                // `v` is a `u8` at most 0x7f (blaze_hex::nibble gives `u8`): an ASCII char.
+                out.push(char::from(v));
             }
             'u' => {
                 if chars.next()? != '{' {
