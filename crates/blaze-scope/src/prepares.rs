@@ -3,8 +3,7 @@
 //! found before any work. The one home for item-position expansions (resolve.rs) and for the
 //! calls in function bodies (blaze-lower's `scoped`).
 
-use std::sync::Mutex;
-
+use blaze_core::lock::{Lock, LockGuard};
 use blaze_expand::{Call, ExpandCx, ExpandError, Expanded, MacroDefinition, Prepared, expand, expand_prepared, prepare};
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
@@ -18,10 +17,10 @@ use blaze_own::{Alloc, Bump};
 /// once build equal values and the first kept is the one every call uses.
 pub struct Prepares<'d> {
     alloc: Bump<'d>,
-    by_item: Mutex<HashMap<ItemKey, Kept<'d>, Alloc<'d>>>,
+    by_item: Lock<HashMap<ItemKey, Kept<'d>, Alloc<'d>>>,
     /// Per definition, by the same key: whether its text may write an item
     /// ([`Prepares::may_declare`]). A property of the definition alone (rule 65).
-    declares: Mutex<HashMap<ItemKey, bool, Alloc<'d>>>,
+    declares: Lock<HashMap<ItemKey, bool, Alloc<'d>>>,
 }
 
 /// One definition as an expansion takes it: compiled once, as written (a builtin or a proc
@@ -61,7 +60,11 @@ impl<'d> Prepares<'d> {
     /// and every user borrows it for that long).
     pub fn new_in(alloc: Bump<'d>) -> &'d Prepares<'d> {
         let a = alloc.alloc();
-        alloc.alloc_val(Prepares { alloc, by_item: Mutex::new(HashMap::new_in(a)), declares: Mutex::new(HashMap::new_in(a)) })
+        alloc.alloc_val(Prepares {
+            alloc,
+            by_item: Lock::new("names.prepares.by_item", HashMap::new_in(a)),
+            declares: Lock::new("names.prepares.declares", HashMap::new_in(a)),
+        })
     }
 
     /// Whether the definition kept under `item`, whose text `text` is (a `macro_rules!`'s
@@ -78,8 +81,8 @@ impl<'d> Prepares<'d> {
         *self.declares_held().entry(item).or_insert(answer)
     }
 
-    fn declares_held(&self) -> std::sync::MutexGuard<'_, HashMap<ItemKey, bool, Alloc<'d>>> {
-        self.declares.lock().unwrap_or_else(|poisoned| panic!("the macro definitions' may-declare lock was poisoned by a panic while held: {poisoned}"))
+    fn declares_held(&self) -> LockGuard<'_, HashMap<ItemKey, bool, Alloc<'d>>> {
+        self.declares.lock()
     }
 
     /// The allocator the definitions are kept in.
@@ -117,7 +120,7 @@ impl<'d> Prepares<'d> {
         *self.held().entry(item).or_insert(kept)
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<ItemKey, Kept<'d>, Alloc<'d>>> {
-        self.by_item.lock().unwrap_or_else(|poisoned| panic!("the prepared macro definitions' lock was poisoned by a panic while held: {poisoned}"))
+    fn held(&self) -> LockGuard<'_, HashMap<ItemKey, Kept<'d>, Alloc<'d>>> {
+        self.by_item.lock()
     }
 }

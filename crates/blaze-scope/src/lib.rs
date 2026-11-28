@@ -42,8 +42,12 @@
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 // `#![blaze::sans_io]` in each sans-IO module; inert under rustc.
 #![register_tool(blaze)]
+// Shipped code names no `std::` or `alloc::` path (the locks between the fill's threads are
+// blaze_core::lock's); the tests still do until their collections move (phase 2 of the bstd wave).
+#![deny(blaze::std_use)]
 
-// resolve.rs: the locks between the fill's threads (std::sync; see its module docs).
+// The tests' `std` (their collections, threads, `thread_local!` plants); shipped code has none.
+#[cfg(test)]
 extern crate std;
 
 mod again;

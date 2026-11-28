@@ -22,14 +22,9 @@
 //! with a read that cannot be asked again by its subject ([`blaze_expand::Reads::askable`]: a
 //! proc macro's sandbox reads). They are expanded again each solve, as before.
 
-#![allow(
-    clippy::disallowed_types,
-    reason = "a std lock between the fill's threads, as resolve.rs: blaze_core::lock is not a dependency of this sans-IO crate"
-)]
-
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
+use blaze_core::lock::Lock;
 use blaze_expand::CallKey;
 use blaze_expand::kept::{KeptError, KeptSet, SetEntry, SetSource, write_set};
 use blaze_ids::producer::{Expander, ProducerId};
@@ -72,7 +67,7 @@ pub struct KeptExpansions<'k, 'a> {
     /// finds is `kept_key(expander, call)`. `None` exactly when nothing is kept.
     expander: Option<ProducerId<Expander>>,
     earlier: Option<KeptSet<'k>>,
-    now: Mutex<AVec<'a, (CallKey, Now<'a>)>>,
+    now: Lock<AVec<'a, (CallKey, Now<'a>)>>,
     found: AtomicUsize,
     made: AtomicUsize,
     moved: AtomicUsize,
@@ -88,7 +83,7 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
             keeps: false,
             expander: None,
             earlier: None,
-            now: Mutex::new(AVec::new_in(alloc)),
+            now: Lock::new("names.kept_expansions.now", AVec::new_in(alloc)),
             found: AtomicUsize::new(0),
             made: AtomicUsize::new(0),
             moved: AtomicUsize::new(0),
@@ -152,10 +147,7 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
 
     fn push(&self, key: CallKey, now: Now<'a>) {
         let key = self.kept(key);
-        match self.now.lock() {
-            Ok(mut list) => list.push((key, now)),
-            Err(_) => panic!("a fill thread panicked holding the kept expansions lock"),
-        }
+        self.now.lock().push((key, now));
     }
 
     /// The earlier solve's entry under `key`, opened, with its index for [`Self::found`].
@@ -194,10 +186,7 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
     /// the bytes are the same whatever order the fill's threads expanded in (rule 25). Two
     /// expansions under one key with different bytes are refused ([`KeptError::TwoValues`]).
     pub fn record<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, KeptError> {
-        let list = match self.now.lock() {
-            Ok(list) => list,
-            Err(_) => panic!("a fill thread panicked holding the kept expansions lock"),
-        };
+        let list = self.now.lock();
         let mut entries: AVec<'b, (CallKey, SetSource<'_>)> = AVec::with_capacity_in(list.len(), alloc);
         for &(key, now) in list.iter() {
             let source = match (now, self.earlier) {

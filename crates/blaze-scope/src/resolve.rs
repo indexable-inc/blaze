@@ -17,21 +17,18 @@
 //! Threads: the fill runs its waves through the caller's [`Par`], and an expansion is made
 //! inside a wave, so what expansions add (their declarations, the modules they write, the
 //! macros, calls and enums they declare, the files those modules are in) is held behind
-//! `std::sync` locks: the example this began in used them, and blaze's named locks
-//! (`blaze_core::lock`) live in a crate with the OS under it, which this sans-IO crate does not
-//! take. Crates of one wave are resolved one after another, each with the whole `Par`.
+//! blaze's named locks (`blaze_core::lock`, the tree's one lock home), each held for a lookup
+//! or an insert, never across an expansion. Crates of one wave are resolved one after another,
+//! each with the whole `Par`.
 //!
 //! What is refused stays refused: a procedural macro (attribute, derive or function-like) is
 //! not run (the host answers `Refused`); a derive is not expanded (it writes impls, no names);
 //! an eager builtin whose arguments need expanding first is noted, not driven.
-#![expect(
-    clippy::disallowed_types,
-    reason = "std locks between the fill's threads, as the module docs say; blaze_core::lock is not a dependency of this sans-IO crate"
-)]
 
 use core::convert::Infallible;
 use core::fmt::{self, Write as _};
-use std::sync::{LockResult, Mutex, RwLock};
+
+use blaze_core::lock::{Lock, LockGuard, ReadLock};
 
 use blaze_expand::{
     BuiltinAttr, BuiltinDerive, Call, CallSite, Ctx, DefAt, ItemAttrs, ItemAttrsError, NextAttr, DefSite, Delim, Diagnostic, ExpandCx, ExpandError, Expanded,
@@ -1750,17 +1747,17 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         crate::task::Scratch::run(&scratch, alloc, |block_scratch| {
             blocks_of(&base, &run, &low.bodies, None, block_scratch, None);
         });
-        let places = |m: ItemKey| held(run.block_places.lock(), "block places").get(&m).copied();
+        let places = |m: ItemKey| run.block_places.lock().get(&m).copied();
         let expand_batch = |batch: &[(ItemKey, Def)]| {
             cx.expand_batch(batch, par, &opts);
         };
-        let made = |out: &mut AVec<'_, ItemKey>| out.extend(held(run.made.read(), "made modules").keys().copied());
+        let made = |out: &mut AVec<'_, ItemKey>| out.extend(run.made.read().keys().copied());
         let names_part = |p: crate::task::NamesPart| par.names_part(p);
         // The places counted: each held body's, and each attribute value's written as a call
         // (crate::attr_values: its macros are looked up at its item's place).
         let held_places = |out: &mut AVec<'_, (ItemKey, u32)>| {
-            out.extend(held(run.held.lock(), "held bodies").iter().map(|b| b.0.place));
-            out.extend(held(run.tables.read(), "tables").values.iter().map(|v| v.place));
+            out.extend(run.held.lock().iter().map(|b| b.0.place));
+            out.extend(run.tables.read().values.iter().map(|v| v.place));
         };
         let solve_scratch = |work: &mut dyn FnMut(Alloc<'_>)| par.solve_scratch(work);
         let solved = crate::cells::solve_and_write(
@@ -1808,7 +1805,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     if input.implicit.proc_macro {
         let mut expanded: AVec<'a, (ItemKey, u32, crate::task::ProcHarnessEntry<'a>)> = AVec::new_in(alloc);
         {
-            let tables_r = held(run.tables.read(), "tables");
+            let tables_r = run.tables.read();
             for &(at, ord, entry) in tables_r.proc_harness.iter() {
                 match at {
                     At::File(_) => proc_exports.push(entry),
@@ -1862,20 +1859,20 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
                 bump,
             );
             add_lowered(&run, call, At::Expansion(call), out);
-            held(run.expansions.lock(), "expansions").insert(call, Expansion::empty_with(Some(made)));
+            run.expansions.lock().insert(call, Expansion::empty_with(Some(made)));
         }
     }
     par.stage(crate::task::Stage::Publish);
     let mut done = core::mem::replace(&mut fill.done, HashMap::new_in(alloc));
     let mut in_made: AVec<'a, (&'a str, ItemKey, MacroShapes)> = AVec::new_in(alloc);
-    for module in held(run.made.read(), "made modules").values() {
+    for module in run.made.read().values() {
         in_made.extend(module.decls.macro_rules.iter().filter(|r| r.export).map(|r| (r.name, r.def, r.shapes)));
     }
     for name in crate::task::publish_expanded_exports(&mut done, &in_made, tree.modules[0].key, &mut crate_root_record, alloc) {
         notes.push(NamesNote::Root(RootNote::MacroExportedTwice { name }));
     }
     // Each refused call into its module's scope: what a dependent's lookup behind it reads.
-    let expansions_now = held(run.expansions.lock(), "expansions");
+    let expansions_now = run.expansions.lock();
     crate::refused::write_refused(&mut done, &expansions_now, alloc);
     // E4: each group's record, over the final scopes and its members' expansions.
     let made_text = |call: ItemKey| expansions_now.get(&call).and_then(|x| x.made).map(|m| m.text);
@@ -1889,20 +1886,20 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     // The held bodies (D189 step 4), by key (the fill's threads held them in no fixed order),
     // each with its cut of its module's textual sequence.
     let mut bodies: AVec<'a, HeldBody<'a>> = AVec::new_in(alloc);
-    bodies.extend(held(held_bodies.into_inner(), "held bodies").iter().map(|&(src, writer)| HeldBody {
+    bodies.extend(held_bodies.into_inner().iter().map(|&(src, writer)| HeldBody {
         src,
         writer,
         cut: cuts.binary_search_by_key(&src.place, |c| c.0).ok().map(|i| cuts[i].1),
     }));
     bodies.sort_unstable_by_key(|b| b.src.key);
-    let files = held(files.into_inner(), "files").into_files();
-    let tables_all = held(tables.into_inner(), "tables");
-    let made = held(made.into_inner(), "made modules");
+    let files = files.into_inner().into_files();
+    let tables_all = tables.into_inner();
+    let made = made.into_inner();
     chains.reserve(made.len());
     for (&m, module) in made.iter() {
         chains.insert(m, module.chain.clone_in(alloc));
     }
-    notes.extend(held(run_notes.into_inner(), "notes"));
+    notes.extend(run_notes.into_inner());
     let mut names = CrateNames {
         name: input.name,
         key: input.key,
@@ -1920,7 +1917,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         chains,
         tables: tables_all,
         made,
-        expansions: held(expansions.into_inner(), "expansions"),
+        expansions: expansions.into_inner(),
         done,
         groups,
         failed,
@@ -1963,15 +1960,6 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     };
     names.values = values;
     Ok(names)
-}
-
-/// A lock's value; a lock poisoned is a fill thread that panicked holding it, and that panic
-/// is this crate's failure (rule 20), named.
-fn held<T>(value: LockResult<T>, what: &str) -> T {
-    match value {
-        Ok(value) => value,
-        Err(_) => panic!("a fill thread panicked holding the {what} lock"),
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2198,7 +2186,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
         make_blocks(&base, &run, core::slice::from_ref(&body.src), body.writer, alloc, None);
         let mut outermost: AVec<'a, ItemKey> = AVec::new_in(alloc);
-        outermost.extend(held(run.block_places.lock(), "block places").iter().filter(|&(_, &p)| p == body.src.place).map(|(&k, _)| k));
+        outermost.extend(run.block_places.lock().iter().filter(|&(_, &p)| p == body.src.place).map(|(&k, _)| k));
         outermost.sort_unstable();
         // A `macro_rules!` walk out of an outermost block reads the body's module's sequence
         // before the body's place; with no count of that place, a walk out is refused.
@@ -2214,10 +2202,10 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         }
         let made = |out: &mut AVec<'a, ItemKey>| {
             out.extend_from_slice(&chain_made);
-            out.extend(held(run.made.read(), "made modules").keys().copied());
+            out.extend(run.made.read().keys().copied());
         };
-        let own = |k: ItemKey| held(run.made.read(), "made modules").contains_key(&k);
-        let places = |m: ItemKey| held(run.block_places.lock(), "block places").get(&m).copied();
+        let own = |k: ItemKey| run.made.read().contains_key(&k);
+        let places = |m: ItemKey| run.block_places.lock().get(&m).copied();
         let expand = |call: ItemKey, def: Def| {
             if prefix(def.key) == c.key.prefix()
                 && let Some(src) = c.tables.macros.get(&def.key)
@@ -2259,11 +2247,11 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     Ok(BodySolved {
         scopes,
         made_outside,
-        made: held(made.into_inner(), "made modules"),
+        made: made.into_inner(),
         outermost,
-        tables: held(tables.into_inner(), "tables"),
-        expansions: held(expansions.into_inner(), "expansions"),
-        notes: held(notes.into_inner(), "notes"),
+        tables: tables.into_inner(),
+        expansions: expansions.into_inner(),
+        notes: notes.into_inner(),
         reads: BodyReads { modules, enums, macros, deps },
     })
 }
@@ -3018,7 +3006,7 @@ fn blocks_of<'a, S: SourceTexts<'a>>(
                 let nested = blaze_file_items::nested::scan(b.text, scratch);
                 nested.end == blaze_file_items::nested::NestedEnd::Whole && nested.writes()
             };
-            let mut held_bodies = held(run.held.lock(), "held bodies");
+            let mut held_bodies = run.held.lock();
             for &b in bodies.iter() {
                 if writes(&b) {
                     let mut b = b;
@@ -3054,19 +3042,19 @@ impl<'a, S> Base<'_, 'a, S> {
 
 /// What the expansions of one crate add, shared by the fill's threads.
 struct Run<'a, 'r, 'p> {
-    files: Mutex<FileSet<'a>>,
-    tables: RwLock<Tables<'a>>,
-    expansions: Mutex<HashMap<ItemKey, Expansion<'a>, Alloc<'a>>>,
-    made: RwLock<HashMap<ItemKey, MadeModule<'a>, Alloc<'a>>>,
-    notes: Mutex<AVec<'a, NamesNote<'a>>>,
+    files: Lock<FileSet<'a>>,
+    tables: ReadLock<Tables<'a>>,
+    expansions: Lock<HashMap<ItemKey, Expansion<'a>, Alloc<'a>>>,
+    made: ReadLock<HashMap<ItemKey, MadeModule<'a>, Alloc<'a>>>,
+    notes: Lock<AVec<'a, NamesNote<'a>>>,
     /// Made modules the fill has not been told of yet.
-    new_modules: Mutex<AVec<'a, ItemKey>>,
+    new_modules: Lock<AVec<'a, ItemKey>>,
     /// Each body's outermost block module: where the body is written (`BodySrc::place`), which
     /// its textual scope goes on from. Lookups only.
-    block_places: Mutex<HashMap<ItemKey, (ItemKey, u32), Alloc<'a>>>,
+    block_places: Lock<HashMap<ItemKey, (ItemKey, u32), Alloc<'a>>>,
     /// The bodies whose blocks are left to their own solve ([`BlocksAt::Held`]), each with the
     /// expansion that wrote it.
-    held: Mutex<AVec<'a, (crate::task::BodySrc<'a>, Option<&'a ExpansionText<'a>>)>>,
+    held: Lock<AVec<'a, (crate::task::BodySrc<'a>, Option<&'a ExpansionText<'a>>)>>,
     /// Each declarative macro this crate's item calls name, prepared once: the call's set,
     /// shared by every crate it resolves (a definition is keyed by its defining item, which
     /// names its crate).
@@ -3081,19 +3069,19 @@ impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
     fn with_tables_in(files: FileSet<'a>, prepares: &'r Prepares<'p>, tables: Tables<'a>, alloc: Alloc<'a>) -> Run<'a, 'r, 'p> {
         Run {
             prepares,
-            files: Mutex::new(files),
-            tables: RwLock::new(tables),
-            expansions: Mutex::new(HashMap::new_in(alloc)),
-            made: RwLock::new(HashMap::new_in(alloc)),
-            notes: Mutex::new(AVec::new_in(alloc)),
-            new_modules: Mutex::new(AVec::new_in(alloc)),
-            block_places: Mutex::new(HashMap::new_in(alloc)),
-            held: Mutex::new(AVec::new_in(alloc)),
+            files: Lock::new("names.run.files", files),
+            tables: ReadLock::new("names.run.tables", tables),
+            expansions: Lock::new("names.run.expansions", HashMap::new_in(alloc)),
+            made: ReadLock::new("names.run.made", HashMap::new_in(alloc)),
+            notes: Lock::new("names.run.notes", AVec::new_in(alloc)),
+            new_modules: Lock::new("names.run.new_modules", AVec::new_in(alloc)),
+            block_places: Lock::new("names.run.block_places", HashMap::new_in(alloc)),
+            held: Lock::new("names.run.held", AVec::new_in(alloc)),
         }
     }
 
     fn note(&self, note: NamesNote<'a>) {
-        held(self.notes.lock(), "notes").push(note);
+        self.notes.lock().push(note);
     }
 }
 
@@ -3105,7 +3093,7 @@ struct Facts<'r, 'a, 'rp, 'p, S> {
 /// This crate's enums for the cell core: the lowered text's, then the expansions' so far.
 impl<'a, S> crate::cells::EnumNames<&'a str> for Facts<'_, 'a, '_, '_, S> {
     fn holds(&self, of: ItemKey) -> bool {
-        self.base.tables.enums.contains_key(&of) || held(self.run.tables.read(), "tables").enums.contains_key(&of) || self.recorded_enum(of).is_some()
+        self.base.tables.enums.contains_key(&of) || self.run.tables.read().enums.contains_key(&of) || self.recorded_enum(of).is_some()
     }
 
     fn variant(&self, of: ItemKey, ns: Namespace, name: &'a str) -> crate::cells::DepAnswer {
@@ -3116,7 +3104,7 @@ impl<'a, S> crate::cells::EnumNames<&'a str> for Facts<'_, 'a, '_, '_, S> {
         if let Some(v) = self.base.tables.enums.get(&of) {
             return answer(v);
         }
-        if let Some(v) = held(self.run.tables.read(), "tables").enums.get(&of) {
+        if let Some(v) = self.run.tables.read().enums.get(&of) {
             return answer(v);
         }
         match self.recorded_enum(of) {
@@ -3149,7 +3137,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
         if let Some(it) = self.base.made_before.and_then(|m| m.get(&module)) {
             return Ok(it.info);
         }
-        held(self.run.made.read(), "made modules")
+        self.run.made.read()
             .get(&module)
             .map(|it| it.info)
             .ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })
@@ -3162,7 +3150,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
         if let Some(it) = self.base.made_before.and_then(|m| m.get(&module)) {
             return Ok(it.decls.clone());
         }
-        held(self.run.made.read(), "made modules")
+        self.run.made.read()
             .get(&module)
             .map(|it| it.decls.clone())
             .ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })
@@ -3177,7 +3165,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
     }
 
     fn expansion(&self, call: ItemKey) -> Result<Option<DeclsBuilder<'_, &'a str>>, SurfaceError> {
-        Ok(held(self.run.expansions.lock(), "expansions").get(&call).map(|e| {
+        Ok(self.run.expansions.lock().get(&call).map(|e| {
             e.decls().map_or_else(|| DeclsBuilder::new_in(self.base.alloc), |d| d.clone())
         }))
     }
@@ -3189,7 +3177,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
         if let Some(it) = self.base.made_before.and_then(|m| m.get(&module)) {
             return Ok(f(&it.decls));
         }
-        let guard = held(self.run.made.read(), "made modules");
+        let guard = self.run.made.read();
         let it = guard.get(&module).ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })?;
         Ok(f(&it.decls))
     }
@@ -3203,7 +3191,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
     }
 
     fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&DeclsBuilder<'_, Self::Name>>) -> R) -> Result<R, SurfaceError> {
-        let guard = held(self.run.expansions.lock(), "expansions");
+        let guard = self.run.expansions.lock();
         match guard.get(&call) {
             Some(e) => match e.decls() {
                 Some(d) => Ok(f(Some(d))),
@@ -3222,7 +3210,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
     /// attributes(default))]`), kept in its record (names-attr-4). A macro that is no derive
     /// declares none.
     fn derive_helpers(&self, derive: ItemKey, out: &mut AVec<'_, &'a str>) -> Result<(), SurfaceError> {
-        let src = held(self.run.tables.read(), "tables")
+        let src = self.run.tables.read()
             .macros
             .get(&derive)
             .copied()
@@ -3289,7 +3277,7 @@ impl<'a, 'p: 'a, S: SourceTexts<'a>> crate::task::Expand for FillCx<'_, 'a, '_, 
         let expansion = match expand_decls(self.base, self.run, request, self.part, self.seen, self.scratch, &env, &last) {
             Some((decls, made)) => Expansion::from_decls(decls, made, self.base.bump),
             None => {
-                let src = self.base.tables.calls.get(&request.call).copied().or_else(|| held(self.run.tables.read(), "tables").calls.get(&request.call).copied());
+                let src = self.base.tables.calls.get(&request.call).copied().or_else(|| self.run.tables.read().calls.get(&request.call).copied());
                 // `OUT_DIR` is set for the package (it has a build script) but not known: no
                 // outputs record is joined (crate_env.rs `CrateEnv::of`).
                 let out_dir_unknown = self.base.script.is_none()
@@ -3299,7 +3287,7 @@ impl<'a, 'p: 'a, S: SourceTexts<'a>> crate::task::Expand for FillCx<'_, 'a, '_, 
             }
         };
         (self.part)(ExpandPart::Store, "", 0);
-        held(self.run.expansions.lock(), "expansions").insert(request.call, expansion);
+        self.run.expansions.lock().insert(request.call, expansion);
         (self.part)(ExpandPart::End, "", 0);
         (self.mark)(crate::task::Stage::Solve);
         crate::task::Expanded::Made
@@ -3479,9 +3467,9 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
         let mut base_shadowed: AVec<'a, &'a str> = AVec::new_in(home);
         let mut prepared: AVec<'a, PrepCall<'_, 'a>> = AVec::with_capacity_in(requests.len(), home);
         {
-            let tables_r = held(self.run.tables.read(), "tables");
-            let made_r = held(self.run.made.read(), "made modules");
-            let files_r = held(base_files(self.run), "files");
+            let tables_r = self.run.tables.read();
+            let made_r = self.run.made.read();
+            let files_r = base_files(self.run);
             for m in self.base.tables.macros.values().chain(tables_r.macros.values()) {
                 if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
                     base_shadowed.push(m.name);
@@ -3613,9 +3601,9 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                 }
             };
             if shadowed_conflict {
-                let before_macros = held(self.run.tables.read(), "tables").macros.len();
+                let before_macros = self.run.tables.read().macros.len();
                 let _ = crate::task::Expand::expand(self, ExpandRequest { call, def });
-                if held(self.run.tables.read(), "tables").macros.len() > before_macros {
+                if self.run.tables.read().macros.len() > before_macros {
                     any_extra_macro = true;
                 }
                 continue;
@@ -3637,30 +3625,30 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                 ParCallResult::Serial => {}
                 ParCallResult::Empty { notes, .. } => {
                     if !notes.is_empty() {
-                        held(self.run.notes.lock(), "notes").extend(notes);
+                        self.run.notes.lock().extend(notes);
                     }
                     let expansion = Expansion::from_decls(DeclsBuilder::new_in(home), None, self.base.bump);
-                    held(self.run.expansions.lock(), "expansions").insert(call, expansion);
+                    self.run.expansions.lock().insert(call, expansion);
                 }
                 ParCallResult::Failed { notes, last, env_first, .. } => {
                     if !notes.is_empty() {
-                        held(self.run.notes.lock(), "notes").extend(notes);
+                        self.run.notes.lock().extend(notes);
                     }
-                    let src = self.base.tables.calls.get(&call).copied().or_else(|| held(self.run.tables.read(), "tables").calls.get(&call).copied());
+                    let src = self.base.tables.calls.get(&call).copied().or_else(|| self.run.tables.read().calls.get(&call).copied());
                     let refused = crate::refused::Refused::of(src.map(|s| (s.module, s.name)), env_first, out_dir_unknown);
                     let expansion = Expansion::from_refusal(refused, last.map(|n| (n, env_first)), self.base.bump);
-                    held(self.run.expansions.lock(), "expansions").insert(call, expansion);
+                    self.run.expansions.lock().insert(call, expansion);
                 }
                 ParCallResult::Ready { src, decls, made, column, out, mods, mut bodies, tokens, synthetic_blocks, notes, .. } => {
                     if !notes.is_empty() {
-                        held(self.run.notes.lock(), "notes").extend(notes);
+                        self.run.notes.lock().extend(notes);
                     }
                     for (_, m) in out.macros.iter() {
                         if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
                             new_macros.push(m.name);
                         }
                     }
-                    let before_macros = held(self.run.tables.read(), "tables").macros.len();
+                    let before_macros = self.run.tables.read().macros.len();
                     let made_text = made.text;
                     if !mods.is_empty() {
                         let place = Made {
@@ -3696,12 +3684,12 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                         }
                     }
                     if (!mods.is_empty() || !bodies.is_empty())
-                        && held(self.run.tables.read(), "tables").macros.len() > before_macros
+                        && self.run.tables.read().macros.len() > before_macros
                     {
                         any_extra_macro = true;
                     }
                     let expansion = Expansion::from_decls(decls, Some(made), self.base.bump);
-                    held(self.run.expansions.lock(), "expansions").insert(call, expansion);
+                    self.run.expansions.lock().insert(call, expansion);
                 }
             }
         }
@@ -4182,7 +4170,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillEnv<&'a str> for FillCx<'r, 'a
         if let Some(it) = self.base.made_before.and_then(|m| m.get(&module)) {
             return Some(it.info.parent);
         }
-        held(self.run.made.read(), "made modules").get(&module).map(|it| it.info.parent)
+        self.run.made.read().get(&module).map(|it| it.info.parent)
     }
 
     fn outer(&self, key: ItemKey) -> Held<'_, &'a str> {
@@ -4190,7 +4178,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillEnv<&'a str> for FillCx<'r, 'a
         if let Some(v) = self.base.tables.enums.get(&key) {
             return Held::Variants { variants: AVec::from_slice_in(v, alloc), krate: self.base.key };
         }
-        if let Some(v) = held(self.run.tables.read(), "tables").enums.get(&key) {
+        if let Some(v) = self.run.tables.read().enums.get(&key) {
             return Held::Variants { variants: AVec::from_slice_in(v, alloc), krate: self.base.key };
         }
         if let Some(v) = self.facts.recorded_enum(key) {
@@ -4215,13 +4203,13 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillEnv<&'a str> for FillCx<'r, 'a
     }
 
     fn made(&self, out: &mut AVec<'_, ItemKey>) {
-        let mut new = held(self.run.new_modules.lock(), "new modules");
+        let mut new = self.run.new_modules.lock();
         out.extend_from_slice(&new);
         new.clear();
     }
 
     fn derive_helpers(&self, derive: ItemKey) -> Option<&str> {
-        let src = held(self.run.tables.read(), "tables")
+        let src = self.run.tables.read()
             .macros
             .get(&derive)
             .copied()
@@ -4655,7 +4643,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let home = base.alloc;
     let home_bump = base.bump;
     let call = request.call;
-    let src = base.tables.calls.get(&call).copied().or_else(|| held(run.tables.read(), "tables").calls.get(&call).copied());
+    let src = base.tables.calls.get(&call).copied().or_else(|| run.tables.read().calls.get(&call).copied());
     let Some(src) = src else {
         last.set(Some(ExpandNote::UnknownCall));
         run.note(NamesNote::Expand { call, at: None, note: ExpandNote::UnknownCall });
@@ -4676,7 +4664,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         return keep_item(base, run, call, src, part, KeepAs::Harness, &note);
     }
     let def_key = request.def.key;
-    let mac = base.tables.macros.get(&def_key).copied().or_else(|| held(run.tables.read(), "tables").macros.get(&def_key).copied());
+    let mac = base.tables.macros.get(&def_key).copied().or_else(|| run.tables.read().macros.get(&def_key).copied());
     // A macro of another crate: its definition there, its `$crate` and edition that crate's.
     let (mac, def_krate, def_edition, runner) = match mac {
         Some(mac) => (Some(mac), base.key, base.edition, base.sources.proc_macro_key(base.index)),
@@ -4711,7 +4699,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 Some(BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs)
             )
     );
-    let in_block_module = held(run.made.read(), "made modules")
+    let in_block_module = run.made.read()
         .get(&src.module)
         .is_some_and(|m| m.info.name.is_some_and(crate::blocks::is_block_module));
     if src.kind == CallShape::FnLike && in_block_module {
@@ -4772,18 +4760,18 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let declarative = matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. });
     seen(def_key, src.input);
     let site = CallSite { edition, panic_edition: edition, ctx: Ctx::root(edition) };
-    let file = held(base_files(run), "files").at(src.loc.file as usize);
+    let file = base_files(run).at(src.loc.file as usize);
     // The file the call is written in ([`CallSrc::written`]): where its `include!` reads from.
     let calling: &'a str = src.written;
     // The calling module's path, for `module_path!()`: a walked module's, or one a macro made.
     let module_path: Option<&str> = match base.tree.by_key.get(&src.module) {
         Some(&i) => Some(base.tree.modules[i].path.as_str()),
-        None => held(run.made.read(), "made modules").get(&src.module).map(|it| it.path),
+        None => run.made.read().get(&src.module).map(|it| it.path),
     };
     // A body's modules are made ones (crate::blocks): the call is in a body when its module or
     // one around it is a block's. A walked module is in no body.
     let in_body = {
-        let made = held(run.made.read(), "made modules");
+        let made = run.made.read();
         made.get(&src.module).is_some_and(|it| {
             it.chain.iter().any(|up| made.get(up).is_some_and(|m| m.info.name.is_some_and(crate::blocks::is_block_module)))
         })
@@ -5030,7 +5018,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // library's own `#[rustc_builtin_macro]` definition (core's) is that builtin.
     let shadowed = |name: &str| {
         base.tables.macros.values().any(|m| m.name == name && !matches!(m.body, MacroBody::BuiltinFn(b) if b == name))
-            || held(run.tables.read(), "tables").macros.values().any(|m| m.name == name && !matches!(m.body, MacroBody::BuiltinFn(b) if b == name))
+            || run.tables.read().macros.values().any(|m| m.name == name && !matches!(m.body, MacroBody::BuiltinFn(b) if b == name))
     };
     let nested_at = DefAt { site: DefSite { krate: def_krate, module: None }, edition: def_edition, export: Export::Exported, local_inner: LocalInner::No, transparency: None };
     let eager = EagerDriver {
@@ -5174,7 +5162,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // How many `crate`s the text writes for another crate's `$crate`, plus any foreign
     // `local_inner_macros` marks: such a text is read only with its marks (crate::crate_roots).
     let roots_written = roots_written_for(&roots, &expansion, here);
-    let in_block = held(run.made.read(), "made modules")
+    let in_block = run.made.read()
         .get(&src.module)
         .is_some_and(|m| m.info.name.is_some_and(crate::blocks::is_block_module));
     // Fast-path statement-position calls (`assert!`, `debug_assert!`, `panic!`, etc.) in
@@ -5438,7 +5426,7 @@ fn keep_item<'a, S: SourceTexts<'a>>(
     // read at the module with no marks (front2 item_site.rs `marks_of_column`: `Rewritten` is
     // `None`), a finding in it filed at its own place.
     let parent_marks = match (keep, src.place.and_then(|p| p.text)) {
-        (KeepAs::Item, Some(At::Expansion(parent_call))) => held(run.expansions.lock(), "expansions")
+        (KeepAs::Item, Some(At::Expansion(parent_call))) => run.expansions.lock()
             .get(&parent_call)
             .and_then(|e| e.made)
             .and_then(|parent| parent.column.ok().map(|column| crate::crate_roots::TextMarks { text: parent.text, column })),
@@ -5636,7 +5624,7 @@ fn make_blocks<'a, S: SourceTexts<'a>>(
         let mods = core::mem::replace(&mut out.mods_made, AVec::new_in(scratch));
         let place = Made { text, outline: &made.outline, at: Where::Expansion(body.loc), place: At::Expansion(call), dir: body.included_dir, written: body.written, marks, tokens: frag_tokens, synthetic_blocks: &synthetic_blocks };
         {
-            let mut places = held(run.block_places.lock(), "block places");
+            let mut places = run.block_places.lock();
             for m in mods.iter() {
                 places.insert(m.key, body.place);
             }
@@ -5648,7 +5636,7 @@ fn make_blocks<'a, S: SourceTexts<'a>>(
         // The outermost block's `mod` declaration: dropped, so the body's module binds nothing.
         out.decls = DeclsBuilder::new_in(alloc);
         add_lowered(run, call, At::Expansion(call), out);
-        held(run.expansions.lock(), "expansions").insert(call, Expansion::empty_with(Some(made)));
+        run.expansions.lock().insert(call, Expansion::empty_with(Some(made)));
     }
 }
 
@@ -5908,14 +5896,14 @@ fn same_spelling(a: &str, b: &str) -> bool {
 }
 
 /// The files' lock (a function so a guard is never held across a call that takes it).
-fn base_files<'r, 'a>(run: &'r Run<'a, '_, '_>) -> LockResult<std::sync::MutexGuard<'r, FileSet<'a>>> {
+fn base_files<'r, 'a>(run: &'r Run<'a, '_, '_>) -> LockGuard<'r, FileSet<'a>> {
     run.files.lock()
 }
 
 /// A fragment's tables added to the run's.
 fn add_lowered<'a, 's>(run: &Run<'a, '_, '_>, owner: ItemKey, at: At, out: Lowered<'a, 'a, 's>) {
-    let notes = held(run.tables.write(), "tables").add(owner, at, out);
-    let mut held_notes = held(run.notes.lock(), "notes");
+    let notes = run.tables.write().add(owner, at, out);
+    let mut held_notes = run.notes.lock();
     held_notes.extend(notes.into_iter().map(NamesNote::Lower));
 }
 
@@ -5956,13 +5944,13 @@ fn place_of<'s, 'a, S>(base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>, module: It
     if let Some(it) = base.made_before.and_then(|m| m.get(&module)) {
         return Some((AString::from_str_in(it.dir, scratch), AString::from_str_in(it.path_dir, scratch), AVec::from_slice_in(&it.chain, scratch), AString::from_str_in(it.path, scratch)));
     }
-    let made = held(run.made.read(), "made modules");
+    let made = run.made.read();
     made.get(&module).map(|it| (AString::from_str_in(it.dir, scratch), AString::from_str_in(it.path_dir, scratch), AVec::from_slice_in(&it.chain, scratch), AString::from_str_in(it.path, scratch)))
 }
 
 /// The file at `path`, read and outlined the first time a module names it.
 fn file_at<'a, S: SourceTexts<'a>>(base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>, path: &str) -> Option<(u32, &'a SourceFile<'a>)> {
-    let mut files = held(base_files(run), "files");
+    let mut files = base_files(run);
     if let Some(at) = files.find(path) {
         return Some((at, files.at(at as usize)));
     }
@@ -5996,7 +5984,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
     while let Some((parent, m, made)) = work.pop() {
         let note = |note: MadeNote<'a>| run.note(NamesNote::Made { name: m.name, at: m.loc, note });
         {
-            let all = held(run.made.read(), "made modules");
+            let all = run.made.read();
             if all.contains_key(&m.key) {
                 continue;
             }
@@ -6110,8 +6098,8 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
             at: fragment_of.place,
             item,
         };
-        held(run.made.write(), "made modules").insert(m.key, module);
-        held(run.new_modules.lock(), "new modules").push(m.key);
+        run.made.write().insert(m.key, module);
+        run.new_modules.lock().push(m.key);
         for inner in out.mods_made.iter() {
             work.push((m.key, *inner, fragment_of));
         }

@@ -60,6 +60,10 @@ blaze-manifest = { workspace = true, default-features = false }
 blaze-toolchain.workspace = true
 # units.rs: `PackageEdition`, a unit's edition, for `implicit`.
 edition.workspace = true
+# resolve.rs, crate_scope.rs, prepares.rs, expansions.rs: `lock::{Lock, ReadLock, Signal}`, the
+# tree's one lock home, between the fill's threads and the ready queue's workers. Below bstd,
+# and it names no crate of the item layer: no cycle.
+blaze-core.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
