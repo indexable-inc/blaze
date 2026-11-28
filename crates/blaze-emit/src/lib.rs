@@ -629,7 +629,14 @@ impl core::error::Error for EmitError {}
 /// handed in, and nothing here checks it again (D163, rule 74). `via` has one entry per
 /// function reference place the function names.
 pub fn emit<A: Allocator>(func: Verified<'_>, via: &[Via], isa: Isa, out: &mut Code<A>) -> Result<(), EmitError> {
-    emit_inline_up_to(func, via, &RoutinePlaces::NONE, isa, BULK_INLINE_MOST, out).map(|_| ())
+    let heap = blaze_own::Erased::new(alloc::alloc::Global);
+    emit_in(func, via, isa, out, heap.handle())
+}
+
+/// [`emit`] with the pass's scratch (the legalized copy of `func`, the pending short fields,
+/// the islands' copies) in `scratch`, which the caller names: nothing of it outlives the call.
+pub fn emit_in<A: Allocator>(func: Verified<'_>, via: &[Via], isa: Isa, out: &mut Code<A>, scratch: blaze_own::Alloc<'_>) -> Result<(), EmitError> {
+    emit_inline_up_to(func, via, &RoutinePlaces::NONE, isa, BULK_INLINE_MOST, out, scratch).map(|_| ())
 }
 
 /// [`emit`] with the soft-float routines `routines` binds (routines.rs): an `f128` (or `f16`)
@@ -639,10 +646,23 @@ pub fn emit<A: Allocator>(func: Verified<'_>, via: &[Via], isa: Isa, out: &mut C
 /// routines the code calls. The one rule of both paths: the in-process build and the record
 /// emitter legalize with the same table.
 pub fn emit_with_routines<A: Allocator>(func: Verified<'_>, via: &[Via], routines: &RoutinePlaces, isa: Isa, out: &mut Code<A>) -> Result<Called, EmitError> {
-    emit_inline_up_to(func, via, routines, isa, BULK_INLINE_MOST, out)
+    let heap = blaze_own::Erased::new(alloc::alloc::Global);
+    emit_with_routines_in(func, via, routines, isa, out, heap.handle())
 }
 
-/// [`emit`], inlining a bulk operation of a constant length up to `inline_most` bytes (the
+/// [`emit_with_routines`] with the pass's scratch in `scratch`, as [`emit_in`].
+pub fn emit_with_routines_in<A: Allocator>(
+    func: Verified<'_>,
+    via: &[Via],
+    routines: &RoutinePlaces,
+    isa: Isa,
+    out: &mut Code<A>,
+    scratch: blaze_own::Alloc<'_>,
+) -> Result<Called, EmitError> {
+    emit_inline_up_to(func, via, routines, isa, BULK_INLINE_MOST, out, scratch)
+}
+
+/// [`emit_in`], inlining a bulk operation of a constant length up to `inline_most` bytes (the
 /// measurement compares both sides of [`BULK_INLINE_MOST`]).
 pub(crate) fn emit_inline_up_to<A: Allocator>(
     func: Verified<'_>,
@@ -651,8 +671,9 @@ pub(crate) fn emit_inline_up_to<A: Allocator>(
     isa: Isa,
     inline_most: u64,
     out: &mut Code<A>,
+    scratch: blaze_own::Alloc<'_>,
 ) -> Result<Called, EmitError> {
-    emit_reaching(func, via, bound, isa, inline_most, pass::Reach::Islands, out)
+    emit_reaching(func, via, bound, isa, inline_most, pass::Reach::Islands, out, scratch)
 }
 
 /// [`emit_inline_up_to`] with the pass's `reach` (pass/reach.rs): [`pass::Reach::ShortOnly`]
@@ -665,6 +686,7 @@ pub(crate) fn emit_reaching<A: Allocator>(
     inline_most: u64,
     reach: pass::Reach,
     out: &mut Code<A>,
+    scratch: blaze_own::Alloc<'_>,
 ) -> Result<Called, EmitError> {
     // Below the entry the pass reads the view; the proof was the entry's to take.
     let func = func.view();
@@ -674,17 +696,16 @@ pub(crate) fn emit_reaching<A: Allocator>(
     out.positions.clear();
     // The pass takes legalized LIR in both forms (record.rs `emit_record_up_to` does the same
     // with the caller's routines): a function holding a vector, `f16` or `f128` value is made
-    // scalar on a copy first, in `Global` (the scratch the pass names for its own rows). Each
-    // bound routine's reference row names a place the caller gave (`bound`), so `via` (one
+    // scalar on a copy first, in the caller's `scratch` (where the pass keeps its own rows too).
+    // Each bound routine's reference row names a place the caller gave (`bound`), so `via` (one
     // entry per reference place) still covers every reference of the copy.
-    let heap = blaze_own::Erased::new(alloc::alloc::Global);
-    let (legal, called) = routines::legalized(func, bound, heap.handle()).map_err(EmitError::Legalize)?;
+    let (legal, called) = routines::legalized(func, bound, scratch).map_err(EmitError::Legalize)?;
     let func = match &legal {
         None => func,
         Some(owned) => owned.view(),
     };
     // The pass's own rows (the pending short fields, the islands' copies) in the same scratch.
-    pass::run(func, via, isa, inline_most, &mut out.bytes, &mut out.fixups, &mut out.relocs, &mut out.positions, None, reach, heap.handle())?;
+    pass::run(func, via, isa, inline_most, &mut out.bytes, &mut out.fixups, &mut out.relocs, &mut out.positions, None, reach, scratch)?;
     // What the code asks of its placement: the most any of its data rows asks (each is placed
     // at a multiple of its own alignment from the code's first byte), at least 16. Over every
     // row rather than the placed ones: a row the code never reaches only over-aligns it.
