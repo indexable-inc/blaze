@@ -696,7 +696,7 @@ fn hand_graph(record: &mut Made<'_>, bytes: AVec<'_, u8>) -> Result<(), CliError
     let Ok(bytes) = bytes.into_global() else {
         return Err(CliError::Text { what: "the dependency graph's record was not made on the heap, so it cannot be handed whole to its task's record (graph.rs `hand_graph`)" });
     };
-    record.hand(bytes)
+    Ok(record.hand(bytes)?)
 }
 
 #[cfg(test)]

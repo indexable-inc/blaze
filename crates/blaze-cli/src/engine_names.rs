@@ -2127,6 +2127,9 @@ enum WorkerError {
     /// A file the crate's names found could not be read to be outlined ([`Job::run`]): the
     /// request stops on it, as the walk's plan does on a file it reaches (engine_check.rs `plan`).
     Unread(crate::work::Unread),
+    /// An outlined record's payload could not be read where a data-include reader's cell is
+    /// chosen (engine_tasks.rs `data_digest_of`: it was already released).
+    Payload(CliError),
 }
 
 impl From<EngineCheckError> for WorkerError {
@@ -2139,6 +2142,7 @@ impl From<WorkerError> for CliError {
             WorkerError::Engine(error) => error.into(),
             WorkerError::Finding(what) => CliError::Text { what },
             WorkerError::Unread(error) => error.into(),
+            WorkerError::Payload(error) => error,
         }
     }
 }
@@ -2593,7 +2597,7 @@ fn finish<'a>(task: &EngineTask, krate: &str, implicit_entry_root: Option<&str>,
         // A dual-included Rust source file defines its raw bytes digest on `DATA` (`WHOLE` is its
         // outline parts digest, which comment/whitespace edits do not move); a pure `DATA_FILE`
         // defines `data_out` / `absent_out` directly on `WHOLE`.
-        let (cell, out) = match crate::engine_tasks::data_digest_of(record_of) {
+        let (cell, out) = match crate::engine_tasks::data_digest_of(record_of).map_err(WorkerError::Payload)? {
             Some(digest) => (crate::engine_tasks::DATA, digest),
             None => (WHOLE, record_of.out),
         };

@@ -141,6 +141,23 @@ impl Extras {
     }
 }
 
+/// [`Record::hand`] refused: the record already has a payload, built or handed (rule 3). Its own
+/// type, not a `CliError`, so a caller that reports it holds no must-handle error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadHeld;
+
+impl core::fmt::Display for PayloadHeld {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a record handed a payload already has one (rule 3, work.rs `Record::hand`)")
+    }
+}
+
+impl From<PayloadHeld> for CliError {
+    fn from(PayloadHeld: PayloadHeld) -> CliError {
+        CliError::Text { what: "a record handed a payload already has one (rule 3, work.rs `Record::hand`)" }
+    }
+}
+
 /// A record's handed payload, in its three states: none handed (the built payload is the
 /// record's), handed and kept, or freed after its put. The freed state keeps only the length, so
 /// a reader must match it and cannot be answered empty bytes (rule 76).
@@ -223,9 +240,9 @@ impl<A: Allocator + Copy> Record<A> {
     /// Hands the record `bytes` as its whole payload, moved, never copied: they stay in the
     /// allocator that made them until the record is dropped. Refused (rule 3) when the record
     /// already has a payload, built or handed: two payloads would be one record's two answers.
-    pub(crate) fn hand(&mut self, bytes: Vec<u8, Global>) -> Result<(), CliError> {
+    pub(crate) fn hand(&mut self, bytes: Vec<u8, Global>) -> Result<(), PayloadHeld> {
         if !self.payload.is_empty() || !matches!(self.handed, Handed::None) {
-            return Err(CliError::Text { what: "a record handed a payload already has one (rule 3, work.rs `Record::hand`)" });
+            return Err(PayloadHeld);
         }
         self.handed = Handed::Kept(bytes);
         Ok(())

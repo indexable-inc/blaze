@@ -170,12 +170,16 @@ pub(crate) fn surface_of<A: core::alloc::Allocator + Copy>(record: &Record<A>) -
 
 /// The raw-bytes digest of a Rust outline record (`FileItemsView::file`, equal to
 /// `data_include::data_out`), or `None` for a non-Rust record (such as a pure `DATA_FILE`, whose
-/// [`WHOLE`] cell already holds `data_out` or `absent_out`).
-pub(crate) fn data_digest_of<A: core::alloc::Allocator + Copy>(record: &Record<A>) -> Option<ContentId> {
-    surface_of(record)?;
-    let payload = record.payload_bytes().ok()?;
-    let view = blaze_surface::FileItemsView::read(payload).ok()?;
-    Some(view.file())
+/// [`WHOLE`] cell already holds `data_out` or `absent_out`). A record whose payload was already
+/// released is the caller's error (`CliError::Input`): read as `None`, its reader would key the
+/// wrong cell.
+pub(crate) fn data_digest_of<A: core::alloc::Allocator + Copy>(record: &Record<A>) -> Result<Option<ContentId>, crate::CliError> {
+    if surface_of(record).is_none() {
+        return Ok(None);
+    }
+    let payload = record.payload_bytes()?;
+    let Some(view) = blaze_surface::FileItemsView::read(payload).ok() else { return Ok(None) };
+    Ok(Some(view.file()))
 }
 
 const EDITION_DOMAIN: &str = "blaze-cli engine source with edition 1";
