@@ -121,11 +121,13 @@ pub struct ConversionResult {
 }
 
 /// Convert the whole workspace (or only crates matching `only_crates`) using `decisions`.
+/// `alloc` is the scratch each manifest is parsed and edited in ([`rewrite_manifest`]).
 pub fn convert_workspace(
     snapshot: &WorkspaceSnapshot,
     analysis: &WorkspaceAnalysis,
     decisions: &Decisions,
     only_crates: Option<&BTreeSet<String>>,
+    alloc: Alloc<'_>,
 ) -> ConversionResult {
     let mut out_files = snapshot.files.clone();
     let mut crate_summaries = Vec::new();
@@ -147,7 +149,7 @@ pub fn convert_workspace(
             }
         }
         let summary_idx = crate_summaries.len();
-        let summary = convert_one_crate(krate, decisions, &mut out_files);
+        let summary = convert_one_crate(krate, decisions, &mut out_files, alloc);
         let crate_ident = krate.name.replace('-', "_");
         for rs_path in &krate.rs_files {
             if let Some(src) = out_files.get(rs_path).cloned() {
@@ -239,6 +241,7 @@ fn convert_one_crate(
     krate: &CrateAnalysis,
     decisions: &Decisions,
     out_files: &mut BTreeMap<String, String>,
+    alloc: Alloc<'_>,
 ) -> CrateConversionSummary {
     let ext_normal: Vec<&str> = krate
         .deps
@@ -458,6 +461,7 @@ fn convert_one_crate(
             &feat_names,
             &extra_list,
             blaze_c_toml_section.as_deref(),
+            alloc,
         );
     }
 
@@ -2430,7 +2434,8 @@ fn enclosing_threadable_fn(node: &syntax::SyntaxNode) -> Option<ast::Fn> {
     None
 }
 
-/// Losslessly rewrite a crate's `Cargo.toml` using `blaze-toml::Document` + `Edit`.
+/// Losslessly rewrite a crate's `Cargo.toml` using `blaze-toml::Document` + `Edit`, the
+/// document parsed and edited in `alloc` (scratch: nothing made in it outlives the call).
 #[expect(
     clippy::too_many_arguments,
     reason = "single manifest transformation entry point covering normal deps, build deps, bstd features, and blaze C units"
@@ -2444,8 +2449,8 @@ pub fn rewrite_manifest(
     bstd_features: &[String],
     extra_blaze_crates: &[String],
     blaze_c_section: Option<&str>,
+    alloc: Alloc<'_>,
 ) -> String {
-    let alloc = Alloc::global();
     let Ok(doc) = Document::parse_in(src, Limits::CARGO, alloc) else {
         return src.to_owned();
     };

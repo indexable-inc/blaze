@@ -9,6 +9,11 @@ use crate::{
     rewrite::{rewrite_manifest, rewrite_rust_source},
 };
 
+/// A test's root allocator (D102): the process heap's handle, through `blaze_own::testing`.
+fn heap() -> blaze_own::Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
 #[test]
 fn compiles_multi_step_io_fn_with_exact_minimal_liveness() {
     let src = r#"
@@ -176,7 +181,7 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
     );
 
     let snap = WorkspaceSnapshot { files };
-    let analysis = analyze_workspace(&snap);
+    let analysis = analyze_workspace(&snap, heap());
     assert_eq!(analysis.crates.len(), 2);
     assert_eq!(analysis.total_sm_struct_candidates, 1);
     assert_eq!(analysis.total_proc_macro_crates, 1);
@@ -203,12 +208,12 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
 
     // Decisions JSON round-trip via blaze-json!
     let decisions = Decisions::from_recommended(&questions);
-    let json = decisions.to_json().expect("serialize decisions");
-    let decoded = Decisions::from_json(&json).expect("deserialize decisions");
+    let json = decisions.to_json(heap()).expect("serialize decisions");
+    let decoded = Decisions::from_json(&json, heap()).expect("deserialize decisions");
     assert_eq!(decisions, decoded);
 
     // Full conversion drives external deps to 0 when recommended decisions are chosen!
-    let conv = convert_workspace(&snap, &analysis, &decisions, None);
+    let conv = convert_workspace(&snap, &analysis, &decisions, None, heap());
     assert_eq!(conv.total_external_edges_before, 6);
     assert_eq!(conv.total_external_edges_after, 0);
     assert!(conv.files.contains_key("crates/demo-derive/src/comptime_migration.rs"));
@@ -236,6 +241,7 @@ rsa = "0.9"
         &["requests".to_owned()],
         &["blaze-json".to_owned(), "blaze-toml".to_owned()],
         None,
+        heap(),
     );
     assert!(!updated.contains("serde_json"), "serde_json removed:\n{updated}");
     assert!(!updated.contains("\ntoml ="), "toml removed:\n{updated}");
@@ -557,7 +563,7 @@ mod ffi {
     );
 
     let snap = WorkspaceSnapshot { files };
-    let analysis = analyze_workspace(&snap);
+    let analysis = analyze_workspace(&snap, heap());
     assert_eq!(analysis.total_c_interop_crates, 2);
 
     let questions = build_questions(&analysis);
@@ -570,7 +576,7 @@ mod ffi {
     assert!(q_cpp.prompt.contains("blaze::cpp::import!"));
 
     let decisions = Decisions::from_recommended(&questions);
-    let converted = convert_workspace(&snap, &analysis, &decisions, None);
+    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
     assert_eq!(converted.total_c_interop_scaffolds, 2);
 
     // Check C migration scaffold & Cargo.toml.
@@ -592,7 +598,7 @@ mod ffi {
     assert!(c_toml.contains("[package.metadata.blaze.c]"), "blaze.c table added:\n{c_toml}");
     assert!(c_toml.contains("sources = [\"vendor/zstd/zstd.c\"]"), "sources added:\n{c_toml}");
     assert!(
-        blaze_toml::Document::parse_in(c_toml, blaze_toml::Limits::CARGO, blaze_own::Alloc::global()).is_ok(),
+        blaze_toml::Document::parse_in(c_toml, blaze_toml::Limits::CARGO, heap()).is_ok(),
         "C Cargo.toml valid:\n{c_toml}"
     );
 
@@ -612,7 +618,7 @@ mod ffi {
     assert!(cpp_toml.contains("[package.metadata.blaze.c]"), "blaze.c table added:\n{cpp_toml}");
     assert!(cpp_toml.contains("std = \"c++20\""), "std = c++20 in toml:\n{cpp_toml}");
     assert!(
-        blaze_toml::Document::parse_in(cpp_toml, blaze_toml::Limits::CARGO, blaze_own::Alloc::global()).is_ok(),
+        blaze_toml::Document::parse_in(cpp_toml, blaze_toml::Limits::CARGO, heap()).is_ok(),
         "C++ Cargo.toml valid:\n{cpp_toml}"
     );
 }
@@ -676,10 +682,10 @@ fn smoke_root_boundary() {
     );
 
     let snap = WorkspaceSnapshot { files };
-    let analysis = analyze_workspace(&snap);
+    let analysis = analyze_workspace(&snap, heap());
     let questions = build_questions(&analysis);
     let decisions = Decisions::from_recommended(&questions);
-    let converted = convert_workspace(&snap, &analysis, &decisions, None);
+    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
 
     let fmt_rs = converted.files.get("crates/demo/src/format.rs").expect("format.rs");
     let lib_rs = converted.files.get("crates/demo/src/lib.rs").expect("lib.rs");
@@ -804,10 +810,10 @@ pub fn make_qualified(n: u32) -> String {
     );
 
     let snap = WorkspaceSnapshot { files };
-    let analysis = analyze_workspace(&snap);
+    let analysis = analyze_workspace(&snap, heap());
     let questions = build_questions(&analysis);
     let decisions = Decisions::from_recommended(&questions);
-    let converted = convert_workspace(&snap, &analysis, &decisions, None);
+    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
 
     assert_eq!(converted.total_parameterized_structs, 1, "only Cache (not #[repr(C)] FfiHeader) parameterized");
     assert_eq!(converted.total_cross_crate_call_rewrites, 2, "both imported and qualified cross-crate calls forwarded");
@@ -875,7 +881,7 @@ edition = "2024"
     );
 
     let snap = WorkspaceSnapshot { files };
-    let analysis = analyze_workspace(&snap);
+    let analysis = analyze_workspace(&snap, heap());
     assert!(
         analysis.total_newtype_candidates >= 5,
         "expected offset/len, peer_id, session_id, port, timeout_ms, align; got {}",
@@ -890,7 +896,7 @@ edition = "2024"
     assert_eq!(q.default_key(), "emit_newtypes_module");
 
     let decisions = Decisions::from_recommended(&questions);
-    let converted = convert_workspace(&snap, &analysis, &decisions, None);
+    let converted = convert_workspace(&snap, &analysis, &decisions, None, heap());
     assert_eq!(converted.total_newtype_scaffolds, 1);
 
     let nt_rs = converted.files.get("crates/netbuf/src/newtypes.rs").expect("src/newtypes.rs");

@@ -312,9 +312,9 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
     out
 }
 
-/// Serialize [`WorkspaceAnalysis`] summary to strict JSON via `blaze-json`.
-pub fn render_analysis_json(analysis: &WorkspaceAnalysis) -> Result<String, crate::ConvertError> {
-    let alloc = Alloc::global();
+/// Serialize [`WorkspaceAnalysis`] summary to strict JSON via `blaze-json`, the document's tree
+/// built in `alloc` (scratch: nothing made in it outlives the call).
+pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> Result<String, crate::ConvertError> {
     let mut root = Map::new_in(alloc);
     root.insert(
         OwnString::from_str_in("crates", alloc),
