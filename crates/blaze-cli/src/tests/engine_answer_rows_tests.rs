@@ -670,11 +670,11 @@ fn a_page_index_of_another_value_under_its_key_still_stops() {
         lent.index_beside(blaze_cas::Key(page.0), &[blaze_cas::Key(page.0), blaze_cas::Key(names_record.0)]).expect("the old writer's short index");
     });
     let refused = with_store(&io, |cx, store, opts, lent| publish_page(cx, store, opts, lent, page, (krate, names_record)).expect_err("another value under the page's index key"));
-    assert!(
-        matches!(&refused, crate::engine_answer_rows::PublishError::Cas(blaze_cas::plain::LentError::Store { why: blaze_keyed::store::StoreError::TwoValues(_), .. })),
-        "the store's two-values stop: {refused}"
-    );
     std::println!("page index control: {refused}");
+    match refused {
+        crate::engine_answer_rows::PublishError::Cas(blaze_cas::plain::LentError::Store { why: blaze_keyed::store::StoreError::TwoValues(_), .. }) => {}
+        refused => panic!("the store's two-values stop: {refused}"),
+    }
 }
 
 /// A page whose names record the store does not hold is refused by name, never indexed short
@@ -689,11 +689,11 @@ fn a_page_index_refuses_a_names_record_the_store_lacks() {
         store.put(cx, page, b"page").expect("store the page");
         publish_page(cx, store, opts, lent, page, (krate, names_record)).expect_err("no names record held")
     });
-    assert!(
-        matches!(&refused, crate::engine_answer_rows::PublishError::ScopeRecord { record, why: crate::engine_answer_rows::ScopeRecordWhy::Missing } if *record == names_record),
-        "refused naming the record: {refused}"
-    );
     std::println!("page index missing record: {refused}");
+    match refused {
+        crate::engine_answer_rows::PublishError::ScopeRecord { record, why: crate::engine_answer_rows::ScopeRecordWhy::Missing } if record == names_record => {}
+        refused => panic!("refused naming the record: {refused}"),
+    }
 }
 
 fn payload_history(tape: &blaze_sim::Tape, omit_carried: bool) -> Result<(), blaze_sim::Broke> {

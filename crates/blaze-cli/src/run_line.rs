@@ -653,8 +653,9 @@ mod tests {
             Err(crate::CliError::EnvNotAllowed(_)) => {}
             other => panic!("a narrowed Env must refuse the status line's variables, got {:?}", other.map(|line| line.live)),
         }
-        assert!(LineOpts::from_env(Some(&whole), &err, Choice::Auto, Command::Check, View::Person, false).is_ok(), "an allowed read");
-        assert!(LineOpts::from_env(None, &err, Choice::Auto, Command::Check, View::Person, false).is_ok(), "no grant reads nothing");
+        // An allowed read, and no grant (which reads nothing).
+        bstd::test::expect_ok(LineOpts::from_env(Some(&whole), &err, Choice::Auto, Command::Check, View::Person, false));
+        bstd::test::expect_ok(LineOpts::from_env(None, &err, Choice::Auto, Command::Check, View::Person, false));
     }
 
     #[test]
