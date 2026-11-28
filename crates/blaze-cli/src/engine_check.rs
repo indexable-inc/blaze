@@ -36,7 +36,7 @@ use bstd::out::Out;
 use bstd::path::Path;
 use bstd::task::Class;
 
-use crate::engine_names::{Handles, NamesStage};
+use crate::engine_names::{Handles, NamesStage, first_stop, keep_first};
 use crate::engine_scripts::ScriptsStage;
 use crate::engine_pool::{Workers, WorkersOpts};
 use crate::engine_store::Put;
@@ -351,12 +351,16 @@ enum Ignore {
     AfterFailure,
     /// The error of an attempt the check recovers from by starting again (`check`'s recovery).
     Recovered,
+    /// The start's own error when the start's graph page was refused: the page's refusal
+    /// (`EngineCheckError::StartPage`) is returned, naming the row the start was given none for.
+    UnderStartPage,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::AfterFailure => "after-failure: the check already fails with an earlier error, which is returned; this one was met after it on the way out",
+            Ignore::UnderStartPage => "under-start-page: the start's graph page was refused and that refusal (StartPage, naming the row) is returned; the start ran without the row, so its own error follows from the refusal",
             Ignore::Recovered => "recovered: the attempt's base named a record no longer in the store; the check starts again from another base or none, counted on the profile's base line (rule 78)",
         }
     }
@@ -886,8 +890,13 @@ fn edge_at<'l, R>(
     let terminal_var = |name: &str| match var(name) {
         Ok(value) => value,
         Err(why) => {
-            let first = refused.take();
-            refused.set(Some(first.unwrap_or(why)));
+            match refused.take() {
+                None => refused.set(Some(why)),
+                Some(first) => {
+                    bstd::error::ignored(why, Ignore::AfterFailure);
+                    refused.set(Some(first));
+                }
+            }
             None
         }
     };
@@ -2922,6 +2931,9 @@ fn check_and_open<R>(
         };
         let started = then(ci_ctx, phases, rng);
         if require_graph && let Some((name, why)) = refused.get() {
+            if let Err(later) = started {
+                bstd::error::ignored(later, Ignore::UnderStartPage);
+            }
             return Err(EngineCheckError::StartPage { name, why }.into());
         }
         let started = started?;
@@ -5473,8 +5485,12 @@ fn checking<'f, 's: 'f>(
             crate::print::ensure_checkout_ignore(cx, root)?;
         }
         let file = root.create(cx, &Path::new(print::PROFILE)?)?;
-        file.append(cx, text.as_bytes(), bstd::fs::Durable::No)?;
-        file.close(cx, bstd::fs::Durable::No)?;
+        // The linear file is closed on every exit (a `?` on the append left it open): the
+        // append's error is returned first, then the close's.
+        let appended = file.append(cx, text.as_bytes(), bstd::fs::Durable::No);
+        let closed = file.close(cx, bstd::fs::Durable::No);
+        appended?;
+        closed?;
         // PHASE-MEM-DEBT(CHECKED): `Checked` has no lifetime and outlives the request, so its lists
         // are on the process heap.
         let mut kept = blaze_own::Vec::new_in(heap.alloc());
@@ -7673,24 +7689,27 @@ fn ready_setup<'f, 'h, 'a>(
                                 sweep::opened(slot, probed, &mut rows);
                             }
                             Err(error) => {
-                                stopped.get_or_insert(error.into());
+                                keep_first(&mut stopped, error.into());
                             }
                         }
                     }
                     outlined.push(one);
                 }
                 Ok(Err(error)) => {
-                    stopped.get_or_insert(error);
+                    keep_first(&mut stopped, error);
                 }
                 Err(error) => {
-                    stopped.get_or_insert(CliError::Pool(error));
+                    keep_first(&mut stopped, CliError::Pool(error));
                 }
             }
         }
-        scope.join(&cx).map_err(CliError::Pool)?;
-        if let Some(error) = stopped {
-            return Err(error);
-        }
+        // The pool's own failure first, then the first stop (a `?` on the join dropped `stopped`).
+        let joined = scope.join(&cx).map_err(CliError::Pool);
+        let failed = match stopped {
+            Some(error) => Err(error),
+            None => Ok(()),
+        };
+        first_stop([joined, failed])?;
     }
     outlined.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let skipped = Skipped { files: skipped_files, external: external_files, targets: SVec::new_in(alloc), carried: true };
@@ -8018,7 +8037,7 @@ fn read_needed<'h>(
                 let part = match handle.join(cx) {
                     Ok(part) => part,
                     Err(error) => {
-                        stopped.get_or_insert(CliError::Pool(error));
+                        keep_first(&mut stopped, CliError::Pool(error));
                         continue;
                     }
                 };
@@ -8065,11 +8084,11 @@ fn read_needed<'h>(
                                         got.push(one);
                                     }
                                     Err(why) => {
-                                        stopped.get_or_insert(EngineCheckError::PathNotUtf8 { name: Some(want.name), valid: why.valid_up_to(), len: want.slot.len(), at: "read_needed" }.into());
+                                        keep_first(&mut stopped, EngineCheckError::PathNotUtf8 { name: Some(want.name), valid: why.valid_up_to(), len: want.slot.len(), at: "read_needed" }.into());
                                     }
                                 },
                                 Err(error) => {
-                                    stopped.get_or_insert(error);
+                                    keep_first(&mut stopped, error);
                                 }
                             }
                         }
@@ -8087,20 +8106,24 @@ fn read_needed<'h>(
                                     got.push(one);
                                 }
                                 Err(error) => {
-                                    stopped.get_or_insert(error);
+                                    keep_first(&mut stopped, error);
                                 }
                             }
                         }
                         ReadOut::Err(error) => {
-                            stopped.get_or_insert(error.into_cli());
+                            keep_first(&mut stopped, error.into_cli());
                         }
                     }
                 }
             }
-            scope.join(cx).map_err(CliError::Pool)?;
-            if let Some(error) = stopped {
-                return Err(error);
-            }
+            // The pool's own failure first, then the first stop (a `?` on the join dropped
+            // `stopped`).
+            let joined = scope.join(cx).map_err(CliError::Pool);
+            let failed = match stopped {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+            first_stop([joined, failed])?;
         } else {
             for &(at, close) in wave.iter() {
                 let Some((want, probed, _)) = deferred.get(at) else { continue };
@@ -9387,7 +9410,7 @@ fn plan<'h, 'm>(
                 let part = match chunk_handle.join(cx) {
                     Ok(part) => part,
                     Err(error) => {
-                        stopped.get_or_insert(CliError::Pool(error));
+                        keep_first(&mut stopped, CliError::Pool(error));
                         continue;
                     }
                 };
@@ -9418,12 +9441,12 @@ fn plan<'h, 'm>(
                                         handles.push(Err(Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed))));
                                     }
                                     Err(error) => {
-                                        stopped.get_or_insert(error.into());
+                                        keep_first(&mut stopped, error.into());
                                         handles.push(Err(Err(())));
                                     }
                                 },
                                 Err(error) => {
-                                    stopped.get_or_insert(error);
+                                    keep_first(&mut stopped, error);
                                     handles.push(Err(Err(())));
                                 }
                             }
@@ -9434,7 +9457,7 @@ fn plan<'h, 'm>(
                             handles.push(Ok(scope.may_overlap("outline", TASK_FRAME, move |cx: &Cx| Ok::<_, Infallible>(outline_one(cx, root, stamps, want, known, lints, alloc)))));
                         }
                         StandingOut::Err(error) => {
-                            stopped.get_or_insert(error.into_cli());
+                            keep_first(&mut stopped, error.into_cli());
                             handles.push(Err(Err(())));
                         }
                     }
@@ -9447,7 +9470,7 @@ fn plan<'h, 'm>(
                     Some(probed) => match kept.stood(want, probed) {
                         Ok(standing) => standing.map(|one| (probed, one)),
                         Err(error) => {
-                            stopped.get_or_insert(error);
+                            keep_first(&mut stopped, error);
                             handles.push(Err(Err(())));
                             continue;
                         }
@@ -9472,12 +9495,12 @@ fn plan<'h, 'm>(
                                     handles.push(Err(Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed))));
                                 }
                                 Err(error) => {
-                                    stopped.get_or_insert(error.into());
+                                    keep_first(&mut stopped, error.into());
                                     handles.push(Err(Err(())));
                                 }
                             },
                             Err(error) => {
-                                stopped.get_or_insert(error);
+                                keep_first(&mut stopped, error);
                                 handles.push(Err(Err(())));
                             }
                         }
@@ -9489,7 +9512,7 @@ fn plan<'h, 'm>(
                             match outline_one(cx, root, stamps, want, known, lints, alloc).map_err(|stopped| stopped.of(want)) {
                                 Ok(pair) => handles.push(Err(Ok(pair))),
                                 Err(error) => {
-                                    stopped.get_or_insert(error);
+                                    keep_first(&mut stopped, error);
                                     handles.push(Err(Err(())));
                                 }
                             }
@@ -9514,7 +9537,7 @@ fn plan<'h, 'm>(
                     if let Ok(record) = &one.made
                         && let Err(error) = wants(&record.parts, &record.paths, &record.path_bytes, Some(want.root), want.external, None, &mut seen_rust, &mut seen_data, &mut next, &mut pending_data, alloc)
                     {
-                        stopped.get_or_insert(error);
+                        keep_first(&mut stopped, error);
                     }
                     let flags = (if want.module { PLACE_MODULE } else { 0 }) | want.found | (if want.external { PLACE_EXTERNAL } else { 0 });
                     places.push((want.name, blaze_engine::pages::FilePlace { unit: want.root, edition: want.edition, flags }));
@@ -9524,10 +9547,10 @@ fn plan<'h, 'm>(
                     probes.push((slot, probed));
                 }
                 Ok(Err(error)) => {
-                    stopped.get_or_insert(error);
+                    keep_first(&mut stopped, error);
                 }
                 Err(error) => {
-                    stopped.get_or_insert(CliError::Pool(error));
+                    keep_first(&mut stopped, CliError::Pool(error));
                 }
             }
         }

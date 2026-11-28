@@ -78,6 +78,22 @@ use crate::engine_heads::{HeadAt, Owners, Subjects};
 use crate::engine_names::NamesStage;
 use crate::store::{CommandStore, Sharing, Store as _};
 
+/// Why engine_seeds.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The snapshot's refusal of a dependency head's key, answered as [`Unreadable`]: the finder
+    /// (engine_heads_once.rs `look_up`) fails the head as unreadable, naming the record.
+    SaidAsUnreadable,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidAsUnreadable => "said-as-unreadable: the snapshot refused a dependency head's key; the read fails as Unreadable, which the finder (engine_heads_once.rs `look_up`) says as the head's unreadable record",
+        }
+    }
+}
+
 /// The re-read of a key a [`MemberRead::Found`] or [`DependencyRead::Found`] read under this
 /// snapshot: a snapshot's `get` is a pure read of fixed bytes (blaze-cas snapshot.rs
 /// `get_proved`: no lock, no allocation, no syscall), so it answers as the first read did.
@@ -310,7 +326,10 @@ pub(crate) trait HeadRecords: Sync {
 
 impl<A: core::alloc::Allocator + Send + Sync> HeadRecords for Snapshot<A> {
     fn record(&self, key: Key) -> Result<Option<&[u8]>, Unreadable> {
-        self.get(&blaze_cas::Key(key.0)).map_err(|_| Unreadable)
+        self.get(&blaze_cas::Key(key.0)).map_err(|why| {
+            bstd::error::ignored(why, Ignore::SaidAsUnreadable);
+            Unreadable
+        })
     }
 }
 

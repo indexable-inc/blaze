@@ -66,6 +66,7 @@ use bstd::Cx;
 use bstd::mem::Frame;
 
 use crate::store::{CommandStore, Sharing, Store as _};
+use crate::engine_names::keep_first;
 use crate::sweep::{Leaves, Rows};
 use crate::{CliError, seal};
 
@@ -75,12 +76,16 @@ enum Ignore {
     /// A carried page's reach index the store does not hold (`RootNamesUnheld` for a key this
     /// command did not index): the same failure is returned as `PagesError::Reach`, naming it.
     SaidAsReach,
+    /// The snapshot's refusal of a page's key, returned as `PagesError::PageRecord` naming the
+    /// page and key: `PagesError` is blaze-engine's `Copy` error and holds no store error.
+    SaidAsPageRecord,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidAsReach => "said-as-reach: the store's RootNamesUnheld for a carried page's index is returned as PagesError::Reach naming the same key and owner",
+            Ignore::SaidAsPageRecord => "said-as-page-record: the snapshot refused a page's key; the read fails as PagesError::PageRecord naming the page and the key (blaze-engine's Copy PagesError carries no store error)",
         }
     }
 }
@@ -868,7 +873,7 @@ pub(crate) fn open_root<'a, D: Driver, S: Sharing>(
         |sub_key| match store.get(cx, sub_key) {
             Ok(found) => found.map(|h| Ok(Sealed::by_store(sub_key, h.bytes, h.proof))),
             Err(err) => {
-                store_err.get_or_insert(err);
+                keep_first(&mut store_err, err);
                 None
             }
         },
@@ -1185,7 +1190,10 @@ impl<'a> Stored<'a> {
     fn sealed(&self, key: Key, page: u32, bytes_read: &core::sync::atomic::AtomicU64) -> Result<pages::Sealed<'a>, PagesError> {
         use core::sync::atomic::Ordering::Relaxed;
         let held = crate::store::plain_place::snapshot_get(self.snapshot, key)
-            .map_err(|_| PagesError::PageRecord { page, key })?
+            .map_err(|why| {
+                bstd::error::ignored(why, Ignore::SaidAsPageRecord);
+                PagesError::PageRecord { page, key }
+            })?
             .ok_or(PagesError::Missing { page, key })?;
         bytes_read.fetch_add(held.bytes.len() as u64, Relaxed);
         match self.check {
@@ -1427,7 +1435,7 @@ pub(crate) fn load_answer<'m, 'a, D: Driver, S: Sharing>(cx: &Cx, store: &mut Co
         |key| match store.get(cx, key) {
             Ok(found) => found.map(|held| Ok(Sealed::by_store(key, held.bytes, held.proof))),
             Err(error) => {
-                failed.get_or_insert(error);
+                keep_first(&mut failed, error);
                 None
             }
         },
@@ -1464,7 +1472,7 @@ pub(crate) fn open_root_from_lent<'a, D: Driver>(
             Ok(Some(h)) => Some(Sealed::hashed(sub_key, h.bytes)),
             Ok(None) => None,
             Err(err) => {
-                store_err.get_or_insert(crate::store::PlaceError::from(err).into());
+                keep_first(&mut store_err, crate::store::PlaceError::from(err).into());
                 None
             }
         },
@@ -2087,14 +2095,14 @@ fn save<'m, D: Driver, S: Sharing>(
                 |key| match stored.get_radix_record(key) {
                     Ok(got) => got,
                     Err(err) => {
-                        snap_err.get_or_insert_with(|| CliError::from(crate::store::PlaceError::Snapshot(err)));
+                        keep_first(&mut snap_err, CliError::from(crate::store::PlaceError::Snapshot(err)));
                         None
                     }
                 },
                 |jobs| match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
                     Ok(built) => built,
                     Err(error) => {
-                        pool_err = Some(error);
+                        keep_first(&mut pool_err, error);
                         blaze_own::Vec::new_in(alloc)
                     }
                 },
@@ -2113,7 +2121,7 @@ fn save<'m, D: Driver, S: Sharing>(
                 match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
                     Ok(built) => built,
                     Err(error) => {
-                        pool_err = Some(error);
+                        keep_first(&mut pool_err, error);
                         blaze_own::Vec::new_in(alloc)
                     }
                 }
@@ -2158,7 +2166,7 @@ fn save<'m, D: Driver, S: Sharing>(
     }, alloc, |jobs| match run_jobs_par(cx, workers, HEADER_PAR_MIN, "answer headers", jobs, alloc, |job| job.run(alloc)) {
         Ok(built) => built,
         Err(error) => {
-            header_pool_err = Some(error);
+            keep_first(&mut header_pool_err, error);
             blaze_own::Vec::new_in(alloc)
         }
     }).map_err(page_error)?;
@@ -3287,7 +3295,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
                         Ok(Some(held)) => Some(Ok(Sealed::by_store(k, held.bytes, held.proof))),
                         Ok(None) => None,
                         Err(error) => {
-                            store_err = Some(error);
+                            keep_first(&mut store_err, error);
                             None
                         }
                     }
@@ -3348,7 +3356,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "toolchain base pages", jobs, alloc, None, |job, scratch| job.run_in(alloc, scratch)) {
             Ok(built) => built,
             Err(error) => {
-                tc_page_err = Some(error);
+                keep_first(&mut tc_page_err, error);
                 blaze_own::Vec::new_in(alloc)
             }
         }
@@ -3364,7 +3372,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         match run_jobs_par(cx, workers, HEADER_PAR_MIN, "toolchain base headers", jobs, alloc, |job| job.run(alloc)) {
             Ok(built) => built,
             Err(error) => {
-                tc_hdr_err = Some(error);
+                keep_first(&mut tc_hdr_err, error);
                 blaze_own::Vec::new_in(alloc)
             }
         }

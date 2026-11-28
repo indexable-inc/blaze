@@ -228,7 +228,7 @@ pub(crate) fn load_rows<'m: 'a, 'a, D: Driver, S: Sharing>(cx: &Cx, store: &mut 
         |one: &SegmentRef| match store.get(cx, Key(one.id)) {
             Ok(found) => found.map(|held| held.bytes),
             Err(error) => {
-                failed.get_or_insert(error);
+                crate::engine_names::keep_first(&mut failed, error);
                 None
             }
         },

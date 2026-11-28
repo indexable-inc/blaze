@@ -413,6 +413,17 @@ impl StoreTyped<'_> {
     pub(crate) fn persist_error(&self) -> Option<&blaze_cas::plain::LentError> {
         self.persist_error.as_ref()
     }
+
+    /// Keeps `why` as the persist error when none is kept; a later one is ignored by name (the
+    /// first fails the command). By `replace`, never `self.persist_error = Some(why)`: a write
+    /// behind `&mut self` drops what the slot held (linear.md rule 2).
+    fn keep_persist_error(&mut self, why: blaze_cas::plain::LentError) {
+        if let Some(first) = self.persist_error.replace(why) {
+            if let Some(later) = self.persist_error.replace(first) {
+                bstd::error::ignored(later, Ignore::AfterTheFirst);
+            }
+        }
+    }
 }
 
 /// Single shared decode path for [`StoreTyped`] and [`SnapshotTyped`] (rule 30).
@@ -540,11 +551,7 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
             }
             Ok(None) => {}
             Err(why) => {
-                if self.persist_error.is_none() {
-                    self.persist_error = Some(why);
-                } else {
-                    bstd::error::ignored(why, Ignore::AfterTheFirst);
-                }
+                self.keep_persist_error(why);
                 return;
             }
         }
@@ -561,13 +568,7 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
                 CodeClass::Toolchain if wrote => self.kept_toolchain.push(cas_key),
                 CodeClass::Toolchain => {}
             },
-            Err(why) => {
-                if self.persist_error.is_none() {
-                    self.persist_error = Some(why);
-                } else {
-                    bstd::error::ignored(why, Ignore::AfterTheFirst);
-                }
-            }
+            Err(why) => self.keep_persist_error(why),
         }
     }
 }

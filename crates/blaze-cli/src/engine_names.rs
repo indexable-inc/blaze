@@ -42,6 +42,8 @@ use crate::CliError;
 enum Ignore {
     /// A stop met after the one the wave returns.
     AfterStop,
+    /// A fault met after the first one a slot keeps ([`keep_first`]): the first is returned.
+    AfterFirstFault,
     /// A failed task's read of a dependency's exports, named by its whole cell instead.
     CoarserRead,
     /// The kept snapshot's refusal of a key, answered by taking a fresh snapshot.
@@ -55,7 +57,8 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Ignore::AfterStop => "after-stop: the Names wave (or the Names and Scripts stages' drain) already stops with an earlier error, which is returned; this one was met after it on the way out",
+            Ignore::AfterStop => "after-stop: the pass (the Names wave, the Names and Scripts stages' drain, a check's outline wave) already stops with an earlier error in the order its caller ranks them, which is returned; this one was met after it on the way out",
+            Ignore::AfterFirstFault => "after-first-fault: a slot that keeps the first fault of a pass (a pool, a store read inside a decoder's callback) already holds one, which the pass returns; this later one was met on the way out",
             Ignore::CoarserRead => "coarser-read: a failed task names the reads it failed under; a dependency whose exports' record does not read from the snapshot is named by its whole cell, which every change of its exports also moves, so no change is missed; the failure itself is the task's answer",
             Ignore::FreshSnapshot => "fresh-snapshot: the kept snapshot refused the dependency's key, so a fresh snapshot is taken and the record read from it, where a refusal is returned or said",
             Ignore::SaidInRefusal => "said-in-refusal: the error's words are kept in the dependency's `Unreadable` row and the crate's refusal (\"the record of its dependency\"); the crate is refused, never checked as if it had read",
@@ -65,8 +68,8 @@ impl bstd::error::Why for Ignore {
 }
 
 /// The first error of `stops` (in the order the caller ranks them: the Names wave's end, the
-/// Names and Scripts stages' drain), the rest ignored by name: one error is returned and none is
-/// dropped unread (`a.and(b)` and a `?` per stop each dropped the later ones).
+/// Names and Scripts stages' drain, a pool's join before a pass's first stop), the rest ignored
+/// by name: one error is returned and none is dropped unread (`a.and(b)` and a `?` per stop each dropped the later ones).
 pub(crate) fn first_stop<const N: usize>(stops: [Result<(), CliError>; N]) -> Result<(), CliError> {
     let mut first = Ok(());
     for stop in stops {
@@ -80,6 +83,19 @@ pub(crate) fn first_stop<const N: usize>(stops: [Result<(), CliError>; N]) -> Re
         };
     }
     first
+}
+
+/// Keeps the first fault of a pass in `slot` (a callback's store read, a pool's run): an empty
+/// slot takes `fault`; a full one keeps its first and `fault` is ignored by name. The one form
+/// for "the first error wins" where the error is met inside a callback that cannot return it:
+/// `slot.get_or_insert(e)` dropped the later one unread, and `*slot = Some(e)` behind a
+/// reference dropped the earlier one (linear.md rule 2).
+pub(crate) fn keep_first(slot: &mut Option<CliError>, fault: CliError) {
+    if let Some(first) = slot.replace(fault) {
+        if let Some(later) = slot.replace(first) {
+            bstd::error::ignored(later, Ignore::AfterFirstFault);
+        }
+    }
 }
 
 /// Where the rule that refuses a crate on this path is.
@@ -936,13 +952,16 @@ impl<'f> NamesStage<'f> {
                                     self.memory.scope_bytes(answer.scope_bytes);
                                     answered.push((i, answer));
                                 }
-                                Err(why) => { error.get_or_insert(why); }
+                                Err(why) => keep_first(&mut error, why),
                             },
-                            Ok(Err(why)) => { error.get_or_insert(why.into()); }
+                            Ok(Err(why)) => keep_first(&mut error, why.into()),
                             Err(work::Panicked) => {
                                 let deps = match inputs.dependencies(at, name, wave) {
                                     Ok(deps) => deps,
-                                    Err(why) => { error.get_or_insert(why.into()); continue; }
+                                    Err(why) => {
+                                        keep_first(&mut error, why.into());
+                                        continue;
+                                    }
                                 };
                                 let reads = failure_reads(&deps, None, script, alloc);
                                 answered.push((i, Completion {
@@ -959,7 +978,11 @@ impl<'f> NamesStage<'f> {
             // The first stop in this order is returned and the later ones ignored by name (each
             // `?` here dropped the ones after it).
             let joined = scope.join(&cx).map_err(CliError::Pool);
-            first_stop([joined, dispatch, waited, stopped.map_or(Ok(()), |why| Err(CliError::Pool(why))), error.map_or(Ok(()), Err)])?;
+            let failed = match error {
+                Some(why) => Err(why),
+                None => Ok(()),
+            };
+            first_stop([joined, dispatch, waited, stopped.map_or(Ok(()), |why| Err(CliError::Pool(why))), failed])?;
         }
         order_completions(&mut answered);
         for (i, answer) in answered {
@@ -2282,7 +2305,11 @@ impl Job<'_, '_> {
                         let record = match snap.get(dep.input.at) {
                             Ok(Some(bytes)) => bytes,
                             Ok(None) => return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} absent from snapshot", krate.input.name)),
-                            Err(why) => return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} snapshot error: {why}", krate.input.name)),
+                            Err(why) => {
+                                let words = blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} snapshot error: {why}", krate.input.name);
+                                bstd::error::ignored(why, Ignore::SaidInRefusal);
+                                return Err(words);
+                            }
                         };
                         let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end)) else {
                             return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} exports slice out of bounds", krate.input.name));
