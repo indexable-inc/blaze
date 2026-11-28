@@ -53,7 +53,7 @@ pub use crate::carried::Carried;
 ///
 /// ```compile_fail,E0277
 /// #![feature(allocator_api)]
-/// use std::alloc::Global;
+/// use blaze_own::testing::TestHeap;
 ///
 /// /// An arena handle: an arena, its generation and a slot.
 /// #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,18 +63,18 @@ pub use crate::carried::Carried;
 /// #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 /// struct FunctionId(Gid);
 ///
-/// let traces: blaze_id::Carried<FunctionId, u32, Global> = blaze_id::Carried::new_in(Global);
+/// let traces: blaze_id::Carried<FunctionId, u32, TestHeap> = blaze_id::Carried::new_in(TestHeap);
 /// ```
 ///
 /// The control: the same table keyed by the item's key compiles.
 ///
 /// ```
 /// #![feature(allocator_api)]
-/// use std::alloc::Global;
+/// use blaze_own::testing::TestHeap;
 ///
 /// use blaze_id::{ContentId, ItemKey};
 ///
-/// let mut traces: blaze_id::Carried<ItemKey, u32, Global> = blaze_id::Carried::new_in(Global);
+/// let mut traces: blaze_id::Carried<ItemKey, u32, TestHeap> = blaze_id::Carried::new_in(TestHeap);
 /// traces.insert(ItemKey(ContentId([7; 32])), 1);
 /// assert_eq!(traces.get(&ItemKey(ContentId([7; 32]))), Some(&1));
 /// ```
