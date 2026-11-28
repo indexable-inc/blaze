@@ -2940,14 +2940,11 @@ pub(crate) fn verify_reach_roots<D: Driver>(
             if shard_key == Key::default() {
                 continue;
             }
-            let leaf = match decode_lent_radix_shard(lent, shard_key, leaf_idx, root.bits, alloc) {
+            // A shard not there or not decoding is this answer unreadable; the store failing to
+            // read it is the store's error, never "missing".
+            let leaf = match read_lent_radix_shard(lent, shard_key, leaf_idx, root.bits, alloc)? {
                 Ok(leaf) => leaf,
-                Err(_) => {
-                    return Ok(Err(Unreadable::Pages(PagesError::Missing {
-                        page: pages::ROOT_PAGE,
-                        key: shard_key,
-                    })));
-                }
+                Err(why) => return Ok(Err(Unreadable::Pages(why))),
             };
             let base = leaf_idx << pages::RADIX_LEAF_BITS;
             for (slot, &page_key) in leaf.keys.iter().enumerate() {
@@ -3490,12 +3487,27 @@ fn decode_lent_radix_shard<'a, D: Driver>(
     bits: u8,
     alloc: SharedAlloc<'a>,
 ) -> Result<pages::RadixShard<'a>, CliError> {
+    read_lent_radix_shard(lent, shard_key, shard_idx, bits, alloc)?.map_err(page_error)
+}
+
+/// [`decode_lent_radix_shard`] with the shard's own refusal apart from the store's: `Ok(Err(..))`
+/// is a shard that is not there (`Missing`) or does not decode, an answer [`verify_reach_roots`]
+/// reads as unreadable; `Err` is the store failing to read it, which no caller reads as absent.
+fn read_lent_radix_shard<'a, D: Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    shard_key: Key,
+    shard_idx: usize,
+    bits: u8,
+    alloc: SharedAlloc<'a>,
+) -> Result<Result<pages::RadixShard<'a>, PagesError>, CliError> {
     let shard_u32 = u32::try_from(shard_idx).unwrap_or(u32::MAX);
-    crate::store::plain_place::lent_with_checked(lent, shard_key, |bytes, proof| {
+    let read = crate::store::plain_place::lent_with_checked(lent, shard_key, |bytes, proof| {
         pages::decode_radix_shard(Sealed::by_store(shard_key, bytes, proof), shard_u32, bits, alloc)
-    })?
-    .ok_or_else(|| page_error(PagesError::Missing { page: pages::ROOT_PAGE, key: shard_key }))?
-    .map_err(page_error)
+    })?;
+    Ok(match read {
+        Some(decoded) => decoded,
+        None => Err(PagesError::Missing { page: pages::ROOT_PAGE, key: shard_key }),
+    })
 }
 
 #[cfg(test)]
@@ -4866,15 +4878,13 @@ mod reach_shard_tests {
             ReachSource::Radix { last: Some((enc.page_count(), enc.root)), encoded: &enc },
             Rekey::Changed, None, alloc, frame2,
         ).expect_err("carried swept beside_key must be refused");
-        assert!(
-            matches!(
-                carried_err,
-                CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(
-                    blaze_engine::EngineError::Last { error: blaze_engine::last::LastError::Pages(PagesError::Reach { .. }) }
-                ))
-            ),
-            "carried swept beside_key must surface PagesError::Reach, got: {carried_err}"
-        );
+        // Matched by variant, each arm taking the error (a must-handle store error inside).
+        match carried_err {
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
+                error: blaze_engine::last::LastError::Pages(PagesError::Reach { .. }),
+            })) => {}
+            other => panic!("carried swept beside_key must surface PagesError::Reach, got: {other}"),
+        }
 
         // Control: on a cold write (`last: None`), an unput beside_key STILL surfaces `RootNamesUnheld`.
         let cold_err = publish_reach_shards_from(
@@ -4886,5 +4896,12 @@ mod reach_shard_tests {
             cold_err.to_string().contains("which was never put"),
             "cold unput beside_key must remain a writer's bug error, got: {cold_err}"
         );
+        match cold_err {
+            CliError::Store(crate::store::StoreFailure::Place(crate::store::PlaceError::Lent(blaze_cas::plain::LentError::Store {
+                why: blaze_keyed::store::StoreError::RootNamesUnheld { .. },
+                ..
+            }))) => {}
+            other => panic!("cold unput beside_key must be the store's RootNamesUnheld, got: {other}"),
+        }
     }
 }
