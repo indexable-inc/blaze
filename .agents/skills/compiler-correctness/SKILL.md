@@ -70,8 +70,10 @@ See [docs/future/bootstrap.md](../../../docs/future/bootstrap.md).
 ## sandbox-everything (rule 9)
 
 Build scripts and proc macros always run sandboxed, on every platform; where no sandbox can be made,
-blaze stops. Sandboxed tests are an opt-in experiment. The only ways out are the documented manifest
-opt-outs and `BLAZE_SANDBOX=off`; nothing new that runs user code runs outside by default.
+blaze stops. Sandboxed tests are an opt-in experiment. There is no way out: a library or tool from
+outside the package is a pinned native input (`[workspace.metadata.blaze.native.<name>]`,
+docs/v2/plan/design/native-inputs.md) mounted read-only at `/native/<name>`, and a spawn is answered
+from the pinned tool's facts or refused by name.
 
 See [docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key](../../../docs/v2/plan.md#8-user-code-is-sandboxed-and-its-reads-are-its-key).
 

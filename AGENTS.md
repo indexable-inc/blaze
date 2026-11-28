@@ -8,13 +8,9 @@ execution at the hardware's floor.
 
 - **Tradeoff order:** when goals conflict the earlier wins: incremental + lints > memory > cold
   compile > non-blocking GC > disk. The remote cache is supported but unranked.
-- **Writers are models:** Models write and change nearly all code here, so weigh EVERY design
-  tradeoff by a model's costs, never a person's. Writing text is free. What costs is state a reader
-  must hold that the code does not show, a mistake no type or check catches, and text every later
-  session must reload to make a change. So choose the explicit, typed, locally checkable form
-  (states, edges, allocators, effects and errors in signatures; one small unit per concern) over the
-  shorter implicit one, even at several times the length, and make each unit usable from its
-  signature alone. "Less to type" and "easier to write" are never reasons.
+- **Writers are models:** models write nearly all code here, so weigh EVERY tradeoff by a model's
+  costs, never typing effort: hidden state, a mistake no type or check catches, text a later session
+  must reload. Choose the explicit, typed, locally checkable form, even at several times the length.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** one content-addressed record per
   item, written once and read in place (the page cache is the only cache); stateless commands with
   optional expiry helper; forward wake without an in-memory dependency graph; JIT on first call plus
@@ -134,8 +130,8 @@ For Codex code review on pull requests. They add to the harnesses and a maintain
   crashes, fails syncs and interleaves it, with an oracle and a planted bug (`dst-not-review`);
   reasoning is a lead, not a substitute.
 - **Sandbox.** Flag user code (build scripts, proc macros, sandboxed tests) run outside the sandbox
-  by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths) not
-  through a documented opt-out.
+  by default, or a wider sandbox (writes outside `OUT_DIR`, network, new syscalls or paths): there
+  is no opt-out, and a native library or tool comes in only as a pinned native input.
 - **Trust.** Flag bytes trusted unverified: a fetched record mapped before its signed statement,
   digest and size limits are checked; a shared namespace written by anything but a trusted builder
   (CI, the remote workers); private code, read lists or names leaving their namespace; a path
