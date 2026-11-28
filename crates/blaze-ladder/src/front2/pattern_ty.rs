@@ -46,7 +46,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         sink: Option<&mut super::types::RegionSink<'_>>,
     ) -> Result<PTy, Why> {
         let text = v.text_at(v.type_range(t)?)?;
-        // Select the token-mark column that covers `text` (`self.marks` or `self.expanded`'s marks).
+        // Select the token-mark column that covers `text` (`self.marks` or `self.expanded_marks`).
         let text_marks = self.marks_for_slice(text);
         let x = super::type_expand::expand_type_text(self.resolver.names, env.module, text, text_marks, r, tys.alloc())?;
         // A fn's return type with a macro in it is expanded whole by `heads.rs` `fn_head`
@@ -59,21 +59,28 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         if !impls.is_empty() {
             return Err(Why::Unsupported("an `impl Trait` a type macro writes outside a fn's return type", r));
         }
-        // Keep `own.marks` as `text_marks` (the marks of `text`, never `exp_marks`, whose `.text`
-        // is only `x.view().expanded_text()`), so any `!range.in_expansion()` path inside `x.view()`
-        // resolves against the enclosing text's marks while expansion paths use `v.mark_of_path(p)`.
-        // Carry `exp_marks` on `ExpandedOwner::marks` so `Builder::marks_for` selects it for const
-        // expressions inside `x.view().expanded_text()` (even when `self.owner` is `None`), and
-        // carry `ExpandedHead` when `self.owner` contains `text` so item-declaring const blocks in
-        // the expansion map back to `blaze-scope`'s expansion block modules.
+        // `marks` stays strictly for the view's non-expansion buffer (`text`, covered by
+        // `text_marks` when `text` came from an enclosing macro expansion), while `expanded_marks`
+        // carries `$crate`/def-site hygiene over `x.view().expanded` for constant expressions
+        // written inside the expanded type. Enclosing head ownership is carried through
+        // `ExpandedOwner` so item-declaring const blocks in the expansion map back to the
+        // `blaze-scope` expansion block modules created under the direct head call.
         let exp_marks = x.expansion_marks();
         let head = self.owner.and_then(|(item, owner_text)| {
             blaze_scope::expansion_origins::offset_in(owner_text, text).map(|base_offset| {
                 super::types::ExpandedHead { item, owner_text, base_offset }
             })
         });
-        let expanded = Some(super::types::ExpandedOwner { head, view: x.view(), marks: exp_marks });
-        let own = Builder { resolver: crate::resolve::Paths { names: self.resolver.names }, heads: self.heads, marks: text_marks, owner: self.owner, owner_key: self.owner_key, expanded };
+        let expanded = Some(super::types::ExpandedOwner { head, view: x.view() });
+        let own = Builder {
+            resolver: crate::resolve::Paths { names: self.resolver.names },
+            heads: self.heads,
+            marks: text_marks,
+            owner: self.owner,
+            owner_key: self.owner_key,
+            expanded,
+            expanded_marks: exp_marks,
+        };
         let own_env = Env { anon: &[], ..*env };
         match sink {
             Some(s) => {

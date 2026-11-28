@@ -416,9 +416,16 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
         }
     }
 
-    fn macro_use(self, i: usize) -> Option<ItemKey> {
+    fn macro_use_len(self) -> usize {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use(root, i),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use_len(root),
+            ValueRoot::Dep { .. } => 0,
+        }
+    }
+
+    fn macro_use(self, i: usize, name: &'a str) -> Option<(ItemKey, bool)> {
+        match self {
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use(root, i, name),
             ValueRoot::Dep { .. } => None,
         }
     }
@@ -634,12 +641,19 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
         }
         let token = stream.tokens()[lo];
         match token.kind {
-            TokenKind::Literal { kind: LitKind::Str | LitKind::StrRaw(_), suffix_len: 0, .. } => {
+            TokenKind::Literal {
+                kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
+                suffix_len: 0,
+                ..
+            } => {
                 let mut text = AString::new_in(self.alloc());
                 write_token(stream, &token, &mut text);
                 attr_literal(&text, self.edition, self.bump).map_err(|_| self.refused(ValueWhy::Escape))
             }
-            TokenKind::Literal { kind: LitKind::Str | LitKind::StrRaw(_), .. } => Err(self.refused(ValueWhy::Suffixed)),
+            TokenKind::Literal {
+                kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
+                ..
+            } => Err(self.refused(ValueWhy::Suffixed)),
             _ => Err(self.refused(ValueWhy::NotAString)),
         }
     }

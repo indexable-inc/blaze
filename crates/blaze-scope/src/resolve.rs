@@ -1585,7 +1585,7 @@ struct Lowering<'a> {
     at: AVec<'a, usize>,
     tables: Tables<'a>,
     prelude: Option<PreludeImport<'a, 'a>>,
-    macro_use: AVec<'a, &'a str>,
+    macro_use: AVec<'a, crate::task::MacroUseImport<'a, 'a>>,
     macro_exports: AVec<'a, (&'a str, ItemKey, MacroShapes)>,
     /// The files' bodies that may write an impl in a block, in module then text order.
     bodies: AVec<'a, crate::task::BodySrc<'a>>,
@@ -1683,7 +1683,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let needs_tree_record = par.names_groups()
         || par.names_members().is_some()
         || par.block_scopes() == crate::surface::BlockScopes::Bodies;
-    let tree_record: &'a [u8] = match &record {
+    let mut tree_record: &'a [u8] = match &record {
         Some((bytes, _)) => bytes,
         None if needs_tree_record => {
             let written = tree_record_of(&set, &tree, &decls, &low.tables.macros, &low.tables.enums, &cfg, edition, &crate_root_record.tools, root_attrs, root_bytes, bump);
@@ -1712,6 +1712,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let mut fill: Fill<'a, &'a str> = Fill::new_in(alloc);
     fill.first = first;
     let added_externs: AVec<'a, (&'a str, ItemKey)>;
+    let final_macro_use: Option<AVec<'a, blaze_surface::MacroUseCrate<'a, &'a str>>>;
     let shapes: AVec<'a, crate::GroupShape<'a>>;
     let cuts: AVec<'a, ((ItemKey, u32), u32)>;
     {
@@ -1798,6 +1799,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         }
         fill.done = solved.done;
         added_externs = solved.added_externs;
+        final_macro_use = solved.final_macro_use;
         shapes = solved.groups;
         cuts = solved.cuts;
     }
@@ -1805,10 +1807,34 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     // items' names too (libc's `cfg_if! { extern crate rustc_std_workspace_core as core; }`
     // under `no_core`), which a walk over the record (names.rs `walk`, `lexical`) reads; none of
     // them was in it before (cells R8), so the merge only adds.
+    let mut root_changed = false;
     if !added_externs.is_empty() {
         crate_root_record.extern_prelude.extend_from_slice(&added_externs);
         crate_root_record.extern_prelude.sort_by(|a, b| a.0.cmp(b.0));
         crate_root_record.extern_prelude.dedup_by_key(|it| it.0);
+        root_changed = true;
+    }
+    // Macro-written root `#[macro_use] extern crate` items' dependency roots (and allowlists) also
+    // belong in the crate root record's `#[macro_use]` prelude in canonical expanded source order
+    // (e.g. reqwest's `if_hyper! { #[macro_use] extern crate doc_comment; }`), so downstream
+    // lexical lookups, body solves, and incremental one-group solves all see them.
+    if let Some(macro_use) = final_macro_use {
+        crate_root_record.macro_use = macro_use;
+        root_changed = true;
+    }
+    let root_differs = root_changed || record.as_ref().is_some_and(|(_, rec)| rec.crate_root != root_bytes);
+    if root_differs && !tree_record.is_empty() {
+        let updated_root = crate_root_record
+            .write(alloc)
+            .map_err(|e| NamesError::RootRecord { krate: input.name, error: RecordError::Refused(e) })?;
+        let updated_root = aligned(&updated_root, bump);
+        let mut tr = TreeRecord::read(tree_record, alloc)
+            .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
+        if tr.crate_root != updated_root {
+            tr.crate_root = updated_root;
+            let rewritten = tr.write(alloc).map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
+            tree_record = aligned(&rewritten, bump);
+        }
     }
     // Synthesize the proc-macro crate's `_DECLS` harness static AFTER macro expansion completes
     // so macro-generated `#[proc_macro*]` exports (e.g. `derive_more-impl`'s `create_derive!`)
@@ -2435,7 +2461,13 @@ fn root_record_of<'a>(
     // there. The written name is read from the root's own text; one a root macro call writes
     // is not seen (stated gap).
     if let Some(name) = plan.injected.filter(|name| input.edition == Edition::E2015 || !root_binds_type(&low.decls[0], name)) {
-        low.decls[0].extern_crates.push(ExternCrateDecl { target: ExternTarget::Dep(name), rename: Rename::Same, vis: WrittenVis::Private });
+        low.decls[0].extern_crates.push(ExternCrateDecl {
+            target: ExternTarget::Dep(name),
+            rename: Rename::Same,
+            vis: WrittenVis::Private,
+            macro_use: blaze_surface::MacroUse::None,
+            pos: 0,
+        });
     }
     let root_input = RootInput {
         krate: input.key,
@@ -5318,6 +5350,61 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
         }
         out.push_str(suffix);
     }
+    /// Whether `tokens[at..]` is a desugared doc comment (`# [ doc = DocStrRaw ]` or
+    /// `# ! [ doc = DocStrRaw ]`): returns `(inner, token_count, body)`.
+    fn doc_comment_at<'s>(stream: &'s TokenStream<'_>, at: usize) -> Option<(bool, usize, &'s str)> {
+        let tokens = stream.tokens();
+        if !matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Punct { char: '#', .. })) {
+            return None;
+        }
+        let inner = matches!(tokens.get(at + 1).map(|t| t.kind), Some(TokenKind::Punct { char: '!', .. }));
+        let open = at + 1 + usize::from(inner);
+        if tokens.get(open).map(|t| t.kind) != Some(TokenKind::Open(Delim::Bracket)) {
+            return None;
+        }
+        let doc = tokens.get(open + 1)?;
+        if !matches!(doc.kind, TokenKind::Ident { raw: Raw::No, .. }) || stream.text_of(doc) != "doc" {
+            return None;
+        }
+        if !matches!(tokens.get(open + 2).map(|t| t.kind), Some(TokenKind::Punct { char: '=', .. })) {
+            return None;
+        }
+        let lit = tokens.get(open + 3)?;
+        if !matches!(lit.kind, TokenKind::Literal { kind: LitKind::DocStrRaw(_), suffix_len: 0, .. }) {
+            return None;
+        }
+        if tokens.get(open + 4).map(|t| t.kind) != Some(TokenKind::Close(Delim::Bracket)) {
+            return None;
+        }
+        Some((inner, open + 5 - at, stream.text_of(lit)))
+    }
+    /// Whether `body` can be written directly inside `/**body*/` (or `/*!body*/` when `inner`).
+    fn valid_block_doc_body(body: &str, inner: bool) -> bool {
+        if body.is_empty() || body.contains('\r') {
+            return false;
+        }
+        if !inner && (body.starts_with('*') || body.starts_with('/')) {
+            return false;
+        }
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        let mut nesting = 0u32;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                nesting += 1;
+                i += 2;
+            } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                let Some(next) = nesting.checked_sub(1) else {
+                    return false;
+                };
+                nesting = next;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        nesting == 0
+    }
     while at < tokens.len() {
         let token = &tokens[at];
         let text = stream.text_of(token);
@@ -5325,6 +5412,46 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
             note_word(&mut words, None);
             at += 1;
             continue;
+        }
+        // Inside a generated `macro_rules!` / `macro` definition, render desugared doc comments
+        // back as doc-comment syntax (`///...\n` / `/**...*/`) so re-lexing `MacroBody::Rules`
+        // preserves `LitKind::DocStrRaw` provenance (so `Compiler::doc_attr_end` still ignores doc
+        // comments in generated matchers while keeping explicit `#[doc = r"..."]`).
+        if in_def.is_some()
+            && let Some((inner, len, body)) = doc_comment_at(stream, at)
+        {
+            let as_line = !body.contains('\n') && !body.contains('\r') && (inner || !body.starts_with('/'));
+            let as_block = !as_line && valid_block_doc_body(body, inner);
+            if as_line || as_block {
+                if let Some(rec) = token_rec.as_deref_mut() {
+                    rec.needs_lex = true;
+                }
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                let start = out.len();
+                if as_line {
+                    out.push_str(if inner { "//!" } else { "///" });
+                    out.push_str(body);
+                    let comment_end = out.len();
+                    out.push('\n');
+                    placed(at, start, comment_end, None);
+                    prev = None;
+                } else {
+                    out.push_str(if inner { "/*!" } else { "/**" });
+                    out.push_str(body);
+                    out.push_str("*/");
+                    placed(at, start, out.len(), None);
+                    prev = Some(TokenKind::Close(Delim::Bracket));
+                }
+                for k in 0..len {
+                    let w = word + u32::try_from(k).unwrap_or(0);
+                    note_word(&mut words, Some(w));
+                }
+                word += u32::try_from(len).unwrap_or(0);
+                at += len;
+                continue;
+            }
         }
         let spaced = prev.is_some_and(|p| !blaze_expand::glued_in_text(p, token.kind));
         if spaced {
@@ -5415,7 +5542,15 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
                 let (body, suffix) = text.split_at(split);
                 match kind {
                     LitKind::Str => quoted(&mut out, "", 0, '"', body, suffix),
-                    LitKind::StrRaw(n) => quoted(&mut out, "r", n, '"', body, suffix),
+                    LitKind::StrRaw(n) | LitKind::DocStrRaw(n) if !blaze_expand::raw_str_fits(n, body) => {
+                        out.push('"');
+                        for ch in body.escape_debug() {
+                            out.push(ch);
+                        }
+                        out.push('"');
+                        out.push_str(suffix);
+                    }
+                    LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => quoted(&mut out, "r", n, '"', body, suffix),
                     LitKind::ByteStr => quoted(&mut out, "b", 0, '"', body, suffix),
                     LitKind::ByteStrRaw(n) => quoted(&mut out, "br", n, '"', body, suffix),
                     LitKind::CStr => quoted(&mut out, "c", 0, '"', body, suffix),
