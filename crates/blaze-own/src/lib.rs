@@ -102,14 +102,23 @@
 // Rule 83's defaulted tunables in an options struct.
 #![feature(default_field_values)]
 #![register_tool(blaze)]
+// Below bstd: core and this crate only. The one shipped exception is the `std` feature's bridge
+// (below, `alloc_ref::global` and two impls in `text`), each under its own named allow.
+#![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
     reason = "the owning types themselves: a buffer's allocation and its initialized prefix (`RawBuf`, `soa::RawSoa`), a box's block, a counted block's header and value; each block names the invariant it relies on"
 )]
 
-// Tests compare against std's types and use its threads; the crate itself sees `std` only for
-// the two impls of the `std` feature.
-#[cfg(any(test, feature = "std"))]
+// Tests compare against std's types and use its threads.
+#[cfg(test)]
+extern crate std;
+
+// The crate itself sees `std` only for the bridge of the `std` feature: `Heap` and
+// `Alloc::global()` (`alloc_ref::global`) and `AsRef<OsStr>`/`AsRef<Path>` for `String`
+// (`text`). It goes when its callers take a named allocator and blaze-mem's path views.
+#[cfg(all(not(test), feature = "std"))]
+#[allow(blaze::std_use, reason = "the `std` feature's bridge alone: `alloc_ref::global` and two impls in `text`")]
 extern crate std;
 
 // `macro_use`: the crate's own code names `vec_in!` and `soa!` by textual scope; a path

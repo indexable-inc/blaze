@@ -2,6 +2,10 @@
 //! for the length of a closure on its own thread, and the code it names misbehaves on purpose.
 //! Compiled into tests only; the crate's code reads it through [`on`], which is `false` outside.
 
+// Said again here (lib.rs declares the module under `cfg(test)`) so the file alone reads as
+// test code: its `std::thread_local!` is the tests' (`blaze::std_use` is denied at the root).
+#![cfg(test)]
+
 use core::cell::Cell;
 
 /// A bug a control plants.

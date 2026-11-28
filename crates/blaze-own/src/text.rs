@@ -312,6 +312,7 @@ impl<A: Allocator> AsRef<[u8]> for String<A> {
 // this crate may write them (the orphan rule); they go when blaze-mem's `PathBuf<A>`/`OsStr`
 // views carry those calls.
 #[cfg(feature = "std")]
+#[allow(blaze::std_use, reason = "the `std` feature's bridge alone (above)")]
 impl<A: Allocator> AsRef<std::ffi::OsStr> for String<A> {
     fn as_ref(&self) -> &std::ffi::OsStr {
         self.as_str().as_ref()
@@ -319,6 +320,7 @@ impl<A: Allocator> AsRef<std::ffi::OsStr> for String<A> {
 }
 
 #[cfg(feature = "std")]
+#[allow(blaze::std_use, reason = "the `std` feature's bridge alone (above)")]
 impl<A: Allocator> AsRef<std::path::Path> for String<A> {
     fn as_ref(&self) -> &std::path::Path {
         std::path::Path::new(self.as_str())

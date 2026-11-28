@@ -310,6 +310,7 @@ impl<'a> Alloc<'a> {
 // `Erased<Global>::adopt` (D170: they go; about 2,000 calls in 430 files, most of them tests,
 // counted by tools/ratchets/alloc-global.txt). Nothing else of this crate names `std`'s heap.
 #[cfg(any(test, feature = "std"))]
+#[allow(blaze::std_use, reason = "the `std` feature's bridge to Rust's heap alone (above)")]
 mod global {
     use std::alloc::Global;
 
