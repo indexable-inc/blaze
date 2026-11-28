@@ -1,7 +1,7 @@
 use blaze_own::testing::TestHeap;
 use blaze_sim::Config;
 
-use super::{Fuse8, HEADER};
+use super::{Fuse8, FuseError, HEADER};
 use crate::rng::SplitMix64;
 
 fn random(seed: u64, n: usize) -> Vec<u64> {
@@ -24,13 +24,6 @@ fn a_filter_never_hides_a_key_it_was_built_of() {
         assert_eq!(bytes.len(), filter.encoded_len());
         let decoded = Fuse8::decode_in(&bytes, TestHeap).unwrap();
         assert_eq!(decoded, filter);
-        // The old forms blaze-remote calls build, write and read the same filter.
-        let old = Fuse8::of(keys.clone());
-        assert_eq!(old, filter);
-        let mut old_bytes = Vec::new();
-        old.encode(&mut old_bytes);
-        assert_eq!(old_bytes.as_slice(), bytes.as_slice());
-        assert_eq!(Fuse8::decode(&old_bytes).unwrap(), filter);
         for key in keys {
             assert!(filter.contains(key), "{key:#x} hidden");
         }
@@ -62,11 +55,12 @@ fn a_large_filter_is_about_nine_bits_a_key_and_rarely_wrong() {
 
 #[test]
 fn decode_refuses_what_a_build_does_not_make() {
-    let mut good = Vec::new();
-    Fuse8::of(random(3, 100)).encode(&mut good);
+    let mut encoded = blaze_own::Vec::new_in(TestHeap);
+    Fuse8::of_in(&random(3, 100), TestHeap).encode_into(&mut encoded);
+    let good: Vec<u8> = encoded.as_slice().to_vec();
     let refused = |bytes: &[u8], why: &str| {
-        let error = Fuse8::decode(bytes).unwrap_err();
-        assert!(error.contains(why), "{error:?} does not say {why:?}");
+        let error: FuseError = Fuse8::decode_in(bytes, TestHeap).unwrap_err();
+        assert!(error.what().contains(why), "{error:?} does not say {why:?}");
     };
     refused(&good[..HEADER - 1], "shorter");
     refused(&good[..good.len() - 1], "another length");

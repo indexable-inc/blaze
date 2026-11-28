@@ -13,7 +13,6 @@
 //! [`mix`] of the key plus the seed, a bijection, so distinct keys never share a hash.
 
 use core::alloc::Allocator;
-use std::alloc::Global;
 
 use blaze_own::Vec as OwnVec;
 
@@ -66,11 +65,10 @@ impl core::fmt::Display for FuseError {
     }
 }
 
-/// The filter, its fingerprints in `A`. `A` defaults to the global heap only for the old forms
-/// ([`Fuse8::of`], [`Fuse8::decode`]) blaze-remote still calls; new code names its allocator
-/// through [`Fuse8::of_in`] and [`Fuse8::decode_in`].
+/// The filter, its fingerprints in `A`, the allocator its maker names ([`Fuse8::of_in`],
+/// [`Fuse8::decode_in`]).
 #[derive(Clone)]
-pub struct Fuse8<A: Allocator = Global> {
+pub struct Fuse8<A: Allocator> {
     seed: u64,
     segment_length: u32,
     /// Slots the first of a key's three slots falls in: the segment count times its length.
@@ -93,27 +91,6 @@ impl<A: Allocator> Eq for Fuse8<A> {}
 impl<A: Allocator> core::fmt::Debug for Fuse8<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Fuse8 {{ seed: {:#x}, {} bytes }}", self.seed, self.fingerprints.len())
-    }
-}
-
-impl Fuse8<Global> {
-    /// [`Fuse8::of_in`] on the global heap: the old form, for blaze-remote's
-    /// `read/form.rs`; it goes when that names an allocator.
-    pub fn of(keys: std::vec::Vec<u64>) -> Fuse8<Global> {
-        Fuse8::of_in(&keys, Global)
-    }
-
-    /// [`Fuse8::decode_in`] on the global heap, its error as the sentence blaze-remote's
-    /// `read/form.rs` quotes: the old form, gone when that names an allocator.
-    pub fn decode(bytes: &[u8]) -> Result<Fuse8<Global>, &'static str> {
-        Fuse8::decode_in(bytes, Global).map_err(FuseError::what)
-    }
-
-    /// [`Fuse8::encode_into`] into a std vector: the old form, for blaze-remote's
-    /// `read/form.rs`.
-    pub fn encode(&self, out: &mut std::vec::Vec<u8>) {
-        out.extend_from_slice(&self.header());
-        out.extend_from_slice(&self.fingerprints);
     }
 }
 

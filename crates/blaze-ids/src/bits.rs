@@ -704,7 +704,7 @@ pub struct Ones<'a, I = usize> {
     back: u64,
     back_at: usize,
     /// The words between `front`'s and `back`'s.
-    middle: std::slice::Iter<'a, u64>,
+    middle: core::slice::Iter<'a, u64>,
     index: PhantomData<fn() -> I>,
 }
 
