@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque as StdDeque;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::AVec;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::offer::{Body, Edge, Graph, OFFER, OfferBound, OfferError, offer, offer_digest, offer_planted};
@@ -177,7 +177,7 @@ fn offers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut graph = draw_graph(tape);
     let bound = draw_bound(tape);
     let root = instance(0);
-    let got = offer_planted(root, &graph, bound, Alloc::global(), plant);
+    let got = offer_planted(root, &graph, bound, blaze_own::testing::heap().alloc(), plant);
     if let Ok(got) = &got {
         invariants(root, &graph, bound, got.as_slice())?;
     }
@@ -189,7 +189,7 @@ fn offers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     };
     oracle(same, || format!("the offer gave {got:?} where the plain greedy gives {want:?}"))?;
     graph.reversed = true;
-    let flipped = offer_planted(root, &graph, bound, Alloc::global(), plant);
+    let flipped = offer_planted(root, &graph, bound, blaze_own::testing::heap().alloc(), plant);
     let same_order = match (&got, &flipped) {
         (Ok(got), Ok(flipped)) => {
             got.as_slice() == flipped.as_slice() && offer_digest(got) == offer_digest(flipped)
@@ -234,12 +234,12 @@ fn fixed(reversed: bool, code_of_four: u64) -> Nodes {
 #[test]
 fn the_digest_is_one_for_two_orders_and_moves_with_a_code_id() {
     let root = instance(0);
-    let forward = offer(root, &fixed(false, 1004), OFFER, Alloc::global()).expect("all bodies present");
-    let backward = offer(root, &fixed(true, 1004), OFFER, Alloc::global()).expect("all bodies present");
+    let forward = offer(root, &fixed(false, 1004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
+    let backward = offer(root, &fixed(true, 1004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
     let members: Vec<InstanceKey> = forward.iter().map(|row| row.instance).collect();
     assert_eq!(members, vec![instance(1), instance(2), instance(4)], "the fixed graph's offer");
     assert_eq!(offer_digest(&forward), offer_digest(&backward), "two edge orders, one digest");
-    let edited = offer(root, &fixed(false, 2004), OFFER, Alloc::global()).expect("all bodies present");
+    let edited = offer(root, &fixed(false, 2004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
     let members_edited: Vec<InstanceKey> = edited.iter().map(|row| row.instance).collect();
     assert_eq!(members, members_edited, "an edit of a body's code keeps the members");
     assert_ne!(offer_digest(&forward), offer_digest(&edited), "a changed CodeId changes the digest");
@@ -250,6 +250,6 @@ fn the_digest_is_one_for_two_orders_and_moves_with_a_code_id() {
 fn an_edge_without_a_body_is_refused() {
     let mut graph = fixed(false, 1004);
     graph.bodies[2] = None;
-    let got = offer(instance(0), &graph, OFFER, Alloc::global());
+    let got = offer(instance(0), &graph, OFFER, blaze_own::testing::heap().alloc());
     assert_eq!(got.err(), Some(OfferError::NoBody { instance: instance(2) }));
 }

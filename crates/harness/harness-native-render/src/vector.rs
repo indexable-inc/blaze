@@ -2,6 +2,11 @@
 //! absolute [`Seg`]s once, then flattened into polylines in output points at draw time ([`flatten`]), with as many pieces
 //! as the curve needs at the scale it lands at. The brand marks (icons.rs) feed the same segments to Slug's PathBuilder;
 //! a `Vector` node's fill (`PathInst`) and stroke (`LineInst`) take the flattened rings.
+//!
+//! A sans-IO core: the segments and rings are in the caller's allocator, and a refusal is a [`PathError`] naming the
+//! byte and what was wrong there.
+use blaze_own::{Alloc, Vec};
+use blaze_text::{Put, Show, Shown, Writes};
 
 /// One element of a path, every point absolute (user units, y down).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15,11 +20,63 @@ pub enum Seg {
 
 /// One subpath flattened: its points in output units, and whether it closes (a `Z`), which a stroke draws back to the
 /// start. A fill closes every subpath.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Ring {
-    pub pts: Vec<[f32; 2]>,
+#[derive(Clone, PartialEq)]
+pub struct Ring<'a> {
+    pub pts: Vec<[f32; 2], Alloc<'a>>,
     pub closed: bool,
 }
+
+impl<'a> Ring<'a> {
+    /// No points, open.
+    #[must_use]
+    pub fn new_in(alloc: Alloc<'a>) -> Self {
+        Ring { pts: Vec::new_in(alloc), closed: false }
+    }
+}
+
+/// Why path data does not read, and the byte it stopped at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathError {
+    /// The byte of `d` the reading stopped at.
+    pub at: usize,
+    pub why: PathWhy,
+}
+
+/// What was wrong at [`PathError::at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathWhy {
+    /// The data's first token is not a command letter.
+    NoCommandFirst,
+    /// A number was wanted and what is there does not read as one.
+    BadNumber,
+    /// An arc's flag is not `0` or `1`.
+    BadArcFlag,
+    /// A letter that is no SVG path command.
+    UnknownCommand { command: u8 },
+    /// Input after the last command's arguments that is neither a number nor a command.
+    Stray,
+}
+
+impl Show for PathError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self.why {
+            PathWhy::NoCommandFirst => out.str("path data does not start with a command"),
+            PathWhy::BadNumber => out.str("bad number at byte ").int(self.at),
+            PathWhy::BadArcFlag => out.str("bad arc flag at byte ").int(self.at),
+            PathWhy::UnknownCommand { command } => out.str("unknown command ").debug(&char::from(command)).str(" at byte ").int(self.at),
+            PathWhy::Stray => out.str("stray input at byte ").int(self.at),
+        };
+    }
+}
+
+/// The bridge `{}` users need: the text is `Show`'s.
+impl core::fmt::Display for PathError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for PathError {}
 
 /// A tokenizer over SVG path data: commands, numbers (`-.5.5` is two), and arc flags (one digit each, `00` is two).
 struct Lexer<'a> {
@@ -51,7 +108,7 @@ impl Lexer<'_> {
         self.s.get(self.i).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.'))
     }
 
-    fn number(&mut self) -> Result<f64, String> {
+    fn number(&mut self) -> Result<f64, PathError> {
         self.skip();
         let start = self.i;
         let at = |i: usize| self.s.get(i).copied().unwrap_or(0);
@@ -74,40 +131,43 @@ impl Lexer<'_> {
             }
         }
         self.i = i;
-        std::str::from_utf8(&self.s[start..i])
+        core::str::from_utf8(&self.s[start..i])
             .ok()
-            .and_then(|t| t.parse().ok())
-            .ok_or_else(|| format!("bad number at byte {start}"))
+            .and_then(|t| blaze_text::parse_all::<f64>(t).ok())
+            .ok_or(PathError { at: start, why: PathWhy::BadNumber })
     }
 
-    fn flag(&mut self) -> Result<bool, String> {
+    fn flag(&mut self) -> Result<bool, PathError> {
         self.skip();
         let c = self.s.get(self.i).copied();
         self.i += 1;
         match c {
             Some(b'0') => Ok(false),
             Some(b'1') => Ok(true),
-            _ => Err(format!("bad arc flag at byte {}", self.i - 1)),
+            _ => Err(PathError { at: self.i - 1, why: PathWhy::BadArcFlag }),
         }
     }
 }
 
-/// SVG path data `d` as absolute segments. Err names the byte where it stops making sense.
-pub fn segments(d: &str) -> Result<Vec<Seg>, String> {
+/// SVG path data `d` as absolute segments, in `alloc`.
+///
+/// # Errors
+/// The byte where it stops making sense, and why ([`PathError`]).
+pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, PathError> {
     let mut lx = Lexer { s: d.as_bytes(), i: 0 };
-    let mut out = Vec::new(); // alloc: a path's segments, cached by the painter for as long as its node shows the path
+    let mut out = Vec::new_in(alloc);
     if d.trim().is_empty() {
         return Ok(out);
     }
     let (mut cur, mut start) = ([0.0f64; 2], [0.0f64; 2]);
     // The last curve's second control point (for S and T), and which kind it was.
     let mut last_c: Option<(u8, [f64; 2])> = None;
-    let mut cmd = lx.command().ok_or("path data does not start with a command")?;
+    let mut cmd = lx.command().ok_or(PathError { at: 0, why: PathWhy::NoCommandFirst })?;
     loop {
         let rel = cmd.is_ascii_lowercase();
         let up = cmd.to_ascii_uppercase();
         let base = if rel { cur } else { [0.0, 0.0] };
-        let pt = |lx: &mut Lexer<'_>| -> Result<[f64; 2], String> {
+        let pt = |lx: &mut Lexer<'_>| -> Result<[f64; 2], PathError> {
             Ok([base[0] + lx.number()?, base[1] + lx.number()?])
         };
         let reflect = |kind: u8| match last_c {
@@ -163,9 +223,7 @@ pub fn segments(d: &str) -> Result<Vec<Seg>, String> {
                 let (rx, ry, rot) = (lx.number()?, lx.number()?, lx.number()?);
                 let (large, sweep) = (lx.flag()?, lx.flag()?);
                 let p = pt(&mut lx)?;
-                for [c1, c2, e] in arc_cubics(cur, [rx, ry], rot, large, sweep, p) {
-                    out.push(Seg::Cubic(c1, c2, e));
-                }
+                arc_cubics(cur, [rx, ry], rot, large, sweep, p, &mut out);
                 cur = p;
                 last_c = None;
             }
@@ -174,7 +232,7 @@ pub fn segments(d: &str) -> Result<Vec<Seg>, String> {
                 cur = start;
                 last_c = None;
             }
-            _ => return Err(format!("unknown command {:?} at byte {}", cmd as char, lx.i.saturating_sub(1))),
+            _ => return Err(PathError { at: lx.i.saturating_sub(1), why: PathWhy::UnknownCommand { command: cmd } }),
         }
         if up != b'Z' && lx.more() {
             continue;
@@ -182,32 +240,38 @@ pub fn segments(d: &str) -> Result<Vec<Seg>, String> {
         match lx.command() {
             Some(c) => cmd = c,
             None if lx.i >= lx.s.len() => break,
-            None => return Err(format!("stray input at byte {}", lx.i)),
+            None => return Err(PathError { at: lx.i, why: PathWhy::Stray }),
         }
     }
     Ok(out)
 }
 
-/// The subpaths of `segs` as polylines: each point taken through `to` (user units to output points), curves cut into
-/// pieces no further than `tol` output points from the curve (measured after `to`, so a curve drawn small takes few).
-/// A subpath of one point is dropped; at most `max_pts` points come out in all (the rest of the path is cut, and
+/// The subpaths of `segs` as polylines, in `alloc`: each point taken through `to` (user units to output points), curves
+/// cut into pieces no further than `tol` output points from the curve (measured after `to`, so a curve drawn small takes
+/// few). A subpath of one point is dropped; at most `max_pts` points come out in all (the rest of the path is cut, and
 /// `cut` says so).
-pub fn flatten(segs: &[Seg], to: impl Fn([f64; 2]) -> [f32; 2], tol: f32, max_pts: usize) -> (Vec<Ring>, bool) {
-    let mut rings: Vec<Ring> = Vec::new(); // alloc: one frame's rings of one node, dropped once drawn
-    let mut cur = Ring::default();
+pub fn flatten<'a>(
+    segs: &[Seg],
+    to: impl Fn([f64; 2]) -> [f32; 2],
+    tol: f32,
+    max_pts: usize,
+    alloc: Alloc<'a>,
+) -> (Vec<Ring<'a>, Alloc<'a>>, bool) {
+    let mut rings: Vec<Ring<'a>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut cur = Ring::new_in(alloc);
     let (mut at, mut start) = ([0.0f64; 2], [0.0f64; 2]);
     let mut total = 0usize;
     let mut cut = false;
     let tol = f64::from(tol.max(0.01));
-    let end = |cur: &mut Ring, rings: &mut Vec<Ring>| {
+    let end = |cur: &mut Ring<'a>, rings: &mut Vec<Ring<'a>, Alloc<'a>>| {
         if cur.pts.len() >= 2 {
-            rings.push(std::mem::take(cur));
+            rings.push(core::mem::replace(cur, Ring::new_in(alloc)));
         } else {
             cur.pts.clear();
             cur.closed = false;
         }
     };
-    let push = |cur: &mut Ring, p: [f32; 2], total: &mut usize, cut: &mut bool| {
+    let push = |cur: &mut Ring<'a>, p: [f32; 2], total: &mut usize, cut: &mut bool| {
         if *total >= max_pts {
             *cut = true;
             return;
@@ -278,8 +342,8 @@ pub fn flatten(segs: &[Seg], to: impl Fn([f64; 2]) -> [f32; 2], tol: f32, max_pt
     (rings, cut)
 }
 
-/// An SVG elliptical arc (endpoint form, SVG 1.1 F.6.5) from `a` to `b` as cubics (control, control, end), a quarter
-/// turn or less each.
+/// An SVG elliptical arc (endpoint form, SVG 1.1 F.6.5) from `a` to `b` as cubics (a quarter turn or less each, so four
+/// at most), pushed onto `out`.
 fn arc_cubics(
     a: [f64; 2],
     r: [f64; 2],
@@ -287,13 +351,15 @@ fn arc_cubics(
     large: bool,
     sweep: bool,
     b: [f64; 2],
-) -> Vec<[[f64; 2]; 3]> {
+    out: &mut Vec<Seg, Alloc<'_>>,
+) {
     let (mut rx, mut ry) = (r[0].abs(), r[1].abs());
     if a == b {
-        return Vec::new();
+        return;
     }
     if rx == 0.0 || ry == 0.0 {
-        return vec![[a, b, b]];
+        out.push(Seg::Cubic(a, b, b));
+        return;
     }
     let (sn, cs) = rot_deg.to_radians().sin_cos();
     let (hx, hy) = ((a[0] - b[0]) * 0.5, (a[1] - b[1]) * 0.5);
@@ -317,11 +383,11 @@ fn arc_cubics(
     let t1 = angle(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
     let mut dt = angle((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
     if !sweep && dt > 0.0 {
-        dt -= std::f64::consts::TAU;
+        dt -= core::f64::consts::TAU;
     } else if sweep && dt < 0.0 {
-        dt += std::f64::consts::TAU;
+        dt += core::f64::consts::TAU;
     }
-    let n = (dt.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let n = (dt.abs() / core::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
     let step = dt / n as f64;
     let k = 4.0 / 3.0 * (step / 4.0).tan();
     // A point of the ellipse at parameter t, and its derivative.
@@ -333,29 +399,31 @@ fn arc_cubics(
         let (s, c) = t.sin_cos();
         [-rx * s * cs - ry * c * sn, -rx * s * sn + ry * c * cs]
     };
-    let mut out = Vec::with_capacity(n);
     let mut p0 = a;
     for i in 0..n {
         let (ta, tb) = (t1 + step * i as f64, t1 + step * (i + 1) as f64);
         let p3 = if i + 1 == n { b } else { at(tb) };
         let (da, db) = (dir(ta), dir(tb));
-        out.push([
+        out.push(Seg::Cubic(
             [p0[0] + k * da[0], p0[1] + k * da[1]],
             [p3[0] - k * db[0], p3[1] - k * db[1]],
             p3,
-        ]);
+        ));
         p0 = p3;
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn alloc() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
     /// The area a path's flattened rings enclose (shoelace, signed by winding, summed).
     fn area(d: &str) -> f64 {
-        let (rings, _) = flatten(&segments(d).unwrap(), |p| [p[0] as f32, p[1] as f32], 0.01, 1 << 20);
+        let (rings, _) = flatten(&segments(d, alloc()).unwrap(), |p| [p[0] as f32, p[1] as f32], 0.01, 1 << 20, alloc());
         rings
             .iter()
             .map(|r| {
@@ -378,20 +446,25 @@ mod tests {
         // Flattening at 0.01pt loses at most tolerance x perimeter (~31 for these) of area.
         // A pie's quarter slice: a right angle at the centre and a quarter arc of radius 10.
         let quarter = area("M0,0 L10,0 A10,10 0 0 1 0,10 Z").abs();
-        assert!((quarter - std::f64::consts::PI * 25.0).abs() < 0.36, "{quarter}");
+        assert!((quarter - core::f64::consts::PI * 25.0).abs() < 0.36, "{quarter}");
         let circle = area("M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z").abs();
-        assert!((circle - std::f64::consts::PI * 25.0).abs() < 0.32, "{circle}");
-        assert!(segments("M0 0C1 2 3 2 4 0S7-2 8 0Q9 2 10 0T12 0Z").is_ok());
-        assert!(segments("M0 0X1 1").is_err());
-        assert_eq!(segments("  ").unwrap(), Vec::new());
+        assert!((circle - core::f64::consts::PI * 25.0).abs() < 0.32, "{circle}");
+        assert!(segments("M0 0C1 2 3 2 4 0S7-2 8 0Q9 2 10 0T12 0Z", alloc()).is_ok());
+        assert_eq!(
+            segments("M0 0X1 1", alloc()),
+            Err(PathError { at: 4, why: PathWhy::UnknownCommand { command: b'X' } })
+        );
+        assert!(segments("  ", alloc()).unwrap().is_empty());
     }
 
     #[test]
     fn an_open_path_stays_open_and_the_cap_cuts() {
-        let (rings, cut) = flatten(&segments("M0 0 L10 0 L10 10").unwrap(), |p| [p[0] as f32, p[1] as f32], 0.1, 100);
+        let (rings, cut) =
+            flatten(&segments("M0 0 L10 0 L10 10", alloc()).unwrap(), |p| [p[0] as f32, p[1] as f32], 0.1, 100, alloc());
         assert_eq!(rings.len(), 1);
         assert!(!rings[0].closed && !cut);
-        let (_, cut) = flatten(&segments("M0 0 L1 0 L2 0 L3 0").unwrap(), |p| [p[0] as f32, p[1] as f32], 0.1, 2);
+        let (_, cut) =
+            flatten(&segments("M0 0 L1 0 L2 0 L3 0", alloc()).unwrap(), |p| [p[0] as f32, p[1] as f32], 0.1, 2, alloc());
         assert!(cut);
     }
 }

@@ -348,20 +348,15 @@ fn read_head(cx: &Cx, fs: &Fs, entry: [u8; 16], exe: &str, into: &mut Bytes<'_>)
 
 /// An entry's file name: hex of BLAKE3(path)'s first 8 bytes.
 fn entry_name(exe: &str) -> [u8; 16] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = blake3(exe.as_bytes());
-    let mut name = [0u8; 16];
-    for (i, byte) in digest[..8].iter().enumerate() {
-        name[2 * i] = HEX[usize::from(byte >> 4)];
-        name[2 * i + 1] = HEX[usize::from(byte & 0xf)];
-    }
-    name
+    let Some(first) = digest.first_chunk::<8>() else { unreachable!("a BLAKE3 digest is 32 bytes") };
+    blaze_hex::encode_array(first)
 }
 
 /// `file` as an entry's name, when it is 16 lowercase hex digits.
 fn parse_name(file: &str) -> Option<[u8; 16]> {
     let bytes: [u8; 16] = file.as_bytes().try_into().ok()?;
-    bytes.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).then_some(bytes)
+    bytes.iter().all(|&b| blaze_hex::nibble_lower(b).is_some()).then_some(bytes)
 }
 
 fn entry_path(name: &[u8; 16]) -> Result<Path, RosterError> {

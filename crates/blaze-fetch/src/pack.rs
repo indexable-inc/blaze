@@ -169,8 +169,9 @@ impl Codec {
 pub enum Kind {
     Crate,
     Git,
-    /// A tree of blaze's toolchain (docs/v2/plan/design/toolchain.md): its source digest is
-    /// its own listing's.
+    /// A tree that is no crate and no commit: blaze's toolchain (docs/v2/plan/design/toolchain.md),
+    /// whose source digest is its own listing's, or a pinned native input (crate::native,
+    /// native-inputs.md), whose source digest is its archive's SHA-256.
     Tree,
 }
 

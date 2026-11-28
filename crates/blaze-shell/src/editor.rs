@@ -177,7 +177,7 @@ struct CwdDataFileEntry {
 }
 
 fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::time::SystemTime;
     struct Cache {
         cwd: String,
@@ -3449,6 +3449,23 @@ impl Editor {
                             },
                         ));
                     }
+                    crate::remote_driver::RemotePoll::Failed { why } => {
+                        scored.push((
+                            1000,
+                            CompletionItem {
+                                label: format!("{provider_tag} search for \"{}\" failed", rctx.query.as_str()),
+                                insert: String::new(),
+                                detail: "error".to_owned(),
+                                doc: why,
+                                kind: CompletionKind::Hint,
+                                icon: None,
+                                avatar_path: None,
+                                fs_meta: None,
+                                match_indices: Vec::new(),
+                                preview: None,
+                            },
+                        ));
+                    }
                     crate::remote_driver::RemotePoll::Ready(suggestions) => {
                         if suggestions.is_empty() {
                             scored.push((
@@ -5440,7 +5457,7 @@ fn resolve_preview_path(cwd: &str, raw: &str, home: Option<&str>) -> PathBuf {
 }
 
 fn load_cached_open_preview(abs: &Path) -> Option<Value<'static>> {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::time::UNIX_EPOCH;
 
     const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
@@ -6244,7 +6261,7 @@ mod tests {
         fs::create_dir_all(&blaze_b).unwrap();
         fs::write(&sample_file, "hello world").unwrap();
 
-        let state = EngineState::new(&root.to_string_lossy(), &[], blaze_own::Alloc::global());
+        let state = EngineState::new(&root.to_string_lossy(), &[], blaze_own::testing::heap().alloc());
         let mut ed = Editor::new();
         // Seed zoxide with multiple descendants under `<root>/Volumes/Projects/...` + an unrelated path.
         let now = nanos as i64;
@@ -6287,7 +6304,7 @@ mod tests {
         fs::create_dir_all(big.join("ripgrep")).unwrap();
         fs::create_dir_all(big.join("ruff")).unwrap();
         fs::create_dir_all(big.join("tokio")).unwrap();
-        let big_state = EngineState::new(&big.to_string_lossy(), &[], blaze_own::Alloc::global());
+        let big_state = EngineState::new(&big.to_string_lossy(), &[], blaze_own::testing::heap().alloc());
         ed.zoxide.record_visit(&ed.local_host, "/Volumes/Projects/andrewgazelka/rgb", now);
         ed.set_text_initial("cd rg".to_owned());
         ed.trigger_completion(&big_state);
@@ -6299,7 +6316,7 @@ mod tests {
 
     #[test]
     fn unified_zero_tab_completions_select_most_likely_and_sync_ghost() {
-        let state = EngineState::new("/tmp", &[], blaze_own::Alloc::global());
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
         let mut ed = Editor::new();
         ed.auto_popup = true;
 
@@ -6383,7 +6400,7 @@ mod tests {
 
     #[test]
     fn dot_subject_and_var_path_completions_drill_into_previous_output() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut state = EngineState::new("/tmp", &[], alloc);
         let mut pkg = blaze_sh::Record::new(alloc);
         pkg.insert(blaze_own::Rc::from_str_in("name", alloc), Value::string("hello-world", alloc));
@@ -6472,7 +6489,7 @@ mod tests {
 
     #[test]
     fn default_auto_open_ranks_data_files_exact_case_and_never_flashes_red() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let tmp_dir = std::env::temp_dir().join(format!("blaze-ac-overhaul-{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
         fs::write(

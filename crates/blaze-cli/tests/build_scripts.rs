@@ -62,16 +62,9 @@ fn workspace(dir: &Path) {
     }
 }
 
-fn uleb(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
+fn uleb(value: u64, out: &mut Vec<u8>) {
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
@@ -138,7 +131,7 @@ fn put_module(home: &Path, app_dir: &Path) {
     std::fs::write(record.join("identity"), identity).expect("the module's identity");
     let bytes = module(LINE);
     // The record's digest (script_modules.rs reads it as the lookup's out): the module's SHA-256.
-    let digest: String = blaze_sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let digest = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
     std::fs::write(record.join("wasm-sha256"), format!("{digest}\n")).expect("the module's digest");
     std::fs::write(record.join("module.wasm"), bytes).expect("the module's bytes");
 }
@@ -417,7 +410,7 @@ dependencies = [\"cc\"]
         let program = module.join("script.bin");
         std::fs::write(&program, PROBE).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let digest: String = blaze_sha256::digest(PROBE.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let digest = blaze_hex::Hex(&blaze_sha256::digest(PROBE.as_bytes())).to_string();
         std::fs::write(module.join("bin-sha256"), digest).unwrap();
 
         let (pid, _, said) = run_with_args(&ws, &home, word, &["--workers", "16"]);

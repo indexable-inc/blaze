@@ -36,10 +36,10 @@
 //! the same request and the same tables are shell_sim.rs's reference.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::string::String;
+use ::alloc::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name};
@@ -49,6 +49,7 @@ use blaze_sim::{Broke, Broken, Config as SimConfig, Tape, check, controls};
 
 use crate::code_pool::{Time, Worker};
 use crate::engine::{Answer, Buffer, CellDigests, CellId, Edit, Engine, EngineError, Finished, Plant as EnginePlant, Planned, Row, SVec, Stage, Stands, Task, Tools};
+use crate::LastError;
 use crate::kinds::{Ask, Defines, Failure, KindFacts, KindTable, Kinds, Out, Outcome, Ran, Recorded, Refusal, Source, TaskKind};
 use crate::overlay::RowFacts;
 use crate::ready::{Action, Error, Event, Host, Learned, Limits, Options, Ready, ReadyPlant, Returned, Stepped};
@@ -646,8 +647,10 @@ fn histories(tape: &Tape, planted: Planted) -> Result<(), Broken<ReadyBroken>> {
             }
         }
         // The findings each driver prints for the scope (engine.rs invariant 6).
-        let here: StdVec<(Name, u32)> = ready.answer.prints(&scope, alloc().local()).iter().copied().collect();
-        let there: StdVec<(Name, u32)> = phase.answer.prints(&scope, alloc().local()).iter().copied().collect();
+        let prints_broke =
+            |driver: &str, e: LastError| Broken::Oracle(ReadyBroken::Phase { request: serial, text: format!("the {driver} driver's prints did not read: {e}") });
+        let here: StdVec<(Name, u32)> = ready.answer.prints(&scope, alloc().local()).map_err(|e| prints_broke("ready", e))?.iter().copied().collect();
+        let there: StdVec<(Name, u32)> = phase.answer.prints(&scope, alloc().local()).map_err(|e| prints_broke("phase", e))?.iter().copied().collect();
         holds(here == there, || ReadyBroken::Phase { request: serial, text: format!("the ready driver prints {here:?}, the phase driver {there:?}") })?;
         phase_answer = Some(phase.answer);
         ready_answer = Some(ready.answer);

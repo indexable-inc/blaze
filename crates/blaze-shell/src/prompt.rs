@@ -6,7 +6,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 #[cfg(not(unix))]
@@ -1698,7 +1698,10 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             ) =>
         {
             let cwd_path = Path::new(cwd);
-            let _ = bgit::ensure_fsmonitor_watching(cwd_path);
+            if let Err(error) = bgit::ensure_fsmonitor_watching(cwd_path) {
+                eprintln!("blaze-shell: the fsmonitor of {cwd} did not start: {error}");
+                return None;
+            }
             let staged = rest.iter().any(|&a| matches!(a, "--staged" | "--cached"));
             let rows = bgit::query_diff_stat(cwd_path, staged, alloc).ok()??;
             if rows.is_empty() {
@@ -1847,7 +1850,7 @@ fn repo_relative_dir(work_tree: &Path, dir: &Path) -> Option<String> {
     Some(s.trim_matches('/').to_owned())
 }
 
-fn paths_dir_range(paths: &[String], dir: &str) -> std::ops::Range<usize> {
+fn paths_dir_range(paths: &[String], dir: &str) -> core::ops::Range<usize> {
     if dir.is_empty() {
         return 0..paths.len();
     }
@@ -1856,10 +1859,10 @@ fn paths_dir_range(paths: &[String], dir: &str) -> std::ops::Range<usize> {
         let pb = p.as_bytes();
         let n = pb.len().min(db.len());
         match pb[..n].cmp(&db[..n]) {
-            std::cmp::Ordering::Less => true,
-            std::cmp::Ordering::Greater => false,
-            std::cmp::Ordering::Equal if pb.len() <= db.len() => true,
-            std::cmp::Ordering::Equal => pb[db.len()] < b'/',
+            core::cmp::Ordering::Less => true,
+            core::cmp::Ordering::Greater => false,
+            core::cmp::Ordering::Equal if pb.len() <= db.len() => true,
+            core::cmp::Ordering::Equal => pb[db.len()] < b'/',
         }
     });
     let end = start

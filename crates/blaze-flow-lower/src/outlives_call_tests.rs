@@ -22,7 +22,7 @@ use crate::region_fixture::{Decls, FnHead};
 use crate::{AdtFacts, CallBounds, CalleeFacts, Facts, OutlivesType, Plant, Refusal, Region, ShapeBuf, Shape, Stats, read_shape};
 
 fn alloc() -> Alloc<'static> {
-    Alloc::global()
+    blaze_own::testing::heap().alloc()
 }
 
 /// The counts the one region counter reads: every ADT none, the opaque `captures`.

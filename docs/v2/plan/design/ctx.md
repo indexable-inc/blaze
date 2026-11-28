@@ -56,8 +56,11 @@ The library (`crates/blaze-ctx/src/lib.rs`) is `#![no_std]`, `#![blaze::sans_io]
 
 ## 3. CLI Interface
 
-- `blaze-ctx index [--root <dir>]` — incrementally builds/updates `<root>/.blaze/ctx-index.cbor` and reports counts, cache reuse, index size, and timing.
-- `blaze-ctx query "<text>" [--root <dir>] [--budget <tokens>] [--format tab|json]` — runs hybrid search + 1-hop graph expansion and prints the token-budgeted result slice.
-- `blaze-ctx outline <doc-path> [--root <dir>] [--format tab|json]` — prints the doc's heading tree with exact `path#Lstart-Lend` slice pointers.
-- `blaze-ctx area <crate-or-topic> [--root <dir>] [--format tab|json]` — prints the crate card, dependencies, reverse dependents, top exports, linked design docs, and related `agents/howto` & `agents/annoyances` entries.
-- `blaze-ctx map [--root <dir>] [--format tab|json]` — prints the Level-0 domain map.
+The checkout is the `root` grant, given before the subcommand (`--grant root=<dir>`; bstd has no
+current directory, and `--root` is refused with that hint):
+
+- `blaze-ctx [--grant root=<dir>] index [--format tab|json]` — incrementally builds/updates `<root>/.blaze/ctx-index.cbor` and reports counts, cache reuse, index size, and timing.
+- `blaze-ctx [--grant root=<dir>] query "<text>" [--budget <tokens>] [--format tab|json] [--no-expand]` — runs hybrid search + 1-hop graph expansion and prints the token-budgeted result slice.
+- `blaze-ctx [--grant root=<dir>] outline <doc-path> [--format tab|json]` — prints the doc's heading tree with exact `path#Lstart-Lend` slice pointers.
+- `blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json]` — prints the crate card, dependencies, reverse dependents, top exports, linked design docs, and related `agents/howto` & `agents/annoyances` entries.
+- `blaze-ctx [--grant root=<dir>] map [--format tab|json]` — prints the Level-0 domain map.

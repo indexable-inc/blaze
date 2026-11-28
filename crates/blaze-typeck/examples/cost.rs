@@ -159,7 +159,7 @@ fn floor_one(c: &Checked<'_>, alloc: Alloc<'_>) -> usize {
 }
 
 fn main() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let t0 = Instant::now();
     let f = file();
     let exprs: usize = f.bodies.iter().map(|(b, _, _)| b.exprs.len()).sum();

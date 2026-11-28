@@ -1,68 +1,192 @@
 //! Object names. Every name in the bucket is built here from parts that are validated or that
 //! are digests. Nothing read from the bucket becomes a path except a digest's hex, so no name
 //! can leave its namespace or climb out of its directory.
+//!
+//! A name is an [`ObjectName`]: inline, at most [`NAME_MOST`] bytes, which every name built
+//! here fits by construction (each part is at most [`PART_MOST`] bytes), so no name allocates.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::fmt;
+use core::{cmp::Ordering, fmt, ops::Deref};
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
+use blaze_own::FixedString;
 
 use crate::wire::hex;
 
 /// The longest part of a name.
 pub const PART_MOST: usize = 64;
 
+/// The longest object name: past the longest one built here, a bundle's
+/// (`<ns:16>/t/<tc>/bundles/<target>/<cfg>`, 221 bytes).
+pub const NAME_MOST: usize = 256;
+
+const _: () = assert!(16 + "/t/".len() + PART_MOST + "/bundles/".len() + PART_MOST + 1 + PART_MOST <= NAME_MOST);
+const _: () = assert!(16 + "/t/".len() + PART_MOST + "/index/".len() + 16 + 1 + 64 <= NAME_MOST);
+const _: () = assert!(16 + "/t/".len() + PART_MOST + "/segments/".len() + 64 + ".statement".len() <= NAME_MOST);
+
+/// `text`'s first `N` bytes at most, cut at a character's boundary.
+fn cut_to<const N: usize>(text: &str) -> FixedString<N> {
+    let mut end = text.len().min(N);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut held = FixedString::new();
+    held.try_push_str(&text[..end]).expect("at most N bytes fit N");
+    held
+}
+
+/// An object's name in the bucket, or the object a refusal names: inline, never allocated.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectName {
+    text: FixedString<NAME_MOST>,
+    /// The bytes of the text it was made of: more than `text` holds only when cut
+    /// ([`ObjectName::cut`]); never for a name built here.
+    len: usize,
+}
+
+impl ObjectName {
+    /// `text` as a refusal names an object: whole when it is at most [`NAME_MOST`] bytes (every
+    /// name built here is), else its first bytes up to a character's boundary, the cut shown.
+    pub fn cut(text: &str) -> ObjectName {
+        ObjectName { text: cut_to(text), len: text.len() }
+    }
+
+    /// A name of validated parts: at most [`NAME_MOST`] bytes by the assertions above.
+    fn built(parts: fmt::Arguments<'_>) -> ObjectName {
+        let mut text = FixedString::new();
+        fmt::Write::write_fmt(&mut text, parts).expect("a name of validated parts fits NAME_MOST bytes");
+        let len = text.len();
+        ObjectName { text, len }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    /// Whether this holds only the first bytes of the text it was made of.
+    pub fn is_cut(&self) -> bool {
+        self.len > self.text.len()
+    }
+}
+
+impl Deref for ObjectName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ObjectName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())?;
+        if self.is_cut() {
+            write!(f, "... (the first {} of {} bytes)", self.text.len(), self.len)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for ObjectName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)?;
+        if self.is_cut() {
+            write!(f, "... ({} bytes)", self.len)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why a part of a name is refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NameWhy {
+    Empty,
+    TooLong,
+    /// It starts with `.` (so it could be `.` or `..`).
+    Dot,
+    /// It holds a byte outside `[0-9a-z._-]`.
+    Byte { at: usize, byte: u8 },
+    /// The local namespace, which never leaves this machine.
+    Local,
+}
+
+impl fmt::Display for NameWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NameWhy::Empty => f.write_str("it is empty"),
+            NameWhy::TooLong => f.write_str("it is too long"),
+            NameWhy::Dot => f.write_str("it starts with '.'"),
+            NameWhy::Byte { at, byte } => write!(f, "it holds byte {byte:#04x} at {at}, outside [0-9a-z._-]"),
+            NameWhy::Local => f.write_str("the local namespace never leaves this machine"),
+        }
+    }
+}
+
 /// A part of a name that is refused, with why.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct BadName {
     /// What the part is: "toolchain", "target", "cfg", "root".
     pub what: &'static str,
-    pub name: String,
-    pub why: &'static str,
+    /// The part, its first [`PART_MOST`] bytes when longer (`len` says how long it is).
+    pub name: FixedString<PART_MOST>,
+    pub len: usize,
+    pub why: NameWhy,
+}
+
+impl BadName {
+    fn of(what: &'static str, name: &str, why: NameWhy) -> BadName {
+        BadName { what, name: cut_to(name), len: name.len(), why }
+    }
 }
 
 impl fmt::Display for BadName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the {} name {:?} is refused: {} (a name part is [0-9a-z._-], 1 to {PART_MOST} bytes, not starting with '.')", self.what, self.name, self.why)
+        write!(f, "the {} name {:?}", self.what, self.name.as_str())?;
+        if self.len > self.name.len() {
+            write!(f, "... ({} bytes)", self.len)?;
+        }
+        write!(f, " is refused: {} (a name part is [0-9a-z._-], 1 to {PART_MOST} bytes, not starting with '.')", self.why)
     }
 }
+
+impl core::error::Error for BadName {}
 
 /// Checks one part of a name: `[0-9a-z._-]{1,64}`, never starting with `.` (so never `.` or
 /// `..`), never holding `/`.
 pub fn part(what: &'static str, name: &str) -> Result<(), BadName> {
-    let bad = |why| Err(BadName { what, name: name.to_owned(), why });
+    let bad = |why| Err(BadName::of(what, name, why));
     if name.is_empty() {
-        return bad("it is empty");
+        return bad(NameWhy::Empty);
     }
     if name.len() > PART_MOST {
-        return bad("it is too long");
+        return bad(NameWhy::TooLong);
     }
     if name.starts_with('.') {
-        return bad("it starts with '.'");
+        return bad(NameWhy::Dot);
     }
-    if !name.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'.' || b == b'_' || b == b'-') {
-        return bad("it holds a byte outside [0-9a-z._-]");
+    if let Some((at, &byte)) = name.as_bytes().iter().enumerate().find(|(_, b)| !(b.is_ascii_digit() || b.is_ascii_lowercase() || **b == b'.' || **b == b'_' || **b == b'-')) {
+        return bad(NameWhy::Byte { at, byte });
     }
     Ok(())
 }
 
 /// A toolchain identity: the pinned nightly and blaze's own identity, as one name part.
 /// Everything under a namespace except key lists is under one, so a toolchain's objects can
-/// expire together ([`crate::expire`]).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct Toolchain(String);
+/// expire together ([`crate::expire`]). Inline: a part is at most [`PART_MOST`] bytes.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Toolchain(FixedString<PART_MOST>);
 
 impl Toolchain {
     pub fn new(name: &str) -> Result<Toolchain, BadName> {
         part("toolchain", name)?;
-        Ok(Toolchain(name.to_owned()))
+        Ok(Toolchain(cut_to(name)))
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// What a statement binds: the digest of the name.
@@ -71,13 +195,26 @@ impl Toolchain {
     }
 }
 
+// By the text, as the `String` it was before ordered it.
+impl PartialOrd for Toolchain {
+    fn partial_cmp(&self, other: &Toolchain) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Toolchain {
+    fn cmp(&self, other: &Toolchain) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
 /// The namespace's directory, or a refusal for [`Namespace::LOCAL`], which never leaves the
 /// machine.
-pub fn space(namespace: Namespace) -> Result<String, BadName> {
+pub fn space(namespace: Namespace) -> Result<ObjectName, BadName> {
     if namespace == Namespace::LOCAL {
-        return Err(BadName { what: "namespace", name: "local".to_owned(), why: "the local namespace never leaves this machine" });
+        return Err(BadName::of("namespace", "local", NameWhy::Local));
     }
-    Ok(if namespace == Namespace::PUBLIC { "public".to_owned() } else { format!("{:016x}", namespace.0) })
+    Ok(if namespace == Namespace::PUBLIC { ObjectName::built(format_args!("public")) } else { ObjectName::built(format_args!("{:016x}", namespace.0)) })
 }
 
 /// The namespace a settings file names: `public`, or an organisation's name hashed as the
@@ -86,52 +223,52 @@ pub fn namespace_named(name: &str) -> Result<Namespace, BadName> {
     part("namespace", name)?;
     Ok(match name {
         "public" => Namespace::PUBLIC,
-        "local" => return Err(BadName { what: "namespace", name: name.to_owned(), why: "the local namespace never leaves this machine" }),
+        "local" => return Err(BadName::of("namespace", name, NameWhy::Local)),
         _ => Namespace::named(name),
     })
 }
 
-fn under(namespace: Namespace, toolchain: &Toolchain) -> Result<String, BadName> {
-    Ok(format!("{}/t/{}", space(namespace)?, toolchain.as_str()))
+fn under(namespace: Namespace, toolchain: &Toolchain) -> Result<ObjectName, BadName> {
+    Ok(ObjectName::built(format_args!("{}/t/{}", space(namespace)?, toolchain.as_str())))
 }
 
-pub fn keys(namespace: Namespace, serial: u64) -> Result<String, BadName> {
-    Ok(format!("{}/keys/{serial:016x}", space(namespace)?))
+pub fn keys(namespace: Namespace, serial: u64) -> Result<ObjectName, BadName> {
+    Ok(ObjectName::built(format_args!("{}/keys/{serial:016x}", space(namespace)?)))
 }
 
-pub fn segment(namespace: Namespace, toolchain: &Toolchain, digest: &ContentId) -> Result<String, BadName> {
-    Ok(format!("{}/segments/{}", under(namespace, toolchain)?, hex(digest)))
+pub fn segment(namespace: Namespace, toolchain: &Toolchain, digest: &ContentId) -> Result<ObjectName, BadName> {
+    Ok(ObjectName::built(format_args!("{}/segments/{}", under(namespace, toolchain)?, hex(digest))))
 }
 
-pub fn statement(namespace: Namespace, toolchain: &Toolchain, digest: &ContentId) -> Result<String, BadName> {
-    Ok(format!("{}/segments/{}.statement", under(namespace, toolchain)?, hex(digest)))
+pub fn statement(namespace: Namespace, toolchain: &Toolchain, digest: &ContentId) -> Result<ObjectName, BadName> {
+    Ok(ObjectName::built(format_args!("{}/segments/{}.statement", under(namespace, toolchain)?, hex(digest))))
 }
 
-pub fn shard(namespace: Namespace, toolchain: &Toolchain, generation: u64, digest: &ContentId) -> Result<String, BadName> {
-    Ok(format!("{}/index/{generation:016x}/{}", under(namespace, toolchain)?, hex(digest)))
+pub fn shard(namespace: Namespace, toolchain: &Toolchain, generation: u64, digest: &ContentId) -> Result<ObjectName, BadName> {
+    Ok(ObjectName::built(format_args!("{}/index/{generation:016x}/{}", under(namespace, toolchain)?, hex(digest))))
 }
 
-pub fn root(namespace: Namespace, toolchain: &Toolchain, name: &str) -> Result<String, BadName> {
+pub fn root(namespace: Namespace, toolchain: &Toolchain, name: &str) -> Result<ObjectName, BadName> {
     part("root", name)?;
-    Ok(format!("{}/roots/{name}", under(namespace, toolchain)?))
+    Ok(ObjectName::built(format_args!("{}/roots/{name}", under(namespace, toolchain)?)))
 }
 
-pub fn bundle(namespace: Namespace, toolchain: &Toolchain, target: &str, cfg: &str) -> Result<String, BadName> {
+pub fn bundle(namespace: Namespace, toolchain: &Toolchain, target: &str, cfg: &str) -> Result<ObjectName, BadName> {
     part("target", target)?;
     part("cfg", cfg)?;
-    Ok(format!("{}/bundles/{target}/{cfg}", under(namespace, toolchain)?))
+    Ok(ObjectName::built(format_args!("{}/bundles/{target}/{cfg}", under(namespace, toolchain)?)))
 }
 
 /// The prefix of everything of one toolchain in a namespace: what expiry deletes.
-pub fn toolchain_prefix(namespace: Namespace, toolchain: &Toolchain) -> Result<String, BadName> {
-    Ok(format!("{}/", under(namespace, toolchain)?))
+pub fn toolchain_prefix(namespace: Namespace, toolchain: &Toolchain) -> Result<ObjectName, BadName> {
+    Ok(ObjectName::built(format_args!("{}/", under(namespace, toolchain)?)))
 }
 
 /// Whether `name` is under the namespace `namespace`: the oracle's check that nothing of one
 /// namespace was written under another.
 pub fn is_under(name: &str, namespace: Namespace) -> bool {
     match space(namespace) {
-        Ok(space) => name.strip_prefix(&space).is_some_and(|rest| rest.starts_with('/')),
+        Ok(space) => name.strip_prefix(space.as_str()).is_some_and(|rest| rest.starts_with('/')),
         Err(_) => false,
     }
 }

@@ -168,8 +168,10 @@ fn said_verbose(io: &Io, fresh: bool) -> (std::vec::Vec<std::string::String>, en
     let mut rng = io.need_rng().expect("rng");
     let args = io.args();
     let net = io.net();
-    let checked = engine_check::check(&cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, opts(io, 2, fresh), &mut shown, &mut phases, &out, &err)
-        .unwrap_or_else(|error| panic!("verbose engine-check (fresh {fresh}) answers: {error:?}"));
+    let checked = match engine_check::check(&cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, opts(io, 2, fresh), &mut shown, &mut phases, &out, &err) {
+        Ok(checked) => checked,
+        Err(error) => panic!("verbose engine-check (fresh {fresh}) answers: {error:?}"),
+    };
     let text = stdout(io).split_off(before);
     let mut lines: std::vec::Vec<std::string::String> = text.lines().map(str::to_owned).collect();
     lines.pop();

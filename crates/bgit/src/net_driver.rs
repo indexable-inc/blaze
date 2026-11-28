@@ -29,8 +29,9 @@ use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::{AVec, Alloc, String as OwnString, Vec as OwnVec};
 
 use crate::{
+    error::{BgitError, GitOp, git_err},
     disk::{BgitDiskStore, materialize_tree, open_or_infect},
-    remote_transport::{RemoteUrl, SmartHttpSession, SshSession, parse_remote_url},
+    remote_transport::{RemoteUrl, Replay, SmartHttpSession, SshSession, parse_remote_url},
 };
 
 /// Serves `repo_root` (`.bgit`, auto-infecting `.git` if needed) over Git Smart HTTP on `bind_addr`.
@@ -165,7 +166,7 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
                 return Ok(());
             }
             let mut resp = OwnVec::new_in(alloc);
-            ReceivePackServer::handle_push(
+            let handled = ReceivePackServer::handle_push(
                 &req_all,
                 &mut store,
                 WireLimits::SHIPPED,
@@ -173,11 +174,16 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
                 &mut resp,
             )
             .map_err(|e| io::Error::other(format!("{e}")))?;
+            // The client gets git's one-line `unpack error ...` report; the server's log gets
+            // the typed cause.
+            if let Some(e) = handled.unpack_error {
+                writeln!(io::stderr(), "bgit receive-pack: pushed pack refused: {e}")?;
+            }
             store.flush()?;
             let mut out_sink = io::sink();
             let mut err_sink = io::stderr();
             let mut streams = crate::IoStreams { out: &mut out_sink, err: &mut err_sink };
-            let _ = crate::worktree_driver::sync_all_worktrees(
+            let synced = crate::worktree_driver::sync_all_worktrees(
                 repo_root,
                 None,
                 false,
@@ -186,9 +192,11 @@ pub(crate) fn serve_stdio<'a>(service: &str, repo_root: &Path, alloc: Alloc<'a>)
                 alloc,
                 &mut streams,
             );
+            // The refs are already updated, so the client is told what happened to them first;
+            // a worktree that failed to follow is then this command's error.
             stdout.write_all(&resp)?;
             stdout.flush()?;
-            Ok(())
+            synced
         }
         other => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -239,20 +247,20 @@ pub(crate) struct FetchParams<'f> {
     pub filter: Option<&'f str>,
 }
 
-enum UploadPackClient {
-    Http(SmartHttpSession),
+enum UploadPackClient<'a> {
+    Http(SmartHttpSession<'a>),
     Ssh(SshSession),
 }
 
-impl UploadPackClient {
-    fn open(url: &str) -> io::Result<Self> {
+impl<'a> UploadPackClient<'a> {
+    fn open(url: &str, alloc: Alloc<'a>) -> io::Result<Self> {
         match parse_remote_url(url)? {
             RemoteUrl::Http(target) => {
                 // GitHub (`github.com`) natively accepts direct Protocol v2 `POST /git-upload-pack`
                 // with `Git-Protocol: version=2` without a preliminary `GET /info/refs` round trip,
                 // saving a full network RTT on every `ls-remote`, `clone`, `fetch`, and `pull`!
                 let skip_info_refs = target.tls && target.host.eq_ignore_ascii_case("github.com");
-                let mut sess = SmartHttpSession::new(target);
+                let mut sess = SmartHttpSession::new(target, alloc)?;
                 if !skip_info_refs {
                     let advert = sess.exchange(
                         "GET",
@@ -260,6 +268,7 @@ impl UploadPackClient {
                         None,
                         true,
                         b"",
+                        Replay::Idempotent,
                     )?;
                     blaze_git_fetch::check_advertisement(&advert).map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidData, format!("bad v2 advert: {e:?}"))
@@ -285,7 +294,17 @@ impl UploadPackClient {
         }
     }
 
-    fn ls_refs<'a>(&mut self, prefixes: &[&str], alloc: Alloc<'a>) -> io::Result<AVec<'a, RemoteRef<'a>>> {
+    /// Requests replayed on a fresh HTTP connection; an SSH session never replays.
+    fn reconnects(&self) -> u32 {
+        match self {
+            UploadPackClient::Http(s) => s.reconnects(),
+            UploadPackClient::Ssh(_) => 0,
+        }
+    }
+
+    // `upload-pack` requests (`ls-refs`, `fetch`) only read the remote, so they are
+    // `Replay::Idempotent`.
+    fn ls_refs(&mut self, prefixes: &[&str], alloc: Alloc<'a>) -> io::Result<AVec<'a, RemoteRef<'a>>> {
         let mut req = OwnVec::new_in(alloc);
         WireClient::encode_ls_refs(prefixes, &mut req)
             .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -296,6 +315,7 @@ impl UploadPackClient {
                 Some("application/x-git-upload-pack-request"),
                 true,
                 &req,
+                Replay::Idempotent,
             )?,
             UploadPackClient::Ssh(ssh) => {
                 ssh.write_all(&req)?;
@@ -306,7 +326,7 @@ impl UploadPackClient {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("ls-refs parse: {e}")))
     }
 
-    fn fetch_into_store<'a>(
+    fn fetch_into_store(
         &mut self,
         wants: &[Oid],
         haves: &[Oid],
@@ -338,6 +358,7 @@ impl UploadPackClient {
                 Some("application/x-git-upload-pack-request"),
                 true,
                 &fetch_req,
+                Replay::Idempotent,
             )?,
             UploadPackClient::Ssh(ssh) => {
                 ssh.write_all(&fetch_req)?;
@@ -363,7 +384,7 @@ pub(crate) fn remote_ls_remote<'a>(
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let mut client = UploadPackClient::open(url)?;
+    let mut client = UploadPackClient::open(url, alloc)?;
     let refs = client.ls_refs(&[], alloc)?;
     for r in &refs {
         match r.oid {
@@ -384,7 +405,7 @@ pub(crate) fn remote_clone<'a>(
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let mut client = UploadPackClient::open(url)?;
+    let mut client = UploadPackClient::open(url, alloc)?;
     // On shallow/filtered clones from GitHub repos, fetch only HEAD + heads (skipping thousands
     // of `refs/pull/*` refs) and default to single-branch on `--depth` (matching `git clone --depth`)!
     let prefixes: &[&str] = if params.depth.is_some() {
@@ -428,6 +449,7 @@ pub(crate) fn remote_clone<'a>(
 
     let mut store = BgitDiskStore::init(dest_dir, alloc)?;
     let unpacked_count = client.fetch_into_store(&wants, &[], params, &mut store, alloc)?;
+    let reconnects = client.reconnects();
     client.close()?;
 
     // Apply local branch/tag refs & HEAD, plus `refs/remotes/origin/*` tracking refs!
@@ -457,9 +479,7 @@ pub(crate) fn remote_clone<'a>(
             });
         }
     }
-    let _ = store
-        .apply_ref_updates(&updates, false, alloc)
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
     if let Some(sym) = head_sym {
         store
             .write_head(&RefTarget::Symbolic(OwnString::from_str_in(&sym, alloc)))
@@ -476,32 +496,34 @@ pub(crate) fn remote_clone<'a>(
     let is_blobless = params.filter.is_some_and(|f| f.contains("blob:none"));
     if checkout && !is_blobless && let Some(tip) = head_oid {
         let mut buf = OwnVec::new_in(alloc);
-        if store
+        let kind = store
             .read_object(&tip, &mut buf)
-            .map_err(|e| io::Error::other(format!("{e}")))?
-            == Some(ObjectKind::Commit)
-            && let Ok(c) = Commit::parse(&buf)
-        {
-            checked_out = materialize_tree(&store, c.tree, dest_dir, alloc)?;
-            if let Ok(flat) = crate::index_io::flatten_tree(&store, c.tree, alloc) {
-                let idx = crate::index_io::index_from_flat_tree(dest_dir, &flat);
-                let _ = crate::index_io::write_index(dest_dir, &idx);
-            }
+            .map_err(git_err(GitOp::ReadObject(tip)))?;
+        // HEAD of a fresh clone names a commit: anything else is a broken remote, not "no checkout".
+        if kind != Some(ObjectKind::Commit) {
+            return Err(BgitError::WrongObject { oid: tip, want: ObjectKind::Commit, got: kind }.into());
         }
+        let c = Commit::parse(&buf)
+            .map_err(|(at, why)| io::Error::from(BgitError::CommitParse { oid: tip, at, why }))?;
+        checked_out = materialize_tree(&store, c.tree, dest_dir, alloc)?;
+        let flat = crate::index_io::flatten_tree(&store, c.tree, alloc)?;
+        let idx = crate::index_io::index_from_flat_tree(dest_dir, &flat);
+        crate::index_io::write_index(dest_dir, &idx)?;
     }
 
     // Record `origin` URL in `.bgit/config` so `bgit fetch` / `bgit pull` / `bgit push` work immediately.
-    let cfg_path = crate::index_io::GitConfig::config_path_for(dest_dir);
-    let mut cfg = crate::index_io::GitConfig::load_file(&cfg_path);
-    let _ = cfg.set("remote.origin.url", url);
-    let _ = cfg.save_file(&cfg_path);
+    let cfg_path = crate::index_io::GitConfig::config_path_for(dest_dir)?;
+    let mut cfg = crate::index_io::GitConfig::load_file(&cfg_path)?;
+    cfg.set("remote.origin.url", url)?;
+    cfg.save_file(&cfg_path)?;
 
     writeln!(
         out,
-        "cloned {} into {} (proto={}, objects={}, refs={}, files={})",
+        "cloned {} into {} (proto={}{}, objects={}, refs={}, files={})",
         url,
         dest_dir.display(),
         proto,
+        ReconnectsNote(reconnects),
         unpacked_count,
         remote_refs.len(),
         checked_out
@@ -519,7 +541,7 @@ pub(crate) fn remote_fetch<'a>(
     alloc: Alloc<'a>,
     out: &mut dyn Write,
 ) -> io::Result<u32> {
-    let mut client = UploadPackClient::open(url)?;
+    let mut client = UploadPackClient::open(url, alloc)?;
     let remote_refs = client.ls_refs(&["refs/heads/", "refs/tags/"], alloc)?;
     let proto = client.proto_label();
 
@@ -549,6 +571,7 @@ pub(crate) fn remote_fetch<'a>(
     }
 
     let unpacked_count = client.fetch_into_store(&wants, &haves, params, &mut store, alloc)?;
+    let reconnects = client.reconnects();
     client.close()?;
 
     let mut updates = OwnVec::new_in(alloc);
@@ -571,22 +594,31 @@ pub(crate) fn remote_fetch<'a>(
         });
         mirrored.push((local_ref, oid));
     }
-    let _ = store
-        .apply_ref_updates(&updates, false, alloc)
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    crate::disk::apply_ref_updates_all(&mut store, &updates, alloc)?;
 
-    crate::disk::mirror_overlay_objects_to_git(&store, repo_root, alloc);
+    crate::disk::mirror_overlay_objects_to_git(&store, repo_root, alloc)?;
     store.flush()?;
     for (ref_name, oid) in &mirrored {
-        crate::disk::mirror_ref_to_git(repo_root, ref_name, *oid);
+        crate::disk::mirror_ref_to_git(repo_root, ref_name, *oid)?;
     }
 
     writeln!(
         out,
-        "From {url} (proto={proto})\n * fetched {unpacked_count} object(s), updated {} ref(s)",
+        "From {url} (proto={proto}{})\n * fetched {unpacked_count} object(s), updated {} ref(s)",
+        ReconnectsNote(reconnects),
         mirrored.len()
     )?;
     Ok(unpacked_count)
+}
+
+/// `, reconnects=N` when idempotent requests were replayed on a fresh connection, so a flaky
+/// remote shows in the summary line; empty when none were.
+struct ReconnectsNote(u32);
+
+impl core::fmt::Display for ReconnectsNote {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == 0 { Ok(()) } else { write!(f, ", reconnects={}", self.0) }
+    }
 }
 
 /// Pushes a local ref from `repo_root` to a remote over HTTP/2+TLS 1.3, HTTP/1.1, or SSH (`git-receive-pack`).
@@ -610,13 +642,14 @@ pub(crate) fn remote_push<'a>(
 
     match parse_remote_url(url)? {
         RemoteUrl::Http(target) => {
-            let mut sess = SmartHttpSession::new(target);
+            let mut sess = SmartHttpSession::new(target, alloc)?;
             let advert_bytes = sess.exchange(
                 "GET",
                 "/info/refs?service=git-receive-pack",
                 None,
                 false,
                 b"",
+                Replay::Idempotent,
             )?;
             let advert = WireClient::parse_receive_pack_advert(&advert_bytes, alloc)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
@@ -656,6 +689,8 @@ pub(crate) fn remote_push<'a>(
                 Some("application/x-git-receive-pack-request"),
                 false,
                 &push_req,
+                // A push changes the remote: sending it twice could apply it twice.
+                Replay::Never,
             )?;
             report_push_result(&push_resp, advert.sideband_64k, remote_old, local_oid, alloc, out)
         }

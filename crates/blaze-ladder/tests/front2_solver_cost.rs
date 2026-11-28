@@ -226,7 +226,7 @@ fn the_solver_s_cost_per_real_body() {
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), origins: Vec::new() };
         for c in names.crates().iter() {
-            kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+            kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.items.push(aligned(&items_record::encode_with(c, &names, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
             kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -243,13 +243,13 @@ fn the_solver_s_cost_per_real_body() {
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, g)));
-    let mut front = Front2::from_records(records, frame, &lang_crates).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &lang_crates, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
 
     let clock = Mono(Instant::now());
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), frame, g);
     let mut buckets: Option<Buckets> = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut total = Tally::default();
     let mut lines = String::new();
     let (mut clean, mut ground_sum, mut ground_per_body) = (0usize, 0usize, 0usize);

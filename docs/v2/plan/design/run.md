@@ -44,7 +44,7 @@ machine (blaze-drive), not a second mechanism (rule 30); the last three are the 
    read files cost 0.51 ms at a stat each; the pool and one bulk read a folder were measured slower. At 100k
    read files the same loop is about 60 ms, which is over the floor: there the stats go to the pool by folder
    (`Effect::StatMany`, owed) and, where the platform keeps a change journal across a restart (macOS FSEvents
-   by event id; blaze-vfs watch.rs has the watcher, unwired), the journal narrows which rows are statted; a
+   by event id; blaze-core's kqueue driver has an FSEvents watch), the journal narrows which rows are statted; a
    journal that says "history lost" narrows nothing. No daemon is needed; a helper with an expiry may hold a
    watch and narrow the same way (rule 70).
 2. **Certificate** (blaze-drive `cert_key`, as built): the tool, the command and every input's digest. When it
@@ -727,7 +727,7 @@ which pushes `Event::Need { slot, thread, reply }` on the control thread's queue
 a Unix socket. That stays: the parent takes the daemon's place at the socket's other end. On
 `Bound::Code` the resolver jumps through the word again, never to an address it was handed;
 `Bound::Refused` becomes the caller's panic. blaze-lazy's hook (`blaze_lazy_resolve` over
-blaze-inproc's shared-memory asks to the daemon) is the daemon's and goes. The count, mark and
+blaze-inproc's shared-memory asks to the daemon) was the daemon's and is deleted. The count, mark and
 hook stubs, the body word and the swap steps are blaze-launch's and blaze-launch-rt's (another
 lane); they keep the rule above: a stub's runtime call queues and never stores a word.
 
@@ -768,7 +768,7 @@ The run path's floors are the End state's. These are the live machines'.
 
 ## Reused, mirrored, deleted
 
-- Mirrored from `blaze_lazy::fetch::Fetcher`: single flight, waiters in ask order, priorities
+- Mirrored from `blaze_lazy::fetch::Fetcher` (blaze-lazy is deleted; in git): single flight, waiters in ask order, priorities
   (`Asked`, `Callee`, `History`), a worker kept for asks, a failure answered to every asker. Not
   kept: its daemon waiter (client, seq), and `Stop` on the first failed ask (rule 20 now).
 - Mirrored from `blaze_launch::launch::Launch`: the epoch protocol, its error names, the planted
@@ -777,9 +777,10 @@ The run path's floors are the End state's. These are the live machines'.
 - Reused as is: blaze-launch-rt (stubs, resolver, queue, `Handoff`, `drive`, `records`, `tls`,
   `unwind`, `symbols`), blaze-launch's area and placement, blaze-keyed's `CodeRecord` and
   `TestRun` kinds and read-addressing.
-- Deleted when the drivers land: blaze-lazy (hook, wire, stubs, fetcher, runner, session, plan),
-  blaze-inproc's code memory and host for runs, blaze-launch-host's daemon side, the
-  `BLAZE_LAUNCH` switch, blaze-stencil's count-driven tier ladder (`Heat` and `Tier` replace it).
+- Deleted already: blaze-lazy (hook, wire, stubs, fetcher, runner, session, plan),
+  blaze-launch-host's daemon side, blaze-stencil's count-driven tier ladder (`Heat` and `Tier`
+  replace it), the `BLAZE_LAUNCH` switch. Deleted when the drivers land: blaze-inproc's code
+  memory and host for runs.
 
 ## What a program is given (decided 2026-11-15, not built)
 

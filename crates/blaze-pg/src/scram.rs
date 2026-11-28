@@ -11,12 +11,11 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use blaze_base64::STANDARD;
 use blaze_sha256::{Sha256, digest};
 
 use crate::error::AuthError;
-use crate::proto::{DECIMAL, put_base64};
+use crate::proto::DECIMAL;
 
 /// The most PBKDF2 iterations a server may ask for. Postgres asks 4096 by default
 /// (`scram_iterations`); each is two SHA-256 compressions, so this bounds the work a server
@@ -191,7 +190,7 @@ pub fn server_first<'a>(
         return Err(AuthError::ServerFirst { what: "has a nonce that is not printable ASCII" });
     }
     let mut salt = [0u8; SALT_MOST];
-    let salt_len = match STANDARD.decode_slice(salt_b64, &mut salt) {
+    let salt_len = match STANDARD.decode_into(salt_b64, &mut salt) {
         Ok(len) if len > 0 => len,
         Ok(_) => return Err(AuthError::ServerFirst { what: "has an empty salt" }),
         Err(_) => {
@@ -247,7 +246,12 @@ pub fn client_final<A: Allocator>(
         *p ^= s;
     }
     out.extend_from_slice(b",p=");
-    put_base64(out, &proof);
+    // 32 bytes are 44 symbols, padded.
+    let mut proof_text = [0u8; 44];
+    match STANDARD.encode_into(&proof, &mut proof_text) {
+        Ok(n) => out.extend_from_slice(&proof_text[..n]),
+        Err(small) => unreachable!("44 symbols hold a 32-byte proof: {small}"),
+    }
     Ok(server_signature)
 }
 
@@ -267,7 +271,7 @@ pub fn server_final(message: &[u8], expected: &[u8; 32]) -> Result<(), AuthError
         return Err(AuthError::ServerFinal { what: "has an attribute after its verifier" });
     }
     let mut got = [0u8; DIGEST_BYTES];
-    match STANDARD.decode_slice(signature, &mut got) {
+    match STANDARD.decode_into(signature, &mut got) {
         Ok(DIGEST_BYTES) => {}
         _ => {
             return Err(AuthError::ServerFinal {

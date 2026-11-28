@@ -22,8 +22,8 @@
 //!   Readers that all live inside one scope can borrow `&Frozen` (or `&T`) instead and clone
 //!   nothing.
 
+use core::alloc::{Allocator, AllocatorClone};
 use core::{
-    alloc::{Allocator, AllocatorClone},
     fmt,
     marker::Freeze,
     ops::{Deref, DerefMut},

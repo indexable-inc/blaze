@@ -16,14 +16,11 @@
 //! table. A record is visible to its own worker from its put, and to every other reader from
 //! its commit's flip; never before.
 
-use std::{
-    alloc::{Allocator, Global},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
-    thread::ThreadId,
+use core::{
+    alloc::Allocator,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
+use std::{alloc::Global, sync::Arc, thread::ThreadId};
 
 use blaze_core::{Driver, Mapping, Native, SharedMap, lock::Lock};
 use blaze_own::Share;
@@ -261,7 +258,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         {
             return Err(PutError::Machine { key, namespace, at, needle });
         }
-        if let Some((mapped, entry)) = self.find(std::slice::from_ref(&namespace), &key.0) {
+        if let Some((mapped, entry)) = self.find(core::slice::from_ref(&namespace), &key.0) {
             let kept = mapped.payload(&entry);
             if entry.tag == tag && kept == value {
                 return Ok(Put::Same);
@@ -328,7 +325,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
             }
             let mut fresh = Vec::with_capacity_in(self.writes.len(), Global);
             fresh.extend(self.writes.iter().map(|it| Held::new(*it)));
-            let open = std::mem::replace(&mut state.open, fresh);
+            let open = core::mem::replace(&mut state.open, fresh);
             let flushing = Arc::new_in(open, Global);
             state.flushing = Some(Arc::clone(&flushing));
             taken.push((id, flushing));

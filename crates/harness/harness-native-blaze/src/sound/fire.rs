@@ -17,7 +17,7 @@
 //!
 //! The level follows an intensity curve; a flare and a gust make the catch.
 
-use std::f64::consts::{PI, TAU};
+use core::f64::consts::{PI, TAU};
 
 /// Control-rate interval, samples.
 const CR: usize = 32;

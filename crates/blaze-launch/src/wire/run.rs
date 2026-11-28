@@ -23,11 +23,9 @@
 //! Nothing here allocates on its own or does IO: a message is written onto the end of the
 //! caller's buffer and read in place, borrowing its lists and text from the frame.
 
-use alloc::vec::Vec;
-use core::alloc::Allocator;
-
 use super::cbor::{Reader, Writer};
 use super::{LONGEST_FRAME, List, Listed, RecordId, WireError, bytes, data, id, native, personality, thread_locals, tier, tier_name, variant};
+use crate::sink::Bytes;
 use crate::{Slot, Thread, Tier};
 
 /// The version of the run wire's bodies. A reader of another refuses the message by name
@@ -199,7 +197,7 @@ pub enum Down<'a> {
 }
 
 impl Listed<'_> for Declared {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         // The keys in the order of their encodings: by length, then by bytes.
         to.map(2);
         to.text("slot");
@@ -219,7 +217,7 @@ impl Listed<'_> for Declared {
 }
 
 impl Needed {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.map(1);
         match *self {
             Needed::Slot(slot) => {
@@ -245,7 +243,7 @@ impl Needed {
 }
 
 impl<'a> Failure<'a> {
-    fn write<A: Allocator>(&self, to: &mut Writer<'_, A>) {
+    fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         match *self {
             Failure::Unresolved => variant(to, "Unresolved", 0),
             Failure::Refused { findings } => {
@@ -303,7 +301,7 @@ impl<'a> Failure<'a> {
 impl Up {
     /// Writes the message as one frame onto the end of `out`. A message too long for a frame
     /// leaves `out` as it was.
-    pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+    pub fn encode<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
         run_frame(id, out, |to| match self {
             Up::Need { need, thread } => {
                 variant(to, "Need", 2);
@@ -341,7 +339,7 @@ impl Up {
 impl<'a> Down<'a> {
     /// Writes the message as one frame onto the end of `out`. A message too long for a frame
     /// leaves `out` as it was.
-    pub fn encode<A: Allocator>(&self, id: u64, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+    pub fn encode<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
         run_frame(id, out, |to| match *self {
             Down::Declare { pairs } => {
                 variant(to, "Declare", 1);
@@ -472,7 +470,7 @@ impl<'a> Down<'a> {
     }
 }
 
-fn publication_fields<A: Allocator>(to: &mut Writer<'_, A>, slot: Slot, tier: Tier, record: RecordId) {
+fn publication_fields<O: Bytes>(to: &mut Writer<'_, O>, slot: Slot, tier: Tier, record: RecordId) {
     to.text("slot");
     to.uint(u64::from(slot.0));
     to.text("tier");
@@ -483,10 +481,10 @@ fn publication_fields<A: Allocator>(to: &mut Writer<'_, A>, slot: Slot, tier: Ti
 
 /// One frame onto the end of `out`: the length, then `{id, run, body}` with `body` writing the
 /// body (the keys in the order of their encodings).
-fn run_frame<A: Allocator>(
+fn run_frame<O: Bytes>(
     id: u64,
-    out: &mut Vec<u8, A>,
-    body: impl FnOnce(&mut Writer<'_, A>),
+    out: &mut O,
+    body: impl FnOnce(&mut Writer<'_, O>),
 ) -> Result<(), WireError> {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);

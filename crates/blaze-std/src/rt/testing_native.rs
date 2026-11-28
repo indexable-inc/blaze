@@ -61,7 +61,7 @@ fn test_workers_exit_before_the_callback_panic_resumes() {
 /// host's name empty, the seed of `Io::rng` fixed at 0 (a test says its seed), no folder above
 /// `dir`, and [`Limits::USUAL`]. `dir` must exist; the driver's refusal is the error, naming it.
 pub fn native(dir: &RootPath) -> Result<Io, OpenError> {
-    Io::native_in(
+    Io::native_in_heap(
         blaze_core::testing::os(),
         NativeWorld {
             root: dir,
@@ -75,5 +75,7 @@ pub fn native(dir: &RootPath) -> Result<Io, OpenError> {
             above: 0,
             limits: Limits::USUAL,
         },
+        // A test's root heap (D102), the one `blaze_own::testing` hands a test.
+        crate::mem::Heap::of(blaze_own::testing::heap()),
     )
 }

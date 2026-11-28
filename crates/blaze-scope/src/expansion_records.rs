@@ -65,31 +65,6 @@ const COL_HEAD: usize = 8;
 const COL_MARK: usize = blaze_expand::origin_column::MARK;
 const COL_ROW: usize = blaze_expand::origin_column::ROW;
 
-fn push_varint(mut v: u32, out: &mut AVec<'_, u8>) {
-    while v >= 0x80 {
-        out.push(u8::try_from((v & 0x7F) | 0x80).unwrap_or(0x80));
-        v >>= 7;
-    }
-    out.push(u8::try_from(v).unwrap_or(0));
-}
-
-fn read_varint(bytes: &[u8], at: &mut usize) -> Option<u32> {
-    let mut val = 0u32;
-    let mut shift = 0u32;
-    loop {
-        let b = *bytes.get(*at)?;
-        *at += 1;
-        val |= u32::from(b & 0x7F).checked_shl(shift)?;
-        if b & 0x80 == 0 {
-            return Some(val);
-        }
-        shift += 7;
-        if shift >= 35 {
-            return None;
-        }
-    }
-}
-
 fn zigzag_enc(v: u32) -> u32 {
     let s = v.cast_signed();
     ((s << 1) ^ (s >> 31)).cast_unsigned()
@@ -136,14 +111,14 @@ fn try_encode_col_delta(column: &[u8], out: &mut AVec<'_, u8>) -> bool {
     for chunk in rows.chunks_exact(COL_ROW) {
         let start = u32_at(chunk, 0);
         let end = u32_at(chunk, 4);
-        push_varint(zigzag_enc(start.wrapping_sub(prev_end)), out);
+        blaze_leb128::write_u64_in(out, u64::from(zigzag_enc(start.wrapping_sub(prev_end))));
         prev_end = end;
     }
     // Stream 2: len = end - start (zigzag varint).
     for chunk in rows.chunks_exact(COL_ROW) {
         let start = u32_at(chunk, 0);
         let end = u32_at(chunk, 4);
-        push_varint(zigzag_enc(end.wrapping_sub(start)), out);
+        blaze_leb128::write_u64_in(out, u64::from(zigzag_enc(end.wrapping_sub(start))));
     }
     // Stream 3: tag (1 byte per token).
     for chunk in rows.chunks_exact(COL_ROW) {
@@ -153,14 +128,14 @@ fn try_encode_col_delta(column: &[u8], out: &mut AVec<'_, u8>) -> bool {
     let mut prev_val = 0u32;
     for chunk in rows.chunks_exact(COL_ROW) {
         let val = u32_at(chunk, 12);
-        push_varint(zigzag_enc(val.wrapping_sub(prev_val)), out);
+        blaze_leb128::write_u64_in(out, u64::from(zigzag_enc(val.wrapping_sub(prev_val))));
         prev_val = val;
     }
     // Stream 5: d_mark = mark - prev_mark (zigzag varint).
     let mut prev_mark = blaze_expand::origin_column::NO_MARK;
     for chunk in rows.chunks_exact(COL_ROW) {
         let mark = u32_at(chunk, 16);
-        push_varint(zigzag_enc(mark.wrapping_sub(prev_mark)), out);
+        blaze_leb128::write_u64_in(out, u64::from(zigzag_enc(mark.wrapping_sub(prev_mark))));
         prev_mark = mark;
     }
     true
@@ -190,7 +165,7 @@ fn decode_col_delta(src: &[u8], want_col_len: usize, dst: &mut [u8]) -> Result<(
     };
     // Stream 1: d_start (store raw delta temporarily in word 0, finish after reading len in stream 2).
     for chunk in rows_dst.chunks_exact_mut(COL_ROW) {
-        let d_start = zigzag_dec(read_varint(src, &mut at).ok_or_else(short)?);
+        let d_start = zigzag_dec(blaze_leb128::read_u32(src, &mut at).ok().ok_or_else(short)?);
         if let Some(slot) = chunk.get_mut(0..4) {
             slot.copy_from_slice(&d_start.to_le_bytes());
         }
@@ -199,7 +174,7 @@ fn decode_col_delta(src: &[u8], want_col_len: usize, dst: &mut [u8]) -> Result<(
     let mut prev_end = 0u32;
     for chunk in rows_dst.chunks_exact_mut(COL_ROW) {
         let d_start = u32_at(chunk, 0);
-        let len = zigzag_dec(read_varint(src, &mut at).ok_or_else(short)?);
+        let len = zigzag_dec(blaze_leb128::read_u32(src, &mut at).ok().ok_or_else(short)?);
         let start = prev_end.wrapping_add(d_start);
         let end = start.wrapping_add(len);
         if let Some(slot) = chunk.get_mut(0..4) {
@@ -221,7 +196,7 @@ fn decode_col_delta(src: &[u8], want_col_len: usize, dst: &mut [u8]) -> Result<(
     // Stream 4: d_value.
     let mut prev_val = 0u32;
     for chunk in rows_dst.chunks_exact_mut(COL_ROW) {
-        let dv = zigzag_dec(read_varint(src, &mut at).ok_or_else(short)?);
+        let dv = zigzag_dec(blaze_leb128::read_u32(src, &mut at).ok().ok_or_else(short)?);
         let val = prev_val.wrapping_add(dv);
         if let Some(slot) = chunk.get_mut(12..16) {
             slot.copy_from_slice(&val.to_le_bytes());
@@ -231,7 +206,7 @@ fn decode_col_delta(src: &[u8], want_col_len: usize, dst: &mut [u8]) -> Result<(
     // Stream 5: d_mark.
     let mut prev_mark = blaze_expand::origin_column::NO_MARK;
     for chunk in rows_dst.chunks_exact_mut(COL_ROW) {
-        let dm = zigzag_dec(read_varint(src, &mut at).ok_or_else(short)?);
+        let dm = zigzag_dec(blaze_leb128::read_u32(src, &mut at).ok().ok_or_else(short)?);
         let mark = prev_mark.wrapping_add(dm);
         if let Some(slot) = chunk.get_mut(16..20) {
             slot.copy_from_slice(&mark.to_le_bytes());
@@ -609,16 +584,29 @@ pub fn compress_chunk<A: core::alloc::Allocator + Copy>(
     Ok(out)
 }
 
+/// The call part and column call `call`'s directory row and record keep of its `origins`.
+pub(crate) fn stored_parts<'s>(call: ItemKey, origins: Result<&'s [u8], OriginsError>) -> Result<(&'s [u8], &'s [u8]), ExpansionRecordsError> {
+    match origins {
+        Ok(origins) => split(origins).map_err(|error| ExpansionRecordsError::Origins { call, error }),
+        // A text that keeps no origins by its kind (a call's statements read as items, a
+        // block's module text, a call the tables placed no text for): stored with none, and
+        // read back as "no column", as the in-memory reader answers it (blaze-ladder
+        // item_site.rs `marks_of_column`).
+        Err(OriginsError::Rewritten { .. } | OriginsError::Unplaced { .. }) => Ok((&[][..], &[][..])),
+        // Any other cause is a column that should exist and could not be made: stored empty it
+        // would read as a text that keeps none (no marks, every finding at its module), where
+        // the in-memory reader refuses it. Refused here by the call, never stored.
+        Err(error) => Err(ExpansionRecordsError::Origins { call, error }),
+    }
+}
+
 /// Collects and deduplicates `names`' expansions on canonical uncompressed content before
 /// compression so callers can compress [`Prepared::unique`] sequentially or in parallel.
 pub fn prepare<'n, 'a>(names: &'n CrateNames<'n>, alloc: Alloc<'a>) -> Result<Prepared<'n, 'a>, ExpansionRecordsError> {
     let mut calls: AVec<'a, Call<'n>> = AVec::new_in(alloc);
     for (call, expansion) in names.expansions.iter() {
         let Some(made) = expansion.made else { continue };
-        let (call_part, column) = match made.origins {
-            Ok(origins) => split(origins).map_err(|error| ExpansionRecordsError::Origins { call: *call, error })?,
-            Err(_) => (&[][..], &[][..]),
-        };
+        let (call_part, column) = stored_parts(*call, made.origins)?;
         calls.push(Call { call: *call, text: made.text, call_part, column, key: ContentId::default() });
     }
     fill_keys(&mut calls, alloc)?;
@@ -659,9 +647,11 @@ pub fn prepare<'n, 'a>(names: &'n CrateNames<'n>, alloc: Alloc<'a>) -> Result<Pr
 
 /// The directory and the records of `names`' expansions, in `alloc`: every call whose expansion
 /// made a text (the items record's expansion rows are the same set, in the same order). A text
-/// whose origins are `Err` (a call's statements read as items, a block's module text, a column
-/// that could not be made) keeps none: its row's call part and its record's column are empty,
-/// and its reader answers "no origins kept", typed, as before.
+/// that keeps no origins by its kind ([`OriginsError::Rewritten`], [`OriginsError::Unplaced`]:
+/// a call's statements read as items, a block's module text) keeps none: its row's call part
+/// and its record's column are empty, and its reader answers "no origins kept". Any other
+/// origins error (a column that could not be made) refuses the write
+/// ([`ExpansionRecordsError::Origins`], from [`prepare`]).
 pub fn write<'a>(names: &CrateNames<'_>, alloc: Alloc<'a>) -> Result<Split<'a>, ExpansionRecordsError> {
     let prepared = prepare(names, alloc)?;
     let n_rec = prepared.unique.len();

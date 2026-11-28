@@ -22,7 +22,7 @@
 //! and input indices index them); a plan that breaks this is a bug of the caller's and panics
 //! at the index.
 
-use blaze_code::a64::{adrp_to, lo12};
+use blaze_code::a64::{BR_X16, adrp_to, lo12};
 use blaze_own::{AVec, Alloc, Vec};
 
 use crate::Platform;
@@ -344,7 +344,6 @@ const TLV_DESCRIPTOR_LEN: u32 = 24;
 const X16_ADRP: u32 = 0x9000_0010; // adrp x16, 0
 const X16_LDR: u32 = 0xF940_0210; // ldr x16, [x16, #0]
 const X16_ADD: u32 = 0x9100_0210; // add x16, x16, #0
-const BR_X16: u32 = 0xD61F_0200; // br x16
 
 /// The page (ADRP) or low-12 (ADD, LDR/STR) field of a `kind` relocation at `place` reaching
 /// `to`, written into `insn`, or why it cannot hold it. A kind with no such field is never

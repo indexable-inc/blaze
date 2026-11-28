@@ -39,6 +39,7 @@
 //! the watermark, newest first, a binary search of its entries (32-byte key compares); a hit
 //! slices the blocks: no copy, no check, no allocation, no syscall.
 
+use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::{AppendVec, Kept, Tag as MemTag};
 use blaze_own::{Arc, Share};
@@ -131,7 +132,7 @@ impl Arena {
         let wanted_bytes = need.saturating_mul(16);
         let mut writer = self.blocks.writer();
         let start = self.blocks.len();
-        let start_usize = usize::try_from(start).unwrap_or(usize::MAX);
+        let start_usize = start.widen_to::<usize>();
         if start_usize.saturating_add(need) > ARENA_BLOCKS {
             return Err(LentError::ArenaReserve { what: "bytes past the blocks reserved", wanted: wanted_bytes });
         }
@@ -172,7 +173,7 @@ impl Arena {
         if fill > 0 {
             writer.try_append(carry).map_err(reserve("bytes past the blocks reserved", wanted_bytes))?;
         }
-        debug_assert_eq!(self.blocks.len().saturating_sub(start), u32::try_from(need).unwrap_or(u32::MAX));
+        debug_assert_eq!(self.blocks.len().saturating_sub(start), need.saturate::<u32>());
         Ok(start)
     }
 

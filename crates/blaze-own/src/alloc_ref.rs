@@ -49,7 +49,7 @@ use core::{
 
 use crate::{
     Arc, BTreeMap, BTreeSet, Box, Lists, Paths, Rc, Soa, SortedMap, SortedSet, String, Texts, ThinArc, ThinArcSlice,
-    ThinStr, ThinVec, Vec, VecDeque,
+    ThinStr, ThinVec, Vec, VecDeque, brand::Arena,
 };
 #[cfg(test)]
 use crate::plant::{self, Plant};
@@ -69,6 +69,131 @@ pub struct Table {
     pub grow: unsafe fn(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant,
     pub grow_zeroed: unsafe fn(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant,
     pub shrink: unsafe fn(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant,
+    /// Why the allocator is full, if it is ([`Describe::refusal`]): what a handle's owner reads
+    /// after a refused take, and what [`fail_in`](crate::error) prints.
+    pub refusal: unsafe fn(header: NonNull<Header>) -> Option<Full>,
+    /// Who the allocator is, if it says ([`Describe::who`]).
+    pub who: unsafe fn(header: NonNull<Header>) -> Option<Who>,
+    /// Grows the arena's newest block where it lies, if `ptr`'s block is it
+    /// ([`ExtendTop::extend_top`], whose contract the caller keeps).
+    pub extend_top: unsafe fn(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension,
+}
+
+/// What an arena answers a request to grow a block where it lies ([`ExtendTop::extend_top`]):
+/// `Ok(Some(block))` grown, `Ok(None)` not its newest block or no room after it (nothing
+/// changed: the caller takes a fresh block), `Err` the arena refused while it could have
+/// grown it (a span's pages the kernel would not commit): a refusal, never a cue to try again.
+pub type Extension = Result<Option<NonNull<[u8]>>, AllocError>;
+
+/// Growing the newest block of a bump arena where it lies, the one in-place resize an arena
+/// container asks for: what makes a lone growing `FrameVec` take about its final size of the
+/// arena, not twice it (each doubling would otherwise leave the old block behind).
+///
+/// A container may be grown through any arena of its lifetime (`Arena`'s points 1 and 2), so
+/// the block handed in may be another arena's: the answer is decided on addresses alone
+/// (`ptr.addr()`, never a read through `ptr`), and is `Some` only for the block that ends at
+/// this arena's cursor, inside the bytes it handed out. Every allocator has the trait; one that
+/// cannot answer (a general heap, an atomic shared bump, a wrapper that does not forward)
+/// answers `Ok(None)`, and the container takes a fresh block and copies.
+pub trait ExtendTop {
+    /// Grows the block at `ptr` from `old` to `new` where it lies, when it is this arena's
+    /// newest block and the bytes after it are free and in reach.
+    ///
+    /// On `Ok(Some(block))`: `block` starts at `ptr`'s address, is `new.size()` bytes, has this
+    /// arena's provenance over all of them (use it, not `ptr`, from here on: `ptr`'s own may
+    /// end at `old.size()`), its first `old.size()` bytes are the old block's, unchanged, and it
+    /// stays live as the old block would have. On `Ok(None)` and `Err` nothing changed.
+    ///
+    /// # Safety
+    ///
+    /// `[ptr, ptr + old.size())` is a live block the caller owns (no other reference into it is
+    /// live), handed out by a bump arena live for the caller's borrow (this one or any other);
+    /// `old.size() > 0`, `new.align() == old.align()` and `new.size() >= old.size()`.
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension;
+}
+
+impl<A: Allocator + ?Sized> ExtendTop for A {
+    #[inline]
+    default unsafe fn extend_top(&self, _ptr: NonNull<u8>, _old: Layout, _new: Layout) -> Extension {
+        Ok(None)
+    }
+}
+
+/// Who an allocator is: the name it was given (its tag's, or the one a child's `ChildOpts` gives
+/// in blaze-mem), where it was made, and the parent its bound is a share of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Who {
+    pub name: &'static str,
+    /// The constructor's caller.
+    pub at: &'static core::panic::Location<'static>,
+    /// `None` for a root: its bound is its own.
+    pub parent: Option<Parent>,
+}
+
+/// The allocator a child's bound was taken out of, and that allocator's bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parent {
+    pub name: &'static str,
+    pub bound: usize,
+}
+
+/// An allocator ran out of its bound: `used` of `bound` bytes were in use when `wanted` more
+/// were asked. For a child, its bound is the share its parent gave it, so this is the parent's
+/// budget for it running out (docs/v2/plan/design/bounds-have-parents.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Full {
+    pub who: Who,
+    pub bound: usize,
+    pub used: usize,
+    pub wanted: usize,
+}
+
+impl fmt::Display for Full {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Full { who, bound, used, wanted } = *self;
+        match who.parent {
+            None => write!(
+                f,
+                "`{}` (made at {}) is full: {used} of its {bound} bytes used, {wanted} more wanted",
+                who.name, who.at
+            ),
+            Some(parent) => write!(
+                f,
+                "`{}` (made at {}, a share of `{}`'s {} bytes) is full: {used} of its {bound} bytes used, \
+                 {wanted} more wanted: the parent's budget for it ran out",
+                who.name, who.at, parent.name, parent.bound
+            ),
+        }
+    }
+}
+
+/// What an allocator says of its last refusal: the one way an owner reads a [`Full`] of any
+/// allocator (blaze-mem's `Root`, `Frame`, `SharedBump`, and the handles over them). Every
+/// [`Allocator`] has it: one that keeps no account answers `None`.
+pub trait Describe {
+    /// Why its last take was refused for want of room, if one was; `None` when it was not, or
+    /// when the allocator keeps no account.
+    fn refusal(&self) -> Option<Full>;
+
+    /// Who it is (its name, where it was made, its parent), if it keeps that; `None` for an
+    /// allocator that does not (a test's, `Global`). What a message about it names.
+    fn who(&self) -> Option<Who> {
+        None
+    }
+}
+
+impl<A: Allocator + ?Sized> Describe for A {
+    #[inline]
+    default fn refusal(&self) -> Option<Full> {
+        None
+    }
+
+    // Written out as `default`, as `refusal` is: the handles below (and, once they say who they
+    // are, blaze-mem's `Frame`, `Root` and `SharedBump`) specialize it.
+    #[inline]
+    default fn who(&self) -> Option<Who> {
+        None
+    }
 }
 
 /// The first field of an allocator that hands out [`Alloc`] handles: its table.
@@ -108,9 +233,17 @@ pub unsafe trait Headed: Allocator {}
 ///
 /// # Safety
 ///
-/// Allocations handed out by `Self` stay live for as long as `Self` can be named (`Self: 'a`),
-/// and forgetting a container handle backed by `Self` does not leak memory beyond the arena's own
-/// lifetime (the arena reclaims its storage in bulk on drop/reset).
+/// What a shared borrow `&'b Self` allocates stays live, at its address, for all of `'b`:
+/// nothing reachable through `&Self` frees, rewinds or reuses a block that was handed out but
+/// the [`Allocator`] calls its owner makes on that one block (`deallocate`, `grow`, `shrink`,
+/// which an arena container never makes, and [`ExtendTop::extend_top`], which takes only free
+/// bytes past the newest block); a reset takes `&mut Self`, or runs a scope whose
+/// borrow cannot escape it. Forgetting a
+/// container backed by `Self` leaks nothing past the arena's own life (it reclaims in bulk on
+/// drop or reset). For a borrowing type (`&A`, `ArenaLocal<'x>`) the borrow it holds is the one
+/// meant. This is what makes [`crate::Arena`]'s brand the borrow's lifetime (its point 2).
+/// An erased [`Alloc`] does not say whether it is one: code that needs an arena takes an
+/// [`Arena`] (made from the `T: BumpAlloc` by [`Bump::of`] / [`Arena::of_frame`]).
 pub unsafe trait BumpAlloc: Allocator {}
 
 // SAFETY: delegating through a shared reference preserves the arena's bulk-reclamation contract.
@@ -129,6 +262,9 @@ impl<T: Headed> Entries for T {
         grow: grow::<T>,
         grow_zeroed: grow_zeroed::<T>,
         shrink: shrink::<T>,
+        refusal: refusal::<T>,
+        who: who::<T>,
+        extend_top: extend_top::<T>,
     };
 }
 
@@ -184,6 +320,21 @@ unsafe fn shrink<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layo
     unsafe { this::<T>(header).shrink(ptr, old, new) }
 }
 
+unsafe fn refusal<T: Headed>(header: NonNull<Header>) -> Option<Full> {
+    // SAFETY: the entries' contract, passed on.
+    Describe::refusal(unsafe { this::<T>(header) })
+}
+
+unsafe fn who<T: Headed>(header: NonNull<Header>) -> Option<Who> {
+    // SAFETY: the entries' contract, passed on.
+    Describe::who(unsafe { this::<T>(header) })
+}
+
+unsafe fn extend_top<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+    // SAFETY: the entries' contract, passed on; `extend_top`'s own is the caller's.
+    unsafe { ExtendTop::extend_top(this::<T>(header), ptr, old, new) }
+}
+
 /// The allocator as a value: one word, `Copy`, borrowing the allocator it stands for for `'a`
 /// (see the module).
 #[derive(Clone, Copy)]
@@ -231,9 +382,18 @@ impl<'a> Alloc<'a> {
     }
 }
 
+// The one bridge to Rust's heap (the `std` feature), kept for callers not yet handed an
+// allocator: `Heap` (the process's heap as a capability, D102: stays, `Heap::process()` is the
+// program's entry) and `Alloc::global()`, `SharedAlloc::global()`, `Vec::into_global`,
+// `Erased<Global>::adopt` (D170: they go; about 2,000 calls in 430 files, most of them tests,
+// counted by tools/ratchets/alloc-global.txt). Nothing else of this crate names `std`'s heap.
 #[cfg(any(test, feature = "std"))]
+#[allow(blaze::std_use, reason = "the `std` feature's bridge to Rust's heap alone (above)")]
 mod global {
-    use std::alloc::Global;
+    // The bridge's own `std` (the root names it for tests alone).
+    extern crate std;
+
+    use self::std::alloc::Global;
 
     use super::{Alloc, Erased, SharedAlloc};
     use crate::Vec;
@@ -392,6 +552,33 @@ unsafe impl Allocator for Alloc<'_> {
     }
 }
 
+// Sound under `min_specialization`: a concrete type, its one lifetime standing once (spec.rs's
+// notes). The handle's allocator answers through its table.
+impl Describe for Alloc<'_> {
+    #[inline]
+    fn refusal(&self) -> Option<Full> {
+        // SAFETY: the handle's invariants are the entry's contract.
+        unsafe { (self.table().refusal)(self.header) }
+    }
+
+    #[inline]
+    fn who(&self) -> Option<Who> {
+        // SAFETY: the handle's invariants are the entry's contract.
+        unsafe { (self.table().who)(self.header) }
+    }
+}
+
+// Sound under `min_specialization`, as `Describe`'s. The handle's allocator answers through its
+// table.
+impl ExtendTop for Alloc<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the handle's invariants are the entry's contract; `extend_top`'s own is the
+        // caller's.
+        unsafe { (self.table().extend_top)(self.header, ptr, old, new) }
+    }
+}
+
 // SAFETY: a copy is the same address, so the same allocator (invariant 3); copying or dropping
 // a handle touches nothing of it.
 unsafe impl AllocatorClone for Alloc<'_> {}
@@ -427,6 +614,28 @@ impl<'a> SharedAlloc<'a> {
     #[inline]
     pub fn local(self) -> Alloc<'a> {
         self.alloc
+    }
+}
+
+// Sound under `min_specialization`, as `Alloc`'s.
+impl Describe for SharedAlloc<'_> {
+    #[inline]
+    fn refusal(&self) -> Option<Full> {
+        self.alloc.refusal()
+    }
+
+    #[inline]
+    fn who(&self) -> Option<Who> {
+        self.alloc.who()
+    }
+}
+
+// Sound under `min_specialization`, as `Alloc`'s.
+impl ExtendTop for SharedAlloc<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { self.alloc.extend_top(ptr, old, new) }
     }
 }
 
@@ -496,6 +705,28 @@ pub struct Bump<'a> {
     alloc: Alloc<'a>,
 }
 
+// Sound under `min_specialization`, as `Alloc`'s.
+impl Describe for Bump<'_> {
+    #[inline]
+    fn refusal(&self) -> Option<Full> {
+        self.alloc.refusal()
+    }
+
+    #[inline]
+    fn who(&self) -> Option<Who> {
+        self.alloc.who()
+    }
+}
+
+// Sound under `min_specialization`, as `Alloc`'s: the arena's table answers.
+impl ExtendTop for Bump<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { self.alloc.extend_top(ptr, old, new) }
+    }
+}
+
 impl<'a> Bump<'a> {
     /// The handle of a [`BumpAlloc`] that carries its own header.
     #[inline]
@@ -509,22 +740,38 @@ impl<'a> Bump<'a> {
         self.alloc
     }
 
-    /// Moves `value` into this bump arena, returning a `&'a mut T` reclaimed when the arena drops.
+    /// Moves `value` into this bump arena, returning a `&'a mut T` reclaimed when the arena drops:
+    /// [`Arena::put`], the one home, under the old name for its callers.
     #[inline]
+    #[track_caller]
     pub fn alloc_val<T>(self, value: T) -> &'a mut T {
-        crate::Box::into_bump_ref(crate::Box::new_in(value, self))
+        // Any `T`, as before the arena family: a value that needs drop is placed and its
+        // destructor never runs. So this is the placing path itself, not `Arena::put`, which
+        // refuses such a `T` at compile time (its callers move to `put` or a `FrameBox` one
+        // by one: the switches row for `alloc_val`).
+        let arena = Arena::of(self);
+        match arena.try_place(value) {
+            Ok(placed) => placed,
+            Err(refused) => arena.fail(refused.why),
+        }
     }
 
-    /// Copies `values` into this bump arena, returning a slice reclaimed when the arena drops.
+    /// Copies `values` into this bump arena, returning a slice reclaimed when the arena drops:
+    /// [`Arena::put_slice`].
     #[inline]
+    #[track_caller]
     pub fn alloc_slice_copy<T: Copy>(self, values: &[T]) -> &'a mut [T] {
-        crate::Vec::from_slice_in(values, self).into_bump_slice()
+        Arena::of(self).put_slice(values)
     }
 
-    /// Copies `text` into this bump arena, returning a `&'a mut str` reclaimed when the arena drops.
+    /// Copies `text` into this bump arena, returning a `&'a mut str` reclaimed when the arena
+    /// drops: [`Arena::put_slice`] of its bytes.
     #[inline]
+    #[track_caller]
     pub fn alloc_str(self, text: &str) -> &'a mut str {
-        crate::String::from_str_in(text, self).into_bump_str()
+        let bytes = Arena::of(self).put_slice(text.as_bytes());
+        // SAFETY: the bytes are a copy of `text`'s, which are UTF-8.
+        unsafe { core::str::from_utf8_unchecked_mut(bytes) }
     }
 }
 
@@ -662,6 +909,16 @@ impl<A: Allocator> Erased<A> {
         Bump::of(self)
     }
 
+    /// The [`Arena`] of a bump allocator, borrowing `self`: `Arena::of_frame(self)`, the form
+    /// a test or a caller with a header-less frame (`Erased::new(&frame)`) writes.
+    #[inline]
+    pub fn arena(&self) -> Arena<'_>
+    where
+        A: BumpAlloc,
+    {
+        Arena::of(Bump::of(self))
+    }
+
     pub fn inner(&self) -> &A {
         &self.inner
     }
@@ -711,6 +968,30 @@ unsafe impl<A: Allocator> Allocator for Erased<A> {
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.inner.shrink(ptr, old, new) }
+    }
+}
+
+// Sound under `min_specialization`: the one bound, `A: Allocator`, is implied by `Erased<A>`
+// being well-formed (its definition's bound). The wrapper says what its allocator says.
+impl<A: Allocator> Describe for Erased<A> {
+    #[inline]
+    fn refusal(&self) -> Option<Full> {
+        Describe::refusal(&self.inner)
+    }
+
+    #[inline]
+    fn who(&self) -> Option<Who> {
+        Describe::who(&self.inner)
+    }
+}
+
+// Sound under `min_specialization`, as `Describe`'s above: the wrapper answers what its
+// allocator answers (the blanket `Ok(None)` unless that allocator's type specializes it).
+impl<A: Allocator> ExtendTop for Erased<A> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { ExtendTop::extend_top(&self.inner, ptr, old, new) }
     }
 }
 

@@ -491,9 +491,7 @@ fn write_float(x: f64, out: &mut String<Alloc<'_>>) {
 
 fn write_bytes(bytes: &[u8], out: &mut String<Alloc<'_>>) {
     out.push_str("0x[");
-    for &b in bytes {
-        blaze_own::format_into!(out, "{b:02x}");
-    }
+    blaze_hex::encode_append(bytes, out);
     out.push(']');
 }
 

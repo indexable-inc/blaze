@@ -17,5 +17,9 @@ doctest = false
 # runs xcrun and reads the settings file; this crate decides from what they read.
 [dependencies]
 
+[dev-dependencies]
+# `FixedString`: the tests read what a refusal prints in a buffer on the stack.
+blaze-own.workspace = true
+
 [lints]
 workspace = true

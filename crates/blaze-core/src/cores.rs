@@ -16,7 +16,7 @@
 //! libtest threads) it is given a share of the budget ([`Cores::split`]), so the product stays
 //! near the budget rather than its square.
 
-use std::{fmt, num::NonZero};
+use core::{fmt, num::NonZero};
 
 /// The variable that sets the budget and the priority.
 pub const VAR: &str = "BLAZE_CORES";
@@ -163,7 +163,7 @@ impl fmt::Display for CoresError {
     }
 }
 
-impl std::error::Error for CoresError {}
+impl core::error::Error for CoresError {}
 
 /// The budget `value` (`BLAZE_CORES`'s, `None` unset) gives on a machine of `machine` cores.
 ///
@@ -225,7 +225,7 @@ impl fmt::Display for PriorityError {
     }
 }
 
-impl std::error::Error for PriorityError {}
+impl core::error::Error for PriorityError {}
 
 /// The nice value a lowered process runs at.
 pub const NICE: i32 = 10;
@@ -266,21 +266,23 @@ pub fn lower(cores: &Cores) -> Result<(), PriorityError> {
 
 #[cfg(unix)]
 fn nice_at_least(nice: i32) -> Result<(), PriorityError> {
+    use blaze_sys::posix::proc;
+    // A refused read is taken as below `nice` (as libc's -1 was), so the set below decides,
+    // and its own error is the one reported.
+    #[cfg(target_os = "linux")]
+    let now = proc::getpriority(proc::PriorityOf::Process, 0).unwrap_or(-1);
     // getpriority returns -1 both for nice -1 and on error; either way the value is below
     // `nice`, so the set below decides, and its own error is the one reported.
     // SAFETY: one system call on the calling process, no memory passed.
-    let now = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    #[cfg(target_os = "macos")]
+    let now = unsafe { proc::getpriority(proc::PRIO_PROCESS, 0) };
     if now >= nice {
         return Ok(());
     }
-    // SAFETY: one system call on the calling process, no memory passed.
-    match unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } {
-        0 => Ok(()),
-        _ => Err(PriorityError {
-            call: "setpriority(PRIO_PROCESS, 0, 10)",
-            why: std::io::Error::last_os_error(),
-        }),
-    }
+    proc::set_nice(nice).map_err(|errno| PriorityError {
+        call: "setpriority(PRIO_PROCESS, 0, 10)",
+        why: std::io::Error::from_raw_os_error(i32::from(errno.raw())),
+    })
 }
 
 #[cfg(not(unix))]

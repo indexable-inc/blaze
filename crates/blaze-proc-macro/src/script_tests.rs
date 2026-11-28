@@ -15,8 +15,6 @@ use blaze_build_script::{
     Env,
     key::{CMode, RunLimits},
 };
-use blaze_own::Alloc;
-
 use crate::{
     script::{LoadedScript, ScriptError, ScriptLimit, ScriptRuntime, ScriptWhy},
     script_sandbox::{GitView, Read, Refusal, Script, SpawnRefusal, Tree, answer_now},
@@ -38,28 +36,14 @@ fn folder(name: &str) -> PathBuf {
     dir
 }
 
-fn uleb(mut value: u64, out: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
+fn uleb(value: u64, out: &mut Vec<u8>) {
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
-fn sleb(mut value: i64, out: &mut Vec<u8>) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
-        out.push(if done { byte } else { byte | 0x80 });
-        if done {
-            return;
-        }
-    }
+fn sleb(value: i64, out: &mut Vec<u8>) {
+    let (bytes, len) = blaze_leb128::encode_i64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 fn i32c(value: i64) -> Vec<u8> {
@@ -252,7 +236,7 @@ fn env_of(x: &str) -> Vec<(String, String)> {
 }
 
 fn as_env(vars: &[(String, String)]) -> Env<'static> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut out = blaze_own::Vec::new_in(alloc);
     for (name, value) in vars {
         out.push((blaze_own::String::from_str_in(name, alloc), blaze_own::String::from_str_in(value, alloc)));
@@ -309,7 +293,7 @@ fn stopped(name: &str, body: &[u8]) -> ScriptError {
     let runtime = runtime_at(&folder("store")).expect("the runtime");
     let loaded = load(&runtime, name, body);
     let vars = env_of("0");
-    match runtime.run(&loaded, script(name, tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global()) {
+    match runtime.run(&loaded, script(name, tree(0, 0), vars.clone()), &as_env(&vars), blaze_own::testing::heap().alloc()) {
         Ok(_) => panic!("{name} ran to its end"),
         Err(error) => {
             assert_eq!(error.package, format!("{name} 0.0.0"), "the error names the package: {error}");
@@ -327,11 +311,11 @@ fn a_well_behaved_script_runs_and_two_runs_are_equal() {
     body.extend(print_cfg());
     let loaded = load(&runtime, "good", &body);
     let vars = env_of("0");
-    let first = runtime.run(&loaded, script("good", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global()).unwrap_or_else(|e| panic!("{e}"));
+    let first = runtime.run(&loaded, script("good", tree(0, 0), vars.clone()), &as_env(&vars), blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(first.outputs.cfgs.len(), 1);
     assert_eq!(first.reads.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), ["file:a.txt"]);
-    let second = runtime.run(&loaded, script("good", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global()).unwrap_or_else(|e| panic!("{e}"));
-    let (mut a, mut b) = (blaze_own::Vec::new_in(Alloc::global()), blaze_own::Vec::new_in(Alloc::global()));
+    let second = runtime.run(&loaded, script("good", tree(0, 0), vars.clone()), &as_env(&vars), blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let (mut a, mut b) = (blaze_own::Vec::new_in(blaze_own::testing::heap().alloc()), blaze_own::Vec::new_in(blaze_own::testing::heap().alloc()));
     first.outputs.encode(&mut a);
     second.outputs.encode(&mut b);
     assert_eq!(&a[..], &b[..], "two runs of one script gave other outputs");
@@ -416,7 +400,7 @@ fn checkout(name: &str, files: &[(&str, &str)]) -> (PathBuf, Tree) {
 /// `git <args>` asked in `folder` of `tree`: the answer's code and output, and the reads.
 fn ask(tree: &Tree, folder: &str, args: &[&str]) -> (Result<(i32, String), git::Refused>, Vec<Read>) {
     let mut reads = Vec::new();
-    let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, Alloc::global()), Alloc::global());
+    let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc());
     (answered.map(|answer| (answer.code, answer.stdout.as_str().to_owned())), reads)
 }
 
@@ -433,18 +417,18 @@ fn git_view_never_passes_through_a_linked_folder() {
     std::os::unix::fs::symlink(&outside, root.join("link")).expect("a link");
     std::os::unix::fs::symlink(outside.join("secret"), root.join("inner/last")).expect("a link");
     let mut reads = Vec::new();
-    let mut view = GitView::new(&tree, &mut reads, Alloc::global());
+    let mut view = GitView::new(&tree, &mut reads, blaze_own::testing::heap().alloc());
     assert_eq!(view.stat("inner/f").map(|stat| (stat.kind, stat.size)), Some((git::FileKind::File, 6)));
     assert_eq!(view.stat("link").map(|stat| stat.kind), Some(git::FileKind::Symlink));
     assert_eq!(view.stat("inner/last").map(|stat| stat.kind), Some(git::FileKind::Symlink));
     assert!(view.stat("link/secret").is_none());
     assert!(view.stat("inner/../link/secret").is_none());
-    let mut names = blaze_own::Vec::new_in(Alloc::global());
-    view.list("link", Alloc::global(), &mut names);
+    let mut names = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    view.list("link", blaze_own::testing::heap().alloc(), &mut names);
     assert!(names.is_empty());
-    view.list("inner", Alloc::global(), &mut names);
+    view.list("inner", blaze_own::testing::heap().alloc(), &mut names);
     assert_eq!(names.iter().map(|name| name.as_str()).collect::<Vec<_>>(), ["f", "last"]);
-    let mut bytes = blaze_own::Vec::new_in(Alloc::global());
+    let mut bytes = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
     assert!(!view.read_range("link/secret", 0, 7, &mut bytes));
     assert!(!view.read_range("inner/last", 0, 7, &mut bytes));
     assert!(view.read_range("inner/f", 0, 6, &mut bytes));
@@ -534,7 +518,7 @@ fn git_follows_a_linked_worktree_to_its_common_folder() {
 fn no_repository_is_gits_own_answer() {
     let full = |tree: &Tree, folder: &str, args: &[&str]| {
         let mut reads = Vec::new();
-        let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, Alloc::global()), Alloc::global());
+        let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc());
         let answer = answered.unwrap_or_else(|why| panic!("git {args:?} in {folder:?}: {why}"));
         (answer.code, answer.stdout.as_str().to_owned(), answer.stderr, reads)
     };
@@ -570,8 +554,8 @@ fn no_repository_is_gits_own_answer() {
     assert!(terminated(&["show", "-s", "--format=%ct", "HEAD"]));
     assert!(terminated(&["log", "-1", "--format=%H"]));
     assert!(!terminated(&["log", "-1", "--pretty=format:%H"]));
-    assert_eq!(git::relative_to("a/b", "a/c/.git", Alloc::global()).as_str(), "../c/.git");
-    assert_eq!(git::relative_to(".git", ".git", Alloc::global()).as_str(), ".");
+    assert_eq!(git::relative_to("a/b", "a/c/.git", blaze_own::testing::heap().alloc()).as_str(), "../c/.git");
+    assert_eq!(git::relative_to(".git", ".git", blaze_own::testing::heap().alloc()).as_str(), ".");
 }
 
 #[test]
@@ -591,7 +575,7 @@ fn git_refuses_by_name_what_it_cannot_answer_exactly() {
     // No `.git` served: git's own failure, an answer (no_repository_is_gits_own_answer).
     assert_eq!(ask(&tree(0, 0), "", &["rev-parse", "HEAD"]).0, Ok((128, String::new())));
     assert_eq!(ask(&tree(0, 0), "", &["status", "--porcelain"]).0, Ok((128, String::new())));
-    let words = |command: &str| git::shell_git(command, Alloc::global()).map(|words| words.iter().map(|w| w.as_str().to_owned()).collect::<Vec<_>>());
+    let words = |command: &str| git::shell_git(command, blaze_own::testing::heap().alloc()).map(|words| words.iter().map(|w| w.as_str().to_owned()).collect::<Vec<_>>());
     assert_eq!(words("git rev-parse --abbrev-ref --symbolic-full-name HEAD").expect("plain"), ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "HEAD"]);
     // smolgen's quoted forms, read as `sh` reads them.
     assert_eq!(words("git log -1 --pretty=format:'%cI'").expect("quoted"), ["log", "-1", "--pretty=format:%cI"]);

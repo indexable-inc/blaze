@@ -31,13 +31,13 @@ fn main() {
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{out}: {e}"));
     std::fs::write(&path, dict.bytes()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let (mut plain, mut with) = (Encoder::new::<Global>(3, None).unwrap(), Encoder::new(3, Some(&dict)).unwrap());
-    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let (mut a, mut b) = (blaze_own::Vec::new_in(Global), blaze_own::Vec::new_in(Global));
     let mut back = Decoder::new().unwrap();
     for s in &samples {
         plain.squeeze(s, &mut a).unwrap();
         let from = b.len();
         with.squeeze(s, &mut b).unwrap();
-        let mut out = Vec::new();
+        let mut out = blaze_own::Vec::new_in(Global);
         back.unsqueeze(&b[from..], |id| (id == dict.id()).then_some(&dict), s.len(), &mut out).unwrap();
         assert_eq!(&out[..], *s);
     }

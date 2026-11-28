@@ -4,4 +4,4 @@
 # checkout (docs/usage.md), so `blaze run` finds the binary.
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
-exec blaze run -q --release --manifest-path "$root/Cargo.toml" -p harness --bin harness -- "$@"
+exec blaze run -q --release --manifest-path "$root/../../Cargo.toml" -p harness --bin harness -- "$@"

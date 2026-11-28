@@ -25,7 +25,7 @@ impl Symbol {
             buf[at..at + part.len()].copy_from_slice(part.as_bytes());
             at += part.len();
         }
-        Symbol::intern(std::str::from_utf8(buf).expect("`str`s joined are one"))
+        Symbol::intern(core::str::from_utf8(buf).expect("`str`s joined are one"))
     }
 }
 
@@ -39,7 +39,7 @@ mod tests {
         for part in parts {
             text.extend_from_slice(part.as_bytes());
         }
-        Symbol::intern(std::str::from_utf8(&text).expect("two names joined"))
+        Symbol::intern(core::str::from_utf8(&text).expect("two names joined"))
     }
 
     #[test]

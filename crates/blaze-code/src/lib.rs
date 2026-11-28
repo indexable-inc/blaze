@@ -2,7 +2,7 @@
 //!
 //! | module | what |
 //! |---|---|
-//! | [`a64`] | the AArch64 instructions a layout completes at a site (`adrp`, `ldr`, `add`, `bl`), in one home for the segment and blaze-export |
+//! | [`a64`] | the AArch64 words, in one home: those a layout completes at a site (`adrp`, `ldr`, `add`, `bl`) and those every stub, thunk, terminator scan and fault reader writes or recognises (`ret`, `br`, `brk`, `b`, `cbz`, `adr`, `ldr` literal, `movz`/`movk`/`movn`, frame pairs) |
 //! | [`record`] | one function instance's code record: position-independent code, a relro part, its targets by (space, symbol), its sites and words, its frame word and landing pads; sealed into one canonical form, encoded, read in place |
 //! | [`unwind`] | the record's unwind rows: what the frame word and the landing pads mean, read in place and checked |
 //! | [`eh`] | the bytes a platform's unwinder reads for one placed record: a CIE, its FDE and the LSDA, as the pinned library's personality routine parses them |
@@ -19,6 +19,10 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+// Shipped code names no `std` or `alloc` path. Not yet on the blaze edition only because the
+// tests print with Rust std's `println!` (tests.rs, datum_tests.rs, place_tests.rs,
+// eh_tests.rs) and build text with `format!` (record_align_tests.rs).
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 pub mod a64;

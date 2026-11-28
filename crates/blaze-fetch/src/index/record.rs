@@ -92,7 +92,7 @@ pub enum Validator<'r> {
     LastModified(&'r str),
 }
 
-/// What cargo does with a version (blaze-resolve's `IndexSummary` variants, by name).
+/// What cargo does with a version (cargo's `IndexSummary` variants, by name).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
     Candidate,

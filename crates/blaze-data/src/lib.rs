@@ -56,6 +56,7 @@
 // First, and textually scoped, so the crate's own modules call its macros by name.
 #[macro_use]
 mod macros;
+mod frame_types;
 mod lossy;
 mod map;
 mod path;
@@ -72,6 +73,8 @@ mod walk;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+mod frame_types_tests;
 #[cfg(test)]
 mod lossy_tests;
 #[cfg(test)]

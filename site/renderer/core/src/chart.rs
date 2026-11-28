@@ -576,7 +576,7 @@ fn stretches(n: usize, ok: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
         if ok(i) {
             cur.push(i);
         } else if !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+            out.push(core::mem::take(&mut cur));
         }
     }
     if !cur.is_empty() {

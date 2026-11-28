@@ -106,8 +106,8 @@ pub enum UnitScriptError {
     NativeOnSide { package: String, target: String },
 }
 
-impl std::fmt::Display for UnitScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for UnitScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             UnitScriptError::NotAScript { unit } => write!(f, "unit {} is not a build script", unit.index()),
             UnitScriptError::ServesNothing { package } => write!(f, "the build script of {package} is no unit's build script"),
@@ -136,7 +136,7 @@ impl std::fmt::Display for UnitScriptError {
     }
 }
 
-impl std::error::Error for UnitScriptError {}
+impl core::error::Error for UnitScriptError {}
 
 /// The module record (`<store>/build-script/modules/<key>`) of `name version` compiled with
 /// exactly `features`: the one whose identity names all three (and no `files` line, for a
@@ -608,7 +608,7 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
             hasher.update_file(norm.as_str(), bytes.as_slice());
         }
     }
-    Ok(crate::module::hex(&hasher.finish()))
+    Ok(blaze_hex::Hex(&hasher.finish()).to_string())
 }
 
 /// Why the module store could not answer a lookup: each names the path (rule 19), and none is
@@ -624,8 +624,8 @@ pub enum ModuleLookupError {
     Ambiguous { first: PathBuf, second: PathBuf },
 }
 
-impl std::fmt::Display for ModuleLookupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ModuleLookupError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ModuleLookupError::List { folder, error } => write!(f, "{}: the module store could not be listed: {error}", folder.display()),
             ModuleLookupError::Identity { path, error } => write!(f, "{}: a module record's identity could not be read: {error}", path.display()),
@@ -639,7 +639,7 @@ impl std::fmt::Display for ModuleLookupError {
     }
 }
 
-impl std::error::Error for ModuleLookupError {}
+impl core::error::Error for ModuleLookupError {}
 
 /// Each record of the store as (its folder, its identity's text), sorted by folder; none when
 /// the store has no `modules` folder.
@@ -1229,7 +1229,6 @@ pub fn outputs_by_served<'a>(
 #[cfg(test)]
 mod tests {
     use blaze_build_script::{Given, Outputs, env::PackageFacts, instr::OutputLimits};
-    use blaze_own::Alloc;
     use blaze_unit_graph::UnitId;
 
     use super::{dep_metadata, order_after};
@@ -1240,7 +1239,7 @@ mod tests {
     /// (so its key). The control: without the dependency's metadata neither variable is there.
     #[test]
     fn a_links_dependencys_metadata_reaches_its_dependents_script() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let printed = b"cargo:include=/workspace/include\ncargo::metadata=conf=fips\ncargo:rustc-cfg=x\n";
         let sys = Outputs::read(printed, "/target/debug/build/sys-0123456789abcdef/out", OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
         let deps: Vec<_> = dep_metadata("aws-lc", &sys).collect();

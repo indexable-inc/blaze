@@ -1,4 +1,4 @@
-use std::{format, string::String, vec, vec::Vec};
+use std::{string::{String, ToString}, vec, vec::Vec};
 
 use blaze_ids::rng::SplitMix64;
 use blaze_sim::Config;
@@ -110,10 +110,6 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|it| format!("{it:02x}")).collect()
-}
-
 #[test]
 fn known_digests() {
     let cases: [(&[u8], &str); 4] = [
@@ -129,12 +125,12 @@ fn known_digests() {
         ),
     ];
     for (input, want) in cases {
-        assert_eq!(hex(&digest(input)), want, "{}", String::from_utf8_lossy(input));
-        assert_eq!(hex(&reference(input)), want, "reference: {}", String::from_utf8_lossy(input));
+        assert_eq!(blaze_hex::Hex(&digest(input)).to_string(), want, "{}", String::from_utf8_lossy(input));
+        assert_eq!(blaze_hex::Hex(&reference(input)).to_string(), want, "reference: {}", String::from_utf8_lossy(input));
     }
     let million = vec![b'a'; 1_000_000];
     assert_eq!(
-        hex(&digest(&million)),
+        blaze_hex::Hex(&digest(&million)).to_string(),
         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
     );
 }
@@ -200,7 +196,7 @@ fn parts_hash_as_the_whole() {
     let mut hasher = Sha256::default();
     hasher.update(b"ab").update(b"c");
     assert_eq!(
-        hex(&hasher.finish()),
+        blaze_hex::Hex(&hasher.finish()).to_string(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }
@@ -260,13 +256,13 @@ fn hmac_rfc4231_vectors() {
         ),
     ];
     for (key, message, want) in cases {
-        assert_eq!(hex(&hmac(key, message)), want, "key of {} bytes", key.len());
+        assert_eq!(blaze_hex::Hex(&hmac(key, message)).to_string(), want, "key of {} bytes", key.len());
         // In parts, the same tag; and `finish` leaves the value able to take more.
         let mut mac = HmacSha256::new(key);
         let half = message.len() / 2;
         mac.update(&message[..half]);
         let _ = mac.finish();
         mac.update(&message[half..]);
-        assert_eq!(hex(&mac.finish()), want);
+        assert_eq!(blaze_hex::Hex(&mac.finish()).to_string(), want);
     }
 }

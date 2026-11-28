@@ -443,7 +443,7 @@ impl World {
 
     /// The clock on by `us`, and what completed by then told to the core.
     fn step(&mut self, us: u16) {
-        self.sim.advance(std::time::Duration::from_micros(u64::from(us)));
+        self.sim.advance(core::time::Duration::from_micros(u64::from(us)));
         self.sim.poll(&mut self.out, Deadline::PASSED);
         for completion in self.out.drain(..) {
             self.pages.complete(completion, &mut self.memory, &mut self.effects);
@@ -508,7 +508,7 @@ impl World {
             {
                 break;
             }
-            self.sim.release_reads(std::time::Duration::ZERO);
+            self.sim.release_reads(core::time::Duration::ZERO);
             self.step(100);
         }
         if self.pages.loading() > 0 || self.pages.commit.is_some() {
@@ -525,7 +525,7 @@ impl World {
                     read = true;
                     break;
                 }
-                self.sim.release_reads(std::time::Duration::ZERO);
+                self.sim.release_reads(core::time::Duration::ZERO);
                 self.step(100);
             }
             if !read {
@@ -563,7 +563,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), Broke> {
             Act::Rot { .. } => {}
             // Held again from now on: the reads asked after are held in their turn.
             Act::Release => {
-                world.sim.release_reads(std::time::Duration::ZERO);
+                world.sim.release_reads(core::time::Duration::ZERO);
                 world.faults_on_reads(plan);
             }
             Act::Crash => world.crash(plan)?,

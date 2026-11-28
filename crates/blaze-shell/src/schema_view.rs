@@ -515,12 +515,12 @@ fn pattern_badge_colors(pat: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::{Alloc, Rc};
+    use blaze_own::Rc;
     use blaze_sh::PVec;
 
     #[test]
     fn renders_schema_card_with_histograms_and_clickable_paths() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut r1 = Record::new(alloc);
         r1.insert(Rc::from_str_in("name", alloc), Value::string("adler2", alloc));
         r1.insert(Rc::from_str_in("version", alloc), Value::string("2.0.1", alloc));

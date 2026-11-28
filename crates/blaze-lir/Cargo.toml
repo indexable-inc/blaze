@@ -18,19 +18,26 @@ doctest = false
 blaze-format.workspace = true
 # The interning tables of the builder, in the builder's allocator.
 blaze-hash.workspace = true
+# The text form's hex: a data's bytes, a content ID and a constant's words, printed and parsed.
+blaze-hex.workspace = true
 # `ContentId`: a variable's type and a span's anchor, by content.
 blaze-ids.workspace = true
 # `Vec<T, A>` for the simplify passes' scratch: blaze's own, never std's (std-alloc ratchet).
 blaze-own.workspace = true
+# `Tape`: what `blaze_lir::random`'s generated functions are drawn from; only under `random`.
+blaze-sim = { workspace = true, optional = true }
 
 [features]
 # `blaze_lir::eval`, the reference evaluator, for a backend's tests (its dev-dependency turns
 # it on); this crate's own tests have it always. Never on in a build.
 eval = []
+# `blaze_lir::random`, the one generator of random LIR functions, for a backend's tests (its
+# dev-dependency turns it on); this crate's own tests have it always. Never on in a build.
+random = ["eval", "dep:blaze-sim"]
 
 [dev-dependencies]
 blaze-sim.workspace = true
-# `Alloc::global()`, which legalize's tests name (blaze-own's `std` feature).
+# `blaze_own::testing`: `TestHeap` and `heap()`, every test's allocator (never `Global`).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 
 [lints]

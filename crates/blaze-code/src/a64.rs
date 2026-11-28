@@ -155,3 +155,336 @@ pub fn adrp_ldr_target(first: u32, second: u32, pc: u64) -> Option<u64> {
     let page = ((pc >> 12) as i64 + pages) as u64;
     Some((page << 12) + u64::from((second >> 10) & 0xFFF) * 8)
 }
+
+// The words every stub, thunk, terminator scan and fault reader writes or recognises, in one
+// home (`tools/homes.txt`): the private constant blocks in blaze-export, blaze-launch-rt,
+// blaze-cli, blaze-ladder, blaze-native, blaze-tier, blaze-cunit and blaze-inproc port onto
+// these. Encodings: the Arm ARM, section C6.2, each form's page named at it. blaze-emit's
+// `enc.rs` keeps the codegen's full instruction set over its own register type; the forms
+// both need (`movz`, `b`, `brk`, `ret`, ...) move here and `enc.rs` calls them.
+
+/// A general register `x0`..`x30`, or 31: `sp` or `xzr` by the instruction's reading.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reg(u8);
+
+impl Reg {
+    /// Register `n`; a number past 31 is no register (a compile error in a constant).
+    pub const fn new(n: u8) -> Reg {
+        assert!(n < 32, "an AArch64 general register is 0..=31");
+        Reg(n)
+    }
+
+    pub const fn number(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// `x16`, `ip0`: the register a veneer or PLT stub branches through.
+    pub const X16: Reg = Reg(16);
+    /// `x17`, `ip1`.
+    pub const X17: Reg = Reg(17);
+    /// `x29`, the frame pointer.
+    pub const FP: Reg = Reg(29);
+    /// `x30`, the link register.
+    pub const LR: Reg = Reg(30);
+    /// 31 read as the stack pointer (`add`, a load's base, `stp`'s base).
+    pub const SP: Reg = Reg(31);
+    /// 31 read as the zero register (`orr`, `movz`'s absent source, `cbz`).
+    pub const ZR: Reg = Reg(31);
+}
+
+/// `ret` (C6.2.254): `ret x30`.
+pub const RET: u32 = 0xD65F_03C0;
+/// `ret xN`.
+pub const RET_REG: (u32, u32) = (0xFFFF_FC1F, 0xD65F_0000);
+/// `retaa` (C6.2.255): `ret` authenticating `x30` with key A.
+pub const RETAA: u32 = 0xD65F_0BFF;
+/// `retab`: with key B.
+pub const RETAB: u32 = 0xD65F_0FFF;
+/// `br xN` (C6.2.37).
+pub const BR: (u32, u32) = (0xFFFF_FC1F, 0xD61F_0000);
+/// `br x16`: a veneer's or stub's jump.
+pub const BR_X16: u32 = 0xD61F_0200;
+/// `blr x16`.
+pub const BLR_X16: u32 = 0xD63F_0200;
+/// `brk #imm16` (C6.2.40).
+pub const BRK: (u32, u32) = (0xFFE0_001F, 0xD420_0000);
+/// `udf #imm16` (C6.2.387): permanently undefined.
+pub const UDF: (u32, u32) = (0xFFFF_0000, 0x0000_0000);
+/// `b imm26` (C6.2.26).
+pub const B: (u32, u32) = (0xFC00_0000, 0x1400_0000);
+/// `b` or `bl`: bit 31 is the link.
+pub const B_OR_BL: (u32, u32) = (0x7C00_0000, 0x1400_0000);
+/// `b.cond imm19` (C6.2.27).
+pub const B_COND: (u32, u32) = (0xFF00_0010, 0x5400_0000);
+/// `cbz`/`cbnz` either width (C6.2.47, 46): bit 31 the width, bit 24 the sense.
+pub const CB: (u32, u32) = (0x7E00_0000, 0x3400_0000);
+/// `adr` (C6.2.10).
+pub const ADR: (u32, u32) = (0x9F00_0000, 0x1000_0000);
+/// `ldr xT, <literal>` (C6.2.167, 64-bit).
+pub const LDR64_LITERAL: (u32, u32) = (0xFF00_0000, 0x5800_0000);
+/// `movz xD` (C6.2.226, 64-bit); [`MOVK64`], [`MOVN64`] and the `w` forms by the opcode bits.
+pub const MOVZ64: (u32, u32) = (0xFF80_0000, 0xD280_0000);
+/// `movk xD` (C6.2.225).
+pub const MOVK64: (u32, u32) = (0xFF80_0000, 0xF280_0000);
+/// `movn xD` (C6.2.227).
+pub const MOVN64: (u32, u32) = (0xFF80_0000, 0x9280_0000);
+/// `stp xT, xT2, [xN, #off]!` (C6.2.288, 64-bit pre-index).
+pub const STP64_PRE: (u32, u32) = (0xFFC0_0000, 0xA980_0000);
+/// `ldp xT, xT2, [xN], #off` (C6.2.164, 64-bit post-index).
+pub const LDP64_POST: (u32, u32) = (0xFFC0_0000, 0xA8C0_0000);
+/// A load or store of a register, unsigned offset, any size (C4.1.4's class).
+pub const LDST_UIMM: (u32, u32) = (0x3B00_0000, 0x3900_0000);
+
+/// `stp x29, x30, [sp, #-16]!`: a frame's first word.
+pub const STP_FP_LR: u32 = 0xA9BF_7BFD;
+/// `mov x29, sp`.
+pub const MOV_FP_SP: u32 = 0x9100_03FD;
+/// `ldp x29, x30, [sp], #16`.
+pub const LDP_FP_LR: u32 = 0xA8C1_7BFD;
+
+/// The 64-bit signed distance `to - pc`, as the branch fields read it (two's complement).
+const fn delta(pc: u64, to: u64) -> i64 {
+    to.wrapping_sub(pc) as i64
+}
+
+/// `pc + delta` for a field's sign-extended offset.
+const fn plus(pc: u64, delta: i64) -> u64 {
+    pc.wrapping_add(delta as u64)
+}
+
+/// A pc-relative word offset `to - pc` in a signed `bits`-bit field of words, or `what`'s reach.
+const fn words(pc: u64, to: u64, bits: u32, what: &'static str) -> Result<u32, OutOfReach> {
+    let delta = delta(pc, to);
+    let half = 1i64 << (bits + 1);
+    if delta % 4 != 0 || delta < -half || delta >= half {
+        return Err(OutOfReach { what, from: pc, to });
+    }
+    Ok(((delta >> 2) as u32) & ((1u32 << bits) - 1))
+}
+
+/// The field of `bits` bits at `shift` of `inst`, sign-extended, as a byte offset of words.
+const fn field_words(inst: u32, shift: u32, bits: u32) -> i64 {
+    let raw = (inst >> shift) & ((1u32 << bits) - 1);
+    (((raw << (32 - bits)) as i32 >> (32 - bits)) as i64) * 4
+}
+
+/// `ret xN`.
+pub const fn ret(rn: Reg) -> u32 {
+    RET_REG.1 | (rn.number() << 5)
+}
+
+/// Whether `inst` returns: `ret xN`, `retaa` or `retab`.
+pub const fn is_ret(inst: u32) -> bool {
+    inst & RET_REG.0 == RET_REG.1 || inst == RETAA || inst == RETAB
+}
+
+/// `br xN`.
+pub const fn br(rn: Reg) -> u32 {
+    BR.1 | (rn.number() << 5)
+}
+
+/// `blr xN`.
+pub const fn blr(rn: Reg) -> u32 {
+    BLR.1 | (rn.number() << 5)
+}
+
+/// `brk #imm16`: a trap whose immediate says why ([`crate::trap`]).
+pub const fn brk(imm16: u16) -> u32 {
+    BRK.1 | ((imm16 as u32) << 5)
+}
+
+/// The immediate of `brk #imm16`, when `inst` is one.
+pub const fn brk_code(inst: u32) -> Option<u16> {
+    match inst & BRK.0 == BRK.1 {
+        true => Some(((inst >> 5) & 0xFFFF) as u16),
+        false => None,
+    }
+}
+
+/// Whether control never falls through `inst`: `b`, `br`, a return, `brk` or `udf` (what a
+/// layout scan or an unwinder takes as the end of a run of code).
+pub const fn is_terminator(inst: u32) -> bool {
+    inst & B.0 == B.1 || inst & BR.0 == BR.1 || is_ret(inst) || inst & BRK.0 == BRK.1 || inst & UDF.0 == UDF.1
+}
+
+/// `b to` at `pc` (plus or minus 128 MiB).
+pub const fn b(pc: u64, to: u64) -> Result<u32, OutOfReach> {
+    match words(pc, to, 26, "b (128 MiB)") {
+        Ok(imm) => Ok(B.1 | imm),
+        Err(e) => Err(e),
+    }
+}
+
+/// Where the `b` or `bl` at `pc` goes, or `None` when `inst` is neither.
+pub const fn branch_target(inst: u32, pc: u64) -> Option<u64> {
+    match inst & B_OR_BL.0 == B_OR_BL.1 {
+        true => Some(plus(pc, field_words(inst, 0, 26))),
+        false => None,
+    }
+}
+
+/// `cbz xT, to` at `pc` (plus or minus 1 MiB).
+pub const fn cbz(rt: Reg, pc: u64, to: u64) -> Result<u32, OutOfReach> {
+    match words(pc, to, 19, "cbz (1 MiB)") {
+        Ok(imm) => Ok(0xB400_0000 | (imm << 5) | rt.number()),
+        Err(e) => Err(e),
+    }
+}
+
+/// `cbnz xT, to` at `pc` (plus or minus 1 MiB).
+pub const fn cbnz(rt: Reg, pc: u64, to: u64) -> Result<u32, OutOfReach> {
+    match words(pc, to, 19, "cbnz (1 MiB)") {
+        Ok(imm) => Ok(0xB500_0000 | (imm << 5) | rt.number()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Where the `cbz`/`cbnz` (either width) or `b.cond` at `pc` goes, or `None` when it is none.
+pub const fn cond_target(inst: u32, pc: u64) -> Option<u64> {
+    match inst & CB.0 == CB.1 || inst & B_COND.0 == B_COND.1 {
+        true => Some(plus(pc, field_words(inst, 5, 19))),
+        false => None,
+    }
+}
+
+/// `ldr xT, to` (a literal load) at `pc`: `to` 4-aligned within plus or minus 1 MiB.
+pub const fn ldr_literal(rt: Reg, pc: u64, to: u64) -> Result<u32, OutOfReach> {
+    match words(pc, to, 19, "ldr literal (1 MiB)") {
+        Ok(imm) => Ok(LDR64_LITERAL.1 | (imm << 5) | rt.number()),
+        Err(e) => Err(e),
+    }
+}
+
+/// `adr xD, to` at `pc`: any byte within plus or minus 1 MiB.
+pub const fn adr(rd: Reg, pc: u64, to: u64) -> Result<u32, OutOfReach> {
+    let delta = delta(pc, to);
+    if delta < -(1i64 << 20) || delta >= (1i64 << 20) {
+        return Err(OutOfReach { what: "adr (1 MiB)", from: pc, to });
+    }
+    let imm = (delta as u32) & 0x1F_FFFF;
+    Ok(ADR.1 | ((imm & 3) << 29) | ((imm >> 2) << 5) | rd.number())
+}
+
+/// Where the `adr` at `pc` points, or `None` when `inst` is no `adr`.
+pub const fn adr_target(inst: u32, pc: u64) -> Option<u64> {
+    if inst & ADR.0 != ADR.1 {
+        return None;
+    }
+    let imm = (((inst >> 5) & 0x7_FFFF) << 2) | ((inst >> 29) & 3);
+    Some(plus(pc, ((imm << 11) as i32 >> 11) as i64))
+}
+
+/// `movz xD, #imm16, lsl #(16 * hw)`, `hw` 0..=3.
+pub const fn movz(rd: Reg, imm16: u16, hw: u8) -> u32 {
+    MOVZ64.1 | (((hw & 3) as u32) << 21) | ((imm16 as u32) << 5) | rd.number()
+}
+
+/// `movk xD, #imm16, lsl #(16 * hw)`: the other 48 bits kept.
+pub const fn movk(rd: Reg, imm16: u16, hw: u8) -> u32 {
+    MOVK64.1 | (((hw & 3) as u32) << 21) | ((imm16 as u32) << 5) | rd.number()
+}
+
+/// `movn xD, #imm16, lsl #(16 * hw)`: `!(imm16 << 16 * hw)`.
+pub const fn movn(rd: Reg, imm16: u16, hw: u8) -> u32 {
+    MOVN64.1 | (((hw & 3) as u32) << 21) | ((imm16 as u32) << 5) | rd.number()
+}
+
+/// `movz wD, #imm16, lsl #(16 * hw)`, `hw` 0..=1 (`mov w0, #n`).
+pub const fn movz_w(rd: Reg, imm16: u16, hw: u8) -> u32 {
+    0x5280_0000 | (((hw & 1) as u32) << 21) | ((imm16 as u32) << 5) | rd.number()
+}
+
+/// `movk wD, #imm16, lsl #(16 * hw)`, `hw` 0..=1.
+pub const fn movk_w(rd: Reg, imm16: u16, hw: u8) -> u32 {
+    0x7280_0000 | (((hw & 1) as u32) << 21) | ((imm16 as u32) << 5) | rd.number()
+}
+
+/// `movn wD, #imm16, lsl #(16 * hw)`, `hw` 0..=1.
+pub const fn movn_w(rd: Reg, imm16: u16, hw: u8) -> u32 {
+    0x1280_0000 | (((hw & 1) as u32) << 21) | ((imm16 as u32) << 5) | rd.number()
+}
+
+/// `value` into `xD` in the fixed four-word form (`movz` then three `movk`), the one a stub or a
+/// patched site keeps so a later value fits the same bytes. The shortest form is the
+/// codegen's (blaze-emit picks `movn`, `orr` or fewer words).
+pub const fn mov_u64_fixed(rd: Reg, value: u64) -> [u32; 4] {
+    [
+        movz(rd, value as u16, 0),
+        movk(rd, (value >> 16) as u16, 1),
+        movk(rd, (value >> 32) as u16, 2),
+        movk(rd, (value >> 48) as u16, 3),
+    ]
+}
+
+/// The value a [`mov_u64_fixed`] sequence writes, or `None` when the words are not that form
+/// into one register.
+pub const fn mov_u64_fixed_value(words: [u32; 4]) -> Option<u64> {
+    let rd = words[0] & 0x1F;
+    let mut value = 0u64;
+    let mut at = 0;
+    while at < 4 {
+        let form = if at == 0 { MOVZ64 } else { MOVK64 };
+        let inst = words[at];
+        if inst & form.0 != form.1 || inst & 0x1F != rd || (inst >> 21) & 3 != at as u32 {
+            return None;
+        }
+        value |= (((inst >> 5) & 0xFFFF) as u64) << (16 * at);
+        at += 1;
+    }
+    Some(value)
+}
+
+/// `mov xD, xM` (`orr xD, xzr, xM`, C6.2.224); not for `sp` ([`mov_sp`]).
+pub const fn mov(rd: Reg, rm: Reg) -> u32 {
+    0xAA00_03E0 | (rm.number() << 16) | rd.number()
+}
+
+/// `mov xD, xN` where either is `sp` (`add xD, xN, #0`).
+pub const fn mov_sp(rd: Reg, rn: Reg) -> u32 {
+    ADD64.1 | (rn.number() << 5) | rd.number()
+}
+
+/// The scaled 7-bit field of a pair's byte offset, or `None` when it is no multiple of 8 in
+/// -512..=504.
+const fn pair_offset(off: i32) -> Option<u32> {
+    match off % 8 == 0 && off >= -512 && off <= 504 {
+        true => Some(((off / 8) as u32) & 0x7F),
+        false => None,
+    }
+}
+
+/// `stp xT, xT2, [xN, #off]!` (pre-index), `off` a multiple of 8 in -512..=504.
+pub const fn stp_pre(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
+    match pair_offset(off) {
+        Some(imm) => Some(STP64_PRE.1 | (imm << 15) | (rt2.number() << 10) | (rn.number() << 5) | rt.number()),
+        None => None,
+    }
+}
+
+/// `ldp xT, xT2, [xN], #off` (post-index), as [`stp_pre`].
+pub const fn ldp_post(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
+    match pair_offset(off) {
+        Some(imm) => Some(LDP64_POST.1 | (imm << 15) | (rt2.number() << 10) | (rn.number() << 5) | rt.number()),
+        None => None,
+    }
+}
+
+/// `stp xT, xT2, [xN, #off]` (signed offset), as [`stp_pre`].
+pub const fn stp(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
+    match pair_offset(off) {
+        Some(imm) => Some(0xA900_0000 | (imm << 15) | (rt2.number() << 10) | (rn.number() << 5) | rt.number()),
+        None => None,
+    }
+}
+
+/// `ldp xT, xT2, [xN, #off]` (signed offset), as [`stp_pre`].
+pub const fn ldp(rt: Reg, rt2: Reg, rn: Reg, off: i32) -> Option<u32> {
+    match pair_offset(off) {
+        Some(imm) => Some(0xA940_0000 | (imm << 15) | (rt2.number() << 10) | (rn.number() << 5) | rt.number()),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "a64_tests.rs"]
+mod tests;

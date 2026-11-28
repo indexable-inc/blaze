@@ -417,10 +417,10 @@ pub(crate) fn keep_lines(
     place: &str,
     at: &Location<'_>,
 ) -> fmt::Result {
-    // `Record::values_into` and `text::print` take the tape as a list; the report's own list is
+    // `RecordIn::values_in` and `text::print` take the tape as a list; the report's own list is
     // inside `report_failed`, so the keep line reads the record once more.
-    let mut values = Vec::new();
-    failed.least.values_into(&mut values);
+    let mut values = blaze_own::Vec::new_in(crate::Root::default());
+    failed.least.values_in(&mut values);
     write!(out, "\n{KEEP}")?;
     match write_line(out, place, PRIMITIVES, &values, DATE_TO_FILL, &failed.failure.text) {
         Ok(()) => write!(

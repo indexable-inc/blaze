@@ -5,8 +5,9 @@
 //! started in): `cargo run -p blaze-emit --example gen_table`; commit both files.
 //!
 //! It is one of blaze's own tools (batch B1, D104): its `fn main` takes the OS root and hands
-//! it to `bstd::entry::run_with`, which makes the native world (it writes under the directory
-//! it started in, on a start with no run spec); the world is not a `main` parameter, which
+//! it to `bstd::entry::run_with_heap`, which makes the native world (it writes under the directory
+//! it started in, on a start with no run spec) and hands down the process heap the table is
+//! built in (D120); the world is not a `main` parameter, which
 //! D104 bars. COUNTED DEBT (D104): `write_table` still holds a whole `Io` where it uses two
 //! capabilities (files, read-write, under `crates/blaze-emit/table`, and standard output); the
 //! end state is `#[bstd::main] fn main(cx: &Cx, table: Dir<ReadWrite>, out: Out)`, once an
@@ -19,6 +20,7 @@ use blaze_emit::table_gen::generate;
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{Arch, Machine, Os};
 use bstd::fs::{Content, Durable};
+use bstd::mem::Heap;
 use bstd::{
     Cx, Io,
     entry::{Error, Exit},
@@ -29,13 +31,13 @@ const MACHINE: Machine = Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 fn main() -> Exit {
-    bstd::entry::run_with(bstd::entry::Os::process(), |cx, io| write_table(cx, io))
+    bstd::entry::run_with_heap(bstd::entry::Os::process(), |cx, io, heap| write_table(cx, io, heap))
 }
 
 /// The table and its pin written under `crates/blaze-emit/table`, and one line saying so.
-fn write_table(cx: &Cx, io: Io) -> Result<(), Error> {
-    // The program's top names the allocator it hands down (blaze-own, `Alloc::global`).
-    let alloc = Alloc::global();
+fn write_table(cx: &Cx, io: Io, heap: Heap) -> Result<(), Error> {
+    // The allocator is the process heap the entry handed down (D120).
+    let alloc: Alloc<'static> = heap.alloc();
     let mut table = Vec::new_in(alloc);
     let head = generate(MACHINE, &mut table, alloc)?;
     let mut hex = [0u8; 64];

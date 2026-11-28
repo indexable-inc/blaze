@@ -21,8 +21,6 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_own::Alloc;
-
 use crate::columns::{AdjustKind, Checked};
 use crate::diag::DiagCode;
 use crate::body::IntSuffix;
@@ -45,6 +43,9 @@ mod box_deref_capture;
 mod capability;
 mod cast_branch_expect;
 mod checked_record;
+/// The record's properties over generated types: one type from two arenas is one record, and
+/// a flipped bit is refused or decodes (blaze_sim, planted controls).
+mod checked_record_props;
 mod closure_identity;
 mod closures;
 mod const_args;
@@ -60,6 +61,10 @@ mod do_expr;
 mod dyn_objects;
 mod expect_inputs;
 mod expect_fudge;
+/// A failure refused by name or passed up as a `Need`, never another route (rule 3).
+mod fallbacks;
+/// A field autoderef finds only where the body may not name it is E0616 (rules/field.rs).
+mod field_privacy;
 mod fn_ptr;
 mod fn_item_lub;
 mod fn_lub_earlier;
@@ -92,6 +97,8 @@ mod opaque_post_analysis_recursive;
 /// E0425 names the segment that failed (rules/lit_path.rs `path_miss`).
 mod path_miss;
 mod pat_editions;
+mod method_const_ptr;
+mod offset_of_privacy;
 mod or_pat_bindings;
 /// An impl parameter named only by a where-clause projection (reth's `DebugNodeLauncher`).
 mod impl_param_by_projection;
@@ -110,6 +117,8 @@ mod self_impl_args;
 mod self_paths;
 mod self_ty_paths;
 mod type_alias_paths;
+/// `become`: the operand a call, the callee's signature the caller's (rules/tail_call.rs).
+mod tail_call;
 mod trait_relative_value;
 mod inherent_impl_clauses;
 mod unsized_arg_hint;
@@ -123,6 +132,7 @@ mod where_projection;
 mod env_shadow_projection;
 mod promote;
 mod reborrow_capture;
+mod repeat_copy;
 mod impl_for_object;
 mod blanket_beside_own_impl;
 mod coerce_many_lub;
@@ -337,12 +347,12 @@ fn pull_asks_no_goal_again() {
 /// One check of the body; `stop`: the stop strategy. Also how many goals were asked again
 /// after a fact was filled.
 pub(super) fn check_body_by(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId, plant: Plant, ip: InferPlant, stop: bool) -> (Checked<'static>, u64) {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     cx.plant = ip;
     cx.stop_for_facts = stop;
     cx.facts.first_impl_only = ip == InferPlant::FirstImpl;
     cx.facts.drop_const_clauses = ip == InferPlant::DropConstClauses;
-    match check_with(&b.view(owner, root), fx, &mut cx, &Needs::new_in(Alloc::global()), plant, Alloc::global()) {
+    match check_with(&b.view(owner, root), fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), plant, blaze_own::testing::heap().alloc()) {
         Ok(Outcome::Done(c)) => (c, cx.need_rounds),
         Ok(Outcome::Need(n)) => panic!("`{}`: the world missed {:?}", fx.name_of(owner), n.questions),
         Err(e) => panic!("`{}`: {e:?}", fx.name_of(owner)),
@@ -689,11 +699,11 @@ fn blanket_impl_against_concrete() {
             diags: &[],
         },
     );
-    let mut ground = crate::portable::PortableTys::new_in(Alloc::global());
+    let mut ground = crate::portable::PortableTys::new_in(blaze_own::testing::heap().alloc());
     for (self_, want_fn, want_impl) in [(it.a, it.kind_a_fn, it.kind_for_a), (it.foo, it.kind_blanket_fn, it.kind_blanket)] {
         let t = ground.intern(PNode::Adt(self_, crate::ids::List::EMPTY)).expect("intern");
         let args = ground.intern_list(&[t]).expect("intern");
-        let r = crate::resolve_instance(&fx, it.kind_fn, args, &mut ground, Alloc::global())
+        let r = crate::resolve_instance(&fx, it.kind_fn, args, &mut ground, blaze_own::testing::heap().alloc())
             .unwrap_or_else(|e| panic!("{}: {e}", fx.name_of(self_)));
         assert_eq!(r.item, want_fn, "`{}`: the `kind` of {}", fx.name_of(self_), fx.name_of(want_impl));
     }
@@ -1027,7 +1037,7 @@ fn solver_cases_over_terms() {
     let hook = std::panic::take_hook();
     std::panic::set_hook(std::boxed::Box::new(|_| {}));
     let base = run_all_with(&all, &TestTys::new);
-    let real = run_all_with(&all, &|| crate::infer::Terms::new_in(Alloc::global()));
+    let real = run_all_with(&all, &|| crate::infer::Terms::new_in(blaze_own::testing::heap().alloc()));
     std::panic::set_hook(hook);
     let base = base.unwrap_or_else(|e| panic!("the case files: {e:?}"));
     let real = real.unwrap_or_else(|e| panic!("the case files: {e:?}"));

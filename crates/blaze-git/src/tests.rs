@@ -433,7 +433,7 @@ fn build_index(version: u32, entries: &[RawIdxEntry<'_>], root_cache_tree: Optio
     }
 
     // 20-byte SHA-1 trailer.
-    let hash = blaze_git_fetch::sha1::sha1(&out);
+    let hash = blaze_sha1::digest(&out);
     out.extend_from_slice(&hash);
     out
 }
@@ -521,7 +521,7 @@ fn build_commit_graph(commits: &[(Oid, Oid, StdVec<Oid>, u32, u64)]) -> StdVec<u
     out.extend_from_slice(&oidl);
     out.extend_from_slice(&cdat);
     out.extend_from_slice(&edge);
-    let trailer = blaze_git_fetch::sha1::sha1(&out);
+    let trailer = blaze_sha1::digest(&out);
     out.extend_from_slice(&trailer);
     out
 }

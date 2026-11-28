@@ -120,7 +120,7 @@ static FIRST: [Slot; CHUNK] = [const { Slot::EMPTY }; CHUNK];
 
 /// The table's later chunks, by number (the first's place is unused): null until made.
 static LATER: [AtomicPtr<[Slot; CHUNK]>; CHUNKS] =
-    [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS];
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; CHUNKS];
 
 /// Chunk `n` of the table, if it is made.
 fn chunk(n: usize) -> Option<&'static [Slot; CHUNK]> {
@@ -140,7 +140,7 @@ fn grow(n: usize) -> &'static [Slot; CHUNK] {
     // alloc: a chunk of the registry, once per `CHUNK` regions held at once, kept for the process's life
     let fresh = Box::into_raw(Box::new([const { Slot::EMPTY }; CHUNK]));
     let made = match LATER[n].compare_exchange(
-        std::ptr::null_mut(),
+        core::ptr::null_mut(),
         fresh,
         Ordering::AcqRel,
         Ordering::Acquire,
@@ -185,7 +185,7 @@ impl fmt::Display for SpansFull {
     }
 }
 
-impl std::error::Error for SpansFull {}
+impl core::error::Error for SpansFull {}
 
 impl Spans {
     /// `len` bytes at `base`, named `name` in every error about them, registered for
@@ -306,7 +306,7 @@ fn name_of(region: SpanRegion) -> String {
     let (at, len) = (slot.name.load(Ordering::Relaxed), slot.name_len.load(Ordering::Relaxed));
     // A seqlock's second look: a registration of the slot since would have changed the state
     // before it wrote the name, so an unchanged state says both halves are this region's.
-    std::sync::atomic::fence(Ordering::Acquire);
+    core::sync::atomic::fence(Ordering::Acquire);
     if slot.state.load(Ordering::Relaxed) != live(region.generation) {
         // alloc: an error path.
         return format!("region {}.{} (given back as it was named)", region.slot, region.generation);
@@ -314,7 +314,7 @@ fn name_of(region: SpanRegion) -> String {
     // SAFETY: `register` stored a `&'static str`'s address and length before it published the
     // slot live with a release store, which the acquire load above saw; a `'static` string lives
     // as long as the program and is UTF-8.
-    let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(at as *const u8, len)) };
+    let name = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(at as *const u8, len)) };
     // alloc: an error path.
     format!("{name} (region {})", region.slot)
 }
@@ -345,13 +345,13 @@ impl Resolved {
         // SAFETY: `Spans::register`'s contract: the bytes are the registrant's, alive while it is
         // registered (checked as the span was resolved), and nothing else touches a read's span
         // while it is in flight, so this is the one reference to them for the call.
-        f(unsafe { std::slice::from_raw_parts_mut(self.at.as_ptr(), self.len) })
+        f(unsafe { core::slice::from_raw_parts_mut(self.at.as_ptr(), self.len) })
     }
 
     /// `f` of the span's bytes, to read: a write from it.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         // SAFETY: as in `with_mut`: nothing writes a write's span while it is in flight.
-        f(unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.len) })
+        f(unsafe { core::slice::from_raw_parts(self.at.as_ptr(), self.len) })
     }
 }
 
@@ -394,14 +394,14 @@ pub(crate) fn read_run(
             ),
         ));
     }
-    let mut slices: [io::IoSliceMut<'_>; MOST] = std::array::from_fn(|_| io::IoSliceMut::new(&mut []));
+    let mut slices: [io::IoSliceMut<'_>; MOST] = core::array::from_fn(|_| io::IoSliceMut::new(&mut []));
     let mut want = 0;
     for (slice, span) in slices.iter_mut().zip(&taken[..count]) {
         // SAFETY: as `Resolved::with_mut`: `Spans::register`'s contract makes the bytes the
         // registrant's, alive while it is registered (checked as the span was resolved), and
         // nothing else touches a read's span while it is in flight; no two spans of the run
         // overlap (checked above), so no two slices alias. The slices live only for this call.
-        *slice = io::IoSliceMut::new(unsafe { std::slice::from_raw_parts_mut(span.at.as_ptr(), span.len) });
+        *slice = io::IoSliceMut::new(unsafe { core::slice::from_raw_parts_mut(span.at.as_ptr(), span.len) });
         want += span.len;
     }
     let mut left: &mut [io::IoSliceMut<'_>] = &mut slices[..count];
@@ -570,7 +570,7 @@ impl Memory {
         assert!(offset + into.len() <= self.len, "a read past the memory's end");
         // SAFETY: inside the allocation (asserted), and by `Memory::new`'s contract no driver
         // writes these bytes during the call; the slice ends with it.
-        let bytes = unsafe { std::slice::from_raw_parts(self.at.as_ptr().add(offset), into.len()) };
+        let bytes = unsafe { core::slice::from_raw_parts(self.at.as_ptr().add(offset), into.len()) };
         into.copy_from_slice(bytes);
     }
 
@@ -579,7 +579,7 @@ impl Memory {
         assert!(offset + bytes.len() <= self.len, "a write past the memory's end");
         // SAFETY: as in `read`, and `&mut self` is the one borrow of the memory here.
         let into =
-            unsafe { std::slice::from_raw_parts_mut(self.at.as_ptr().add(offset), bytes.len()) };
+            unsafe { core::slice::from_raw_parts_mut(self.at.as_ptr().add(offset), bytes.len()) };
         into.copy_from_slice(bytes);
     }
 
@@ -588,7 +588,7 @@ impl Memory {
     pub fn fill(&mut self, offset: usize, len: usize, byte: u8) {
         assert!(offset + len <= self.len, "a fill past the memory's end");
         // SAFETY: as in `write`.
-        let into = unsafe { std::slice::from_raw_parts_mut(self.at.as_ptr().add(offset), len) };
+        let into = unsafe { core::slice::from_raw_parts_mut(self.at.as_ptr().add(offset), len) };
         into.fill(byte);
     }
 }

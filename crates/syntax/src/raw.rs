@@ -24,7 +24,7 @@ pub(crate) fn spliced(source: &str, edits: &[(TextRange, &str)]) -> Text {
         );
         end = to;
     }
-    let ends = std::iter::once(0).chain(edits.iter().map(|(range, _)| usize::from(range.end())));
+    let ends = core::iter::once(0).chain(edits.iter().map(|(range, _)| usize::from(range.end())));
     let parts = ends.zip(edits.iter().map(Some).chain([None])).flat_map(|(from, edit)| {
         let to = edit.map_or(source.len(), |(range, _)| usize::from(range.start()));
         [&source[from..to], edit.map_or("", |&(_, text)| text)]

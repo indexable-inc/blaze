@@ -788,7 +788,7 @@ fn raw_string(
 /// one thread by [`plant::with`].
 #[cfg(test)]
 pub(crate) mod plant {
-    use std::cell::Cell;
+    use core::cell::Cell;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Plant {

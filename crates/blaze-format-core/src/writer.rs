@@ -21,8 +21,12 @@
 use core::alloc::Allocator;
 use core::mem::{align_of, offset_of};
 
+// The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
+// (tools/switches.txt).
 #[cfg(feature = "alloc")]
 use alloc::alloc::Global;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec as AllocVec;
 
 use crate::{ALIGN, HEADER_LEN, Header, MAGIC, Record, SchemaHash, raw};
 
@@ -86,32 +90,32 @@ impl<A: Allocator> WriteBuffer for blaze_own::Vec<u8, A> {
 /// deleted with the `alloc` feature.
 #[cfg(feature = "alloc")]
 impl<A: Allocator> WriterIn for A {
-    type Buffer = alloc::vec::Vec<u8, A>;
-    fn buffer(self, capacity: usize) -> alloc::vec::Vec<u8, A> {
-        alloc::vec::Vec::with_capacity_in(capacity, self)
+    type Buffer = AllocVec<u8, A>;
+    fn buffer(self, capacity: usize) -> AllocVec<u8, A> {
+        AllocVec::with_capacity_in(capacity, self)
     }
 }
 
 #[cfg(feature = "alloc")]
-impl<A: Allocator> WriteBuffer for alloc::vec::Vec<u8, A> {
+impl<A: Allocator> WriteBuffer for AllocVec<u8, A> {
     type In = A;
     fn len(&self) -> usize {
-        alloc::vec::Vec::len(self)
+        AllocVec::len(self)
     }
     fn clear(&mut self) {
-        alloc::vec::Vec::clear(self);
+        AllocVec::clear(self);
     }
     fn reserve(&mut self, additional: usize) {
-        alloc::vec::Vec::reserve(self, additional);
+        AllocVec::reserve(self, additional);
     }
     fn extend_from_slice(&mut self, bytes: &[u8]) {
-        alloc::vec::Vec::extend_from_slice(self, bytes);
+        AllocVec::extend_from_slice(self, bytes);
     }
     fn resize(&mut self, len: usize, fill: u8) {
-        alloc::vec::Vec::resize(self, len, fill);
+        AllocVec::resize(self, len, fill);
     }
     fn as_mut_slice(&mut self) -> &mut [u8] {
-        alloc::vec::Vec::as_mut_slice(self)
+        AllocVec::as_mut_slice(self)
     }
 }
 
@@ -153,8 +157,9 @@ fn align_up(at: usize, align: usize) -> usize {
 }
 
 /// DEPRECATED: a writer on the global heap, for the callers that had no allocator in scope when
-/// `Writer`'s `Global` default was removed (D170 C1). Each such call is listed in the wave's
-/// report with the conversion that removes it; no new caller may use it. The replacement is
+/// `Writer`'s `Global` default was removed (D170 C1): left in blaze-keyed (src/record.rs, six
+/// writers) and blaze-lir (src/persist.rs, `to_bytes`), each listed in tools/switches.txt; no new
+/// caller may use it. The replacement is
 /// [`Writer::new`] with the caller's allocator.
 #[cfg(feature = "alloc")]
 impl Writer<Global> {
@@ -323,10 +328,9 @@ impl<A: Allocator> core::fmt::Debug for AlignedIn<A> {
 }
 
 /// DEPRECATED: [`AlignedIn`] on the global heap, for the callers that held one before the
-/// allocator was named (D170 C1): about a hundred calls in blaze-keyed, blaze-expand,
-/// blaze-surface, blaze-impls, blaze-scope, blaze-file-items, blaze-run, blaze-lir and
-/// blaze-hashcons, each moved to [`AlignedIn::copy_from`] with its own
-/// allocator by its crate's conversion. No new caller may use it.
+/// allocator was named (D170 C1): left in blaze-expand (src/failed.rs and its tests) and
+/// blaze-surface (src/testing.rs and its tests), each moved to [`AlignedIn::copy_from`] with its
+/// own allocator by its crate's conversion (tools/switches.txt). No new caller may use it.
 #[cfg(feature = "alloc")]
 #[derive(Clone)]
 pub struct Aligned(AlignedIn<Global>);

@@ -1,6 +1,6 @@
 //! Every BUILT-IN CALLABLE through the `Fn` family, on the path `blaze run` takes: the lazy
 //! program over NAMES RECORDS that makes each fn on its first call (run/make_one.rs `Maker`,
-//! walked as tests/d106_records.rs walks it), then built and run whole (`run_with`) for its
+//! walked as tests/d106_records.rs walks it), then built and run whole (`run::run`) for its
 //! status. One `#![no_core]` program per row; each returns a status computed THROUGH the call,
 //! so a wrong shim (an argument spread out of order, the wrong self, the wrong body) gives a
 //! wrong status.
@@ -241,7 +241,7 @@ fn fixture(text: &str) -> Fixture {
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the fixture's one solve: {e}"));
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.items.push(aligned(&items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -307,7 +307,7 @@ fn walk_text(text: &str) -> Result<String, String> {
 fn run_whole(text: &str) -> Result<u8, String> {
     let files = [blaze_ladder::refusal::SourceFile { path: "src/main.rs", text }];
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::Off };
-    blaze_ladder::run::run_with(&files, "src/main.rs", None, blaze_ladder::run::FrontChoice::New(new), blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
+    blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
 }
 
 /// The row `name`: `HEAD` + `tail` walked over names records (every instance made, the stop's

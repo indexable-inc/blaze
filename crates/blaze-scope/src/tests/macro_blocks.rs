@@ -183,7 +183,7 @@ fn f() {
     assert_eq!(constant(&names, *outer, alloc), enclosing, "the generated module is private to the inner block");
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
     let erased = blaze_own::Erased::new(&frame);
-    let bytes = encode(names.krate(0), alloc).expect("encode both block scopes");
+    let bytes = encode(blaze_own::testing::arena(), names.krate(0)).expect("encode both block scopes");
     let records = NamesRecord::open(Verified::check(crate::resolve::aligned(&bytes, erased.bump())).expect("reopen both block scopes"));
     assert_eq!(constant(&records, *inner, alloc), sibling);
     assert_eq!(constant(&records, *outer, alloc), enclosing);
@@ -311,7 +311,7 @@ fn dollar_crate_in_a_copied_field_names_the_defining_crate() {
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
     let keys = crates.each_ref().map(|c| c.key);
-    let loaded = Loaded([0, 1].map(|i| aligned(&names_record::encode(names.krate(i), alloc).expect("encode names"), bump)));
+    let loaded = Loaded([0, 1].map(|i| aligned(&names_record::encode(blaze_own::testing::arena(), names.krate(i)).expect("encode names"), bump)));
     let records = RecordNames::new(&keys, loaded, alloc);
     let split = expansion_records::write(user, alloc).expect("encode expansions");
     let directory = Directory::open(&split.directory).expect("open expansion directory");

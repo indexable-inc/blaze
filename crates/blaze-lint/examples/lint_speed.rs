@@ -2,85 +2,86 @@
 //! times with every rule on, and prints the bytes per second beside the lexer alone over the same
 //! bytes (the floor) and their ratio.
 //!
-//! `cargo run --release -p blaze-lint --example lint_speed -- crates/blaze-lint/src/engine.rs 200`
+//! `lint_speed crates/blaze-lint/src/engine.rs 200` (the example `lint_speed` of blaze-lint,
+//! built in release; the file is beneath the folder it starts in, granted read only as `src`).
 //!
 //! Prints, for example:
 //! `engine.rs: 98765 bytes, 214 units, 15 rules, 200 times`
 //! `lex (floor)  412.3 MB/s`
 //! `lint         131.0 MB/s  ratio 3.15  findings 57`
 
-#![feature(allocator_api)]
+#![feature(allocator_api, macro_attr)]
 
-use std::hint::black_box;
-use std::process::ExitCode;
-use std::time::Instant;
+use core::hint::black_box;
 
 use blaze_file_items::outline;
 use blaze_lint::{Findings, Rule, RuleSet, Scope, TestBits, Units, lex_floor};
-use blaze_own::AVec;
+use blaze_own::{AVec, format_in};
 use blaze_surface::Edition;
+use bstd::{
+    Cx,
+    args::Args,
+    clock::{Clock, Instant},
+    entry::Error,
+    fs::{Dir, ReadOnly},
+    mem::Heap,
+    out::Out,
+    path::Path,
+};
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let Some(path) = args.next() else {
-        eprintln!("lint_speed: give a .rs file, and how many times to lint it (default 100)");
-        return ExitCode::from(2);
+/// Seconds from `from` to now on the monotonic clock.
+fn seconds_since(clock: &Clock, from: Instant) -> f64 {
+    clock.now().since(from).expect("the monotonic clock does not go back").as_secs_f64()
+}
+
+#[bstd::main(src = dir("."))]
+fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOnly>) -> Result<(), Error> {
+    let Some(path) = args.get(1) else {
+        return Err(Error::new("lint_speed: give a .rs file, and how many times to lint it (default 100)"));
     };
-    let times: u32 = match args.next().map(|n| n.parse::<u32>()) {
+    let times: u32 = match args.get(2).map(|n| n.parse::<u32>()) {
         None => 100,
         Some(Ok(n)) if n > 0 => n,
-        Some(_) => {
-            eprintln!("lint_speed: the count must be a whole number above 0");
-            return ExitCode::from(2);
-        }
+        Some(_) => return Err(Error::new("lint_speed: the count must be a whole number above 0")),
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("lint_speed: reading {path}: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // The entry makes the heap and hands it down: everything below takes `alloc`.
-    let heap = blaze_own::Heap::process();
+    let mut held = cx.bytes();
+    src.read_all(cx, &Path::new(path)?, &mut held)?;
+    let text = core::str::from_utf8(held.as_slice())?;
+    // The entry hands the heap down: everything below takes `alloc`.
     let alloc = heap.alloc();
-    let lines = outline(&text, Edition::E2024, alloc);
+    let lines = outline(text, Edition::E2024, alloc);
     let units = match Units::plan(lines.items(), text.len(), alloc) {
         Ok(units) => units,
-        Err(error) => {
-            eprintln!("lint_speed: {path}: {error:?}");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return Err(Error::new(format_in!(cx.frame(), "lint_speed: {path}: {error:?}").as_str())),
     };
     let file = Scope::file(TestBits::NONE, false, false);
-    let mut out = Findings::new_in(alloc);
+    let mut found = Findings::new_in(alloc);
     let mut scopes: AVec<'_, Scope> = AVec::new_in(alloc);
 
     // Bounded: `times` turns.
-    let start = Instant::now();
+    let start = clock.now();
     let mut tokens = 0usize;
     for _ in 0..times {
-        tokens += lex_floor(black_box(&text));
+        tokens += lex_floor(black_box(text));
     }
-    let lex = start.elapsed().as_secs_f64();
+    let lex = seconds_since(&clock, start);
 
     let mut findings = 0usize;
-    let start = Instant::now();
+    let start = clock.now();
     // Bounded: `times` turns, each one pass per unit.
     for _ in 0..times {
-        out.clear();
-        if let Err(error) = units.lint_all(&RuleSet::ALL, black_box(&text), file, alloc, &mut out, &mut scopes, |_| {}) {
-            eprintln!("lint_speed: {path}: {error:?}");
-            return ExitCode::FAILURE;
+        found.clear();
+        if let Err(error) = units.lint_all(&RuleSet::ALL, black_box(text), file, alloc, &mut found, &mut scopes, |_| {}) {
+            return Err(Error::new(format_in!(cx.frame(), "lint_speed: {path}: {error:?}").as_str()));
         }
-        findings = out.list.len();
+        findings = found.list.len();
     }
-    let lint = start.elapsed().as_secs_f64();
+    let lint = seconds_since(&clock, start);
 
     let bytes = text.len() as f64 * f64::from(times);
-    let name = path.rsplit('/').next().unwrap_or(&path);
-    println!("{name}: {} bytes, {} units, {} rules, {times} times", text.len(), units.list.len(), Rule::ALL.len());
-    println!("lex (floor)  {:.1} MB/s  tokens {}", bytes / lex / 1e6, tokens / times as usize);
-    println!("lint         {:.1} MB/s  ratio {:.2}  findings {findings}", bytes / lint / 1e6, lint / lex);
-    ExitCode::SUCCESS
+    let name = path.rsplit('/').next().unwrap_or(path);
+    out.line(cx, format_args!("{name}: {} bytes, {} units, {} rules, {times} times", text.len(), units.list.len(), Rule::ALL.len()))?;
+    out.line(cx, format_args!("lex (floor)  {:.1} MB/s  tokens {}", bytes / lex / 1e6, tokens / times as usize))?;
+    out.line(cx, format_args!("lint         {:.1} MB/s  ratio {:.2}  findings {findings}", bytes / lint / 1e6, lint / lex))?;
+    Ok(())
 }

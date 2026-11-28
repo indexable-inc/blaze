@@ -12,6 +12,10 @@
 //! The keys must already be uniform (the first word of a BLAKE3 key is). The hash is
 //! [`mix`] of the key plus the seed, a bijection, so distinct keys never share a hash.
 
+use core::alloc::Allocator;
+
+use blaze_own::Vec as OwnVec;
+
 use crate::rng::{SplitMix64, mix};
 
 #[cfg(test)]
@@ -26,25 +30,76 @@ const TRIES_PER_SIZE: u32 = 16;
 /// How a filter starts its encoding: `seed`, segment length, segment count, fingerprints.
 pub const HEADER: usize = 16;
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct Fuse8 {
+/// Why [`Fuse8::decode_in`] refused bytes: each a way the bytes are not ones a build makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuseError {
+    /// Fewer bytes than [`HEADER`].
+    ShortHeader,
+    /// A segment length that is not a power of two up to 2^18.
+    SegmentLength,
+    /// No segments, or more than 2^32 first slots.
+    SegmentCount,
+    /// Fingerprints of another length than the segments take.
+    FingerprintLength,
+}
+
+impl FuseError {
+    /// What the bytes are, as a sentence's predicate ("the filter ...").
+    pub const fn what(self) -> &'static str {
+        match self {
+            FuseError::ShortHeader => "is shorter than its header",
+            FuseError::SegmentLength => {
+                "has a segment length that is not a power of two up to 2^18"
+            }
+            FuseError::SegmentCount => "has no segments or more than 2^32 slots",
+            FuseError::FingerprintLength => {
+                "has fingerprints of another length than its segments take"
+            }
+        }
+    }
+}
+
+impl core::fmt::Display for FuseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the filter {}", self.what())
+    }
+}
+
+/// The filter, its fingerprints in `A`, the allocator its maker names ([`Fuse8::of_in`],
+/// [`Fuse8::decode_in`]).
+#[derive(Clone)]
+pub struct Fuse8<A: Allocator> {
     seed: u64,
     segment_length: u32,
     /// Slots the first of a key's three slots falls in: the segment count times its length.
     first_slots: u32,
     /// `first_slots` plus two segments.
-    fingerprints: Vec<u8>,
+    fingerprints: OwnVec<u8, A>,
 }
 
-impl std::fmt::Debug for Fuse8 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<A: Allocator, B: Allocator> PartialEq<Fuse8<B>> for Fuse8<A> {
+    fn eq(&self, other: &Fuse8<B>) -> bool {
+        self.seed == other.seed
+            && self.segment_length == other.segment_length
+            && self.first_slots == other.first_slots
+            && self.fingerprints.as_slice() == other.fingerprints.as_slice()
+    }
+}
+
+impl<A: Allocator> Eq for Fuse8<A> {}
+
+impl<A: Allocator> core::fmt::Debug for Fuse8<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Fuse8 {{ seed: {:#x}, {} bytes }}", self.seed, self.fingerprints.len())
     }
 }
 
-impl Fuse8 {
-    /// The filter of `keys`; a key given twice is in it once.
-    pub fn of(mut keys: Vec<u64>) -> Fuse8 {
+impl<A: Allocator + Clone> Fuse8<A> {
+    /// The filter of `keys`, its fingerprints and a build's scratch in `alloc`; a key given
+    /// twice is in it once.
+    pub fn of_in(keys: &[u64], alloc: A) -> Fuse8<A> {
+        // alloc: a build's scratch, the keys sorted once per build
+        let mut keys = OwnVec::from_slice_in(keys, alloc.clone());
         keys.sort_unstable();
         keys.dedup();
         let (segment_length, mut segments) = sizes(keys.len());
@@ -57,10 +112,14 @@ impl Fuse8 {
                 seed: seeds.next_u64(),
                 segment_length,
                 first_slots,
-                // alloc: the filter's fingerprints, once per build
-                fingerprints: vec![0; (first_slots + 2 * segment_length) as usize],
+                // alloc: the filter's fingerprints, once per seed tried
+                fingerprints: OwnVec::from_elem_in(
+                    0,
+                    (first_slots + 2 * segment_length) as usize,
+                    alloc.clone(),
+                ),
             };
-            if filter.fill(&keys) {
+            if filter.fill(&keys, alloc.clone()) {
                 return filter;
             }
             failed += 1;
@@ -68,6 +127,49 @@ impl Fuse8 {
                 segments += 1;
             }
         }
+    }
+
+    /// The filter `bytes` encode, all of them, its fingerprints copied into `alloc`; refused,
+    /// saying why, unless its sizes are ones a build makes and its fingerprints are exactly as
+    /// long as they say.
+    pub fn decode_in(bytes: &[u8], alloc: A) -> Result<Fuse8<A>, FuseError> {
+        let Some((header, fingerprints)) = bytes.split_first_chunk::<HEADER>() else {
+            return Err(FuseError::ShortHeader);
+        };
+        let word =
+            |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("four bytes"));
+        let seed = u64::from_le_bytes(header[..8].try_into().expect("eight bytes"));
+        let (segment_length, segments) = (word(8), word(12));
+        if !segment_length.is_power_of_two() || segment_length > SEGMENT_MOST {
+            return Err(FuseError::SegmentLength);
+        }
+        let Some(first_slots) = segments.checked_mul(segment_length).filter(|_| segments > 0)
+        else {
+            return Err(FuseError::SegmentCount);
+        };
+        if fingerprints.len() as u64 != u64::from(first_slots) + 2 * u64::from(segment_length) {
+            return Err(FuseError::FingerprintLength);
+        }
+        // alloc: the decoded filter owns its fingerprints, once per filter received
+        let fingerprints = OwnVec::from_slice_in(fingerprints, alloc);
+        Ok(Fuse8 { seed, segment_length, first_slots, fingerprints })
+    }
+}
+
+impl<A: Allocator> Fuse8<A> {
+    /// Its encoding, appended to `out`: [`HEADER`] bytes, then the fingerprints.
+    pub fn encode_into(&self, out: &mut OwnVec<u8, impl Allocator>) {
+        out.extend_from_slice(&self.header());
+        out.extend_from_slice(&self.fingerprints);
+    }
+
+    /// The first [`HEADER`] bytes of its encoding: seed, segment length, segment count.
+    fn header(&self) -> [u8; HEADER] {
+        let mut header = [0; HEADER];
+        header[..8].copy_from_slice(&self.seed.to_le_bytes());
+        header[8..12].copy_from_slice(&self.segment_length.to_le_bytes());
+        header[12..].copy_from_slice(&(self.first_slots / self.segment_length).to_le_bytes());
+        header
     }
 
     /// Whether `key` may be in it: always when it was built of `key`.
@@ -81,37 +183,6 @@ impl Fuse8 {
     /// The bytes of its encoding.
     pub fn encoded_len(&self) -> usize {
         HEADER + self.fingerprints.len()
-    }
-
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.seed.to_le_bytes());
-        out.extend_from_slice(&self.segment_length.to_le_bytes());
-        out.extend_from_slice(&(self.first_slots / self.segment_length).to_le_bytes());
-        out.extend_from_slice(&self.fingerprints);
-    }
-
-    /// The filter `bytes` encode, all of them; refused, saying why, unless its sizes are ones
-    /// a build makes and its fingerprints are exactly as long as they say.
-    pub fn decode(bytes: &[u8]) -> Result<Fuse8, &'static str> {
-        let Some((header, fingerprints)) = bytes.split_first_chunk::<HEADER>() else {
-            return Err("is shorter than its header");
-        };
-        let word =
-            |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("four bytes"));
-        let seed = u64::from_le_bytes(header[..8].try_into().expect("eight bytes"));
-        let (segment_length, segments) = (word(8), word(12));
-        if !segment_length.is_power_of_two() || segment_length > SEGMENT_MOST {
-            return Err("has a segment length that is not a power of two up to 2^18");
-        }
-        let Some(first_slots) = segments.checked_mul(segment_length).filter(|_| segments > 0)
-        else {
-            return Err("has no segments or more than 2^32 slots");
-        };
-        if fingerprints.len() as u64 != u64::from(first_slots) + 2 * u64::from(segment_length) {
-            return Err("has fingerprints of another length than its segments take");
-        }
-        // alloc: the decoded filter owns its fingerprints, once per filter received
-        Ok(Fuse8 { seed, segment_length, first_slots, fingerprints: fingerprints.to_vec() })
     }
 
     /// The three slots of `hash`: the first by its high bits across the first slots, the
@@ -129,21 +200,23 @@ impl Fuse8 {
     }
 
     /// Sets the fingerprints so each of `keys` (distinct) is in it; false when its hashes
-    /// under this seed do not peel.
-    fn fill(&mut self, keys: &[u64]) -> bool {
+    /// under this seed do not peel. Its scratch is in `scratch`.
+    fn fill<S: Allocator + Clone>(&mut self, keys: &[u64], scratch: S) -> bool {
         let slots = self.fingerprints.len();
         // alloc: a build's scratch, once per seed tried
-        let mut hashes: Vec<u64> =
-            keys.iter().map(|&key| mix(key.wrapping_add(self.seed))).collect();
+        let mut hashes = OwnVec::with_capacity_in(keys.len(), scratch.clone());
+        for &key in keys {
+            hashes.push(mix(key.wrapping_add(self.seed)));
+        }
         // In order of first slot, so the counts fill a segment at a time.
         hashes.sort_unstable();
         // Per slot: the keys hashing to it times four, plus the xor of which of each key's
         // three slots it is; and the xor of their hashes, which is the key's when one is left.
         // alloc: a build's scratch, once per seed tried
-        let mut count = vec![0u8; slots];
+        let mut count = OwnVec::from_elem_in(0u8, slots, scratch.clone());
         // alloc: a build's scratch, once per seed tried
-        let mut xor = vec![0u64; slots];
-        for &hash in &hashes {
+        let mut xor = OwnVec::from_elem_in(0u64, slots, scratch.clone());
+        for &hash in hashes.iter() {
             for (which, at) in self.slots(hash).into_iter().enumerate() {
                 if count[at] >= u8::MAX - 4 {
                     return false;
@@ -153,10 +226,14 @@ impl Fuse8 {
             }
         }
         // alloc: a build's scratch, once per seed tried
-        let mut alone: Vec<u32> =
-            (0..slots as u32).filter(|&at| count[at as usize] >> 2 == 1).collect();
+        let mut alone = OwnVec::new_in(scratch.clone());
+        for at in 0..slots as u32 {
+            if count[at as usize] >> 2 == 1 {
+                alone.push(at);
+            }
+        }
         // alloc: a build's scratch, once per seed tried
-        let mut peeled: Vec<(u64, u8)> = Vec::with_capacity(keys.len());
+        let mut peeled: OwnVec<(u64, u8), S> = OwnVec::with_capacity_in(keys.len(), scratch);
         while let Some(at) = alone.pop() {
             let at = at as usize;
             if count[at] >> 2 != 1 {

@@ -29,7 +29,8 @@ pub struct Handle<T> {
     _of: PhantomData<fn() -> T>,
 }
 
-const _: () = assert!(mem::size_of::<Handle<String>>() == 8);
+// Eight bytes whatever `T` is, a large one included.
+const _: () = assert!(mem::size_of::<Handle<[u64; 4]>>() == 8);
 
 impl<T> Handle<T> {
     pub const fn index(self) -> u32 {

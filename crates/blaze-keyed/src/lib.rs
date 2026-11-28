@@ -163,7 +163,7 @@ pub enum Plant {
 
 #[cfg(test)]
 thread_local! {
-    pub static PLANT: std::cell::Cell<Plant> = const { std::cell::Cell::new(Plant::None) };
+    pub static PLANT: core::cell::Cell<Plant> = const { core::cell::Cell::new(Plant::None) };
 }
 
 /// Whether `plant` is planted: only ever in this crate's tests.

@@ -3,7 +3,7 @@
 //! names it and whose [`Owner`] says who ends it: the job running it, or what stands in a job's
 //! place (never nothing). A block that does not leaves its time unaccounted for.
 
-use std::fmt::Write as _;
+use core::fmt::Write as _;
 
 use crate::pump::Waiting;
 

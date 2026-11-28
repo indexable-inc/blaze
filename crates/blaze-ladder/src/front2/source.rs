@@ -39,6 +39,7 @@ use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::{Names, Place};
 use blaze_scope::task::{ItemText, MacroBody, MacroSrc, Variant};
 use blaze_surface::{CrateRootView, Def, Edition, ItemDetail, ItemIndex, ItemKind, Namespace, ScopeView, ThroughScratch};
+use bstd::sync::{Agree, AssumedPure, Memo, MemoOpts, MemoTryError};
 
 mod item_grain;
 
@@ -815,12 +816,19 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn macro_body_of(self, module: ItemKey, written: Written<'_, &str>) -> Result<Option<MacroBody<'n>>, PathError> {
-        let found = self.item_at(module, Namespace::Macros, written, Alloc::global())?;
+        // The walk's scratch is a task frame of its own, given back when the path is found.
+        let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            self.item_at(module, Namespace::Macros, written, scratch.handle())
+        })?;
         Ok(found.macro_src.map(|s| s.body))
     }
 
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
-        let found = self.item_at(module, Namespace::Macros, written, Alloc::global())?;
+        let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            self.item_at(module, Namespace::Macros, written, scratch.handle())
+        })?;
         let owner: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(found.krate);
         Ok(MacroAt { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition })
     }
@@ -844,12 +852,16 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             return false;
         }
         // The texts table has no order of its own: sorted here, so both sources give one order.
-        let mut rows: AVec<'static, (ItemKey, ItemKey)> = AVec::new_in(Alloc::global());
-        rows.extend(self.items(krate).map(|(key, module, _)| (key, module)));
-        rows.sort_unstable_by_key(|&(key, _)| key);
-        for &(key, module) in rows.iter() {
-            each(key, module);
-        }
+        // The sorted copy is a task frame's, given back when every row is handed out.
+        blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            let mut rows: AVec<'_, (ItemKey, ItemKey)> = AVec::new_in(scratch.handle());
+            rows.extend(self.items(krate).map(|(key, module, _)| (key, module)));
+            rows.sort_unstable_by_key(|&(key, _)| key);
+            for &(key, module) in rows.iter() {
+                each(key, module);
+            }
+        });
         true
     }
 
@@ -1068,11 +1080,13 @@ pub struct LoadedExpansion<'n> {
     pub origins: Option<(&'n [u8], &'n [u8])>,
 }
 
-/// The origin parts the loader's text reads brought with them, by (crate, call), until
-/// [`NamesSource::text_marks`] takes them: what lets one store read serve an expansion's text
-/// and its marks (F4). Bounded by the expansion rows of the records' items records (each call
-/// is read through the items memo once, `ItemsRecord::whole`'s `seen`), and an entry leaves
-/// when its marks are made, so it holds only texts read and not yet marked.
+/// The origin parts the loader's text reads brought with them, by (crate, call): what lets one
+/// store read serve an expansion's text and its marks (F4). Kept, never taken:
+/// [`NamesSource::text_marks`], `call_origin` and `call_text` each peek them, so two racing
+/// computations of one call's marks see the same parts (shared-memo.md: `marks` pure of its
+/// key). Bounded by the expansion rows of the records' items records (each call is read
+/// through the items memo once, `ItemsRecord::whole`'s `seen`); an entry is two slices of a
+/// record, so keeping it costs a map row a read text.
 type OriginParts<'n> = RefCell<HashMap<(usize, ItemKey), Option<(&'n [u8], &'n [u8])>, Alloc<'n>>>;
 
 /// The loader the two readers hold: the caller's, with "no record kept" filed in the log, and
@@ -1319,8 +1333,9 @@ pub struct Records<'n> {
     /// them (the guard: blaze-cli engine_bodies.rs measures it per body).
     frame: &'n blaze_mem::Frame,
     /// What [`NamesSource::key_beginning`] answered, by the 16 bytes asked: one search per key
-    /// per command.
-    beginnings: RefCell<HashMap<[u8; 16], Option<ItemKey>, Alloc<'n>>>,
+    /// per command (more only where askers race), a search that could not answer not kept. At
+    /// most [`MOST_BEGINNINGS`].
+    beginnings: Memo<[u8; 16], Option<ItemKey>, Alloc<'n>>,
     /// A test's planted bug: the crate whose impl rows are withheld ([`Records::plant_no_impls`]).
     no_impls: Cell<Option<usize>>,
     /// A test's planted bug: the impl whose bucket row is withheld
@@ -1349,8 +1364,9 @@ pub struct Records<'n> {
     /// calls nothing that walks again, so the borrow is never contended.
     scratch: RefCell<ThroughScratch<'n>>,
     /// Per-crate `#![blaze::...]` extension flags detected once from file 0 (`Records::blaze_extensions`),
-    /// avoiding repeated full scans of crate root files on every lowered item head.
-    extensions: AVec<'n, OnceCell<parser::Extensions>>,
+    /// avoiding repeated full scans of crate root files on every lowered item head. A root that
+    /// did not read is not kept.
+    extensions: Memo<usize, parser::Extensions, Alloc<'n>>,
     /// Per-crate written-local item start cache (`local_position::in_source`), built lazily once
     /// per crate on the first written-local source-position lookup so repeated publications do
     /// not rescan every enclosing body in the crate.
@@ -1365,16 +1381,16 @@ pub struct Records<'n> {
 /// workspace writes on the order of 10^5 expansions.
 pub const MOST_MARKED_TEXTS: usize = 1 << 20;
 
+/// The most 16-byte beginnings one [`Records`] keeps (rule 18): past it a new one is refused by
+/// name (a gap), never searched unkept. Each key a command names in a mark is asked once.
+pub const MOST_BEGINNINGS: usize = 1 << 20;
+
 impl<'n> Records<'n> {
     /// `keys`: each crate's key by index (index 0 the program's own), as `load` and `log` know
     /// the crates. Nothing is read here.
     pub fn new(keys: &'n [CrateItemKey], load: &'n dyn Load<'n>, log: &'n Log<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'n>) -> Records<'n> {
         let origin_parts: ARc<'n, OriginParts<'n>> = ARc::new_in(RefCell::new(HashMap::new_in(alloc)), alloc);
         let bump = frame.alloc(Erased::new(frame)).bump();
-        let mut extensions = AVec::with_capacity_in(keys.len(), alloc);
-        for _ in 0..keys.len() {
-            extensions.push(OnceCell::new());
-        }
         Records {
             paths: VerifiedNames::new(keys, load, log, alloc),
             items: RecordItems::new(keys, Loader { load, log, origins: origin_parts.local_share() }, bump),
@@ -1385,7 +1401,7 @@ impl<'n> Records<'n> {
             log,
             head_lowerings: super::heads::HeadLowerings::default(),
             frame,
-            beginnings: RefCell::new(HashMap::new_in(alloc)),
+            beginnings: Memo::new(MemoOpts { name: "names.beginnings", alloc, most: MOST_BEGINNINGS, agree: Agree::By(PartialEq::eq) }),
             no_impls: Cell::new(None),
             no_bucket_impl: Cell::new(None),
             incoherent: Cell::new(None),
@@ -1394,7 +1410,7 @@ impl<'n> Records<'n> {
             marks: RefCell::new(HashMap::new_in(alloc)),
             origins_opened: Cell::new(0),
             scratch: RefCell::new(ThroughScratch::new_in(alloc)),
-            extensions,
+            extensions: Memo::new(MemoOpts { name: "names.extensions", alloc, most: keys.len(), agree: Agree::By(PartialEq::eq) }),
             local_starts: RefCell::new(HashMap::new_in(alloc)),
             alloc,
         }
@@ -1618,27 +1634,36 @@ impl<'n> Records<'n> {
     /// record is opened to find it), then that crate's item rows, its module rows, and its
     /// variant table (`blaze_scope::items_record::variants`, sorted by variant key): three
     /// binary searches at most, no crate scanned.
-    fn find_beginning(&'n self, first: [u8; 16]) -> Option<ItemKey> {
+    ///
+    /// `Ok(None)`: no key begins so (a fact of the records, kept). `Err(Voided)`: the answer
+    /// could not be had (a record or a row did not read, or two keys begin alike), its error
+    /// filed: not kept, so each asker meets it and files it again (shared-memo.md).
+    fn find_beginning(&'n self, first: [u8; 16]) -> Result<Option<ItemKey>, Voided> {
         let mut whole = [0u8; 32];
         whole[..16].copy_from_slice(&first);
-        let krate = self.items.crate_of(ItemKey(blaze_id::ContentId(whole)))?;
-        let record = self.items_of(krate)?;
+        let Some(krate) = self.items.crate_of(ItemKey(blaze_id::ContentId(whole))) else {
+            return Ok(None);
+        };
+        let Some(record) = self.items_of(krate) else {
+            return Err(Voided);
+        };
         let item_at = |i: usize| self.read(krate, record.identity_at(i)).flatten().map(|row| row.key);
         match self.one_beginning(krate, first, record.items(), &item_at) {
-            Beginning::One(key) => return Some(key),
-            Beginning::Void => return None,
+            Beginning::One(key) => return Ok(Some(key)),
+            Beginning::Void => return Err(Voided),
             Beginning::Absent => {}
         }
         let module_at = |i: usize| self.read(krate, record.module_at(i)).flatten().map(|row| row.key);
         match self.one_beginning(krate, first, record.modules(), &module_at) {
-            Beginning::One(key) => return Some(key),
-            Beginning::Void => return None,
+            Beginning::One(key) => return Ok(Some(key)),
+            Beginning::Void => return Err(Voided),
             Beginning::Absent => {}
         }
         let variant_at = |i: usize| self.read(krate, record.variant_at(i)).flatten().map(|row| row.0);
         match self.one_beginning(krate, first, record.variant_rows(), &variant_at) {
-            Beginning::One(key) => Some(key),
-            Beginning::Void | Beginning::Absent => None,
+            Beginning::One(key) => Ok(Some(key)),
+            Beginning::Absent => Ok(None),
+            Beginning::Void => Err(Voided),
         }
     }
 }
@@ -1767,6 +1792,11 @@ fn first_16(key: ItemKey) -> [u8; 16] {
     first
 }
 
+/// [`Records::find_beginning`] could not answer: its error is filed in the log by the asker
+/// that met it, and the beginnings memo keeps nothing for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Voided;
+
 /// What a sorted table holds for 16 leading bytes ([`Records::one_beginning`]).
 enum Beginning {
     One(ItemKey),
@@ -1842,14 +1872,25 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn blaze_extensions(self, krate: usize) -> parser::Extensions {
-        let Some(cell) = self.extensions.get(krate) else {
+        if krate >= self.keys.len() {
+            return parser::Extensions::NONE;
+        }
+        if let Some(found) = self.extensions.get(&krate) {
+            return *found;
+        }
+        // The read is outside the memo: a root that did not read files its error here and is not
+        // kept as "no extensions" for every later asker.
+        let Some(text) = self.file_text(krate, 0) else {
             return parser::Extensions::NONE;
         };
-        *cell.get_or_init(|| {
-            self.file_text(krate, 0)
-                .map(blaze_file_items::detect_blaze_extensions)
-                .unwrap_or(parser::Extensions::NONE)
-        })
+        // Pure by type: it captures only the root's text.
+        match self.extensions.get_or_compute(krate, move |_: &usize| blaze_file_items::detect_blaze_extensions(text)) {
+            Ok(found) => *found,
+            Err(_) => {
+                self.gap("a crate's `#![blaze::...]` extensions: the extensions memo is past its bound or its allocator refused", None);
+                parser::Extensions::NONE
+            }
+        }
     }
 
     /// The link closure (linked.rs `Linked::closure`, the one work list) over what each
@@ -2084,7 +2125,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
 
     fn call_origin(self, krate: usize, call: ItemKey) -> Result<super::expansion_origin::CallOrigin<'n>, super::expansion_origin::Unmapped> {
         // The origins' two parts as `call_text` reads them: those the text's read brought
-        // (`OriginParts`), peeked, never taken (`text_marks` takes them); else one loader read.
+        // (`OriginParts`), peeked as `text_marks` peeks them; else one loader read.
         // The calling entry is then found in the items record and today's text of its file
         // (program/lazy/seam_rules.rs `recorded_call_origin`). Before (tempo tests t0850,
         // 2026-11-21): refused here by name, so no item a derive or an attribute macro wrote
@@ -2109,8 +2150,8 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         use blaze_scope::expansion_origins::CallView;
         // The call part alone (`CallView::open`: its fixed words, no column), which the
         // expansion's record keeps: the parts the text's read brought (`Loader`'s
-        // `LoadItems::expansion`), peeked, never taken (`text_marks` takes them); a call whose
-        // parts were taken or whose text was not read here is one loader read.
+        // `LoadItems::expansion`), peeked as `text_marks` peeks them; a call whose text was not
+        // read here is one loader read.
         let kept = self.origin_parts.borrow().get(&(krate, call)).copied();
         let parts = match kept {
             Some(parts) => parts,
@@ -2163,7 +2204,10 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             // read above went through the loader (only it fills the items memo of these
             // records), so a missing entry is a broken invariant, filed by name (rule 3), never
             // a second read.
-            let kept = self.origin_parts.borrow_mut().remove(&(krate, call));
+            // Peeked, never taken (`OriginParts`): a second computation of these marks finds
+            // the same parts. Before (2026-11-27): taken here, so it found none, filed a gap and
+            // answered `NoExpansion`, disagreeing with the first.
+            let kept = self.origin_parts.borrow().get(&(krate, call)).copied();
             // The planted bug (tests/front2_token_mark_bodies.rs): the second read F4 removed.
             let kept = if self.reread_origins.get() { self.load.expansion(krate, call).map(|read| read.origins) } else { kept };
             let Some(parts) = kept else {
@@ -2505,12 +2549,21 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn key_beginning(self, first: [u8; 16]) -> Option<ItemKey> {
-        if let Some(found) = self.beginnings.borrow().get(&first) {
-            return *found;
+        let search = AssumedPure::new(
+            "the search reads only the verified items records, which a Records never changes, through `&Records`, \
+             whose type holds `Cell`s for test plants and other caches: pure by type once the records are a \
+             shared read-only view (shared-memo.md, the per-cache table)",
+            move |first: &[u8; 16]| self.find_beginning(*first),
+        );
+        match self.beginnings.get_or_try_compute_assumed(first, search) {
+            Ok(found) => *found,
+            // Its error was filed where it was met, by this asker.
+            Err(MemoTryError::Failed(Voided)) => None,
+            Err(MemoTryError::Memo(_)) => {
+                self.gap("which item key begins with 16 bytes: the beginnings memo is past its bound or its allocator refused", None);
+                None
+            }
         }
-        let found = self.find_beginning(first);
-        self.beginnings.borrow_mut().insert(first, found);
-        found
     }
 
     fn declared_lifetimes(self, key: ItemKey) -> Option<u32> {
@@ -2638,8 +2691,8 @@ mod tests {
         ];
         let solved = resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump)
             .expect("solve test crates");
-        let n0 = aligned(&names_record::encode(&solved.crates()[0], g).expect("encode n0"), bump);
-        let n1 = aligned(&names_record::encode(&solved.crates()[1], g).expect("encode n1"), bump);
+        let n0 = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]).expect("encode n0"), bump);
+        let n1 = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[1]).expect("encode n1"), bump);
         let i0 = aligned(&items_record::encode(&solved.crates()[0], g).expect("encode i0"), bump);
         let i1 = aligned(&items_record::encode(&solved.crates()[1], g).expect("encode i1"), bump);
         let p0 = Verified::check(n0).expect("verify n0");

@@ -16,11 +16,14 @@ doctest = false
 [dependencies]
 blaze-core.workspace = true
 blaze-graph.workspace = true
+blaze-hex.workspace = true
 blaze-ids.workspace = true
 blaze-store-check.workspace = true
 
 [dev-dependencies]
 blaze-alloc-count.workspace = true
+# The tests' `bytes::Paths`, from the CPU's features as a driver detects them.
+blaze-sys.workspace = true
 
 [lints]
 workspace = true

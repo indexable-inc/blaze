@@ -3,7 +3,7 @@
 //! harness uses. Each expectation is from LIR's own semantics (docs/v2/plan/design/lir.md and
 //! the operation's doc in op.rs), quoted at the test, and IEEE 754 binary64.
 
-use std::alloc::Global;
+use blaze_own::testing::TestHeap;
 
 use super::{EvalError, Outcome, Val, agree, run_in};
 use crate::{
@@ -19,8 +19,8 @@ const NAN: u128 = 0x7FF8_0000_0000_0000;
 const ONE: u128 = 0x3FF0_0000_0000_0000;
 
 /// A builder of a function taking nothing and returning `rets`, its entry block begun.
-fn start(rets: &[Ty]) -> Builder<Global, Full> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn start(rets: &[Ty]) -> Builder<TestHeap, Full> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let rets: Vec<Param> = rets.iter().map(|&it| Param::of(it)).collect();
     let sig = b.sig(Conv::C, Variadic::No, &[], &rets);
     b.set_signature(sig);
@@ -29,8 +29,8 @@ fn start(rets: &[Ty]) -> Builder<Global, Full> {
     b
 }
 
-fn ran(f: &Func<Global>) -> Outcome<Global> {
-    run_in(f.view(), &[], FUEL, Global).expect("the evaluator runs it")
+fn ran(f: &Func<TestHeap>) -> Outcome<TestHeap> {
+    run_in(f.view(), &[], FUEL, TestHeap).expect("the evaluator runs it")
 }
 
 /// `0.1 + 0.2` in binary64 is the double just above 0.3, bits 0x3FD3333333333334, rounded to
@@ -45,7 +45,7 @@ fn f64_addition_rounds_as_ieee_754() {
     let sum = b.binary(Op::Fadd, Flags::NONE, a, c);
     b.ret(&[sum]);
     let f = b.finish_checked().expect("f builds");
-    assert_eq!(ran(&f), Outcome::<Global>::Returned(vec![Val::Int(0x3FD3_3333_3333_3334)]));
+    assert_eq!(ran(&f), Outcome::<TestHeap>::Returned([Val::Int(0x3FD3_3333_3333_3334)].to_vec_in(TestHeap)));
 }
 
 /// `fcmp` with a NaN: an unordered condition holds (`uno NaN, 1.0` is 1, `une NaN, NaN` is 1)
@@ -60,7 +60,7 @@ fn comparisons_with_nan_are_unordered() {
     let une = b.fcmp(FloatCond::Une, nan, nan);
     b.ret(&[uno, oeq, une]);
     let f = b.finish_checked().expect("f builds");
-    assert_eq!(ran(&f), Outcome::<Global>::Returned(vec![Val::Int(1), Val::Int(0), Val::Int(1)]));
+    assert_eq!(ran(&f), Outcome::<TestHeap>::Returned([Val::Int(1), Val::Int(0), Val::Int(1)].to_vec_in(TestHeap)));
 }
 
 /// `fptosi`/`fptoui`: "Saturates (Rust's `as`), unless `in_range` (`to_int_unchecked`). NaN is
@@ -80,8 +80,8 @@ fn float_to_integer_saturates_and_nan_is_zero() {
     let e = b.convert(Op::FptoUi, Flags::NONE, Ty::I8, wide);
     b.ret(&[a, c, d, e]);
     let f = b.finish_checked().expect("f builds");
-    let want = vec![Val::Int(0x7FFF_FFFF), Val::Int(0), Val::Int(0), Val::Int(255)];
-    assert_eq!(ran(&f), Outcome::<Global>::Returned(want));
+    let want = [Val::Int(0x7FFF_FFFF), Val::Int(0), Val::Int(0), Val::Int(255)].to_vec_in(TestHeap);
+    assert_eq!(ran(&f), Outcome::<TestHeap>::Returned(want));
 }
 
 /// `fmin_num`: "a NaN operand gives the other", so `fmin_num NaN, 2.0` is 2.0; of +0 and -0
@@ -90,7 +90,7 @@ fn float_to_integer_saturates_and_nan_is_zero() {
 #[test]
 fn fmin_num_takes_the_number_and_refuses_signed_zeros() {
     let two = 0x4000_0000_0000_0000;
-    let min = |a: u128, c: u128| -> (Func<Global>, Value) {
+    let min = |a: u128, c: u128| -> (Func<TestHeap>, Value) {
         let mut b = start(&[Ty::F64]);
         let (a, c) = (b.fconst(Ty::F64, a), b.fconst(Ty::F64, c));
         let m = b.binary(Op::FminNum, Flags::NONE, a, c);
@@ -98,9 +98,9 @@ fn fmin_num_takes_the_number_and_refuses_signed_zeros() {
         (b.finish_checked().expect("f builds"), m)
     };
     let (f, _) = min(NAN, two);
-    assert_eq!(ran(&f), Outcome::<Global>::Returned(vec![Val::Int(two)]));
+    assert_eq!(ran(&f), Outcome::<TestHeap>::Returned([Val::Int(two)].to_vec_in(TestHeap)));
     let (f, m) = min(0, 1 << 63);
-    let refused = run_in(f.view(), &[], FUEL, Global).map(|_| ());
+    let refused = run_in(f.view(), &[], FUEL, TestHeap).map(|_| ());
     let what = "an `fmin_num` or `fmax_num` of +0 and -0, whose result LIR leaves open";
     assert_eq!(refused, Err(EvalError::Unsupported { inst: m.0 as usize, op: Op::FminNum, what }));
 }

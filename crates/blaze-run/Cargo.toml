@@ -16,14 +16,16 @@ doctest = false
 # The crate's small types (keys, record handles, slots, threads) are its own until the crates
 # that own them are built on the new item layer; lib.rs says which each becomes.
 [dependencies]
-# `events`: a run's event stream as records in columns. Its `record!` names `::std`, the one
-# reason the crate links std. By path: the workspace entry turns on its `serde`.
+# `events`: a run's event stream as records in columns, written into a `blaze_own::Vec`
+# (`Writer<Own<_>>`). By path: the workspace entry turns on its `serde`.
 blaze-format.workspace = true
 # Every collection: `Vec`, `VecDeque`, `SortedMap`, `SortedSet`, `Soa` (no `alloc`).
 blaze-own.workspace = true
 # The two insert-heavy maps (the tier's reverse map, the suite's postings), where a sorted
 # vector would shift its tail on almost every insert.
 blaze-hash.workspace = true
+# A key's digits in an error (its first eight bytes) and in a report's JSON (all 32).
+blaze-hex.workspace = true
 # `wire` and `zygote`: a test report's digest (a torn report is refused) and the digest of a
 # test's whole output; `child`: an outside read's name.
 blaze-blake3.workspace = true
@@ -34,8 +36,9 @@ blaze-sim.workspace = true
 [dev-dependencies]
 # `check` and `control`: every machine's simulation and its planted-bug controls.
 blaze-sim.workspace = true
-# `Alloc::global()`, the handle the simulations hand every machine.
-blaze-own = { workspace = true, features = ["std"] }
+# `blaze_own::testing::heap().alloc()`, the tests' root allocator the simulations hand every
+# machine.
+blaze-own = { workspace = true, features = ["testing"] }
 # `sim/declare.rs`: the run wire's bytes (`blaze_launch::wire::run`) between the parent and
 # the simulated program.
 blaze-launch.workspace = true

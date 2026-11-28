@@ -664,7 +664,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Some(b' ' | b'\t' | b'\n' | b'\r' | b'_') => {
                     self.at += 1;
                 }
-                Some(b) => match hex_nibble(b) {
+                Some(b) => match blaze_hex::nibble(b) {
                     Some(nibble) => {
                         self.at += 1;
                         match high.take() {
@@ -859,7 +859,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 out.push(ch);
                 return Ok(pos + 1);
             }
-            let Some(nibble) = hex_nibble(b) else {
+            let Some(nibble) = blaze_hex::nibble(b) else {
                 return Err(self.unexpected(pos, Expected::HexDigit));
             };
             digits += 1;
@@ -1020,20 +1020,11 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn hex4(bytes: &[u8], at: usize) -> Option<u32> {
     let digits = bytes.get(at..at + 4)?;
     let mut value: u32 = 0;
     for &d in digits {
-        let nibble = hex_nibble(d)?;
+        let nibble = blaze_hex::nibble(d)?;
         value = (value << 4) | u32::from(nibble);
     }
     Some(value)

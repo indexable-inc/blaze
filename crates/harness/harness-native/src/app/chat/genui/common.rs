@@ -509,7 +509,7 @@ impl App {
     fn gen_on_under(&self, want: impl Fn(&On) -> bool) -> Option<(u64, On)> {
         let w = self.world.world_ref();
         let h = w.entity_named(APP).target(Hovered::id(), 0)?;
-        std::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n).filter(|o| want(o)).map(|o| (*n.id(), o)))
+        core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n).filter(|o| want(o)).map(|o| (*n.id(), o)))
     }
 
     /// Send element `el`'s handler `key` (one of [`HANDLERS`]'s) with `value`, when it has one and is still there.
@@ -529,7 +529,7 @@ impl App {
 
     /// Element `el` takes the keys (None: none does): the one that had them hears onBlur, `el` onFocus.
     fn gen_focus(&self, el: Option<u64>) {
-        let was = std::mem::replace(&mut self.gen_prims.borrow_mut().keys, el);
+        let was = core::mem::replace(&mut self.gen_prims.borrow_mut().keys, el);
         if was == el {
             return;
         }
@@ -655,7 +655,7 @@ impl App {
             self.gen_prims.borrow_mut().keys = None;
         }
         let over = self.gen_on_under(|o| o.has("hover")).map(|(el, _)| el);
-        let was = std::mem::replace(&mut self.gen_prims.borrow_mut().over, over);
+        let was = core::mem::replace(&mut self.gen_prims.borrow_mut().over, over);
         if over != was {
             if let Some(el) = was.filter(|el| alive(*el)) {
                 self.gen_emit(el, "hover", Value::Bool(false));

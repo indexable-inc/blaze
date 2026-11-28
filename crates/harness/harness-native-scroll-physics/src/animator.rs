@@ -33,6 +33,8 @@
 
 #![allow(clippy::float_cmp)]
 
+use blaze_math::{ceil, floor, sqrt};
+
 // ---------------------------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------------------------
@@ -117,7 +119,7 @@ impl Vec2 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub origin: Vec2,
     pub size: Vec2,
@@ -159,7 +161,7 @@ impl Phase {
 }
 
 /// One `NSEventTypeScrollWheel` event as the scroll view sees it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct WheelEvent {
     /// `scrollingDeltaX/Y` (points for precise events, lines for line wheels).
     pub delta: Vec2,
@@ -172,7 +174,7 @@ pub struct WheelEvent {
 }
 
 /// `_NSScrollingPredominantAxisFilter.predominantAxisMode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AxisFilterMode {
     /// 0: pass both axes.
     Both,
@@ -187,7 +189,7 @@ pub enum AxisFilterMode {
 
 /// How the behaviour chooses the axis mode when a gesture starts
 /// (`-[NSScrollingBehaviorSingleThreadedVBL _scrollView:scrollingWillBeginWithDelta:]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AxisModePolicy {
     /// `_scrollingModeForAxis:` is 0 for both axes: `usesPredominantAxisScrolling ? 3 : 0`.
     /// A default `NSScrollView` reports mode 3 (measured, `axis=3` in every trace).
@@ -199,7 +201,7 @@ pub enum AxisModePolicy {
     LockToFirstEvent,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Geometry {
     /// `-[NSScrollingBehaviorSingleThreadedVBL scrollableFrame]`: origin = the constrained
     /// minimum clip origin, size = max(clip size, effective document size).
@@ -249,7 +251,7 @@ impl Geometry {
 /// Arguments of `-[_NSScrollingMomentumCalculator initWithInitialOrigin:velocity:documentFrame:
 /// constrainedClippingOrigin:clippingSize:tolerance:]` as `-[NSScrollingAnimator
 /// _momentumCalulatorWithOffset:velocity:] +156..+204` passes them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct MomentumInit {
     /// Current clip origin.
     pub initial_origin: Vec2,
@@ -267,6 +269,11 @@ pub struct MomentumInit {
 
 /// The subset of `_NSScrollingMomentumCalculator` that `NSScrollingAnimator` uses.
 pub trait MomentumCalculator {
+    /// `-[_NSScrollingMomentumCalculator initWithInitialOrigin:...]`: a calculator for one coast. The animator holds its
+    /// calculator by value (`ScrollAnimator<M>`), so starting one allocates nothing.
+    fn start(init: &MomentumInit) -> Self
+    where
+        Self: Sized;
     /// `positionAfterDuration:` — absolute clip origin `t` seconds after momentum start.
     fn position_after_duration(&self, t: f64) -> Vec2;
     /// `velocityAfterDuration:` — scalar speed (points/s) along the initial velocity direction.
@@ -281,13 +288,11 @@ pub trait MomentumCalculator {
     fn is_rubber_banding_after_duration(&self, t: f64) -> bool;
 }
 
-pub type MomentumFactory = Box<dyn FnMut(&MomentumInit) -> Box<dyn MomentumCalculator>>;
-
 // ---------------------------------------------------------------------------------------------
 // Velocity filter (_NS1DVelocityFilter)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct VelocityFilter1D {
     /// `_maxAllowedVelocity`; 0 = unclamped (default, never changed on this path).
     max_allowed: f64,
@@ -357,7 +362,7 @@ impl VelocityFilter1D {
 // Rubber band filter (_NSScrollingRubberbandFilter), exact transcription
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct RubberbandFilter {
     constrained_origin: Vec2,
     clip: Vec2,
@@ -658,7 +663,7 @@ impl RubberbandFilter {
                 up / DEGENERATE_REBOUND_SCALE
             };
             // Stretch is kept on whole points, rounded towards the direction of travel.
-            sp = if ex > 0.0 { sp.ceil() } else { sp.floor() };
+            sp = if ex > 0.0 { ceil(sp) } else { floor(sp) };
             let upp = if cw > 0.0 && coeff > 0.0 {
                 inverse_stretch(sp, cw, coeff)
             } else {
@@ -687,7 +692,7 @@ impl RubberbandFilter {
                         } else {
                             up / DEGENERATE_REBOUND_SCALE
                         };
-                        sp = if ey > 0.0 { sp.ceil() } else { sp.floor() };
+                        sp = if ey > 0.0 { ceil(sp) } else { floor(sp) };
                         ey = thr + (sy + sp.abs());
                         o = if degenerate {
                             sp * DEGENERATE_REBOUND_SCALE - up
@@ -710,7 +715,7 @@ impl RubberbandFilter {
                 } else {
                     up / DEGENERATE_REBOUND_SCALE
                 };
-                sp = if ey > 0.0 { sp.ceil() } else { sp.floor() };
+                sp = if ey > 0.0 { ceil(sp) } else { floor(sp) };
                 ey = sy - sp;
                 self.overflow.y = if degenerate {
                     sp * DEGENERATE_REBOUND_SCALE - up
@@ -754,7 +759,7 @@ impl RubberbandFilter {
 // ---------------------------------------------------------------------------------------------
 
 /// `animatorStateString.stateNames`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Idle = 0,
     MayBegin = 1,
@@ -779,7 +784,7 @@ enum Event {
 }
 
 /// Display-link state owned by the VBL behaviour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DisplayLink {
     /// No link: frames are ignored.
     Off,
@@ -788,7 +793,7 @@ pub enum DisplayLink {
     Paused,
 }
 
-pub struct ScrollAnimator {
+pub struct ScrollAnimator<M: MomentumCalculator> {
     geometry: Geometry,
     origin: Vec2,
     state: State,
@@ -796,8 +801,7 @@ pub struct ScrollAnimator {
     vel_x: VelocityFilter1D,
     vel_y: VelocityFilter1D,
     rubberband: RubberbandFilter,
-    momentum_factory: MomentumFactory,
-    momentum: Option<Box<dyn MomentumCalculator>>,
+    momentum: Option<M>,
     unused_delta: Vec2,
     last_event_velocity: Vec2,
     last_filtered_velocity: Vec2,
@@ -821,8 +825,8 @@ pub struct ScrollAnimator {
     discrete_deadline: Option<f64>,
 }
 
-impl ScrollAnimator {
-    pub fn new(geometry: Geometry, origin: Vec2, momentum_factory: MomentumFactory) -> Self {
+impl<M: MomentumCalculator> ScrollAnimator<M> {
+    pub fn new(geometry: Geometry, origin: Vec2) -> Self {
         let mut rubberband = RubberbandFilter::new();
         rubberband.flipped = geometry.flipped;
         ScrollAnimator {
@@ -833,7 +837,6 @@ impl ScrollAnimator {
             vel_x: VelocityFilter1D::new(),
             vel_y: VelocityFilter1D::new(),
             rubberband,
-            momentum_factory,
             momentum: None,
             unused_delta: Vec2::ZERO,
             last_event_velocity: Vec2::ZERO,
@@ -957,7 +960,7 @@ impl ScrollAnimator {
             if matches!(momentum_phase, Phase::Ended | Phase::Cancelled) {
                 if let Some(calc) = &self.momentum {
                     let iv = calc.initial_velocity();
-                    let speed = (iv.x * iv.x + iv.y * iv.y).sqrt().abs();
+                    let speed = sqrt(iv.x * iv.x + iv.y * iv.y).abs();
                     let threshold = if speed > ACCELERATED_MOMENTUM_SPEED {
                         MIN_ACCELERATED_STOPPABLE_VELOCITY
                     } else {
@@ -1186,7 +1189,7 @@ impl ScrollAnimator {
 
     /// `_momentumCalulatorWithOffset:velocity:` (the VBL momentum-target hook returns the
     /// destination unchanged for a scroll view without a delegate override).
-    fn make_momentum(&mut self, origin: Vec2, velocity: Vec2) -> Box<dyn MomentumCalculator> {
+    fn make_momentum(&mut self, origin: Vec2, velocity: Vec2) -> M {
         let g = &self.geometry;
         let ppp = g.points_per_pixel;
         let init = MomentumInit {
@@ -1197,7 +1200,7 @@ impl ScrollAnimator {
             clipping_size: g.clip_size,
             tolerance: Vec2::new(ppp, ppp),
         };
-        (self.momentum_factory)(&init)
+        M::start(&init)
     }
 
     /// `_startMomentumAnimation` + `_cacheMomentumAnimationIvars`.
@@ -1322,7 +1325,7 @@ impl ScrollAnimator {
             let iv = calc.initial_velocity();
             let n = iv.x * iv.x + iv.y * iv.y;
             let dir = if n > 0.0 {
-                Vec2::new(iv.x / n.sqrt(), iv.y / n.sqrt())
+                Vec2::new(iv.x / sqrt(n), iv.y / sqrt(n))
             } else {
                 Vec2::ZERO
             };
@@ -1353,7 +1356,7 @@ impl ScrollAnimator {
         let iv = calc.initial_velocity();
         let n = iv.x * iv.x + iv.y * iv.y;
         let dir = if n > 0.0 {
-            Vec2::new(iv.x / n.sqrt(), iv.y / n.sqrt())
+            Vec2::new(iv.x / sqrt(n), iv.y / sqrt(n))
         } else {
             Vec2::ZERO
         };
@@ -1392,21 +1395,21 @@ impl ScrollAnimator {
 /// Inward alignment of a minimum edge in a flipped view: floor, unless within 1/256 px of the
 /// next pixel.
 fn align_floor(v: f64) -> f64 {
-    let c = v.ceil();
+    let c = ceil(v);
     if c - v < BACKING_ALIGN_TOLERANCE {
         c
     } else {
-        v.floor()
+        floor(v)
     }
 }
 
 /// Inward alignment of the x edge: ceil, unless within 1/256 px of the previous pixel.
 fn align_ceil(v: f64) -> f64 {
-    let f = v.floor();
+    let f = floor(v);
     if v - f < BACKING_ALIGN_TOLERANCE {
         f
     } else {
-        v.ceil()
+        ceil(v)
     }
 }
 

@@ -60,6 +60,12 @@ pub enum ChildFault {
     NotInstalled,
     /// A C function with no failure value whose host call failed (`arc4random_buf`).
     Unanswerable { name: &'static str },
+    /// The machine finished a call with another kind of answer than the call gives
+    /// (`want` names the kind expected): a bug of this crate, and no C answer would be true.
+    WrongAnswer { want: &'static str },
+    /// The machine finished a call but the state the answer points at is not there
+    /// (`what`: the arguments after `Args`, the words after `EnvAll`, a `getenv` index).
+    AnswerMissing { what: &'static str },
 }
 
 /// The real C library's functions the layer itself needs, handed in (rule 75: nothing found
@@ -166,7 +172,7 @@ pub fn install(opts: ChildOpts) -> Result<(), InstallError> {
     if let Err(errno) = drive(layer) {
         return Err(InstallError::Args { errno });
     }
-    build_argv(layer);
+    build_argv(layer).map_err(InstallError::Fault)?;
     Ok(())
 }
 
@@ -308,10 +314,12 @@ fn ask(layer: &mut Layer, start: impl FnOnce(&mut Sys<'static>) -> Result<(), Fa
     drive(layer)
 }
 
-fn as_int(ret: Result<Ret, Errno>) -> Result<i64, Errno> {
+/// The integer answer of a call that answers `Ret::Int`; any other kind ends the run
+/// (`ChildFault::WrongAnswer`), never a made-up `0`.
+fn as_int(layer: &mut Layer, ret: Result<Ret, Errno>) -> Result<i64, Errno> {
     match ret? {
         Ret::Int(value) => Ok(value),
-        _ => Ok(0),
+        _ => layer.transport.fault(ChildFault::WrongAnswer { want: "Int" }),
     }
 }
 
@@ -332,9 +340,10 @@ unsafe fn input<'b>(buf: *const c_void, len: usize) -> &'b [u8] {
     if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), len) } }
 }
 
-fn build_argv(layer: &mut Layer) {
+fn build_argv(layer: &mut Layer) -> Result<(), ChildFault> {
     layer.argv.clear();
-    let words = layer.sys.args_words().unwrap_or(&[]);
+    // `Args` was answered (the caller drove it to `Ok`): no words is a bug, not an empty argv.
+    let words = layer.sys.args_words().ok_or(ChildFault::AnswerMissing { what: "args words after Args" })?;
     let mut count = 0;
     for word in words.split_inclusive(|b| *b == 0) {
         layer.argv.push(word.as_ptr().cast());
@@ -343,13 +352,21 @@ fn build_argv(layer: &mut Layer) {
     layer.argv.push(core::ptr::null());
     layer.argv_word = layer.argv.as_ptr();
     layer.argc = count;
+    Ok(())
 }
 
+/// `environ` and `_NSGetEnviron` have no failure value: an `EnvAll` the host does not answer
+/// ends the run (`Unanswerable`), never an empty environment the code would read as "unset".
 fn build_environ(layer: &mut Layer) {
     if !layer.environ_word.is_null() && layer.sys.environ_words().is_some() {
         return;
     }
-    let _ = ask(layer, |sys| sys.environ());
+    if ask(layer, |sys| sys.environ()).is_err() {
+        layer.transport.fault(ChildFault::Unanswerable { name: "environ" });
+    }
+    if layer.sys.environ_words().is_none() {
+        layer.transport.fault(ChildFault::AnswerMissing { what: "environ words after EnvAll" });
+    }
     layer.environ.clear();
     if let Some(words) = layer.sys.environ_words() {
         for word in words.split_inclusive(|b| *b == 0) {
@@ -414,7 +431,7 @@ macro_rules! refused {
             unsafe extern "C" fn $f() -> c_int {
                 c(|layer| {
                     let ret = ask(layer, |sys| sys.denied($c.as_bytes(), $errno));
-                    int!(layer,as_int(ret))
+                    int!(layer, as_int(layer, ret))
                 })
             }
         )*
@@ -607,7 +624,7 @@ unsafe extern "C" fn openat(at: c_int, path: *const c_char, flags: c_int) -> c_i
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.open(at, path, flags));
-        int!(layer,as_int(ret))
+        int!(layer, as_int(layer, ret))
     })
 }
 unsafe extern "C" fn c_close(fd: c_int) -> c_int {
@@ -662,7 +679,7 @@ unsafe extern "C" fn c_write(fd: c_int, buf: *const c_void, len: usize) -> isize
     let bytes = unsafe { input(buf, len) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.write(Fd(fd), bytes, None));
-        long!(layer,as_int(ret))
+        long!(layer, as_int(layer, ret))
     })
 }
 unsafe extern "C" fn c_pwrite(fd: c_int, buf: *const c_void, len: usize, at: i64) -> isize {
@@ -673,7 +690,7 @@ unsafe extern "C" fn c_pwrite(fd: c_int, buf: *const c_void, len: usize, at: i64
             return long!(layer,Err(Errno::Inval));
         }
         let ret = ask(layer, |sys| sys.write(Fd(fd), bytes, Some(at as u64)));
-        long!(layer,as_int(ret))
+        long!(layer, as_int(layer, ret))
     })
 }
 unsafe extern "C" fn c_writev(fd: c_int, iov: *const IoVec, count: c_int) -> isize {
@@ -693,7 +710,7 @@ unsafe extern "C" fn c_pwritev(fd: c_int, iov: *const IoVec, count: c_int, at: i
         let place = if at < 0 { None } else { Some(at as u64) };
         let started_write = layer.sys.write(Fd(fd), &layer.gather, place);
         let ret = started(layer, started_write);
-        long!(layer,as_int(ret))
+        long!(layer, as_int(layer, ret))
     })
 }
 unsafe extern "C" fn c_lseek(fd: c_int, by: i64, whence: c_int) -> i64 {
@@ -725,7 +742,7 @@ unsafe extern "C" fn ftruncate(fd: c_int, len: i64) -> c_int {
             return int!(layer,Err(Errno::Inval));
         }
         let ret = ask(layer, |sys| sys.ftruncate(Fd(fd), len as u64));
-        int!(layer,as_int(ret))
+        int!(layer, as_int(layer, ret))
     })
 }
 
@@ -885,7 +902,7 @@ unsafe extern "C" fn c_chdir(path: *const c_char) -> c_int {
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.chdir(path));
-        int!(layer,as_int(ret))
+        int!(layer, as_int(layer, ret))
     })
 }
 unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
@@ -909,7 +926,7 @@ unsafe extern "C" fn c_readlink(path: *const c_char, _: *mut c_char, _: usize) -
     c(|layer| {
         let at = consts(os(layer)).at_fdcwd;
         let ret = ask(layer, |sys| sys.readlink(at, path));
-        long!(layer,as_int(ret))
+        long!(layer, as_int(layer, ret))
     })
 }
 unsafe extern "C" fn c_realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
@@ -949,22 +966,26 @@ fn dir_fd(dir: *mut c_void) -> Fd {
 unsafe extern "C" fn c_opendir(path: *const c_char) -> *mut c_void {
     // SAFETY: a C string.
     let path = unsafe { bytes(path) };
-    c(|layer| match as_int(ask(layer, |sys| sys.opendir(path))) {
-        Ok(fd) => dir_ptr(fd),
-        Err(errno) => {
-            set_errno(layer, errno);
-            core::ptr::null_mut()
-        }
+    c(|layer| {
+        let ret = ask(layer, |sys| sys.opendir(path));
+        dir_answer(layer, ret)
     })
 }
 unsafe extern "C" fn fdopendir(fd: c_int) -> *mut c_void {
-    c(|layer| match as_int(ask(layer, |sys| sys.fdopendir(Fd(fd)))) {
+    c(|layer| {
+        let ret = ask(layer, |sys| sys.fdopendir(Fd(fd)));
+        dir_answer(layer, ret)
+    })
+}
+/// A directory stream from an `opendir`/`fdopendir` answer, or NULL with `errno`.
+fn dir_answer(layer: &mut Layer, ret: Result<Ret, Errno>) -> *mut c_void {
+    match as_int(layer, ret) {
         Ok(fd) => dir_ptr(fd),
         Err(errno) => {
             set_errno(layer, errno);
             core::ptr::null_mut()
         }
-    })
+    }
 }
 unsafe extern "C" fn closedir(dir: *mut c_void) -> c_int {
     c(|layer| int!(layer,layer.sys.close(dir_fd(dir)).map(|()| 0)))
@@ -1055,7 +1076,7 @@ unsafe extern "C" fn mkdirat(at: c_int, path: *const c_char, _: c_uint) -> c_int
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.create_dir(at, path));
-        int!(layer,as_int(ret))
+        int!(layer, as_int(layer, ret))
     })
 }
 unsafe extern "C" fn c_unlink(path: *const c_char) -> c_int {
@@ -1073,7 +1094,7 @@ unsafe extern "C" fn unlinkat(at: c_int, path: *const c_char, _: c_int) -> c_int
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.remove(at, path));
-        int!(layer,as_int(ret))
+        int!(layer, as_int(layer, ret))
     })
 }
 unsafe extern "C" fn c_rename(from: *const c_char, to: *const c_char) -> c_int {
@@ -1090,7 +1111,7 @@ unsafe extern "C" fn renameat(from_at: c_int, from: *const c_char, to_at: c_int,
     let (from, to) = unsafe { (bytes(from), bytes(to)) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.rename(from_at, from, to_at, to));
-        int!(layer,as_int(ret))
+        int!(layer, as_int(layer, ret))
     })
 }
 
@@ -1127,7 +1148,8 @@ unsafe extern "C" fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, _: c_
             Ok(n) => {
                 layer.gather.truncate(n);
                 let started_write = layer.sys.write(Fd(to), &layer.gather, Some(0));
-                as_int(started(layer, started_write))
+                let ret = started(layer, started_write);
+                as_int(layer, ret)
             }
             Err(errno) => Err(errno),
         };
@@ -1144,9 +1166,16 @@ unsafe extern "C" fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, _: c_
 unsafe extern "C" fn c_getenv(name: *const c_char) -> *const c_char {
     // SAFETY: a C string.
     let name = unsafe { bytes(name) };
+    // NULL means "unset" and nothing else: a host that does not answer, an answer of another
+    // kind or an index with no variable ends the run (as `Fault::EnvFull` does).
     c(|layer| match ask(layer, |sys| sys.getenv(name)) {
-        Ok(Ret::Env(Some(at))) => layer.sys.env_value(at).map_or(core::ptr::null(), |value| value.as_ptr().cast()),
-        _ => core::ptr::null(),
+        Ok(Ret::Env(Some(at))) => match layer.sys.env_value(at) {
+            Some(value) => value.as_ptr().cast(),
+            None => layer.transport.fault(ChildFault::AnswerMissing { what: "getenv variable at its index" }),
+        },
+        Ok(Ret::Env(None)) => core::ptr::null(),
+        Ok(_) => layer.transport.fault(ChildFault::WrongAnswer { want: "Env" }),
+        Err(_) => layer.transport.fault(ChildFault::Unanswerable { name: "getenv" }),
     })
 }
 unsafe extern "C" fn c_setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int {
@@ -1154,7 +1183,11 @@ unsafe extern "C" fn c_setenv(name: *const c_char, value: *const c_char, overwri
     let (name, value) = unsafe { (bytes(name), bytes(value)) };
     c(|layer| {
         if overwrite == 0 && layer.sys.env_needs_host_check(name) {
-            let _ = ask(layer, |sys| sys.getenv(name));
+            // Whether the host has `name` decides if this call sets it: an unanswered check is
+            // the call's error, never "the host has none".
+            if let Err(errno) = ask(layer, |sys| sys.getenv(name)) {
+                return int!(layer, Err(errno));
+            }
         }
         int!(layer, layer.sys.setenv(name, Some(value), overwrite != 0).map(|()| 0))
     })
@@ -1227,7 +1260,7 @@ struct Timespec {
 fn nanos(layer: &mut Layer, id: c_int) -> Result<u64, Errno> {
     match ask(layer, |sys| sys.clock(id))? {
         Ret::Nanos(ns) => Ok(ns),
-        _ => Err(Errno::Io),
+        _ => layer.transport.fault(ChildFault::WrongAnswer { want: "Nanos" }),
     }
 }
 
@@ -1269,9 +1302,11 @@ unsafe extern "C" fn gettimeofday(tv: *mut c_void, _: *mut c_void) -> c_int {
     })
 }
 unsafe extern "C" fn mach_absolute_time() -> u64 {
+    // `mach_absolute_time` has no failure value (0 would be a time): an unanswered clock ends
+    // the run, as `arc4random_buf` does.
     c(|layer| match nanos(layer, 6) {
         Ok(ns) => ns,
-        Err(_) => 0,
+        Err(_) => layer.transport.fault(ChildFault::Unanswerable { name: "mach_absolute_time" }),
     })
 }
 unsafe extern "C" fn mach_timebase_info(info: *mut u32) -> c_int {
@@ -1283,9 +1318,10 @@ unsafe extern "C" fn mach_timebase_info(info: *mut u32) -> c_int {
     0
 }
 unsafe extern "C" fn mach_wait_until(deadline: u64) -> c_int {
-    c(|layer| {
-        let _ = ask(layer, |sys| sys.wait_until(deadline));
-        0
+    // KERN_SUCCESS 0; a wait the host did not perform is KERN_FAILURE (5), never success.
+    c(|layer| match ask(layer, |sys| sys.wait_until(deadline)) {
+        Ok(_) => 0,
+        Err(_) => 5,
     })
 }
 unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> c_int {
@@ -1296,7 +1332,8 @@ unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> c_in
             return int!(layer,Err(Errno::Inval));
         }
         let ns = (req.sec as u64).saturating_mul(1_000_000_000).saturating_add(req.nsec as u64);
-        let ret = as_int(ask(layer, |sys| sys.sleep(ns)));
+        let ret = ask(layer, |sys| sys.sleep(ns));
+        let ret = as_int(layer, ret);
         if !rem.is_null() {
             // SAFETY: as above.
             unsafe { rem.write(Timespec { sec: 0, nsec: 0 }) };
@@ -1393,8 +1430,11 @@ unsafe extern "C" fn c_poll(fds: *mut PollFd, count: u32, timeout: c_int) -> c_i
             // Nothing will ever be ready: one thread, no outside writer.
             layer.transport.fault(ChildFault::Sys(Fault::Deadlock));
         }
-        let _ = ask(layer, |sys| sys.sleep((timeout as u64).saturating_mul(1_000_000)));
-        0
+        // A timeout that elapsed is `0`; a sleep the host did not perform is the call's error.
+        match ask(layer, |sys| sys.sleep((timeout as u64).saturating_mul(1_000_000))) {
+            Ok(_) => 0,
+            Err(errno) => int!(layer, Err(errno)),
+        }
     })
 }
 
@@ -1493,7 +1533,8 @@ unsafe extern "C" fn posix_spawn(
         }
         let h = handle(actions);
         let started_spawn = layer.sys.spawn(program, &layer.words, &layer.envp, h);
-        let ret = as_int(started(layer, started_spawn));
+        let ret = started(layer, started_spawn);
+        let ret = as_int(layer, ret);
         match ret {
             Ok(child) => {
                 if !pid.is_null() {
@@ -1700,7 +1741,10 @@ unsafe extern "C" fn syscall(number: c_long, a1: u64, a2: u64, a3: u64, a4: u64,
                     // SAFETY: the caller's timespec.
                     let ts = unsafe { (a4 as *const Timespec).read() };
                     let ns = futex_timeout_ns(ts);
-                    let _ = ask(layer, |sys| sys.sleep(ns));
+                    // A sleep the host did not perform is its own errno, not a timeout.
+                    if let Err(errno) = ask(layer, |sys| sys.sleep(ns)) {
+                        return long!(layer, Err(errno)) as c_long;
+                    }
                     // ETIMEDOUT (110).
                     // SAFETY: `Real::errno`.
                     unsafe { *(layer.real.errno)() = 110 };

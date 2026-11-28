@@ -1600,16 +1600,18 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             // the type namespace is a type (a constant item answers there
                             // too, as the library files it: then it is a constant). In
                             // Rust 2015/2018 a trait also names a bare trait object type.
+                            // Only "no binding" is "no type": every other failure (a `Need`,
+                            // records not held, a refused call, an ambiguity) is passed up,
+                            // never read as a constant.
                             let names_a_type = || match at_mark(Ns::Type) {
-                                Ok(f) => {
-                                    f.consumed == 1
-                                        && (matches!(f.kind, Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias | Kind::Builtin(_) | Kind::WideInt { .. })
-                                            || (allow_bare_trait && matches!(f.kind, Kind::Trait | Kind::TraitAlias)))
-                                }
-                                Err(_) => false,
+                                Ok(f) => Ok(f.consumed == 1
+                                    && (matches!(f.kind, Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias | Kind::Builtin(_) | Kind::WideInt { .. })
+                                        || (allow_bare_trait && matches!(f.kind, Kind::Trait | Kind::TraitAlias)))),
+                                Err(Why::Resolve(crate::resolve::ResolveError::Path(e), _)) if e.why == blaze_scope::names::Why::NotFound => Ok(false),
+                                Err(why) => Err(why),
                             };
                             let local_type = matches!(local, Ok(Some(super::const_open::LocalArg::Type)));
-                            let is_type = local_type || (!is_const && (param.is_some() || names_a_type()));
+                            let is_type = local_type || (!is_const && (param.is_some() || names_a_type()?));
                             if is_type {
                                 self.path_ty(tys, env, v, tp, &[])?
                             } else if let Ok(Some(super::const_open::LocalArg::Const(bits, eval_ty))) = local {
@@ -2858,7 +2860,7 @@ fn bound_arg_types_into(v: &View<'_>, ty: lf::TypeId, out: &mut impl FnMut(lf::T
 }
 
 /// The written types a type is made of, in order (the work list's children).
-pub(super) fn children(v: &View<'_>, t: lf::TypeId, out: &mut Vec<lf::TypeId, Global>) -> Result<(), Why> {
+pub(super) fn children(v: &View<'_>, t: lf::TypeId, out: &mut Vec<lf::TypeId, Alloc<'_>>) -> Result<(), Why> {
     children_into(v, t, &mut |id| out.push(id))
 }
 
@@ -4513,7 +4515,9 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         next += own as usize;
                         for &a in col {
                             let slot = match a {
-                                AliasSlot::Static => Slot::written(SlotKind::Static),
+                                // A `'static` inside the alias's own definition is not written at
+                                // this use: elision counts only what the signature itself writes.
+                                AliasSlot::Static => Slot::quiet(SlotKind::Static),
                                 AliasSlot::ObjectDefault => Slot::quiet(SlotKind::ObjectDefault(r)),
                                 AliasSlot::Late { binder, var } => match binder_at.get(binder as usize) {
                                     Some(&b) => Slot::written(SlotKind::Late { binder: b, var }),

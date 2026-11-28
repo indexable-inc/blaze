@@ -3,7 +3,7 @@
 //! Blaze (inline small buffers, O(1)-clear generation-stamped memo tables, `const fn` O(1)
 //! discriminant bitsets, and O(log log N) safeguarded interpolation search over uniform digests).
 
-use alloc::vec::Vec;
+use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};

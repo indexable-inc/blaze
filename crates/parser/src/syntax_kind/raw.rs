@@ -12,7 +12,7 @@ impl From<u16> for SyntaxKind {
         // SAFETY: `SyntaxKind` is `#[repr(u16)]` with no explicit discriminants
         // (`generated.rs`), so its values are exactly `0..=__LAST`, which the assert above
         // checks `d` is in. A value past `__LAST` would be an invalid enum, undefined behavior.
-        unsafe { std::mem::transmute::<u16, SyntaxKind>(d) }
+        unsafe { core::mem::transmute::<u16, SyntaxKind>(d) }
     }
 }
 

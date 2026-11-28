@@ -18,14 +18,15 @@ doctest = false
 edge-first = []
 
 [dependencies]
-# `AString`, `String<A>` and `Alloc`: a drawn name, and the observe block's lines, in the caller's allocator.
-blaze-own.workspace = true
+# `Vec`, `Arc`, `String<A>` and `Alloc`: the engine's buffers, a drawn name and the observe block's
+# lines; `testing` for `testing::TestHeap`, the test root the engine's own buffers live in (`Root`,
+# lib.rs). It turns on blaze-own's `std` feature too.
+blaze-own = { workspace = true, features = ["testing"] }
 # `SplitMix64`: a seeded tape is its stream.
 blaze-rng.workspace = true
-
-[dev-dependencies]
-# `Alloc::global()`, which the tests name (blaze-own's `std` feature).
-blaze-own = { workspace = true, features = ["std"] }
+# `Put` and `Show`: `broke!`'s parts and `Broke`'s person's form, with no `core::fmt`. A cycle
+# only through blaze-text's dev-dependency on this crate, as blaze-own's is.
+blaze-text.workspace = true
 
 [lints]
 workspace = true

@@ -23,6 +23,8 @@ blaze-hash.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
+# `testing::TestHeap`, the tests' and doc tests' allocator (D102) in place of `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

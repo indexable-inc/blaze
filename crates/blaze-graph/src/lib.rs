@@ -68,13 +68,13 @@ pub use plane::{
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cancelled;
 
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("cancelled, to be run again")
     }
 }
 
-impl std::error::Error for Cancelled {}
+impl core::error::Error for Cancelled {}
 
 #[cfg(test)]
 #[allow(clippy::disallowed_types, reason = "a test's own bookkeeping, off every hot path")]

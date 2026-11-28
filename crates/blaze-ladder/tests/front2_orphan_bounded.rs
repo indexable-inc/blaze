@@ -65,7 +65,7 @@ fn a_refused_header_is_a_candidate_only_where_coherence_allows() {
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
     let front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let root = names.root(0);
-    let mut keys = Keys::new();
+    let mut keys = Keys::new_in(blaze_own::testing::heap().alloc());
     let checker = |path: &[&str]| {
         let lib = Paths { names: &names }.path(root, false, path, Ns::Type).unwrap_or_else(|e| panic!("`{path:?}` from the crate root: {e}")).key;
         keys.item(lib).unwrap_or_else(|e| panic!("filing `{path:?}`: {e}"))
@@ -94,7 +94,7 @@ fn a_refused_header_is_a_candidate_only_where_coherence_allows() {
     };
 
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let b = Buckets::new(&names, &front.index);
+    let b = Buckets::new_in(&names, &front.index, blaze_own::testing::heap().alloc());
     let mut candidates = |ask| {
         prepare_home(&names, &mut keys, &mut store, ask).unwrap_or_else(|e| panic!("{ask:?}: prepare coherence: {e}"));
         match ask {

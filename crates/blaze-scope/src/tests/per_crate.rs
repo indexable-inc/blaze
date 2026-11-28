@@ -194,7 +194,7 @@ fn records_equal_across_workers_and_orders() {
     let bytes = |all: &[CrateScope<'_>]| {
         all.iter()
             .map(|c| {
-                let names = crate::names_record::encode(c.names, g).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.names.name));
+                let names = crate::names_record::encode(blaze_own::Arena::of(bump), c.names).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.names.name));
                 let items = crate::items_record::encode(c.names, g).unwrap_or_else(|e| panic!("items record of `{}`: {e:?}", c.names.name));
                 (c.record.to_vec(), c.inner.to_vec(), crate::asked::encode(c.names.key, &[], &c.asked, g).to_vec(), names.to_vec(), items.to_vec())
             })

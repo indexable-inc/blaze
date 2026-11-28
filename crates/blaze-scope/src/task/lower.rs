@@ -1900,6 +1900,9 @@ pub fn walk_rows<'t, 'a: 't>(
         if let Some(call) = attrs.path_call.take() {
             match read_call(call, edition, bump) {
                 Ok(path) => attrs.path = Some(path),
+                // The row mirrors [`walk`], which follows no such module and notes it by its
+                // `mod` item and the refused expression ([`WalkNote::PathValueRefused`]): the
+                // refusal is said there, once, not by this comparison of texts.
                 Err(_) => continue,
             }
         }

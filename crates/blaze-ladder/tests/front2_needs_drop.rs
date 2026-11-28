@@ -124,7 +124,7 @@ fn needs_drop_reads_the_records() {
         keys.push(front.keys.item(k).unwrap_or_else(|_| panic!("{name}'s key")));
     }
     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut lines = Vec::new();
     for ((name, _), key) in cases.iter().zip(keys) {
         let line = match consts.value(&mut records, prepared, key) {

@@ -418,8 +418,8 @@ mod tests {
         }
     }
 
-    fn base64(data: &[u8]) -> std::vec::Vec<u8> {
-        let mut out = std::vec![0u8; blaze_base64::STANDARD.encoded_len(data.len()).unwrap()];
+    fn base64(data: &[u8]) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec![0u8; blaze_base64::STANDARD.encoded_len(data.len()).unwrap()];
         let n = blaze_base64::STANDARD.encode_into(data, &mut out).unwrap();
         out.truncate(n);
         out
@@ -556,7 +556,7 @@ mod tests {
             return Err(PngError::InvalidData);
         }
         let mut rgba = AVec::new_in(alloc);
-        rgba.try_extend_from_slice(&std::vec![7u8; 50 * 76 * 4])
+        rgba.try_extend_from_slice(&alloc::vec![7u8; 50 * 76 * 4])
             .map_err(|_| PngError::OutOfMemory)?;
         Ok(DecodedPng { width: 50, height: 76, rgba })
     }

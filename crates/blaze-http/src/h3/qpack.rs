@@ -3,8 +3,13 @@
 //! guessed at. Strings are read with or without Huffman, and written without.
 
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
 
-use super::huffman;
+use core::{alloc::Allocator, fmt, str};
+
+use blaze_own::{String, Vec};
+
+use super::huffman::{self, HuffmanError};
 
 /// The most fields one section may hold.
 pub(crate) const MOST_FIELDS: usize = 128;
@@ -115,7 +120,7 @@ pub(crate) const STATIC: [(&str, &str); 99] = [
 /// Appends the field section of `fields`, names lowercase: each field as the static table's
 /// entry when it has the pair, as a literal with the table's name when it has the name, and as
 /// a literal otherwise. Required Insert Count and Base are 0.
-pub(crate) fn encode(fields: &[(&str, &str)], out: &mut Vec<u8>) {
+pub(crate) fn encode<A: Allocator>(fields: &[(&str, &str)], out: &mut Vec<u8, A>) {
     out.extend_from_slice(&[0, 0]);
     for &(name, value) in fields {
         let pair = STATIC.iter().position(|&(n, v)| n == name && v == value);
@@ -138,80 +143,199 @@ pub(crate) fn encode(fields: &[(&str, &str)], out: &mut Vec<u8>) {
     }
 }
 
-/// The fields of the section `block`, in order, or why it is not one this endpoint reads.
-pub(crate) fn decode(block: &[u8]) -> Result<Vec<(String, String)>, String> {
+/// Why a field section is not one this endpoint reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QpackError {
+    /// The section references QPACK's dynamic table, which this endpoint advertised as empty.
+    Dynamic(DynamicRef),
+    /// The section has more than [`MOST_FIELDS`] fields.
+    TooManyFields,
+    /// A static table index past its 99 entries.
+    StaticIndex { index: u64 },
+    /// The section ends inside an integer.
+    CutInteger,
+    /// An integer is past 64 bits.
+    IntegerPast64Bits,
+    /// A string of `len` bytes runs past the section.
+    StringPastSection { len: u64 },
+    /// Field line `line`'s literal name has uppercase letters (RFC 9114, 4.2).
+    UppercaseName { line: usize },
+    /// A string of field line `line` is not UTF-8.
+    NotUtf8 { line: usize },
+    /// A Huffman-coded string is not one.
+    Huffman(HuffmanError),
+}
+
+/// Which part of a field section names the dynamic table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DynamicRef {
+    /// Its Required Insert Count is not 0.
+    RequiredInsertCount,
+    /// An indexed field line names the dynamic table.
+    IndexedLine,
+    /// A literal's name reference names the dynamic table.
+    NameReference,
+    /// A field line uses a post-base index.
+    PostBase,
+}
+
+impl fmt::Display for QpackError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            QpackError::Dynamic(what) => {
+                f.write_str(match what {
+                    DynamicRef::RequiredInsertCount => "its Required Insert Count is not 0",
+                    DynamicRef::IndexedLine => "an indexed field line names the dynamic table",
+                    DynamicRef::NameReference => {
+                        "a literal's name reference names the dynamic table"
+                    }
+                    DynamicRef::PostBase => "a field line uses a post-base index",
+                })?;
+                f.write_str(
+                    ": the field section references QPACK's dynamic table, which this endpoint advertised as empty",
+                )
+            }
+            QpackError::TooManyFields => {
+                write!(f, "the field section has more than {MOST_FIELDS} fields")
+            }
+            QpackError::StaticIndex { index } => {
+                write!(f, "static table index {index} is past its 99 entries")
+            }
+            QpackError::CutInteger => f.write_str("the field section ends inside an integer"),
+            QpackError::IntegerPast64Bits => {
+                f.write_str("an integer in the field section is past 64 bits")
+            }
+            QpackError::StringPastSection { len } => {
+                write!(f, "a string of {len} bytes runs past the field section")
+            }
+            QpackError::UppercaseName { line } => {
+                write!(f, "field line {line}'s name has uppercase letters (RFC 9114, 4.2)")
+            }
+            QpackError::NotUtf8 { line } => write!(f, "field line {line} is not UTF-8"),
+            QpackError::Huffman(why) => write!(f, "a field's string: {why}"),
+        }
+    }
+}
+
+impl core::error::Error for QpackError {}
+
+/// One name or value of a decoded section: borrowed from the block (a literal written as it
+/// is) or the static table, or at `at..at + len` of the section's own decoded text (a literal
+/// written with Huffman).
+#[derive(Clone, Copy, Debug)]
+enum Text<'b> {
+    Borrowed(&'b str),
+    Decoded { at: usize, len: usize },
+}
+
+impl<'b> Text<'b> {
+    fn of<'s>(self, decoded: &'s str) -> &'s str
+    where
+        'b: 's,
+    {
+        match self {
+            Text::Borrowed(text) => text,
+            Text::Decoded { at, len } => &decoded[at..at + len],
+        }
+    }
+}
+
+/// A decoded field section, its fields in order. Names and values are borrowed from the block
+/// and the static table; only Huffman-coded strings are copied, into one buffer the section
+/// holds. Two allocations a section at most (its lines, and its Huffman text when it has any),
+/// none a field.
+pub(crate) struct Section<'b, A: Allocator> {
+    lines: Vec<(Text<'b>, Text<'b>), A>,
+    /// Every Huffman-coded string, decoded, back to back: each a whole UTF-8 string, so each
+    /// [`Text::Decoded`]'s range is on character boundaries.
+    decoded: String<A>,
+}
+
+impl<'b, A: Allocator> Section<'b, A> {
+    /// Each field, as (name, value), in order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        let decoded = self.decoded.as_str();
+        self.lines.iter().map(move |&(name, value)| (name.of(decoded), value.of(decoded)))
+    }
+
+    /// The value of the first field named `name`.
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.iter().find(|&(it, _)| it == name).map(|(_, value)| value)
+    }
+}
+
+impl<A: Allocator> fmt::Debug for Section<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// The fields of the section `block`, in order, or why it is not one this endpoint reads. The
+/// section's lines and Huffman text are in `alloc`; everything else is borrowed from `block`.
+pub(crate) fn decode<'b, A: Allocator + Clone>(
+    block: &'b [u8],
+    alloc: A,
+) -> Result<Section<'b, A>, QpackError> {
     let mut at = 0;
     let (_, required) = get_int(block, &mut at, 8)?;
     if required != 0 {
-        // alloc: an error's message, made only when it fails.
-        return Err(dynamic("its Required Insert Count is not 0"));
+        return Err(QpackError::Dynamic(DynamicRef::RequiredInsertCount));
     }
     // The Base: its sign and delta mean nothing with no table.
     get_int(block, &mut at, 7)?;
-    // alloc: one section's fields, a CONNECT's or its answer's.
-    let mut fields = Vec::new();
+    let mut strings = Strings {
+        block,
+        // A Huffman string's bytes before they are checked as UTF-8: reused for each.
+        scratch: Vec::new_in(alloc.clone()),
+        decoded: String::new_in(alloc.clone()),
+    };
+    let mut lines = Vec::new_in(alloc);
     while at < block.len() {
-        if fields.len() == MOST_FIELDS {
-            // alloc: an error's message, made only when it fails.
-            return Err(format!("the field section has more than {MOST_FIELDS} fields"));
+        let line = lines.len();
+        if line == MOST_FIELDS {
+            return Err(QpackError::TooManyFields);
         }
         let first = block[at];
         let field = if first & 0b1000_0000 != 0 {
             if first & 0b0100_0000 == 0 {
-                // alloc: an error's message, made only when it fails.
-                return Err(dynamic("an indexed field line names the dynamic table"));
+                return Err(QpackError::Dynamic(DynamicRef::IndexedLine));
             }
             let (_, index) = get_int(block, &mut at, 6)?;
             let (name, value) = entry(index)?;
-            // alloc: one field of a section.
-            (name.to_owned(), value.to_owned())
+            (Text::Borrowed(name), Text::Borrowed(value))
         } else if first & 0b0100_0000 != 0 {
             if first & 0b0001_0000 == 0 {
-                // alloc: an error's message, made only when it fails.
-                return Err(dynamic("a literal's name reference names the dynamic table"));
+                return Err(QpackError::Dynamic(DynamicRef::NameReference));
             }
             let (_, index) = get_int(block, &mut at, 4)?;
             let (name, _) = entry(index)?;
-            let value = get_string(block, &mut at, 7)?;
-            // alloc: one field of a section.
-            (name.to_owned(), value)
+            let value = strings.get(&mut at, 7, line)?;
+            (Text::Borrowed(name), value)
         } else if first & 0b0010_0000 != 0 {
-            let name = get_string(block, &mut at, 3)?;
-            if name.bytes().any(|it| it.is_ascii_uppercase()) {
-                // alloc: an error's message, made only when it fails.
-                return Err(format!(
-                    "the field name `{name}` has uppercase letters (RFC 9114, 4.2)"
-                ));
+            let name = strings.get(&mut at, 3, line)?;
+            if name.of(&strings.decoded).bytes().any(|it| it.is_ascii_uppercase()) {
+                return Err(QpackError::UppercaseName { line });
             }
-            let value = get_string(block, &mut at, 7)?;
+            let value = strings.get(&mut at, 7, line)?;
             (name, value)
         } else {
-            // alloc: an error's message, made only when it fails.
-            return Err(dynamic("a field line uses a post-base index"));
+            return Err(QpackError::Dynamic(DynamicRef::PostBase));
         };
-        fields.push(field);
+        lines.push(field);
     }
-    Ok(fields)
+    Ok(Section { lines, decoded: strings.decoded })
 }
 
-fn dynamic(what: &str) -> String {
-    // alloc: an error's message, made only when it fails.
-    format!(
-        "{what}: the field section references QPACK's dynamic table, which this endpoint advertised as empty"
-    )
-}
-
-fn entry(index: u64) -> Result<(&'static str, &'static str), String> {
-    // alloc: an error's message, made only when it fails.
+fn entry(index: u64) -> Result<(&'static str, &'static str), QpackError> {
     usize::try_from(index)
         .ok()
         .and_then(|it| STATIC.get(it).copied())
-        .ok_or_else(|| format!("static table index {index} is past its 99 entries"))
+        .ok_or(QpackError::StaticIndex { index })
 }
 
 /// Appends `value` as an integer with an `n`-bit prefix (RFC 7541, 5.1), `flags` in the
 /// first byte's high bits.
-fn put_int(out: &mut Vec<u8>, n: u32, flags: u8, value: u64) {
+fn put_int<A: Allocator>(out: &mut Vec<u8, A>, n: u32, flags: u8, value: u64) {
     let most = (1u64 << n) - 1;
     if value < most {
         out.push(flags | value as u8);
@@ -227,16 +351,14 @@ fn put_int(out: &mut Vec<u8>, n: u32, flags: u8, value: u64) {
 }
 
 /// A string with a 7-bit length prefix and no Huffman.
-fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
+fn put_string<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
     put_int(out, 7, 0, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
 
 /// The integer with an `n`-bit prefix at `*at`, and its first byte's bits above the prefix.
-fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), String> {
-    // alloc: an error's message, made only when it fails.
-    let cut = || "the field section ends inside an integer".to_owned();
-    let first = *block.get(*at).ok_or_else(cut)?;
+fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), QpackError> {
+    let first = *block.get(*at).ok_or(QpackError::CutInteger)?;
     *at += 1;
     let most = (1u64 << n) - 1;
     let flags = if n == 8 { 0 } else { first >> n };
@@ -246,16 +368,14 @@ fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), String> {
     }
     let mut shift = 0u32;
     loop {
-        let byte = *block.get(*at).ok_or_else(cut)?;
+        let byte = *block.get(*at).ok_or(QpackError::CutInteger)?;
         *at += 1;
         if shift > 56 {
-            // alloc: an error's message, made only when it fails.
-            return Err("an integer in the field section is past 64 bits".to_owned());
+            return Err(QpackError::IntegerPast64Bits);
         }
         value = value
             .checked_add(u64::from(byte & 0x7f) << shift)
-            // alloc: an error's message, made only when it fails.
-            .ok_or_else(|| "an integer in the field section is past 64 bits".to_owned())?;
+            .ok_or(QpackError::IntegerPast64Bits)?;
         shift += 7;
         if byte & 0x80 == 0 {
             return Ok((flags, value));
@@ -263,34 +383,52 @@ fn get_int(block: &[u8], at: &mut usize, n: u32) -> Result<(u8, u64), String> {
     }
 }
 
-/// The string with an `n`-bit length prefix at `*at`, its Huffman bit just above the prefix.
-fn get_string(block: &[u8], at: &mut usize, n: u32) -> Result<String, String> {
-    let (flags, len) = get_int(block, at, n)?;
-    let end =
-        usize::try_from(len).ok().and_then(|it| at.checked_add(it)).filter(|&it| it <= block.len());
-    // alloc: an error's message, made only when it fails.
-    let end = end.ok_or_else(|| format!("a string of {len} bytes runs past the field section"))?;
-    let raw = &block[*at..end];
-    *at = end;
-    let bytes = if flags & 1 == 1 {
-        // alloc: one decoded string, at most 8/5 of the section.
-        let mut out = Vec::with_capacity(raw.len() * 8 / 5 + 1);
-        huffman::decode(raw, &mut out).map_err(str::to_owned)?;
-        out
-    } else {
-        // alloc: one string of a section.
-        raw.to_vec()
-    };
-    // alloc: an error's message, made only when it fails.
-    String::from_utf8(bytes).map_err(|_| "a field is not UTF-8".to_owned())
+/// The string literals of one section as it is decoded: the block they are read from, and
+/// where the Huffman-coded ones go.
+struct Strings<'b, A: Allocator> {
+    block: &'b [u8],
+    scratch: Vec<u8, A>,
+    decoded: String<A>,
+}
+
+impl<'b, A: Allocator> Strings<'b, A> {
+    /// The string of field line `line` with an `n`-bit length prefix at `*at`, its Huffman bit
+    /// just above the prefix: borrowed from the block when it is written as it is, else decoded
+    /// onto [`Strings::decoded`].
+    fn get(&mut self, at: &mut usize, n: u32, line: usize) -> Result<Text<'b>, QpackError> {
+        let block = self.block;
+        let (flags, len) = get_int(block, at, n)?;
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|it| at.checked_add(it))
+            .filter(|&it| it <= block.len())
+            .ok_or(QpackError::StringPastSection { len })?;
+        let raw = &block[*at..end];
+        *at = end;
+        if flags & 1 == 0 {
+            return str::from_utf8(raw).map(Text::Borrowed).map_err(|_| QpackError::NotUtf8 { line });
+        }
+        self.scratch.clear();
+        // A Huffman code is at least 5 bits a byte: at most 8/5 of its input.
+        self.scratch.reserve(raw.len() * 8 / 5 + 1);
+        huffman::decode(raw, &mut self.scratch).map_err(QpackError::Huffman)?;
+        let text =
+            str::from_utf8(self.scratch.as_slice()).map_err(|_| QpackError::NotUtf8 { line })?;
+        let start = self.decoded.len();
+        self.decoded.push_str(text);
+        Ok(Text::Decoded { at: start, len: text.len() })
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::testing;
+
     use super::*;
 
     #[test]
     fn a_connect_and_its_answer_round_trip() {
+        let alloc = testing::heap().alloc();
         let fields = [
             (":method", "CONNECT"),
             (":protocol", "webtransport"),
@@ -300,41 +438,64 @@ mod tests {
             ("origin", "https://ix.dev"),
             ("sec-webtransport-http3-draft02", "1"),
         ];
-        let mut block = Vec::new();
+        let mut block = Vec::new_in(alloc);
         encode(&fields, &mut block);
-        let back = decode(&block).unwrap();
-        assert_eq!(back.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect::<Vec<_>>(), fields);
-        let mut ok = Vec::new();
+        let back = decode(&block, alloc).unwrap();
+        assert!(back.iter().eq(fields.iter().copied()), "{back:?}");
+        assert_eq!(back.get(":path"), Some("/explore/v1"));
+        assert_eq!(back.get("content-type"), None);
+        let mut ok = Vec::new_in(alloc);
         encode(&[(":status", "200")], &mut ok);
         assert_eq!(ok, [0, 0, 0xd9], "`:status 200` is static entry 25");
-        let mut forbidden = Vec::new();
+        let mut forbidden = Vec::new_in(alloc);
         encode(&[(":status", "403")], &mut forbidden);
-        assert_eq!(decode(&forbidden).unwrap(), [(":status".to_owned(), "403".to_owned())]);
+        let back = decode(&forbidden, alloc).unwrap();
+        assert!(back.iter().eq([(":status", "403")]), "{back:?}");
     }
 
     /// A field as Chrome writes it: a literal with a static name reference and a Huffman value
     /// (`www.example.com`, RFC 7541's C.4.1), and a long index with a continuation byte.
     #[test]
     fn huffman_values_and_long_indexes_are_read() {
-        let mut block = vec![0, 0, 0x50, 0x80 | 12];
+        let alloc = testing::heap().alloc();
+        let mut block = Vec::<u8, _>::from_slice_in(&[0, 0, 0x50, 0x80 | 12], alloc);
         block.extend_from_slice(&[
             0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
         ]);
         // Indexed, static, index 95 (`user-agent`): 0xff then 95 - 63 = 32.
         block.extend_from_slice(&[0xff, 32]);
-        let fields = decode(&block).unwrap();
-        assert_eq!(fields[0], (":authority".to_owned(), "www.example.com".to_owned()));
-        assert_eq!(fields[1], ("user-agent".to_owned(), String::new()));
+        let fields = decode(&block, alloc).unwrap();
+        assert!(
+            fields.iter().eq([(":authority", "www.example.com"), ("user-agent", "")]),
+            "{fields:?}"
+        );
     }
 
     #[test]
     fn the_dynamic_table_is_refused_by_name() {
-        for block in [&[1u8, 0][..], &[0, 0, 0x80], &[0, 0, 0x40, 0], &[0, 0, 0x10], &[0, 0, 0x00]]
-        {
-            let why = decode(block).unwrap_err();
-            assert!(why.contains("dynamic table"), "{block:?}: {why}");
+        let alloc = testing::heap().alloc();
+        let cases: [(&[u8], DynamicRef); 5] = [
+            (&[1, 0], DynamicRef::RequiredInsertCount),
+            (&[0, 0, 0x80], DynamicRef::IndexedLine),
+            (&[0, 0, 0x40, 0], DynamicRef::NameReference),
+            (&[0, 0, 0x10], DynamicRef::PostBase),
+            (&[0, 0, 0x00], DynamicRef::PostBase),
+        ];
+        for (block, what) in cases {
+            assert_eq!(decode(block, alloc).unwrap_err(), QpackError::Dynamic(what), "{block:?}");
         }
-        assert!(decode(&[0, 0, 0xc0 | 0x3f, 0x7f]).unwrap_err().contains("past its 99 entries"));
-        assert!(decode(&[0, 0, 0x27, 0x01]).unwrap_err().contains("runs past"));
+        assert_eq!(
+            decode(&[0, 0, 0xc0 | 0x3f, 0x7f], alloc).unwrap_err(),
+            QpackError::StaticIndex { index: 0x3f + 0x7f }
+        );
+        assert_eq!(
+            decode(&[0, 0, 0x27, 0x01], alloc).unwrap_err(),
+            // A 3-bit prefix full (7), then 1 more: 8 bytes, with none left.
+            QpackError::StringPastSection { len: 8 }
+        );
+        assert_eq!(
+            decode(&[0, 0, 0x21, b'A', 0x00], alloc).unwrap_err(),
+            QpackError::UppercaseName { line: 0 }
+        );
     }
 }

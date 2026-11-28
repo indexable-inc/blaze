@@ -25,6 +25,8 @@ blaze-data.workspace = true
 blaze-pins.workspace = true
 # A step's tools part: the set's digest and what came from the machine, hashed under one domain.
 blaze-blake3.workspace = true
+# A row's 64-digit digest read and written, and the set's folder name.
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`: a test's root allocator (D102), in place of `Global`.

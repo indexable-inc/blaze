@@ -25,6 +25,7 @@
 use super::*;
 use harness_native_ui_inline::files;
 use harness_native_ui_view::menu::{self as vmenu, Nav};
+use blaze_text::{Writes, text_in};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -316,23 +317,23 @@ pub(super) fn image_size(path: &str) -> Option<(u32, u32)> {
 
 /// Read what the preview shows of `path` (absolute): a picture's size, else a file's first `lines` lines with each cut
 /// to `cols` characters (the box cuts the rest; code never wraps), else a folder's first `entries`.
-fn read_preview(path: &str, lines: usize, cols: usize, entries: usize) -> Preview {
+fn read_preview(path: &str, lines: usize, cols: usize, entries: usize, alloc: blaze_own::Alloc<'static>) -> Preview {
     if let Some((w, h)) = image_size(path).filter(|(w, h)| *w > 0 && *h > 0) {
         return Preview::Image { path: path.to_owned(), w, h };
     }
-    match super::peek::peek_place(path, lines, entries) {
+    match super::peek::peek_place(path, lines, entries, alloc) {
         super::peek::Peeked::Text(t) => {
-            let cut: Vec<String> = t // alloc: the preview's lines, read once
-                .lines()
-                .map(|l| {
-                    let l = l.replace('\t', "    ");
-                    match l.char_indices().nth(cols) {
-                        Some((k, _)) => l[..k].to_owned(),
-                        None => l,
-                    }
-                })
-                .collect();
-            Preview::Peeked(super::peek::Peeked::Text(cut.join("\n")))
+            // Each line with its tabs as four spaces, cut to `cols` characters.
+            let mut cut = blaze_own::AString::with_capacity_in(t.len(), alloc);
+            for (i, l) in t.lines().enumerate() {
+                if i > 0 {
+                    cut.push('\n');
+                }
+                for c in l.chars().flat_map(|c| if c == '\t' { [' '; 4].into_iter().take(4) } else { [c; 4].into_iter().take(1) }).take(cols) {
+                    cut.push(c);
+                }
+            }
+            Preview::Peeked(super::peek::Peeked::Text(cut))
         }
         other => Preview::Peeked(other),
     }
@@ -399,7 +400,7 @@ impl App {
             .world_ref()
             .entity_from_id(e)
             .try_cloned::<&model::Cwd>()
-            .map_or_else(|| std::env::var("HOME").unwrap_or_default(), |c| c.s.as_str().to_owned())
+            .map_or_else(|| self.home_dir.as_str().to_owned(), |c| c.s.as_str().to_owned())
     }
 
     /// Chat pane `pv`'s mention menu (its composer card's `mention` slot) for its draft, while the chat has the keys.
@@ -407,7 +408,7 @@ impl App {
         let w = self.world.world_ref();
         let Some(card) = composer(pv) else { return };
         let Some(slot) = card.part("mention") else { return };
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = self.home_dir.as_str();
         let open = focused && st.pick.is_none() && st.mention.update(&st.draft, cwd, &home, &self.link.waker());
         view::for_each_of(slot, open.then_some(("plate", "hn.ChatMention", ())), |_, (), _| {});
         let Some(plate) = slot.part("plate").filter(|_| open) else { return };
@@ -417,7 +418,7 @@ impl App {
         let hovered = w.entity_named(APP).target(Hovered::id(), 0);
         let items_id = items.id();
         let under = hovered
-            .and_then(|h| std::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
+            .and_then(|h| core::iter::successors(Some(h), |n| n.parent()).take(16).find(|n| n.parent().is_some_and(|p| p.id() == items_id)))
             .and_then(|row| row.name().strip_prefix('r').and_then(|i| i.parse::<usize>().ok()))
             .filter(|&i| i < m.rows.len());
         m.nav.pointer(under);
@@ -451,7 +452,7 @@ impl App {
         });
         if let Some(pane) = plate.part("preview") {
             let hot = hot.and_then(|i| m.rows.get(i)).cloned();
-            self.fill_mention_preview(pane, m, hot.as_ref(), cwd, &home);
+            self.fill_mention_preview(pane, m, hot.as_ref(), cwd, home);
         }
     }
 
@@ -474,7 +475,7 @@ impl App {
                 // As many as fit under the path: more would push the box's words up over it.
                 let fit = |h: f32| (look.image_h / h.max(1.0)).floor().max(1.0) as usize;
                 let (lines, cols, entries) = (fit(look.line), look.cols as usize, fit(look.entry));
-                Some(m.previews.entry(p.path.clone()).or_insert_with(|| read_preview(real, lines, cols, entries)).clone())
+                Some(m.previews.entry(p.path.clone()).or_insert_with(|| read_preview(real, lines, cols, entries, self.alloc)).clone())
             }
             _ => None,
         };
@@ -494,7 +495,7 @@ impl App {
             None if v.entity().name() == "head" => _ = v.text(p.map_or("", |p| p.path.as_str())),
             None => {
                 if let Some(Preview::Peeked(Peeked::Folder { more, .. })) = &preview {
-                    v.text(&format!("{more} more"));
+                    v.text(&text_in(self.alloc, |o| o.int(*more).str(" more")));
                 }
             }
             Some(Preview::Image { path, w: iw, h: ih }) => {
@@ -543,7 +544,7 @@ impl App {
     /// Whether chat `sid`'s mention menu is open now (its draft ends in an `@` word Escape did not close).
     fn mention_open(&self, sid: u64, e: u64) -> bool {
         let cwd = self.chat_cwd(e);
-        let home = std::env::var("HOME").unwrap_or_default();
+        let home = self.home_dir.as_str();
         let wake = self.link.waker();
         let mut states = self.chat.borrow_mut();
         let Some(st) = states.get_mut(&sid) else { return false };

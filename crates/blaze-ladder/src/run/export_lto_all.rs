@@ -1,7 +1,6 @@
 //! Whole-program all-crate bottom-up content-addressed ThinLTO for `blaze build --release`.
 //!
-//! Eliminates both the `Grain::Workspace`-only seeding restriction and the fixed `12,288`-body
-//! BFS cap of `optimize_export_workspace_par_cached`:
+//! Seeds every reached crate (not only `Grain::Workspace`) with no fixed body cap:
 //!
 //! 1. **Zero-LIR-decode direct call graph**: extracts direct `SiteKind::Call` (and AArch64 tail
 //!    `br x16`) edges across EVERY non-stub reached `RowKind::Instance` (`Workspace`, `Locked`
@@ -175,7 +174,7 @@ fn is_arm64_br_x16(code: &[u8], off: u32) -> bool {
     let Ok(arr) = <[u8; 4]>::try_from(bytes) else {
         return false;
     };
-    u32::from_le_bytes(arr) == 0xd61f_0200
+    u32::from_le_bytes(arr) == blaze_code::a64::BR_X16
 }
 
 /// Extracts sorted, deduplicated direct-call target node indices from a sealed `CodeRecord` slice
@@ -1238,6 +1237,7 @@ fn resolve_batch_or_frontier_ref<'b>(
     Err(ParLtoErr::ImportCycle { symbol: start_sym })
 }
 
+#[must_use = "false: the record is not in the cache, and `on_bytes` never ran"]
 fn cache_get_slice_or_copy<C: ExportLtoCache>(
     cache: &C,
     key: [u8; 32],
@@ -1381,7 +1381,7 @@ fn build_batch_pgo_par<R: LtoRunner>(
 }
 
 /// Ranks hot symbols across all optimized bodies from precomputed [`BodyHeat`]s and post-LTO
-/// direct call edges (deterministic, matching `rank_hot_symbols_with_heats`).
+/// direct call edges (deterministic, Rule 25).
 fn rank_hot_symbols_from_heats<'a, 's>(
     body_heats: &[BodyHeat],
     call_edges: &[(Symbol, Symbol)],
@@ -1790,7 +1790,7 @@ where
                 times.emit_hits = times.emit_hits.saturating_add(1);
 
                 let mut hit_err: Option<ExportLtoError> = None;
-                let _ = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
+                let still_hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
                     let Some(hdr) = decode_lto_scc_header(bytes) else {
                         hit_err = Some(ExportLtoError::CorruptCache { what: "BLZOLT01", key: lto_key });
                         return;
@@ -1868,6 +1868,11 @@ where
                 if let Some(err) = hit_err {
                     return Err(err);
                 }
+                // Read as a hit in the pass above; gone now (evicted between the reads): an
+                // error naming the key, never a row skipped as if it held nothing.
+                if !still_hit {
+                    return Err(ExportLtoError::CacheRecordGone { key: lto_key });
+                }
             }
         }
 
@@ -1917,8 +1922,7 @@ where
                     let mut dec_res = None;
                     let hit = cache_get_slice_or_copy(cache, key, shared, |bytes| {
                         dec_res = Some(
-                            decode_built_lir(bytes, shared)
-                                .ok_or(ExportLtoError::CorruptCache { what: "BuiltLir", key }),
+                            decode_built_lir(bytes, shared).map_err(|error| ExportLtoError::CorruptBuiltLir { key, error }),
                         );
                     });
                     if hit {

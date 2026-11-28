@@ -2,8 +2,11 @@
 //! `asm!` (its `fn asm`), becomes one [`Expr::Asm`] whose row is an [`AsmForm`]: the
 //! templates' pieces (text, the operand a placeholder names with its modifier, and the line
 //! break between two template strings), the operands (direction, register class or explicit
-//! register, expressions), the options and the `clobber_abi` names. `global_asm!` and
-//! `naked_asm!` are refused by name ([`Why::Asm`]) until they have a lowering of their own.
+//! register, expressions), the options and the `clobber_abi` names. `naked_asm!`'s form
+//! (`builtin # naked_asm(..)`) lowers the same way, marked [`AsmForm::NAKED`] and held to its
+//! own rules. `global_asm!`'s form (`builtin # global_asm(..)`, which the expander writes when
+//! the call's path resolves to the library's builtin) is refused ([`Why::Asm`]) until it has a
+//! lowering of its own.
 //!
 //! What is checked here is what the Reference states from the syntax alone (inline-assembly,
 //! "Template string arguments", "Options", "ABI clobbers"): every placeholder names an operand,

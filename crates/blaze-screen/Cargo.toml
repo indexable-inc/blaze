@@ -1,6 +1,6 @@
 [package]
 name = "blaze-screen"
-description = "What `blaze build`, `run`, `check` and `test` show: one sans-IO core that takes a build's events and returns frames as data, and the pure encoder a thin driver writes them with (docs/terminal.md)"
+description = "What `blaze build`, `run`, `check` and `test` show while they work: the events a command says, one sans-IO core that turns them into the live status as data, and the pure encoder a thin driver writes it with (docs/terminal.md)"
 publish = false
 
 version.workspace = true
@@ -14,17 +14,9 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# `Now`: the build as it runs, the one model the daemon sends.
-blaze-protocol.workspace = true
-# What the terminal does (`terminal::Terminal`), for the encoder.
+# What the terminal does (`terminal::Terminal`) and its palette, for the encoder.
 blaze-report.workspace = true
-serde = { workspace = true, features = ["derive"] }
 blaze-unicode.workspace = true
-
-[dev-dependencies]
-blaze-sim.workspace = true
-test-utils.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

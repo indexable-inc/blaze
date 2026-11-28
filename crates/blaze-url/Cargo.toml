@@ -13,6 +13,10 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[dependencies]
+# `FixedString`: a host and an error's given text, inline.
+blaze-own.workspace = true
+
 [dev-dependencies]
 # `check`: the property tests of the parse rules.
 blaze-sim.workspace = true

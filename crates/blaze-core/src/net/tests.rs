@@ -150,7 +150,7 @@ fn a_connection_of_another_user_is_refused_before_a_byte_is_read() {
     // The read's timeout is set while the socket is connected: set after the refusal closed
     // the other end, macOS 27 refused it with EINVAL (wave-1119 t60 core-net.txt, the old
     // tests.rs:159, after the refusal's assertions above had passed).
-    foreign.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    foreign.set_read_timeout(Some(core::time::Duration::from_secs(5))).unwrap();
     foreign.write_all(b"x").unwrap();
     let refused = match listener.accept() {
         Ok(_) => panic!("a connection of uid {own} was taken by a listener answering uid {} alone", own.wrapping_add(1)),

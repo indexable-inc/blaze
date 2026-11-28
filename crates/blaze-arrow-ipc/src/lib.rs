@@ -35,12 +35,17 @@
 //! type, a nested list, a null list element) is an [`IpcError`] naming the field and what it
 //! is. Every length read is held to the bytes it lies in.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
+
+// The tests compare rows as std text.
+#[cfg(test)]
+extern crate std;
 
 use core::fmt;
 

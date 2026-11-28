@@ -38,8 +38,7 @@ fn sorted(names: &[&str]) -> Vec<String> {
 }
 
 /// `FUNCTIONS` is what an embedder checks a sandboxed guest's imports against: it is exactly
-/// what `link` defines at each width. (`seed::FUNCTIONS` against `seed::link`, which needs the
-/// `seed` feature, is blaze-seed-run's test.)
+/// what `link` defines at each width.
 #[test]
 fn each_list_of_calls_is_exactly_what_its_link_defines() {
     assert_eq!(defined(W32::MODULE, link::<W32, Nothing>), sorted(FUNCTIONS));

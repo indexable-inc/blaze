@@ -3,7 +3,7 @@
 //! bit operations. Each loads its operands (zero-extended, the cell invariant), computes in
 //! whole 64-bit registers and stores a result zero-extended to its width.
 
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_lir::{Op, Value};
 

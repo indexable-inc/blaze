@@ -42,9 +42,14 @@
 //! (`getrusage` and the perf group's `read`). Nothing of the meter enters a key or a record
 //! (rule 25): it has no serialized form.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(thread_local, cfg_target_thread_local, register_tool)]
 #![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+// The tests' threads, barriers, channels, `format!` and vectors: `core` has none of them.
+#[cfg(test)]
+extern crate std;
 
 use core::cell::Cell;
 use core::fmt;

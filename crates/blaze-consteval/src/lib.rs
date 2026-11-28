@@ -23,8 +23,10 @@
 #![feature(allocator_api)]
 #![forbid(unsafe_code)]
 
+// Only `machine`'s record builder names it (blaze-build's data form holds alloc's `Vec`); that
+// compiler is on the switch ledger's old side (tools/switches.txt, row 15) and goes with it.
 extern crate alloc;
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 extern crate std;
 
 /// The integer and float rules on bits, shared with blaze-body-eval (rule 30).
@@ -54,7 +56,7 @@ pub use error::{At, ConstError, Op, PanicPart, Refusal};
 pub use layout::{IntRepr, Layout, LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, TagWrite, ValidRange};
 pub use lit::LitError;
 pub use machine::{Answer, Codes, Need, NeedKind, Outcome, Settle, eval_discriminant, eval_len, value_of};
-pub use record::{ConstFn, ConstRecord, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey};
+pub use record::{ConstFn, ConstRecord, ConstTypeId, ConstVtable, DataAlloc, DataRecord, DataReloc, DataTarget, RecordKey, TypeIdTarget, frt_hash};
 
 /// The written text of every literal of a body, read where the literal was written: the item's
 /// own text or a macro expansion's (blaze-lower's `View::text_at` of the literal's range). A

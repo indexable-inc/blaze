@@ -38,17 +38,17 @@ See [docs/contributing.md#documents](../../../docs/contributing.md#documents).
 
 ## one-concept-one-home (rule 30)
 
-Each concept has one type, one rule and one place it is computed: two types for the same thing (a
-`BuiltFor` in two crates), two copies of a rule (where code runs, what a key covers), two paths that
-do the same job (two schedulers, two evaluators, two tiers for one level) are a bug. Whenever you
-spot duplicated logic or patterns across the repo that can be generalized into a shared crate,
-ALWAYS immediately spawn a subagent to extract and generalize it into one shared crate, sweep all
-callers, ban the removed duplicates with a `replacement` (`edit-rust-by-syntax`), and
-land/admin-merge it cleanly (`agents-are-a-cost`) — never leave duplicates behind or merely file an
-issue. For CLI binaries, `bstd::cli` (`CommandSpec`, nested subcommands, aliases, typo hints, ANSI
-`--help`) is the in-house `clap` replacement — never hand-roll `env::args` loops, hand-duplicate
-help strings, or depend on `clap`/proc macros; for `blaze` itself and `blaze-shell` completions,
-`blaze-cli-spec` (`BLAZE_APP`) is the single source of truth.
+Each concept has one type, one rule and one place it is computed: two types for one thing (a
+`BuiltFor` in two crates), two copies of a rule (what a key covers), two paths for one job (two
+schedulers, two evaluators) are a bug. Before writing a helper (hex, hashing, an encoder, a matcher,
+a codec, a table), find its home in `tools/homes.txt`; a new home adds its row. Code that replaces
+other code adds its `tools/switches.txt` row in the same change; the change deleting the old path
+removes it. On duplicated logic, spawn a subagent to extract one shared crate, sweep callers, ban
+the copies with a `replacement` (`edit-rust-by-syntax`) and land it; never merely file an issue.
+Gate checks: `homes-check`, `switches-check`, `orphans-check` (a library crate nothing depends on is
+listed with a reason in `tools/ratchets/orphans.txt`) and `dups check` (`tools/ratchets/dups.txt`).
+CLIs use `bstd::cli`, never `clap`; `blaze-cli-spec` (`BLAZE_APP`) is the one source for `blaze` and
+`blaze-shell` completions.
 
 ## guard-the-cause (rule 54)
 
@@ -127,24 +127,24 @@ state directly: split it into its independent pieces and run them at once in par
 only where the end state cannot be reached without it or where it is itself the measurement that
 decides the design; it is never the plan. Delete what the end state replaces in the same piece of
 work: a new mechanism beside the old ones (a fourth validity check, a third store for one thing, a
-second way a crate is loaded), or a switch between the old path and the new one kept longer than the
-build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct local fixes
-can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not by cause: the
-second fix in one week to one mechanism (the memory gate, admission, a validity check, a loader) or
-for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a cache that
-misses) stops all work on it, yours and every lane's, before that second fix lands. The stop ends
-only with an outside verdict: someone outside the work (a fresh agent given the code and the best
-competing system's source but not your reasoning, or a person) says whether the mechanism should
-exist at all; one that should not is deleted with what made it needed, not fixed. Other signs to
-stop on: a fast path that is an exception to a slower default and must survive a list of conditions;
-a list of special cases that keeps growing; a second mechanism added to cover the first one's gap; a
-fix whose explanation was a guess; work described as written and not compiled for more than one
-round. The speed of the next fix is never a reason to keep the design. (4) Prove the result where it
-counts, judged by end-to-end measurements on a quiet machine before and after: the real target
-projects build and pass their own tests under blaze (tempoxyz/tempo and paradigmxyz/reth first,
-`verify-on-real-projects`), blaze's own invariants are tested and simulated (`testing` skill),
-parsers of hostile bytes are fuzzed, and the head-to-head against the best competitor on the same
-machine is won on every row (`incremental-first` says which rows come first). A change is not
+second way a crate is loaded), or an open `tools/switches.txt` row (old path beside new) kept longer
+than the build of the new one, fails this rule. (3) Stop on the second fix. A sequence of correct
+local fixes can stay inside a wrong design for weeks. Count fixes by mechanism and by symptom, not
+by cause: the second fix in one week to one mechanism (the memory gate, admission, a validity check,
+a loader) or for one symptom (a no-op that walks, memory that grows, a restart that recomputes, a
+cache that misses) stops all work on it, yours and every lane's, before that second fix lands. The
+stop ends only with an outside verdict: someone outside the work (a fresh agent given the code and
+the best competing system's source but not your reasoning, or a person) says whether the mechanism
+should exist at all; one that should not is deleted with what made it needed, not fixed. Other signs
+to stop on: a fast path that is an exception to a slower default and must survive a list of
+conditions; a list of special cases that keeps growing; a second mechanism added to cover the first
+one's gap; a fix whose explanation was a guess; work described as written and not compiled for more
+than one round. The speed of the next fix is never a reason to keep the design. (4) Prove the result
+where it counts, judged by end-to-end measurements on a quiet machine before and after: the real
+target projects build and pass their own tests under blaze (tempoxyz/tempo and paradigmxyz/reth
+first, `verify-on-real-projects`), blaze's own invariants are tested and simulated (`testing`
+skill), parsers of hostile bytes are fuzzed, and the head-to-head against the best competitor on the
+same machine is won on every row (`incremental-first` says which rows come first). A change is not
 finished at "the micro-benchmark improved"; it is finished when the real targets work and the
 comparison is won, or when what still blocks that is written down with its evidence.
 

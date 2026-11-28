@@ -301,7 +301,7 @@ pub fn alpha(w: WorldRef<'_>, e: EntityView<'_>) -> f32 {
     }
     if let Some(h) = e.try_cloned::<&HoverShow>().filter(|h| !h.keep) {
         let amt = if h.row == 0 {
-            std::iter::successors(e.parent(), |n| n.parent())
+            core::iter::successors(e.parent(), |n| n.parent())
                 .take(4)
                 .find(|n| n.has(HoverLook::id()) || n.has(HoverGroup::id()))
                 .and_then(|n| n.try_cloned::<&HoverAmt>())
@@ -317,7 +317,7 @@ pub fn alpha(w: WorldRef<'_>, e: EntityView<'_>) -> f32 {
 /// A disclosure chevron's turn in radians (a quarter turn open), when `e` is one.
 pub fn turn(e: EntityView<'_>) -> Option<f32> {
     e.has(Disclose::id())
-        .then(|| e.try_cloned::<&Fold>().map_or(0.0, |f| f.0.x) * std::f32::consts::FRAC_PI_2)
+        .then(|| e.try_cloned::<&Fold>().map_or(0.0, |f| f.0.x) * core::f32::consts::FRAC_PI_2)
 }
 
 /// Mark `part` shown only while `row` is hovered, unless `keep`.

@@ -15,8 +15,7 @@ use crate::code_unwind::Step;
 
 const ADRP_X16: u32 = 0x9000_0010;
 const LDR_X16: u32 = 0xF940_0210;
-const BLR_X16: u32 = 0xD63F_0200;
-const RET: u32 = 0xD65F_03C0;
+use blaze_code::a64::{BLR_X16, RET};
 
 /// The simulated reservation: slot words, address words and thunks, then the code area 1 GiB on
 /// (every `adrp` reaches).

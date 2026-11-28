@@ -2,10 +2,12 @@
 //! from its place", for every caller (blaze-world's `names` example, blaze-real's `names_load`,
 //! and the command line's expansion task once it runs proc macros).
 //!
-//! THE RULE: a macro called in crate C sees C's own package directory and manifest, at the
-//! sandbox's one stable path ([`blaze_proc_macro::sandbox::PACKAGE`], `/package`, which
-//! `CARGO_MANIFEST_DIR` names), whoever C is: a workspace member, a registry package or a git
-//! package; never the workspace's root and never another package's folder.
+//! THE RULE: a macro called in crate C sees C's own package directory and manifest where C's
+//! `CARGO_MANIFEST_DIR` names it, whoever C is: a registry package at the sandbox's one stable
+//! path ([`blaze_proc_macro::sandbox::PACKAGE`], `/package`), alone; a git package in its
+//! repository at `/repo/<dir>` (D230: the commit's record whole, as Cargo's checkout and the
+//! package's build script see it); a workspace member at `/workspace/<dir>`. Never the
+//! workspace's root as a dependency's package.
 //!
 //! Why it matters: cargo documents `CARGO_MANIFEST_DIR` as "The directory containing the
 //! manifest of your package". proc-macro-crate's `crate_name` (jsonrpsee's `#[rpc(server)]`,
@@ -21,6 +23,7 @@ use std::vec::Vec;
 
 use blaze_fetch::{FileBytes, PackView};
 use blaze_proc_macro::sandbox::{Files, ListedBytes};
+use blaze_proc_macro::script_sandbox::ScriptRoot;
 
 /// Where one crate's package is, as the caller already knows it from loading the crate's own
 /// files (the same place its sources are read from).
@@ -43,35 +46,78 @@ pub enum PackageAt<'a> {
 /// stripping one common folder keeps both), a toolchain crate's none.
 ///
 /// The rule this function is the home of: a macro called in crate C sees C's own package
-/// directory and manifest, as the stable `/package` path, whoever C is.
-pub fn sandbox_files(at: PackageAt<'_>) -> Files {
+/// directory and manifest where its `CARGO_MANIFEST_DIR` names it (a git package's record is
+/// listed whole, by path from the repository's root, as [`Files::Repo`]).
+///
+/// A file of the package's record that cannot be read from it fails the listing, naming the
+/// file ([`SandboxFilesError`]); it is never left out of what the macro is shown (a macro
+/// reading it would see it absent).
+pub fn sandbox_files(at: PackageAt<'_>) -> Result<Files, SandboxFilesError> {
     match at {
-        PackageAt::Disk(dir) => Files::Folder(dir.to_path_buf()),
+        PackageAt::Disk(dir) => Ok(Files::Folder(dir.to_path_buf())),
         PackageAt::Pack { view, dir, alloc } => {
             let dir = dir.trim_matches('/');
+            // A git package sees its repository (D230): the record whole, by path from its root.
+            let git = view.kind() == blaze_fetch::pack::Kind::Git;
             let mut prefix = String::with_capacity(dir.len() + 1);
-            if !dir.is_empty() {
+            if !git && !dir.is_empty() {
                 prefix.push_str(dir);
                 prefix.push('/');
             }
-            let listed: Vec<(String, ListedBytes)> = view
-                .entries()
-                .filter_map(|entry| {
-                    let rel = entry.path.strip_prefix(prefix.as_str())?;
-                    let bytes = if entry.mode == blaze_fetch::Mode::Submodule {
-                        ListedBytes::Submodule(entry.submodule_commit()?)
-                    } else {
-                        match entry.read_in(alloc).ok()? {
-                            FileBytes::Borrowed(s) => ListedBytes::Static(s),
-                            FileBytes::Owned(v) => ListedBytes::Owned(v),
-                        }
-                    };
-                    Some((rel.to_string(), bytes))
-                })
-                .collect();
-            Files::Listed(Arc::from(listed))
+            let mut listed: Vec<(String, ListedBytes)> = Vec::new();
+            for entry in view.entries() {
+                let Some(rel) = entry.path.strip_prefix(prefix.as_str()) else { continue };
+                let bytes = if entry.mode == blaze_fetch::Mode::Submodule {
+                    match entry.submodule_commit() {
+                        Some(commit) => ListedBytes::Submodule(commit),
+                        None => return Err(SandboxFilesError::SubmoduleCommit { path: entry.path.to_string() }),
+                    }
+                } else {
+                    match entry.read_in(alloc) {
+                        Ok(FileBytes::Borrowed(s)) => ListedBytes::Static(s),
+                        Ok(FileBytes::Owned(v)) => ListedBytes::Owned(v),
+                        Err(why) => return Err(SandboxFilesError::Unread { path: entry.path.to_string(), why }),
+                    }
+                };
+                listed.push((rel.to_string(), bytes));
+            }
+            if git {
+                let root = ScriptRoot::git(dir).map_err(|error| SandboxFilesError::RepoDir { dir: error.dir.to_string() })?;
+                return Ok(Files::Repo { files: Arc::from(listed), root });
+            }
+            Ok(Files::Listed(Arc::from(listed)))
         }
-        PackageAt::Toolchain => Files::Listed(Arc::from(Vec::new())),
+        PackageAt::Toolchain => Ok(Files::Listed(Arc::from(Vec::new()))),
+    }
+}
+
+/// Why a fetched package's sandbox files could not be listed: each names the file by its path
+/// in the package's fetch record.
+#[derive(Debug)]
+pub enum SandboxFilesError {
+    /// The file's bytes could not be read from the record (a compressed file that does not
+    /// inflate, the allocator refused): `why` is the pack's refusal.
+    Unread { path: String, why: blaze_fetch::PackRefused },
+    /// A submodule entry whose stored commit is not 20 bytes: the record's writer's bug.
+    SubmoduleCommit { path: String },
+    /// A git package's folder in its commit is not a plain path under the repository, so it
+    /// cannot be served at `/repo/<dir>` (D230).
+    RepoDir { dir: String },
+}
+
+impl core::fmt::Display for SandboxFilesError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SandboxFilesError::Unread { path, why } => {
+                write!(f, "the package file `{path}` could not be read from its fetch record ({why:?}), so the macro's files cannot be listed")
+            }
+            SandboxFilesError::SubmoduleCommit { path } => {
+                write!(f, "the submodule `{path}` in the package's fetch record holds no 20-byte commit")
+            }
+            SandboxFilesError::RepoDir { dir } => {
+                write!(f, "the git package's folder `{dir}` is not a plain path under its repository (no `.`, `..`, `\\`, leading or trailing `/`), so it cannot be served at /repo/<dir> (D230)")
+            }
+        }
     }
 }
 
@@ -87,7 +133,7 @@ mod tests {
     //! `test procs::files::tests::each_crate_is_shown_its_own_package ... ok`
 
     use std::path::{Path, PathBuf};
-    use std::string::String;
+    use std::string::{String, ToString};
     use std::vec::Vec;
     use std::{format, vec};
 
@@ -96,6 +142,20 @@ mod tests {
 
     use super::{PackageAt, sandbox_files};
     use crate::fixture::pack;
+
+    /// A git commit's record (kind `Git`) of `files`, under a made-up commit.
+    fn git_record(files: &[(&str, &str)]) -> Vec<u8> {
+        use blaze_fetch::pack::{Builder, Kind, Limits};
+        let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
+        let total: u64 = files.iter().map(|(_, text)| text.len() as u64).sum();
+        let mut digest = [0u8; 32];
+        digest[..20].copy_from_slice(&[0x95; 20]);
+        let mut builder = Builder::new(Kind::Git, digest, limits, total, blaze_own::testing::heap().alloc()).expect("a builder");
+        for (path, text) in files {
+            builder.file(path, blaze_fetch::Mode::File, text.as_bytes()).expect("a row");
+        }
+        builder.finish().expect("a record").as_slice().to_vec()
+    }
 
     /// tempo's root manifest's shape: a virtual workspace, jsonrpsee only in
     /// `[workspace.dependencies]`.
@@ -120,6 +180,12 @@ mod tests {
             Files::Folder(dir) => Shown::Folder(dir.clone()),
             // D96 (3): a member's manifest is at its dir in its workspace.
             Files::Member { workspace, root } => Shown::Folder(workspace.join(root.seen().folder())),
+            // D230: a git package's manifest is at its dir in its repository.
+            Files::Repo { files, root } => {
+                let folder = root.seen().folder();
+                let manifest = if folder.is_empty() { String::from("Cargo.toml") } else { format!("{folder}/Cargo.toml") };
+                Shown::Listed(files.binary_search_by(|(path, _)| path.as_str().cmp(manifest.as_str())).ok().map(|at| files[at].1.to_vec()))
+            }
         }
     }
 
@@ -155,8 +221,10 @@ mod tests {
     }
 
     /// Cargo's book, "Environment variables Cargo sets for crates": `CARGO_MANIFEST_DIR` is
-    /// "The directory containing the manifest of your package". A git record holds several
-    /// packages: the one asked for is shown alone, its folder written either way.
+    /// "The directory containing the manifest of your package". A tree record (kind `Tree`)
+    /// holding several packages: the one asked for is shown alone, its folder written either
+    /// way. A git commit's record (kind `Git`) is shown whole at `/repo` with the package at its
+    /// dir (D230), the last block.
     #[test]
     fn each_crate_is_shown_its_own_package() {
         let root = PathBuf::from("/checkout/tempo");
@@ -178,20 +246,45 @@ mod tests {
         let alloc = blaze_own::testing::heap().shared();
         let cases: Vec<(&str, PackageAt<'_>, Want<'_>)> = vec![
             ("member", PackageAt::Disk(&member), Want::Folder(&member)),
-            ("git dependency", PackageAt::Pack { view: git, dir: "crates/rpc/rpc-eth-api", alloc }, Want::Manifest(DEP_MANIFEST)),
-            ("git dependency, folder with `/`", PackageAt::Pack { view: git, dir: "crates/rpc/rpc-eth-api/", alloc }, Want::Manifest(DEP_MANIFEST)),
+            ("a package of a tree record", PackageAt::Pack { view: git, dir: "crates/rpc/rpc-eth-api", alloc }, Want::Manifest(DEP_MANIFEST)),
+            ("a package of a tree record, folder with `/`", PackageAt::Pack { view: git, dir: "crates/rpc/rpc-eth-api/", alloc }, Want::Manifest(DEP_MANIFEST)),
             ("registry dependency", PackageAt::Pack { view: registry, dir: "", alloc }, Want::Manifest(DEP_MANIFEST)),
         ];
         for (what, at, want) in &cases {
-            own_package(&sandbox_files(*at), want).unwrap_or_else(|why| panic!("{what}: {why}"));
+            own_package(&sandbox_files(*at).expect("a listing"), want).unwrap_or_else(|why| panic!("{what}: {why}"));
         }
-        // The git dependency's listing is its own files, by path from its folder, in order.
-        let Files::Listed(listed) = sandbox_files(cases[1].1) else { panic!("a git dependency is not a listing") };
+        // The tree record's package listing is its own files, by path from its folder, in order.
+        let Ok(Files::Listed(listed)) = sandbox_files(cases[1].1) else { panic!("a tree record's package is not a listing") };
         let paths: Vec<&str> = listed.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(paths, ["Cargo.toml", "src/core.rs", "src/lib.rs"]);
         // A toolchain crate is shown nothing.
-        let Files::Listed(none) = sandbox_files(PackageAt::Toolchain) else { panic!("a toolchain crate is not a listing") };
+        let Ok(Files::Listed(none)) = sandbox_files(PackageAt::Toolchain) else { panic!("a toolchain crate is not a listing") };
         assert!(none.is_empty(), "a toolchain crate is shown {} files", none.len());
+
+        // D230: a git commit's record (kind `Git`) is its repository whole, served at `/repo`
+        // with the package at its dir: the root its crate's `CARGO_MANIFEST_DIR` names
+        // (blaze-scope `fetched_seen`), so the sandbox's row check accepts the crate's value
+        // and refuses `/package` (CONTROL: before D230 the git record was cut to its package
+        // at `/package`, and the crate's `/repo/<dir>` was refused by `Package::new`).
+        let repo = git_record(&[
+            ("Cargo.toml", ROOT_MANIFEST),
+            ("crates/rpc/rpc-api/Cargo.toml", SIBLING_MANIFEST),
+            ("crates/rpc/rpc-eth-api/Cargo.toml", DEP_MANIFEST),
+            ("crates/rpc/rpc-eth-api/src/lib.rs", "mod core;"),
+        ]);
+        let repo = PackView::open(std::boxed::Box::leak(repo.into_boxed_slice())).expect("a git record");
+        let served = sandbox_files(PackageAt::Pack { view: repo, dir: "crates/rpc/rpc-eth-api/", alloc }).expect("a git listing");
+        // `repo_root`, not `root`: the planted control below takes the workspace's `root`.
+        let Files::Repo { files, root: repo_root } = &served else { panic!("a git package is not served as its repository: {served:?}") };
+        assert_eq!(repo_root.seen().to_string(), "/repo/crates/rpc/rpc-eth-api");
+        let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["Cargo.toml", "crates/rpc/rpc-api/Cargo.toml", "crates/rpc/rpc-eth-api/Cargo.toml", "crates/rpc/rpc-eth-api/src/lib.rs"]);
+        assert!(matches!(shown_manifest(&served), Shown::Listed(Some(bytes)) if bytes == DEP_MANIFEST.as_bytes()), "the package's own manifest at its dir");
+        let env_of = |dir: &str| {
+            blaze_proc_macro::package_env::PackageEnv::new(vec![(String::from("CARGO_MANIFEST_DIR"), String::from(dir))], Vec::new(), Vec::new()).expect("an environment")
+        };
+        assert!(blaze_proc_macro::sandbox::Package::new(served.clone(), env_of("/repo/crates/rpc/rpc-eth-api")).is_ok(), "the crate's root is the row's");
+        assert!(blaze_proc_macro::sandbox::Package::new(served, env_of("/package")).is_err(), "CONTROL: `/package` is not where a git package is served");
 
         // The planted bug: every crate that is not a member shown the workspace's root. The
         // member still passes; each dependency must fail.

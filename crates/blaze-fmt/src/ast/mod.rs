@@ -20,8 +20,9 @@
 //! - [`Attribute`]: Metadata associated with item.
 //! - [`UnOp`], [`BinOp`], and [`BinOpKind`]: Unary and binary operators.
 
-use std::borrow::{Borrow, Cow};
-use std::{cmp, fmt};
+use core::borrow::Borrow;
+use core::{cmp, fmt};
+use std::borrow::Cow;
 
 pub use GenericArgs::*;
 pub use UnsafeSource::*;
@@ -94,7 +95,7 @@ impl fmt::Display for Lifetime {
 /// It's represented as a sequence of identifiers,
 /// along with a bunch of supporting information.
 ///
-/// E.g., `std::cmp::PartialEq`.
+/// E.g., `core::cmp::PartialEq`.
 #[derive(Clone, Debug)]
 pub struct Path {
     pub span: Span,

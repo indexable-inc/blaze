@@ -29,7 +29,7 @@ use crate::crate_scope::Dep;
 use crate::scope_record::Reaches;
 use crate::read::{NameAnswer, Read};
 use crate::resolve::Built;
-use crate::task::{Held, MacroBody, MacroSrc, Own, Records, answer};
+use crate::task::{Held, Lack, MacroBody, MacroSrc, Own, Records, answer};
 
 const MAGIC: [u8; 4] = *b"BZRL";
 /// 2: answers digested canonically ([`ANSWER`]), no longer from `Debug` text; a version 1
@@ -417,6 +417,11 @@ pub enum ReadListError {
     BadByte { at: usize, what: &'static str },
     /// A name that is not UTF-8, at this offset.
     NotUtf8 { at: usize },
+    /// A question of another crate's finished record had no answer: the `kind` of question about
+    /// `module`, and why ([`Lack`]: a handed crate's module never waits, so a `Wait` here is a
+    /// record that lost a module, and `TooDeep` a parent chain past the limit). Never read as a
+    /// moved answer: that would redo the solve and hide the record's fault.
+    Unanswered { kind: Kind, module: ItemKey, lack: Lack },
 }
 
 /// Why a kept solve does not hold today.
@@ -506,10 +511,10 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
         }
         let ns = || Namespace::from_byte(ns_byte).ok_or(ReadListError::BadByte { at, what: "a byte that is no namespace" });
         let answer = match kind {
-            Kind::Name => own_digest(&check.answer(Read::Name { module, ns: ns()?, name }, here)),
-            Kind::Globs => own_digest(&check.answer(Read::Globs { module }, here)),
-            Kind::TextualEntry => own_digest(&check.answer(Read::TextualEntry { module }, here)),
-            Kind::TextualOut => own_digest(&check.answer(Read::TextualOut { module }, here)),
+            Kind::Name => own_digest(&check.answer(kind, Read::Name { module, ns: ns()?, name }, here)?),
+            Kind::Globs => own_digest(&check.answer(kind, Read::Globs { module }, here)?),
+            Kind::TextualEntry => own_digest(&check.answer(kind, Read::TextualEntry { module }, here)?),
+            Kind::TextualOut => own_digest(&check.answer(kind, Read::TextualOut { module }, here)?),
             Kind::Macro => Some(Question::macro_src(module, built.of(module).and_then(|d| d.macro_of(module)), alloc).answer),
             Kind::Lookup => Some(Question::lookup(module, ns()?, name, built.lookup(module, ns()?, name, alloc), alloc).answer),
             Kind::Shadow => Some(Question::shadow(module, ns()?, name, crate::crate_scope::dep_may_shadow(&built, module, ns()?, name)).answer),
@@ -530,11 +535,12 @@ struct Check<'q, 'r, 'a> {
 }
 
 impl<'a> Check<'_, '_, 'a> {
-    fn answer(&self, read: Read<&'a str>, here: CrateItemKey) -> Own<'a, &'a str> {
+    /// What today's records answer `read` (a question of `kind`); a read with no answer is
+    /// [`ReadListError::Unanswered`], never an answer that moved.
+    fn answer(&self, kind: Kind, read: Read<&'a str>, here: CrateItemKey) -> Result<Own<'a, &'a str>, ReadListError> {
         match answer(read, self, here, self.alloc) {
-            Ok((own, _)) => own,
-            // Another crate's module never waits: it is finished or failed.
-            Err(_) => Own::InProgress(read.module()),
+            Ok((own, _)) => Ok(own),
+            Err(lack) => Err(ReadListError::Unanswered { kind, module: read.module(), lack }),
         }
     }
 }

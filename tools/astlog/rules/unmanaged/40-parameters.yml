@@ -1,0 +1,70 @@
+# unmanaged conversion, pass 40: the converting function's allocator parameter becomes
+# `arena: Arena<'a>`, and what is left of the old name in its body.
+#
+# Run ONLY through the driver. `__P__` is the parameter's old name. The driver moves the
+# parameter first after `self`/`cx` and reorders each resolved call site from signatures.tsv
+# (that reorder is generated per site, not a rule here, because the position differs per
+# signature).
+id: unmanaged-param-alloc
+language: rust
+rule:
+  kind: parameter
+  pattern: {context: "fn f($P: Alloc<$L>) {}", selector: parameter}
+constraints:
+  P: {regex: '^(__P__)$'}
+fix: "arena: Arena<$L>"
+---
+id: unmanaged-param-bump
+language: rust
+rule:
+  kind: parameter
+  pattern: {context: "fn f($P: Bump<$L>) {}", selector: parameter}
+constraints:
+  P: {regex: '^(__P__)$'}
+fix: "arena: Arena<$L>"
+---
+id: unmanaged-param-frame
+language: rust
+rule:
+  kind: parameter
+  pattern: {context: "fn f($P: &$L Frame) {}", selector: parameter}
+constraints:
+  P: {regex: '^(__P__)$'}
+fix: "arena: Arena<$L>"
+---
+# A generic `alloc: A` (`A: Allocator + Copy`) has no lifetime to give the arena and its `A`
+# appears in other types: the driver reports it and changes nothing (JUDGEMENT).
+id: unmanaged-param-generic
+language: rust
+severity: hint
+message: a generic allocator parameter in a converting function; convert by hand
+rule:
+  kind: parameter
+  pattern: {context: "fn f($P: $A) {}", selector: parameter}
+constraints:
+  P: {regex: '^(__P__)$'}
+  A: {regex: '^[A-Z]\w*$'}
+---
+# What is left of the old name after passes 10 and 20: it is handed to a callee that is not
+# converted (HEAP or not resolved). The downgrade (`Arena::alloc`) is allowed and counted.
+id: unmanaged-downgrade-alloc
+language: rust
+rule:
+  kind: identifier
+  regex: '^(__P__)$'
+  not:
+    any:
+      - inside: {kind: parameter}
+      - inside: {kind: scoped_identifier}
+      - inside: {kind: lifetime}
+      - inside: {kind: let_declaration, field: pattern}
+      - inside: {kind: closure_parameters}
+fix: arena.alloc()
+---
+id: unmanaged-downgrade-self-alloc
+language: rust
+rule:
+  kind: field_expression
+  regex: '^(__P__)$'
+  pattern: self.$F
+fix: arena.alloc()

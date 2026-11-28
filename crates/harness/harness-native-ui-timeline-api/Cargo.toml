@@ -1,12 +1,17 @@
 [package]
 name = "harness-native-ui-timeline-api"
 description = "A timeline as data: Cues that move one member of a node's components between two values over a stretch of the frame clock"
-version = "0.1.0"
-edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
 [dependencies]
-harness-native-flecs = { path = "../harness-native-flecs" }
-harness-native-ui-look-api = { path = "../harness-native-ui-look-api" }
-hyperion-api-layouts = { path = "../vendor/hyperion-api-layouts" }
+blaze-math.workspace = true
+harness-native-flecs.workspace = true
+harness-native-ui-look-api.workspace = true
+hyperion-api-layouts.workspace = true

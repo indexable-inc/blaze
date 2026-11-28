@@ -17,7 +17,7 @@ use std::{
 use crate::{FileName, Names, S_IFDIR, S_IFLNK, S_IFREG, Stamp};
 
 /// The error of `call`, which WASI cannot make of `path`, saying `why`.
-pub(crate) fn refused(path: &Path, call: std::fmt::Arguments<'_>, why: &str) -> io::Error {
+pub(crate) fn refused(path: &Path, call: core::fmt::Arguments<'_>, why: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         // alloc: an error path.
@@ -63,7 +63,7 @@ pub(crate) fn copy_data(from: &Path, to: &Path) -> io::Result<u64> {
 /// link, both `modified_ns` since the epoch (WASI's `path_filestat_set_times`, whose times are
 /// 64-bit nanoseconds, so every `modified_ns` fits). An error names `path`.
 pub(crate) fn set_times(path: &Path, modified_ns: u64) -> io::Result<()> {
-    let time = UNIX_EPOCH + std::time::Duration::from_nanos(modified_ns);
+    let time = UNIX_EPOCH + core::time::Duration::from_nanos(modified_ns);
     std::fs::set_times(path, FileTimes::new().set_accessed(time).set_modified(time))
         // alloc: an error path.
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))

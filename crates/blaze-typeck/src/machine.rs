@@ -91,6 +91,11 @@ pub(crate) enum Plant {
     /// (`suite::deferred_place::a_deferred_projection_is_at_the_relating_expression`).
     #[cfg(test)]
     ObligationsWithoutPlace,
+    /// Every trait in a written `dyn` taken as dyn compatible, the state before the rule was
+    /// wired (`suite::dyn_objects::control_dyn_incompatible_unreported`), through
+    /// `dyn_compat::DynPlant::AllCompatible`.
+    #[cfg(test)]
+    DynAllCompatible,
 }
 
 /// What the context expects of an expression (rustc's `Expectation`).
@@ -444,6 +449,7 @@ pub(crate) struct MachineSnapshot<S> {
     union_pats: usize,
     inferred_err_coercions: usize,
     deferred_try_obs: usize,
+    tail_calls: usize,
     deferred_dyn_unsizes: usize,
 }
 
@@ -703,6 +709,12 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// finalized in `finish_body`, preventing `impl<T> From<T> for T` from binding `inferred_err_var`
     /// prematurely to the first `?` error type.
     pub deferred_try_obs: Vec<(ItemKey, TyList, Cause), Alloc<'a>>,
+    /// The owner's signature as the body sees it (rules/control.rs `start_body`): its inputs
+    /// and its output, when the owner is a fn. What a `become`'s callee must match.
+    pub own_sig: Option<(TyList, Ty)>,
+    /// Each `become`'s callee signature, compared with `own_sig` over the settled types
+    /// (rules/tail_call.rs `tail_call_signatures`).
+    pub tail_calls: Vec<crate::rules::tail_call::PendingTailCall, Alloc<'a>>,
     /// Unsizing pairs `(source, target)` deferred while `source` held an unresolved variable,
     /// alias, or opaque type facing a `dyn` object (`coerce_unsized` / `coerce_unsized_adt`):
     /// consulted by `resolve_dyn_metadata_unsized` when a pending `<V as Pointee>::Metadata ==
@@ -846,6 +858,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             inferred_err_var: None,
             inferred_err_coercions: Vec::new_in(alloc),
             deferred_try_obs: Vec::new_in(alloc),
+            own_sig: None,
+            tail_calls: Vec::new_in(alloc),
             deferred_dyn_unsizes: Vec::new_in(alloc),
             alloc,
         })
@@ -2303,6 +2317,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             union_pats: self.union_pats.len(),
             inferred_err_coercions: self.inferred_err_coercions.len(),
             deferred_try_obs: self.deferred_try_obs.len(),
+            tail_calls: self.tail_calls.len(),
             deferred_dyn_unsizes: self.deferred_dyn_unsizes.len(),
         }
     }
@@ -2336,6 +2351,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.union_pats.truncate(s.union_pats);
         self.inferred_err_coercions.truncate(s.inferred_err_coercions);
         self.deferred_try_obs.truncate(s.deferred_try_obs);
+        self.tail_calls.truncate(s.tail_calls);
         self.deferred_dyn_unsizes.truncate(s.deferred_dyn_unsizes);
     }
 
@@ -2903,7 +2919,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if self.dyn_seen.contains(&principal) {
             return Ok(());
         }
-        match crate::dyn_compat::verdict(&mut self.reads, principal)? {
+        let plant = match self.plant {
+            #[cfg(test)]
+            Plant::DynAllCompatible => crate::dyn_compat::DynPlant::AllCompatible,
+            _ => crate::dyn_compat::DynPlant::None,
+        };
+        match crate::dyn_compat::verdict_planted(&mut self.reads, principal, plant)? {
             crate::dyn_compat::Verdict::Compatible => {}
             crate::dyn_compat::Verdict::Not { trait_, by, member, rule } => {
                 self.errors += 1;
@@ -3032,6 +3053,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             self.missing_lang(item, at);
         }
         Ok(got)
+    }
+
+    /// What the value path or ctor at expression `x` resolved to, if the walk recorded it
+    /// (`defs`, the last row for `x`).
+    pub(crate) fn expr_def(&self, x: ExprId) -> Option<Def> {
+        self.defs.iter().rev().find(|(at, _)| matches!(at, At::Expr(y) if *y == x)).map(|&(_, d)| d)
     }
 
     /// Records `DiagCode::MissingLangItem` naming `item` at `at`. The body is tainted.
@@ -3268,7 +3295,7 @@ fn normalization_follows_a_variable_bound_to_a_projection() {
     use blaze_solve::term::Ty as SolverTy;
     use blaze_solve::tys::Relate;
 
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut world = Fx::new();
     let trait_ = world.tr("HasOutput", 1, std::vec![], &["Output"]);
     let boolean = world.ty(PNode::Bool);

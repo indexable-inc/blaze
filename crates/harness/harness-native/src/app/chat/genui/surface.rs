@@ -31,7 +31,7 @@ use harness_native_ui_layout_api::{Aspect, SizeKind};
 use harness_native_ui_node_api::Laid;
 use harness_native_ui_motion_api::Pose;
 use harness_native_ui_text_api::{Picture, Surface};
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -784,7 +784,7 @@ impl App {
         let hovered: Vec<u64> = w
             .entity_named(APP)
             .target(Hovered::id(), 0)
-            .map(|t| std::iter::successors(Some(t), |n| n.parent()).take(3).map(|n| *n.id()).collect())
+            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(3).map(|n| *n.id()).collect())
             .unwrap_or_default();
         let live = self.genui.get_mut();
         let Some(media) = live.surf.media.clone() else { return };
@@ -838,7 +838,7 @@ impl App {
                         data,
                         textures: s.inputs.clone(),
                         visible,
-                        resume: std::mem::take(&mut s.resume),
+                        resume: core::mem::take(&mut s.resume),
                     }));
                     for p in &s.players {
                         d.media.push(MediaSpec::Video(VideoSpec { visible, ..p.clone() }));

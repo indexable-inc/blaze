@@ -428,6 +428,13 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         super::seam_rules::nounwind_from(tabled, self.front.names, &self.front.keys, &self.store, key)
     }
 
+    /// From the fn's row. KNOWN FALLBACK, kept until blaze-build's `Adts::fn_attrs` can say
+    /// "not tabled": a key with no row answers no attributes. The run loop's builds ask for
+    /// `function(i).key`, which has its row, but a body built outside the rows (the const
+    /// evaluator's `Records` world, a callee asked before its `check_one`, as `fn_abi` says)
+    /// is not proven to have one, so an `expect` here could fail a job that is right. The
+    /// end state: `Adts::fn_attrs -> Option<FnAttrs>`, `None` refused by blaze-build by name
+    /// for a `Kind::Body` owner (walk.rs naked/nounwind, blaze-body-build `set_attrs`).
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
         self.rows
             .by_key
@@ -965,5 +972,9 @@ impl<'n, S: NamesSource<'n>> blaze_build::type_name::TypeNames for LazyProgram<'
 
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
         crate::front2::type_name::variant_name(self.front.names, &self.front.keys, adt, variant, out)
+    }
+
+    fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
+        crate::front2::type_name::field_name(self.front.names, &self.front.keys, adt, variant, field, out)
     }
 }

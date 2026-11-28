@@ -69,7 +69,9 @@
 //! here too. No token tree, interner, database or syntax tree is involved.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 mod adt;
 pub mod atoms;
@@ -117,7 +119,7 @@ pub use crate::rules::{CopyPlant, rules_copy_plant, rules_oracle, rules_oracle_c
 pub use crate::{
     body::{
         BodyWord, BodyWords, Fragment, ParserWords, body_words, glued_in_text, local_hygiene,
-        parser_words, raw_str_fits, write_token, write_tokens,
+        parser_words, raw_str_fits, spell_token, write_token, write_tokens,
     },
     call::{AlsoCopy, Call, CallKind, CallShape, CallSite, Constness, DeriveFacts, Eager, Inside},
     cfg::{
@@ -127,7 +129,7 @@ pub use crate::{
     },
     derive::{attr_call, derive_attr, derive_meta},
     cx::{
-        ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, OutsideRoot, Place, PlaceOf,
+        CallPath, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, OutsideRoot, Place, PlaceOf,
         ProcCall, ProcDiagnostic, ProcLimit, Produced, ReadRoot, SourceOrigin, include_target,
         is_root_relative,
     },

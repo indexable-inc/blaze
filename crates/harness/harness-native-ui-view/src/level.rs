@@ -72,7 +72,7 @@ const BEGAN: usize = 1;
 const MAY_BEGIN: usize = 32;
 
 /// Which way a two-finger swipe goes, decided once at its start.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Axis {
     #[default]
     Undecided,
@@ -91,7 +91,7 @@ const ACROSS: f32 = 1.2;
 /// rest kept toward the next (so a finger resting on a boundary does not flip back and forth: going back takes a whole
 /// step). A swipe that starts up or down is not the slider's; momentum after a sideways swipe is swallowed, never
 /// stepping (a flick does not fly to the end). A mouse's wheel (no phases) steps one stop a notch.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Swipe {
     axis: Axis,
     /// Sideways travel not yet a stop (points, fingers' direction: + right).

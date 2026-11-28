@@ -1,5 +1,6 @@
 use blaze_own::{AString, Vec};
 use blaze_sim::{Config, check};
+use bstd::test::{List, Text};
 
 use crate::{
     ConfigLimits, ConfigLoader, FrameCodec, FrameLimits, LoadStep, Message, RemoteCompletion,
@@ -61,7 +62,7 @@ Host bastion
     assert_eq!(bastion.forward_agent, None); // negated by `!bastion`
 
     let hosts = cfg.list_hosts(32, alloc);
-    let names: std::vec::Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+    let names: List<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
     assert_eq!(names, ["prod-api", "prod-db", "bastion"]);
     assert!(glob_match("prod-*", "prod-api"));
     assert!(!glob_match("prod-*", "staging-api"));
@@ -113,7 +114,7 @@ fn bsh1_protocol_round_trips_chunked_stream() {
     FrameCodec::encode(&m3, &mut wire, alloc);
 
     let mut codec = FrameCodec::new(FrameLimits::SHIPPED, alloc);
-    let mut decoded = std::vec::Vec::new();
+    let mut decoded = List::new();
     // Feed 3 bytes at a time to test streaming reassembly.
     for chunk in wire.chunks(3) {
         codec.push_bytes(chunk);
@@ -132,7 +133,7 @@ fn sim_hostile_ssh_config_and_frames_never_panic() {
     check(Config::cases(120), |tape| {
         let alloc = blaze_own::testing::heap().alloc();
         let len = tape.int_in(0..=160, "len") as usize;
-        let mut s = std::string::String::with_capacity(len);
+        let mut s = Text::with_capacity(len);
         let alphabet = b"HostName User Port Include Match * ! ? = \" # \n\t a1.-/%";
         for _ in 0..len {
             let idx = tape.below(alphabet.len() as u64, "ch") as usize;
@@ -145,6 +146,5 @@ fn sim_hostile_ssh_config_and_frames_never_panic() {
         let mut codec = FrameCodec::new(FrameLimits { max_payload_bytes: 256 }, alloc);
         codec.push_bytes(s.as_bytes());
         let _ = codec.next_message();
-        Ok::<(), std::string::String>(())
     });
 }

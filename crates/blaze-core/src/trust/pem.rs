@@ -3,7 +3,7 @@
 //! between blocks are passed over; a broken certificate block is an error that names its
 //! offset, never skipped.
 
-use std::{alloc::Allocator, fmt};
+use core::{alloc::Allocator, fmt};
 
 use super::{MOST_DER, Over, Roots};
 

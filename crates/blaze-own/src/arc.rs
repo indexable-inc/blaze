@@ -318,9 +318,21 @@ impl<T, A: Allocator> Arc<[T], A> {
 }
 
 impl<A: Allocator> Arc<str, A> {
-    /// A copy of `text` shared, in `alloc`.
+    /// A copy of `text` shared, in `alloc`: one block of the two counts and the bytes, one copy.
+    /// A refused block panics with the [`AllocFailure`] (`fail`), failing its own job; the
+    /// `try_` form returns it.
     pub fn from_str_in(text: &str, alloc: A) -> Arc<str, A> {
-        let bytes = Arc::from_slice_in(text.as_bytes(), alloc);
+        match Arc::try_from_str_in(text, alloc) {
+            Ok(arc) => arc,
+            Err(failure) => fail(failure),
+        }
+    }
+
+    /// [`Arc::from_str_in`], or the [`AllocFailure`] when `alloc` refuses the block (nothing is
+    /// then held; the allocator is dropped). Zero-length text still takes a block: the counts
+    /// live in it, which every `Weak` needs.
+    pub fn try_from_str_in(text: &str, alloc: A) -> Result<Arc<str, A>, AllocFailure> {
+        let bytes = Arc::try_from_slice_in(text.as_bytes(), alloc)?;
         let bytes = ManuallyDrop::new(bytes);
         // SAFETY: `bytes` is never dropped, so the allocator moves out once.
         let alloc = unsafe { ptr::read(&bytes.alloc) };
@@ -328,7 +340,7 @@ impl<A: Allocator> Arc<str, A> {
         let raw = bytes.ptr.as_ptr() as *mut Inner<str>;
         // SAFETY: from a non-null pointer.
         let ptr = unsafe { NonNull::new_unchecked(raw) };
-        Arc { ptr, alloc, _owns: PhantomData }
+        Ok(Arc { ptr, alloc, _owns: PhantomData })
     }
 }
 

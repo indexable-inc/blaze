@@ -14,12 +14,10 @@
 #![forbid(unsafe_code)]
 
 use blaze_mem::Tag;
-use serde::{Deserialize, Serialize};
 
 /// A kind of task whose tasks are alike in what they hold: a query kind's number
-/// (`blaze_query::QueryKind`), or one of the plane's own (a link, a test run).
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(transparent)]
+/// (the numbering of the deleted blaze-query), or one of the plane's own (a link, a test run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskKind(pub u32);
 
 /// The daemon's own task kinds, past every query kind (a `u16`) but the load's.
@@ -98,7 +96,7 @@ pub const fn name_of(kind: TaskKind) -> Option<&'static str> {
 
 /// The subsystem whose memory a task of `kind` holds: the tag it is named by.
 ///
-/// Query kinds go by `blaze_query::kinds`' ranges (inputs, facts `0x1000`, the front end
+/// Query kinds go by the ranges the deleted blaze-query numbered them in (inputs, facts `0x1000`, the front end
 /// `0x2000`, codegen and link `0x4000`, user code `0x5000`, the units' loads `0x6000`), the
 /// front end's and the back end's ranges split by subsystem as written here and in
 /// docs/v2/plan/design/memory.md ("Kinds and tags"); the daemon's own by [`kinds`]. A kind
@@ -195,7 +193,7 @@ pub trait Predict: Send {
 mod tests {
     use super::*;
 
-    /// Each range of `blaze_query::kinds` and each kind in use goes to its subsystem: the
+    /// Each range of the query kinds and each kind in use goes to its subsystem: the
     /// inputs, the facts, name resolution's kinds (`hir-def`'s `0x2200..`), codegen's
     /// (`blaze-codegen`'s `0x4000..`), the units' loads and the daemon's own.
     #[test]

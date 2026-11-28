@@ -1,146 +1,349 @@
 //! Read the providers' metadata snapshots once per refresh, separately from their transcript bytes.
-use crate::{Roots, Session};
-use rusqlite::{Connection, OpenFlags};
-use serde_json::Value;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+//!
+//! Driver over SQLite (rusqlite) and std's file system: it opens the providers' own stores read-only and reads their
+//! index files; no bstd capability covers either yet (the crate's report lists them). What a row means is decided here
+//! on values already read, never by reading again.
+use core::alloc::Allocator;
 
-#[derive(Clone, Debug, Default)]
-pub struct SessionMetadata {
-    pub title: String,
-    pub cwd: String,
-    pub model: String,
-    pub effort: String,
+use blaze_data::Value;
+use blaze_hash::HashMap;
+use blaze_json::{Duplicates, Limits};
+use blaze_own::{AllocFailure, DefaultIn, String, Vec};
+use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
+use rusqlite::{Connection, OpenFlags};
+
+use crate::source::{Os, join_in, lossy_in};
+use crate::{Roots, Session};
+
+/// What a provider's own store says about a conversation.
+pub struct SessionMetadata<A: Allocator> {
+    pub title: String<A>,
+    pub cwd: String<A>,
+    pub model: String<A>,
+    pub effort: String<A>,
     pub updated_ms: u64,
 }
 
+/// Every field empty, nothing allocated.
+impl<A: Allocator + Copy> DefaultIn<A> for SessionMetadata<A> {
+    fn try_default_in(alloc: A) -> Result<Self, AllocFailure> {
+        Ok(Self {
+            title: String::new_in(alloc),
+            cwd: String::new_in(alloc),
+            model: String::new_in(alloc),
+            effort: String::new_in(alloc),
+            updated_ms: 0,
+        })
+    }
+}
+
+/// Each conversation's metadata by its key (`claude:<id>`, `codex:<id>`, `harness:<id>`). Order is never read.
+pub type Metadata<A> = HashMap<String<A>, SessionMetadata<A>, A>;
+
+/// SQLite's error, or a column that is not the text the reader asked for.
+pub enum Sql {
+    Engine(rusqlite::Error),
+    Column { index: usize, error: rusqlite::types::FromSqlError },
+}
+
+impl From<rusqlite::Error> for Sql {
+    fn from(e: rusqlite::Error) -> Sql {
+        Sql::Engine(e)
+    }
+}
+
+impl Show for Sql {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            Sql::Engine(e) => _ = out.put_display(e),
+            Sql::Column { index, error } => _ = out.str("column ").int(*index).str(": ").put_display(error),
+        }
+    }
+}
+
+/// The text of column `index`.
+pub(crate) fn text_at<'r>(row: &'r rusqlite::Row<'_>, index: usize) -> Result<&'r str, Sql> {
+    row.get_ref(index)?.as_str().map_err(|error| Sql::Column { index, error })
+}
+
+/// The text of column `index`, None for null.
+pub(crate) fn opt_text_at<'r>(row: &'r rusqlite::Row<'_>, index: usize) -> Result<Option<&'r str>, Sql> {
+    row.get_ref(index)?.as_str_or_null().map_err(|error| Sql::Column { index, error })
+}
+
+/// A provider store or index that cannot be read: the file, and why.
+pub struct MetadataError<A: Allocator> {
+    pub path: String<A>,
+    pub why: MetadataWhy<A>,
+}
+
+pub enum MetadataWhy<A: Allocator> {
+    Open(Os),
+    List(Os),
+    Read(Os),
+    /// The file is past `most` bytes.
+    TooLarge { most: u64 },
+    Sql(Sql),
+    /// Codex's `threads` table has no `id` or no `title` column.
+    NoIdTitle,
+    /// A `session_index.jsonl` line (from 1) or a whole `sessions-index.json` (line None) that is no JSON.
+    Json { line: Option<usize>, error: blaze_json::Error },
+    /// A Harness object's `meta` column that is no JSON.
+    ObjectMeta { id: String<A>, error: blaze_json::Error },
+}
+
+impl<A: Allocator> Show for MetadataError<A> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("chat metadata ").str(&self.path);
+        match &self.why {
+            MetadataWhy::Open(os) | MetadataWhy::List(os) | MetadataWhy::Read(os) => _ = out.str(": ").show(os),
+            MetadataWhy::TooLarge { most } => _ = out.str(" exceeds the ").int(*most).str("-byte limit"),
+            MetadataWhy::Sql(e) => _ = out.str(": ").show(e),
+            MetadataWhy::NoIdTitle => _ = out.str(": threads has no id/title columns"),
+            MetadataWhy::Json { line: Some(line), error } => _ = out.str(" line ").int(*line).str(": ").put_display(error),
+            MetadataWhy::Json { line: None, error } => _ = out.str(": ").put_display(error),
+            MetadataWhy::ObjectMeta { id, error } => _ = out.byte(b' ').str(id).str(": ").put_display(error),
+        }
+    }
+}
+
+/// The bridge `{}` and `core::error::Error` need; the text is [`Show`]'s.
+impl<A: Allocator> core::fmt::Display for MetadataError<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+/// For `unwrap` in tests: the same text.
+impl<A: Allocator> core::fmt::Debug for MetadataError<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+impl<A: Allocator> core::error::Error for MetadataError<A> {}
+
+fn fail<A: Allocator + Copy>(path: &str, why: MetadataWhy<A>, alloc: A) -> MetadataError<A> {
+    MetadataError { path: String::from_str_in(path, alloc), why }
+}
+
+/// The index files' JSON: as serde_json read it (a later duplicate key wins).
+const JSON: Limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPED };
+
 /// Direct Harness metadata wins over a provider's copy of the same conversation.
-pub fn apply_metadata(session: &mut Session, all: &BTreeMap<String, SessionMetadata>) {
-    let identity = format!("{}:{}", session.agent, session.chat_id);
-    let Some(meta) = all.get(&session.key).or_else(|| all.get(&identity)) else { return };
+pub fn apply_metadata<A: Allocator + Copy>(session: &mut Session<A>, all: &Metadata<A>) {
+    let alloc = *session.key.allocator();
+    let identity = text_in(alloc, |o| o.str(&session.agent).byte(b':').str(&session.chat_id));
+    let Some(meta) = all.get(session.key.as_str()).or_else(|| all.get(identity.as_str())) else { return };
     for (to, from) in [(&mut session.title, &meta.title), (&mut session.cwd, &meta.cwd), (&mut session.model, &meta.model), (&mut session.effort, &meta.effort)] {
-        if !from.is_empty() { to.clone_from(from); }
+        if !from.is_empty() {
+            to.clear();
+            to.push_str(from);
+        }
     }
     session.updated_ms = session.updated_ms.max(meta.updated_ms);
 }
 
 /// Provider indexes contain names and choices; no credentials or settings files are read.
-pub fn metadata(roots: &Roots) -> Result<BTreeMap<String, SessionMetadata>, String> {
-    let mut all = BTreeMap::new(); // alloc: small metadata records owned by one refresh
-    for root in [&roots.codex, &roots.harness.join("codex-home")] {
-        if let Some(path) = codex_db(root)? { codex_sqlite(&path, &mut all)?; }
-        codex_names(&root.join("session_index.jsonl"), &mut all)?;
+///
+/// # Errors
+/// A store or index that exists but cannot be read, or holds what its provider does not write.
+pub fn metadata<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<Metadata<A>, MetadataError<A>> {
+    let mut all = HashMap::new_in(alloc); // small metadata records owned by one refresh
+    let codex_home = join_in(&roots.harness, "codex-home", alloc);
+    for root in [roots.codex.as_str(), codex_home.as_str()] {
+        if let Some(path) = codex_db(root, alloc)? {
+            codex_sqlite(&path, &mut all, alloc)?;
+        }
+        codex_names(&join_in(root, "session_index.jsonl", alloc), &mut all, alloc)?;
     }
-    harness_sqlite(&roots.harness.join("harness.db"), &mut all)?;
-    claude_names(&roots.claude.join("projects"), &mut all)?;
+    harness_sqlite(&join_in(&roots.harness, "harness.db", alloc), &mut all, alloc)?;
+    claude_names(&join_in(&roots.claude, "projects", alloc), &mut all, alloc)?;
     Ok(all)
 }
 
-fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+/// The file at `path` (named `shown` in errors), None when there is none.
+fn optional_bytes<A: Allocator + Copy>(path: &std::path::Path, shown: &str, alloc: A) -> Result<Option<Vec<u8, A>>, MetadataError<A>> {
     use std::io::Read;
+    const LIMIT: u64 = 64 << 20;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("chat metadata {}: {e}", path.display())),
+        Err(e) if Os::of(&e).not_found() => return Ok(None),
+        Err(e) => return Err(fail(shown, MetadataWhy::Open(Os::of(&e)), alloc)),
     };
-    const LIMIT: u64 = 64 << 20;
-    let mut bytes = Vec::new(); // alloc: one provider metadata snapshot, bounded by LIMIT
-    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-    if bytes.len() as u64 > LIMIT { return Err(format!("chat metadata {} exceeds the {LIMIT}-byte limit", path.display())); }
+    let mut bytes = Vec::new_in(alloc); // one provider metadata snapshot, bounded by LIMIT
+    let mut chunk = [0u8; 64 << 10];
+    let mut limited = file.take(LIMIT + 1);
+    loop {
+        let n = limited.read(&mut chunk).map_err(|e| fail(shown, MetadataWhy::Read(Os::of(&e)), alloc))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    if bytes.len() as u64 > LIMIT {
+        return Err(fail(shown, MetadataWhy::TooLarge { most: LIMIT }, alloc));
+    }
     Ok(Some(bytes))
 }
 
-fn codex_db(root: &Path) -> Result<Option<PathBuf>, String> {
+/// The newest `state_<N>.sqlite` in `root`, None when there is none (or no `root`).
+fn codex_db<A: Allocator + Copy>(root: &str, alloc: A) -> Result<Option<String<A>>, MetadataError<A>> {
+    use std::os::unix::ffi::OsStrExt;
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("chat metadata {}: {e}", root.display())),
+        Err(e) if Os::of(&e).not_found() => return Ok(None),
+        Err(e) => return Err(fail(root, MetadataWhy::List(Os::of(&e)), alloc)),
     };
-    let mut newest = None;
+    let mut newest: Option<(u32, String<A>)> = None;
     for entry in entries {
-        let entry = entry.map_err(|e| format!("chat metadata {}: {e}", root.display()))?;
+        let entry = entry.map_err(|e| fail(root, MetadataWhy::List(Os::of(&e)), alloc))?;
         let name = entry.file_name();
-        let Some(version) = name.to_str().and_then(|s| s.strip_prefix("state_")).and_then(|s| s.strip_suffix(".sqlite")).and_then(|s| s.parse::<u32>().ok()) else { continue };
-        if newest.as_ref().is_none_or(|(v, _)| version > *v) { newest = Some((version, entry.path())); }
+        // A name that is not UTF-8 is no `state_<N>.sqlite`: not this file, whatever else it is.
+        let Ok(name) = core::str::from_utf8(name.as_bytes()) else { continue };
+        let Some(version) = name.strip_prefix("state_").and_then(|s| s.strip_suffix(".sqlite")).and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if newest.as_ref().is_none_or(|(v, _)| version > *v) {
+            newest = Some((version, join_in(root, name, alloc)));
+        }
     }
     Ok(newest.map(|(_, path)| path))
 }
 
-fn readonly(path: &Path) -> Result<Connection, String> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| format!("chat metadata {}: {e}", path.display()))
+fn readonly<A: Allocator + Copy>(path: &str, alloc: A) -> Result<Connection, MetadataError<A>> {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| fail(path, MetadataWhy::Sql(Sql::Engine(e)), alloc))
 }
 
-fn codex_sqlite(path: &Path, all: &mut BTreeMap<String, SessionMetadata>) -> Result<(), String> {
-    let db = readonly(path)?;
-    let mut columns = db.prepare("pragma table_info(threads)").map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-    let names: Vec<String> = columns.query_map([], |r| r.get(1)).map_err(|e| format!("chat metadata {}: {e}", path.display()))?.collect::<Result<_, _>>().map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-    if !names.iter().any(|s| s == "id") || !names.iter().any(|s| s == "title") {
-        return Err(format!("chat metadata {}: threads has no id/title columns", path.display()));
+fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
+    let sql = |e: Sql| fail(path, MetadataWhy::Sql(e), alloc);
+    let db = readonly(path, alloc)?;
+    let mut names: Vec<String<A>, A> = Vec::new_in(alloc);
+    {
+        let mut columns = db.prepare("pragma table_info(threads)").map_err(|e| sql(e.into()))?;
+        let mut rows = columns.query([]).map_err(|e| sql(e.into()))?;
+        while let Some(row) = rows.next().map_err(|e| sql(e.into()))? {
+            names.push(String::from_str_in(text_at(row, 1).map_err(sql)?, alloc));
+        }
+    }
+    let has = |name: &str| names.iter().any(|s| s.as_str() == name);
+    if !has("id") || !has("title") {
+        return Err(fail(path, MetadataWhy::NoIdTitle, alloc));
     }
     // Schema is chosen before querying: newer Codex versions add these optional columns.
-    let col = |name: &'static str| if names.iter().any(|s| s == name) { name } else { "null" };
-    let sql = format!("select id, coalesce(nullif({}, ''), title, ''), coalesce({}, ''), coalesce({}, ''), coalesce({}, ''), coalesce({}, 0) from threads", col("name"), col("cwd"), col("model"), col("reasoning_effort"), col("updated_at_ms"));
-    let mut stmt = db.prepare(&sql).map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, SessionMetadata { title: r.get(1)?, cwd: r.get(2)?, model: r.get(3)?, effort: r.get(4)?, updated_ms: r.get::<_, i64>(5)?.max(0) as u64 })))
-        .map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-    for row in rows {
-        let (id, meta) = row.map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-        all.insert(format!("codex:{id}"), meta);
+    let col = |name: &'static str| if has(name) { name } else { "null" };
+    let query = text_in(alloc, |o| {
+        o.str("select id, coalesce(nullif(")
+            .str(col("name"))
+            .str(", ''), title, ''), coalesce(")
+            .str(col("cwd"))
+            .str(", ''), coalesce(")
+            .str(col("model"))
+            .str(", ''), coalesce(")
+            .str(col("reasoning_effort"))
+            .str(", ''), coalesce(")
+            .str(col("updated_at_ms"))
+            .str(", 0) from threads")
+    });
+    let mut stmt = db.prepare(&query).map_err(|e| sql(e.into()))?;
+    let mut rows = stmt.query([]).map_err(|e| sql(e.into()))?;
+    while let Some(r) = rows.next().map_err(|e| sql(e.into()))? {
+        let s = |i| text_at(r, i).map(|t| String::from_str_in(t, alloc)).map_err(sql);
+        let updated: i64 = r.get(5).map_err(|e| sql(e.into()))?;
+        let meta = SessionMetadata { title: s(1)?, cwd: s(2)?, model: s(3)?, effort: s(4)?, updated_ms: updated.max(0) as u64 };
+        let id = text_at(r, 0).map_err(sql)?;
+        all.insert(text_in(alloc, |o| o.str("codex:").str(id)), meta);
     }
     Ok(())
 }
 
-fn codex_names(path: &Path, all: &mut BTreeMap<String, SessionMetadata>) -> Result<(), String> {
-    let Some(bytes) = optional_bytes(path)? else { return Ok(()) };
+fn codex_names<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
+    let Some(bytes) = optional_bytes(std::path::Path::new(path), path, alloc)? else { return Ok(()) };
     let mut at = 0;
     for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         at += line.len();
-        if line.iter().all(u8::is_ascii_whitespace) { continue; }
-        let row: Value = match serde_json::from_slice(line) {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let row = match blaze_json::read_in(line, JSON, alloc) {
             Ok(row) => row,
-            Err(e) if at == bytes.len() && !line.ends_with(b"\n") && e.is_eof() => break,
-            Err(e) => return Err(format!("chat metadata {} line {}: {e}", path.display(), i + 1)),
+            // Codex appends while this reads: a final line with no newline that ends early is that append.
+            Err(e) if at == bytes.len() && !line.ends_with(b"\n") && matches!(e.what, blaze_json::What::End { .. }) => break,
+            Err(error) => return Err(fail(path, MetadataWhy::Json { line: Some(i + 1), error }, alloc)),
         };
-        if let (Some(id), Some(title)) = (row["id"].as_str(), row["thread_name"].as_str()) {
-            all.entry(format!("codex:{id}")).or_default().title = title.to_owned();
+        if let (Some(id), Some(title)) = (row.get("id").and_then(Value::as_str), row.get("thread_name").and_then(Value::as_str)) {
+            let entry = all.entry(text_in(alloc, |o| o.str("codex:").str(id))).or_insert_with(|| SessionMetadata::default_in(alloc));
+            entry.title.clear();
+            entry.title.push_str(title);
         }
     }
     Ok(())
 }
 
-fn harness_sqlite(path: &Path, all: &mut BTreeMap<String, SessionMetadata>) -> Result<(), String> {
-    if !path.try_exists().map_err(|e| format!("chat metadata {}: {e}", path.display()))? { return Ok(()) }
-    let db = readonly(path)?;
-    let mut stmt = db.prepare("select id, name, cwd, meta from objects where kind in ('claude', 'codex')").map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?)))
-        .map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-    for row in rows {
-        let (id, name, cwd, body) = row.map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-        let v: Value = match body { Some(body) => serde_json::from_str(&body).map_err(|e| format!("chat metadata {} {id}: {e}", path.display()))?, None => Value::Null };
-        let title = v["label"].as_str().filter(|s| !s.is_empty()).or_else(|| v["title"].as_str().filter(|s| !s.is_empty())).map(str::to_owned).or(name).unwrap_or_default();
-        all.insert(format!("harness:{id}"), SessionMetadata { title, cwd: cwd.unwrap_or_default(), model: v["model"].as_str().unwrap_or("").to_owned(), effort: v["effort"].as_str().unwrap_or("").to_owned(), updated_ms: 0 });
+fn harness_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
+    match std::fs::metadata(path) {
+        Ok(_) => {}
+        Err(e) if Os::of(&e).not_found() => return Ok(()),
+        Err(e) => return Err(fail(path, MetadataWhy::Open(Os::of(&e)), alloc)),
+    }
+    let sql = |e: Sql| fail(path, MetadataWhy::Sql(e), alloc);
+    let db = readonly(path, alloc)?;
+    let mut stmt = db.prepare("select id, name, cwd, meta from objects where kind in ('claude', 'codex')").map_err(|e| sql(e.into()))?;
+    let mut rows = stmt.query([]).map_err(|e| sql(e.into()))?;
+    while let Some(r) = rows.next().map_err(|e| sql(e.into()))? {
+        let id = text_at(r, 0).map_err(sql)?;
+        let name = opt_text_at(r, 1).map_err(sql)?;
+        let cwd = opt_text_at(r, 2).map_err(sql)?;
+        let v = match opt_text_at(r, 3).map_err(sql)? {
+            Some(body) => blaze_json::read_in(body.as_bytes(), JSON, alloc)
+                .map_err(|error| fail(path, MetadataWhy::ObjectMeta { id: String::from_str_in(id, alloc), error }, alloc))?,
+            None => Value::Null,
+        };
+        let field = |k: &str| v.get(k).and_then(Value::as_str);
+        let title = field("label").filter(|s| !s.is_empty()).or_else(|| field("title").filter(|s| !s.is_empty())).or(name).unwrap_or("");
+        let meta = SessionMetadata {
+            title: String::from_str_in(title, alloc),
+            cwd: String::from_str_in(cwd.unwrap_or(""), alloc),
+            model: String::from_str_in(field("model").unwrap_or(""), alloc),
+            effort: String::from_str_in(field("effort").unwrap_or(""), alloc),
+            updated_ms: 0,
+        };
+        all.insert(text_in(alloc, |o| o.str("harness:").str(id)), meta);
     }
     Ok(())
 }
 
-fn claude_names(root: &Path, all: &mut BTreeMap<String, SessionMetadata>) -> Result<(), String> {
+fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
+    use std::os::unix::ffi::OsStrExt;
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("chat metadata {}: {e}", root.display())),
+        Err(e) if Os::of(&e).not_found() => return Ok(()),
+        Err(e) => return Err(fail(root, MetadataWhy::List(Os::of(&e)), alloc)),
     };
     for entry in entries {
-        let entry = entry.map_err(|e| format!("chat metadata {}: {e}", root.display()))?;
-        if !entry.file_type().map_err(|e| format!("chat metadata {}: {e}", entry.path().display()))?.is_dir() { continue; }
+        let entry = entry.map_err(|e| fail(root, MetadataWhy::List(Os::of(&e)), alloc))?;
+        let name = lossy_in(entry.file_name().as_bytes(), alloc);
+        let dir = join_in(root, &name, alloc);
+        let ty = entry.file_type().map_err(|e| fail(&dir, MetadataWhy::Open(Os::of(&e)), alloc))?;
+        if !ty.is_dir() {
+            continue;
+        }
+        // Read through the entry's own path, so a project directory whose name is not UTF-8 is still read; only the
+        // text naming it in an error is lossy.
         let path = entry.path().join("sessions-index.json");
-        let Some(bytes) = optional_bytes(&path)? else { continue };
-        let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("chat metadata {}: {e}", path.display()))?;
-        for entry in v["entries"].as_array().into_iter().flatten() {
-            if let Some(id) = entry["sessionId"].as_str() {
-                let title = entry["customTitle"].as_str().or_else(|| entry["summary"].as_str()).or_else(|| entry["firstPrompt"].as_str()).unwrap_or("").to_owned();
-                all.insert(format!("claude:{id}"), SessionMetadata { title, cwd: entry["projectPath"].as_str().unwrap_or("").to_owned(), ..SessionMetadata::default() });
+        let shown = join_in(&dir, "sessions-index.json", alloc);
+        let Some(bytes) = optional_bytes(&path, &shown, alloc)? else { continue };
+        let v = blaze_json::read_in(&bytes, JSON, alloc).map_err(|error| fail(&shown, MetadataWhy::Json { line: None, error }, alloc))?;
+        for entry in v.get("entries").and_then(Value::as_list).unwrap_or(&[]) {
+            let field = |k: &str| entry.get(k).and_then(Value::as_str);
+            if let Some(id) = field("sessionId") {
+                let title = field("customTitle").or_else(|| field("summary")).or_else(|| field("firstPrompt")).unwrap_or("");
+                let mut meta = SessionMetadata::default_in(alloc);
+                meta.title.push_str(title);
+                meta.cwd.push_str(field("projectPath").unwrap_or(""));
+                all.insert(text_in(alloc, |o| o.str("claude:").str(id)), meta);
             }
         }
     }
     Ok(())
 }
+

@@ -1,70 +1,60 @@
-//! The terminal state machine the harness runs on: Ghostty's terminal core (libghostty-vt, through its C API) behind
-//! the few calls the daemon and the native app make.
+//! The terminal state machine the harness runs on: blaze's own terminal core (`crates/blaze-vt`, `bstd::vt`, a
+//! sans-IO port of Ghostty's) behind the few calls the daemon and the native app make. A core: no IO, every buffer in
+//! the allocator handed in, the theme and the appearance handed in (nothing read from the config or the system here).
 //!
-//! - [`Term::feed`] parses program output; [`Term::query`] parses one terminal query and returns libghostty's reply.
+//! - [`Term::feed`] parses program output; [`Term::query`] parses one terminal query and returns the reply.
 //! - [`Term::resize`] resizes with reflow (the primary screen rewraps; the alternate screen does not).
 //! - [`Term::rows`] reads the viewport's cells (grapheme, colours, every attribute, wide/spacer, hyperlink) with each
-//!   row's dirty flag; [`Term::cursor`], [`Term::modes`], [`Term::title`] and [`Term::pwd`] the rest of the state.
-//! - [`Term::vt_snapshot`] is the redraw sequence a fresh client feeds itself on attach.
-//! - [`Term::encode_key`] encodes a key the way the program asked (legacy, or the kitty protocol).
+//!   row's dirty flag; [`Term::cursor`], [`Term::modes`], [`Term::title_in`] and [`Term::pwd_in`] the rest of the state.
+//! - [`Term::vt_snapshot_in`] is the redraw sequence a fresh client feeds itself on attach.
+//! - [`Term::encode_key_in`] encodes a key the way the program asked (legacy, or the kitty protocol).
 //!
-//! libghostty's handles are `!Send` because its C API makes no threading promise. A [`Term`] owns every handle it
-//! uses (the terminal, its render state, iterators, the key encoder and the callbacks' shared state) and is only ever
-//! touched by one thread at a time when callers keep it behind a `Mutex`, which is how Ghostty itself shares its
-//! terminal between its IO and renderer threads. So it is `Send`.
-use libghostty_vt::{
-    fmt::{Format, Formatter, FormatterOptions},
-    key,
-    render::{CellIterator, CursorVisualStyle, Dirty, RenderState, RowIterator},
-    screen::{CellContentTag, CellWide},
-    selection::Selection,
-    style::{RgbColor, StyleColor, Underline as GUnderline},
-    terminal::{
-        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, Point, PointCoordinate,
-        PrimaryDeviceAttributes, ScrollViewport, SecondaryDeviceAttributes, SizeReportSize, TertiaryDeviceAttributes,
-    },
-    Terminal,
-};
-use std::cell::RefCell;
-use std::rc::Rc;
+//! Two pieces blaze-vt does not have yet, each kept here as small as it can be and listed as a gap: the viewport's
+//! place in the history ([`Term::set_scrollback`]: an offset from the live screen, read by [`Term::rows`]), and
+//! whether the program chose the cursor's shape ([`Cursor::explicit`]: blaze-vt reads `CSI 0 q` and `CSI 2 q` as the
+//! same steady block, so a steady block reads as "not chosen" until it keeps the configured default apart).
+#![no_std]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::std_use)]
 
-pub use libghostty_vt as ghostty;
-pub use libghostty_vt::key::{Action as KeyAction, Key, KittyKeyFlags, Mods as KeyMods};
-pub use libghostty_vt::terminal::Mode;
+use blaze_own::{Alloc, AllocFailure, SharedAlloc, String, Vec};
+use blaze_vt::input::key::{EncodeOpts, KeyEvent, OptionAsAlt, Platform};
+use blaze_vt::style::{Color as VtColor, Rgb as VtRgb, Underline as VtUnderline};
+use blaze_vt::terminal::{DeviceAttributes, Effect, MouseEvents, Opts, Terminal, Which};
+
+pub use blaze_vt::input::key;
+pub use blaze_vt::input::key::{Action as KeyAction, Key, KittyFlags as KittyKeyFlags, Mods as KeyMods};
+pub use blaze_vt::terminal::Mode;
+pub use harness_ghostty_config as ghostty_config;
+use harness_ghostty_config::Theme;
 
 /// A cell's pixel size as the daemon reports it (CSI 14/16 t). It has no font, so this is a nominal 8x16.
 pub const CELL_PX: (u32, u32) = (8, 16);
-pub use harness_ghostty_config as ghostty_config;
-/// Ghostty's version when no Ghostty is installed to ask.
-const GHOSTTY_VERSION_FALLBACK: &str = "1.3.2";
 
-/// The installed Ghostty's version as `ghostty +version` prints it (`1.3.2-main+291fd050b`), which is what Ghostty
-/// puts in XTVERSION and TERM_PROGRAM_VERSION. Asked once (about 20 ms); [`GHOSTTY_VERSION_FALLBACK`] without one.
+/// The Ghostty release whose terminal core blaze-vt answers as (blaze-vt is a port of ghostty's core): what
+/// XTVERSION and TERM_PROGRAM_VERSION say. Programs (Claude Code among them) pick their Ghostty paths from it. A
+/// constant: the terminal is blaze-vt, not whatever Ghostty is installed.
+pub const GHOSTTY_VERSION: &str = "1.3.2";
+
+/// What XTVERSION answers: `ghostty <version>`.
+pub const XTVERSION: &str = "ghostty 1.3.2";
+
+/// [`GHOSTTY_VERSION`].
 #[must_use]
-pub fn ghostty_version() -> &'static str {
-    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| {
-        ["/Applications/Ghostty.app/Contents/MacOS/ghostty", "ghostty"]
-            .iter()
-            .find_map(|bin| {
-                let out = std::process::Command::new(bin).arg("+version").output().ok()?;
-                let s = String::from_utf8_lossy(&out.stdout);
-                s.lines().next()?.strip_prefix("Ghostty ").map(|v| v.trim().to_owned())
-            })
-            .unwrap_or_else(|| GHOSTTY_VERSION_FALLBACK.to_owned())
-    })
+pub const fn ghostty_version() -> &'static str {
+    GHOSTTY_VERSION
 }
 
-/// What XTVERSION answers: Ghostty's own reply (`ghostty <version>`), since this is Ghostty's terminal core and
-/// programs (Claude Code among them) pick their Ghostty paths from it.
+/// [`XTVERSION`].
 #[must_use]
-pub fn xtversion() -> &'static str {
-    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    V.get_or_init(|| format!("ghostty {}", ghostty_version()))
+pub const fn xtversion() -> &'static str {
+    XTVERSION
 }
 
 /// A colour as the program set it: unset, a palette index, or truecolor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Color {
     #[default]
     Default,
@@ -72,17 +62,17 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-impl From<StyleColor> for Color {
-    fn from(c: StyleColor) -> Self {
+impl From<VtColor> for Color {
+    fn from(c: VtColor) -> Self {
         match c {
-            StyleColor::None => Self::Default,
-            StyleColor::Palette(i) => Self::Idx(i.0),
-            StyleColor::Rgb(RgbColor { r, g, b }) => Self::Rgb(r, g, b),
+            VtColor::None => Self::Default,
+            VtColor::Palette(i) => Self::Idx(i),
+            VtColor::Rgb(VtRgb { r, g, b }) => Self::Rgb(r, g, b),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum UnderlineStyle {
     #[default]
     None,
@@ -93,25 +83,25 @@ pub enum UnderlineStyle {
     Dashed,
 }
 
-impl From<GUnderline> for UnderlineStyle {
-    fn from(u: GUnderline) -> Self {
+impl From<VtUnderline> for UnderlineStyle {
+    fn from(u: VtUnderline) -> Self {
         match u {
-            GUnderline::Single => Self::Single,
-            GUnderline::Double => Self::Double,
-            GUnderline::Curly => Self::Curly,
-            GUnderline::Dotted => Self::Dotted,
-            GUnderline::Dashed => Self::Dashed,
-            _ => Self::None,
+            VtUnderline::None => Self::None,
+            VtUnderline::Single => Self::Single,
+            VtUnderline::Double => Self::Double,
+            VtUnderline::Curly => Self::Curly,
+            VtUnderline::Dotted => Self::Dotted,
+            VtUnderline::Dashed => Self::Dashed,
         }
     }
 }
 
-/// One cell of the grid.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One cell of the grid, its text in the allocator [`Term::rows_in`] was given.
+#[derive(PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
-pub struct Cell {
+pub struct Cell<'a> {
     /// Its whole grapheme cluster ("" for a blank or a spacer).
-    pub text: String,
+    pub text: String<Alloc<'a>>,
     pub fg: Color,
     pub bg: Color,
     /// The underline's own colour (SGR 58); `Default` follows the ink.
@@ -130,13 +120,38 @@ pub struct Cell {
     /// The right half of a wide character, or the pad where one did not fit at a soft-wrapped line's end: draw nothing.
     pub spacer: bool,
     /// The OSC 8 hyperlink it is part of.
-    pub link: Option<String>,
+    pub link: Option<String<Alloc<'a>>>,
+}
+
+impl<'a> Cell<'a> {
+    /// A blank cell in the default style.
+    #[must_use]
+    pub fn blank_in(alloc: Alloc<'a>) -> Cell<'a> {
+        Cell {
+            text: String::new_in(alloc),
+            fg: Color::Default,
+            bg: Color::Default,
+            underline_color: Color::Default,
+            underline: UnderlineStyle::None,
+            bold: false,
+            italic: false,
+            faint: false,
+            blink: false,
+            inverse: false,
+            invisible: false,
+            strikethrough: false,
+            overline: false,
+            wide: false,
+            spacer: false,
+            link: None,
+        }
+    }
 }
 
 /// One viewport row.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Row {
-    pub cells: Vec<Cell>,
+#[derive(PartialEq, Eq)]
+pub struct Row<'a> {
+    pub cells: Vec<Cell<'a>, Alloc<'a>>,
     /// Changed since the last [`Term::clean`] (conservative: may be set when nothing changed).
     pub dirty: bool,
     /// Soft-wrapped into the next row.
@@ -144,7 +159,7 @@ pub struct Row {
 }
 
 /// The cursor's shape as DECSCUSR sets it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum CursorShape {
     #[default]
     Block,
@@ -154,14 +169,14 @@ pub enum CursorShape {
 
 /// The viewport's place in the screen and its history, in rows: `total` rows in all, the viewport `offset` rows from the
 /// top of the history, `len` rows long (on the live screen, `offset + len == total`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Scrollbar {
     pub total: u64,
     pub offset: u64,
     pub len: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cursor {
     /// Column and row (0-based): in the active area from [`Term::cursor`], in the viewport from [`Term::rows`].
     pub x: u16,
@@ -173,7 +188,7 @@ pub struct Cursor {
     /// DECSCUSR's shape; `Block` while not `explicit`.
     pub shape: CursorShape,
     /// The program chose the shape with DECSCUSR 1-6. False at start and after `CSI 0 q` or a reset: the embedder's
-    /// default cursor applies.
+    /// default cursor applies. (blaze-vt gap: a steady block, `CSI 2 q`, reads as false too; see the crate doc.)
     pub explicit: bool,
 }
 
@@ -190,20 +205,8 @@ impl Cursor {
     }
 }
 
-/// Shape, blink and explicitness from the render state's cursor. The terminal's default style is block-hollow, which
-/// DECSCUSR can never select, so hollow means "not set by the program".
-fn cursor_look(rc: &libghostty_vt::render::Cursor) -> (CursorShape, bool, bool) {
-    let (shape, explicit) = match rc.visual_style {
-        CursorVisualStyle::Bar => (CursorShape::Bar, true),
-        CursorVisualStyle::Underline => (CursorShape::Underline, true),
-        CursorVisualStyle::Block => (CursorShape::Block, true),
-        _ => (CursorShape::Block, false),
-    };
-    (shape, rc.blinking, explicit)
-}
-
 /// Which mouse events the program asked for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum MouseTracking {
     #[default]
     None,
@@ -218,7 +221,7 @@ pub enum MouseTracking {
 }
 
 /// How mouse reports are encoded.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum MouseFormat {
     #[default]
     X10,
@@ -229,7 +232,7 @@ pub enum MouseFormat {
 }
 
 /// The modes input and drawing care about.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Modes {
     pub app_cursor: bool,
@@ -245,8 +248,8 @@ pub struct Modes {
     pub kitty_flags: u8,
 }
 
-/// What changed through callbacks since the last [`Term::take_changes`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What the program asked of the host since the last [`Term::take_changes`].
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Changes {
     /// OSC 0/2.
     pub title: bool,
@@ -254,486 +257,506 @@ pub struct Changes {
     pub pwd: bool,
     /// BELs rung.
     pub bells: u32,
+    /// Every other effect the program asked for (clipboard, notifications, progress, prompt marks, ...), which
+    /// harness does not act on: counted, so a test or a status line sees them.
+    pub unhandled: u32,
 }
 
-#[derive(Default)]
-struct Shared {
-    replies: Vec<u8>,
+/// Whether anything needs drawing since the last [`Term::clean`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Dirty {
+    Clean,
+    /// Some rows ([`Row::dirty`]).
+    Partial,
+    /// Everything.
+    Full,
+}
+
+/// How to make a [`Term`].
+#[derive(Clone, Copy)]
+pub struct TermOpts<'t> {
+    pub cols: u16,
+    pub rows: u16,
+    /// Rows of history kept, at the starting width (blaze-vt caps history in bytes: see [`Term::new`]).
+    pub scrollback: usize,
+    /// The default colours (OSC 4/10/11/12 answer from them).
+    pub theme: &'t Theme,
+    /// The appearance `CSI ? 996 n` reports.
+    pub dark: bool,
+}
+
+/// Why a [`Term`] could not be made or read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TermError {
+    /// The allocator refused.
+    Alloc(AllocFailure),
+}
+
+impl From<AllocFailure> for TermError {
+    fn from(f: AllocFailure) -> TermError {
+        TermError::Alloc(f)
+    }
+}
+
+impl blaze_text::Show for TermError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
+        match self {
+            TermError::Alloc(f) => {
+                out.str("harness-vt: the allocator refused: ").debug(f);
+            }
+        }
+    }
+}
+
+/// A terminal: blaze-vt's state machine plus what reading it needs.
+pub struct Term {
+    alloc: Alloc<'static>,
+    term: Terminal<'static>,
+    /// Rows back from the live screen the viewport shows (0: live). blaze-vt has no viewport yet (a gap).
+    back: usize,
     changes: Changes,
 }
 
-/// Modes the snapshot re-emits (after the content, so none of them changes how the content lands). Alternate screen,
-/// cursor visibility, origin, keypad and grapheme clustering (which changes how the content parses, so goes first) are
-/// handled on their own.
-const SNAPSHOT_MODES: &[Mode] = &[
-    Mode::KAM,
-    Mode::INSERT,
-    Mode::SRM,
-    Mode::LINEFEED,
-    Mode::DECCKM,
-    Mode::REVERSE_COLORS,
-    Mode::WRAPAROUND,
-    Mode::AUTOREPEAT,
-    Mode::X10_MOUSE,
-    Mode::CURSOR_BLINKING,
-    Mode::REVERSE_WRAP,
-    Mode::NORMAL_MOUSE,
-    Mode::BUTTON_MOUSE,
-    Mode::ANY_MOUSE,
-    Mode::FOCUS_EVENT,
-    Mode::UTF8_MOUSE,
-    Mode::SGR_MOUSE,
-    Mode::ALT_SCROLL,
-    Mode::URXVT_MOUSE,
-    Mode::SGR_PIXELS_MOUSE,
-    Mode::ALT_ESC_PREFIX,
-    Mode::ALT_SENDS_ESC,
-    Mode::REVERSE_WRAP_EXT,
-    Mode::BRACKETED_PASTE,
-    Mode::SYNC_OUTPUT,
-    Mode::COLOR_SCHEME_REPORT,
-    Mode::IN_BAND_RESIZE,
-];
-
-/// A terminal: libghostty's state machine plus what reading it needs.
-pub struct Term {
-    // Field order is drop order: everything reading the terminal goes before it.
-    cells_it: CellIterator<'static>,
-    rows_it: RowIterator<'static>,
-    render: RenderState<'static>,
-    encoder: key::Encoder<'static>,
-    event: key::Event<'static>,
-    term: Terminal<'static, 'static>,
-    shared: Rc<RefCell<Shared>>,
-    /// Each of [`SNAPSHOT_MODES`] as a fresh terminal has it.
-    defaults: Vec<bool>,
-}
-
-// SAFETY: see the crate docs. Every libghostty handle and every `Rc` clone (the callbacks hold the others) lives in
-// this struct and moves with it, and `&mut self` (or the caller's lock) keeps all use on one thread at a time.
+// SAFETY: a `Term` is made only from a `SharedAlloc` (`Term::new`), so every `Alloc` it and its terminal hold names a
+// `Sync` allocator (blaze-own's invariant for `SharedAlloc`), and blaze-vt keeps no thread-bound state (no `Rc`, no
+// thread-local): moving the whole value to another thread moves nothing a thread owns. `&mut self` (or the caller's
+// lock) keeps all use on one thread at a time; `Term` is not `Sync`.
 unsafe impl Send for Term {}
 
-/// `t` as `term`'s default colours.
-fn apply_theme(term: &mut Terminal<'static, 'static>, t: &harness_ghostty_config::Theme) {
-    let rgb = |[r, g, b]: [u8; 3]| RgbColor { r, g, b };
-    ok(term.set_default_fg_color(Some(rgb(t.fg))));
-    ok(term.set_default_bg_color(Some(rgb(t.bg))));
-    ok(term.set_default_cursor_color(t.cursor.map(rgb)));
-    ok(term.set_default_color_palette(Some(libghostty_vt::style::Palette(t.palette.map(rgb)))));
+/// `t` as `term`'s default colours; colours a program set by OSC stay.
+fn apply_theme(term: &mut Terminal<'static>, t: &Theme) {
+    let rgb = |[r, g, b]: [u8; 3]| VtRgb { r, g, b };
+    let c = term.colors_mut();
+    c.foreground.default = Some(rgb(t.fg));
+    c.background.default = Some(rgb(t.bg));
+    c.cursor.default = t.cursor.map(rgb);
+    c.palette.change_default(t.palette.map(rgb));
 }
 
-/// libghostty errors here are invariant breaks (bad handle, out of memory), not input errors: input never fails.
-fn ok<T>(r: libghostty_vt::error::Result<T>) -> T {
-    r.unwrap_or_else(|e| panic!("libghostty-vt: {e:?}"))
+fn scheme(dark: bool) -> blaze_vt::terminal::ColorScheme {
+    if dark { blaze_vt::terminal::ColorScheme::Dark } else { blaze_vt::terminal::ColorScheme::Light }
 }
+
+/// As Ghostty answers (termio/stream_handler.zig): CSI ? 62 ; 22 c (VT220, ANSI colour; Ghostty adds 52 only when it
+/// lets programs write the clipboard, which harness does not) and CSI > 0 ; 10 ; 1 c as the snapshot test expects.
+const DEVICE: DeviceAttributes<'static> = DeviceAttributes {
+    primary: blaze_vt::reply::Da1 { conformance: 62, features: &[22] },
+    secondary: blaze_vt::reply::Da2 { device_type: 0, firmware: 10, rom_cartridge: 1 },
+    tertiary: Some(0),
+};
 
 impl Term {
-    /// A `cols` x `rows` terminal keeping `scrollback` lines of history.
-    #[must_use]
-    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
-        let (cols, rows) = (cols.max(1), rows.max(1));
-        let mut term = ok(Terminal::new(cols, rows));
-        let shared = Rc::new(RefCell::new(Shared::default()));
-        ok(term.set_scrollback_max_lines(Some(scrollback)));
-        ok(term.resize(cols, rows, CELL_PX.0, CELL_PX.1));
-        // The user's Ghostty theme for the current appearance (OSC 4/10/11/12 answer from it; see `query`).
-        apply_theme(&mut term, &harness_ghostty_config::current_theme());
-        // CSI ? 996 n: the system appearance, which picks the theme's dark or light half.
-        ok(term.on_color_scheme(|_| {
-            Some(if harness_ghostty_config::system_dark() { libghostty_vt::terminal::ColorScheme::Dark } else { libghostty_vt::terminal::ColorScheme::Light })
-        }));
-        // The sentinel [`cursor_look`] reads as "no DECSCUSR in effect".
-        ok(term.set_default_cursor_style(Some(libghostty_vt::terminal::CursorStyle::BlockHollow)));
-        let s = shared.clone();
-        ok(term.on_pty_write(move |_, data| s.borrow_mut().replies.extend_from_slice(data)));
-        let s = shared.clone();
-        ok(term.on_title_changed(move |_| s.borrow_mut().changes.title = true));
-        let s = shared.clone();
-        ok(term.on_pwd_changed(move |_| s.borrow_mut().changes.pwd = true));
-        let s = shared.clone();
-        ok(term.on_bell(move |_| s.borrow_mut().changes.bells += 1));
-        ok(term.on_xtversion(|_| Some(xtversion())));
-        ok(term.on_size(|t| {
-            Some(SizeReportSize { rows: t.rows().ok()?, columns: t.cols().ok()?, cell_width: CELL_PX.0, cell_height: CELL_PX.1 })
-        }));
-        // As Ghostty answers (termio/stream_handler.zig): CSI ? 62 ; 22 c (VT220, ANSI colour; Ghostty adds 52 only
-        // when it lets programs write the clipboard, which harness does not) and CSI > 1 ; 10 ; 0 c.
-        ok(term.on_device_attributes(|_| {
-            Some(DeviceAttributes {
-                primary: PrimaryDeviceAttributes::new(ConformanceLevel::LEVEL_2, &[DeviceAttributeFeature::ANSI_COLOR]),
-                secondary: SecondaryDeviceAttributes { device_type: DeviceType::VT220, firmware_version: 10, rom_cartridge: 0 },
-                tertiary: TertiaryDeviceAttributes::default(),
-            })
-        }));
-        let defaults = SNAPSHOT_MODES.iter().map(|&m| term.mode(m).unwrap_or(false)).collect();
-        Self {
-            cells_it: ok(CellIterator::new()),
-            rows_it: ok(RowIterator::new()),
-            render: ok(RenderState::new()),
-            encoder: ok(key::Encoder::new()),
-            event: ok(key::Event::new()),
-            term,
-            shared,
-            defaults,
-        }
+    /// A `cols` x `rows` terminal keeping about `scrollback` rows of history. blaze-vt caps history in bytes, so the
+    /// rows become `scrollback` rows of `cols` cells and their headers: after a resize the same bytes hold more or
+    /// fewer rows.
+    pub fn new(opts: TermOpts<'_>, alloc: SharedAlloc<'static>) -> Result<Term, TermError> {
+        let (cols, rows) = (opts.cols.max(1), opts.rows.max(1));
+        let row_bytes = usize::from(cols) * core::mem::size_of::<blaze_vt::page::Cell>()
+            + core::mem::size_of::<blaze_vt::page::Row>();
+        let mut vt = Opts::new(cols, rows, opts.scrollback.saturating_mul(row_bytes));
+        vt.cell_px = Some(blaze_vt::terminal::Pixels { width: CELL_PX.0, height: CELL_PX.1 });
+        vt.device = DEVICE;
+        vt.xtversion = XTVERSION.as_bytes();
+        let alloc = alloc.local();
+        let mut term = Terminal::new_in(vt, alloc)?;
+        apply_theme(&mut term, opts.theme);
+        term.set_color_scheme(Some(scheme(opts.dark)));
+        Ok(Term { alloc, term, back: 0, changes: Changes::default() })
     }
 
-    /// The libghostty terminal itself, for anything this API leaves out.
+    /// The blaze-vt terminal itself, for anything this API leaves out.
     #[must_use]
-    pub fn raw(&self) -> &Terminal<'static, 'static> {
+    pub fn raw(&self) -> &Terminal<'static> {
         &self.term
     }
 
-    pub fn raw_mut(&mut self) -> &mut Terminal<'static, 'static> {
+    pub fn raw_mut(&mut self) -> &mut Terminal<'static> {
         &mut self.term
     }
 
-    /// Parse program output. Any reply libghostty produces for it is dropped (see [`Term::query`]).
-    pub fn feed(&mut self, bytes: &[u8]) {
-        self.term.vt_write(bytes);
-        self.shared.borrow_mut().replies.clear();
+    /// Takes the effects into [`Changes`].
+    fn note_effects(&mut self) {
+        let effects = self.term.take_effects();
+        for e in effects.iter() {
+            match e {
+                Effect::Bell => self.changes.bells = self.changes.bells.saturating_add(1),
+                Effect::TitleChanged => self.changes.title = true,
+                Effect::PwdChanged => self.changes.pwd = true,
+                _ => self.changes.unhandled = self.changes.unhandled.saturating_add(1),
+            }
+        }
     }
 
-    /// Parse `bytes` (normally one terminal query) and return what libghostty wrote back for it. The default colours
-    /// are first set again from the user's Ghostty theme for the appearance now, so OSC 4/10/11 follow a theme edit or
-    /// a light/dark switch.
-    pub fn query(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.set_theme(&harness_ghostty_config::current_theme());
-        self.shared.borrow_mut().replies.clear();
-        self.term.vt_write(bytes);
-        std::mem::take(&mut self.shared.borrow_mut().replies)
+    /// Parse program output. Any reply it asks for is dropped (see [`Term::query`]).
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.term.feed(bytes);
+        drop(self.term.take_replies());
+        self.note_effects();
+    }
+
+    /// Parse `bytes` (normally one terminal query) and return the reply. Set the theme and the appearance first
+    /// ([`Term::set_theme`], [`Term::set_dark`]) so OSC 4/10/11 follow a theme edit or a light/dark switch.
+    pub fn query(&mut self, bytes: &[u8]) -> Vec<u8, Alloc<'static>> {
+        drop(self.term.take_replies());
+        self.term.feed(bytes);
+        self.note_effects();
+        self.term.take_replies()
     }
 
     /// Make `t` the default colours (ink, ground, cursor, the 256-colour palette); colours a program set by OSC stay.
-    pub fn set_theme(&mut self, t: &harness_ghostty_config::Theme) {
+    pub fn set_theme(&mut self, t: &Theme) {
         apply_theme(&mut self.term, t);
+    }
+
+    /// The appearance `CSI ? 996 n` reports (and reports unasked under mode 2031 when it changes).
+    pub fn set_dark(&mut self, dark: bool) {
+        self.term.set_color_scheme(Some(scheme(dark)));
     }
 
     /// Resize to `cols` x `rows`, reflowing the primary screen.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        ok(self.term.resize(cols.max(1), rows.max(1), CELL_PX.0, CELL_PX.1));
-        self.shared.borrow_mut().replies.clear();
+        self.term.resize(cols.max(1), rows.max(1));
+        drop(self.term.take_replies());
+        self.note_effects();
     }
 
     /// Columns and rows.
     #[must_use]
     pub fn size(&self) -> (u16, u16) {
-        (ok(self.term.cols()), ok(self.term.rows()))
+        let n = |v: usize| u16::try_from(v).unwrap_or(u16::MAX);
+        (n(self.term.cols()), n(self.term.rows()))
     }
 
-    #[must_use]
-    pub fn title(&self) -> String {
-        String::from_utf8_lossy(self.term.title().unwrap_or_default()).into_owned()
+    /// The title, invalid UTF-8 replaced.
+    pub fn title_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+        lossy_in(self.term.title(), alloc)
     }
 
+    /// The working directory OSC 7 set, invalid UTF-8 replaced.
+    pub fn pwd_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+        lossy_in(self.term.pwd(), alloc)
+    }
+
+    /// The title's bytes as the program set them.
     #[must_use]
-    pub fn pwd(&self) -> String {
-        String::from_utf8_lossy(self.term.pwd().unwrap_or_default()).into_owned()
+    pub fn title_bytes(&self) -> &[u8] {
+        self.term.title()
     }
 
     /// Title, pwd and bell events since the last call.
     pub fn take_changes(&mut self) -> Changes {
-        std::mem::take(&mut self.shared.borrow_mut().changes)
+        core::mem::take(&mut self.changes)
     }
 
     #[must_use]
     pub fn mode(&self, m: Mode) -> bool {
-        self.term.mode(m).unwrap_or(false)
+        self.term.mode(m)
     }
 
     #[must_use]
     pub fn modes(&self) -> Modes {
         let m = |x| self.mode(x);
-        let mouse = if m(Mode::ANY_MOUSE) {
-            MouseTracking::Any
-        } else if m(Mode::BUTTON_MOUSE) {
-            MouseTracking::Button
-        } else if m(Mode::NORMAL_MOUSE) {
-            MouseTracking::Normal
-        } else if m(Mode::X10_MOUSE) {
-            MouseTracking::X10
-        } else {
-            MouseTracking::None
+        let flags = self.term.flags();
+        let mouse = match flags.mouse_event {
+            MouseEvents::None => MouseTracking::None,
+            MouseEvents::X10 => MouseTracking::X10,
+            MouseEvents::Normal => MouseTracking::Normal,
+            MouseEvents::Button => MouseTracking::Button,
+            MouseEvents::Any => MouseTracking::Any,
         };
-        let mouse_format = if m(Mode::SGR_PIXELS_MOUSE) {
-            MouseFormat::SgrPixels
-        } else if m(Mode::SGR_MOUSE) {
-            MouseFormat::Sgr
-        } else if m(Mode::URXVT_MOUSE) {
-            MouseFormat::Urxvt
-        } else if m(Mode::UTF8_MOUSE) {
-            MouseFormat::Utf8
-        } else {
-            MouseFormat::X10
+        let mouse_format = match flags.mouse_format {
+            blaze_vt::terminal::MouseFormat::X10 => MouseFormat::X10,
+            blaze_vt::terminal::MouseFormat::Utf8 => MouseFormat::Utf8,
+            blaze_vt::terminal::MouseFormat::Sgr => MouseFormat::Sgr,
+            blaze_vt::terminal::MouseFormat::Urxvt => MouseFormat::Urxvt,
+            blaze_vt::terminal::MouseFormat::SgrPixels => MouseFormat::SgrPixels,
         };
         Modes {
-            app_cursor: m(Mode::DECCKM),
-            app_keypad: m(Mode::KEYPAD_KEYS),
-            bracketed_paste: m(Mode::BRACKETED_PASTE),
+            app_cursor: m(Mode::CursorKeys),
+            app_keypad: m(Mode::KeypadKeys),
+            bracketed_paste: m(Mode::BracketedPaste),
             mouse,
             mouse_format,
-            focus_events: m(Mode::FOCUS_EVENT),
-            alt_scroll: m(Mode::ALT_SCROLL),
+            focus_events: m(Mode::FocusEvent),
+            alt_scroll: m(Mode::MouseAlternateScroll),
             alt_screen: self.alternate_screen(),
-            sync_output: m(Mode::SYNC_OUTPUT),
-            cursor_visible: m(Mode::CURSOR_VISIBLE),
-            kitty_flags: self.term.kitty_keyboard_flags().map_or(0, |f| f.bits()),
+            sync_output: m(Mode::SynchronizedOutput),
+            cursor_visible: m(Mode::CursorVisible),
+            kitty_flags: self.term.screen().kitty.current().bits(),
         }
     }
 
     #[must_use]
     pub fn alternate_screen(&self) -> bool {
-        matches!(self.term.active_screen(), Ok(libghostty_vt::screen::Screen::Alternate))
+        self.term.active() == Which::Alternate
     }
 
     #[must_use]
     pub fn application_cursor(&self) -> bool {
-        self.mode(Mode::DECCKM)
+        self.mode(Mode::CursorKeys)
     }
 
     #[must_use]
     pub fn bracketed_paste(&self) -> bool {
-        self.mode(Mode::BRACKETED_PASTE)
+        self.mode(Mode::BracketedPaste)
+    }
+
+    /// Shape, blink and whether the program chose them.
+    fn look(&self) -> (CursorShape, bool, bool) {
+        let blinking = self.mode(Mode::CursorBlinking);
+        let (shape, explicit) = match self.term.screen().cursor.shape {
+            blaze_vt::screen::CursorShape::Bar => (CursorShape::Bar, true),
+            blaze_vt::screen::CursorShape::Underline => (CursorShape::Underline, true),
+            // GAP: blaze-vt gives `CSI 0 q` and `CSI 2 q` the same steady block, so only a blinking block is
+            // known to be the program's choice.
+            blaze_vt::screen::CursorShape::Block => (CursorShape::Block, blinking),
+            blaze_vt::screen::CursorShape::BlockHollow => (CursorShape::Block, false),
+        };
+        (shape, blinking, explicit)
     }
 
     /// The cursor: place in the active area, visibility, and DECSCUSR shape/blink/explicitness.
-    pub fn cursor(&mut self) -> Cursor {
-        let Self { render, term, .. } = self;
-        let rc = ok(ok(render.update(term)).cursor());
-        let (shape, blinking, explicit) = cursor_look(&rc);
-        Cursor {
-            x: self.term.cursor_x().unwrap_or(0),
-            y: self.term.cursor_y().unwrap_or(0),
-            visible: self.term.is_cursor_visible().unwrap_or(true),
-            blinking,
-            shape,
-            explicit,
-        }
+    #[must_use]
+    pub fn cursor(&self) -> Cursor {
+        let (shape, blinking, explicit) = self.look();
+        let c = &self.term.screen().cursor;
+        let n = |v: usize| u16::try_from(v).unwrap_or(u16::MAX);
+        Cursor { x: n(c.x), y: n(c.y), visible: self.mode(Mode::CursorVisible), blinking, shape, explicit }
     }
 
     /// Show `n` rows back into the history (0: the live screen), clamped to what there is.
     pub fn set_scrollback(&mut self, n: usize) {
-        self.term.scroll_viewport(ScrollViewport::Bottom);
-        if n > 0 {
-            self.term.scroll_viewport(ScrollViewport::Delta(-isize::try_from(n).unwrap_or(isize::MAX)));
-        }
+        self.back = n.min(self.history());
     }
 
     /// How many rows back the viewport shows.
     #[must_use]
     pub fn scrollback(&self) -> usize {
-        self.term.scrollbar().map_or(0, |s| usize::try_from(s.total.saturating_sub(s.offset + s.len)).unwrap_or(0))
+        self.back.min(self.history())
     }
 
-    /// Where the viewport sits in the screen and its history, in rows (libghostty's scrollbar): what a scroller shows.
+    /// Where the viewport sits in the screen and its history, in rows: what a scroller shows.
     #[must_use]
-    pub fn scrollbar(&self) -> Option<Scrollbar> {
-        self.term.scrollbar().ok().map(|s| Scrollbar { total: s.total, offset: s.offset, len: s.len })
+    pub fn scrollbar(&self) -> Scrollbar {
+        let pages = &self.term.screen().pages;
+        let (total, rows) = (pages.total() as u64, pages.rows() as u64);
+        let offset = (pages.active_top() - self.scrollback()) as u64;
+        Scrollbar { total, offset, len: rows }
     }
 
     /// Rows of history above the live screen.
     #[must_use]
     pub fn history(&self) -> usize {
-        self.term.scrollback_rows().unwrap_or(0)
+        self.term.screen().pages.active_top()
     }
 
-    /// The viewport: its rows of cells (with dirty flags) and the cursor, if it is within the viewport (check
-    /// `visible` before drawing it).
-    pub fn rows(&mut self) -> (Vec<Row>, Option<Cursor>) {
-        let Self { cells_it, rows_it, render, term, .. } = self;
-        let snap = ok(render.update(term));
-        let rc = ok(snap.cursor());
-        let (shape, blinking, explicit) = cursor_look(&rc);
-        let cursor = rc.viewport.map(|v| Cursor { x: v.x, y: v.y, visible: rc.visible, blinking, shape, explicit });
-        let mut out = Vec::with_capacity(usize::from(ok(snap.rows())));
-        let mut rows = ok(rows_it.update(&snap));
-        let mut text = String::new();
-        let mut uri = Vec::new();
-        let mut y = 0u16;
-        while let Some(row) = rows.next() {
-            let raw_row = ok(row.raw_row());
-            let mut r = Row { cells: Vec::new(), dirty: row.dirty().unwrap_or(true), wrapped: raw_row.is_wrapped().unwrap_or(false) };
-            let mut cells = ok(cells_it.update(row));
-            let mut x = 0u16;
-            while let Some(cell) = cells.next() {
-                let raw = ok(cell.raw_cell());
-                let style = if cell.has_styling().unwrap_or(false) { ok(cell.style()) } else { Default::default() };
-                let wide = raw.wide().unwrap_or(CellWide::Narrow);
-                let spacer = matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead);
-                if spacer {
-                    text.clear();
-                } else {
-                    ok(cell.graphemes_utf8(&mut text));
+    /// The viewport into `alloc`: its rows of cells (with dirty flags) and the cursor, if it is within the viewport
+    /// (check `visible` before drawing it).
+    pub fn rows_in<'o>(&self, alloc: Alloc<'o>) -> Result<(Vec<Row<'o>, Alloc<'o>>, Option<Cursor>), TermError> {
+        let s = self.term.screen();
+        let back = self.scrollback();
+        let top = s.pages.active_top() - back;
+        let nrows = s.rows();
+        let (shape, blinking, explicit) = self.look();
+        let n = |v: usize| u16::try_from(v).unwrap_or(u16::MAX);
+        let cy = s.cursor.y + back;
+        let cursor = (cy < nrows).then(|| Cursor {
+            x: n(s.cursor.x),
+            y: n(cy),
+            visible: self.mode(Mode::CursorVisible),
+            blinking,
+            shape,
+            explicit,
+        });
+        let mut out = Vec::try_with_capacity_in(nrows, alloc)?;
+        for y in 0..nrows {
+            let r = top + y;
+            let meta = s.pages.row(r);
+            let raw = s.pages.cells(r);
+            let mut cells = Vec::try_with_capacity_in(raw.len(), alloc)?;
+            for &c in raw {
+                let style = s.style(c.style_id());
+                let wide = c.wide();
+                let spacer = matches!(wide, blaze_vt::page::Wide::SpacerTail | blaze_vt::page::Wide::SpacerHead);
+                let mut text = String::new_in(alloc);
+                if !spacer && c.codepoint() != 0 {
+                    push_cp(&mut text, c.codepoint())?;
+                    for &g in s.graphemes(c) {
+                        push_cp(&mut text, g)?;
+                    }
                 }
-                let bg = match raw.content_tag() {
-                    Ok(CellContentTag::BgColorPalette) => raw.bg_color_palette().map_or(Color::Default, |i| Color::Idx(i.0)),
-                    Ok(CellContentTag::BgColorRgb) => raw.bg_color_rgb().map_or(Color::Default, |c| Color::Rgb(c.r, c.g, c.b)),
-                    _ => style.bg_color.into(),
+                let link = match s.cell_link(c) {
+                    0 => None,
+                    id => match s.links.get(id) {
+                        Some((uri, _)) => Some(lossy_in(uri, alloc)?),
+                        None => None,
+                    },
                 };
-                let link = raw.has_hyperlink().unwrap_or(false).then(|| link_at(term, x, y, &mut uri)).flatten();
-                r.cells.push(Cell {
-                    text: text.clone(),
-                    fg: style.fg_color.into(),
-                    bg,
+                let f = style.flags;
+                cells.push(Cell {
+                    text,
+                    fg: style.fg.into(),
+                    bg: style.bg.into(),
                     underline_color: style.underline_color.into(),
-                    underline: style.underline.into(),
-                    bold: style.bold,
-                    italic: style.italic,
-                    faint: style.faint,
-                    blink: style.blink,
-                    inverse: style.inverse,
-                    invisible: style.invisible,
-                    strikethrough: style.strikethrough,
-                    overline: style.overline,
-                    wide: wide == CellWide::Wide,
+                    underline: f.underline.into(),
+                    bold: f.bold,
+                    italic: f.italic,
+                    faint: f.faint,
+                    blink: f.blink,
+                    inverse: f.inverse,
+                    invisible: f.invisible,
+                    strikethrough: f.strikethrough,
+                    overline: f.overline,
+                    wide: wide == blaze_vt::page::Wide::Wide,
                     spacer,
                     link,
                 });
-                x += 1;
             }
-            out.push(r);
-            y += 1;
+            out.push(Row { cells, dirty: meta.dirty || s.all_dirty, wrapped: meta.wrap });
         }
-        (out, cursor)
+        Ok((out, cursor))
+    }
+
+    /// [`Term::rows_in`] in the terminal's own allocator.
+    pub fn rows(&self) -> Result<(Vec<Row<'static>, Alloc<'static>>, Option<Cursor>), TermError> {
+        self.rows_in(self.alloc)
     }
 
     /// Whether anything changed since the last [`Term::clean`].
-    pub fn dirty(&mut self) -> Dirty {
-        let Self { render, term, .. } = self;
-        ok(ok(render.update(term)).dirty())
+    #[must_use]
+    pub fn dirty(&self) -> Dirty {
+        let s = self.term.screen();
+        if s.all_dirty {
+            return Dirty::Full;
+        }
+        let top = s.pages.active_top();
+        if (0..s.rows()).any(|y| s.pages.row(top + y).dirty) { Dirty::Partial } else { Dirty::Clean }
     }
 
     /// Mark the frame and every row clean (after drawing them).
     pub fn clean(&mut self) {
-        let Self { render, term, .. } = self;
-        ok(ok(render.update(term)).clean());
+        self.term.take_damage(|_| {});
     }
 
-    /// The viewport as text: one line per row, trailing blanks trimmed, trailing empty lines dropped.
-    pub fn text(&mut self) -> String {
-        let (rows, _) = self.rows();
-        let mut lines: Vec<String> = rows.iter().map(|r| row_text(&r.cells, 0, r.cells.len())).collect();
-        while lines.last().is_some_and(String::is_empty) {
-            lines.pop();
+    /// The viewport as text into `alloc`: one line per row, trailing blanks trimmed, trailing empty lines dropped.
+    pub fn text_in<'o>(&self, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+        let (rows, _) = self.rows_in(alloc)?;
+        let mut s = String::new_in(alloc);
+        let mut blank_run = 0usize;
+        for r in rows.iter() {
+            let line = row_text(&r.cells, 0, r.cells.len(), alloc)?;
+            if line.is_empty() {
+                blank_run += 1;
+                continue;
+            }
+            for _ in 0..blank_run {
+                s.try_push_str("\n")?;
+            }
+            blank_run = 0;
+            if !s.is_empty() {
+                s.try_push_str("\n")?;
+            }
+            s.try_push_str(&line)?;
         }
-        lines.join("\n")
+        Ok(s)
     }
 
     /// The text from viewport row `r0` column `c0` to row `r1` column `c1` (exclusive), rows joined by newlines
     /// except where a row soft-wraps into the next.
-    pub fn contents_between(&mut self, r0: u16, c0: u16, r1: u16, c1: u16) -> String {
-        let (rows, _) = self.rows();
-        let mut s = String::new();
+    pub fn contents_between_in<'o>(
+        &self,
+        (r0, c0): (u16, u16),
+        (r1, c1): (u16, u16),
+        alloc: Alloc<'o>,
+    ) -> Result<String<Alloc<'o>>, TermError> {
+        let (rows, _) = self.rows_in(alloc)?;
+        let mut s = String::new_in(alloc);
         for (i, row) in rows.iter().enumerate().take(usize::from(r1) + 1).skip(usize::from(r0)) {
             let from = if i == usize::from(r0) { usize::from(c0) } else { 0 };
             let to = if i == usize::from(r1) { usize::from(c1).min(row.cells.len()) } else { row.cells.len() };
-            s.push_str(&row_text(&row.cells, from, to));
+            s.try_push_str(&row_text(&row.cells, from, to, alloc)?)?;
             if i != usize::from(r1) && !row.wrapped {
-                s.push('\n');
+                s.try_push_str("\n")?;
             }
         }
-        s
+        Ok(s)
     }
 
-    /// Escape codes that rebuild this terminal's visible state on a fresh one: alternate screen, the screen's cells
-    /// with their styles and hyperlinks, the pen, charsets, tab stops, kitty keyboard flags, modes, cursor (place,
-    /// visibility, shape), title and pwd.
-    pub fn vt_snapshot(&mut self) -> Vec<u8> {
-        let c = self.cursor();
-        let t = &self.term;
-        let (cols, rows) = self.size();
-        let mut out = Vec::new();
-        if self.alternate_screen() {
-            out.extend_from_slice(b"\x1b[?1049h");
-        }
-        out.extend_from_slice(if self.mode(Mode::GRAPHEME_CLUSTER) { b"\x1b[?2027h" } else { b"\x1b[?2027l" });
-        out.extend_from_slice(b"\x1b[0m\x1b[H\x1b[2J");
-        let corner = |x, y| t.grid_ref(Point::Active(PointCoordinate { x, y }));
-        if let (Ok(tl), Ok(br)) = (corner(0, 0), corner(cols - 1, u32::from(rows - 1))) {
-            let sel = Selection::new(tl, br, false);
-            let opts = FormatterOptions::new()
-                .with_format(Format::Vt)
-                .with_unwrap(false)
-                .with_trim(false)
-                .with_selection(&sel)
-                .with_style(true)
-                .with_hyperlink(true)
-                .with_protection(true)
-                .with_kitty_keyboard(true)
-                .with_charsets(true)
-                .with_tabstops(true)
-                .with_keyboard(true)
-                .with_pwd(true);
-            if let Ok(bytes) = Formatter::new(t, opts).and_then(|mut f| f.format_alloc(None).map(|b| b.to_vec())) {
-                out.extend_from_slice(&bytes);
+    /// Escape codes that rebuild this terminal's state on a fresh one of the same size: blaze-vt's canonical
+    /// snapshot streams (`snapshot::capture`) joined into the one stream a client feeds itself: the primary screen
+    /// with its history, styles, hyperlinks, palette, title and pwd; then, when the alternate screen is shown,
+    /// `CSI ? 1049 h` and the alternate screen with the modes, cursor and pen. The snapshot's soft-wrap marks are
+    /// not in any stream (a gap: a fresh client rewraps those rows as hard breaks on its next resize).
+    pub fn vt_snapshot_in<'o>(&self, alloc: Alloc<'o>) -> Result<Vec<u8, Alloc<'o>>, TermError> {
+        let snap = self.term.snapshot_vt(alloc)?;
+        let mut out = snap.primary_vt;
+        if snap.active_alt {
+            out.try_extend_from_slice(b"\x1b[?1049h")?;
+            if let Some(alt) = &snap.alt_vt {
+                out.try_extend_from_slice(alt)?;
             }
         }
-        for (&m, &default) in SNAPSHOT_MODES.iter().zip(&self.defaults) {
-            let on = self.mode(m);
-            if on != default {
-                let q = if matches!(m.kind(), libghostty_vt::terminal::ModeKind::Dec) { "?" } else { "" };
-                out.extend(format!("\x1b[{q}{}{}", m.value(), if on { 'h' } else { 'l' }).into_bytes());
-            }
-        }
-        if self.mode(Mode::KEYPAD_KEYS) {
-            out.extend_from_slice(b"\x1b=");
-        }
-        if self.mode(Mode::ORIGIN) {
-            out.extend_from_slice(b"\x1b[?6h");
-        }
-        out.extend(format!("\x1b[{};{}H", c.y + 1, c.x + 1).into_bytes());
-        if !c.visible {
-            out.extend_from_slice(b"\x1b[?25l");
-        }
-        if c.explicit {
-            out.extend(format!("\x1b[{} q", c.decscusr()).into_bytes());
-        }
-        let title = self.title();
-        if !title.is_empty() {
-            out.extend(format!("\x1b]2;{title}\x1b\\").into_bytes());
-        }
-        out
+        Ok(out)
     }
 
     /// The bytes a key event sends, encoded the way the program asked (cursor/keypad modes, kitty flags, ...).
     /// `text` is what the key typed (None for none); `unshifted` the key's character without modifiers.
-    pub fn encode_key(&mut self, k: Key, mods: KeyMods, action: KeyAction, text: Option<&str>, unshifted: Option<char>) -> Vec<u8> {
-        let Self { encoder, event, term, .. } = self;
-        encoder.set_options_from_terminal(term);
-        event.set_action(action).set_key(k).set_mods(mods).set_utf8(text);
-        if let Some(c) = unshifted {
-            event.set_unshifted_codepoint(c);
-        }
-        let mut out = Vec::new();
-        let _ = encoder.encode_to_vec(event, &mut out);
-        out
+    pub fn encode_key_in<'o>(
+        &self,
+        k: Key,
+        mods: KeyMods,
+        action: KeyAction,
+        text: Option<&str>,
+        unshifted: Option<char>,
+        alloc: Alloc<'o>,
+    ) -> Result<Vec<u8, Alloc<'o>>, TermError> {
+        let event = KeyEvent {
+            action,
+            key: k,
+            mods,
+            consumed_mods: KeyMods::NONE,
+            composing: false,
+            utf8: text.map_or(&[][..], str::as_bytes),
+            unshifted_codepoint: unshifted,
+        };
+        let opts: EncodeOpts = self.term.input_opts(Platform::MacOs, OptionAsAlt::False);
+        let most = key::max_len(&event);
+        let mut out = Vec::try_with_capacity_in(most, alloc)?;
+        out.resize(most, 0);
+        // `max_len` is the most `encode` writes, so the buffer is never full: `BufferFull` would be a blaze-vt bug.
+        let n = key::encode(&event, &opts, &mut out).map_or(0, <[u8]>::len);
+        out.truncate(n);
+        Ok(out)
     }
 }
 
-/// The OSC 8 URI of viewport cell (x, y).
-fn link_at(term: &Terminal<'_, '_>, x: u16, y: u16, buf: &mut Vec<u8>) -> Option<String> {
-    let r = term.grid_ref(Point::Viewport(PointCoordinate { x, y: u32::from(y) })).ok()?;
-    buf.resize(256, 0);
-    let n = match r.hyperlink_uri(buf) {
-        Ok(n) => n,
-        Err(libghostty_vt::Error::OutOfSpace { required }) => {
-            buf.resize(required, 0);
-            r.hyperlink_uri(buf).ok()?
+fn push_cp(s: &mut String<Alloc<'_>>, cp: u32) -> Result<(), AllocFailure> {
+    s.try_push(char::from_u32(cp).unwrap_or('\u{fffd}'))
+}
+
+/// `bytes` as text in `alloc`, each invalid sequence as U+FFFD (std's `from_utf8_lossy`).
+fn lossy_in<'o>(bytes: &[u8], alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+    let mut s = String::try_with_capacity_in(bytes.len(), alloc)?;
+    for chunk in bytes.utf8_chunks() {
+        s.try_push_str(chunk.valid())?;
+        if !chunk.invalid().is_empty() {
+            s.try_push('\u{fffd}')?;
         }
-        Err(_) => return None,
-    };
-    (n > 0).then(|| String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+    Ok(s)
 }
 
 /// Cells `from..to` as text, spacers skipped, blanks as spaces, trailing blanks trimmed.
-fn row_text(cells: &[Cell], from: usize, to: usize) -> String {
-    let mut s = String::new();
+fn row_text<'o>(cells: &[Cell<'_>], from: usize, to: usize, alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
+    let mut s = String::new_in(alloc);
     for c in cells.get(from..to.max(from)).unwrap_or_default() {
         if c.spacer {
             continue;
         }
-        if c.text.is_empty() { s.push(' ') } else { s.push_str(&c.text) }
+        if c.text.is_empty() { s.try_push(' ')? } else { s.try_push_str(&c.text)? }
     }
-    s.truncate(s.trim_end().len());
-    s
+    let keep = s.trim_end().len();
+    s.truncate(keep);
+    Ok(s)
 }

@@ -10,7 +10,7 @@
 //! pins no thread to a core, [`Cores::classes`] makes one worker per thread of each QoS class
 //! with no locality between them, and the scheduler decides per class, not per core id.
 
-use std::fmt;
+use core::fmt;
 
 /// How far apart two cores are, nearest first: a steal or a handoff looks at each tier in turn
 /// and reaches the next only when the one before has nothing.
@@ -120,7 +120,7 @@ impl fmt::Display for ShapeError {
     }
 }
 
-impl std::error::Error for ShapeError {}
+impl core::error::Error for ShapeError {}
 
 /// Past every machine made; a core id is a `u32` and a mask a few cache lines.
 pub const MAX_CORES: usize = 1 << 16;

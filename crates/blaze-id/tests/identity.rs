@@ -4,7 +4,8 @@
 
 #![feature(allocator_api)]
 
-use std::alloc::Global;
+// The test heap as an allocator type (D102).
+use blaze_own::testing::TestHeap;
 
 use blaze_id::{Carried, ContentId, CrateItemKey, ItemKey, NoItem};
 use blaze_sim::{Broke, Config, Tape};
@@ -77,7 +78,7 @@ enum Plant {
 }
 
 /// The reference model: a list of pairs, at most one per key.
-struct Model(Vec<(ItemKey, u32), Global>);
+struct Model(Vec<(ItemKey, u32), TestHeap>);
 
 impl Model {
     fn place(&self, key: ItemKey) -> Option<usize> {
@@ -88,14 +89,14 @@ impl Model {
 /// Runs `ops` on a table and the model, checking after each that both hold the same entries
 /// and agree on what each operation gave back.
 fn agrees(ops: &[Op], plant: Plant) -> Result<(), Broke> {
-    let mut table: Carried<ItemKey, u32, Global> = Carried::new_in(Global);
-    let mut model = Model(Vec::new_in(Global));
+    let mut table: Carried<ItemKey, u32, TestHeap> = Carried::new_in(TestHeap);
+    let mut model = Model(Vec::new_in(TestHeap));
     for &op in ops {
         match op {
             Op::Insert(at, value) => {
                 let gave = table.insert(key(at), value);
                 let had = match model.place(key(at)) {
-                    Some(place) => Some(std::mem::replace(&mut model.0[place].1, value)),
+                    Some(place) => Some(core::mem::replace(&mut model.0[place].1, value)),
                     None => {
                         model.0.push((key(at), value));
                         None
@@ -127,10 +128,10 @@ fn agrees(ops: &[Op], plant: Plant) -> Result<(), Broke> {
                 model.0.retain(|&(_, value)| value % 2 == 0);
             }
         }
-        let mut held = Vec::with_capacity_in(table.len(), Global);
+        let mut held = Vec::with_capacity_in(table.len(), TestHeap);
         held.extend(table.iter().map(|(&it, &value)| (it, value)));
         held.sort_unstable();
-        let mut want = Vec::with_capacity_in(model.0.len(), Global);
+        let mut want = Vec::with_capacity_in(model.0.len(), TestHeap);
         want.extend(model.0.iter().copied());
         want.sort_unstable();
         if held != want || table.len() != want.len() || table.is_empty() != want.is_empty() {

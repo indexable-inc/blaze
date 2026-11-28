@@ -212,6 +212,30 @@ pub(crate) fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::one_call
     Ok(LoweredAsync { flow, local_ty, point_of, local_wrap, identity, range, externals, params, coarse: l.coarse.get() })
 }
 
+/// An `async fn`'s root block (`body.root`) lowered as [`lower_async`] lowers it, with the
+/// linearity check's tables kept (linear.rs `check_linear`): the lowering and its flow.
+pub(crate) fn lower_async_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    block: ExprId,
+    facts: &'b F,
+    alloc: A,
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::one_call::Production>, A>, Flow<A>), Refusal> {
+    let range = range_of(body, block);
+    let Some(&Expr::AsyncBlock { body: inner, .. }) = body.exprs.get(block.ix()) else {
+        return Err(Refusal { form: Form::Malformed, range });
+    };
+    let mut l: blaze_own::Box<Lower<'b, 'c, F, A, crate::one_call::Production>, A> = Lower::new_nested(body, ck, facts, inner, alloc);
+    l.lin = Some(crate::linear::Hooks::new_in(alloc));
+    l.async_root = Some(block);
+    let mut externals: Vec<(blaze_flow::Origin, External), A> = Vec::new_in(alloc);
+    let ran = l.run_async(block, inner, None, &mut externals);
+    l.finish_held(ran)?;
+    let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
+    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    Ok((l, flow))
+}
+
 /// An async block's WITNESS (typeck.md "Witness records", W1): what its state stores, region-
 /// erased: the captures (arguments `1..=args`, typed by their mode), the locals saved at each
 /// suspension (`blaze_flow::saved`) and the awaitees among them. Made by [`lower_async_witness`]

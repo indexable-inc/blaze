@@ -209,13 +209,7 @@ fn the_pinned_table_answers_a_family_probe_in_a_build_folder() {
     let alloc = blaze_own::testing::heap().alloc();
     let table = parse(include_str!("../../../pins/answers/clang.json"), alloc);
     let pin = crate::toolchain::clang_pin(blaze_pins::CLANG_JSON, "aarch64-apple-darwin").unwrap_or_else(|e| panic!("{e}"));
-    let unhex = |text: &str| -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (at, byte) in out.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).expect("hex");
-        }
-        out
-    };
+    let unhex = |text: &str| -> [u8; 32] { blaze_hex::decode_array(text.as_bytes()).expect("hex") };
     let detect = unhex("97ca4b021495611e828becea6187add37414186a16dfedd26c2947cbce6e8b2f");
     let path = format!("{OUT}/out-apple_core_services_check/563577319973579455detect_compiler_family.c");
     let args = ["-E", path.as_str()];
@@ -233,13 +227,7 @@ fn the_pinned_table_answers_a_linux_arm64_family_probe() {
     let alloc = blaze_own::testing::heap().alloc();
     let table = parse(include_str!("../../../pins/answers/clang.json"), alloc);
     let pin = crate::toolchain::clang_pin(blaze_pins::CLANG_JSON, "aarch64-unknown-linux-gnu").unwrap_or_else(|e| panic!("{e}"));
-    let unhex = |text: &str| -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (at, byte) in out.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).expect("hex");
-        }
-        out
-    };
+    let unhex = |text: &str| -> [u8; 32] { blaze_hex::decode_array(text.as_bytes()).expect("hex") };
     let detect = unhex("97ca4b021495611e828becea6187add37414186a16dfedd26c2947cbce6e8b2f");
     let path = format!("{OUT}/123456789detect_compiler_family.c");
     let args = ["-E", path.as_str()];

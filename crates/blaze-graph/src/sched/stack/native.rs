@@ -9,9 +9,8 @@
 //! window the count trails; it is counted at the next suspend. Windows keeps corosensei's
 //! `DefaultStack`, uncounted: its stacks need the thread block's fields corosensei keeps.
 
-use std::{
+use core::{
     cell::Cell,
-    io,
     mem::ManuallyDrop,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -23,7 +22,7 @@ use blaze_sys::posix::io::{Advice, Prot, madvise, mprotect};
 use corosensei::stack::{DefaultStack, Stack as _};
 use corosensei::{Coroutine, CoroutineResult};
 
-use super::{RESIDENT, Resumed};
+use super::{RESIDENT, Resumed, StackError};
 
 /// The unit [`Touch`] counts a stack's depth in: the smallest page of the targets blaze runs
 /// on, so a depth is never under what the kernel committed for it.
@@ -96,7 +95,7 @@ impl Touch {
 thread_local! {
     /// The [`Touch`] of the fiber this thread runs now ([`Stackful::resume`]), null on none.
     /// `const`, without a destructor: read only between a resume and the switch back.
-    static TOUCHING: Cell<*const Touch> = const { Cell::new(std::ptr::null()) };
+    static TOUCHING: Cell<*const Touch> = const { Cell::new(core::ptr::null()) };
 }
 
 /// The fiber this thread runs suspends from a frame of the caller's: its stack is noted that
@@ -104,7 +103,7 @@ thread_local! {
 #[inline(never)]
 fn note_depth() {
     let marker = 0u8;
-    let here = std::ptr::from_ref(std::hint::black_box(&marker)).addr();
+    let here = core::ptr::from_ref(core::hint::black_box(&marker)).addr();
     let touch = TOUCHING.get();
     if !touch.is_null() {
         // SAFETY: set by `Stackful::resume` to its own `Touch`, boxed so it does not move,
@@ -135,30 +134,28 @@ impl Stack {
     /// Where the address space cannot be reserved, the guard cannot be set, or the kernel
     /// refuses the standing bytes, each naming the stack.
     #[cfg(unix)]
-    pub fn new(bytes: usize) -> io::Result<Stack> {
+    pub fn new(bytes: usize) -> Result<Stack, StackError> {
         let bytes = bytes.max(STANDING).next_multiple_of(GRANULE);
         let region = blaze_mem::Region::reserve_sparse(GUARD + bytes, blaze_mem::Tag::Frames)
-            .map_err(io::Error::other)?; // alloc: error path
+            .map_err(|why| StackError::Reserve { bytes: GUARD + bytes, why })?;
         let low = region.base().as_ptr();
         // SAFETY: `low` is the non-null base of the reservation, and the guard is its own
         // lowest bytes, which nothing has used.
-        let low = unsafe { std::ptr::NonNull::new_unchecked(low) };
-        if let Err(error) = unsafe { mprotect(low, GUARD, Prot::NONE) } {
-            let error = io::Error::from_raw_os_error(error.raw() as i32);
-            return Err(io::Error::new(
-                error.kind(),
-                // alloc: error path
-                format!("mprotect of a fiber stack's guard at {low:p} ({GUARD} B): {error}"),
-            ));
+        let low = unsafe { core::ptr::NonNull::new_unchecked(low) };
+        if let Err(errno) = unsafe { mprotect(low, GUARD, Prot::NONE) } {
+            return Err(StackError::Guard { at: low.as_ptr().addr(), bytes: GUARD, errno });
         }
         let top = region.reserved();
-        region.reuse(top - STANDING, STANDING).map_err(io::Error::other)?; // alloc: error path
+        region
+            .reuse(top - STANDING, STANDING)
+            .map_err(|why| StackError::Standing { bytes: STANDING, why })?;
         Ok(Stack { region, bytes: top - GUARD })
     }
 
     #[cfg(not(unix))]
-    pub fn new(bytes: usize) -> io::Result<Stack> {
-        Ok(Stack { stack: DefaultStack::new(bytes)?, bytes })
+    pub fn new(bytes: usize) -> Result<Stack, StackError> {
+        let stack = DefaultStack::new(bytes).map_err(|why| StackError::Default { bytes, why })?;
+        Ok(Stack { stack, bytes })
     }
 
     /// The stack's base, its highest address.
@@ -211,7 +208,7 @@ pub struct Yielder<I, O>(corosensei::Yielder<I, O>);
 impl<I, O> Yielder<I, O> {
     fn of(yielder: &corosensei::Yielder<I, O>) -> &Yielder<I, O> {
         // SAFETY: `Yielder` is `repr(transparent)` over corosensei's.
-        unsafe { &*std::ptr::from_ref(yielder).cast::<Yielder<I, O>>() }
+        unsafe { &*core::ptr::from_ref(yielder).cast::<Yielder<I, O>>() }
     }
 
     /// Switches the fiber out with `out` as what its `resume` returns; returns what it is
@@ -267,7 +264,7 @@ impl<I, O> Stackful<I, O> {
     #[inline]
     pub fn resume(&mut self, input: I) -> Resumed<O> {
         // A fiber may resume another: the outer one's is put back as this one switches back.
-        let outer = TOUCHING.replace(std::ptr::from_ref(&**self.1));
+        let outer = TOUCHING.replace(core::ptr::from_ref(&**self.1));
         let resumed = self.0.resume(input);
         TOUCHING.set(outer);
         match resumed {
@@ -297,38 +294,37 @@ impl<I, O> Drop for Stackful<I, O> {
 /// `pthread_get_stacksize_np`. Not for a process's main thread on Linux, whose range is the
 /// stack limit's, not all of it mapped.
 #[cfg(target_os = "linux")]
-fn thread_stack() -> io::Result<(usize, usize)> {
+fn thread_stack() -> Result<(usize, usize), StackError> {
+    // The pthread calls answer an error number, 1 to 4095, which a `u16` holds.
+    let refused = |call: &'static str, rc: i32| StackError::ThreadStack {
+        call,
+        errno: blaze_sys::Errno::from_raw(rc as u16),
+    };
     // SAFETY: an attribute object of the C library's, zeroed as `pthread_getattr_np` wants it
     // before it fills it.
-    let mut attr: libc::pthread_attr_t = unsafe { std::mem::zeroed() };
+    let mut attr: libc::pthread_attr_t = unsafe { core::mem::zeroed() };
     // SAFETY: `attr` is a live local the call fills; the thread is the caller's own.
     // alloc: glibc's attribute may hold a CPU set, freed by the destroy below
     let rc = unsafe { libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr) };
     if rc != 0 {
-        return Err(io::Error::new(
-            io::Error::from_raw_os_error(rc).kind(),
-            format!("pthread_getattr_np of this thread: {}", io::Error::from_raw_os_error(rc)), // alloc: error path
-        ));
+        return Err(refused("pthread_getattr_np", rc));
     }
-    let (mut addr, mut size) = (std::ptr::null_mut(), 0usize);
+    let (mut addr, mut size) = (core::ptr::null_mut(), 0usize);
     // SAFETY: `attr` was filled above; both out-pointers are live locals.
     let rc = unsafe { libc::pthread_attr_getstack(&raw const attr, &raw mut addr, &raw mut size) };
     // SAFETY: filled by `pthread_getattr_np` above and destroyed once.
     unsafe { libc::pthread_attr_destroy(&raw mut attr) };
     if rc != 0 {
-        return Err(io::Error::new(
-            io::Error::from_raw_os_error(rc).kind(),
-            format!("pthread_attr_getstack of this thread: {}", io::Error::from_raw_os_error(rc)), // alloc: error path
-        ));
+        return Err(refused("pthread_attr_getstack", rc));
     }
     Ok((addr.addr(), addr.addr() + size))
 }
 
 #[cfg(target_os = "macos")]
-fn thread_stack() -> io::Result<(usize, usize)> {
+fn thread_stack() -> Result<(usize, usize), StackError> {
     blaze_sys::posix::thread::this_thread_stack()
         .map(|stack| (stack.low, stack.high))
-        .map_err(|error| io::Error::from_raw_os_error(error.raw() as i32))
+        .map_err(|errno| StackError::ThreadStack { call: "pthread_get_stackaddr_np", errno })
 }
 
 /// How far below the calling frame the advice stops: room for the frames of the call that
@@ -360,24 +356,22 @@ const BELOW_HERE: usize = 16 << 10;
 /// Where the stack's range cannot be read, or the kernel refuses the advice, naming the range.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline(never)]
-pub fn give_back_below_here() -> io::Result<usize> {
+pub fn give_back_below_here() -> Result<usize, StackError> {
     #[cfg(target_os = "linux")]
     let advice = Advice::DontNeed;
     #[cfg(target_os = "macos")]
     let advice = Advice::FreeReusable;
     let (low, high) = thread_stack()?;
     let marker = 0u8;
-    let here = std::ptr::from_ref(std::hint::black_box(&marker)).addr();
+    let here = core::ptr::from_ref(core::hint::black_box(&marker)).addr();
     if !(low..high).contains(&here) {
-        return Err(io::Error::other(format!(
-            "this frame at {here:#x} is outside the thread's stack {low:#x}..{high:#x}" // alloc: error path
-        )));
+        return Err(StackError::Outside { here, low, high });
     }
     // SAFETY: reads a constant of the system.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .ok()
         .filter(|it| it.is_power_of_two())
-        .ok_or_else(|| io::Error::other("sysconf(_SC_PAGESIZE) gave no page size"))?;
+        .ok_or(StackError::PageSize)?;
     let from = (low + page - 1) & !(page - 1);
     let to = here.saturating_sub(BELOW_HERE) & !(page - 1);
     if to <= from {
@@ -387,14 +381,9 @@ pub fn give_back_below_here() -> io::Result<usize> {
     // frame of it (the calling frame, and `BELOW_HERE` for the frames of this call): nothing
     // reads their bytes again before writing them, so dropping them changes no live value.
     let from_addr = from;
-    let from = unsafe { std::ptr::NonNull::new_unchecked(std::ptr::without_provenance_mut(from_addr)) };
-    if let Err(error) = unsafe { madvise(from, to - from_addr, advice) } {
-        let error = io::Error::from_raw_os_error(error.raw() as i32);
-        return Err(io::Error::new(
-            error.kind(),
-            // alloc: error path
-            format!("madvise of this thread's stack {from_addr:#x}..{to:#x} (of {low:#x}..{high:#x}): {error}"),
-        ));
+    let from = unsafe { core::ptr::NonNull::new_unchecked(core::ptr::without_provenance_mut(from_addr)) };
+    if let Err(errno) = unsafe { madvise(from, to - from_addr, advice) } {
+        return Err(StackError::Advise { from: from_addr, to, low, high, errno });
     }
     Ok(to - from_addr)
 }
@@ -403,7 +392,7 @@ pub fn give_back_below_here() -> io::Result<usize> {
 /// (Windows commits a stack through its guard page and has no reset that keeps the guard):
 /// nothing is advised, and nothing is said to be.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn give_back_below_here() -> io::Result<usize> {
+pub fn give_back_below_here() -> Result<usize, StackError> {
     Ok(0)
 }
 
@@ -416,13 +405,13 @@ mod tests {
     #[inline(never)]
     fn deep(yielder: &Yielder<(), ()>, depth: usize) -> u8 {
         let mut frame = [0u8; 16 << 10];
-        std::hint::black_box(&mut frame).fill(depth as u8);
+        core::hint::black_box(&mut frame).fill(depth as u8);
         if depth == 0 {
             yielder.suspend(());
             return frame[0];
         }
         let below = deep(yielder, depth - 1);
-        std::hint::black_box(&frame)[100].wrapping_add(below)
+        core::hint::black_box(&frame)[100].wrapping_add(below)
     }
 
     /// Invariant: a fiber's stack is in its tag's count from its start, by its standing
@@ -445,7 +434,7 @@ mod tests {
                 if frames == 0 {
                     yielder.suspend(());
                 } else {
-                    std::hint::black_box(deep(yielder, frames));
+                    core::hint::black_box(deep(yielder, frames));
                 }
             });
             assert!(matches!(fiber.resume(()), Resumed::Yield(())));

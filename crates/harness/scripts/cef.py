@@ -93,7 +93,7 @@ class Input:
     op: Literal["fetch", "bundle", "install"]
     # bundle: the cargo profile directory under the target dir.
     profile: str = "release"
-    # bundle: the cargo target dir, default crates/harness/target.
+    # bundle: the cargo target dir, default the root workspace's target/.
     target_dir: str | None = None
     # fetch: the cache root, default ~/Library/Caches/inc.indexable.harness/cef (CEF_PATH for cef-dll-sys).
     cache: str | None = None
@@ -222,12 +222,12 @@ def make_app(app: Path, name: str, ident: str, binary: Path) -> None:
 
 
 async def bundle(inp: Input) -> None:
-    target = Path(inp.target_dir) if inp.target_dir is not None else HARNESS / "target"
+    target = Path(inp.target_dir) if inp.target_dir is not None else HARNESS.parents[1] / "target"
     out = target / inp.profile
     binary = out / "harness-browser"
     if not binary.is_file():
         raise StepError(
-            f"bundle: no {binary}; build it first: cd crates/harness && cargo build "
+            f"bundle: no {binary}; build it first, from the repository root: cargo build "
             f"--profile {inp.profile} -p harness-browser"
         )
     dist = cache_root(inp.cache) / PIN.version / "cef_macos_aarch64"
@@ -264,7 +264,7 @@ async def bundle(inp: Input) -> None:
 
 
 async def install(inp: Input) -> None:
-    out = (Path(inp.target_dir) if inp.target_dir is not None else HARNESS / "target") / inp.profile
+    out = (Path(inp.target_dir) if inp.target_dir is not None else HARNESS.parents[1] / "target") / inp.profile
     app = Path(inp.destination).expanduser().absolute()
     if app.suffix != ".app":
         raise StepError(f"install: destination {app} must end in .app")

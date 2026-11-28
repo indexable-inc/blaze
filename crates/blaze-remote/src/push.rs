@@ -23,23 +23,27 @@
 //! Each object is put only after everything it names. So a crash at any point leaves the
 //! bucket readable at its last root, and the next push sees what is already there by HEAD and
 //! completes it.
+//!
+//! Everything owned is in the allocator `'a` the plan names; every check is counted in the
+//! plan's [`Ledger`]. The push holds its key lists, cache and current find for its whole life.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use std::collections::{BTreeMap, VecDeque};
+use core::{fmt::Write as _, mem};
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
+use blaze_own::{Alloc, BTreeMap, CollectIn, FixedString, String, Vec, VecDeque};
 
 use crate::{
-    bucket::{Asked, Cond, Failure, Machine, Op, Pending, Reply, Step, Ticket, failed},
+    bucket::{Asks, Cond, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, failed},
     bundle::{Bundle, BundleId},
     find::{Answer, Cache, Find, RootSeen},
-    name::{self, Toolchain},
+    name::{self, BadName, ObjectName, Toolchain},
     segment::{self, SegmentId, SegmentRef},
     shard::{self, Entry, Root, Run, SHARD_MOST, ShardRef},
-    trust::{KeyList, Refusal, Roles, Signer, Statement, Tier, Trusted, Why},
+    trust::{About, KeyList, Ledger, Refusal, Roles, Signer, Statement, Tier, Trusted, Why},
     wire::Bounded,
 };
 
@@ -54,30 +58,35 @@ pub const IN_FLIGHT: usize = 16;
 
 /// A bundle to write: its coordinates and the digests of its segments, all in this push.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct BundleOut {
+pub struct BundleOut<'a> {
     pub id: BundleId,
-    pub segments: Vec<SegmentId>,
+    pub segments: Vec<SegmentId, Alloc<'a>>,
 }
 
-/// Everything a push needs.
-pub struct Plan<'a> {
+/// Everything a push needs: what it borrows at `'p`, what it owns in the allocator `'a` (kept
+/// apart because a [`Ledger`] and the bucket's types are invariant in `'a`).
+pub struct Plan<'p, 'a> {
     pub namespace: Namespace,
-    pub root_name: String,
+    pub root_name: &'p str,
     pub tier: Tier,
-    pub signer: &'a Signer,
+    pub signer: &'p Signer,
     /// The key list to publish, signed by an anchor: it must list `signer`.
-    pub key_list: Vec<u8>,
+    pub key_list: &'p [u8],
     /// The namespace's anchors and the toolchain pushed for.
-    pub trusted: Trusted,
-    pub segments: Vec<&'a [u8]>,
-    pub bundles: Vec<BundleOut>,
+    pub trusted: Trusted<'a>,
+    pub segments: &'p [&'p [u8]],
+    pub bundles: Vec<BundleOut<'a>, Alloc<'a>>,
     /// (key, value digest) of a second, independent build: compared before anything is sent.
-    pub rebuilt: Vec<([u8; 32], ContentId)>,
+    pub rebuilt: &'p [([u8; 32], ContentId)],
     /// Pushed keys checked against the bucket, per 1024.
     pub sample_per_1024: u32,
     /// Whether the bucket has compare-and-swap on puts.
     pub cas: bool,
     pub now_s: u64,
+    /// Where every check of the push is counted.
+    pub ledger: &'p Ledger<'a>,
+    /// Where everything the push holds is kept.
+    pub alloc: Alloc<'a>,
 }
 
 /// What a push did.
@@ -119,7 +128,6 @@ enum Doing {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
-    Start,
     Finding,
     Upload,
     Shards,
@@ -129,123 +137,127 @@ enum Phase {
     Over,
 }
 
-struct Merging {
-    newer: Run,
-    older: Run,
+struct Merging<'a> {
+    newer: Run<'a>,
+    older: Run<'a>,
     i: usize,
     /// Shards loaded, by digest: their entries.
-    loaded: BTreeMap<ContentId, Vec<Entry>>,
-    carry: Vec<Entry>,
-    out: Vec<ShardRef>,
+    loaded: BTreeMap<ContentId, Vec<Entry, Alloc<'a>>, Alloc<'a>>,
+    carry: Vec<Entry, Alloc<'a>>,
+    out: Vec<ShardRef, Alloc<'a>>,
 }
 
+/// A multipart upload under way: its id and each part's etag once done.
+type Upload<'a> = (String<Alloc<'a>>, Vec<Option<String<Alloc<'a>>>, Alloc<'a>>);
+
 /// The push machine.
-pub struct Push<'a> {
+pub struct Push<'p, 'a> {
+    alloc: Alloc<'a>,
+    ledger: &'p Ledger<'a>,
     namespace: Namespace,
     toolchain: Toolchain,
-    root_name: String,
-    root_object: String,
-    signer: &'a Signer,
+    root_name: ObjectName,
+    root_object: ObjectName,
+    signer: &'p Signer,
     tier: Tier,
-    key_list: Vec<u8>,
+    key_list: &'p [u8],
     key_serial: u64,
-    segs: Vec<Seg<'a>>,
-    entries: Vec<Entry>,
-    sample: Vec<[u8; 32]>,
-    bundles: Vec<Bundle>,
+    segs: Vec<Seg<'p>, Alloc<'a>>,
+    entries: Vec<Entry, Alloc<'a>>,
+    bundles: Vec<Bundle<'a>, Alloc<'a>>,
     cas: bool,
     now_s: u64,
-    trusted: Option<Trusted>,
-    cache: Option<Cache>,
-    find: Option<Box<Find>>,
+    trusted: Trusted<'a>,
+    cache: Cache<'a>,
+    /// The find of this phase: the sample's first, then a root's re-read after it moved.
+    find: Find<'a>,
     rereading: bool,
     phase: Phase,
-    pending: Pending<Doing>,
-    queue: VecDeque<Doing>,
-    uploads: BTreeMap<usize, (String, Vec<Option<String>>)>,
+    pending: Pending<'a, Doing>,
+    queue: VecDeque<Doing, Alloc<'a>>,
+    uploads: BTreeMap<usize, Upload<'a>, Alloc<'a>>,
     /// A segment past this goes up in parts of `part` bytes: [`MULTIPART_OVER`] and [`PART`],
     /// lowered only by a test ([`Push::with_parts`]) so the simulation's bucket exercises parts.
     multipart_over: u64,
     part: usize,
-    seen: Option<RootSeen>,
+    seen: Option<RootSeen<'a>>,
     generation: u64,
-    new_run: Option<Run>,
-    runs: Vec<Run>,
-    merging: Option<Merging>,
+    new_run: Option<Run<'a>>,
+    runs: Vec<Run<'a>, Alloc<'a>>,
+    merging: Option<Merging<'a>>,
     root_digest: Option<ContentId>,
     report: Report,
 }
 
-fn refused(object: &str, key: Option<String>, why: Why) -> Failure {
+fn refused<'a>(object: &str, key: Option<About>, why: Why) -> Failure<'a> {
     Failure::Refused(Refusal::new(object, key, why))
 }
 
-fn key_hex(key: &[u8; 32]) -> String {
-    blaze_format::hex::encode(key)
-}
-
-impl<'a> Push<'a> {
+impl<'p, 'a> Push<'p, 'a> {
     /// The push of `plan`, after the checks of step 1.
-    pub fn new(plan: Plan<'a>) -> Result<Push<'a>, Failure> {
-        let Plan { namespace, root_name, tier, signer, key_list, mut trusted, segments, bundles, rebuilt, sample_per_1024, cas, now_s } = plan;
+    pub fn new(plan: Plan<'p, 'a>) -> Result<Push<'p, 'a>, Failure<'a>> {
+        let Plan { namespace, root_name, tier, signer, key_list, mut trusted, segments, bundles, rebuilt, sample_per_1024, cas, now_s, ledger, alloc } = plan;
         let toolchain = trusted.toolchain.clone();
-        let bad = |it: name::BadName| refused(&it.name, None, Why::Name(it.to_string()));
-        let root_object = name::root(namespace, &toolchain, &root_name).map_err(bad)?;
+        let bad = |it: BadName| refused(it.name.as_str(), None, Why::Name(it));
+        let root_object = name::root(namespace, &toolchain, root_name).map_err(bad)?;
         if tier == Tier::Fast && namespace == Namespace::PUBLIC {
             return Err(refused(&root_object, None, Why::Tier));
         }
-        let list: KeyList = trusted.take_list("the key list to push", namespace, &key_list)?.clone();
+        let list: KeyList<'a> = trusted.take_list("the key list to push", namespace, key_list, ledger)?.clone();
         let keys_object = name::keys(namespace, list.serial).map_err(bad)?;
         list.allows(&keys_object, &signer.public(), Roles::BUILD, now_s)?;
         list.allows(&keys_object, &signer.public(), Roles::ROOT, now_s)?;
 
-        let mut segs = Vec::with_capacity(segments.len());
-        let mut entries = Vec::new();
-        for (i, bytes) in segments.into_iter().enumerate() {
-            let object = format!("segment {i} of this push");
-            let read = segment::read(bytes).map_err(|why| refused(&object, None, Why::Segment(why)))?;
+        let mut segs = Vec::with_capacity_in(segments.len(), alloc);
+        let mut entries = Vec::new_in(alloc);
+        for (i, bytes) in segments.iter().copied().enumerate() {
+            let mut object = FixedString::<48>::new();
+            write!(object, "segment {i} of this push").expect("a segment's place fits 48 bytes");
+            let object = object.as_str();
+            let read = segment::read(bytes, alloc, ledger).map_err(|why| refused(object, None, Why::Segment(why)))?;
             if read.namespace != namespace && !crate::planted(crate::Plant::SkipPrivacy) {
                 let object = name::segment(namespace, &toolchain, &read.segment.digest().0).map_err(bad)?;
                 return Err(refused(&object, None, Why::Private { segment: read.namespace.0, wanted: namespace.0 }));
             }
             let at = read.segment;
             for rec in &read.records {
-                entries.push(Entry::new(rec.key, rec.value, at, rec.at, rec.len).map_err(|why| refused(&object, Some(key_hex(&rec.key)), why))?);
+                entries.push(Entry::new(rec.key, rec.value, at, rec.at, rec.len).map_err(|why| refused(object, Some(About::Record(rec.key)), why))?);
             }
             segs.push(Seg { bytes, at, records: at.count() });
         }
-        entries.sort_by(|a, b| a.key.cmp(&b.key).then(a.segment().digest().cmp(&b.segment().digest())));
-        let mut kept: Vec<Entry> = Vec::with_capacity(entries.len());
+        // A total order (key, segment, value), so an unstable sort is exact.
+        entries.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.segment().digest().cmp(&b.segment().digest())).then(a.value.cmp(&b.value)));
+        let mut kept: Vec<Entry, Alloc<'a>> = Vec::with_capacity_in(entries.len(), alloc);
         for entry in entries {
             match kept.last() {
                 Some(last) if last.key == entry.key => {
                     if last.value != entry.value {
-                        return Err(refused("this push", Some(key_hex(&entry.key)), Why::NotDeterministic { ours: last.value, theirs: entry.value }));
+                        return Err(refused("this push", Some(About::Record(entry.key)), Why::NotDeterministic { ours: last.value, theirs: entry.value }));
                     }
                 }
                 _ => kept.push(entry),
             }
         }
         let entries = kept;
-        for (key, value) in &rebuilt {
+        for (key, value) in rebuilt {
             if let Ok(at) = entries.binary_search_by(|it| it.key.cmp(key))
                 && entries[at].value != *value
             {
-                return Err(refused("this push against its rebuild", Some(key_hex(key)), Why::NotDeterministic { ours: entries[at].value, theirs: *value }));
+                return Err(refused("this push against its rebuild", Some(About::Record(*key)), Why::NotDeterministic { ours: entries[at].value, theirs: *value }));
             }
         }
-        let sample: Vec<[u8; 32]> = entries.iter().map(|it| it.key).filter(|key| u32::from(u16::from_le_bytes([key[0], key[1]])) % 1024 < sample_per_1024).collect();
+        let sample: Vec<[u8; 32], Alloc<'a>> = entries.iter().map(|it| it.key).filter(|key| u32::from(u16::from_le_bytes([key[0], key[1]])) % 1024 < sample_per_1024).collect_in(alloc);
 
-        let mut outs = Vec::with_capacity(bundles.len());
+        let mut outs = Vec::with_capacity_in(bundles.len(), alloc);
         for out in bundles {
             let object = out.id.object(namespace).map_err(bad)?;
             if out.id.toolchain != toolchain {
                 return Err(refused(&object, None, Why::Toolchain));
             }
-            let mut refs = Vec::with_capacity(out.segments.len());
+            let mut refs = Vec::with_capacity_in(out.segments.len(), alloc);
             for digest in &out.segments {
                 let Some(seg) = segs.iter().find(|it| it.at.digest() == *digest) else {
-                    return Err(refused(&object, Some(blaze_format::hex::encode(&digest.0.0)), Why::Malformed("a bundle names a segment this push does not hold")));
+                    return Err(refused(&object, Some(About::Segment(digest.0)), Why::Malformed("a bundle names a segment this push does not hold")));
                 };
                 refs.push(seg.at);
             }
@@ -254,10 +266,14 @@ impl<'a> Push<'a> {
         }
 
         let report = Report { records: entries.len() as u64, sampled: sample.len() as u64, ..Report::default() };
+        // Step 2's find, of the sample: the push's first phase.
+        let find = Find::new(namespace, root_name, sample, toolchain.clone(), alloc)?;
         Ok(Push {
+            alloc,
+            ledger,
             namespace,
             toolchain,
-            root_name,
+            root_name: ObjectName::cut(root_name),
             root_object,
             signer,
             tier,
@@ -265,24 +281,23 @@ impl<'a> Push<'a> {
             key_serial: list.serial,
             segs,
             entries,
-            sample,
             bundles: outs,
             cas,
             now_s,
-            trusted: Some(trusted),
-            cache: Some(Cache::default()),
-            find: None,
+            trusted,
+            cache: Cache::new(alloc),
+            find,
             rereading: false,
-            phase: Phase::Start,
-            pending: Pending::new(),
-            queue: VecDeque::new(),
-            uploads: BTreeMap::new(),
+            phase: Phase::Finding,
+            pending: Pending::new(alloc),
+            queue: VecDeque::new_in(alloc),
+            uploads: BTreeMap::new_in(alloc),
             multipart_over: MULTIPART_OVER,
             part: PART,
             seen: None,
             generation: 0,
             new_run: None,
-            runs: Vec::new(),
+            runs: Vec::new_in(alloc),
             merging: None,
             root_digest: None,
             report,
@@ -296,45 +311,61 @@ impl<'a> Push<'a> {
     /// The machine with segments past `over` bytes sent in parts of `part`: a test's, so a
     /// multipart upload runs against the simulation's bucket without 64 MiB segments.
     #[cfg(test)]
-    pub(crate) fn with_parts(mut self, over: u64, part: usize) -> Push<'a> {
+    pub(crate) fn with_parts(mut self, over: u64, part: usize) -> Push<'p, 'a> {
         assert!(part > 0, "a part of no bytes");
         self.multipart_over = over;
         self.part = part;
         self
     }
 
-    fn seg_object(&self, i: usize) -> String {
+    fn seg_object(&self, i: usize) -> ObjectName {
         name::segment(self.namespace, &self.toolchain, &self.segs[i].at.digest().0).expect("named in new")
     }
 
-    fn statement_object(&self, i: usize) -> String {
+    fn statement_object(&self, i: usize) -> ObjectName {
         name::statement(self.namespace, &self.toolchain, &self.segs[i].at.digest().0).expect("named in new")
     }
 
-    fn shard_object(&self, generation: u64, digest: &ContentId) -> String {
+    fn shard_object(&self, generation: u64, digest: &ContentId) -> ObjectName {
         name::shard(self.namespace, &self.toolchain, generation, digest).expect("named in new")
+    }
+
+    fn keys_object(&self) -> ObjectName {
+        name::keys(self.namespace, self.key_serial).expect("named in new")
     }
 
     fn parts_of(&self, i: usize) -> u32 {
         self.segs[i].bytes.len().div_ceil(self.part) as u32
     }
 
+    /// The runs of a root put now: this push's run, then the runs of the root seen.
+    fn runs_over_seen(&self) -> Vec<Run<'a>, Alloc<'a>> {
+        let mut runs = Vec::new_in(self.alloc);
+        runs.extend(self.new_run.iter().cloned());
+        runs.extend(self.seen.iter().flat_map(|it| it.root.runs.iter().cloned()));
+        runs
+    }
+
     /// The op for a queued `doing`, its bytes copied only now.
-    fn op_for(&self, doing: &Doing) -> Op {
+    fn op_for(&self, doing: &Doing) -> Op<'a> {
+        let alloc = self.alloc;
         match *doing {
-            Doing::KeyList => Op::Put { name: name::keys(self.namespace, self.key_serial).expect("named in new"), bytes: self.key_list.clone(), cond: Cond::Absent },
+            Doing::KeyList => Op::Put { name: self.keys_object(), bytes: Vec::from_slice_in(self.key_list, alloc), cond: Cond::Absent },
             Doing::HeadSeg(i) => Op::Head { name: self.seg_object(i) },
-            Doing::PutSeg(i) => Op::Put { name: self.seg_object(i), bytes: self.segs[i].bytes.to_vec(), cond: Cond::Absent },
+            Doing::PutSeg(i) => Op::Put { name: self.seg_object(i), bytes: Vec::from_slice_in(self.segs[i].bytes, alloc), cond: Cond::Absent },
             Doing::Begin(i) => Op::Begin { name: self.seg_object(i) },
             Doing::Part(i, n) => {
                 let bytes = self.segs[i].bytes;
                 let at = (n as usize - 1) * self.part;
                 let upload = self.uploads[&i].0.clone();
-                Op::Part { name: self.seg_object(i), upload, number: n, bytes: bytes[at..(at + self.part).min(bytes.len())].to_vec() }
+                Op::Part { name: self.seg_object(i), upload, number: n, bytes: Vec::from_slice_in(&bytes[at..(at + self.part).min(bytes.len())], alloc) }
             }
             Doing::Finish(i) => {
                 let (upload, etags) = &self.uploads[&i];
-                let parts = etags.iter().enumerate().map(|(n, etag)| (n as u32 + 1, etag.clone().expect("every part done before finish"))).collect();
+                let mut parts = Vec::with_capacity_in(etags.len(), alloc);
+                for (n, etag) in etags.iter().enumerate() {
+                    parts.push((n as u32 + 1, etag.clone().expect("every part done before finish")));
+                }
                 Op::Finish { name: self.seg_object(i), upload: upload.clone(), parts, cond: Cond::Absent }
             }
             Doing::PutStatement(i) => {
@@ -351,13 +382,13 @@ impl<'a> Push<'a> {
                     signature: [0; 64],
                 };
                 self.signer.sign_statement(&mut statement);
-                Op::Put { name: self.statement_object(i), bytes: statement.encode().to_vec(), cond: Cond::Absent }
+                Op::Put { name: self.statement_object(i), bytes: Vec::from_slice_in(&statement.encode(), alloc), cond: Cond::Absent }
             }
             Doing::PutShard | Doing::PutBundle | Doing::Load(..) | Doing::PutRoot | Doing::ReadBack => unreachable!("asked directly, never queued"),
         }
     }
 
-    fn flush(&mut self, now: u64, out: &mut Vec<Asked>) {
+    fn flush(&mut self, now: u64, out: &mut Asks<'a>) {
         while self.pending.len() < IN_FLIGHT {
             let Some(doing) = self.queue.pop_front() else { break };
             let op = self.op_for(&doing);
@@ -366,16 +397,16 @@ impl<'a> Push<'a> {
         }
     }
 
-    fn ask(&mut self, now: u64, out: &mut Vec<Asked>, op: Op, doing: Doing) {
+    fn ask(&mut self, now: u64, out: &mut Asks<'a>, op: Op<'a>, doing: Doing) {
         self.report.bytes_put += op.sends();
         self.pending.ask(out, now, op, doing);
     }
 
-    fn on(&mut self, doing: Doing, reply: Reply) -> Result<(), Failure> {
+    fn on(&mut self, doing: Doing, reply: Reply<'a>) -> Result<(), Failure<'a>> {
         match doing {
             Doing::KeyList => match reply {
                 Reply::Done { .. } | Reply::Precondition => Ok(()),
-                other => Err(failed(&name::keys(self.namespace, self.key_serial).expect("named"), other)),
+                other => Err(failed(self.keys_object(), other)),
             },
             Doing::HeadSeg(i) => match reply {
                 Reply::Missing => {
@@ -388,7 +419,7 @@ impl<'a> Push<'a> {
                     Ok(())
                 }
                 Reply::Exists { len } => Err(refused(&self.seg_object(i), None, Why::Length { len, wanted: self.segs[i].at.size() })),
-                other => Err(failed(&self.seg_object(i), other)),
+                other => Err(failed(self.seg_object(i), other)),
             },
             Doing::PutSeg(i) | Doing::Finish(i) => match reply {
                 // Another pusher put the same digest: the same bytes.
@@ -397,18 +428,18 @@ impl<'a> Push<'a> {
                     self.queue.push_back(Doing::PutStatement(i));
                     Ok(())
                 }
-                other => Err(failed(&self.seg_object(i), other)),
+                other => Err(failed(self.seg_object(i), other)),
             },
             Doing::Begin(i) => match reply {
                 Reply::Begun { upload } => {
                     let parts = self.parts_of(i);
-                    self.uploads.insert(i, (upload, vec![None; parts as usize]));
+                    self.uploads.insert(i, (upload, Vec::from_elem_in(None, parts as usize, self.alloc)));
                     for n in 1..=parts {
                         self.queue.push_back(Doing::Part(i, n));
                     }
                     Ok(())
                 }
-                other => Err(failed(&self.seg_object(i), other)),
+                other => Err(failed(self.seg_object(i), other)),
             },
             Doing::Part(i, n) => match reply {
                 Reply::Done { etag } => {
@@ -419,36 +450,35 @@ impl<'a> Push<'a> {
                     }
                     Ok(())
                 }
-                other => Err(failed(&self.seg_object(i), other)),
+                other => Err(failed(self.seg_object(i), other)),
             },
             Doing::PutStatement(i) => match reply {
                 // A statement already there is another valid one for the same bytes.
                 Reply::Done { .. } | Reply::Precondition => Ok(()),
-                other => Err(failed(&self.statement_object(i), other)),
+                other => Err(failed(self.statement_object(i), other)),
             },
             Doing::PutShard => match reply {
                 Reply::Done { .. } | Reply::Precondition => {
                     self.report.shards_put += 1;
                     Ok(())
                 }
-                other => Err(failed("an index shard", other)),
+                other => Err(failed(ObjectName::cut("an index shard"), other)),
             },
             Doing::PutBundle => match reply {
                 Reply::Done { .. } => Ok(()),
-                other => Err(failed("a bundle manifest", other)),
+                other => Err(failed(ObjectName::cut("a bundle manifest"), other)),
             },
             Doing::Load(shard, older) => {
-                let merging = self.merging.as_mut().ok_or_else(|| Failure::Misused("a shard loaded with no merge".to_owned()))?;
+                let merging = self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?;
                 let generation = if older { merging.older.generation } else { merging.newer.generation };
                 let object = name::shard(self.namespace, &self.toolchain, generation, &shard.digest).expect("named");
                 match reply {
                     Reply::Got { bytes, .. } => {
-                        let known = self.cache.as_mut().ok_or_else(|| Failure::Misused("a shard loaded during a find".to_owned()))?;
-                        let entries = shard::decode_whole(&object, &bytes, &shard, self.namespace, known)?;
+                        let entries = shard::decode_whole(&object, &bytes, &shard, self.namespace, &mut self.cache, self.alloc, self.ledger)?;
                         merging.loaded.insert(shard.digest, entries);
                         Ok(())
                     }
-                    other => Err(failed(&object, other)),
+                    other => Err(failed(object, other)),
                 }
             }
             Doing::PutRoot => match reply {
@@ -458,52 +488,50 @@ impl<'a> Push<'a> {
                 }
                 Reply::Precondition => {
                     if self.report.tries >= ROOT_TRIES {
-                        return Err(Failure::Contended { root: self.root_object.clone(), tries: self.report.tries });
+                        return Err(Failure::Contended { root: self.root_object, tries: self.report.tries });
                     }
-                    self.start_find(true)
+                    self.reread_root()
                 }
-                other => Err(failed(&self.root_object, other)),
+                other => Err(failed(self.root_object, other)),
             },
             Doing::ReadBack => match reply {
                 Reply::Got { bytes, .. } if Some(shard::root_digest(&bytes)) == self.root_digest => {
                     self.phase = Phase::Over;
                     Ok(())
                 }
-                Reply::Got { .. } | Reply::Missing => Err(Failure::LostRace { root: self.root_object.clone() }),
-                other => Err(failed(&self.root_object, other)),
+                Reply::Got { .. } | Reply::Missing => Err(Failure::LostRace { root: self.root_object }),
+                other => Err(failed(self.root_object, other)),
             },
         }
     }
 
-    fn start_find(&mut self, reread: bool) -> Result<(), Failure> {
-        let keys = if reread { Vec::new() } else { std::mem::take(&mut self.sample) };
-        let trusted = self.trusted.take().ok_or_else(|| Failure::Misused("two finds at once".to_owned()))?;
-        let cache = self.cache.take().unwrap_or_default();
-        self.find = Some(Box::new(Find::new(self.namespace, &self.root_name, keys, trusted, cache)?));
-        self.rereading = reread;
+    /// The root moved under this push: a find of no keys reads it again, in place of the last.
+    fn reread_root(&mut self) -> Result<(), Failure<'a>> {
+        self.find = Find::new(self.namespace, &self.root_name, Vec::new_in(self.alloc), self.toolchain.clone(), self.alloc)?;
+        self.rereading = true;
         self.phase = Phase::Finding;
         Ok(())
     }
 
-    fn after_find(&mut self, answer: Answer) -> Result<(), Failure> {
+    fn after_find(&mut self, answer: Answer<'a>) -> Result<(), Failure<'a>> {
         if let Some(seen) = &answer.root
             && seen.root.keys_serial > self.key_serial
         {
-            return Err(refused(&name::keys(self.namespace, self.key_serial).expect("named"), None, Why::StaleKeyList { serial: self.key_serial, seen: seen.root.keys_serial }));
+            return Err(refused(&self.keys_object(), None, Why::StaleKeyList { serial: self.key_serial, seen: seen.root.keys_serial }));
         }
         if !self.rereading {
             for theirs in &answer.found {
                 if let Ok(at) = self.entries.binary_search_by(|it| it.key.cmp(&theirs.key))
                     && self.entries[at].value != theirs.value
                 {
-                    return Err(refused(&self.root_object, Some(key_hex(&theirs.key)), Why::NotDeterministic { ours: self.entries[at].value, theirs: theirs.value }));
+                    return Err(refused(&self.root_object, Some(About::Record(theirs.key)), Why::NotDeterministic { ours: self.entries[at].value, theirs: theirs.value }));
                 }
             }
         }
         self.seen = answer.root;
         self.generation = self.seen.as_ref().map_or(0, |it| it.root.generation) + 1;
         if self.rereading {
-            self.runs = self.new_run.iter().cloned().chain(self.seen.iter().flat_map(|it| it.root.runs.iter().cloned())).collect();
+            self.runs = self.runs_over_seen();
             self.merging = None;
             self.phase = Phase::Merge;
         } else {
@@ -516,8 +544,8 @@ impl<'a> Push<'a> {
         Ok(())
     }
 
-    fn put_shard(&mut self, now: u64, out: &mut Vec<Asked>, generation: u64, entries: &[Entry]) -> ShardRef {
-        let (digest, bytes) = shard::encode(self.namespace, generation, entries);
+    fn put_shard(&mut self, now: u64, out: &mut Asks<'a>, generation: u64, entries: &[Entry]) -> ShardRef {
+        let (digest, bytes) = shard::encode(self.namespace, generation, entries, self.alloc);
         let name = self.shard_object(generation, &digest);
         self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutShard);
         ShardRef { first: entries[0].key, digest, count: entries.len() as u32 }
@@ -525,7 +553,7 @@ impl<'a> Push<'a> {
 
     /// Puts the root over `self.runs`, or refuses when they are more than a root holds
     /// ([`shard::RUNS_MOST`]): the merge keeps them under it, so this names a broken merge.
-    fn put_root(&mut self, now: u64, out: &mut Vec<Asked>) -> Result<(), Failure> {
+    fn put_root(&mut self, now: u64, out: &mut Asks<'a>) -> Result<(), Failure<'a>> {
         let runs = Bounded::new(self.runs.clone()).map_err(|why| refused(&self.root_object, None, why))?;
         self.report.tries += 1;
         self.report.generation = self.generation;
@@ -537,46 +565,48 @@ impl<'a> Push<'a> {
             previous: self.seen.as_ref().map_or(ContentId([0; 32]), |it| it.digest),
             runs,
         };
-        let bytes = root.encode(self.signer);
+        let bytes = root.encode(self.signer, self.alloc);
         self.root_digest = Some(shard::root_digest(&bytes));
         let cond = match (&self.seen, self.cas && !crate::planted(crate::Plant::IgnoreCas)) {
             (_, false) => Cond::Any,
             (Some(seen), true) => Cond::Matches(seen.etag.clone()),
             (None, true) => Cond::Absent,
         };
-        self.ask(now, out, Op::Put { name: self.root_object.clone(), bytes, cond }, Doing::PutRoot);
+        self.ask(now, out, Op::Put { name: self.root_object, bytes, cond }, Doing::PutRoot);
         self.phase = Phase::Root;
         Ok(())
     }
 
     /// One merge step with nothing pending: the loads the next chunk needs, or the chunk
     /// merged; the run finished when the older run is done.
-    fn merge_step(&mut self, now: u64, out: &mut Vec<Asked>) -> Result<(), Failure> {
-        let generation = self.generation;
+    fn merge_step(&mut self, now: u64, out: &mut Asks<'a>) -> Result<(), Failure<'a>> {
+        let (generation, alloc) = (self.generation, self.alloc);
         let m = self.merging.as_mut().expect("merging");
         if m.i == m.older.shards().len() {
-            let carry = std::mem::take(&mut m.carry);
-            let mut shards = std::mem::take(&mut m.out);
+            let carry = mem::replace(&mut m.carry, Vec::new_in(alloc));
+            let mut shards = mem::replace(&mut m.out, Vec::new_in(alloc));
             if !carry.is_empty() {
                 shards.push(self.put_shard(now, out, generation, &carry));
             }
             let merged = Run::new(generation, shards).map_err(|why| refused(&self.root_object, None, why))?;
-            self.runs.splice(0..2, [merged]);
+            // The two runs merged (newest first) become the one.
+            self.runs.remove(0);
+            self.runs[0] = merged;
             self.merging = None;
             self.report.merges += 1;
             return Ok(());
         }
         let (lo, hi) = (if m.i == 0 { None } else { Some(m.older.shards()[m.i].first) }, m.older.covers(m.i).1);
-        let mut wanted: Vec<(ShardRef, bool)> = Vec::new();
+        let mut wanted: Vec<(ShardRef, bool), Alloc<'a>> = Vec::new_in(alloc);
         let older = m.older.shards()[m.i];
         // A shard this client already checked (a merge before its root lost) is taken from the
         // cache, its check carried, never fetched and checked again (decision 18).
-        let cache = self.cache.as_ref();
-        let mut want = |shard: ShardRef, is_older: bool, loaded: &mut BTreeMap<ContentId, Vec<Entry>>| {
+        let cache = &self.cache;
+        let mut want = |shard: ShardRef, is_older: bool, loaded: &mut BTreeMap<ContentId, Vec<Entry, Alloc<'a>>, Alloc<'a>>| {
             if loaded.contains_key(&shard.digest) {
                 return;
             }
-            match cache.and_then(|it| it.whole(&shard)) {
+            match cache.whole(&shard) {
                 Some(entries) => {
                     loaded.insert(shard.digest, entries);
                 }
@@ -584,7 +614,7 @@ impl<'a> Push<'a> {
             }
         };
         want(older, true, &mut m.loaded);
-        let overlapping: Vec<usize> = (0..m.newer.shards().len())
+        let overlapping: Vec<usize, Alloc<'a>> = (0..m.newer.shards().len())
             .filter(|&j| {
                 let (first, next) = m.newer.covers(j);
                 hi.is_none_or(|hi| first < hi) && match (next, lo) {
@@ -592,7 +622,7 @@ impl<'a> Push<'a> {
                     _ => true,
                 }
             })
-            .collect();
+            .collect_in(alloc);
         for &j in &overlapping {
             want(m.newer.shards()[j], false, &mut m.loaded);
         }
@@ -606,7 +636,7 @@ impl<'a> Push<'a> {
         }
         let older_entries = m.loaded.remove(&older.digest).expect("loaded");
         let in_range = |key: &[u8; 32]| lo.is_none_or(|lo| *key >= lo) && hi.is_none_or(|hi| *key < hi);
-        let mut newer_entries: Vec<Entry> = Vec::new();
+        let mut newer_entries: Vec<Entry, Alloc<'a>> = Vec::new_in(alloc);
         for &j in &overlapping {
             newer_entries.extend(m.loaded[&m.newer.shards()[j].digest].iter().filter(|it| in_range(&it.key)).copied());
         }
@@ -623,7 +653,7 @@ impl<'a> Push<'a> {
             let take_newer = match (older_entries.get(a), newer_entries.get(b)) {
                 (Some(o), Some(n)) if o.key == n.key => {
                     if o.value != n.value {
-                        return Err(refused(&self.root_object, Some(key_hex(&o.key)), Why::NotDeterministic { ours: n.value, theirs: o.value }));
+                        return Err(refused(&self.root_object, Some(About::Record(o.key)), Why::NotDeterministic { ours: n.value, theirs: o.value }));
                     }
                     a += 1;
                     true
@@ -642,33 +672,29 @@ impl<'a> Push<'a> {
             }
         }
         m.i += 1;
-        while m.carry.len() >= SHARD_MOST {
-            let full: Vec<Entry> = m.carry.drain(..SHARD_MOST).collect();
+        // At most one full shard is put a step; the rest of the carry waits for the next.
+        if m.carry.len() >= SHARD_MOST {
+            let full: Vec<Entry, Alloc<'a>> = m.carry.drain(..SHARD_MOST).collect_in(alloc);
             let shard = self.put_shard(now, out, generation, &full);
             self.merging.as_mut().expect("merging").out.push(shard);
-            return Ok(());
         }
         Ok(())
     }
 
     /// Moves on once nothing is pending or queued.
-    fn advance(&mut self, now: u64, out: &mut Vec<Asked>) -> Result<bool, Failure> {
+    fn advance(&mut self, now: u64, out: &mut Asks<'a>) -> Result<bool, Failure<'a>> {
         loop {
             self.flush(now, out);
             if !self.pending.is_empty() {
                 return Ok(false);
             }
             match self.phase {
-                Phase::Start => {
-                    self.start_find(false)?;
-                    return Ok(false);
-                }
                 Phase::Finding => return Ok(false),
                 Phase::Upload => {
                     self.phase = Phase::Shards;
                     if !self.entries.is_empty() {
-                        let entries = std::mem::take(&mut self.entries);
-                        let mut shards = Vec::new();
+                        let entries = mem::replace(&mut self.entries, Vec::new_in(self.alloc));
+                        let mut shards = Vec::new_in(self.alloc);
                         for part in shard::cut(&entries) {
                             shards.push(self.put_shard(now, out, self.generation, part));
                         }
@@ -678,12 +704,12 @@ impl<'a> Push<'a> {
                     for i in 0..self.bundles.len() {
                         let bundle = &self.bundles[i];
                         let name = bundle.id.object(self.namespace).expect("named in new");
-                        let bytes = bundle.encode(self.signer);
+                        let bytes = bundle.encode(self.signer, self.alloc);
                         self.ask(now, out, Op::Put { name, bytes, cond: Cond::Any }, Doing::PutBundle);
                     }
                     if crate::planted(crate::Plant::RootBeforeShards) {
                         self.phase = Phase::Merge;
-                        self.runs = self.new_run.iter().cloned().chain(self.seen.iter().flat_map(|it| it.root.runs.iter().cloned())).collect();
+                        self.runs = self.runs_over_seen();
                         self.put_root(now, out)?;
                         return Ok(false);
                     }
@@ -693,7 +719,7 @@ impl<'a> Push<'a> {
                         // Nothing to index: the bundles are written, the root stays.
                         return Ok(true);
                     }
-                    self.runs = self.new_run.iter().cloned().chain(self.seen.iter().flat_map(|it| it.root.runs.iter().cloned())).collect();
+                    self.runs = self.runs_over_seen();
                     self.phase = Phase::Merge;
                 }
                 Phase::Merge => {
@@ -702,47 +728,59 @@ impl<'a> Push<'a> {
                         continue;
                     }
                     if shard::merge_next(&self.runs) {
-                        self.merging = Some(Merging { newer: self.runs[0].clone(), older: self.runs[1].clone(), i: 0, loaded: BTreeMap::new(), carry: Vec::new(), out: Vec::new() });
+                        let alloc = self.alloc;
+                        self.merging = Some(Merging {
+                            newer: self.runs[0].clone(),
+                            older: self.runs[1].clone(),
+                            i: 0,
+                            loaded: BTreeMap::new_in(alloc),
+                            carry: Vec::new_in(alloc),
+                            out: Vec::new_in(alloc),
+                        });
                         continue;
                     }
                     self.put_root(now, out)?;
                 }
-                Phase::Root => return Err(Failure::Misused("the root's answer did not move the push on".to_owned())),
+                Phase::Root => return Err(Failure::Misused(Misuse::RootAnswerStalled)),
                 Phase::ReadBack => {
-                    self.ask(now, out, Op::Get { name: self.root_object.clone(), range: None, most: shard::ROOT_MOST }, Doing::ReadBack);
+                    self.ask(now, out, Op::Get { name: self.root_object, range: None, most: shard::ROOT_MOST }, Doing::ReadBack);
                     self.phase = Phase::Root;
                 }
                 Phase::Over => return Ok(true),
             }
         }
     }
+
+    /// One step of the find this phase holds, over the push's key lists, cache and ledger.
+    fn step_find(&mut self, now_ms: u64, replies: Replies<'a>) -> Step<'a, Answer<'a>> {
+        self.find.step_with(now_ms, replies, &mut self.trusted, &mut self.cache, self.ledger)
+    }
 }
 
-impl Machine for Push<'_> {
+impl<'a> Machine<'a> for Push<'_, 'a> {
     type Out = Report;
     type Item = ();
 
-    fn step(&mut self, now_ms: u64, replies: Vec<(Ticket, Reply)>) -> Step<Report> {
-        let mut out = Vec::new();
+    fn step(&mut self, now_ms: u64, replies: Replies<'a>) -> Step<'a, Report> {
+        let alloc = self.alloc;
+        let mut out = Vec::new_in(alloc);
         let mut replies = replies;
         loop {
             if self.phase == Phase::Finding {
-                let find = self.find.as_mut().expect("finding");
-                match find.step(now_ms, std::mem::take(&mut replies)) {
-                    Step::Ask(asked) => return Step::Ask(asked),
+                match self.step_find(now_ms, mem::replace(&mut replies, Vec::new_in(alloc))) {
+                    Step::Ask(asked) => {
+                        out.extend(asked);
+                        return Step::Ask(out);
+                    }
                     Step::Done(Err(failure)) => return Step::Done(Err(failure)),
                     Step::Done(Ok(answer)) => {
-                        let find = *self.find.take().expect("finding");
-                        let (trusted, cache) = (find.trusted, find.cache);
-                        self.trusted = Some(trusted);
-                        self.cache = Some(cache);
                         if let Err(failure) = self.after_find(answer) {
                             return Step::Done(Err(failure));
                         }
                     }
                 }
             } else {
-                for (ticket, reply) in std::mem::take(&mut replies) {
+                for (ticket, reply) in mem::replace(&mut replies, Vec::new_in(alloc)) {
                     let doing = match self.pending.take(ticket) {
                         Ok(it) => it,
                         Err(failure) => return Step::Done(Err(failure)),
@@ -759,18 +797,15 @@ impl Machine for Push<'_> {
             match self.advance(now_ms, &mut out) {
                 Err(failure) => return Step::Done(Err(failure)),
                 Ok(true) => return Step::Done(Ok(self.report)),
-                Ok(false) if self.phase == Phase::Finding => {
-                    // A find started by `advance`: its first asks join these.
-                    let find = self.find.as_mut().expect("finding");
-                    match find.step(now_ms, Vec::new()) {
-                        Step::Ask(asked) => {
-                            out.extend(asked);
-                            return Step::Ask(out);
-                        }
-                        Step::Done(Err(failure)) => return Step::Done(Err(failure)),
-                        Step::Done(Ok(_)) => return Step::Done(Err(Failure::Misused("a find that ended before it asked".to_owned()))),
+                Ok(false) if self.phase == Phase::Finding => match self.step_find(now_ms, Vec::new_in(alloc)) {
+                    // A find with nothing asked yet (the first): its first asks join these.
+                    Step::Ask(asked) => {
+                        out.extend(asked);
+                        return Step::Ask(out);
                     }
-                }
+                    Step::Done(Err(failure)) => return Step::Done(Err(failure)),
+                    Step::Done(Ok(_)) => return Step::Done(Err(Failure::Misused(Misuse::FindEndedBeforeAsking))),
+                },
                 Ok(false) => return Step::Ask(out),
             }
         }

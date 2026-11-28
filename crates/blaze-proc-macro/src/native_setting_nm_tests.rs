@@ -16,7 +16,7 @@ const HOST: &str = "aarch64-apple-darwin";
 fn a_shelf_without_llvm_nm_is_refused_by_name() {
     let alloc = blaze_own::testing::heap().alloc();
     let pin = toolchain::clang_pin(PIN, HOST).expect("the macOS pin");
-    let digest: std::string::String = pin.sha256.iter().map(|b| std::format!("{b:02x}")).collect();
+    let digest = std::format!("{}", blaze_hex::Hex(&pin.sha256));
     let root = std::env::temp_dir().join(std::format!("blaze-nm-row-{}", std::process::id()));
     let shelf = root.join(&digest);
     let _ = std::fs::remove_dir_all(&root);

@@ -4,48 +4,51 @@
 //! is full. It knows connections by id only; the [`crate::Client`] closes what it hands back.
 
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
 
-use std::{collections::VecDeque, time::Duration};
+use core::time::Duration;
+
+use blaze_own::{SharedAlloc, String, Vec, VecDeque};
 
 use crate::client::ConnId;
 
 /// Where a connection goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Origin {
+pub(crate) struct Origin<'a> {
     pub(crate) https: bool,
     /// As the socket and TLS take it: an IPv6 address without its brackets.
-    pub(crate) host: String,
+    pub(crate) host: String<SharedAlloc<'a>>,
     pub(crate) port: u16,
 }
 
-struct Idle {
-    origin: Origin,
+struct Idle<'a> {
+    origin: Origin<'a>,
     conn: ConnId,
     since: Duration,
 }
 
-pub(crate) struct Pool {
+pub(crate) struct Pool<'a> {
     /// Idle longest first: each is put at the back, at the clock's time, which never goes back.
-    idle: VecDeque<Idle>,
+    idle: VecDeque<Idle<'a>, SharedAlloc<'a>>,
     most: usize,
     keep: Duration,
 }
 
-impl Pool {
-    pub(crate) fn new(most: usize, keep: Duration) -> Pool {
-        // alloc: the client's idle list, made once and never grown past `most`.
-        Pool { idle: VecDeque::with_capacity(most), most, keep }
+impl<'a> Pool<'a> {
+    /// The client's idle list, made once in `alloc` and never grown past `most`.
+    pub(crate) fn new(most: usize, keep: Duration, alloc: SharedAlloc<'a>) -> Pool<'a> {
+        Pool { idle: VecDeque::with_capacity_in(most, alloc), most, keep }
     }
 
     /// The connection to `origin` idle the shortest, taken out.
-    pub(crate) fn take(&mut self, origin: &Origin) -> Option<ConnId> {
+    pub(crate) fn take(&mut self, origin: &Origin<'a>) -> Option<ConnId> {
         let at = self.idle.iter().rposition(|it| it.origin == *origin)?;
         self.idle.remove(at).map(|it| it.conn)
     }
 
     /// Keeps `conn`, idle from `now`: the connection that goes for it (the one idle longest,
     /// when the pool is full; `conn` itself, when it keeps none), for the client to close.
-    pub(crate) fn put(&mut self, origin: Origin, conn: ConnId, now: Duration) -> Option<ConnId> {
+    pub(crate) fn put(&mut self, origin: Origin<'a>, conn: ConnId, now: Duration) -> Option<ConnId> {
         if self.most == 0 {
             return Some(conn);
         }
@@ -64,12 +67,14 @@ impl Pool {
     }
 
     /// The connections idle for `keep` or longer at `now`, taken out, idle longest first.
-    pub(crate) fn expire(&mut self, now: Duration, gone: &mut Vec<ConnId>) {
+    pub(crate) fn expire(&mut self, now: Duration, gone: &mut Vec<ConnId, SharedAlloc<'a>>) {
         while let Some(first) = self.idle.front() {
             if now.saturating_sub(first.since) < self.keep {
                 break;
             }
-            gone.extend(self.idle.pop_front().map(|it| it.conn));
+            if let Some(it) = self.idle.pop_front() {
+                gone.push(it.conn);
+            }
         }
     }
 

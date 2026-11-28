@@ -1609,3 +1609,5 @@ fn async_fn_async_block_and_await_lower_and_verify() {
     assert!(!never_txt.contains("discr "), "Poll<!> must not read discriminant of uninhabited Poll<!>:\n{never_txt}");
     let _ = PTy(0);
 }
+
+mod become_refusals;

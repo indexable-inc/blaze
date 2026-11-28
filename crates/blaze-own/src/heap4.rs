@@ -1,8 +1,8 @@
 //! [`Heap4<T, A>`]: a 4-ary min-heap in one vector, the tree's one priority queue: the
 //! scheduler's ready queue, Dijkstra over a call graph, the k-way merge of sorted runs, a
 //! simulation's event queue. In place of `BinaryHeap<Reverse<T>>`. Moved here from blaze-kit
-//! (2026-11-20, rule 30: one concept, one home), so a crate on blaze-own alone has it; blaze-kit's
-//! copy is marked moved and goes once its callers are on this one.
+//! (2026-11-20, rule 30: one concept, one home), so a crate on blaze-own alone has it; blaze-kit
+//! re-exports it (its copy deleted 2026-11-27).
 //!
 //! The children of slot `i` are `4i + 1 ..= 4i + 4`, so the tree is half as deep as a binary
 //! heap's and the four children of a slot are adjacent: for an 8- or 16-byte `T` they share one

@@ -111,7 +111,7 @@ use blaze_ids::ContentId;
 
 use super::{
     Bodies, BodyAt, Demand, Done, Driver, Effect, Failure, Input, MakerRows, NO_UNIT, Phase, SlotState, StoreFault, TableRef, Task, TaskFailed, Waiter, Work,
-    ZERO, copy_in, first_difference, malformed,
+    ZERO, copy_in, first_difference, malformed, put_bytes,
 };
 use crate::{
     Plant,
@@ -553,12 +553,16 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         })
     }
 
-    /// The chunk of file `f` unit `u`'s manifest names, once its root is held.
+    /// The chunk of file `f` unit `u`'s manifest names, once its root is held; `None` while it
+    /// is not held, or for a file the manifest does not list. A held root was opened as it
+    /// arrived (`program_give`'s `BodyRoot` arm, which fails the request by the record's name
+    /// when it does not decode), so a decode failure here is that check's breach.
     fn chunk_key(&self, u: u32, f: u32) -> Option<Key<UnitChunk>> {
         let at = self.progs.roots.binary_search_by_key(&u, |(unit, _)| *unit).ok()?;
         let Holding::Held(bytes) = &self.progs.roots[at].1 else { return None };
-        let root = record::open::<UnitManifest>(bytes, &self.units[u as usize].manifest?).ok()?;
-        let files = root.files.follow(bytes).ok()?;
+        let manifest = self.units[u as usize].manifest.expect("invariant: a held body root was given for a unit that names its manifest (program_give)");
+        let root = record::open::<UnitManifest>(bytes, &manifest).expect("invariant: a held body root was opened as it arrived (program_give)");
+        let files = root.files.follow(bytes).expect("invariant: a held body root's files were followed as it arrived (program_give)");
         Some(Key::from_id(files.get(f as usize)?.chunk))
     }
 
@@ -591,18 +595,18 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 let prog = &progs.list[p as usize];
                 let inst = &prog.insts[i as usize];
                 let key = inst.node.map_or(ZERO, |node| node.id());
-                Effect::Put { ticket, tag: Shape::TAG, key, namespace: prog.plan.namespace, bytes: inst.node_bytes.as_deref().unwrap_or(&[]) }
+                Effect::Put { ticket, tag: Shape::TAG, key, namespace: prog.plan.namespace, bytes: put_bytes(inst.node_bytes.as_deref(), "a plan's shape") }
             }
             Step::PutPlan(p, i) => {
                 let prog = &progs.list[p as usize];
                 let inst = &prog.insts[i as usize];
-                let bytes = inst.bytes.as_deref().unwrap_or(&[]);
+                let bytes = put_bytes(inst.bytes.as_deref(), "a plan record");
                 Effect::Put { ticket, tag: PlanRecord::TAG, key: inst.address, namespace: prog.plan.namespace, bytes }
             }
             Step::PutCode(p, i) => {
                 let prog = &progs.list[p as usize];
                 let inst = &prog.insts[i as usize];
-                let bytes = inst.code_bytes.as_deref().unwrap_or(&[]);
+                let bytes = put_bytes(inst.code_bytes.as_deref(), "a code record");
                 Effect::Put { ticket, tag: CodeRecord::TAG, key: inst.code.id(), namespace: prog.plan.namespace, bytes }
             }
             Step::SpanRun(p, o) => {
@@ -614,13 +618,13 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Step::SpanPutNode(p, s) => {
                 let prog = &progs.list[p as usize];
                 let span = &prog.spans[s as usize];
-                let bytes = span.node_bytes.as_deref().unwrap_or(&[]);
+                let bytes = put_bytes(span.node_bytes.as_deref(), "a span table's shape");
                 Effect::Put { ticket, tag: Shape::TAG, key: span.node.id(), namespace: prog.plan.namespace, bytes }
             }
             Step::SpanPut(p, s) => {
                 let prog = &progs.list[p as usize];
                 let span = &prog.spans[s as usize];
-                let bytes = span.bytes.as_deref().unwrap_or(&[]);
+                let bytes = put_bytes(span.bytes.as_deref(), "a span table");
                 Effect::Put { ticket, tag: SpanTable::TAG, key: span.address.id(), namespace: prog.plan.namespace, bytes }
             }
             Step::Link(p) => {
@@ -640,7 +644,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Step::PutKept(p) => {
                 let prog = &progs.list[p as usize];
                 let key = prog.key.map_or(ZERO, |key| key.id());
-                Effect::Put { ticket, tag: ProgramManifest::TAG, key, namespace: prog.plan.namespace, bytes: prog.out.as_deref().unwrap_or(&[]) }
+                Effect::Put { ticket, tag: ProgramManifest::TAG, key, namespace: prog.plan.namespace, bytes: put_bytes(prog.out.as_deref(), "a program manifest") }
             }
             // Every get was answered by `get_of`; none is asked here.
             Step::GetKept(_)
@@ -789,6 +793,18 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                     let what = "a unit manifest or chunk a complete unit names, read for a body's address: the store does not hold it";
                     return self.fail(Failure::Store(StoreFault { what }));
                 };
+                // A unit manifest is opened here, once, as it arrives (a store read or a memo
+                // hit): a record that does not decode is that record's failure by name, and
+                // `chunk_key` reads only a root proved here.
+                if let Step::BodyRoot(_) = step {
+                    let Some(key) = self.units[u as usize].manifest else {
+                        return self.fail(Failure::Misused("a body's unit manifest given for a unit that names none"));
+                    };
+                    let opened = record::open::<UnitManifest>(bytes, &key).and_then(|root| root.files.follow(bytes).map(|_| ()).map_err(RecordError::Format));
+                    if let Err(why) = opened {
+                        return self.fail(Failure::Record { tag: UnitManifest::TAG, key: key.id(), why });
+                    }
+                }
                 let held = Holding::Held(Aligned::copy_from(bytes));
                 match step {
                     Step::BodyChunk(_, f) => {
@@ -2129,9 +2145,15 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             // `inst` borrows `self.progs` and the walker `self.walker`: disjoint fields, so the
             // payload is handed over in place, never copied.
             let inst = &self.progs.list[p as usize].insts[i as usize];
-            let payload = inst.bytes.as_deref().and_then(|bytes| blaze_format::open::<Traced>(bytes).ok()?.payload.follow(bytes).ok());
-            let Some(payload) = payload else {
+            // A settled plan always holds its record (`plan_settle` sets it); one that does not
+            // decode is that record's failure by name, never a missing record.
+            let Some(bytes) = inst.bytes.as_deref() else {
                 return self.fail(Failure::Misused("a settled plan with no record held"));
+            };
+            let payload = blaze_format::open::<Traced>(bytes).and_then(|traced| traced.payload.follow(bytes));
+            let payload = match payload {
+                Ok(payload) => payload,
+                Err(error) => return self.fail(Failure::Record { tag: PlanRecord::TAG, key: inst.address, why: RecordError::Format(error) }),
             };
             for &ask in asks.iter() {
                 let planned = Planned { instance: inst.key, result: inst.result, payload };
@@ -2304,8 +2326,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 return MirNow::Pending;
             }
         };
+        // The root is held here (checked above), so `None` is a file its manifest does not list.
         let Some(key) = self.chunk_key(u, file) else {
-            self.fail(Failure::Misused("a body's chunk read with no manifest root held"));
+            self.fail(Failure::Misused("a kept body's file is none its unit manifest lists"));
             return MirNow::Pending;
         };
         let Holding::Held(bytes) = &self.progs.chunks[chunk_at].1 else {

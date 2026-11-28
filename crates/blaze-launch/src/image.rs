@@ -46,6 +46,7 @@ use core::fmt;
 use crate::frame::FrameError;
 use crate::place::{self, Abs, Bound, PlaceError};
 use crate::record::{Place as Named, Record, To, What};
+use crate::sink::Bytes;
 use crate::wire::{Arch, Bind, List, Os, RecordId, StaticDef};
 use crate::{CodeId, Slot, Tier, frame};
 
@@ -485,11 +486,9 @@ impl fmt::Display for ImageError<'_> {
             }
             ImageError::TlsAccessOwn { of } => write!(f, "`{of}`: a thread-local access of its own bytes"),
             ImageError::Unwind { of, why } => write!(f, "`{of}`: its unwind entry: {why}"),
-            ImageError::NotGiven { id } => write!(
-                f,
-                "record {:02x}{:02x}{:02x}{:02x} is named and was not given",
-                id.0[0], id.0[1], id.0[2], id.0[3]
-            ),
+            ImageError::NotGiven { id } => {
+                write!(f, "record {} is named and was not given", blaze_hex::Hex(&id.0[..4]))
+            }
             ImageError::Page { page } => write!(f, "a page of {page} bytes is no power of two"),
             ImageError::TooManySlots { slots, most } => {
                 write!(f, "{slots} slots, past the {most} a launcher's table holds")
@@ -578,7 +577,7 @@ struct Layer<'a, 'b, A: Allocator + Copy> {
     /// its fixes): the allocator `lay_in`'s caller named.
     alloc: A,
     /// One datum's, static's, body's or unwind entry's bytes on their way in.
-    scratch: Vec<u8, A>,
+    scratch: blaze_own::Vec<u8, A>,
 }
 
 impl<A: Allocator + Copy> Layer<'_, '_, A> {
@@ -701,7 +700,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 addresses.push(self.bases.data + at);
                 continue;
             }
-            let mut scratch = core::mem::replace(&mut self.scratch, Vec::new_in(self.alloc));
+            let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
             let placed = place::place_datum(&datum, bounds, &addresses, &mut scratch);
             let at = match placed {
                 Ok(()) => self.reserve(scratch.len() as u64, u64::from(datum.align), record.name),
@@ -758,7 +757,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 // Zeroes are what the data holds already.
                 continue;
             }
-            let mut scratch = core::mem::replace(&mut self.scratch, Vec::new_in(self.alloc));
+            let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
             let placed = place::place_static(&record, &bounds, &addresses, &mut scratch)
                 .map_err(|why| ImageError::Static { of: record.name, why });
             let at = placed.and_then(|()| match self.image.statics[def.number as usize] {
@@ -826,7 +825,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             if let Some(why) = refused {
                 return Err(why);
             }
-            let mut scratch = core::mem::replace(&mut self.scratch, Vec::new_in(self.alloc));
+            let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
             let placed = place::place(&record, &pool, address, &bounds, &addresses, &mut scratch)
                 .map_err(|why| ImageError::Place { of: record.name, why });
             if placed.is_ok() {
@@ -843,7 +842,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                         _ => None,
                     });
                     let lsda = unwind.lsda.and_then(|it| addresses.get(it as usize).copied());
-                    let mut scratch = core::mem::replace(&mut self.scratch, Vec::new_in(self.alloc));
+                    let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
                     let made = frame::write_entry(unwind, address, record.size, personality, lsda, &mut scratch)
                         .map_err(|why| ImageError::Unwind { of: record.name, why });
                     let entry = made.and_then(|made| {
@@ -928,7 +927,7 @@ pub fn lay_in<'r, A: Allocator + Copy>(
             bodies: Vec::new(),
         },
         alloc,
-        scratch: Vec::new_in(alloc),
+        scratch: blaze_own::Vec::new_in(alloc),
     };
     for record in input.statics.iter().map(|it| &it.record).chain(input.binds.iter().map(|it| &it.record)) {
         let record = held(records, record)?;
@@ -962,9 +961,9 @@ pub fn lay<'r>(input: &Input<'_>, records: &Records<'r>, bases: &Bases<'_>) -> R
     lay_in(input, records, bases, crate::KEPT, ImageLimits::SHIPPED)
 }
 
-struct Out<'a>(&'a mut Vec<u8>);
+struct Out<'a, O: Bytes>(&'a mut O);
 
-impl Out<'_> {
+impl<O: Bytes> Out<'_, O> {
     fn u8(&mut self, value: u8) {
         self.0.push(value);
     }
@@ -1048,7 +1047,7 @@ impl<'a> In<'a> {
 
 impl Image {
     /// Writes the image onto the end of `out`.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub fn encode<O: Bytes>(&self, out: &mut O) {
         let mut to = Out(out);
         to.0.extend_from_slice(MAGIC);
         to.u32(VERSION);

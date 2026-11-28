@@ -73,7 +73,7 @@ enum ARow {
 fn midnight(now: u64) -> u64 {
     let secs = (now / 1000) as libc::time_t;
     // SAFETY: localtime_r writes the broken-down time into `tm`, which lives for the call.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
     unsafe { libc::localtime_r(&secs, &mut tm) };
     let into = u64::try_from(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec).unwrap_or(0) * 1000
         + now % 1000;
@@ -102,7 +102,7 @@ fn fmt_when(ms: u64, today: u64) -> String {
     }
     let secs = (ms / 1000) as libc::time_t;
     // SAFETY: as in `midnight`.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
     unsafe { libc::localtime_r(&secs, &mut tm) };
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] =
@@ -242,7 +242,7 @@ impl App {
         let chip = self.archive_chip();
         let q = self.archive_query().to_lowercase();
         let q = q.trim();
-        let items: Vec<u64> = model::archived(w).into_iter().rev().collect();
+        let items: Vec<u64> = model::archived_in(w, self.alloc).iter().rev().copied().collect();
         let set: HashSet<u64> = items.iter().copied().collect();
         let is_session = |e: u64| w.entity_from_id(e).has(model::Object::id());
         let nested = q.is_empty() && chip <= 1;
@@ -532,7 +532,7 @@ impl App {
     /// The title bar's line under "Archive": how many objects it holds, and while a chip or a search narrows it, how
     /// many of them show.
     pub(super) fn archive_subtitle(&self) -> String {
-        let n = model::archived(self.world.world_ref()).len();
+        let n = model::archived_in(self.world.world_ref(), self.alloc).len();
         let all = format!("{n} archived");
         let chip = self.archive_chip();
         if chip == 0 && self.archive_query().trim().is_empty() {

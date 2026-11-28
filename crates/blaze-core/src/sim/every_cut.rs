@@ -933,12 +933,7 @@ mod tests {
     /// FNV-1a over a record's length and payload: odd for every input (an odd start times an
     /// odd prime), so a header of zeros never checks.
     fn checksum(len: u32, payload: &[u8]) -> u32 {
-        let mut hash: u32 = 0x811c_9dc5;
-        for byte in len.to_le_bytes().iter().chain(payload) {
-            hash ^= u32::from(*byte);
-            hash = hash.wrapping_mul(16_777_619);
-        }
-        hash
+        blaze_hash::Fnv1a32::new().bytes(&len.to_le_bytes()).bytes(payload).get()
     }
 
     /// A record: its payload's length, its checksum, then the payload.

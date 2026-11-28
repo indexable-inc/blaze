@@ -54,13 +54,12 @@
 #![forbid(unsafe_code)]
 
 use blaze_hash::hash_map::Entry;
-use std::{
-    borrow::Cow,
+use core::{
     cmp::Reverse,
-    collections::BinaryHeap,
     fmt,
     hash::{Hash, Hasher},
 };
+use std::{borrow::Cow, collections::BinaryHeap};
 
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
 use blaze_kit::Heap4;
@@ -69,13 +68,10 @@ use blaze_protocol::events::{Event, Level, NodeKind, NodeState, Record};
 use blaze_radix as radix;
 use std::alloc::Global;
 
-use serde::{Deserialize, Serialize};
-
 use crate::machine::{Error, NodeId, Outcome, Pool, Spec};
 
 /// A request's name, chosen by whoever opens it.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(pub u32);
 
 impl fmt::Display for RequestId {
@@ -85,9 +81,8 @@ impl fmt::Display for RequestId {
 }
 
 /// The hash of everything a node's value depends on: two nodes with one key are one piece of
-/// work.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(transparent)]
+/// work. In a trace, its 32 bytes as a list of numbers ([`crate::trace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key(pub [u8; 32]);
 
 /// A key is already a content hash: its first eight bytes are its hash, for any hasher.
@@ -131,7 +126,7 @@ impl Memo for NoMemo {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaneConfig {
     /// How many tasks of [`Pool::Io`] run at once.
     pub io: usize,
@@ -139,7 +134,7 @@ pub struct PlaneConfig {
     pub work: usize,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Clone))] // clone: the differential tests feed one input to two planes
 pub enum PlaneInput {
     /// A request begins. Its `weight` is its share of the threads against the others'; with
@@ -153,7 +148,6 @@ pub enum PlaneInput {
         request: RequestId,
         weight: u32,
         keep_going: bool,
-        #[serde(default)]
         idle: bool,
     },
     /// The idle `request` is idle no more: it takes its share from now on, coming in at the
@@ -184,7 +178,6 @@ pub enum PlaneInput {
         outcome: Outcome,
         added: Vec<Spec>,
         group: Option<u32>,
-        #[serde(default)]
         peak: u64,
     },
 }
@@ -204,11 +197,9 @@ impl PlaneInput {
 }
 
 /// Nodes with the ids `first`, `first + 1`, and on, as columns: the names one string, the deps
-/// one array, each cut by offsets. Built by [`Nodes::push`], or read from a trace and checked,
-/// so the columns always agree.
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+/// one array, each cut by offsets. Built only by [`Nodes::push`], so the columns always agree.
+#[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Clone))] // clone: inside `PlaneInput`, for the differential tests
-#[serde(try_from = "Columns")]
 pub struct Nodes {
     first: NodeId,
     kinds: Vec<NodeKind>,
@@ -341,75 +332,6 @@ impl Nodes {
     }
 }
 
-/// [`Nodes`] as a trace holds it, not yet checked.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Columns {
-    first: NodeId,
-    kinds: Vec<NodeKind>,
-    names: String,
-    name_at: Vec<u32>,
-    deps: Vec<NodeId>,
-    deps_at: Vec<u32>,
-    pools: Vec<Pool>,
-    costs: Vec<u64>,
-    keys: Vec<Option<Key>>,
-}
-
-impl TryFrom<Columns> for Nodes {
-    type Error = String;
-
-    fn try_from(it: Columns) -> Result<Nodes, String> {
-        let len = it.kinds.len();
-        let columns = [
-            ("pools", it.pools.len()),
-            ("costs", it.costs.len()),
-            ("keys", it.keys.len()),
-        ];
-        for (column, its) in columns {
-            if its != len {
-                // alloc: a refused trace's message, once
-                return Err(format!("{len} nodes but {its} {column}"));
-            }
-        }
-        if u32::try_from(len).ok().and_then(|len| it.first.0.checked_add(len)).is_none() {
-            // alloc: a refused trace's message, once
-            return Err(format!("{len} ids from {} past u32", it.first.0));
-        }
-        let cuts = |column: &str, at: &[u32], end: usize| {
-            if at.len() != len + 1 || at[0] != 0 || at[len] as usize != end {
-                let offsets = at.len();
-                // alloc: a refused trace's message, once
-                return Err(format!(
-                    "{column} of {offsets} offsets for {len} nodes and {end} entries"
-                ));
-            }
-            match at.windows(2).position(|pair| pair[0] > pair[1]) {
-                // alloc: a refused trace's message, once
-                Some(i) => Err(format!("{column} goes back at node {i}")),
-                None => Ok(()),
-            }
-        };
-        cuts("name_at", &it.name_at, it.names.len())?;
-        cuts("deps_at", &it.deps_at, it.deps.len())?;
-        if let Some(i) = it.name_at.iter().position(|&at| !it.names.is_char_boundary(at as usize)) {
-            // alloc: a refused trace's message, once
-            return Err(format!("name_at cuts a character at node {i}"));
-        }
-        Ok(Nodes {
-            first: it.first,
-            kinds: it.kinds,
-            names: it.names,
-            name_at: it.name_at,
-            deps: it.deps,
-            deps_at: it.deps_at,
-            pools: it.pools,
-            costs: it.costs,
-            keys: it.keys,
-        })
-    }
-}
-
 /// What [`Plane::add_one`] takes of a node, from a [`Spec`] or from [`Nodes`].
 struct Parts<'a> {
     id: NodeId,
@@ -467,7 +389,7 @@ impl Given for Nodes {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaneOutput {
     /// A record of a request: a node, a move, its critical path.
     Said { request: RequestId, record: Record },
@@ -501,7 +423,7 @@ pub struct Counts {
 const SHARE: u128 = 720_720 << 32;
 
 /// What one request did, for its proof of work ([`Plane::stats`]).
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestStats {
     /// Its nodes that ran their task (whatever came of it, a cache hit of the work too).
     pub ran: u64,
@@ -1185,7 +1107,7 @@ impl<M: Memo> Plane<M> {
     ) -> Result<(), Error> {
         // A time before the last is the last: completions race the clock that stamps them.
         let at = input.at_ns().max(self.last_ns);
-        let mut touched = std::mem::take(&mut self.touched);
+        let mut touched = core::mem::take(&mut self.touched);
         let taken = self.take(at, input, out, &mut touched);
         if taken.is_ok() {
             self.after(at, out, &mut touched);
@@ -1370,7 +1292,7 @@ impl<M: Memo> Plane<M> {
                 }
             }
         }
-        let mut touched = std::mem::take(&mut self.touched);
+        let mut touched = core::mem::take(&mut self.touched);
         touched.push(r);
         self.after(at, out, &mut touched);
         touched.clear();
@@ -1503,10 +1425,10 @@ impl<M: Memo> Plane<M> {
             return;
         }
         // `Batch::new` allocates nothing: the kept buffers come back below.
-        let mut batch = std::mem::replace(&mut self.batch, Batch::new());
+        let mut batch = core::mem::replace(&mut self.batch, Batch::new());
         batch.slots.clear();
         batch.slots.resize(len, NONE);
-        let mut added = std::mem::take(&mut self.added);
+        let mut added = core::mem::take(&mut self.added);
         added.clear();
         for at_node in 0..len {
             let place = match batch.order.get(at_node) {
@@ -1535,7 +1457,7 @@ impl<M: Memo> Plane<M> {
             let priority = row.cost.saturating_add(after);
             self.raise(me, priority);
         }
-        let mut rising = std::mem::take(&mut self.rising);
+        let mut rising = core::mem::take(&mut self.rising);
         rising.clear();
         let request = &self.requests[r as usize];
         for &me in &added {
@@ -1890,7 +1812,7 @@ impl<M: Memo> Plane<M> {
         let mut next = 0;
         while next < self.deferred.len() {
             let me = self.deferred[next].0;
-            let state = std::mem::replace(&mut self.deferred[next].1, NodeState::Waiting);
+            let state = core::mem::replace(&mut self.deferred[next].1, NodeState::Waiting);
             next += 1;
             // Skipped by a failure of the same step before it was settled.
             if self.states[me as usize].settled() {
@@ -1942,7 +1864,7 @@ impl<M: Memo> Plane<M> {
             return;
         }
         let because = row.id.0;
-        let mut skipping = std::mem::take(&mut self.skipping);
+        let mut skipping = core::mem::take(&mut self.skipping);
         skipping.clear();
         push_dependents(&mut skipping, &self.requests[r].edges, row.first_out);
         if !self.requests[r].keep_going {
@@ -2121,7 +2043,7 @@ impl<M: Memo> Plane<M> {
             // Every member is running: a node that leaves a running task is taken out of it.
             debug_assert_eq!(self.states[m], NodeState::Running);
             let state = // clone: each member settles with the outcome; the last takes it
-                if next == NONE { std::mem::replace(&mut state, NodeState::Waiting) } else { state.clone() };
+                if next == NONE { core::mem::replace(&mut state, NodeState::Waiting) } else { state.clone() };
             self.settle(at, member, state, out);
             member = next;
         }
@@ -2242,7 +2164,7 @@ impl<M: Memo> Plane<M> {
             });
         let blocker = |it: &u32| Some(self.cold[*it as usize].blocker).filter(|&it| it != NONE);
         let mut path: Vec<u32> =
-            std::iter::successors(last, blocker).map(|it| self.rows[it as usize].id.0).collect(); // alloc: the payload of the request's one `Event::Critical`
+            core::iter::successors(last, blocker).map(|it| self.rows[it as usize].id.0).collect(); // alloc: the payload of the request's one `Event::Critical`
         path.reverse();
         path
     }

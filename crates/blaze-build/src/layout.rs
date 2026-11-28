@@ -749,7 +749,7 @@ fn transparent_calls_inherit_only_the_abi_fields_convention() {
     let aggregate = g.tuple(&[u, u, u]);
     let wrapped = g.adt(wrapper, &[u]);
     let nested = g.adt(single, &[wrapped]);
-    let mut ls = Layouts::new_in(std::alloc::Global);
+    let mut ls = Layouts::new_in(blaze_own::testing::TestHeap);
     let scalar = |ty| Pass::Scalar { ty, ext: Ext::None, agg: true };
     for (ty, want) in [
         (wrapped, scalar(Ty::I64)),
@@ -807,7 +807,7 @@ fn niche_single_scalar_enum_over_plain_newtype_matches_underlying_scalar_rust_pa
     let res_err_i32 = g.adt(result, &[unit, error_i32]);
     let res_err_u32 = g.adt(result, &[unit, error_u32]);
 
-    let mut ls = Layouts::new_in(blaze_own::testing::heap().alloc());
+    let mut ls = Layouts::new_in(blaze_own::testing::TestHeap);
     let want = Pass::Scalar { ty: Ty::I32, ext: Ext::None, agg: true };
     for ty in [res_nz_i32, res_err_i32, res_err_u32] {
         let row = lay(&w, &mut g, &mut ls, ty).unwrap();
@@ -968,6 +968,11 @@ pub enum Refusal {
     Recursive,
     /// Past `isize::MAX` bytes.
     TooLarge,
+    /// A struct whose last field nests more than `limit` structs by their last fields
+    /// (`MOST_UNSIZE_TAILS`): whether its tail may be unsized in place is not decided past
+    /// that bound (`ty_may_unsize`), so its field order is not either. A bound, not a form
+    /// blaze lacks (rule 18).
+    UnsizeTailsPast { limit: u8 },
     /// The world does not know this ADT.
     NoAdt(ItemKey),
     /// The world does not have closure facts for `(owner, ordinal)` yet (its owner fn has not
@@ -1021,6 +1026,10 @@ impl fmt::Display for LayoutError {
             Refusal::Malformed(what) => write!(f, "type {t}: a malformed type or definition: {what}"),
             Refusal::Recursive => write!(f, "type {t} holds itself by value (an infinite size)"),
             Refusal::TooLarge => write!(f, "type {t} is larger than `isize::MAX` bytes"),
+            Refusal::UnsizeTailsPast { limit } => write!(
+                f,
+                "type {t}: a struct whose last field nests more than {limit} structs by their last fields: whether its tail may be unsized is not decided past that bound"
+            ),
             Refusal::NoAdt(key) => write!(f, "type {t}: the world does not know ADT {:#x}", key.0),
             Refusal::NoClosure { owner, ordinal } => write!(f, "type {t}: closure #{ordinal} needs owner fn {:#x} checked", owner.0),
             Refusal::NoCoroutine { owner, ordinal } => write!(f, "type {t}: coroutine #{ordinal} needs owner fn {:#x} checked", owner.0),
@@ -1062,55 +1071,61 @@ enum Order {
 /// Rust requires unsizing a struct to preserve the byte offsets of every field preceding the tail,
 /// so a potentially-unsized tail field must stay last even when monomorphized with a sized,
 /// higher-alignment type (such as `u128` or `[MaybeUninit<(u64, BlobParams)>; 2]`).
-fn struct_tail_may_unsize<'a>(adt: &Adt<'a>, facts: &'a dyn LayoutFacts) -> bool {
+fn struct_tail_may_unsize<'a>(adt: &Adt<'a>, facts: &'a dyn LayoutFacts) -> Result<bool, Refusal> {
     if adt.generics == 0 {
-        return false;
+        return Ok(false);
     }
-    let [variant] = adt.variants else { return false };
+    let [variant] = adt.variants else { return Ok(false) };
     let Some(last) = adt.fields.get(variant.fields.range()).and_then(|fs| fs.last()) else {
-        return false;
+        return Ok(false);
     };
-    ty_may_unsize(last.ty, adt.types, facts, 16)
+    ty_may_unsize(last.ty, adt.types, facts)
 }
 
-fn ty_may_unsize<'a>(mut ty: PTy, mut tys: blaze_typeck::PTys<'a>, facts: &'a dyn LayoutFacts, mut budget: u8) -> bool {
+/// Most struct tails [`ty_may_unsize`] follows through nested structs before it refuses.
+const MOST_UNSIZE_TAILS: u8 = 16;
+
+/// Whether `ty` (of `tys`) may be unsized in place, following the last field of each struct.
+/// A type it cannot read, an ADT the world does not know, or a nest past
+/// [`MOST_UNSIZE_TAILS`] is refused by name: answering "may unsize" there would pin a tail
+/// field last on a guess, a layout that disagrees with any reader that answered.
+fn ty_may_unsize<'a>(mut ty: PTy, mut tys: blaze_typeck::PTys<'a>, facts: &'a dyn LayoutFacts) -> Result<bool, Refusal> {
+    let mut budget = MOST_UNSIZE_TAILS;
     loop {
         if budget == 0 {
-            return true;
+            return Err(Refusal::UnsizeTailsPast { limit: MOST_UNSIZE_TAILS });
         }
         budget -= 1;
-        let Ok(node) = tys.node(ty) else { return true };
+        let node = tys.node(ty).map_err(|_| Refusal::Malformed("a struct tail's type past its table"))?;
         match node {
             PNode::Param(_)
             | PNode::Alias { .. }
             | PNode::Slice(_)
             | PNode::Str
             | PNode::Dynamic(_)
-            | PNode::Foreign(_) => return true,
+            | PNode::Foreign(_) => return Ok(true),
             PNode::Adt(inner_key, inner_args) => {
-                let Some(inner) = facts.adt(inner_key) else { return true };
+                let inner = facts.adt(inner_key).ok_or(Refusal::NoAdt(inner_key))?;
                 if inner.kind != AdtKind::Struct {
-                    return false;
+                    return Ok(false);
                 }
-                let [v] = inner.variants else { return false };
+                let [v] = inner.variants else { return Ok(false) };
                 let Some(last) = inner.fields.get(v.fields.range()).and_then(|fs| fs.last()) else {
-                    return false;
+                    return Ok(false);
                 };
-                match inner.types.node(last.ty) {
-                    Ok(PNode::Param(p)) => {
-                        let Ok(args) = tys.list(inner_args) else { return true };
-                        let Ok(pi) = usize::try_from(p) else { return true };
-                        let Some(&arg) = args.get(pi) else { return true };
-                        ty = arg;
+                match inner.types.node(last.ty).map_err(|_| Refusal::Malformed("a struct's last field type past its definition's table"))? {
+                    PNode::Param(p) => {
+                        let args = tys.list(inner_args).map_err(|_| Refusal::Malformed("a struct's generic arguments past their table"))?;
+                        let arg = usize::try_from(p).ok().and_then(|pi| args.get(pi)).copied();
+                        ty = arg.ok_or(Refusal::Malformed("a struct's last field names a parameter past its generic arguments"))?;
                     }
-                    Ok(_) => {
+                    _ => {
                         ty = last.ty;
                         tys = inner.types;
                     }
-                    Err(_) => return true,
                 }
             }
-            _ => return false,
+            _ => return Ok(false),
         }
     }
 }
@@ -2087,7 +2102,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             AdtKind::Struct => {
                 let [variant] = adt.variants else { return Err(Refusal::Malformed("a struct without exactly one variant")) };
                 let fields = parts.get(variant.fields.range()).ok_or(Refusal::Malformed("a struct's fields past their column"))?;
-                let fix_last = struct_tail_may_unsize(&adt, facts);
+                let fix_last = struct_tail_may_unsize(&adt, facts)?;
                 let mut u = if attrs.transparent { self.transparent(fields)? } else { self.univariant(fields, Order::Decreasing, attrs, 0, 0, fix_last, cx.scratch)? };
                 let range = facts.valid_range(key).map_err(Missing::head)?;
                 if range.start.is_some() || range.end.is_some() {

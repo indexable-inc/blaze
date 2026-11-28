@@ -20,6 +20,8 @@ blaze-columns.workspace = true
 blaze-own.workspace = true
 # Integer conversions that say what they do, in place of `as`.
 blaze-int.workspace = true
+# The dictionary table's hash (FNV-1a, its one home).
+blaze-hash.workspace = true
 
 [lints]
 workspace = true

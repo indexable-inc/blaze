@@ -162,6 +162,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 self.sig_rows = false;
+                // The declared signature, before a C-variadic body's `VaList` parameter: what a
+                // `become`'s callee must match (rules/tail_call.rs).
+                let own_inputs = self.mk_list(&inputs)?;
+                self.own_sig = Some((own_inputs, output));
                 // A C-variadic fn definition (`unsafe extern "C" fn f(x: c_int, mut args: ...)`):
                 // its external signature carries only the fixed parameters (`sig.c_variadic`),
                 // while inside the body the trailing `...` parameter has type `core::ffi::VaList<'_>`.

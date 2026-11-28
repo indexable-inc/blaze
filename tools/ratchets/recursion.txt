@@ -28,7 +28,6 @@ blaze-ladder	4
 blaze-launch	1
 blaze-launcher	1
 blaze-manifest	9
-blaze-memo-macros	1
 blaze-parquet	1
 blaze-proc-macro	1
 blaze-protocol	1

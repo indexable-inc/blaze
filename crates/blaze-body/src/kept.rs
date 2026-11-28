@@ -249,8 +249,8 @@ fn count(n: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
+    use blaze_own::CollectIn as _;
+    use blaze_own::testing::TestHeap;
     use blaze_typeck::{PNode, PTys, UintTy};
 
     use super::{KeptError, TableId, encode, encode_ref, open, write};
@@ -266,8 +266,8 @@ mod tests {
     const NO_LISTS: [PTy; 0] = [];
 
     /// `fn f() -> u8 { bits }`, built against `table`.
-    fn returns(bits: u128, table: &[PNode]) -> Body<Global> {
-        let mut b = BodyBuilder::new_with_types_in(PTys::flat(table, &NO_LISTS), Global);
+    fn returns(bits: u128, table: &[PNode]) -> Body<TestHeap> {
+        let mut b = BodyBuilder::new_with_types_in(PTys::flat(table, &NO_LISTS), TestHeap);
         let u8_ = b.intern_ty(PNode::Uint(UintTy::U8)).expect("the table's u8");
         let ret = b.new_local(LocalDecl { ty: u8_, kind: LocalKind::Return, mutbl: Mutbl::Not });
         let entry = b.new_block(BlockKind::Normal);
@@ -284,17 +284,17 @@ mod tests {
     #[test]
     fn restored_body_is_the_fresh_one() {
         let fresh = returns(1, &A);
-        let bytes = encode(&fresh, PTys::flat(&A, &NO_LISTS), Global).expect("kept");
-        let kept = open(&bytes, Global).expect("opens");
-        let restored = crate::encode(&kept.verified().body(), Global);
-        let original = crate::encode(&fresh.view(), Global);
+        let bytes = encode(&fresh, PTys::flat(&A, &NO_LISTS), TestHeap).expect("kept");
+        let kept = open(&bytes, TestHeap).expect("opens");
+        let restored = crate::encode(&kept.verified().body(), TestHeap);
+        let original = crate::encode(&fresh.view(), TestHeap);
         assert!(restored[..] == original[..], "the restored body's record is the fresh one's");
-        assert_eq!(kept.tys().nodes().copied().collect::<std::vec::Vec<_>>(), A);
+        assert_eq!(kept.tys().nodes().copied().collect_in(TestHeap), A);
         assert_eq!(kept.table(), TableId::of(PTys::flat(&A, &NO_LISTS)));
-        let again = encode_ref(&kept, Global).expect("re-kept");
+        let again = encode_ref(&kept, TestHeap).expect("re-kept");
         assert!(again[..] == bytes[..], "a restore writes the bytes it was read from");
         // Planted: a body that differs is not equal after the round trip.
-        let other = crate::encode(&returns(2, &A).view(), Global);
+        let other = crate::encode(&returns(2, &A).view(), TestHeap);
         assert!(restored[..] != other[..], "the check can tell two bodies apart");
     }
 
@@ -304,9 +304,9 @@ mod tests {
     #[test]
     fn a_verdict_only_identity_is_caught() {
         let table = PTys::flat(&A, &NO_LISTS);
-        let one = encode(&returns(1, &A), table, Global).expect("kept");
-        let one_again = encode(&returns(1, &A), table, Global).expect("kept");
-        let two = encode(&returns(2, &A), table, Global).expect("kept");
+        let one = encode(&returns(1, &A), table, TestHeap).expect("kept");
+        let one_again = encode(&returns(1, &A), table, TestHeap).expect("kept");
+        let two = encode(&returns(2, &A), table, TestHeap).expect("kept");
         assert!(one[..] == one_again[..], "one body, one table: one record (rule 25)");
         assert!(one[..] != two[..], "`return 1` and `return 2` keep two records");
     }
@@ -319,8 +319,8 @@ mod tests {
         let body = returns(1, &A);
         let (a, b) = (PTys::flat(&A, &NO_LISTS), PTys::flat(&B, &NO_LISTS));
         assert_ne!(TableId::of(a), TableId::of(b), "two tables of one size have two names");
-        assert!(encode(&body, a, Global).is_ok(), "control: its own table is accepted");
-        match encode(&body, b, Global) {
+        assert!(encode(&body, a, TestHeap).is_ok(), "control: its own table is accepted");
+        match encode(&body, b, TestHeap) {
             Err(KeptError::WrongTable { body: named, given }) => {
                 assert_eq!((named, given), (TableId::of(a), TableId::of(b)));
             }
@@ -328,8 +328,8 @@ mod tests {
             Ok(_) => panic!("a body was kept beside another table"),
         }
         // Planted at the byte level: the writer told the body's table name but given B.
-        let planted = write(&body.view(), TableId::of(a), b, Global).expect("written");
-        match open(&planted, Global) {
+        let planted = write(&body.view(), TableId::of(a), b, TestHeap).expect("written");
+        match open(&planted, TestHeap) {
             Err(KeptError::TableMismatch { written, found }) => {
                 assert_eq!((written, found), (TableId::of(a).get(), TableId::of(b)));
             }
@@ -337,17 +337,17 @@ mod tests {
             Ok(_) => panic!("a swapped table opened"),
         }
         // Control: the same writer with the matching table opens.
-        let honest = write(&body.view(), TableId::of(a), a, Global).expect("written");
-        assert!(open(&honest, Global).is_ok());
+        let honest = write(&body.view(), TableId::of(a), a, TestHeap).expect("written");
+        assert!(open(&honest, TestHeap).is_ok());
     }
 
     /// A body built with no table is not kept: nothing names what its handles index.
     #[test]
     fn a_body_without_a_table_is_refused() {
-        let parsed = crate::parse("local _0: t0 return\nbb0:\n  return\n", Global).expect("parses");
+        let parsed = crate::parse("local _0: t0 return\nbb0:\n  return\n", TestHeap).expect("parses");
         assert_eq!(parsed.table(), None);
-        assert!(matches!(encode(&parsed, PTys::flat(&A, &NO_LISTS), Global), Err(KeptError::Unbound)));
+        assert!(matches!(encode(&parsed, PTys::flat(&A, &NO_LISTS), TestHeap), Err(KeptError::Unbound)));
         // Control: the same shape built against a table is kept.
-        assert!(encode(&returns(1, &A), PTys::flat(&A, &NO_LISTS), Global).is_ok());
+        assert!(encode(&returns(1, &A), PTys::flat(&A, &NO_LISTS), TestHeap).is_ok());
     }
 }

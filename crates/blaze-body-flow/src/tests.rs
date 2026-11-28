@@ -1,22 +1,27 @@
 //! Bodies written in blaze-body's text form, projected: the flow each becomes, and what the
 //! move and borrow checks find in it, reported at body rows. These need no lowering (P2).
 
-use std::alloc::Global;
 use std::string::String;
 
 use blaze_body as bd;
+use blaze_own::Alloc;
 use blaze_body::{Body, verify};
 use blaze_flow::{BorrowFinding, DropKind, MoveFindingKind};
 
 use crate::{ProjectError, Projected, canon, project};
 
-fn parse(text: &str) -> Body<Global> {
-    bd::parse(text, Global).unwrap_or_else(|e| panic!("{e:?} in:\n{text}"))
+/// The test's root allocator capability (D102).
+fn heap() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
 }
 
-fn projected(body: &Body<Global>) -> Projected<Global> {
+fn parse(text: &str) -> Body<Alloc<'static>> {
+    bd::parse(text, heap()).unwrap_or_else(|e| panic!("{e:?} in:\n{text}"))
+}
+
+fn projected(body: &Body<Alloc<'static>>) -> Projected<Alloc<'static>> {
     let v = verify(body).unwrap_or_else(|e| panic!("verify refused {e:?}"));
-    project(v, Global).unwrap_or_else(|e| panic!("project refused: {e}"))
+    project(v, heap()).unwrap_or_else(|e| panic!("project refused: {e}"))
 }
 
 fn flow_text<A: core::alloc::Allocator + Copy>(p: &Projected<A>) -> String {
@@ -25,9 +30,9 @@ fn flow_text<A: core::alloc::Allocator + Copy>(p: &Projected<A>) -> String {
     out
 }
 
-fn canon_text(p: &Projected<Global>) -> String {
+fn canon_text(p: &Projected<Alloc<'static>>) -> String {
     let mut out = String::new();
-    canon(&p.flow, &mut out, Global).expect("a String takes every write");
+    canon(&p.flow, &mut out, heap()).expect("a String takes every write");
     out
 }
 
@@ -107,7 +112,7 @@ bb0:
 #[test]
 fn clean_body_has_no_findings() {
     let p = projected(&parse(CLEAN));
-    let r = blaze_flow::check(&p.flow, Global).expect("within bounds");
+    let r = blaze_flow::check(&p.flow, heap()).expect("within bounds");
     assert!(r.moves.is_empty(), "{:?}", r.moves);
     assert!(r.borrows.is_empty(), "{:?}", r.borrows);
     assert!(r.proof.is_some());
@@ -134,7 +139,7 @@ bb0:
   return
 ",
     ));
-    let r = blaze_flow::check(&p.flow, Global).expect("within bounds");
+    let r = blaze_flow::check(&p.flow, heap()).expect("within bounds");
     let [f] = r.moves.as_slice() else { panic!("one finding wanted: {:?}", r.moves) };
     assert_eq!(f.kind, MoveFindingKind::UseOfMoved);
     assert_eq!(p.body_stmt(f.at.stmt()), Some(bd::Stmt(1)));
@@ -161,7 +166,7 @@ bb0:
   return
 ",
     ));
-    let r = blaze_flow::check(&p.flow, Global).expect("within bounds");
+    let r = blaze_flow::check(&p.flow, heap()).expect("within bounds");
     let found = r.borrows.iter().any(|f| match *f {
         BorrowFinding::Invalidated { at, loan, .. } => {
             p.body_loan(loan) == Some(bd::Loan(0)) && p.body_stmt(at.stmt()) == Some(bd::Stmt(1))
@@ -214,7 +219,7 @@ known
     assert_eq!(p.flow_block(bd::Block(3)), Some(blaze_flow::Block(2)));
     assert_eq!(p.flow_block(bd::Block(2)), None);
     assert_eq!(p.flow_stmt(bd::Stmt(5)), None);
-    let kinds = p.drop_kinds(Global).expect("within bounds");
+    let kinds = p.drop_kinds(heap()).expect("within bounds");
     assert_eq!(kinds.as_slice(), &[(bd::Stmt(4), DropKind::Static)]);
 }
 
@@ -255,7 +260,7 @@ known
 fn refused(text: &str) -> ProjectError {
     let body = parse(text);
     let v = verify(&body).unwrap_or_else(|e| panic!("verify refused {e:?}"));
-    match project(v, Global) {
+    match project(v, heap()) {
         Ok(p) => panic!("projected:\n{}", flow_text(&p)),
         Err(e) => e,
     }
@@ -344,7 +349,7 @@ bb0:
   s2 return
 ";
     assert_eq!(flow_text(&p), want);
-    let r = blaze_flow::check(&p.flow, Global).expect("within bounds");
+    let r = blaze_flow::check(&p.flow, heap()).expect("within bounds");
     let [f] = r.moves.as_slice() else { panic!("one finding wanted: {:?}", r.moves) };
     assert_eq!(f.kind, MoveFindingKind::UseOfMoved);
     assert_eq!(p.body_stmt(f.at.stmt()), Some(bd::Stmt(1)));
@@ -371,7 +376,7 @@ bb0:
   s2 return
 ";
     assert_eq!(flow_text(&p), want);
-    let r = blaze_flow::check(&p.flow, Global).expect("within bounds");
+    let r = blaze_flow::check(&p.flow, heap()).expect("within bounds");
     assert!(r.moves.is_empty(), "{:?}", r.moves);
 }
 
@@ -408,7 +413,9 @@ mod d119_oracle_parity {
         out
     }
 
-    type PromotedRecord = blaze_build::data::DataRecord<super::Global>;
+    // `Global`: blaze-build's world trait asks for a `DataRecord<Global>` (its `promoted_value`,
+    // crates/blaze-build/src/lib.rs); it goes when that signature names the caller's allocator.
+    type PromotedRecord = blaze_build::data::DataRecord<std::alloc::Global>;
 
     struct OracleWorld<'a> {
         overflow: OverflowChecks,

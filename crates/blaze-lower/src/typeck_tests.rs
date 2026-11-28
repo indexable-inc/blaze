@@ -1,8 +1,9 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! Bodies blaze-lower makes from real text, converted by [`to_typeck`] and checked by
 //! blaze-typeck's `InferCtx` against a world written by hand (`blaze_typeck::fixture`): the
 //! hand-off check of the ladder's rung 7c, whose `main` is the owner's hello world.
 
-use blaze_own::Alloc;
 use blaze_typeck::fixture::{rung_7c, show};
 use blaze_typeck::{InferCtx, ItemKey, Needs, Outcome, PortableTys, check};
 
@@ -13,6 +14,10 @@ use crate::{Cfg, CfgAnswer, Edition, lower_body};
 
 /// `_` as an inferred const in each const-argument position, lowered from text and checked.
 mod infer_const;
+/// A `let`'s closure: the written type and layers handed to `Types::let_closure_regions`.
+mod let_closure;
+/// Structural record literals: the schema `to_typeck` files for each, by base form.
+mod records;
 
 struct NoCfg;
 
@@ -71,7 +76,7 @@ fn try_lower_and_check_with(
     text: &str,
     types: &mut dyn Types,
 ) -> Result<(blaze_typeck::Checked<'static>, std::vec::Vec<blaze_typeck::Range>, ExprId), blaze_typeck::CheckError> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let lowered = match lower_body(text, Edition::E2024, &mut NoCfg, &mut crate::NoModule, alloc) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
@@ -110,7 +115,7 @@ fn typed_lines(fx: &blaze_typeck::fixture::Fx, text: &str, c: &blaze_typeck::Che
 /// `_`), the body's type the fn's output.
 #[test]
 fn rung_7c_main_from_text_checks_clean() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let lowered = match lower_body(MAIN_7C, Edition::E2024, &mut NoCfg, &mut crate::NoModule, alloc) {
         Ok(l) => l,
         Err(need) => panic!("rung 7c main: needs {:?}", need.atoms),
@@ -349,7 +354,7 @@ fn a_suspending_future_owns_its_move_capture_before_the_first_poll() {
 #[test]
 fn boxed_coercion_replays_the_target_against_the_suspension_witness() {
     use blaze_typeck::{DiagCode, List, PNode, check_deferring, decide_stalled};
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let fx = future_witness_world();
     let owner = fx.key_of("example");
     for (body, pending, saved_local) in [
@@ -1644,7 +1649,7 @@ fn literal_patterns_and_references() {
 /// `{{root}}`, which the world resolves (the crate root in 2015, the extern prelude after).
 #[test]
 fn global_path_starts_at_the_root() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let text = "fn f() -> u32 {\n    ::give()\n}";
     let lowered = lower_body(text, Edition::E2024, &mut NoCfg, &mut crate::NoModule, alloc).expect("lowers");
     let view = lowered.view();
@@ -1782,7 +1787,7 @@ fn a_const_argument_with_no_value_is_a_gap_and_the_body_goes_on() {
     // A caller that does not read the gaps still gets the refusal, by name: never a hole.
     {
         let text = "fn main3() -> [u8; 3] {\n    n::<{ 1 + 2 }>()\n}";
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let lowered = lower_body(text, Edition::E2024, &mut NoCfg, &mut crate::NoModule, alloc).unwrap_or_else(|need| panic!("needs {:?}", need.atoms));
         let view = lowered.view();
         let mut tys = PortableTys::new_in(alloc);
@@ -1794,7 +1799,7 @@ fn a_const_argument_with_no_value_is_a_gap_and_the_body_goes_on() {
     }
     let (fx, [_, _, _, main3, _, _]) = const_world();
     let gaps_of = |text: &'static str| {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let lowered = match lower_body(text, Edition::E2024, &mut NoCfg, &mut crate::NoModule, alloc) {
             Ok(l) => l,
             Err(need) => panic!("{text}: needs {:?}", need.atoms),
@@ -1899,7 +1904,7 @@ fn call_arguments_that_are_integer_literals_keep_their_values() {
     f(g(7), (2));
     f(x, 340282366920938463463374607431768211456);
 }";
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let lowered = match lower_body(text, Edition::E2024, &mut NoCfg, &mut crate::NoModule, alloc) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
@@ -2010,7 +2015,6 @@ fn an_impls_type_parameter_takes_one_type() {
 /// '\u{1}'..='\u{10ffff}')`) and ptr/non_null.rs (`*const T is !null`). One set of values is one
 /// node; a form outside these is a refusal naming it.
 mod pattern_types {
-    use blaze_own::Alloc;
     use blaze_typeck::{IntTy, Mutbl, PNode, PTy, PortableTys, UintTy};
 
     use crate::typeck::{Refused, parse_pattern_type, pattern_type};
@@ -2040,7 +2044,7 @@ mod pattern_types {
 
     #[test]
     fn cores_forms_lower_to_canonical_ranges() {
-        let mut tys = PortableTys::new_in(Alloc::global());
+        let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
         let t = &mut tys;
         let u32_ = PNode::Uint(UintTy::U32);
         assert_eq!(lower(t, u32_, "u32 is 0..=999_999_999").expect("lowers").1, [0, 999_999_999]);
@@ -2059,7 +2063,7 @@ mod pattern_types {
 
     #[test]
     fn forms_outside_cores_are_refused_by_name() {
-        let mut tys = PortableTys::new_in(Alloc::global());
+        let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
         let t = &mut tys;
         let what = |r: Result<(PTy, std::vec::Vec<u128>), Refused>| match r {
             Err(Refused::Form { what, .. }) => what,
@@ -2076,7 +2080,7 @@ mod pattern_types {
 
     #[test]
     fn const_set_pattern_type_parses_and_refuses_without_const_slice_eval() {
-        let mut tys = PortableTys::new_in(Alloc::global());
+        let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
         let parsed_ident = parse_pattern_type("SemVer is in VERSIONS", at()).expect("parses `is in VERSIONS`");
         assert_eq!(parsed_ident.base, "SemVer");
         assert!(!parsed_ident.not_null);

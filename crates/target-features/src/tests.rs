@@ -1,8 +1,12 @@
-use std::borrow::ToOwned;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::{format, string::String, vec, vec::Vec};
+use blaze_hash::{FixedState, HashMap, HashSet, MapOpts, SetOpts};
+use blaze_own::{Alloc, BTreeSet, CollectIn, String, Vec, format_in};
 
 use super::*;
+
+/// The tests' root allocator (D102).
+fn a() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
 
 /// Every arch, in the order of the tables, then the one without a table.
 const ARCH_LIST: [TargetArch; ARCHES + 1] = [
@@ -28,18 +32,20 @@ const ARCH_LIST: [TargetArch; ARCHES + 1] = [
 
 /// rustc's `implied_target_features`' map of `arch`'s table: each name, what its (last) line
 /// says it implies.
-fn rustc_map(arch: TargetArch) -> HashMap<&'static str, &'static [&'static str]> {
-    arch.rustc_table().collect()
+fn rustc_map(arch: TargetArch) -> HashMap<&'static str, &'static [&'static str], Alloc<'static>> {
+    let mut map = HashMap::new(MapOpts { hasher: FixedState, alloc: a(), capacity: None });
+    map.extend(arch.rustc_table());
+    map
 }
 
 /// rustc's `implied_target_features` of each feature of `enabled`, added to it.
 fn rustc_expand(
-    map: &HashMap<&'static str, &'static [&'static str]>,
-    enabled: &mut HashSet<&'static str>,
+    map: &HashMap<&'static str, &'static [&'static str], Alloc<'static>>,
+    enabled: &mut HashSet<&'static str, Alloc<'static>>,
 ) {
-    let mut queue = enabled.iter().copied().collect::<Vec<_>>();
+    let mut queue = enabled.iter().copied().collect_in(a());
     while let Some(feature) = queue.pop() {
-        if let Some(implications) = map.get(feature) {
+        if let Some(implications) = map.get(&feature) {
             for &implication in implications.iter() {
                 if enabled.insert(implication) {
                     queue.push(implication);
@@ -88,14 +94,20 @@ fn archs_are_the_tables_in_order() {
 #[test]
 fn names_are_every_table_name_once() {
     assert!(NAMES.windows(2).all(|it| it[0].as_bytes() < it[1].as_bytes()), "sorted, once each");
-    let mut tables = BTreeSet::new();
+    let mut tables = BTreeSet::new_in(a());
     for table in TARGET_FEATURE_IMPLICATIONS_RAW {
         for &(name, _, implied) in table.iter() {
             tables.insert(name);
-            tables.extend(implied.iter().copied());
+            for &it in implied.iter() {
+                tables.insert(it);
+            }
         }
     }
-    assert_eq!(NAMES.iter().copied().collect::<BTreeSet<_>>(), tables);
+    let mut names = BTreeSet::new_in(a());
+    for &name in NAMES {
+        names.insert(name);
+    }
+    assert_eq!(names, tables);
     assert_eq!(NAMES.len(), tables.len());
     assert_eq!(TargetFeature::COUNT, NAMES.len());
     assert!(WORDS * 64 >= COUNT && (WORDS - 1) * 64 < COUNT);
@@ -110,22 +122,17 @@ fn perfect_hash_finds_each_name_and_nothing_else() {
         assert_eq!(feature.name(), name);
         assert_eq!(TargetFeature::named(name), feature);
     }
-    let mut others: Vec<String> = vec![
-        String::new(),
-        " ".to_owned(),
-        "avx 2".to_owned(),
-        "AVX2".to_owned(),
-        "sse4".to_owned(),
-        "v8.10a".to_owned(),
-        "crt-static".to_owned(),
-        "64bit".to_owned(),
-    ];
+    let fixed = ["", " ", "avx 2", "AVX2", "sse4", "v8.10a", "crt-static", "64bit"];
+    let mut others: Vec<String<Alloc<'static>>, Alloc<'static>> = Vec::new_in(a());
+    others.extend(fixed.iter().map(|it| String::from_str_in(it, a())));
     for name in NAMES {
-        others.push(format!("{name}x"));
-        others.push(format!("+{name}"));
-        others.push(format!(" {name}"));
-        others.push(name[..name.len() - 1].to_owned());
-        others.push(name.to_uppercase());
+        others.push(format_in!(a(), "{name}x"));
+        others.push(format_in!(a(), "+{name}"));
+        others.push(format_in!(a(), " {name}"));
+        others.push(String::from_str_in(&name[..name.len() - 1], a()));
+        let mut upper = String::from_str_in(name, a());
+        upper.as_mut_str().make_ascii_uppercase();
+        others.push(upper);
     }
     for other in &others {
         let linear = NAMES.iter().position(|it| *it == other.as_str());
@@ -138,11 +145,19 @@ fn implications_are_rustcs_of_each_arch() {
     for arch in ARCH_LIST {
         let map = rustc_map(arch);
         for &name in NAMES {
-            let mut old = HashSet::from([name]);
+            let mut old = HashSet::new(SetOpts { hasher: FixedState, alloc: a(), capacity: None });
+            old.insert(name);
             rustc_expand(&map, &mut old);
-            let old: BTreeSet<&str> = old.into_iter().collect();
+            let mut old_sorted = BTreeSet::new_in(a());
+            for it in old {
+                old_sorted.insert(it);
+            }
+            let old = old_sorted;
             let feature = TargetFeature::named(name);
-            let new: BTreeSet<&str> = feature.implied_in(arch).names().collect();
+            let mut new = BTreeSet::new_in(a());
+            for it in feature.implied_in(arch).names() {
+                new.insert(it);
+            }
             assert_eq!(new, old, "{name} on {arch:?}");
             assert!(feature.implied_in(arch).contains(feature));
         }
@@ -196,7 +211,7 @@ fn sets_iterate_in_name_order() {
     let set =
         TargetFeatureSet::of(&[TargetFeature::FMA, TargetFeature::AVX512F, TargetFeature::F16C]);
     assert!(set.names().eq(["avx512f", "f16c", "fma"]));
-    assert_eq!(format!("{set:?}"), r#"{"avx512f", "f16c", "fma"}"#);
+    assert_eq!(format_in!(a(), "{set:?}").as_str(), r#"{"avx512f", "f16c", "fma"}"#);
     let last = TargetFeature::named(NAMES[COUNT - 1]);
     let all: TargetFeatureSet = TargetFeature::all().collect();
     assert!(all.iter().map(TargetFeature::index).eq(0..COUNT));

@@ -68,6 +68,52 @@ impl Show for str {
     }
 }
 
+/// An OS string's text, lossy: each run of bytes that is not UTF-8 is one U+FFFD, as std's
+/// `to_string_lossy` (one validation pass, no allocation). For the exact bytes, write them, or
+/// ask `to_str` and handle the refusal.
+impl Show for blaze_own::OsStr {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        for chunk in self.utf8_chunks() {
+            out.put_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                out.put_str("\u{FFFD}");
+            }
+        }
+    }
+}
+
+/// A host path's text, lossy as [`blaze_own::OsStr`]'s.
+impl Show for blaze_own::HostPath {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.as_os_str().show(out);
+    }
+}
+
+/// A rooted path's text, lossy as [`blaze_own::OsStr`]'s.
+impl Show for blaze_own::RootedPath {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.as_os_str().show(out);
+    }
+}
+
+/// `path ... is not rooted`, the path lossy.
+impl Show for blaze_own::NotRooted<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.put_str("path \"");
+        self.path.show(out);
+        out.put_str("\" does not start at the root (`/`)");
+    }
+}
+
+/// `not UTF-8 after byte N`.
+impl Show for blaze_own::NotUtf8 {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("not UTF-8 after byte ").int(self.valid_up_to);
+    }
+}
+
 impl<T: Show + ?Sized> Show for &T {
     #[inline]
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
@@ -220,6 +266,40 @@ impl<I: Integer> Show for Hex<I> {
     #[inline]
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.hex(self.0);
+    }
+}
+
+/// An integer in uppercase hex, no prefix, as [`Writes::hex_upper`]: `{:8X}` is
+/// `.right(&HexUpper(x), 8)`.
+#[derive(Clone, Copy, Debug)]
+pub struct HexUpper<I: Integer>(pub I);
+
+impl<I: Integer> Show for HexUpper<I> {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.hex_upper(self.0);
+    }
+}
+
+/// An integer in binary, no prefix, as [`Writes::bin`]: `{:8b}` is `.right(&Bin(x), 8)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Bin<I: Integer>(pub I);
+
+impl<I: Integer> Show for Bin<I> {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.bin(self.0);
+    }
+}
+
+/// An integer in octal, no prefix, as [`Writes::oct`]: `{:8o}` is `.right(&Oct(x), 8)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Oct<I: Integer>(pub I);
+
+impl<I: Integer> Show for Oct<I> {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.oct(self.0);
     }
 }
 

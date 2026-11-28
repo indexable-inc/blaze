@@ -9,7 +9,7 @@
 //! that needs to live somewhere. Rather than putting it to lexer or parser, we
 //! use a separate shortcuts module for that.
 
-use std::mem;
+use core::mem;
 
 use crate::{
     Edition, LexedStr, OutlineStep, Step,

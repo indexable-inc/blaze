@@ -130,16 +130,16 @@ fn records_are_read_from_the_store_or_made_once_and_a_missing_one_is_refused() {
     // body asked again or read from the store uses it no more.
     let scratch: &'static RefCell<Frame> = Box::leak(Box::new(RefCell::new(Frame::with_reserve(1 << 28, Tag::Expand).expect("a scratch frame"))));
     let uses: &'static Cell<usize> = Box::leak(Box::new(Cell::new(0usize)));
-    let hook = move |work: &mut dyn FnMut(blaze_own::Alloc<'_>)| {
+    let hook = move |work: &mut dyn FnMut(blaze_own::Arena<'_>)| {
         let mut frame = scratch.try_borrow_mut().unwrap_or_else(|_| panic!("the scratch was asked inside its own use"));
         uses.set(uses.get() + 1);
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         Scratch::Reset
     };
-    let hook: &'static dyn Fn(&mut dyn FnMut(blaze_own::Alloc<'_>)) -> Scratch = Box::leak(Box::new(hook));
+    let hook: &'static dyn Fn(&mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch = Box::leak(Box::new(hook));
     let driven = Supplied::new(names, crates, texts, prepares, store, hook, bump);
     let one = driven.of(a.src.key).map(|v| modules_of(v));
     assert_eq!(uses.get(), 0, "stored `one` is read, never solved in scratch");

@@ -30,7 +30,9 @@ const DOC: &str = r#"ambient: what each crate takes from `std` and `alloc`, and 
     command   check   each count of every crate equals its row's in the list: one over its row
                       is refused (its new sites named given `base`), one under it must be
                       lowered with `write`; a crate with no row is held to 0 in every column;
-                      with `base`, no count of a row is above the base's (CI)
+                      with `base`, no count of a row is above the base's, but for the sites of
+                      files moved in whole from other crates as they stood at the base, less
+                      those moved out, and no moved file holds more than it did (CI)
               write   write the list from the tree as it is
               findings  print every site as a `blaze_script::finding` document (for `advise`)
               tests-check, tests-write, tests-report  the tests' count (D72), at the end
@@ -121,7 +123,7 @@ use blaze_script::{
     git,
     input::{self, Fields, Input, InputError},
     ratchet::{
-        BaseError, Hit, Members, Tests, added_lines, comment_end, crate_of, ident_len, is_ident, item_end, module_files, quote_end,
+        self, BaseError, Hit, Members, Moves, Since, Tests, added_lines, comment_end, crate_of, ident_len, is_ident, item_end, module_files, quote_end,
         string_end, test_path, word_end,
     },
     read_text, universal_newlines,
@@ -195,9 +197,9 @@ const HEADER: &str = "# What each crate takes from Rust's `std` and `alloc`, out
                       # directory under crates/): lines naming `std` as a path's first segment; 1 when the crate's\n\
                       # root is not `#![no_std]`; lines naming `alloc` so; lines naming a `std` or `alloc`\n\
                       # collection or owning pointer (`Vec`, `Box`, `String`, `Rc`, `Arc`, `BTreeMap`, `BTreeSet`,\n\
-                      # `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) not imported from blaze's own crates. Only\n\
-                      # shrinks; a crate with no row is held to 0 in every column (docs/v2/plan/design/bottom.md).\n\
-                      # Written by scripts/src/bin/ambient.rs (`{\"command\": \"write\"}`), checked in CI.\n\
+                      # `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) not imported from blaze's own crates. Only shrinks;\n\
+                      # a crate with no row is held to 0 in every column, except by a file moved in whole from another crate,\n\
+                      # counted as it stood at the base (docs/v2/plan/design/bottom.md). Written by scripts/src/bin/ambient.rs (`{\"command\": \"write\"}`), checked in CI.\n\
                       # crate\tstd\tis_std\talloc\tvec_box\n";
 
 struct Args {
@@ -392,9 +394,9 @@ impl fmt::Display for TreeError {
     }
 }
 
-impl std::error::Error for ListError {}
-impl std::error::Error for AtBaseError {}
-impl std::error::Error for TreeError {}
+impl core::error::Error for ListError {}
+impl core::error::Error for AtBaseError {}
+impl core::error::Error for TreeError {}
 
 /// The byte of `line` after the attribute it starts with when that attribute is
 /// `#[cfg(any(test, feature = "testing"))]` (either order, any spacing): a module only tests
@@ -715,6 +717,62 @@ fn path_head(text: &str, at: usize) -> Option<&str> {
     }
 }
 
+/// Whether the word at byte `at` of `text` (`std` or `alloc`, `after` the text past it trimmed)
+/// names Rust's crate of that name, the one rule of the `std` and `alloc` columns: it is a
+/// path's first segment ([`path_head`]: so `::std::..` in code, but not `use ::std::..`, a miss
+/// it reads as a path under `use`) and leads one (`alloc::vec::Vec`),
+/// or follows `use` or `extern crate`; inside a `use` tree (`use_from` the byte after its
+/// `use`), it must also be a root of the whole tree ([`use_root`]), so `alloc` in
+/// `use core::{alloc::Layout, fmt};` is `core::alloc` and no use of the crate.
+fn names_crate(text: &str, at: usize, after: &str, use_from: Option<usize>) -> bool {
+    let before = trailing_word(&text[..at]);
+    let leads = after.starts_with("::") || before == "use" || before == "crate";
+    // `use<..>` (in `impl Trait + use<'a>`) captures, and starts no tree.
+    let tree = use_from.filter(|from| !text[*from..].trim_start().starts_with('<'));
+    leads && path_head(text, at).is_none() && tree.is_none_or(|from| use_root(text, from, at))
+}
+
+/// Whether no segment of the `use` tree from byte `from` of `text` leads to byte `at`: the word
+/// there is a root of the tree (`use alloc::..`, `use ::alloc::..`, `use {alloc::.., core::..}`),
+/// not a segment under one (`use core::alloc::..`, `use core::{alloc::{..}}`). Comments in the
+/// tree are skipped.
+fn use_root(text: &str, from: usize, at: usize) -> bool {
+    let bytes = &text.as_bytes()[..at];
+    // `led`: some segment leads to the brace level the scan is in; `stack` holds the levels
+    // outside it; `path`: a segment came before in the level's current item.
+    let (mut led, mut path) = (false, false);
+    let mut stack: Vec<bool> = Vec::new();
+    let mut i = from;
+    // Bounded: every turn moves `i` forward, to `at` at most.
+    while i < bytes.len() {
+        let next = bytes.get(i + 1).copied();
+        i = match bytes[i] {
+            b'/' if next == Some(b'/') => text[i..at].find('\n').map_or(at, |n| i + n),
+            b'/' if next == Some(b'*') => comment_end(bytes, i),
+            b'{' => {
+                stack.push(led);
+                led = led || path;
+                path = false;
+                i + 1
+            }
+            b'}' => {
+                led = stack.pop().unwrap_or(false);
+                i + 1
+            }
+            b',' => {
+                path = false;
+                i + 1
+            }
+            b if is_ident(b) => {
+                path = true;
+                i + ident_len(&bytes[i..])
+            }
+            _ => i + 1,
+        };
+    }
+    !led && !path
+}
+
 /// The sites of `text`, test code included ([`scan_file`] takes it out): each line (from 1) in
 /// each column it holds, by line and then column. Comments, strings and characters are skipped
 /// as [`item_end`] skips them.
@@ -766,14 +824,11 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
                 if let Some(effect) = in_tests::effect_of(text, at, end) {
                     effects.insert((line, effect));
                 }
-                let was_defining = std::mem::replace(&mut defining, DEFINING.contains(&word));
+                let was_defining = core::mem::replace(&mut defining, DEFINING.contains(&word));
                 match word {
                     "use" if use_from.is_none() => use_from = Some(end),
-                    "std" | "alloc" if path_head(text, at).is_none() => {
-                        let before = trailing_word(&text[..at]);
-                        if after.starts_with("::") || before == "use" || before == "crate" {
-                            sites.insert((line, if word == "std" { Kind::Std } else { Kind::Alloc }));
-                        }
+                    "std" | "alloc" if names_crate(text, at, after, use_from) => {
+                        sites.insert((line, if word == "std" { Kind::Std } else { Kind::Alloc }));
                     }
                     _ if COLLECTIONS.contains(&word) && use_from.is_none() && !was_defining => {
                         let shaped = word == TEXT || after.starts_with('<') || after.starts_with("::");
@@ -1104,7 +1159,7 @@ fn row_notes(text: &str, header: &str) -> BTreeMap<String, Vec<String>> {
             pending.push(line.to_owned());
         } else if let Some(krate) = line.split('\t').next().filter(|it| !it.is_empty()) {
             if !pending.is_empty() {
-                notes.insert(krate.to_owned(), std::mem::take(&mut pending));
+                notes.insert(krate.to_owned(), core::mem::take(&mut pending));
             }
         }
     }
@@ -1140,9 +1195,9 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
     Ok(rows)
 }
 
-/// What `base` says: its rows (none when it has no list, before the ratchet began), and the lines
-/// added since it under crates/.
-type AtBase = (Option<BTreeMap<String, Row>>, BTreeMap<String, BTreeSet<usize>>);
+/// What `base` says: its rows (none when it has no list, before the ratchet began), and the tree
+/// against it under crates/ (`ratchet::Since`).
+type AtBase = (Option<BTreeMap<String, Row>>, Since);
 
 fn at_base(root: &Path, base: &str) -> Result<AtBase, AtBaseError> {
     let root_arg = root.to_string_lossy();
@@ -1159,18 +1214,18 @@ fn at_base(root: &Path, base: &str) -> Result<AtBase, AtBaseError> {
         let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
         Some(parse_rows(&text).map_err(|error| AtBaseError::List { base: base.to_owned(), error })?)
     };
-    let diff = git(root, &["-C", dir, "diff", "--no-color", "--no-ext-diff", "--no-renames", "--unified=0", base, "--", "crates"])
-        .map_err(failed("diff the tree"))?;
-    Ok((rows, added_lines(&diff).map_err(AtBaseError::Base)?))
+    Ok((rows, ratchet::since(root, base).map_err(AtBaseError::Base)?))
 }
 
 /// What is wrong: `counts` the tree's sites by crate, `rows` the list's, `base_rows` the base's
-/// list (when it had one), `added` the lines added since the base (when one was given).
+/// list (when it had one), `added` the lines added since the base (when one was given), `moves`
+/// the files moved whole between crates since it (`ratchet::Moves`).
 fn problems(
     counts: &BTreeMap<String, Vec<Site>>,
     rows: &BTreeMap<String, Row>,
     base_rows: Option<&BTreeMap<String, Row>>,
     added: Option<&BTreeMap<String, BTreeSet<usize>>>,
+    moves: &Moves<4>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let crates: BTreeSet<&String> = counts.keys().chain(rows.keys()).collect();
@@ -1225,18 +1280,16 @@ fn problems(
         }
     }
     if let Some(base) = base_rows {
-        for (krate, n) in rows {
+        let crates: BTreeSet<String> = rows.keys().cloned().chain(moves.crates()).collect();
+        for krate in &crates {
+            let n = rows.get(krate).copied().unwrap_or([0; 4]);
             let was = base.get(krate).copied().unwrap_or([0; 4]);
             for kind in KINDS {
                 let (now, then) = (n[kind.column()], was[kind.column()]);
-                if now > then {
-                    out.push(format!(
-                        "{LIST}: the row `{krate}`'s `{}` is {now} and was {then} at the base: the list only shrinks ({RULE})",
-                        kind.name()
-                    ));
-                }
+                out.extend(moves.rise(LIST, krate, kind.column(), Some(kind.name()), now, then, RULE));
             }
         }
+        out.extend(moves.grown(LIST, &KINDS.map(Kind::name), RULE));
     }
     out
 }
@@ -1321,17 +1374,24 @@ fn main_with(it: &Args) {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let (base_rows, added) = match &it.base {
+    let (base_rows, since, moves) = match &it.base {
         Some(base) => {
-            let (rows, added) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-            if rows.is_none() {
-                println!("{SCRIPT}: {base} has no {LIST}: the list begins with this change, so no row is compared with the base");
-            }
-            (rows, Some(added))
+            let (rows, since) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let moves = match rows {
+                Some(_) => ratchet::moves_since(&root, base, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
+                    ratchet::by_file(&count(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))), |it| it.column())
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                None => {
+                    println!("{SCRIPT}: {base} has no {LIST}: the list begins with this change, so no row is compared with the base");
+                    Moves::none()
+                }
+            };
+            (rows, Some(since), moves)
         }
-        None => (None, None),
+        None => (None, None, Moves::none()),
     };
-    let mut wrong = problems(&counts, &rows, base_rows.as_ref(), added.as_ref());
+    let mut wrong = problems(&counts, &rows, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
     if wrong.is_empty() && listed != render_rows(&written_rows(&counts, &rows).rows, &row_notes(&listed, HEADER)) {
         wrong.push(format!(
             "{LIST} is not as command `write` writes it (its header, then a sorted `<crate><TAB><std><TAB><is_std><TAB><alloc><TAB><vec_box>` row per crate with a site): run it"
@@ -1526,6 +1586,18 @@ fn selftest() {
     expect(glob.is_empty(), &format!("a glob of blaze-own: {glob:?}"));
     let glob = code_sites(&GLOB_FIXTURE.replace("blaze_own", "std::collections"));
     expect(glob == [(1, Kind::Std), (2, Kind::VecBox)], &format!("a glob of std: {glob:?}"));
+    // The head of the whole `use` tree decides: `alloc` (or `std`) nested under `core::` is a
+    // module of `core`, no use of the crate; a root of the tree is, braced or not.
+    let nested = code_sites("use core::{\n    alloc::{Allocator, Layout},\n    fmt,\n};\nuse core::{std::x};\n");
+    expect(nested.is_empty(), &format!("`alloc` and `std` nested under `core::` count 0: {nested:?}"));
+    let rooted = code_sites("use alloc::vec::Vec;\n");
+    expect(rooted == [(1, Kind::Alloc)], &format!("`use alloc::vec::Vec;` counts 1: {rooted:?}"));
+    let both = code_sites("use core::{alloc::Layout}; extern crate alloc;\n");
+    expect(both == [(1, Kind::Alloc)], &format!("`use core::{{alloc::Layout}}; extern crate alloc;` counts 1: {both:?}"));
+    let captures = code_sites("fn f<'a>(x: &'a u8) -> impl Sized + use<'a> { alloc::vec::Vec::<u8>::new() }\n");
+    expect(captures.contains(&(1, Kind::Alloc)), &format!("`use<..>` starts no tree: {captures:?}"));
+    let braced = code_sites("use {alloc::boxed, core::fmt};\nuse self::alloc::x;\n");
+    expect(braced == [(1, Kind::Alloc)], &format!("a root of a braced tree counts, a module under `self` not: {braced:?}"));
     let defines = code_sites(DEFINES_FIXTURE);
     expect(defines == [(3, Kind::VecBox)], &format!("a file that defines `Vec`: {defines:?}"));
 
@@ -1610,13 +1682,13 @@ fn selftest() {
         rows == BTreeMap::from([("a".to_owned(), [3, 1, 2, 7]), ("b/c".to_owned(), [0, 0, 1, 0])]),
         &format!("the rows read back: {rows:?}"),
     );
-    expect(problems(&counts, &rows, Some(&rows), None).is_empty(), "the tree as recorded is right");
+    expect(problems(&counts, &rows, Some(&rows), None, &Moves::none()).is_empty(), "the tree as recorded is right");
     // Planted: one collection added, named by its crate, column and place given the base's
     // diff, with what to write instead and the rule.
     let mut fewer = rows.clone();
     fewer.insert("a".to_owned(), [3, 1, 2, 6]);
     let added = BTreeMap::from([(lib.to_owned(), BTreeSet::from([4]))]);
-    let said = problems(&counts, &fewer, None, Some(&added));
+    let said = problems(&counts, &fewer, None, Some(&added), &Moves::none());
     expect(
         said.len() == 1
             && said[0].contains("`a` has 7 lines naming a collection of `std` or `alloc`")
@@ -1629,7 +1701,7 @@ fn selftest() {
     // Planted: the root's `#![no_std]` taken away, named by the root.
     let mut no_std = rows.clone();
     no_std.insert("a".to_owned(), [3, 0, 2, 7]);
-    let said = problems(&counts, &no_std, None, None);
+    let said = problems(&counts, &no_std, None, None, &Moves::none());
     expect(
         said.len() == 1 && said[0].contains("`is_std` 0") && said[0].contains("its root crates/a/src/lib.rs has no `#![no_std]`"),
         &format!("a root on `std` is caught: {said:?}"),
@@ -1637,18 +1709,41 @@ fn selftest() {
     // Planted: one site removed. Its column must come down; a crate with none left goes.
     let mut more = rows.clone();
     more.insert("b/c".to_owned(), [0, 0, 2, 0]);
-    let said = problems(&counts, &more, None, None);
+    let said = problems(&counts, &more, None, None, &Moves::none());
     expect(said.len() == 1 && said[0].contains("`b/c`") && said[0].contains("lower its `alloc` to 1"), &format!("one site removed: {said:?}"));
     let mut gone = rows.clone();
     gone.insert("old".to_owned(), [1, 0, 0, 0]);
-    let said = problems(&counts, &gone, None, None);
+    let said = problems(&counts, &gone, None, None, &Moves::none());
     expect(said.len() == 1 && said[0].contains("`old`") && said[0].contains("remove the row"), &format!("a crate gone: {said:?}"));
     // Planted: a crate with no row is held to 0; a row raised above the base's is caught even
     // where the tree matches it.
-    let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [3, 1, 2, 7])]), None, None);
+    let said = problems(&counts, &BTreeMap::from([("a".to_owned(), [3, 1, 2, 7])]), None, None, &Moves::none());
     expect(said.len() == 1 && said[0].contains("`b/c` has 1") && said[0].contains("held"), &format!("a new crate starts at 0: {said:?}"));
-    let said = problems(&counts, &rows, Some(&fewer), None);
+    let said = problems(&counts, &rows, Some(&fewer), None, &Moves::none());
     expect(said.len() == 1 && said[0].contains("the row `a`'s `vec_box` is 7 and was 6 at the base"), &format!("a row raised: {said:?}"));
+    // Files moved whole between crates: `x` had 5 `std` lines at the base, 3 of them in m.rs,
+    // which moves to `y`; a new file `n.rs` in the new crate `z` holds 2.
+    let hits = |path: &str, n: usize| -> Vec<Site> { (1..=n).map(|line| Site { path: path.to_owned(), line, what: Kind::Std }).collect() };
+    let (from, to) = ("crates/x/src/m.rs", "crates/y/src/m.rs");
+    let base = BTreeMap::from([("x".to_owned(), [5, 0, 0, 0])]);
+    let then = BTreeMap::from([(from.to_owned(), [3, 0, 0, 0])]);
+    let moved = || vec![ratchet::Moved { from: from.to_owned(), from_crate: "x".to_owned(), to: to.to_owned(), to_crate: "y".to_owned() }];
+    let check = |tree: BTreeMap<String, Vec<Site>>| {
+        let rows: BTreeMap<String, Row> = tree.iter().map(|(krate, sites)| (krate.clone(), tally(sites))).collect();
+        let moves = Moves::of(moved(), &then, &ratchet::by_file(&tree, |it| it.column()));
+        problems(&tree, &rows, Some(&base), None, &moves)
+    };
+    let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 2)), ("y".to_owned(), hits(to, 3))]));
+    expect(said.is_empty(), &format!("a file moved between crates unchanged passes: {said:?}"));
+    let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 2)), ("y".to_owned(), hits(to, 4))]));
+    expect(
+        said.iter().any(|it| it.contains("crates/y/src/m.rs, moved whole from `x` (crates/x/src/m.rs)") && it.contains("has 4 `std`") && it.contains("1 over")),
+        &format!("a file moved and grown is refused by name: {said:?}"),
+    );
+    let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 3)), ("y".to_owned(), hits(to, 3))]));
+    expect(said.iter().any(|it| it.contains("the row `x`'s `std` is 3 and was 5 at the base")), &format!("the source is debited: {said:?}"));
+    let said = check(BTreeMap::from([("x".to_owned(), hits("crates/x/src/lib.rs", 2)), ("y".to_owned(), hits(to, 3)), ("z".to_owned(), hits("crates/z/src/n.rs", 2))]));
+    expect(said.iter().any(|it| it.contains("the row `z`'s `std` is 2 and was 0 at the base")), &format!("a new file in a new crate is refused: {said:?}"));
 
     // A package with no root this script finds is refused, naming its manifest.
     put("crates/e/Cargo.toml", "[package]\nname = \"e\"\n");

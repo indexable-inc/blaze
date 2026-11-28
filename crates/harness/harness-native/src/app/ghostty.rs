@@ -14,7 +14,7 @@ const TOKENS: [&str; 1] = ["tone_term_ground"];
 
 /// What the app takes from the config.
 pub(super) struct Look {
-    pub live: harness_ghostty_config::Live,
+    pub live: harness_ghostty_config::Live<'static>,
     /// The terminal's theme in the light (0) and dark (1) appearance.
     pub themes: [term::Theme; 2],
     pub size: f32,
@@ -27,17 +27,33 @@ pub(super) struct Look {
 }
 
 impl Look {
-    /// Read the config, and wake the app whenever it changes after.
-    pub fn new(wake: Wake) -> Self {
-        harness_ghostty_config::watch(harness_ghostty_config::Sources::standard(), move || wake());
-        Self {
-            live: harness_ghostty_config::Live::new(),
+    /// Read the config into `alloc`, and wake the app whenever it changes after (the watch thread's copy lives in
+    /// `shared`). A watch that stops says why in the log; the app keeps the config it has.
+    ///
+    /// # Errors
+    /// The config could not be read (the environment, a file, the allocator), or the watch thread did not start.
+    pub fn new(
+        wake: Wake,
+        alloc: blaze_own::Alloc<'static>,
+        shared: blaze_own::SharedAlloc<'static>,
+    ) -> Result<Self, String> {
+        harness_ghostty_config::watch(shared, move |ev| match ev {
+            harness_ghostty_config::Watched::Changed => wake(),
+            harness_ghostty_config::Watched::Stopped(e) => {
+                eprintln!("harness-native: the ghostty config watch stopped: {}", blaze_text::Shown(&e));
+            }
+        })
+        .map_err(|e| format!("harness-native: {}", blaze_text::Shown(&e)))?;
+        let live = harness_ghostty_config::Live::new(alloc)
+            .map_err(|e| format!("harness-native: the ghostty config: {}", blaze_text::Shown(&e)))?;
+        Ok(Self {
+            live,
             themes: [term::Theme::builtin(), term::Theme::builtin()],
             size: TERM_SIZE,
             pad: DEFAULT_PAD,
             scene: None,
             selection: None,
-        }
+        })
     }
 }
 
@@ -51,15 +67,16 @@ fn derived(t: &term::Theme) -> [term::Rgba; 1] {
 }
 
 /// Token `token`'s value (`export mut`), None when the scene has no such token or it is not a Fill.
-fn token(w: WorldRef<'_>, token: &str) -> Option<Fill> {
-    fill_of(&serde_json::from_str(&w.var_json(token)?).ok()?)
+fn token(w: WorldRef<'_>, token: &str, alloc: blaze_own::Alloc<'_>) -> Option<Fill> {
+    let text = w.var_json_in(token, alloc)?;
+    fill_of(&blaze_json::read_in(text.as_str().as_bytes(), super::world::FLECS_JSON, alloc).ok()?)
 }
 
 /// `v` as a Fill, when it is one as flecs writes it (`{dark: {r, g, b, a}, light: {...}}`).
-pub(super) fn fill_of(v: &serde_json::Value) -> Option<Fill> {
+pub(super) fn fill_of<A: core::alloc::Allocator>(v: &blaze_data::Value<A>) -> Option<Fill> {
     let c = |k: &str| {
-        let c = &v[k];
-        let n = |m: &str| c[m].as_f64().map(|x| x as f32);
+        let c = v.get(k)?;
+        let n = |m: &str| c.get(m).and_then(blaze_data::Value::as_f64).map(|x| x as f32);
         Some(Rgba { r: n("r")?, g: n("g")?, b: n("b")?, a: n("a")? })
     };
     Some(Fill { dark: c("dark")?, light: c("light")? })
@@ -126,7 +143,9 @@ pub(super) fn retint(w: WorldRef<'_>, token: &str, f: Fill) -> bool {
 impl App {
     /// The config changed (or the app started): take its colours, font and padding.
     pub(super) fn apply_ghostty(&mut self) {
-        let cfg = self.look.live.config().clone();
+        // Borrowed (the config lives in the app's heap and is not Clone): everything taken from it is read here, before
+        // the tints, which need all of `self`.
+        let cfg = self.look.live.config();
         let blink = cfg.cursor_blink.unwrap_or(false);
         self.look.themes = [
             term::Theme::from_ghostty(&cfg.theme(false), blink),
@@ -140,12 +159,17 @@ impl App {
             py.map_or(DEFAULT_PAD[2], |p| p.0),
             py.map_or(DEFAULT_PAD[3], |p| p.1),
         ];
-        let families = crate::text::TermFamilies {
-            regular: cfg.font_family.clone(),
-            bold: cfg.font_family_bold.clone(),
-            italic: cfg.font_family_italic.clone(),
-            bold_italic: cfg.font_family_bold_italic.clone(),
+        let names = |f: &harness_ghostty_config::config::Families<'static>| {
+            f.iter().map(|s| s.as_str().to_owned()).collect::<Vec<String>>()
         };
+        let families = crate::text::TermFamilies {
+            regular: names(&cfg.font_family),
+            bold: names(&cfg.font_family_bold),
+            italic: names(&cfg.font_family_italic),
+            bold_italic: names(&cfg.font_family_bold_italic),
+        };
+        let (found, first_family) = (cfg.found, families.regular.first().cloned());
+        let themed = [cfg.light.background.is_some(), cfg.dark.background.is_some()];
         let refont = self.paint.get_mut().fonts.set_term_families(families) || size != self.look.size;
         self.look.size = size;
         if pad != self.look.pad {
@@ -153,17 +177,16 @@ impl App {
             self.chrome_laid = None;
         }
         if refont {
-            self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, self.grid.scale);
+            self.grid = Grid::new(&mut self.paint.get_mut().fonts, self.look.size, self.grid.scale, self.alloc);
         }
-        let themed = [cfg.light.background.is_some(), cfg.dark.background.is_some()];
         self.tint_tokens(themed);
         self.tint_selection();
         eprintln!(
             "harness-native: ghostty config {} (themed light {} dark {}; font {:?} {size}, cell {}x{} px @{}x, padding {pad:?}, blink {blink})",
-            if cfg.found { "read" } else { "not found" },
+            if found { "read" } else { "not found" },
             themed[0],
             themed[1],
-            cfg.font_family.first(),
+            first_family,
             self.grid.cwp(),
             self.grid.chp(),
             self.grid.scale,
@@ -174,11 +197,11 @@ impl App {
     /// The terminal's ground from each appearance's theme where it sets a background (`themed`: light, dark), else the
     /// scene's. Code in a chat keeps the app's theme (`code_ink`), as the chat does: only the terminal follows Ghostty.
     fn tint_tokens(&mut self, themed: [bool; 2]) {
-        let w = self.world.world_ref();
+        let (w, alloc) = (self.world.world_ref(), self.alloc);
         let scene = self
             .look
             .scene
-            .get_or_insert_with(|| TOKENS.map(|t| token(w, t).unwrap_or_default()).to_vec());
+            .get_or_insert_with(|| TOKENS.map(|t| token(w, t, alloc).unwrap_or_default()).to_vec());
         let [l, d] = &self.look.themes;
         let (dl, dd) = (derived(l), derived(d));
         for (i, name) in TOKENS.iter().enumerate() {
@@ -187,7 +210,7 @@ impl App {
                 light: if themed[0] { rgba(dl[i]) } else { s.light },
                 dark: if themed[1] { rgba(dd[i]) } else { s.dark },
             };
-            if token(w, name) != Some(f) && !retint(w, name, f) {
+            if token(w, name, alloc) != Some(f) && !retint(w, name, f) {
                 eprintln!("harness-native: no scene token {name} to tint");
             }
         }
@@ -208,8 +231,12 @@ impl App {
 
     /// Re-read the Ghostty config when one of its files changed (the frame calls this).
     pub(super) fn reload_ghostty_if_changed(&mut self) {
-        if self.look.live.poll() {
-            self.apply_ghostty();
+        // The app's frame clock is the cadence's clock.
+        let now_ns = self.now_ns();
+        match self.look.live.poll(now_ns) {
+            Ok(true) => self.apply_ghostty(),
+            Ok(false) => {}
+            Err(e) => eprintln!("harness-native: re-reading the ghostty config: {}", blaze_text::Shown(&e)),
         }
     }
 }

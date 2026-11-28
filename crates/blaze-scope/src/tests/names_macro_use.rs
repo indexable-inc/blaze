@@ -103,7 +103,7 @@ fn solved(texts: &'static Texts) -> (Names<'static>, RecordNames<'static, Loaded
         assert!(c.notes.is_empty(), "crate k{i}: notes {:?}", c.notes);
     }
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
-    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
+    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(blaze_own::Arena::of(bump), n).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
     let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
     let read = RecordNames::new(&keys, Loaded(records), g);
     let roots = [fresh.root(0), fresh.root(1), fresh.root(2)];
@@ -343,7 +343,7 @@ pub mod parent_bad {
     }
 
     let fresh = Names::of_crates(&inputs, Sysroot::default(), &all, g).unwrap_or_else(|e| panic!("names: {e:?}"));
-    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(n, g).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
+    let records: Vec<&'static [u8]> = all.iter().map(|n| aligned(&encode(blaze_own::Arena::of(bump), n).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)).collect();
     let keys: Vec<CrateItemKey> = all.iter().map(|n| n.key).collect();
     let read = RecordNames::new(&keys, Loaded(records), g);
     let user_root = fresh.root(3);

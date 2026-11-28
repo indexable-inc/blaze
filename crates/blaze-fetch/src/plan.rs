@@ -205,7 +205,7 @@ fn version_text(version: &str) -> bool {
 
 /// An `https://` URL made only of unreserved characters, `/` and `:`, with no `..`, no
 /// credentials (`@`), no query and no fragment: one that names a repository and nothing else.
-fn repo_url(url: &str) -> bool {
+pub(crate) fn repo_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     (1..=512).contains(&rest.len())
         && !rest.starts_with('/')

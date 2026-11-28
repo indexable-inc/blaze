@@ -4,7 +4,7 @@
 //! Follows `compiler/rustc_ast/src/attr/mod.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0):
 //! what an attribute's name, value and meta items are, read from its tokens as rustc reads them.
 
-use std::fmt::Debug;
+use core::fmt::Debug;
 
 use crate::ast::token::{self, Delimiter, DocFragmentKind, InvisibleOrigin, Token};
 use crate::ast::tokenstream::{TokenStream, TokenStreamIter, TokenTree};

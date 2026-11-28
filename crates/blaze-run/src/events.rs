@@ -15,7 +15,7 @@
 use core::fmt;
 use core::mem::offset_of;
 
-use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts, open, record};
+use blaze_format::{FormatError, Own, Record, Slice, Writer, WriterOpts, open, record};
 use blaze_own::{AVec, Alloc};
 
 use crate::registry::RunEvent;
@@ -89,7 +89,7 @@ fn row(event: &RunEvent) -> (u8, u64, u64, [u8; 32]) {
 
 /// Pushes one column, each value through `pick`: where it starts and how long it is.
 fn column<T: Record>(
-    writer: &mut Writer<Alloc<'_>>,
+    writer: &mut Writer<Own<Alloc<'_>>>,
     events: &[RunEvent],
     pick: impl Fn(&RunEvent) -> Option<T>,
 ) -> (u64, usize) {
@@ -102,11 +102,9 @@ fn column<T: Record>(
     (start, len)
 }
 
-/// `events` as one batch buffer in `alloc`. Equal events in equal order are equal bytes. The
-/// buffer is `std`'s vector because blaze-format's `Writer` still hands one back: blaze-own lacks
-/// nothing here, blaze-format has yet to move onto it.
-pub fn write<'a>(events: &[RunEvent], alloc: Alloc<'a>) -> std::vec::Vec<u8, Alloc<'a>> {
-    let mut writer = Writer::new(WriterOpts { schema: Batch::SCHEMA, alloc: alloc, capacity: None });
+/// `events` as one batch buffer in `alloc`. Equal events in equal order are equal bytes.
+pub fn write<'a>(events: &[RunEvent], alloc: Alloc<'a>) -> AVec<'a, u8> {
+    let mut writer = Writer::new(WriterOpts { schema: Batch::SCHEMA, alloc: Own(alloc), capacity: None });
     let kinds = column(&mut writer, events, |event| Some(row(event).0));
     let at = column(&mut writer, events, |event| Some(row(event).1));
     let values = column(&mut writer, events, |event| Some(row(event).2));

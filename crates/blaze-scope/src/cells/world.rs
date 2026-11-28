@@ -2,6 +2,9 @@
 //! read through [`DepNames`] as decided, as the command's ready queue reads its records), and
 //! each module's scope as the core writes it. The rule tests (tests/name_rules.rs, more.rs,
 //! rules.rs, records.rs) judge these scopes, as they judged the old fill's before it was deleted.
+// Test code (cells/mod.rs declares it under `#[cfg(test)]`), said in the file itself so the
+// lint's `blaze::std_use` reads it as test code.
+#![cfg(test)]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

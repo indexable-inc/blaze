@@ -96,7 +96,7 @@ fn on_path(kind: Kind) -> bool {
 impl Uring {
     /// Where the listen `listen` listens, while it does: the port a TCP listen of port 0 was
     /// given. `None` for a Unix socket's.
-    pub fn local_addr(&self, listen: Tag) -> Option<std::net::SocketAddr> {
+    pub fn local_addr(&self, listen: Tag) -> Option<core::net::SocketAddr> {
         let id = self.listens.get(&listen)?;
         self.listeners.get(Handle::from_bits(self.ops.get(*id)?.of))?.local_addr()
     }
@@ -1402,7 +1402,7 @@ impl Uring {
     /// fails it here, naming the file: the asker runs without a pressure source.
     pub(super) fn pressure(&mut self, tag: Tag) -> io::Result<()> {
         use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
-        let path = crate::cgroup::pressure_file();
+        let path = crate::cgroup::pressure_file()?;
         let named = |error: io::Error, doing: &str| {
             // alloc: an error path.
             io::Error::new(error.kind(), format!("{doing} {}: {error}", path.display()))

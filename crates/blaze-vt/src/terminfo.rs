@@ -329,12 +329,9 @@ pub fn lookup_hex(hex: &[u8]) -> Option<&'static (&'static str, Cap)> {
     lookup(&name[..hex.len() / 2])
 }
 
+/// An upper-case hex digit's value: blaze-hex's digit, lower case refused (the map's key text).
 fn upper_hex_digit(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    if b.is_ascii_lowercase() { None } else { blaze_hex::nibble(b) }
 }
 
 /// The bytes a reply carries for a string value, each passed to `put` (Source.zig:88-115).

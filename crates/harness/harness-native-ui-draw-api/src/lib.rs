@@ -4,6 +4,11 @@
 //! order and turns them into its own `Draw` for Metal or Vulkan (glyph atlas, image atlas and backdrop captures stay in
 //! the host), reading the look and content components straight off each node. No command buffer, no handle between the
 //! host and the module: the world is the only channel, so the module can be swapped at any frame.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
 use harness_native_flecs::prelude::*;
 use harness_native_ui_node_api::Level;
 
@@ -96,7 +101,7 @@ impl Painted {
 
 /// The draw pass's singleton: the frame number being painted, which the host advances before each `progress`. Nodes the pass
 /// stopped painting (hidden, removed from a tree) are told apart from the live ones by an older `Painted.frame`.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Paint {
     pub frame: u32,
 }

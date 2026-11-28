@@ -250,7 +250,7 @@ impl<T: Copy> Paged<T> {
     }
 }
 
-impl<T: Copy> std::ops::Index<usize> for Paged<T> {
+impl<T: Copy> core::ops::Index<usize> for Paged<T> {
     type Output = T;
 
     fn index(&self, at: usize) -> &T {
@@ -258,7 +258,7 @@ impl<T: Copy> std::ops::Index<usize> for Paged<T> {
     }
 }
 
-impl<T: Copy> std::ops::IndexMut<usize> for Paged<T> {
+impl<T: Copy> core::ops::IndexMut<usize> for Paged<T> {
     fn index_mut(&mut self, at: usize) -> &mut T {
         self.get_mut(at)
     }
@@ -381,7 +381,7 @@ impl Graph {
         self.counters[c].held -= 1;
         self.counters[c].left -= 1;
         if self.counters[c].left == 0 {
-            let head = std::mem::replace(&mut self.counters[c].waiters, NONE);
+            let head = core::mem::replace(&mut self.counters[c].waiters, NONE);
             self.drain(head, woken);
             if self.counters[c].state == CounterState::Dropped {
                 self.free_counter(counter.0);
@@ -418,7 +418,7 @@ impl Graph {
             job.0,
             counter.0
         );
-        let outer = std::mem::replace(&mut self.counters[c].outer, NONE);
+        let outer = core::mem::replace(&mut self.counters[c].outer, NONE);
         self.jobs[j].scope = outer;
         (outer != NONE).then_some(CounterId(outer))
     }
@@ -547,7 +547,7 @@ impl Graph {
             Target::Counter(counter) => &mut self.counters[counter as usize].waiters,
             Target::None | Target::Member(_) => unreachable!("a wait has a target with a list"),
         };
-        let before = std::mem::replace(head, job.0);
+        let before = core::mem::replace(head, job.0);
         self.jobs[j].next = before;
         self.jobs[j].wait = target;
         Ok(Waited::Waiting)
@@ -562,12 +562,12 @@ impl Graph {
         assert!(self.jobs[j].scope == NONE, "job {} ended inside a scope", job.0);
         self.refuse_ending_a_flight(job);
         self.jobs[j].life = Life::Done;
-        let head = std::mem::replace(&mut self.jobs[j].waiters, NONE);
+        let head = core::mem::replace(&mut self.jobs[j].waiters, NONE);
         self.drain(head, woken);
-        let mut claim = std::mem::replace(&mut self.jobs[j].claims, NONE);
+        let mut claim = core::mem::replace(&mut self.jobs[j].claims, NONE);
         while claim != NONE {
             let next = self.key_next_claim[claim as usize];
-            let head = std::mem::replace(&mut self.key_waiters[claim as usize], NONE);
+            let head = core::mem::replace(&mut self.key_waiters[claim as usize], NONE);
             self.drain(head, woken);
             self.free_key(claim);
             claim = next;
@@ -578,7 +578,7 @@ impl Graph {
             let c = counter as usize;
             self.counters[c].left -= 1;
             if self.counters[c].left == 0 {
-                let head = std::mem::replace(&mut self.counters[c].waiters, NONE);
+                let head = core::mem::replace(&mut self.counters[c].waiters, NONE);
                 self.drain(head, woken);
                 if self.counters[c].state == CounterState::Dropped {
                     self.free_counter(counter);
@@ -619,7 +619,7 @@ impl Graph {
             .unwrap_or_else(|| panic!("key {key:?} done with no flight"));
         let e = entry as usize;
         let claimer = self.key_claimer[e];
-        let head = std::mem::replace(&mut self.key_waiters[e], NONE);
+        let head = core::mem::replace(&mut self.key_waiters[e], NONE);
         self.drain(head, woken);
         if claimer != NONE {
             let c = claimer as usize;
@@ -699,7 +699,7 @@ impl Graph {
             into.push(at);
             let node = &mut self.jobs[at as usize];
             node.wait = Target::None;
-            at = std::mem::replace(&mut node.next, NONE);
+            at = core::mem::replace(&mut node.next, NONE);
         }
     }
 
@@ -718,7 +718,7 @@ impl Graph {
             self.epoch = 1;
         }
         self.jobs[job as usize].mark = self.epoch;
-        let mut stack = std::mem::take(&mut self.dfs);
+        let mut stack = core::mem::take(&mut self.dfs);
         stack.clear();
         let mut found = self.expand(job, job, target, &mut stack);
         while found.is_none() {
@@ -1039,7 +1039,7 @@ impl Graph {
     /// `job`, waiting, leaves its wait's list of waiters: its wait is over, ended by no one.
     fn unlink(&mut self, job: u32) {
         let target = self.jobs[job as usize].wait;
-        let next = std::mem::replace(&mut self.jobs[job as usize].next, NONE);
+        let next = core::mem::replace(&mut self.jobs[job as usize].next, NONE);
         let mut at = *self.waiters_of(job, target);
         if at == job {
             *self.waiters_of(job, target) = next;
@@ -1079,18 +1079,18 @@ impl Graph {
     /// unwinds while its jobs, borrowing its frame, still run.
     pub(crate) fn wake_all(&mut self, woken: &mut Vec<u32>) {
         for j in self.jobs.bound_ids() {
-            let head = std::mem::replace(&mut self.jobs[j].waiters, NONE);
+            let head = core::mem::replace(&mut self.jobs[j].waiters, NONE);
             self.drain(head, woken);
         }
         for e in 0..self.key_waiters.len() {
-            let head = std::mem::replace(&mut self.key_waiters[e], NONE);
+            let head = core::mem::replace(&mut self.key_waiters[e], NONE);
             self.drain(head, woken);
         }
         for c in self.counters.bound_ids() {
             if self.counters[c].left != self.counters[c].held {
                 continue;
             }
-            let head = std::mem::replace(&mut self.counters[c].waiters, NONE);
+            let head = core::mem::replace(&mut self.counters[c].waiters, NONE);
             self.drain(head, woken);
         }
     }

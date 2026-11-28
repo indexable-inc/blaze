@@ -301,7 +301,7 @@ impl Cursor<'_> {
         text[1] = b'x';
         for (i, to) in text[2..].iter_mut().enumerate() {
             let nibble = (n >> (4 * (NIBBLES - 1 - i))) & 0xf;
-            *to = b"0123456789abcdef"[nibble];
+            *to = blaze_hex::digit(nibble as u8);
         }
         self.bytes(&text);
     }

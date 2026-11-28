@@ -27,7 +27,7 @@ fn lines_of(config: Config, body: impl FnMut(&Tape)) -> (Lines, u32) {
 }
 
 /// The driver's buffer for observe lines.
-type Lines = blaze_own::String<std::alloc::Global>;
+type Lines = blaze_own::String<crate::Root>;
 
 /// The block of `lines` at `place`: empty when there are no lines.
 fn block_of(place: &str, lines: &str) -> Lines {

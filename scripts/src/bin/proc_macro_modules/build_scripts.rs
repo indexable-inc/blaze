@@ -114,7 +114,7 @@ impl Native {
 /// Whether the input `text` asks for this mode: an object with `build_scripts`. Standard
 /// input (`-`) is read once by the mode it is for, so it is not looked into here.
 pub(super) fn asked(text: &str) -> bool {
-    text != "-" && input::read(text).is_ok_and(|value| matches!(&value, serde_json::Value::Object(map) if map.contains_key("build_scripts")))
+    text != "-" && input::read(text).is_ok_and(|value| matches!(&value, blaze_script::Value::Map(map) if map.contains_key("build_scripts")))
 }
 
 /// Copies the folder `from` to `to`, walked with a stack.

@@ -26,7 +26,7 @@
 
 use blaze_ladder::argv::Argv;
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, Given, NewFront, build_new, ran_built_given, run_with};
+use blaze_ladder::run::{Given, NewFront, build_new, ran_built_given, run};
 
 const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
 
@@ -157,7 +157,7 @@ fn a_c_main_of_three_parameters_is_refused_by_name() {
 fn a_c_main_given_no_vector_is_refused_by_name() {
     let text = program(ARGC);
     let files = [SourceFile { path: "src/main.rs", text: &text }];
-    let said = match run_with(&files, "src/main.rs", None, FrontChoice::New(NEW), blaze_own::testing::heap().shared()) {
+    let said = match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {
         Err(e) => format!("{e}"),
         Ok(status) => panic!("C MAIN NO VECTOR: ran to status {status} with no argument vector"),
     };

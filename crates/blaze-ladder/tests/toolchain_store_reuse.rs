@@ -47,10 +47,17 @@ fn the_second_program_reads_the_toolchain_from_the_test_store() {
     }));
 
     let start = Instant::now();
-    let first = front_over_records(&shelf, user, alloc).unwrap_or_else(|e| panic!("the first program: {e}"));
+    // Matched, not `unwrap_or_else`: that discards the must-handle error by its kind.
+    let first = match front_over_records(&shelf, user, alloc) {
+        Ok(over) => over,
+        Err(e) => panic!("the first program: {e}"),
+    };
     let first_ms = start.elapsed().as_millis();
     let start = Instant::now();
-    let second = front_over_records(&shelf, user, alloc).unwrap_or_else(|e| panic!("the second program: {e}"));
+    let second = match front_over_records(&shelf, user, alloc) {
+        Ok(over) => over,
+        Err(e) => panic!("the second program: {e}"),
+    };
     let second_ms = start.elapsed().as_millis();
 
     assert!(!second.store.starts_with(format!("{home}/.blaze")), "the test store {} is under the home's .blaze", second.store.display());

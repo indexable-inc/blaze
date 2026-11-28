@@ -540,7 +540,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         };
         let (lib, text, in_container, has_body) = (head.lib, head.text, head.container.is_some(), head.has_body);
         let values_at = crate::front2::links::values_key(self.front.names, &self.store, lib);
-        let symbols = symbols_of(self.front.names, lib, values_at, text, &path).map_err(&refuse)?;
+        let symbols = symbols_of(self.front.names, lib, values_at, text, &path, self.alloc).map_err(&refuse)?;
         if symbols.extern_weak {
             return Err(refuse(Front2Refusal::Attrs {
                 function: path.as_str().into(),
@@ -1038,7 +1038,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn body_consts(&mut self, checked: &Checked<'static>, owner: ItemKey) -> Result<(), LazyRefusal> {
         let at_args = checked.const_args.column::<0>();
         let pat_at_args = checked.pat_const_args.column::<0>();
-        let mut to_locate: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut to_locate: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         for (e, d) in checked.expr_defs.column::<0>().iter().zip(checked.expr_defs.column::<1>().iter()) {
             if let tc::Def::Const(k) = *d
                 && at_args.binary_search(e).is_err()
@@ -1061,7 +1061,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         to_locate.sort_unstable();
         to_locate.dedup();
         let shared = self.shared();
-        let mut to_eval: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut to_eval: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         for k in to_locate {
             if let Some(ref shared) = shared
                 && let Some(record) = shared.get_pure_const(k)
@@ -1118,7 +1118,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// into the sorted `statics`. A refused static stops the run, naming it (as `make_from`'s
     /// run does: never an empty answer to the getter).
     fn body_statics(&mut self, checked: &Checked<'static>, owner: ItemKey, function: &str) -> Result<(), LazyRefusal> {
-        let mut to_locate: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut to_locate: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         for d in checked.expr_defs.column::<1>() {
             if let tc::Def::Static(k, _) = *d
                 && self.statics.kind(k).is_none()
@@ -1254,7 +1254,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// ([`Self::object_asked`], the seam's `object_table`), so no make depends on which bodies
     /// were checked before it (D194: a `dyn` only an instance's ground arguments hold).
     fn body_objects(&mut self, checked: &Checked<'static>, function: &str) -> Result<(), LazyRefusal> {
-        let mut asked: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut asked: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         {
             let store_view = self.store.tys.view();
             let total = store_view.len();
@@ -1290,7 +1290,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if self.objects.contains_key(&t) {
             return Ok(false);
         }
-        let mut asked: Vec<ItemKey, Global> = Vec::new_in(Global);
+        let mut asked: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         asked.push(t);
         let function = format!("the trait object table of {} (asked by an instance's build)", self.shown(t));
         self.objects_made(asked, &function)?;
@@ -1319,12 +1319,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// Each of `asked` not made yet, made into the program's tables; `function` names the asker
     /// in a refusal.
-    fn objects_made(&mut self, mut asked: Vec<ItemKey, Global>, function: &str) -> Result<(), LazyRefusal> {
+    fn objects_made(&mut self, mut asked: Vec<ItemKey, Alloc<'n>>, function: &str) -> Result<(), LazyRefusal> {
         asked.retain(|k| !self.objects.contains_key(k));
         if asked.is_empty() {
             return Ok(());
         }
-        let mut objects = core::mem::replace(&mut self.objects, HashMap::new_in(Global));
+        let mut objects = core::mem::replace(&mut self.objects, HashMap::new_in(self.alloc));
         let made = {
             let mut r = self.records(true);
             object_tables(&mut r, asked, &mut objects, None)
@@ -1508,7 +1508,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn keep_body(&mut self, i: usize, made: Body<'n>, function: &str) -> Result<(), LazyRefusal> {
         #[cfg(test)]
         let made = if self.lowerings.refork.is_some() { self.refork(&made, function)? } else { made };
-        let lits = literals(&made, function).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
+        let lits = literals(&made, function, self.store.tys.alloc()).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
         let live = Live { row: i as u32, made, lits };
         let slot = if self.counts.live as usize == self.live.len() {
             self.live.push(Some(live));

@@ -1,8 +1,8 @@
 //! [`Client`]: the HTTP/1.1 client as a synchronous state machine on an injected clock. It owns
 //! no socket, runtime, thread or timer: a driver opens connections and moves bytes as [`Io`]
-//! asks, tells it how each went ([`Completion`]) and what time it is
-//! ([`Client::advance_clock`]), and hands its [`Event`]s to the askers. The driver contract is
-//! in the crate's documentation.
+//! asks, tells it how each went ([`Completion`], and the bytes received through
+//! [`Client::received`]) and what time it is ([`Client::advance_clock`]), and hands its
+//! [`Event`]s to the askers. The driver contract is in the crate's documentation.
 //!
 //! One request ([`Request`]) is one exchange: a connection to its origin (taken idle from the
 //! pool, else a new one, with TLS for `https`), its head and body written, the answer's head
@@ -23,33 +23,41 @@
 //! `http` origin through an HTTP proxy by sending the proxy each request in absolute form. Its
 //! pool key is still the origin: every connection to one origin goes the same way.
 //!
+//! # The one retry
+//!
 //! A request sent on a connection taken from the pool, which closes before any byte of its
 //! answer comes (the server closed it as it was taken), is sent once more on a new connection
 //! when its method is idempotent (RFC 9110 section 9.2.2), as hyper-util retried a request its
-//! pooled connection had closed under. Every other failure is the request's.
+//! pooled connection had closed under. It is counted ([`Client::retries`]). Every other failure
+//! is the request's. Why a request that is not idempotent is never sent twice: the only call of
+//! `start` that skips the pool (`fresh`) is the one in `conn_failed`, behind a test whose first
+//! term is [`Method::idempotent`]; every other call of `start` (a new request, a redirect) finds
+//! `fresh` false, which `start` itself resets.
+//!
+//! # Memory
+//!
+//! Everything the client keeps and hands out is in [`Config::alloc`]: its tables and queues,
+//! each connection's buffers, TLS state and parser, the requests' copies and the events. Only
+//! [`Url`] (blaze-url's, still on the global heap) and rustls's own state are not.
 
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
 
-use std::{
-    alloc::Global,
-    collections::{BTreeMap, VecDeque},
-    fmt,
-    net::IpAddr,
-    sync::Arc,
-    time::Duration,
-};
+use core::{fmt, time::Duration};
+// Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::`
+// as a bare (std's) head.
+use core::net::IpAddr;
 
 use blaze_h1::{HeaderFault, Limits, Out, Range};
-use blaze_own::AllocFailure;
-use blaze_url::Url;
-use rustls::pki_types::ServerName;
+use blaze_own::{AllocFailure, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque, format_in};
+use blaze_url::{Url, UrlWhy};
 
 use crate::{
     Method,
     gzip::Gunzip,
     pool::{Origin, Pool},
-    proxy::{Credentials, Handshake, Proxies, ProxyKind},
-    tls::Session,
+    proxy::{Handshake, Proxies, ProxyKind, TunnelWhy},
+    tls::{Session, Tls, TlsError, TlsStart},
 };
 
 /// What an answer may hold as blaze-h1 reads it: a head of at most 64 KiB and 100 headers
@@ -57,8 +65,8 @@ use crate::{
 /// and once decoded, [`Kind::TooBig`]).
 pub(crate) const ANSWER: Limits = Limits { most_head: 64 << 10, most_headers: 100, most_body: u64::MAX, ..Limits::SHIPPED };
 
-/// An answer read by blaze-h1, its buffers in the global allocator.
-type Answer = blaze_h1::Response<Global>;
+/// An answer read by blaze-h1, its buffers in the client's allocator.
+type Answer<'a> = blaze_h1::Response<SharedAlloc<'a>>;
 
 /// How many redirects one request follows.
 pub const REDIRECTS: usize = 10;
@@ -83,11 +91,11 @@ pub struct ConnId(pub u64);
 
 /// What every request of a [`Client`] shares.
 #[derive(Clone, Debug)]
-pub struct Config {
+pub struct Config<'a> {
     /// The TLS of every `https` connection: its roots, versions and crypto. No ALPN is asked
     /// for: this client speaks HTTP/1.1 only.
-    pub tls: Arc<rustls::ClientConfig>,
-    pub user_agent: String,
+    pub tls: Tls,
+    pub user_agent: &'a str,
     /// How long a connection or a transfer may go without a byte, cargo's `http.timeout`.
     pub timeout: Duration,
     /// How many redirects one request follows.
@@ -98,25 +106,33 @@ pub struct Config {
     pub idle_most: usize,
     /// The proxies connections go through, by their origin ([`crate::proxy_env::from_env`]
     /// reads the process's).
-    pub proxies: Proxies,
+    pub proxies: Proxies<'a>,
+    /// Where everything the client keeps and hands out is (the module's documentation): a
+    /// `SharedAlloc`, as the client moves to its driver's thread.
+    pub alloc: SharedAlloc<'a>,
 }
 
-impl Config {
-    /// `tls`, `user_agent` and `timeout`, with [`REDIRECTS`], [`IDLE_FOR`], [`IDLE_MOST`] and
-    /// no proxy.
-    pub fn new(
-        tls: Arc<rustls::ClientConfig>,
-        user_agent: impl Into<String>,
-        timeout: Duration,
-    ) -> Config {
+/// A [`Config`]'s choices; [`Config::new`] fills in the tunables.
+pub struct ConfigOpts<'a> {
+    pub tls: Tls,
+    pub user_agent: &'a str,
+    pub timeout: Duration,
+    pub alloc: SharedAlloc<'a>,
+}
+
+impl<'a> Config<'a> {
+    /// `opts`, with [`REDIRECTS`], [`IDLE_FOR`], [`IDLE_MOST`] and no proxy.
+    pub fn new(opts: ConfigOpts<'a>) -> Config<'a> {
+        let ConfigOpts { tls, user_agent, timeout, alloc } = opts;
         Config {
             tls,
-            user_agent: user_agent.into(),
+            user_agent,
             timeout,
             redirects: REDIRECTS,
             idle_for: IDLE_FOR,
             idle_most: IDLE_MOST,
-            proxies: Proxies::none(),
+            proxies: Proxies::none(alloc),
+            alloc,
         }
     }
 }
@@ -124,17 +140,17 @@ impl Config {
 /// One request: `method` of `url` with `headers` and `body`, after its redirects (each asked
 /// with the same method, headers and body, as blaze-registry's client always asked them).
 #[derive(Clone, Debug)]
-pub struct Request {
+pub struct Request<'a> {
     pub method: Method,
     /// An `http` or `https` URL as blaze-url takes it: ASCII, no user part, no backslash.
-    pub url: String,
+    pub url: String<SharedAlloc<'a>>,
     /// The bytes asked for (`Range: bytes=first-last`), or all of them.
     pub range: Option<Range>,
     /// Sent after the client's `Host`, `Range`, `user-agent` and `accept-encoding`. `Host`,
     /// `Range`, `Content-Length`, `Transfer-Encoding` and `Connection` are the client's, and a
     /// request naming one is refused ([`Kind::Header`]).
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub headers: Vec<(String<SharedAlloc<'a>>, String<SharedAlloc<'a>>), SharedAlloc<'a>>,
+    pub body: Vec<u8, SharedAlloc<'a>>,
     /// Whether gzip is asked for (`Accept-Encoding: gzip`) and a gzip body decoded. Without it
     /// a body comes as it was sent, whatever its `Content-Encoding`.
     pub gzip: bool,
@@ -145,17 +161,16 @@ pub struct Request {
     pub https_only: bool,
 }
 
-impl Request {
-    /// A `GET` of `url`, gzip asked for, with no bound.
-    pub fn get(url: impl Into<String>) -> Request {
+impl<'a> Request<'a> {
+    /// A `GET` of `url`, gzip asked for, with no bound; its copy of `url` in `alloc` (the
+    /// client's), its headers and body empty (nothing allocated).
+    pub fn get(url: &str, alloc: SharedAlloc<'a>) -> Request<'a> {
         Request {
             method: Method::Get,
-            url: url.into(),
+            url: String::from_str_in(url, alloc),
             range: None,
-            // alloc: empty, allocates nothing.
-            headers: Vec::new(),
-            // alloc: empty, allocates nothing.
-            body: Vec::new(),
+            headers: Vec::new_in(alloc),
+            body: Vec::new_in(alloc),
             gzip: true,
             most: u64::MAX,
             https_only: false,
@@ -165,33 +180,33 @@ impl Request {
 
 /// IO the client asks its driver for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Io {
+pub enum Io<'a> {
     /// A TCP connection to `host` (a name to resolve, or an IP address without brackets) at
     /// `port`: [`Completion::Connected`] or [`Completion::ConnectFailed`].
-    Connect { conn: ConnId, host: String, port: u16 },
+    Connect { conn: ConnId, host: String<SharedAlloc<'a>>, port: u16 },
     /// The addresses `host` (a name) resolves to, for a proxy that is given the origin by its
     /// address (`socks4://`, `socks5://`): [`Completion::Resolved`] or
     /// [`Completion::ResolveFailed`]. `conn` is the connection that will need them; its
     /// connect is asked after.
-    Resolve { conn: ConnId, host: String },
+    Resolve { conn: ConnId, host: String<SharedAlloc<'a>> },
     /// All of `bytes` written to `conn`: [`Completion::Sent`] or [`Completion::Broken`].
-    Send { conn: ConnId, bytes: Vec<u8> },
-    /// The next bytes `conn`'s peer sends: [`Completion::Received`] or [`Completion::Broken`].
+    Send { conn: ConnId, bytes: Vec<u8, SharedAlloc<'a>> },
+    /// The next bytes `conn`'s peer sends: [`Client::received`] or [`Completion::Broken`].
     Recv { conn: ConnId },
     /// `conn` dropped, what is in flight on it abandoned; no completion.
     Close { conn: ConnId },
 }
 
-/// How an [`Io`] went.
+/// How an [`Io`] went (the bytes of an [`Io::Recv`] go in borrowed, [`Client::received`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Completion {
+pub enum Completion<'a> {
     Connected {
         conn: ConnId,
     },
     /// `why` as the system said it.
     ConnectFailed {
         conn: ConnId,
-        why: String,
+        why: String<SharedAlloc<'a>>,
     },
     Sent {
         conn: ConnId,
@@ -199,51 +214,46 @@ pub enum Completion {
     /// What the name of an [`Io::Resolve`] resolves to, in the order the system gave them.
     Resolved {
         conn: ConnId,
-        addresses: Vec<IpAddr>,
+        addresses: Vec<IpAddr, SharedAlloc<'a>>,
     },
     /// `why` as the system said it.
     ResolveFailed {
         conn: ConnId,
-        why: String,
-    },
-    /// Empty when the peer closed the connection.
-    Received {
-        conn: ConnId,
-        bytes: Vec<u8>,
+        why: String<SharedAlloc<'a>>,
     },
     /// A send or receive on `conn` failed: `why` as the system said it.
     Broken {
         conn: ConnId,
-        why: String,
+        why: String<SharedAlloc<'a>>,
     },
 }
 
 /// What the client tells a request's asker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event<'a> {
     /// The final answer's head: `url` is the address that answered, after redirects; header
     /// names are in lower case.
     Head {
         request: RequestId,
-        url: String,
+        url: String<SharedAlloc<'a>>,
         status: u16,
-        headers: Vec<(String, String)>,
+        headers: Vec<(String<SharedAlloc<'a>>, String<SharedAlloc<'a>>), SharedAlloc<'a>>,
     },
     /// The body's next piece, decoded. The asker says it took it with [`Client::consumed`].
     Body {
         request: RequestId,
-        bytes: Vec<u8>,
+        bytes: Vec<u8, SharedAlloc<'a>>,
     },
     Done {
         request: RequestId,
     },
     Failed {
         request: RequestId,
-        error: Error,
+        error: Error<'a>,
     },
 }
 
-impl Event {
+impl Event<'_> {
     pub fn request(&self) -> RequestId {
         match self {
             Event::Head { request, .. }
@@ -259,26 +269,35 @@ impl Event {
     }
 }
 
+/// How many requests the client sent a second time (the module's "The one retry"): the
+/// driver reads it after each step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Retries {
+    /// Idempotent requests sent once more on a new connection, their pooled one having closed
+    /// before any byte of the answer came.
+    pub idempotent: u64,
+}
+
 /// Why a request failed: `url` is the address it was asking then (the given one, or where a
 /// redirect led), as given, credentials and all, so it is never part of the message; the asker
 /// names it, redacted as it redacts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error {
-    pub url: String,
-    pub kind: Kind,
+#[derive(Clone, Debug, PartialEq)]
+pub struct Error<'a> {
+    pub url: String<SharedAlloc<'a>>,
+    pub kind: Kind<'a>,
 }
 
 /// What went wrong. Only [`Kind::transient`] ones are worth asking again.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Kind {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind<'a> {
     /// Not an address this client asks: why.
-    Url(String),
+    Url(UrlRefused<'a>),
     /// A header it can't send: why.
-    Header(String),
+    Header(HeaderRefused<'a>),
     /// Not `https://`, and the request is over HTTPS only.
     NotHttps,
     /// A redirect to `to`, which is not `https://`, and the request is over HTTPS only.
-    Downgraded { to: String },
+    Downgraded { to: String<SharedAlloc<'a>> },
     /// More than `most` redirects.
     Redirects { most: usize },
     /// A redirect (`status`) with no `Location`.
@@ -287,18 +306,68 @@ pub enum Kind {
     /// its gzip was decoded), where reading stopped.
     TooBig { most: u64, said: Option<u64>, decoded: bool },
     /// No answer's head within `after` of asking `host:port`.
-    NoAnswer { after: Duration, host: String, port: u16 },
+    NoAnswer { after: Duration, host: String<SharedAlloc<'a>>, port: u16 },
     /// No byte of the body within `after` of the last.
-    Stalled { after: Duration, host: String, port: u16 },
+    Stalled { after: Duration, host: String<SharedAlloc<'a>>, port: u16 },
     /// `step` with `host:port` failed: `why`.
-    Io { step: Step, host: String, port: u16, why: String },
+    Io { step: Step, host: String<SharedAlloc<'a>>, port: u16, why: IoWhy<'a> },
     /// A body its head says is gzip, which is not.
     Gzip(blaze_deflate::Error),
     /// Its [`RequestId`] is another request's, still in flight: the driver's mistake.
     InUse,
 }
 
-impl Kind {
+/// Why an address is not one this client asks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UrlRefused<'a> {
+    /// blaze-url refused it: why (never quoting it).
+    Parse(UrlWhy),
+    /// A redirect's `Location` led to what blaze-url refused: why.
+    Redirect(UrlWhy),
+    /// A redirect to a relative path, which is not followed.
+    RelativeRedirect,
+    /// Its scheme, which is neither http nor https.
+    Scheme(String<SharedAlloc<'a>>),
+    /// It names no host.
+    NoHost,
+    /// Its path or query has a byte past ASCII.
+    NotAscii,
+    /// `host` is no name a TLS certificate can be checked against.
+    TlsName { host: String<SharedAlloc<'a>> },
+}
+
+/// Why a header can't be sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeaderRefused<'a> {
+    /// The caller's header `name`, as blaze-h1's check found it.
+    Caller { name: String<SharedAlloc<'a>>, fault: HeaderFault },
+    /// blaze-h1 would not write the head: why.
+    Written(blaze_h1::Error),
+}
+
+/// Why a step of an exchange failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum IoWhy<'a> {
+    /// The driver's connect, send or receive failed: the system's words.
+    System(String<SharedAlloc<'a>>),
+    /// Connecting to the proxy `via` (`host:port`) failed: the system's words.
+    ProxyConnect { via: String<SharedAlloc<'a>>, why: String<SharedAlloc<'a>> },
+    /// Resolving the origin's name, for the proxy `via` that is given it by its address,
+    /// failed: the system's words.
+    ProxyResolve { via: String<SharedAlloc<'a>>, why: String<SharedAlloc<'a>> },
+    /// The tunnel through the proxy `via` did not open: why.
+    Tunnel { via: String<SharedAlloc<'a>>, why: TunnelWhy },
+    /// TLS failed: rustls's why.
+    Tls(TlsError),
+    /// The answer is not HTTP as blaze-h1 reads it: why.
+    Answer(blaze_h1::Error),
+    /// The connection closed before any byte of the answer came.
+    ClosedBeforeAnswer,
+    /// The connection closed in the middle of the answer's head.
+    ClosedInHead,
+}
+
+impl Kind<'_> {
     /// Whether asking again may get an answer: no answer came, or it was cut short or garbled
     /// on the way.
     pub fn transient(&self) -> bool {
@@ -348,7 +417,58 @@ impl fmt::Display for Step {
     }
 }
 
-impl fmt::Display for Kind {
+impl fmt::Display for UrlRefused<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UrlRefused::Parse(why) => write!(f, "it is no URL this client asks: it {}", why.says()),
+            UrlRefused::Redirect(why) => write!(f, "its redirect leads to no address: it {}", why.says()),
+            UrlRefused::RelativeRedirect => f.write_str(
+                "its redirect is to a relative path, which is not followed: only an absolute URL, `//host/path` or `/path`",
+            ),
+            UrlRefused::Scheme(scheme) => {
+                write!(f, "its scheme `{scheme}` is neither http nor https, the only ones this client speaks")
+            }
+            UrlRefused::NoHost => f.write_str("it names no host"),
+            UrlRefused::NotAscii => f.write_str("its path or query has a byte past ASCII: percent-encode it"),
+            UrlRefused::TlsName { host } => write!(f, "`{host}` is no name a TLS certificate can be checked against"),
+        }
+    }
+}
+
+impl fmt::Display for HeaderRefused<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeaderRefused::Caller { name, fault: HeaderFault::NotToken } => write!(f, "`{name}` is no header name"),
+            HeaderRefused::Caller { name, fault: HeaderFault::Owned } => write!(
+                f,
+                "`{name}` is the client's to say: it frames the body, keeps the connection or is a field of the request"
+            ),
+            HeaderRefused::Caller { name, fault: HeaderFault::ControlByte } => {
+                write!(f, "the value of `{name}` has a line break, a NUL or another control byte in it")
+            }
+            HeaderRefused::Written(why) => fmt::Display::fmt(why, f),
+        }
+    }
+}
+
+impl fmt::Display for IoWhy<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IoWhy::System(why) => f.write_str(why),
+            IoWhy::ProxyConnect { via, why } => write!(f, "connecting to the proxy {via}: {why}"),
+            IoWhy::ProxyResolve { via, why } => {
+                write!(f, "resolving the origin's name, which the proxy {via} is given by its address: {why}")
+            }
+            IoWhy::Tunnel { via, why } => write!(f, "the proxy {via}: {why}"),
+            IoWhy::Tls(why) => fmt::Display::fmt(why, f),
+            IoWhy::Answer(why) => fmt::Display::fmt(why, f),
+            IoWhy::ClosedBeforeAnswer => f.write_str("the connection closed before any answer came"),
+            IoWhy::ClosedInHead => f.write_str("the connection closed in the middle of the answer's head"),
+        }
+    }
+}
+
+impl fmt::Display for Kind<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Kind::Url(why) => write!(f, "no address this client asks: {why}"),
@@ -388,17 +508,17 @@ impl fmt::Display for Kind {
 }
 
 /// The kind alone: the address may hold credentials ([`Error`]).
-impl fmt::Display for Error {
+impl fmt::Display for Error<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.kind, f)
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error<'_> {}
 
 /// A request in flight.
-struct Exchange {
-    request: Request,
+struct Exchange<'a> {
+    request: Request<'a>,
     /// The address asked now: the request's, or where its redirects led.
     url: Url,
     /// Redirects followed so far.
@@ -406,7 +526,7 @@ struct Exchange {
     /// The connection asked on now, if one is.
     conn: Option<ConnId>,
     /// The origin asked now, for the messages of a timeout.
-    origin: Option<Origin>,
+    origin: Option<Origin<'a>>,
     /// Whether it was sent once more after its pooled connection closed under it.
     retried: bool,
     /// Whether its next exchange takes a new connection, not a pooled one (it is that retry).
@@ -420,19 +540,19 @@ struct Exchange {
     /// The body's bytes as sent, and once decoded.
     raw: u64,
     decoded: u64,
-    gzip: Option<Gunzip>,
+    gzip: Option<Gunzip<'a>>,
 }
 
 /// A connection.
-struct Conn {
-    origin: Origin,
+struct Conn<'a> {
+    origin: Origin<'a>,
     /// The proxy it goes through, as a message names it (`host:port`); `None` when direct.
-    via: Option<String>,
+    via: Option<String<SharedAlloc<'a>>>,
     /// The tunnel through the proxy still being opened: until it is, the session's bytes wait.
-    tunnel: Option<Handshake>,
+    tunnel: Option<Handshake<'a>>,
     /// A plain session's bytes sent before the tunnel opened, held for it.
-    held: Vec<u8>,
-    session: Session,
+    held: Vec<u8, SharedAlloc<'a>>,
+    session: Session<'a>,
     /// Whether the driver said it is open.
     connected: bool,
     /// Whether an [`Io::Send`] is in flight.
@@ -440,12 +560,12 @@ struct Conn {
     /// Whether an [`Io::Recv`] is in flight.
     receiving: bool,
     /// Bytes to send once the send in flight is done.
-    out: Vec<u8>,
+    out: Vec<u8, SharedAlloc<'a>>,
     /// Plaintext received and not read yet.
-    plain: Vec<u8>,
+    plain: Vec<u8, SharedAlloc<'a>>,
     /// Whether the peer closed it (or said it is done sending).
     eof: bool,
-    work: Work,
+    work: Work<'a>,
     /// Whether the exchange on it now is not its first.
     reused: bool,
     /// Whether any byte of the answer to the exchange on it now came.
@@ -453,16 +573,16 @@ struct Conn {
 }
 
 /// What a connection is doing.
-enum Work {
+enum Work<'a> {
     /// In the pool.
     Idle,
     /// Asked by `request`, waiting for its answer's head, read into `answer`.
-    Head { request: RequestId, answer: Answer },
+    Head { request: RequestId, answer: Answer<'a> },
     /// Reading `request`'s answer's body.
-    Body { request: RequestId, answer: Answer },
+    Body { request: RequestId, answer: Answer<'a> },
     /// Reading a redirect's body to its end, for no one, to be kept if it can be; at most
     /// `left` bytes more, by `until`.
-    Draining { answer: Answer, left: u64, until: Duration },
+    Draining { answer: Answer<'a>, left: u64, until: Duration },
 }
 
 /// A redirect's body as it is drained: counted, never kept.
@@ -479,22 +599,20 @@ impl Out for Dropped {
     }
 }
 
-impl Conn {
-    fn new(origin: Origin, session: Session) -> Conn {
+impl<'a> Conn<'a> {
+    /// Its buffers empty in `alloc` (nothing allocated until its first bytes).
+    fn new(origin: Origin<'a>, session: Session<'a>, alloc: SharedAlloc<'a>) -> Conn<'a> {
         Conn {
             origin,
             via: None,
             tunnel: None,
-            // alloc: empty, allocates nothing unless a plain request waits for a tunnel.
-            held: Vec::new(),
+            held: Vec::new_in(alloc),
             session,
             connected: false,
             sending: false,
             receiving: false,
-            // alloc: empty until the connection's first bytes; one per connection after.
-            out: Vec::new(),
-            // alloc: empty until the connection's first bytes; one per connection after.
-            plain: Vec::new(),
+            out: Vec::new_in(alloc),
+            plain: Vec::new_in(alloc),
             eof: false,
             work: Work::Idle,
             reused: false,
@@ -512,34 +630,47 @@ impl Conn {
 }
 
 /// The HTTP/1.1 client core (the module's documentation).
-pub struct Client {
-    config: Config,
+pub struct Client<'a> {
+    config: Config<'a>,
     /// The clock as the driver last said it.
     now: Duration,
     // BTreeMaps: a deadline's failures and closes go out in id order, the same every run.
-    conns: BTreeMap<ConnId, Conn>,
-    exchanges: BTreeMap<RequestId, Exchange>,
-    pool: Pool,
-    io: VecDeque<Io>,
-    events: VecDeque<Event>,
+    conns: BTreeMap<ConnId, Conn<'a>, SharedAlloc<'a>>,
+    exchanges: BTreeMap<RequestId, Exchange<'a>, SharedAlloc<'a>>,
+    pool: Pool<'a>,
+    io: VecDeque<Io<'a>, SharedAlloc<'a>>,
+    events: VecDeque<Event<'a>, SharedAlloc<'a>>,
     next_conn: u64,
+    retries: Retries,
 }
 
-impl Client {
-    pub fn new(config: Config) -> Client {
-        let pool = Pool::new(config.idle_most, config.idle_for);
+impl<'a> Client<'a> {
+    /// A client with nothing in flight, its tables and queues in [`Config::alloc`].
+    pub fn new(config: Config<'a>) -> Client<'a> {
+        let alloc = config.alloc;
+        let pool = Pool::new(config.idle_most, config.idle_for, alloc);
         Client {
             config,
             now: Duration::ZERO,
-            conns: BTreeMap::new(),
-            exchanges: BTreeMap::new(),
+            conns: BTreeMap::new_in(alloc),
+            exchanges: BTreeMap::new_in(alloc),
             pool,
-            // alloc: the client's queues, made once with it.
-            io: VecDeque::new(),
-            // alloc: the client's queues, made once with it.
-            events: VecDeque::new(),
+            io: VecDeque::new_in(alloc),
+            events: VecDeque::new_in(alloc),
             next_conn: 0,
+            retries: Retries::default(),
         }
+    }
+
+    /// The allocator everything the client keeps and hands out is in: a driver's tables of
+    /// what it holds for the client go in it too.
+    pub fn alloc(&self) -> SharedAlloc<'a> {
+        self.config.alloc
+    }
+
+    /// The requests sent a second time so far (the module's "The one retry").
+    pub fn retries(&self) -> Retries {
+        self.retries
     }
 
     /// The time is `now`, since the driver started; it never goes back. What was due by then
@@ -548,19 +679,20 @@ impl Client {
     pub fn advance_clock(&mut self, now: Duration) {
         self.now = self.now.max(now);
         let now = self.now;
-        let late: Vec<RequestId> = self
+        let alloc = self.config.alloc;
+        // The requests due now, usually none.
+        let late: Vec<RequestId, SharedAlloc<'a>> = self
             .exchanges
             .iter()
             .filter(|(_, it)| it.deadline.is_some_and(|due| due <= now))
             .map(|(id, _)| *id)
-            .collect(); // alloc: the requests due now, usually none.
+            .collect_in(alloc);
         for request in late {
             let Some(exchange) = self.exchanges.get(&request) else { continue };
             let after = self.config.timeout;
             let (host, port) = match &exchange.origin {
-                // alloc: an error's message, made only when it fails.
                 Some(origin) => (origin.host.clone(), origin.port),
-                None => (String::new(), 0),
+                None => (String::new_in(alloc), 0),
             };
             let kind = if exchange.answered {
                 Kind::Stalled { after, host, port }
@@ -569,12 +701,13 @@ impl Client {
             };
             self.fail(request, kind);
         }
-        let drained: Vec<ConnId> = self
+        // The connections due now, usually none.
+        let drained: Vec<ConnId, SharedAlloc<'a>> = self
             .conns
             .iter()
             .filter(|(_, it)| matches!(it.work, Work::Draining { until, .. } if until <= now))
             .map(|(id, _)| *id)
-            .collect(); // alloc: the connections due now, usually none.
+            .collect_in(alloc);
         for conn in drained {
             self.close(conn);
         }
@@ -593,31 +726,30 @@ impl Client {
     }
 
     /// The next IO to do, in the order asked.
-    pub fn next_io(&mut self) -> Option<Io> {
+    pub fn next_io(&mut self) -> Option<Io<'a>> {
         self.io.pop_front()
     }
 
     /// The next event for an asker, in the order they happened.
-    pub fn next_event(&mut self) -> Option<Event> {
+    pub fn next_event(&mut self) -> Option<Event<'a>> {
         self.events.pop_front()
     }
 
     /// Starts `request` as `id`. A request that can't be asked (its address, a header, HTTPS
     /// only) fails at once, as an [`Event::Failed`]. An `id` already in flight is refused here,
     /// changing nothing: its events would go to the other request's asker.
-    pub fn request(&mut self, id: RequestId, request: Request) -> Result<(), Error> {
+    pub fn request(&mut self, id: RequestId, request: Request<'a>) -> Result<(), Error<'a>> {
         if self.exchanges.contains_key(&id) {
             return Err(Error { url: request.url, kind: Kind::InUse });
         }
+        let alloc = self.config.alloc;
         let url = match Url::parse(&request.url) {
             Ok(url) => url,
             Err(e) => {
-                // alloc: an error's message, made only when it fails.
-                let kind = Kind::Url(format!("it is no URL this client asks: it {}", e.why.says()));
+                let kind = Kind::Url(UrlRefused::Parse(e.why));
                 // A user part may hold a password: the error never quotes such a URL.
                 let url = match e.why {
-                    // alloc: an error's message, made only when it fails.
-                    blaze_url::UrlWhy::UserInfo => "(a URL naming a user, not quoted)".to_owned(),
+                    UrlWhy::UserInfo => String::from_str_in("(a URL naming a user, not quoted)", alloc),
                     _ => request.url,
                 };
                 self.events.push_back(Event::Failed { request: id, error: Error { url, kind } });
@@ -627,7 +759,7 @@ impl Client {
         let refused = if request.https_only && url.scheme().as_str() != "https" {
             Some(Kind::NotHttps)
         } else {
-            request.headers.iter().find_map(|(name, value)| refuse_header(name, value)).map(Kind::Header)
+            request.headers.iter().find_map(|(name, value)| refuse_header(name, value, alloc)).map(Kind::Header)
         };
         if let Some(kind) = refused {
             self.events
@@ -679,7 +811,8 @@ impl Client {
     }
 
     /// How an [`Io`] went.
-    pub fn complete(&mut self, completion: Completion) {
+    pub fn complete(&mut self, completion: Completion<'a>) {
+        let alloc = self.config.alloc;
         match completion {
             Completion::Connected { conn } => {
                 let Some(it) = self.conns.get_mut(&conn) else { return };
@@ -689,9 +822,8 @@ impl Client {
             Completion::ConnectFailed { conn, why } => {
                 let Some(it) = self.conns.get(&conn) else { return };
                 let (step, why) = match &it.via {
-                    // alloc: an error's message, made only when it fails.
-                    Some(via) => (Step::Proxy, format!("connecting to the proxy {via}: {why}")),
-                    None => (Step::Connect, why),
+                    Some(via) => (Step::Proxy, IoWhy::ProxyConnect { via: via.clone(), why }),
+                    None => (Step::Connect, IoWhy::System(why)),
                 };
                 self.conn_failed(conn, step, why);
             }
@@ -699,29 +831,27 @@ impl Client {
                 let Some(it) = self.conns.get_mut(&conn) else { return };
                 let Some(tunnel) = it.tunnel.as_mut() else { return };
                 if let Err(why) = tunnel.resolved(&addresses) {
-                    return self.conn_failed(conn, Step::Proxy, why);
+                    let via = tunnel.proxy().at(alloc);
+                    return self.conn_failed(conn, Step::Proxy, IoWhy::Tunnel { via, why });
                 }
                 let proxy = tunnel.proxy();
-                // alloc: one per connection, the proxy's host the driver resolves.
+                // One per connection, the proxy's host the driver resolves.
                 let host = proxy.host.clone();
                 self.io.push_back(Io::Connect { conn, host, port: proxy.port });
             }
             Completion::ResolveFailed { conn, why } => {
                 let Some(it) = self.conns.get(&conn) else { return };
-                // alloc: an error's message, made only when it fails.
-                let why = format!(
-                    "resolving {}, which the proxy {} is given by its address: {why}",
-                    it.origin.host,
-                    it.via.as_deref().unwrap_or_default()
-                );
-                self.conn_failed(conn, Step::Proxy, why);
+                // A resolve is asked only for a tunnel's origin: one that comes for no tunnel
+                // is for a connection the core no longer asks it for.
+                let Some(tunnel) = it.tunnel.as_ref() else { return };
+                let via = tunnel.proxy().at(alloc);
+                self.conn_failed(conn, Step::Proxy, IoWhy::ProxyResolve { via, why });
             }
             Completion::Sent { conn } => {
                 let Some(it) = self.conns.get_mut(&conn) else { return };
                 it.sending = false;
                 self.pump(conn);
             }
-            Completion::Received { conn, bytes } => self.received(conn, &bytes),
             Completion::Broken { conn, why } => {
                 let Some(it) = self.conns.get(&conn) else { return };
                 let step = if it.tunnel.is_some() {
@@ -735,7 +865,7 @@ impl Client {
                         Work::Head { .. } | Work::Idle | Work::Draining { .. } => Step::Head,
                     }
                 };
-                self.conn_failed(conn, step, why);
+                self.conn_failed(conn, step, IoWhy::System(why));
             }
         }
     }
@@ -744,8 +874,9 @@ impl Client {
     /// written to it.
     fn start(&mut self, id: RequestId) {
         self.expire_idle();
+        let alloc = self.config.alloc;
         let Some(exchange) = self.exchanges.get(&id) else { return };
-        let origin = match origin_of(&exchange.url) {
+        let origin = match origin_of(&exchange.url, alloc) {
             Ok(origin) => origin,
             Err(kind) => return self.fail(id, kind),
         };
@@ -756,20 +887,21 @@ impl Client {
         // An `http` origin through an HTTP proxy: each request to the proxy, in absolute form.
         let forward = proxy.filter(|it| !origin.https && it.kind == ProxyKind::Http);
         let target = match forward {
-            Some(_) => absolute_of(&exchange.url),
-            None => target_of(&exchange.url),
+            Some(_) => absolute_of(&exchange.url, alloc),
+            None => target_of(&exchange.url, alloc),
         };
-        // alloc: one per exchange through a proxy with a user, its header's value.
-        let proxy_authorization = forward.and_then(|it| it.auth.as_ref()).map(Credentials::basic);
-        let host = host_of(&exchange.url);
+        // One per exchange through a proxy with a user, its header's value.
+        let proxy_authorization = forward.and_then(|it| it.auth.as_ref()).map(|it| it.basic(alloc));
+        let host = host_of(&exchange.url, alloc);
         let method = exchange.request.method;
-        // alloc: one per exchange, its headers as blaze-h1 takes them: the client's, then the
+        // One per exchange, its headers as blaze-h1 takes them: the client's, then the
         // caller's, names as given (the client's in lower case, as hyper wrote them).
-        let mut headers: Vec<(&str, &str)> = Vec::with_capacity(3 + exchange.request.headers.len());
+        let mut headers: Vec<(&str, &str), SharedAlloc<'a>> =
+            Vec::with_capacity_in(3 + exchange.request.headers.len(), alloc);
         if let Some(credentials) = proxy_authorization.as_deref() {
             headers.push(("proxy-authorization", credentials));
         }
-        headers.push(("user-agent", &self.config.user_agent));
+        headers.push(("user-agent", self.config.user_agent));
         if exchange.request.gzip {
             headers.push(("accept-encoding", "gzip"));
         }
@@ -784,11 +916,10 @@ impl Client {
             body_len: (body > 0 || method.carries_body()).then_some(body),
             close: false,
         };
-        // alloc: one per exchange, its head and body as written.
-        let mut written = Vec::with_capacity(512 + exchange.request.body.len());
+        // One per exchange, its head and body as written.
+        let mut written: Vec<u8, SharedAlloc<'a>> = Vec::with_capacity_in(512 + exchange.request.body.len(), alloc);
         if let Err(e) = blaze_h1::write_request(&head, &mut written) {
-            // alloc: an error's message, made only when it fails.
-            return self.fail(id, Kind::Header(e.to_string()));
+            return self.fail(id, Kind::Header(HeaderRefused::Written(e)));
         }
         written.extend_from_slice(&exchange.request.body);
         let pooled = if fresh { None } else { self.pool.take(&origin) };
@@ -796,23 +927,14 @@ impl Client {
             Some(conn) => conn,
             None => {
                 let session = if origin.https {
-                    // alloc: one per connection, the name its certificate is checked against.
-                    let name = match ServerName::try_from(origin.host.clone()) {
-                        Ok(name) => name,
-                        Err(e) => {
-                            // alloc: an error's message, made only when it fails.
-                            let why = format!(
-                                "`{}` is no name a TLS certificate can be checked against: {e}",
-                                origin.host
-                            );
-                            return self.fail(id, Kind::Url(why));
-                        }
-                    };
-                    match Session::tls(&self.config.tls, name) {
+                    match Session::tls(&self.config.tls, &origin.host, alloc) {
                         Ok(session) => session,
-                        Err(why) => {
+                        Err(TlsStart::BadName) => {
+                            return self.fail(id, Kind::Url(UrlRefused::TlsName { host: origin.host }));
+                        }
+                        Err(TlsStart::Failed(why)) => {
                             let (host, port) = (origin.host, origin.port);
-                            return self.fail(id, Kind::Io { step: Step::Tls, host, port, why });
+                            return self.fail(id, Kind::Io { step: Step::Tls, host, port, why: IoWhy::Tls(why) });
                         }
                     }
                 } else {
@@ -820,26 +942,27 @@ impl Client {
                 };
                 let conn = ConnId(self.next_conn);
                 self.next_conn += 1;
-                // alloc: one per connection, its origin.
-                let mut made = Conn::new(origin.clone(), session);
+                // One per connection, its origin.
+                let mut made = Conn::new(origin.clone(), session, alloc);
                 match proxy {
                     None => {
-                        // alloc: one per connection, the host the driver resolves.
+                        // One per connection, the host the driver resolves.
                         let host = origin.host.clone();
                         self.io.push_back(Io::Connect { conn, host, port: origin.port });
                     }
                     Some(proxy) => {
                         if forward.is_none() {
-                            let tunnel = match Handshake::new(proxy, &origin.host, origin.port) {
+                            let tunnel = match Handshake::new(proxy, &origin.host, origin.port, alloc) {
                                 Ok(tunnel) => tunnel,
                                 Err(why) => {
+                                    let via = proxy.at(alloc);
                                     let (host, port) = (origin.host, origin.port);
-                                    let kind = Kind::Io { step: Step::Proxy, host, port, why };
+                                    let kind = Kind::Io { step: Step::Proxy, host, port, why: IoWhy::Tunnel { via, why } };
                                     return self.fail(id, kind);
                                 }
                             };
                             if tunnel.resolving() {
-                                // alloc: one per connection, the origin's name the driver resolves.
+                                // One per connection, the origin's name the driver resolves.
                                 let host = origin.host.clone();
                                 self.io.push_back(Io::Resolve { conn, host });
                             }
@@ -847,11 +970,11 @@ impl Client {
                         }
                         // A tunnel that waits for the origin's addresses connects once they come.
                         if !made.tunnel.as_ref().is_some_and(Handshake::resolving) {
-                            // alloc: one per connection, the proxy's host the driver resolves.
+                            // One per connection, the proxy's host the driver resolves.
                             let host = proxy.host.clone();
                             self.io.push_back(Io::Connect { conn, host, port: proxy.port });
                         }
-                        made.via = Some(proxy.at());
+                        made.via = Some(proxy.at(alloc));
                     }
                 }
                 self.conns.insert(conn, made);
@@ -867,7 +990,7 @@ impl Client {
             exchange.deadline = Some(deadline);
         }
         let Some(it) = self.conns.get_mut(&conn) else { return };
-        let answer = Answer::new_in(ANSWER, method == Method::Head, Global);
+        let answer = Answer::new_in(ANSWER, method == Method::Head, alloc);
         it.work = Work::Head { request: id, answer };
         it.reused = pooled.is_some();
         it.got = false;
@@ -876,7 +999,7 @@ impl Client {
         // own, its handshake not begun).
         let into = if tunnel.is_some() { held } else { out };
         if let Err(why) = session.send(&written, into) {
-            return self.conn_failed(conn, Step::Send, why);
+            return self.conn_failed(conn, Step::Send, IoWhy::Tls(why));
         }
         self.pump(conn);
     }
@@ -885,6 +1008,7 @@ impl Client {
     /// flight, and a receive, when none is and someone wants the bytes (an exchange that has
     /// room for them, a redirect's drain, or the pool, to hear a close).
     fn pump(&mut self, id: ConnId) {
+        let alloc = self.config.alloc;
         let Some(conn) = self.conns.get_mut(&id) else { return };
         if !conn.connected {
             return;
@@ -900,12 +1024,12 @@ impl Client {
             };
             if let Err(why) = made {
                 let step = if conn.session.handshaking() { Step::Tls } else { Step::Send };
-                return self.conn_failed(id, step, why);
+                return self.conn_failed(id, step, IoWhy::Tls(why));
             }
             if !conn.out.is_empty() {
                 conn.sending = true;
-                // alloc: the bytes handed to the driver; the next are gathered in a new buffer.
-                let bytes = std::mem::take(&mut conn.out);
+                // The bytes handed to the driver; the next are gathered in a new buffer.
+                let bytes = core::mem::replace(&mut conn.out, Vec::new_in(alloc));
                 self.io.push_back(Io::Send { conn: id, bytes });
             }
         }
@@ -921,7 +1045,10 @@ impl Client {
         }
     }
 
-    fn received(&mut self, id: ConnId, bytes: &[u8]) {
+    /// What `conn`'s peer sent, for its [`Io::Recv`]: borrowed (the driver's buffer, nothing
+    /// copied at the seam); empty when the peer closed the connection.
+    pub fn received(&mut self, id: ConnId, bytes: &[u8]) {
+        let alloc = self.config.alloc;
         let Some(conn) = self.conns.get_mut(&id) else { return };
         conn.receiving = false;
         // What came after a tunnel's handshake, the origin's first bytes.
@@ -939,7 +1066,10 @@ impl Client {
                     }
                     after = Some(rest);
                 }
-                Err(why) => return self.conn_failed(id, Step::Proxy, why),
+                Err(why) => {
+                    let via = tunnel.proxy().at(alloc);
+                    return self.conn_failed(id, Step::Proxy, IoWhy::Tunnel { via, why });
+                }
             }
         }
         let bytes = after.as_deref().unwrap_or(bytes);
@@ -955,7 +1085,7 @@ impl Client {
                         Work::Body { .. } => Step::Body,
                         Work::Idle | Work::Head { .. } | Work::Draining { .. } => Step::Head,
                     };
-                    return self.conn_failed(id, step, why);
+                    return self.conn_failed(id, step, IoWhy::Tls(why));
                 }
             }
             conn.got |= conn.plain.len() > before;
@@ -966,6 +1096,7 @@ impl Client {
 
     /// Reads what `id` has received as its work says, as far as it goes.
     fn advance(&mut self, id: ConnId) {
+        let alloc = self.config.alloc;
         loop {
             let Some(conn) = self.conns.get_mut(&id) else { return };
             match &mut conn.work {
@@ -1000,22 +1131,17 @@ impl Client {
                     // (100 Continue, 103 Early Hints) are read past; a 101 is refused.
                     let fed = match answer.feed_head(&conn.plain) {
                         Ok(fed) => fed,
-                        // alloc: an error's message, made only when it fails.
-                        Err(e) => return self.conn_failed(id, Step::Head, e.to_string()),
+                        Err(e) => return self.conn_failed(id, Step::Head, IoWhy::Answer(e)),
                     };
                     conn.plain.drain(..fed.consumed);
                     if !answer.has_head() {
                         if conn.eof {
-                            let why = if conn.got {
-                                "the connection closed in the middle of the answer's head"
-                            } else {
-                                "the connection closed before any answer came"
-                            };
-                            self.conn_failed(id, Step::Head, why.to_owned());
+                            let why = if conn.got { IoWhy::ClosedInHead } else { IoWhy::ClosedBeforeAnswer };
+                            self.conn_failed(id, Step::Head, why);
                         }
                         return;
                     }
-                    let Work::Head { answer, .. } = std::mem::replace(&mut conn.work, Work::Idle) else {
+                    let Work::Head { answer, .. } = core::mem::replace(&mut conn.work, Work::Idle) else {
                         return;
                     };
                     self.answer(id, request, answer);
@@ -1029,12 +1155,11 @@ impl Client {
                         exchange.deadline = None;
                         return;
                     }
-                    // alloc: one per piece of the body, handed to the asker.
-                    let mut data = Vec::new();
+                    // One per piece of the body, handed to the asker.
+                    let mut data: Vec<u8, SharedAlloc<'a>> = Vec::new_in(alloc);
                     let fed = match answer.feed(&conn.plain, &mut data) {
                         Ok(fed) => fed,
-                        // alloc: an error's message, made only when it fails.
-                        Err(e) => return self.conn_failed(id, Step::Body, e.to_string()),
+                        Err(e) => return self.conn_failed(id, Step::Body, IoWhy::Answer(e)),
                     };
                     conn.plain.drain(..fed.consumed);
                     if fed.consumed > 0 {
@@ -1050,8 +1175,7 @@ impl Client {
                     if conn.eof {
                         return match answer.closed() {
                             Ok(()) => self.finish(request, id, false),
-                            // alloc: an error's message, made only when it fails.
-                            Err(e) => self.conn_failed(id, Step::Body, e.to_string()),
+                            Err(e) => self.conn_failed(id, Step::Body, IoWhy::Answer(e)),
                         };
                     }
                     return;
@@ -1062,22 +1186,27 @@ impl Client {
 
     /// `head` answered `request` on `conn`: a redirect starts its next exchange, leaving
     /// `conn` to read the redirect's body; the final answer is told to the asker.
-    fn answer(&mut self, conn: ConnId, request: RequestId, answer: Answer) {
+    fn answer(&mut self, conn: ConnId, request: RequestId, answer: Answer<'a>) {
+        let alloc = self.config.alloc;
         let status = answer.status();
         // Visible ASCII is UTF-8.
         fn text(value: &[u8]) -> Option<&str> {
-            value.iter().all(|&b| (32..127).contains(&b) || b == b'\t').then(|| std::str::from_utf8(value).unwrap_or_default())
+            value.iter().all(|&b| (32..127).contains(&b) || b == b'\t').then(|| core::str::from_utf8(value).unwrap_or_default())
         }
-        // alloc: one per redirect, where it leads.
-        let location = answer.header("location").and_then(text).map(str::to_owned);
+        // One per redirect, where it leads.
+        let location = answer.header("location").and_then(text).map(|it| String::from_str_in(it, alloc));
         let gzip = answer.header("content-encoding").and_then(text).is_some_and(|it| it.eq_ignore_ascii_case("gzip"));
         let length = answer.content_length();
-        // alloc: one per answer, its headers handed to the asker: each whose value is visible
-        // ASCII (as hyper's `to_str` takes them), its name in lower case, in the order sent.
-        let headers: Vec<(String, String)> = answer
-            .headers()
-            .filter_map(|(name, value)| Some((String::from_utf8_lossy(name).to_ascii_lowercase(), text(value)?.to_owned())))
-            .collect();
+        // One per answer, its headers handed to the asker: each whose value is visible ASCII
+        // (as hyper's `to_str` takes them), its name in lower case, in the order sent. A name
+        // is always text: blaze-h1 refuses one that is no token.
+        let mut headers = Vec::new_in(alloc);
+        for (name, value) in answer.headers() {
+            let (Ok(name), Some(value)) = (core::str::from_utf8(name), text(value)) else { continue };
+            let mut name = String::from_str_in(name, alloc);
+            name.make_ascii_lowercase();
+            headers.push((name, String::from_str_in(value, alloc)));
+        }
         // The connection is the request's until this says otherwise, so a failure closes it.
         let Some(it) = self.conns.get_mut(&conn) else { return };
         it.work = Work::Body { request, answer };
@@ -1089,7 +1218,7 @@ impl Client {
             let Some(location) = location else {
                 return self.fail(request, Kind::RedirectsNowhere { status });
             };
-            let next = match redirect_to(&exchange.url, &location, exchange.request.https_only) {
+            let next = match redirect_to(&exchange.url, &location, exchange.request.https_only, alloc) {
                 Ok(next) => next,
                 Err(kind) => return self.fail(request, kind),
             };
@@ -1100,7 +1229,7 @@ impl Client {
             exchange.url = next;
             exchange.conn = None;
             if let Some(it) = self.conns.get_mut(&conn)
-                && let Work::Body { answer, .. } = std::mem::replace(&mut it.work, Work::Idle)
+                && let Work::Body { answer, .. } = core::mem::replace(&mut it.work, Work::Idle)
             {
                 it.work = Work::Draining { answer, left: DRAIN_MOST, until: now + timeout };
             }
@@ -1115,12 +1244,12 @@ impl Client {
             return self.fail(request, Kind::TooBig { most, said: Some(length), decoded: false });
         }
         if gzip && exchange.request.gzip {
-            exchange.gzip = Some(Gunzip::new(most));
+            exchange.gzip = Some(Gunzip::new(most, alloc));
         }
         exchange.answered = true;
         exchange.deadline = Some(now + timeout);
-        // alloc: one per answer, the address that answered, for the asker.
-        let url = exchange.url.as_str().to_owned();
+        // One per answer, the address that answered, for the asker.
+        let url = String::from_str_in(exchange.url.as_str(), alloc);
         self.events.push_back(Event::Head { request, url, status, headers });
     }
 
@@ -1146,7 +1275,7 @@ impl Client {
         let now = self.now;
         let Some(conn) = self.conns.get_mut(&id) else { return };
         conn.work = Work::Idle;
-        // alloc: one per connection kept, its key in the pool.
+        // One per connection kept, its key in the pool.
         let origin = conn.origin.clone();
         if let Some(gone) = self.pool.put(origin, id, now) {
             self.close(gone);
@@ -1165,8 +1294,8 @@ impl Client {
 
     /// Idle connections past their expiry, closed.
     fn expire_idle(&mut self) {
-        // alloc: empty unless a connection expired.
-        let mut gone = Vec::new();
+        // Empty, nothing allocated, unless a connection expired.
+        let mut gone = Vec::new_in(self.config.alloc);
         self.pool.expire(self.now, &mut gone);
         for conn in gone {
             self.close(conn);
@@ -1174,30 +1303,34 @@ impl Client {
     }
 
     /// `step` failed on `id` with `why`: it closes, and the request asking on it fails, or is
-    /// sent once more on a new connection (the module's documentation).
-    fn conn_failed(&mut self, id: ConnId, step: Step, why: String) {
+    /// sent once more on a new connection (the module's "The one retry").
+    fn conn_failed(&mut self, id: ConnId, step: Step, why: IoWhy<'a>) {
         let Some(conn) = self.conns.get(&id) else { return };
         let request = conn.request();
-        let retry = matches!(conn.work, Work::Head { .. }) && conn.reused && !conn.got;
-        // alloc: an error's message, made only when it fails.
+        // The connection came from the pool and closed before any byte of the answer came:
+        // the server closed it as it was taken, so the request was never read.
+        let closed_as_taken = matches!(conn.work, Work::Head { .. }) && conn.reused && !conn.got;
         let (host, port) = (conn.origin.host.clone(), conn.origin.port);
         self.close(id);
         let Some(request) = request else { return };
         let Some(exchange) = self.exchanges.get_mut(&request) else { return };
         exchange.conn = None;
-        if retry && !exchange.retried && exchange.request.method.idempotent() {
+        // The method first (RFC 9110 section 9.2.2): a request that is not idempotent fails
+        // here whatever else holds. This is the only place `fresh` is set true.
+        if exchange.request.method.idempotent() && closed_as_taken && !exchange.retried {
             exchange.retried = true;
             exchange.fresh = true;
+            self.retries.idempotent += 1;
             return self.start(request);
         }
         self.fail(request, Kind::Io { step, host, port, why });
     }
 
     /// `request` fails with `kind`: its connection, if it was asking on one, closes.
-    fn fail(&mut self, request: RequestId, kind: Kind) {
+    fn fail(&mut self, request: RequestId, kind: Kind<'a>) {
         let Some(exchange) = self.exchanges.remove(&request) else { return };
         self.drop_conn_of(request, exchange.conn);
-        let error = Error { url: exchange.url.as_str().to_owned(), kind };
+        let error = Error { url: String::from_str_in(exchange.url.as_str(), self.config.alloc), kind };
         self.events.push_back(Event::Failed { request, error });
     }
 
@@ -1212,12 +1345,12 @@ impl Client {
 
 /// `data`, the body's next bytes as sent, to the asker of `request`: decoded if it is gzip,
 /// held to the request's bound.
-fn deliver(
-    exchange: &mut Exchange,
-    data: Vec<u8>,
-    events: &mut VecDeque<Event>,
+fn deliver<'a>(
+    exchange: &mut Exchange<'a>,
+    data: Vec<u8, SharedAlloc<'a>>,
+    events: &mut VecDeque<Event<'a>, SharedAlloc<'a>>,
     request: RequestId,
-) -> Result<(), Kind> {
+) -> Result<(), Kind<'a>> {
     if data.is_empty() {
         return Ok(());
     }
@@ -1235,12 +1368,12 @@ fn deliver(
 
 /// `bytes`, decoded, to the asker of `request` as an [`Event::Body`]; a gzip body's decoded
 /// bytes held to the bound. A full window stops the stall's clock until the asker takes some.
-fn give(
-    exchange: &mut Exchange,
-    bytes: Vec<u8>,
-    events: &mut VecDeque<Event>,
+fn give<'a>(
+    exchange: &mut Exchange<'a>,
+    bytes: Vec<u8, SharedAlloc<'a>>,
+    events: &mut VecDeque<Event<'a>, SharedAlloc<'a>>,
     request: RequestId,
-) -> Result<(), Kind> {
+) -> Result<(), Kind<'a>> {
     if bytes.is_empty() {
         return Ok(());
     }
@@ -1259,90 +1392,79 @@ fn give(
     Ok(())
 }
 
-/// Why a caller's header can't be sent as given: blaze-h1's check, said as a message.
-fn refuse_header(name: &str, value: &str) -> Option<String> {
-    // alloc: an error's message, made only when it fails.
-    blaze_h1::check_header(name, value).err().map(|fault| match fault {
-        HeaderFault::NotToken => format!("`{name}` is no header name"),
-        HeaderFault::Owned => {
-            format!("`{name}` is the client's to say: it frames the body, keeps the connection or is a field of the request")
-        }
-        HeaderFault::ControlByte => format!("the value of `{name}` has a line break, a NUL or another control byte in it"),
-    })
+/// Why a caller's header can't be sent as given: blaze-h1's check, the name copied into
+/// `alloc` only when it fails.
+fn refuse_header<'a>(name: &str, value: &str, alloc: SharedAlloc<'a>) -> Option<HeaderRefused<'a>> {
+    blaze_h1::check_header(name, value)
+        .err()
+        .map(|fault| HeaderRefused::Caller { name: String::from_str_in(name, alloc), fault })
 }
 
 /// Where `from` redirecting to `location` (its `Location`) leads: an absolute URL, a
 /// scheme-relative `//host/path` or an absolute path `/path`; a relative path is not followed
 /// (blaze-h1's rule: no server blaze asks sends one). With `https_only`, a redirect off HTTPS
-/// is [`Kind::Downgraded`].
-pub(crate) fn redirect_to(from: &Url, location: &str, https_only: bool) -> Result<Url, Kind> {
+/// is [`Kind::Downgraded`]. What a message holds is in `alloc`.
+pub(crate) fn redirect_to<'a>(from: &Url, location: &str, https_only: bool, alloc: SharedAlloc<'a>) -> Result<Url, Kind<'a>> {
     let scheme = from.scheme().as_str();
-    // alloc: one per redirect, where it leads.
+    // One per redirect, where it leads.
     let joined = if location.starts_with("//") {
-        format!("{scheme}:{location}")
+        format_in!(alloc, "{scheme}:{location}")
     } else if location.starts_with('/') {
-        format!("{scheme}://{}{location}", host_of(from))
+        format_in!(alloc, "{scheme}://{}{location}", host_of(from, alloc))
     } else if location.split_once(':').is_some_and(|(it, _)| !it.is_empty() && !it.contains('/')) {
-        location.to_owned()
+        String::from_str_in(location, alloc)
     } else {
-        // alloc: an error's message, made only when it fails.
-        return Err(Kind::Url("its redirect is to a relative path, which is not followed: only an absolute URL, `//host/path` or `/path`".to_owned()));
+        return Err(Kind::Url(UrlRefused::RelativeRedirect));
     };
-    // alloc: an error's message, made only when it fails.
-    let next = Url::parse(&joined).map_err(|e| Kind::Url(format!("its redirect leads to no address: it {}", e.why.says())))?;
+    let next = Url::parse(&joined).map_err(|e| Kind::Url(UrlRefused::Redirect(e.why)))?;
     if https_only && next.scheme().as_str() != "https" {
-        return Err(Kind::Downgraded { to: absolute_of(&next) });
+        return Err(Kind::Downgraded { to: absolute_of(&next, alloc) });
     }
     Ok(next)
 }
 
-/// The origin `url` is asked of: `http` or `https` only, its port the scheme's when it names
-/// none, an IPv6 host without its brackets. A path and query of ASCII only: a byte past it is
-/// the caller's to percent-encode, not this client's to guess at.
-fn origin_of(url: &Url) -> Result<Origin, Kind> {
+/// The origin `url` is asked of, its host in `alloc`: `http` or `https` only, its port the
+/// scheme's when it names none, an IPv6 host without its brackets. A path and query of ASCII
+/// only: a byte past it is the caller's to percent-encode, not this client's to guess at.
+fn origin_of<'a>(url: &Url, alloc: SharedAlloc<'a>) -> Result<Origin<'a>, Kind<'a>> {
     let https = match url.scheme().as_str() {
         "https" => true,
         "http" => false,
-        // alloc: an error's message, made only when it fails.
-        other => {
-            return Err(Kind::Url(format!(
-                "its scheme `{other}` is neither http nor https, the only ones this client speaks"
-            )));
-        }
+        other => return Err(Kind::Url(UrlRefused::Scheme(String::from_str_in(other, alloc)))),
     };
     let Some(at) = url.origin().map(|it| it.at()) else {
-        return Err(Kind::Url("it names no host".to_owned()));
+        return Err(Kind::Url(UrlRefused::NoHost));
     };
     if !url.target().is_ascii() {
-        return Err(Kind::Url("its path or query has a byte past ASCII: percent-encode it".to_owned()));
+        return Err(Kind::Url(UrlRefused::NotAscii));
     }
     let host = at.host();
-    // alloc: one per exchange, the host its connection goes to.
-    let host = host.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(host).to_owned();
+    // One per exchange, the host its connection goes to.
+    let host = String::from_str_in(host.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(host), alloc);
     Ok(Origin { https, host, port: at.port() })
 }
 
-/// `url`'s `Host`: its host as written (an IPv6 one in brackets), with its port when that is
-/// not the scheme's.
-fn host_of(url: &Url) -> String {
-    let Some(at) = url.origin().map(|it| it.at()) else { return String::new() };
+/// `url`'s `Host`, in `alloc`: its host as written (an IPv6 one in brackets), with its port
+/// when that is not the scheme's.
+fn host_of<'a>(url: &Url, alloc: SharedAlloc<'a>) -> String<SharedAlloc<'a>> {
+    let Some(at) = url.origin().map(|it| it.at()) else { return String::new_in(alloc) };
     match url.scheme().default_port() == Some(at.port()) {
-        // alloc: one per exchange, its `Host` header.
-        true => at.host().to_owned(),
-        // alloc: one per exchange, its `Host` header.
-        false => at.to_string(),
+        // One per exchange, its `Host` header.
+        true => String::from_str_in(at.host(), alloc),
+        // One per exchange, its `Host` header.
+        false => format_in!(alloc, "{at}"),
     }
 }
 
 /// `url`'s request target in absolute form, as a proxy is asked (RFC 9112 section 3.2.2): its
 /// scheme, host and port as [`host_of`] says them, path and query; no fragment.
-fn absolute_of(url: &Url) -> String {
-    // alloc: one per exchange through a proxy, its request target.
-    format!("{}://{}{}", url.scheme(), host_of(url), url.target())
+fn absolute_of<'a>(url: &Url, alloc: SharedAlloc<'a>) -> String<SharedAlloc<'a>> {
+    // One per exchange through a proxy, its request target.
+    format_in!(alloc, "{}://{}{}", url.scheme(), host_of(url, alloc), url.target())
 }
 
 /// `url`'s request target in origin form: its path and query, no fragment.
-fn target_of(url: &Url) -> String {
-    // alloc: one per exchange, its request target.
-    url.target().to_owned()
+fn target_of<'a>(url: &Url, alloc: SharedAlloc<'a>) -> String<SharedAlloc<'a>> {
+    // One per exchange, its request target.
+    String::from_str_in(url.target(), alloc)
 }

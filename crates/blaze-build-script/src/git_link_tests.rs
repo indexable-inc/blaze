@@ -8,7 +8,7 @@
 //! Each test passes as `test git_link_tests::<name> ... ok`. Without the link comparison (the
 //! old `SymlinkNotBuilt` refusal) the first fails with that refusal at its `unwrap`.
 
-use blaze_git_fetch::{Kind, Oid, sha1::sha1};
+use blaze_git_fetch::{Kind, Oid};
 use blaze_own::{AString, AVec, Alloc, Vec};
 
 use crate::git::{FileKind, FileStat, GitFiles, LinkUnread, Refused};
@@ -86,7 +86,7 @@ impl<'a> Served<'a> {
         index.extend_from_slice(&((root_line.len() + TREE.0.len()) as u32).to_be_bytes());
         index.extend_from_slice(root_line);
         index.extend_from_slice(&TREE.0);
-        let sum = sha1(&index);
+        let sum = blaze_sha1::digest(&index);
         index.extend_from_slice(&sum);
         Served { index, nodes, ino_shift }
     }

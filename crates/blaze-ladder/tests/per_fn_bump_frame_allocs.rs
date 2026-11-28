@@ -210,7 +210,7 @@ fn make_fixture() -> Fixture {
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, a).expect("names"), blaze_own::testing::bump()));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names"), blaze_own::testing::bump()));
         kept.items.push(aligned(&items_record::encode_with(c, &names, a).expect("items"), blaze_own::testing::bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         kept.expansions.push(HashMap::new());

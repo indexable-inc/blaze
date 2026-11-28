@@ -15,13 +15,11 @@
 //! process's ([`super::ids`]), so a job's scheduler is found from its id with no lock, and a
 //! key's flight from the process's key index.
 
-use std::{
+use core::{
     ops::{Deref, DerefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+use std::sync::Arc;
 
 use blaze_core::lock::LockGuard;
 use blaze_hash::hash_map;
@@ -93,7 +91,7 @@ impl Drop for Cell {
 #[cfg(test)]
 thread_local! {
     /// How many times this thread took a scheduler's lock.
-    pub(crate) static LOCKS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static LOCKS_TAKEN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 impl Scheduler {
@@ -263,7 +261,7 @@ fn index(key: Key) -> &'static Shard {
             })
             .collect()
     });
-    let hash = std::hash::BuildHasher::hash_one(&blaze_hash::FixedState, key);
+    let hash = core::hash::BuildHasher::hash_one(&blaze_hash::FixedState, key);
     &shards[(hash >> 57) as usize % SHARDS]
 }
 
@@ -400,7 +398,7 @@ fn join(a: &Arc<Cell>, b: &Arc<Cell>) {
 /// `small`'s state moves into `big`'s, both locked: its world, wakers, failures not yet told
 /// and timed waits.
 fn absorb(big: &Cell, into: &mut Domain, small: &Cell, from: &mut Domain) {
-    let world = std::mem::replace(&mut from.world, World::new(0, small.id));
+    let world = core::mem::replace(&mut from.world, World::new(0, small.id));
     into.world.absorb(world);
     into.io.append(&mut from.io);
     into.own.append(&mut from.own);

@@ -33,8 +33,8 @@
 //! against 21,955 at 4,194,304. A second run (2026-11-15, one run, this machine): 275 against
 //! 682, and 4,233 against 17,908.
 
+use core::alloc::{AllocatorClone, Layout};
 use core::{
-    alloc::{AllocatorClone, Layout},
     any::type_name,
     cell::Cell,
     marker::PhantomData,

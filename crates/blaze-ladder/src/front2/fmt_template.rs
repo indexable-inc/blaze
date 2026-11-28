@@ -17,26 +17,28 @@
 //! no row: the builder refuses that `format_args!` by name ("whose template the world does not
 //! give"), never a guessed text.
 
-use std::alloc::Global;
 use std::boxed::Box;
 use std::string::String;
 use std::vec::Vec;
 
 use blaze_build::FmtPiece;
 use blaze_lower::{Expr as LExpr, FmtPiece as LPiece, View};
+use blaze_own::{Alloc, FixedVec};
 use blaze_typeck::ExprId;
 
 use super::body::Body;
-use crate::front::string_bytes;
+use crate::front_words::string_bytes;
 
-/// One template: its pieces, whose texts point into `text`.
+/// One template: its pieces, whose texts point into `text`; both in the allocator the
+/// program keeps its literals in ([`templates`]).
 pub(crate) struct Template {
-    /// SAFETY: every `Text` here borrows from `text`'s heap buffer, which is never mutated,
+    /// SAFETY: every `Text` here borrows from `text`'s buffer, which is never mutated,
     /// replaced or freed while `self` lives (the field is private and only read; moving the
-    /// `Box` moves its pointer, never the buffer). The `'static` is never handed out:
-    /// [`Template::pieces`] ties each borrow to `&self`.
-    pieces: Box<[FmtPiece<'static>], Global>,
-    text: Box<str, Global>,
+    /// `Box` moves its pointer, never the buffer; its allocator is `'static`). The `'static`
+    /// is never handed out: [`Template::pieces`] ties each borrow to `&self`.
+    pieces: Box<[FmtPiece<'static>], Alloc<'static>>,
+    /// The joined texts, UTF-8 (each piece pushed as whole `str`s by `push_text`).
+    text: Box<[u8], Alloc<'static>>,
 }
 
 impl Template {
@@ -66,13 +68,17 @@ pub(crate) const fn argument_new_name(t: blaze_typeck::FmtTrait) -> &'static str
     }
 }
 
+/// How many formatting traits there are ([`blaze_typeck::FmtTrait`]'s variants): the most
+/// [`placeholder_traits`] answers.
+pub(crate) const FMT_TRAITS: usize = 10;
+
 /// The formatting traits `body`'s `format_args!` placeholders ask, each once, in
 /// [`blaze_typeck::FmtTrait`]'s order: what the builder will call an `rt::Argument`
 /// constructor for. A use list outside the column is the checker's `Malformed` refusal (such a
 /// body never checked), so it is not read here.
-pub(crate) fn placeholder_traits(body: &Body<'_>) -> Vec<blaze_typeck::FmtTrait, Global> {
+pub(crate) fn placeholder_traits(body: &Body<'_>) -> FixedVec<blaze_typeck::FmtTrait, FMT_TRAITS> {
     use blaze_typeck::FmtTrait;
-    const ALL: [FmtTrait; 10] = [
+    const ALL: [FmtTrait; FMT_TRAITS] = [
         FmtTrait::Display,
         FmtTrait::Debug,
         FmtTrait::LowerHex,
@@ -96,8 +102,9 @@ pub(crate) fn placeholder_traits(body: &Body<'_>) -> Vec<blaze_typeck::FmtTrait,
             }
         }
     }
-    let mut out = Vec::new_in(Global);
-    out.extend(ALL.iter().zip(seen).filter(|(_, s)| *s).map(|(&t, _)| t));
+    let mut out = FixedVec::new();
+    // Each of the `FMT_TRAITS` traits at most once: the capacity is never passed.
+    out.try_extend(ALL.iter().zip(seen).filter(|(_, s)| *s).map(|(&t, _)| t)).expect("each formatting trait at most once, FMT_TRAITS in all");
     out
 }
 
@@ -172,18 +179,28 @@ fn argument_fns(buckets: Option<&super::buckets::Buckets>, shape: blaze_typeck::
     (Some(first), 1 + fns.filter(|&k| k != first).count())
 }
 
-/// Every `format_args!` of `body` whose template could be made, by expression, sorted.
-pub(crate) fn templates(body: &Body<'_>) -> Vec<(ExprId, Template), Global> {
+/// A `format_args!` whose lowering's rows the view does not hold: a malformed lowering, never
+/// a template "not made" (the module doc's refusals are of what the text writes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TemplateUnread {
+    pub expr: ExprId,
+    pub what: &'static str,
+}
+
+/// Every `format_args!` of `body` whose template could be made, by expression, sorted; `Err`
+/// for the first whose lowering's rows could not be read. All in `alloc`, the allocator the
+/// program keeps the body's literals in (program.rs `Literals`).
+pub(crate) fn templates(body: &Body<'_>, alloc: Alloc<'static>) -> Result<Vec<(ExprId, Template), Alloc<'static>>, TemplateUnread> {
     let view = body.lowered.view();
-    let mut out = Vec::new_in(Global);
+    let mut out = Vec::new_in(alloc);
     for (e, x) in body.typeck.exprs.iter().enumerate() {
         let blaze_typeck::Expr::FormatArgs { .. } = x else { continue };
         let id = ExprId(e as u32);
-        if let Some(t) = template(&view, id) {
+        if let Some(t) = template(&view, id, alloc)? {
             out.push((id, t));
         }
     }
-    out
+    Ok(out)
 }
 
 /// A piece before its text is placed: a range of the joined text, or a placeholder.
@@ -192,18 +209,33 @@ enum Part {
     Arg(usize, usize),
 }
 
-fn template(view: &View<'_>, id: ExprId) -> Option<Template> {
-    let LExpr::FormatArgs { row } = view.expr(id).ok()? else { return None };
-    let f = view.format_args(view.row(row).ok()?).ok()?;
-    let source = view.text_at(f.template).ok()?;
-    let raw = is_raw(view.text_at(view.expr_range(id).ok()?).ok()?, source)?;
-    let mut text = String::new();
-    let mut parts: Vec<Part, Global> = Vec::new_in(Global);
-    for &n in view.rows(f.pieces).ok()? {
-        match view.fmt_piece(n).ok()? {
+/// The `map_err` of a view read of `expr`'s lowering that failed, naming `what`. A generic fn,
+/// not a closure: the view's reads fail with two error types (`BadRow`, `TextAt`), and a
+/// closure's parameter would take the first one's.
+fn unread_at<E>(expr: ExprId, what: &'static str) -> impl FnOnce(E) -> TemplateUnread {
+    move |_| TemplateUnread { expr, what }
+}
+
+/// `Ok(None)`: the text is one the module doc refuses (the builder names it); `Err`: a row of
+/// the lowering the view does not hold. The template's text and pieces are in `alloc`, as is
+/// the scratch of its cutting.
+fn template(view: &View<'_>, id: ExprId, alloc: Alloc<'static>) -> Result<Option<Template>, TemplateUnread> {
+    let LExpr::FormatArgs { row } = view.expr(id).map_err(unread_at(id, "its expression row"))? else {
+        return Err(TemplateUnread { expr: id, what: "its expression row, which is no `FormatArgs`" });
+    };
+    let f = view.format_args(view.row(row).map_err(unread_at(id, "its `FormatArgs` row"))?).map_err(unread_at(id, "its `FormatArgs` row"))?;
+    let source = view.text_at(f.template).map_err(unread_at(id, "its template's text"))?;
+    let whole = view.text_at(view.expr_range(id).map_err(unread_at(id, "its range"))?).map_err(unread_at(id, "its text"))?;
+    let Some(raw) = is_raw(whole, source) else { return Ok(None) };
+    let mut text: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
+    let mut parts: Vec<Part, Alloc<'static>> = Vec::new_in(alloc);
+    for &n in view.rows(f.pieces).map_err(unread_at(id, "its pieces"))? {
+        match view.fmt_piece(n).map_err(unread_at(id, "a piece"))? {
             LPiece::Text(r) => {
                 let start = text.len();
-                push_text(view.text_at(r).ok()?, raw, &mut text)?;
+                if push_text(view.text_at(r).map_err(unread_at(id, "a piece's text"))?, raw, &mut text, alloc).is_none() {
+                    return Ok(None);
+                }
                 if text.len() > start {
                     parts.push(Part::Text(start, text.len()));
                 }
@@ -211,35 +243,42 @@ fn template(view: &View<'_>, id: ExprId) -> Option<Template> {
             LPiece::Arg { spec, .. } => {
                 // The spec's escapes are the template string's, processed the same way.
                 let start = text.len();
-                push_text(view.text_at(spec).ok()?, raw, &mut text)?;
+                if push_text(view.text_at(spec).map_err(unread_at(id, "a placeholder's spec"))?, raw, &mut text, alloc).is_none() {
+                    return Ok(None);
+                }
                 parts.push(Part::Arg(start, text.len()));
             }
         }
     }
     if f.newline {
         let start = text.len();
-        text.push('\n');
+        text.push(b'\n');
         parts.push(Part::Text(start, text.len()));
     }
-    let text: Box<str, Global> = text.into_boxed_str();
-    let mut pieces = Vec::with_capacity_in(parts.len(), Global);
+    let text: Box<[u8], Alloc<'static>> = text.into_boxed_slice();
+    let mut pieces = Vec::with_capacity_in(parts.len(), alloc);
+    // The parts' ranges were cut from `text` above at char boundaries (`push_text` pushes whole
+    // `str`s), so the text is UTF-8 and each range is in it: an invariant, named if it ever
+    // breaks.
+    let cut = TemplateUnread { expr: id, what: "a piece's range in the joined text (an invariant of `template`)" };
+    let joined = core::str::from_utf8(&text).map_err(|_| cut)?;
     for p in parts.iter() {
         pieces.push(match *p {
             Part::Text(s, e) => {
-                let piece: *const str = text.get(s..e)?;
+                let piece: *const str = joined.get(s..e).ok_or(cut)?;
                 // SAFETY: `piece` points into `text`'s heap buffer, which the `Template` made
                 // below owns unchanged for as long as it holds `pieces` (its field doc).
                 FmtPiece::Text(unsafe { &*piece })
             }
             Part::Arg(s, e) => {
-                let spec: *const str = text.get(s..e)?;
+                let spec: *const str = joined.get(s..e).ok_or(cut)?;
                 // SAFETY: as for `Text` above: `spec` points into `text`'s heap buffer, which
                 // the `Template` made below owns unchanged for as long as it holds `pieces`.
                 FmtPiece::Arg { spec: unsafe { &*spec } }
             }
         });
     }
-    Some(Template { pieces: pieces.into_boxed_slice(), text })
+    Ok(Some(Template { pieces: pieces.into_boxed_slice(), text }))
 }
 
 /// Whether the template whose contents are `source` is a raw string in `whole`, the
@@ -256,8 +295,9 @@ fn is_raw(whole: &str, source: &str) -> Option<bool> {
 }
 
 /// Appends the output of template text `src` to `out`: `{{` and `}}` as one brace each, then
-/// (in a non-raw string) its escapes processed.
-fn push_text(src: &str, raw: bool, out: &mut String) -> Option<()> {
+/// (in a non-raw string) its escapes processed; whole UTF-8 `str`s only. `scratch` holds the
+/// unescaped bytes for the call.
+fn push_text(src: &str, raw: bool, out: &mut Vec<u8, Alloc<'_>>, scratch: Alloc<'_>) -> Option<()> {
     let mut braces = String::with_capacity(src.len() + 2);
     if !raw {
         braces.push('"');
@@ -271,13 +311,13 @@ fn push_text(src: &str, raw: bool, out: &mut String) -> Option<()> {
     if raw {
         let mut ok = true;
         parser::unescape::check_raw_str(&braces, |_, unit| match unit {
-            Ok(c) => out.push(c),
+            Ok(c) => out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
             Err(_) => ok = false,
         });
         return ok.then_some(());
     }
     braces.push('"');
-    let bytes = string_bytes(&braces)?;
-    out.push_str(core::str::from_utf8(&bytes).ok()?);
+    let bytes = string_bytes(&braces, scratch)?;
+    out.extend_from_slice(core::str::from_utf8(&bytes).ok()?.as_bytes());
     Some(())
 }

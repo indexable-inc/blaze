@@ -78,8 +78,8 @@ mod verified_tests;
 #[cfg(test)]
 mod writer_tests;
 
+use core::alloc::Allocator;
 use core::{
-    alloc::Allocator,
     fmt,
     marker::PhantomData,
     mem::{align_of, offset_of, size_of},
@@ -171,13 +171,6 @@ pub trait WordTables {
 }
 
 impl<A: Allocator> WordTables for blaze_own::Vec<WordTable, A> {
-    fn push_table(&mut self, table: WordTable) {
-        self.push(table);
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl<A: Allocator> WordTables for alloc::vec::Vec<WordTable, A> {
     fn push_table(&mut self, table: WordTable) {
         self.push(table);
     }

@@ -275,7 +275,7 @@ pub(super) fn from_store<'a>(
     }
     let mut seen = vec![false; lock.packages.len()];
     while let Some(id) = todo.pop() {
-        if std::mem::replace(&mut seen[id.index()], true) {
+        if core::mem::replace(&mut seen[id.index()], true) {
             continue;
         }
         todo.extend(lock.package(id).deps.iter().copied());
@@ -373,7 +373,7 @@ pub(super) fn from_store<'a>(
                     .read("Cargo.toml", std::alloc::Global)
                     .map_err(|why| refused(&record, format!("{}", Shown(&why))))?
                     .ok_or_else(|| refused(&record, "the crate's record holds no Cargo.toml".to_owned()))?;
-                let text = std::str::from_utf8(file.bytes.as_slice()).map_err(|error| refused(&record, format!("its Cargo.toml is not UTF-8: {error}")))?;
+                let text = core::str::from_utf8(file.bytes.as_slice()).map_err(|error| refused(&record, format!("its Cargo.toml is not UTF-8: {error}")))?;
                 let path = Path::new(&format!("{}-{}", package.name, package.version)).join("Cargo.toml");
                 member_dependencies::rewritten_manifest(text, &path, requested.as_slice(), alloc)?
             }
@@ -521,7 +521,7 @@ impl<'a> Requests<'a> {
         let mut todo: AVec<'a, LockId> = (0..below.len()).filter(|&at| below[at]).map(|at| LockId(at as u32)).collect_in(alloc);
         while let Some(id) = todo.pop() {
             for &dep in lock.package(id).deps.iter() {
-                if !std::mem::replace(&mut below[dep.index()], true) {
+                if !core::mem::replace(&mut below[dep.index()], true) {
                     todo.push(dep);
                 }
             }
@@ -580,7 +580,7 @@ fn manifest_in_record(store: &Path, unit: &Unit<'_, '_>) -> Result<Option<String
         .read("Cargo.toml", std::alloc::Global)
         .map_err(|why| refuse(format!("{}", Shown(&why))))?
         .ok_or_else(|| refuse("the crate's record holds no Cargo.toml".to_owned()))?;
-    let text = std::str::from_utf8(file.bytes.as_slice()).map_err(|error| refuse(format!("its Cargo.toml is not UTF-8: {error}")))?;
+    let text = core::str::from_utf8(file.bytes.as_slice()).map_err(|error| refuse(format!("its Cargo.toml is not UTF-8: {error}")))?;
     Ok(Some(text.to_owned()))
 }
 
@@ -633,7 +633,9 @@ fn write_package(dir: &Path, view: &PackView<'_>, manifest: Option<&str>, checks
         if !files.is_empty() {
             files.push(',');
         }
-        let quoted = serde_json::to_string(entry.path).map_err(|error| Failure::Manifest { path: record.to_owned(), why: error.to_string() })?;
+        // A string as compact JSON writes it (`json::to_string`'s escapes are the ones this
+        // file always had), so the file is the same bytes.
+        let quoted = blaze_script::json::to_string(&blaze_script::json::text(entry.path));
         files.push_str(&format!("{quoted}:\"{}\"", sha256(bytes)));
     }
     write(&dir.join(".cargo-checksum.json"), format!("{{\"files\":{{{files}}},\"package\":\"{checksum}\"}}"))
@@ -654,11 +656,7 @@ mod tests {
     const NO_STD: &str = "version = 4\n";
 
     fn sha(text: &str) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (at, byte) in out.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).expect("hex");
-        }
-        out
+        blaze_hex::decode_array(text.as_bytes()).expect("hex")
     }
 
     /// A fresh folder of the test's own.

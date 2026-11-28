@@ -11,7 +11,9 @@
 //! ```
 //!
 //! The exit status is 1 when anything failed, erred or was unmeasured; else 0. The file is the
-//! Python's byte for byte but for the times and the host (`json.dumps(result, indent=1)`):
+//! Python's byte for byte but for the times, the host, and a fact that could not be read
+//! (the host's or the commit: `{"unreadable": why}`, where report.py wrote `""` or `null`)
+//! (`json.dumps(result, indent=1)`):
 //!
 //! ```text
 //! {"script": "oracle.py", "engine": {...}, "host": {...}, "commit": "...", "started": "...",
@@ -21,10 +23,9 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
-
 use crate::{
     engine::{EngineSpec, Fault, root},
+    json::{self, Map, Put, Value},
     pyfmt::float_repr,
     pyjson::dumps_indent,
     pypath::pure_path,
@@ -74,11 +75,14 @@ impl Number {
         }
     }
 
+    /// The number as JSON; a NaN or infinite float is null, as it was before blaze-json (see
+    /// [`crate::json`]; report.py wrote `NaN`).
     pub fn to_value(&self) -> Value {
         match self {
-            Number::Int(n) => Value::from(*n),
-            Number::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
-            Number::Str(s) => Value::String(s.clone()),
+            Number::Int(n) => json::of(n),
+            Number::Float(f) if !f.is_finite() => Value::Null,
+            Number::Float(f) => Value::Float(*f),
+            Number::Str(s) => json::text(s),
             Number::Bool(b) => Value::Bool(*b),
             Number::None => Value::Null,
         }
@@ -137,13 +141,8 @@ impl Outcome {
 
     /// `dataclasses.asdict(outcome)`.
     pub fn to_value(&self) -> Value {
-        let mut out = Map::new();
-        out.insert("name".to_owned(), Value::String(self.name.clone()));
-        out.insert("verdict".to_owned(), Value::String(self.verdict.name().to_owned()));
-        out.insert("detail".to_owned(), Value::String(self.detail.clone()));
-        let numbers: Map<String, Value> = self.numbers.iter().map(|(k, v)| (k.clone(), v.to_value())).collect();
-        out.insert("numbers".to_owned(), Value::Object(numbers));
-        Value::Object(out)
+        let numbers = json::object(self.numbers.iter().map(|(k, v)| (k, v.to_value())));
+        crate::json!({"name": self.name, "verdict": self.verdict.name(), "detail": self.detail, "numbers": numbers})
     }
 
     /// The line `Report.add` prints: `PASS       name  k=v  first line of the detail`.
@@ -155,12 +154,37 @@ impl Outcome {
     }
 }
 
-/// The last commit of the checkout, or None.
-pub fn commit() -> Option<String> {
-    let root = root();
-    let ran = crate::run(&["git", "-C", &root.display().to_string(), "rev-parse", "HEAD"], Path::new(".")).ok()?;
+/// A fact of the result that could not be read, as it is written: `{"unreadable": "<cause>"}`,
+/// never an empty string, a `null` or a number that reads as a value (rule 61: a measurement
+/// rests on the facts its report states).
+pub fn unreadable(cause: String) -> Value {
+    crate::json!({"unreadable": cause})
+}
+
+/// A fact read, or [`unreadable`] with why.
+fn fact(read: Result<Value, String>) -> Value {
+    read.unwrap_or_else(unreadable)
+}
+
+/// What `argv` printed, stripped: `Err` with why when it did not start, exited other than 0 or
+/// printed nothing.
+fn said_by(argv: &[&str]) -> Result<String, String> {
+    let shown = argv.join(" ");
+    let ran = crate::run(argv, Path::new("/"))?;
+    if ran.status != 0 {
+        return Err(format!("`{shown}` exited {}: {}", ran.status, pystr::strip(&ran.err())));
+    }
     let said = pystr::strip(&ran.out()).to_owned();
-    (!said.is_empty()).then_some(said)
+    if said.is_empty() {
+        return Err(format!("`{shown}` printed nothing"));
+    }
+    Ok(said)
+}
+
+/// The last commit of the checkout, or why it could not be read.
+pub fn commit() -> Result<String, String> {
+    let root = root();
+    said_by(&["git", "-C", &root.display().to_string(), "rev-parse", "HEAD"])
 }
 
 #[cfg(target_os = "linux")]
@@ -170,73 +194,83 @@ const SC_NPROCESSORS_ONLN: std::ffi::c_int = 58;
 
 /// `os.cpu_count()`: `sysconf(_SC_NPROCESSORS_ONLN)`, as Python 3.13 asks it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn cpu_count() -> Option<i64> {
+fn cpu_count() -> Result<i64, String> {
     unsafe extern "C" {
         fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
     }
     // SAFETY: sysconf takes a constant and reads no memory of the caller's.
     let n = unsafe { sysconf(SC_NPROCESSORS_ONLN) };
-    (n >= 1).then_some(i64::from(n))
+    if n < 1 {
+        return Err(format!("sysconf(_SC_NPROCESSORS_ONLN) answered {n}: {}", std::io::Error::last_os_error()));
+    }
+    Ok(i64::from(n))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn cpu_count() -> Option<i64> {
-    None
+fn cpu_count() -> Result<i64, String> {
+    Err(format!("no probe of the machine's cores on {}", std::env::consts::OS))
 }
 
-/// `len(os.sched_getaffinity(0))` on Linux; `os.cpu_count()` elsewhere.
+/// `len(os.sched_getaffinity(0))` on Linux; `os.cpu_count()` elsewhere. On Linux a mask that
+/// cannot be read is unreadable, never the machine's count in its place: the cores a run may
+/// use are what a per-core measure divides by.
 #[cfg(target_os = "linux")]
-fn cores() -> Option<i64> {
+fn cores() -> Result<i64, String> {
     unsafe extern "C" {
         fn sched_getaffinity(pid: std::ffi::c_int, size: usize, mask: *mut u8) -> std::ffi::c_int;
     }
     let mut mask = [0u8; 128];
     // SAFETY: the mask is 128 bytes, the size given; pid 0 is this process.
     if unsafe { sched_getaffinity(0, mask.len(), mask.as_mut_ptr()) } != 0 {
-        return cpu_count();
+        return Err(format!("sched_getaffinity of this process: {}", std::io::Error::last_os_error()));
     }
-    Some(mask.iter().map(|b| i64::from(b.count_ones())).sum())
+    Ok(mask.iter().map(|b| i64::from(b.count_ones())).sum())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn cores() -> Option<i64> {
+fn cores() -> Result<i64, String> {
     cpu_count()
 }
 
-fn uname(flag: &str) -> String {
-    crate::run(&["uname", flag], Path::new("/")).map(|it| pystr::strip(&it.out()).to_owned()).unwrap_or_default()
+fn uname(flag: &str) -> Result<String, String> {
+    said_by(&["uname", flag])
 }
 
-fn memory_gib() -> Option<f64> {
-    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-        let kb = text.lines().find(|line| line.starts_with("MemTotal:")).and_then(|line| line.split_whitespace().nth(1));
-        if let Some(Ok(kb)) = kb.map(str::parse::<u64>) {
-            return Some(crate::py_round(kb as f64 / f64::from(1u32 << 20), 1));
-        }
-    }
-    if cfg!(target_os = "macos") {
-        let out = crate::run(&["sysctl", "-n", "hw.memsize"], Path::new("/")).map(|it| pystr::strip(&it.out()).to_owned()).ok()?;
-        if !out.is_empty() && out.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(crate::py_round(out.parse::<f64>().ok()? / f64::from(1u32 << 30), 1));
-        }
-    }
-    None
+/// The machine's memory in GiB, to one place: `/proc/meminfo`'s `MemTotal` on Linux,
+/// `sysctl -n hw.memsize` on macOS.
+#[cfg(target_os = "linux")]
+fn memory_gib() -> Result<f64, String> {
+    let text = std::fs::read_to_string("/proc/meminfo").map_err(|e| crate::os_error(&e, "/proc/meminfo"))?;
+    let line = text.lines().find(|line| line.starts_with("MemTotal:")).ok_or("/proc/meminfo has no MemTotal line")?;
+    let kb = line.split_whitespace().nth(1).and_then(|it| it.parse::<u64>().ok()).ok_or_else(|| format!("/proc/meminfo's {line:?} holds no count of kB"))?;
+    Ok(crate::py_round(kb as f64 / f64::from(1u32 << 20), 1))
 }
 
-/// What the run was on.
+#[cfg(target_os = "macos")]
+fn memory_gib() -> Result<f64, String> {
+    let out = said_by(&["sysctl", "-n", "hw.memsize"])?;
+    let bytes = out.parse::<u64>().map_err(|e| format!("`sysctl -n hw.memsize` said {out:?}, no count of bytes: {e}"))?;
+    Ok(crate::py_round(bytes as f64 / f64::from(1u32 << 30), 1))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn memory_gib() -> Result<f64, String> {
+    Err(format!("no probe of the machine's memory on {}", std::env::consts::OS))
+}
+
+/// What the run was on. A fact that could not be read is [`unreadable`] with why.
 pub fn host() -> Value {
-    let opt = |n: Option<i64>| n.map_or(Value::Null, Value::from);
-    let mut out = Map::new();
-    out.insert("os".to_owned(), Value::String(uname("-s")));
-    out.insert("arch".to_owned(), Value::String(uname("-m")));
-    out.insert("kernel".to_owned(), Value::String(uname("-r")));
-    out.insert("cores".to_owned(), opt(cores()));
-    out.insert("machine_cores".to_owned(), opt(cpu_count()));
-    out.insert("memory_gib".to_owned(), memory_gib().map_or(Value::Null, |f| Number::Float(f).to_value()));
+    let mut out = json::map();
+    out.put("os", fact(uname("-s").map(|it| json::text(&it))));
+    out.put("arch", fact(uname("-m").map(|it| json::text(&it))));
+    out.put("kernel", fact(uname("-r").map(|it| json::text(&it))));
+    out.put("cores", fact(cores().map(|it| json::of(&it))));
+    out.put("machine_cores", fact(cpu_count().map(|it| json::of(&it))));
+    out.put("memory_gib", fact(memory_gib().map(|f| Number::Float(f).to_value())));
     #[allow(clippy::disallowed_methods, reason = "report.py's field, read where it is used as the Python read it")]
     let name = std::env::var("BLAZE_BENCH_MACHINE").ok();
-    out.insert("name".to_owned(), name.map_or(Value::Null, Value::String));
-    Value::Object(out)
+    out.put("name", json::of(&name));
+    Value::Map(out)
 }
 
 /// A run's result, built one outcome at a time.
@@ -247,7 +281,7 @@ pub struct Report {
     pub out: Option<PathBuf>,
     pub started: String,
     pub outcomes: Vec<Outcome>,
-    pub extra: Map<String, Value>,
+    pub extra: Map,
 }
 
 impl Report {
@@ -258,7 +292,7 @@ impl Report {
             out: (!out.is_empty()).then(|| PathBuf::from(pure_path(out))),
             started: crate::utc_now(),
             outcomes: Vec::new(),
-            extra: Map::new(),
+            extra: json::map(),
         }
     }
 
@@ -314,20 +348,20 @@ impl Report {
         counts
     }
 
-    /// The result as written, with `host` and `commit` given.
-    pub fn result(&self, host: Value, commit: Option<String>, ended: &str) -> Value {
-        let mut result = Map::new();
-        result.insert("script".to_owned(), Value::String(self.script.clone()));
-        result.insert("engine".to_owned(), self.engine.to_value());
-        result.insert("host".to_owned(), host);
-        result.insert("commit".to_owned(), commit.map_or(Value::Null, Value::String));
-        result.insert("started".to_owned(), Value::String(self.started.clone()));
-        result.insert("ended".to_owned(), Value::String(ended.to_owned()));
-        result.insert("outcomes".to_owned(), Value::Array(self.outcomes.iter().map(Outcome::to_value).collect()));
-        let counts: Map<String, Value> = self.counts().into_iter().map(|(v, n)| (v.name().to_owned(), Value::from(n))).collect();
-        result.insert("counts".to_owned(), Value::Object(counts));
-        result.insert("extra".to_owned(), Value::Object(self.extra.clone()));
-        Value::Object(result)
+    /// The result as written, with `host` and `commit` given (a commit that could not be read
+    /// is [`unreadable`] with why).
+    pub fn result(&self, host: Value, commit: Result<String, String>, ended: &str) -> Value {
+        let mut result = json::map();
+        result.put("script", json::text(&self.script));
+        result.put("engine", self.engine.to_value());
+        result.put("host", host);
+        result.put("commit", fact(commit.map(|it| json::text(&it))));
+        result.put("started", json::text(&self.started));
+        result.put("ended", json::text(ended));
+        result.put("outcomes", json::list(self.outcomes.iter().map(Outcome::to_value)));
+        result.put("counts", json::object(self.counts().into_iter().map(|(v, n)| (v.name(), json::of(&n)))));
+        result.put("extra", Value::Map(self.extra.clone()));
+        Value::Map(result)
     }
 
     /// The closing line: `<script>: 1 error, 3 pass; result <out>`.
@@ -386,10 +420,11 @@ mod tests {
         rep.started = "2026-11-11T00:00:00Z".to_owned();
         rep.add("a", Verdict::Error, "d", vec![("x", Number::Float(2.0))]);
         rep.add("b", Verdict::Pass, "", vec![]);
-        rep.extra.insert("work".to_owned(), Value::String("/w".to_owned()));
-        let said = dumps_indent(&rep.result(Value::Object(Map::new()), None, "2026-11-11T00:00:01Z"), 1);
-        // json.dumps(result, indent=1) of report.py's dict, by Python 3.13.
-        let want = "{\n \"script\": \"s.py\",\n \"engine\": {\n  \"kind\": \"v2\",\n  \"blaze\": \"b\",\n  \"backend\": \"cranelift\",\n  \"dev_backend\": \"default\"\n },\n \"host\": {},\n \"commit\": null,\n \"started\": \"2026-11-11T00:00:00Z\",\n \"ended\": \"2026-11-11T00:00:01Z\",\n \"outcomes\": [\n  {\n   \"name\": \"a\",\n   \"verdict\": \"error\",\n   \"detail\": \"d\",\n   \"numbers\": {\n    \"x\": 2.0\n   }\n  },\n  {\n   \"name\": \"b\",\n   \"verdict\": \"pass\",\n   \"detail\": \"\",\n   \"numbers\": {}\n  }\n ],\n \"counts\": {\n  \"error\": 1,\n  \"pass\": 1\n },\n \"extra\": {\n  \"work\": \"/w\"\n }\n}";
+        rep.extra.put("work", json::text("/w"));
+        let said = dumps_indent(&rep.result(Value::Map(json::map()), Err("no checkout".to_owned()), "2026-11-11T00:00:01Z"), 1);
+        // json.dumps(result, indent=1) of report.py's dict, by Python 3.13, but for a commit
+        // that could not be read: `{"unreadable": why}` (report.py wrote `null`).
+        let want = "{\n \"script\": \"s.py\",\n \"engine\": {\n  \"kind\": \"v2\",\n  \"blaze\": \"b\",\n  \"backend\": \"cranelift\",\n  \"dev_backend\": \"default\"\n },\n \"host\": {},\n \"commit\": {\n  \"unreadable\": \"no checkout\"\n },\n \"started\": \"2026-11-11T00:00:00Z\",\n \"ended\": \"2026-11-11T00:00:01Z\",\n \"outcomes\": [\n  {\n   \"name\": \"a\",\n   \"verdict\": \"error\",\n   \"detail\": \"d\",\n   \"numbers\": {\n    \"x\": 2.0\n   }\n  },\n  {\n   \"name\": \"b\",\n   \"verdict\": \"pass\",\n   \"detail\": \"\",\n   \"numbers\": {}\n  }\n ],\n \"counts\": {\n  \"error\": 1,\n  \"pass\": 1\n },\n \"extra\": {\n  \"work\": \"/w\"\n }\n}";
         assert_eq!(said, want);
         assert!(rep.out.is_none() && rep.summary() == "s.py: 1 error, 1 pass");
     }

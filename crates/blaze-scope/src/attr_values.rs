@@ -1156,7 +1156,7 @@ mod tests {
             let erased = blaze_own::Erased::new(&frame);
             let bump = erased.bump();
             let alloc = bump.alloc();
-            let names = crate::names_record::encode(c, alloc).unwrap_or_else(|e| panic!("the names record was not written: {e:?}"));
+            let names = crate::names_record::encode(blaze_own::Arena::of(bump), c).unwrap_or_else(|e| panic!("the names record was not written: {e:?}"));
             let items = crate::items_record::encode(c, alloc).unwrap_or_else(|e| panic!("the items record was not written: {e:?}"));
             let table = crate::names_cells::crate_table(c, &names, &items, &[], bump).unwrap_or_else(|e| panic!("the cell table: {e:?}"));
             crate::names_cells::seen_in(&table, crate::names_cells::NameCell::Item { key }.key()).unwrap_or_else(|e| panic!("the `Item` cell: {e:?}"))

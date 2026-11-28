@@ -69,7 +69,7 @@ fn a_read_list_keeps_the_buckets_of_the_crates_its_body_sees() {
         rows.iter().filter(|r| sight.sees_read(r)).count()
     };
 
-    let b = Buckets::lazy(&names);
+    let b = Buckets::lazy_in(&names, blaze_own::testing::heap().alloc());
     assert!(
         matches!(b.sight_made(Seen::From(core)), Err(Unseen::NotMade { krate }) if krate == core),
         "before any trait question of core's bodies, core's sight is refused by name, never the program's"
@@ -86,7 +86,7 @@ fn a_read_list_keeps_the_buckets_of_the_crates_its_body_sees() {
     assert_eq!(kept(&b, Seen::Program), 3, "a ground question's rows are the whole program's");
 
     // The control: the cause removed, core's rows keep the program's crate's bucket again.
-    let mut planted = Buckets::lazy(&names);
+    let mut planted = Buckets::lazy_in(&names, blaze_own::testing::heap().alloc());
     planted.plant_whole_program_sight();
     let _ = planted.sight(&names, Seen::From(core), a).unwrap_or_else(|e| panic!("core's planted sight: {e}"));
     let planted_kept = kept(&planted, Seen::From(core));

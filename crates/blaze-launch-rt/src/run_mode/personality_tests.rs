@@ -226,20 +226,6 @@ fn run(bind: bool) -> Seen {
     Seen { placed, memory, p_local }
 }
 
-/// One unsigned LEB128 number at `bytes[*at..]`, `*at` moved past it.
-fn uleb(bytes: &[u8], at: &mut usize) -> u64 {
-    let (mut value, mut shift) = (0u64, 0u32);
-    loop {
-        let byte = bytes[*at];
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return value;
-        }
-        shift += 7;
-    }
-}
-
 /// The personality routine's address a CIE names, read the way an unwinder reads it: the
 /// length and the CIE id, the version, the augmentation string (which must be `zPLR`: a
 /// personality, then an LSDA and an FDE encoding), the code and data alignment factors and the
@@ -251,10 +237,10 @@ fn cie_personality(entry: &[u8]) -> u64 {
     let end = 9 + entry[9..].iter().position(|&b| b == 0).expect("the augmentation string ends");
     assert_eq!(&entry[9..end], b"zPLR", "a CIE of an entry with a landing row names a personality");
     let mut at = end + 1;
-    uleb(entry, &mut at); // code alignment factor
-    uleb(entry, &mut at); // data alignment factor (an SLEB: one byte either way, skipped alike)
-    uleb(entry, &mut at); // return address register
-    let data = uleb(entry, &mut at);
+    blaze_leb128::skip(entry, &mut at).expect("the code alignment factor");
+    blaze_leb128::skip(entry, &mut at).expect("the data alignment factor");
+    blaze_leb128::skip(entry, &mut at).expect("the return address register");
+    let data = blaze_leb128::read_u64(entry, &mut at).expect("the augmentation data's length");
     assert_eq!(data, 1 + 8 + 1 + 1, "the augmentation data: P (encoding and address), L, R");
     assert_eq!(entry[at], ABSPTR, "the personality's address is an absptr");
     let word: [u8; 8] = entry[at + 1..at + 9].try_into().expect("eight bytes");

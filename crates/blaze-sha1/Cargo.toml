@@ -1,0 +1,23 @@
+[package]
+name = "blaze-sha1"
+description = "blaze's one SHA-1 (FIPS 180-4) and HMAC-SHA-1 (RFC 2104), for what names things by SHA-1 (git's object ids, the WebSocket handshake, HOTP/TOTP), never for trust; no dependencies, `no_std`, no allocation"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[dev-dependencies]
+# The tests' digests compared as hex.
+blaze-hex.workspace = true
+
+[lints]
+workspace = true

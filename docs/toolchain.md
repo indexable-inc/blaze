@@ -46,7 +46,7 @@ the standard library is part of a compiler.
   (`crates/blaze-toolchain`). Where
   `rust-src` is still installed it is for something that is not blaze: CI's `cargo` job
   (`.github/actions/toolchain`, [harness.md](harness.md#ci)), rust-analyzer
-  in an editor of this repository (the dev shell of `flake.nix`), and `harness/library.py`,
+  in an editor of this repository, and `harness/library.py`,
   which imports `library/` from the nightly's `rust-src` tarball.
 - **Who uses it:** a build script's `RUSTC` and `RUSTDOC` are answered by blaze itself
   (`crates/blaze-build-script`), from the recorded answers `pins/answers/rustc.json`
@@ -60,8 +60,7 @@ the standard library is part of a compiler.
 Building blaze itself takes one more pinned piece, LLVM: `pins/llvm.json` names
 its commit and version (23.1.4, our fork's `ix/23.x`) and the sha256 of each target's release
 archive. llvm-sys's build script takes it from `LLVM_SYS_231_PREFIX`, which
-`.github/scripts/llvm.py` with `{"command": "fetch", ...}` fills by that sha256 (`nix develop`
-sets it to the same archive). For a target with no archive, the `llvm` workflow (`.github/workflows/llvm.yaml`) builds one. llvm-sys's build script refuses any other prefix with one error before anything links it
+`.github/scripts/llvm.py` with `{"command": "fetch", ...}` fills by that sha256. For a target with no archive, the `llvm` workflow (`.github/workflows/llvm.yaml`) builds one. llvm-sys's build script refuses any other prefix with one error before anything links it
 ([contributing.md](contributing.md#llvm)). The LLVM inside a blaze binary
 is not a toolchain for projects: it builds them with the toolchain above. Its MC assembler is
 what assembles `asm!`, `naked_asm!` and `global_asm!` in process, never the machine's clang or

@@ -21,7 +21,7 @@
 //! this module. Reads cost the same either way: a column derefs to a slice once, and every
 //! index into it is bounds-checked as a `Box<[T]>`'s is.
 
-use std::{
+use core::{
     alloc::{Allocator as _, Layout},
     fmt,
     hash::{Hash, Hasher},
@@ -59,8 +59,8 @@ unsafe impl Plain for u64 {}
 const _: () = assert!(
     size_of::<(u32, u32)>() == 8
         && align_of::<(u32, u32)>() == 4
-        && std::mem::offset_of!((u32, u32), 0) == 0
-        && std::mem::offset_of!((u32, u32), 1) == 4
+        && core::mem::offset_of!((u32, u32), 0) == 0
+        && core::mem::offset_of!((u32, u32), 1) == 4
 );
 
 /// A kind's side-table entry as stored: the element's `u32`, the kind's `u16`, two bytes of
@@ -68,8 +68,8 @@ const _: () = assert!(
 const _: () = assert!(
     size_of::<(u32, u16)>() == 8
         && align_of::<(u32, u16)>() == 4
-        && std::mem::offset_of!((u32, u16), 0) == 0
-        && std::mem::offset_of!((u32, u16), 1) == 4
+        && core::mem::offset_of!((u32, u16), 0) == 0
+        && core::mem::offset_of!((u32, u16), 1) == 4
 );
 
 /// Values a column may be borrowed from stored bytes of: any bytes of their size are a valid
@@ -351,7 +351,7 @@ impl<T: fmt::Debug> fmt::Debug for Col<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem::size_of, ops::Range};
+    use core::{mem::size_of, ops::Range};
 
     use blaze_bytes::Bytes;
     use blaze_ids::rng::SplitMix64;

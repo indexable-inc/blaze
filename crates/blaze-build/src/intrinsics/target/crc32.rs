@@ -132,9 +132,8 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, f: Crc32Fn, crc: Va
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use blaze_lir::builder::{Param, Variadic};
+    use blaze_own::testing::TestHeap;
     use blaze_lir::eval::{Outcome, Val, run_in};
     use blaze_lir::func::{BlockKind, Conv, Func};
     use blaze_lir::{Builder, Full, Ty};
@@ -156,7 +155,7 @@ mod tests {
     }
 
     fn run_lir(f: Crc32Fn, crc: u32, data: u64) -> u32 {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
@@ -165,8 +164,8 @@ mod tests {
         let v_data = b.iconst(f.data_ty(), u128::from(data));
         let res = build(&mut b, f, v_crc, v_data);
         b.ret(&[res]);
-        let func: Func<Global> = b.finish_checked().expect("valid CRC32 LIR");
-        match run_in(func.view(), &[], 1_000_000, Global).expect("LIR eval") {
+        let func: Func<TestHeap> = b.finish_checked().expect("valid CRC32 LIR");
+        match run_in(func.view(), &[], 1_000_000, TestHeap).expect("LIR eval") {
             Outcome::Returned(v) => match v.first() {
                 Some(Val::Int(x)) => u32::try_from(*x).expect("u32 bits"),
                 other => panic!("expected Int, got {other:?}"),

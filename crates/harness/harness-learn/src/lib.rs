@@ -14,8 +14,18 @@
 //!   pulled back in when it is missed ([`Memory::review`]). What is due is a review run ([`Progress::due`]).
 //! - **Mastery is visible.** A lesson's and a course's share learned come from those memories ([`Progress::mastery`]).
 //!
-//! The host draws a [`Run`]'s [`View`], sends it [`Input`]s, and persists [`Progress`] (it is plain data, serde both
-//! ways). Days are passed in as a count since any fixed epoch ([`Day`]), so nothing here reads a clock.
+//! The host draws a [`Run`]'s [`View`], sends it [`Input`]s, and persists [`Progress`] and its [`Course`]s (plain data:
+//! `blaze_data::ToValue` and `FromValue` in the JSON shape their old derive gave them; [`Progress`] is read with
+//! `blaze_data::decode_lossy`, so one entry that does not read is kept aside, never the whole file lost). Days are
+//! passed in as a count since any fixed epoch ([`Day`]), so nothing here reads a clock. Every type holds its text in
+//! the allocator it was read or built in; nothing here allocates anywhere else.
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
 
 pub mod course;
 pub mod intent;
@@ -25,5 +35,5 @@ pub mod tutor;
 
 pub use intent::Intent;
 pub use course::{Course, CourseError, Lesson, Step};
-pub use memory::{Day, Memory, Progress};
+pub use memory::{Day, Memory, Progress, Streak, Unread, UnreadEntries};
 pub use run::{Input, Mark, Run, Summary, View};

@@ -32,12 +32,11 @@ use core::ffi::{c_int, c_short};
 use std::{
     io,
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
-    ptr,
     time::Duration,
 };
 
 use super::{
-    Clock, Deadline, Once, WaitError, Waited,
+    CallError, Clock, Deadline, Once, WaitError, Waited,
     linux::WAITING_MASK,
     parking::Futex,
     reaping::Children,
@@ -168,8 +167,8 @@ pub(crate) fn word_wake(word: &AtomicU32, all: bool) {
 impl<S: ChildCalls> Children for Direct<'_, S> {
     type Reaped = S::Reaped;
 
-    fn reap_now(&mut self, pid: i32) -> io::Result<Option<Self::Reaped>> {
-        self.0.reap_now(pid)
+    fn reap_now(&mut self, pid: i32) -> Result<Option<Self::Reaped>, CallError> {
+        self.0.reap_now(pid).map_err(CallError::Os)
     }
 
     fn exited<C: Clock>(
@@ -263,61 +262,43 @@ impl FutexCalls for Kernel {
 /// absolute `CLOCK_MONOTONIC` time of what is left of `deadline` on `clock` now.
 pub(crate) fn wait_shared(
     what: &'static str,
-    word: &std::sync::atomic::AtomicU64,
+    word: &core::sync::atomic::AtomicU64,
     expected: u32,
     deadline: Deadline,
     clock: &impl Clock,
 ) -> Result<Waited<()>, WaitError> {
-    // The low half of a little-endian word is at its address.
-    let low = word.as_ptr().cast::<u32>().cast_const();
+    // SAFETY: the low half of a little-endian word is at its address, 4-aligned since the
+    // word is 8-aligned, and live as long as `word` is lent. The reference is only handed to
+    // the kernel by address (blaze-sys reads no value through it), so no Rust access of a
+    // second size meets the word's own.
+    let low = unsafe { core::sync::atomic::AtomicU32::from_ptr(word.as_ptr().cast::<u32>()) };
     until(what, clock, Some(deadline), |left| {
         let at = monotonic()?.saturating_add(left.unwrap_or_default());
-        let ts = Timespec::from_duration(at);
-        // SAFETY: `low` is the live, aligned low half of a word of a shared mapping, which the
-        // kernel only reads; the timespec is a live local it reads, an absolute
-        // `CLOCK_MONOTONIC` time; no pointer is kept after the call.
-        let waited = unsafe {
-            libc::syscall(
-                linux::nr::FUTEX as core::ffi::c_long,
-                low,
-                libc::FUTEX_WAIT_BITSET,
-                expected,
-                ptr::from_ref(&ts),
-                ptr::null::<u32>(),
-                FUTEX_ANY,
-            )
-        };
-        if waited == 0 {
-            return Ok(Once::Ready(()));
-        }
-        let error = errno();
-        match error.raw_os_error() {
+        // An absolute `CLOCK_MONOTONIC` time, so a retry after an interruption waits only for
+        // what is left.
+        match linux::futex_wait_bitset_shared(low, expected, Some(Timespec::from_duration(at)), FUTEX_ANY) {
+            Ok(()) => Ok(Once::Ready(())),
             // The word no longer held `expected`: the caller looks again.
-            Some(code) if code == i32::from(Errno::Again.raw()) => Ok(Once::Ready(())),
-            Some(code) if code == i32::from(Errno::Intr.raw()) => Ok(Once::Interrupted),
-            Some(code) if code == i32::from(Errno::TimedOut.raw()) => Ok(Once::TimedOut),
-            // alloc: an error.
-            _ => Err(io::Error::new(error.kind(), format!("futex(FUTEX_WAIT_BITSET), shared: {error}"))),
+            Err(Errno::Again) => Ok(Once::Ready(())),
+            Err(Errno::Intr) => Ok(Once::Interrupted),
+            Err(Errno::TimedOut) => Ok(Once::TimedOut),
+            Err(errno) => {
+                let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
+                // alloc: an error.
+                Err(io::Error::new(error.kind(), format!("futex(FUTEX_WAIT_BITSET), shared: {error}")))
+            }
         }
     })
 }
 
 /// The wake of [`super::wake_shared`], on either driver: one `futex(FUTEX_WAKE)` without
 /// `FUTEX_PRIVATE_FLAG` of every waiter on `word`'s low half, in any process.
-pub(crate) fn wake_shared(word: &std::sync::atomic::AtomicU64) {
+pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
+    // SAFETY: as `wait_shared`'s: the 4-aligned low half of the live word, only named to the
+    // kernel by its address.
+    let low = unsafe { core::sync::atomic::AtomicU32::from_ptr(word.as_ptr().cast::<u32>()) };
     // A wake of a live aligned word cannot fail; the count woken is not needed.
-    // SAFETY: a futex wake of a word of a shared mapping; the kernel reads no memory of it.
-    _ = unsafe {
-        libc::syscall(
-            linux::nr::FUTEX as core::ffi::c_long,
-            word.as_ptr().cast::<u32>(),
-            libc::FUTEX_WAKE,
-            i32::MAX,
-            ptr::null::<Timespec>(),
-            ptr::null::<u32>(),
-            0u32,
-        )
-    };
+    _ = linux::futex_wake_shared(low, i32::MAX as u32);
 }
 
 impl ChildCalls for Kernel {
@@ -327,7 +308,7 @@ impl ChildCalls for Kernel {
     fn reap_now(&self, pid: i32) -> io::Result<Option<Self::Reaped>> {
         let mut status = 0;
         // SAFETY: all-zero bytes is a valid `rusage`.
-        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
         // `WNOHANG` never blocks; an interruption is retried a few times, then is the error.
         for _ in 0..4 {
             // SAFETY: live locals the call writes and does not keep.

@@ -181,7 +181,7 @@ struct Answer {
 /// `q` asked alone, in a fresh index over `source`, as the check asks it (`make_once`): its
 /// answer and how many (crate, bucket) it read.
 fn alone<B: BucketSource>(source: &B, records: &'static Records<'static>, keys: &mut Keys, store: &mut Store<'static>, q: Ask) -> (Answer, u32) {
-    let mut b = Buckets::lazy(records);
+    let mut b = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
     prepare_home(records, keys, store, q).unwrap_or_else(|e| panic!("{q:?}: prepare coherence: {e}"));
     let home = match q {
         Ask::Trait(t, shape) => trait_home(records, keys, store, t, shape).unwrap_or_else(|e| panic!("{q:?}: trait home: {e}")),
@@ -231,7 +231,7 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
         let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), origins: Vec::new() };
         for c in names.crates().iter() {
-            kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+            kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.items.push(aligned(&items_record::encode_with(c, &names, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
             kept.expansions.push(c.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, leak(m.text)))).collect());
@@ -250,14 +250,14 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, g)));
     let load: &'static Kept = Box::leak(Box::new(kept));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, g)));
-    let mut front = Front2::from_records(records, frame, &lang_crates).unwrap_or_else(|e| panic!("front2 over records: {e}"));
+    let mut front = Front2::from_records(records, frame, &lang_crates, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("front2 over records: {e}"));
 
     // 1. The real check: every fn of the root.
     let start = Instant::now();
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store: Store<'static> = Store::new(front.index.lang("sized"), frame, g);
     let mut buckets: Option<Buckets> = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut clean = 0usize;
     for key in fns.iter() {
         let body = match lower_fn(records, prepared, &mut front.keys, &mut store, *key) {

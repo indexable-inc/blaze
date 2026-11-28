@@ -108,7 +108,18 @@ pub enum CheckFail {
     ReadsDiffer { owner: ItemKey, diff: Box<super::body_reads::ReadsDiff> },
     /// Comptime `inline for` unrolling failed on `owner` at `at`.
     InlineFor { owner: ItemKey, at: tc::Range, why: &'static str },
+    /// A check round's scratch frame (`Store::round_scratch`, [`ROUND_SCRATCH`]) could not be made.
+    Frame { owner: ItemKey, error: blaze_mem::MemError },
 }
+
+/// The most a body's check round holds in its scratch (`Store::round_scratch`): committed as
+/// used, never reserved. Derived from the body's own scratch bound (blaze-cli engine_bodies.rs
+/// `BODY_SCRATCH`, 1 GiB, sized by the recorder's `MOST_READS` cells), since a round is one
+/// body's check. Still a root of its own, and a bound no parent holds: the scratch lives in the
+/// long-lived `Store` (front2 heads.rs), which no body's task frame outlives, so it cannot be
+/// that frame's child until the store takes its scratch from the body's frame
+/// (docs/v2/plan/design/bounds-have-parents.md, "Not built").
+const ROUND_SCRATCH: usize = 1 << 30;
 
 impl core::fmt::Display for CheckFail {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -150,6 +161,7 @@ impl core::fmt::Display for CheckFail {
             CheckFail::Resolve { owner, item, error, args } => write!(f, "in {owner:?}, the call of {item:?} at [{args}]: {error}"),
             CheckFail::Const { owner, key, shown, error } => write!(f, "checking {owner:?}: the constant {key:?} ({shown}) an array length names: {error:?}"),
             CheckFail::InlineFor { owner, at, why } => write!(f, "checking {owner:?} at {}..{}: inline for: {why}", at.start, at.end),
+            CheckFail::Frame { owner, error } => write!(f, "checking {owner:?}: its round's scratch frame was not made: {error:?}"),
         }
     }
 }
@@ -790,7 +802,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
         } else {
             let taken = match r.store.round_scratch.take() {
                 Some(frame) => Ok(frame),
-                None => blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Infer),
+                None => blaze_mem::Frame::with_reserve(ROUND_SCRATCH, blaze_mem::Tag::Infer),
             };
             match taken {
                 Ok(mut rf) => {
@@ -818,24 +830,9 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                     r.store.round_scratch = Some(rf);
                     res?
                 }
-                Err(_) => run_one_round(
-                    r,
-                    body,
-                    scope,
-                    owner,
-                    round,
-                    allow_diags,
-                    patched.as_ref(),
-                    &hints,
-                    &mut count,
-                    stalls,
-                    &mut root_keys,
-                    &mut all_gaps,
-                    alloc,
-                    alloc,
-                    None,
-                    |_, _| {},
-                )?,
+                // Before: the round ran in the caller's allocator instead, so its scratch grew
+                // the caller's frame for the rest of the check (rule 3).
+                Err(error) => return Err(CheckFail::Frame { owner, error }),
             }
         };
         let (needs, mut fills) = match step {
@@ -1180,7 +1177,7 @@ fn future_goal_trait(tys: tc::PTys<'_>, d: &tc::Diag) -> Option<ItemKey> {
 /// the round was made: the next run asks it for real if it matters, and meets the real
 /// refusal then. A round that made nothing new is the real refusal: the least one by its
 /// `Debug` text, as `make_all` names it, so the error does not depend on the order.
-fn make_round<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fills: Vec<Fill, Global>, owner: ItemKey) -> Result<u64, CheckFail> {
+fn make_round<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mut Records<'_, 'n, S>, fills: Vec<Fill, A>, owner: ItemKey) -> Result<u64, CheckFail> {
     let mut made = 0u64;
     let mut refused: Option<(String, MakeFail)> = None;
     let mut dropped = 0u64;
@@ -1405,7 +1402,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
         Text(String),
     }
     /// `items` in order, `sep` between them, onto `seq`.
-    fn joined(seq: &mut Vec<Step, Global>, items: &[tc::PTy], sep: &'static str) {
+    fn joined(seq: &mut Vec<Step, blaze_own::Alloc<'static>>, items: &[tc::PTy], sep: &'static str) {
         for (i, &k) in items.iter().enumerate() {
             if i > 0 {
                 seq.push(Step::Lit(sep));
@@ -1414,7 +1411,9 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
         }
     }
     let mut out = String::with_capacity(64);
-    let mut todo = Vec::new_in(Global);
+    // Scratch of this call only: the store's per-body work allocator.
+    let work = r.store.work_alloc();
+    let mut todo = Vec::new_in(work);
     todo.push(Step::Ty(t));
     // Each node is visited once per occurrence; the cap bounds a malformed (cyclic) table.
     let mut steps = 0u32;
@@ -1436,7 +1435,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
             Step::Ty(t) => t,
         };
         // What the node prints as, in order; pushed onto the work list reversed.
-        let mut seq: Vec<Step, Global> = Vec::new_in(Global);
+        let mut seq: Vec<Step, blaze_own::Alloc<'static>> = Vec::new_in(work);
         let list = |l: tc::List| tys.list(l).unwrap_or(&[]);
         match tys.node(t) {
             Ok(tc::PNode::Adt(k, l)) => {
@@ -1793,9 +1792,9 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 tc::Because::NoSegment => String::from("the path written here (the body keeps no segment of it to name)"),
                 tc::Because::Unmet { .. } | tc::Because::NoLangItem(_) | tc::Because::Path(_) | tc::Because::Unsafe(_) => format!("{other:?}"),
             };
-            node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)))
+            node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc())
         }
-        None => node_about(None, ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n))),
+        None => node_about(None, ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc()),
     };
     let mut s = s;
     // Rule 19: the finding's kind by its code, so a finding with little else in it (`found
@@ -2061,7 +2060,7 @@ fn name_about<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, spell: &Spelling<'
     let Some(lib) = r.keys.library_in(r.names, adt) else {
         return format!("about {unspelled:?} (a name the body does not spell, in {} which is no library item)", item_shown(r, adt));
     };
-    match super::spell::spell_in_item(r.names, lib, n) {
+    match super::spell::spell_in_item(r.names, lib, n, r.store.work_alloc()) {
         Ok(text) => format!("about `{text}`"),
         Err(why) => format!("about {unspelled:?} (a name neither the body nor {}'s head spells: {why:?})", item_shown(r, adt)),
     }
@@ -2071,8 +2070,8 @@ fn name_about<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, spell: &Spelling<'
 /// expected and the name looked up (spelled by [`name_about`]), each only where the finding
 /// holds it. A finding holding none of them is not built (blaze-typeck diag/about.rs); one met
 /// anyway is said to be empty, never printed as `None`s.
-fn node_about(why: Option<String>, found: Option<String>, expected: Option<String>, name: Option<String>) -> String {
-    let mut parts: Vec<String, Global> = Vec::new_in(Global);
+fn node_about(why: Option<String>, found: Option<String>, expected: Option<String>, name: Option<String>, alloc: blaze_own::Alloc<'_>) -> String {
+    let mut parts: Vec<String, blaze_own::Alloc<'_>> = Vec::new_in(alloc);
     parts.extend(why);
     parts.extend(found.map(|t| format!("found `{t}`")));
     parts.extend(expected.map(|t| format!("expected `{t}`")));
@@ -2096,8 +2095,12 @@ fn trait_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
     let this = item_shown(r, trait_);
     // The goal's arguments shown, `Self` first: `{Self}` is the first, a parameter's name
     // (`{Rhs}`) its own, by the index the trait's header gives it (heads.rs `param_names`).
-    let shown: Vec<String, Global> = tys.list(args).map(|l| l.iter().map(|&t| ty_shown(r, tys, t)).collect()).unwrap_or_default();
-    let mut params: Vec<(Name, u32), Global> = Vec::new_in(Global);
+    let work = r.store.work_alloc();
+    let mut shown: Vec<String, blaze_own::Alloc<'static>> = Vec::new_in(work);
+    if let Ok(l) = tys.list(args) {
+        shown.extend(l.iter().map(|&t| ty_shown(r, tys, t)));
+    }
+    let mut params: Vec<(Name, u32), blaze_own::Alloc<'static>> = Vec::new_in(work);
     let params_read = super::heads::lower_alloc(r.names, lib, text.text, r.store.work_alloc())
         .map_err(|e| format!("{e:?}"))
         .and_then(|low| super::heads::param_names(&low.view(), 1, &mut params, super::heads::Consts::Keep).map_err(|e| format!("{e:?}")));
@@ -2286,7 +2289,12 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
 
 /// Resolves a trait method `item` at concrete ground `args` (interned in `r.store.tys`) to its
 /// selected impl method `(impl_item, impl_args)` (with `impl_args` copied into `r.store.tys`).
-/// Returns `Ok(None)` when `item` is not a trait method or resolves to no distinct impl body.
+/// Returns `Ok(None)` when `item` is not a trait method or resolves to no distinct impl body
+/// (the trait's provided method, or an impl the language gives: no written impl holds and the
+/// solver's builtin rule does). Every other outcome is an error: a resolution that fails
+/// (no impl, overlap, a gap, a question no fill answers, a copy that does not take) never
+/// reads as "no impl" (before: `Ok(None)`, and the comptime call then ran the trait
+/// DECLARATION's body).
 pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     item: ItemKey,
@@ -2296,18 +2304,23 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         Some(Origin::Member { container, .. }) if !r.store.impls.contains_key(container) => *container,
         _ => return Ok(None),
     };
-    let Some(module) = r.keys.library_in(r.names, container) else { return Ok(None) };
+    let Some(module) = r.keys.library_in(r.names, container) else {
+        let mut gaps = Vec::new_in(Global);
+        gaps.push(Gap::NoTraitModule { trait_: container, method: item });
+        return Err(CheckFail::Gap { owner: item, gaps });
+    };
     let alloc = r.store.work_alloc();
     let mut ground = tc::PortableTys::new_in(alloc);
     let mut g_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
         blaze_own::Vec::with_capacity_in(args.len(), alloc);
+    // `copy_ty_into` refuses a node it cannot copy (an inference hole, an error, a future) or a
+    // walk past its bound: a ground call's arguments hold none, so this names the node.
+    let uncopied = |node: tc::PTy| CheckFail::Check { owner: item, error: tc::CheckError::Malformed(tc::Malformed::InstanceImportInfer { node }) };
     for &t in args {
-        let Some(copied) = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, alloc) else {
-            return Ok(None);
-        };
+        let copied = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, alloc).ok_or_else(|| uncopied(t))?;
         g_args.push(copied);
     }
-    let Ok(args_list) = ground.intern_list(&g_args) else { return Ok(None) };
+    let args_list = ground.intern_list(&g_args).map_err(|error| CheckFail::Check { owner: item, error })?;
     let spell = Spelling::fixed();
     let blocks = super::block_traits::BlockTraits::module(alloc);
     let self_ = SelfTy::None;
@@ -2322,36 +2335,63 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         path_marks: &[],
         path_ns: &[],
     };
+    // For a refusal past the last round ([`rounds_fail`]), as `callee_target`'s.
+    let (mut made, mut hole) = (0u64, None);
     for _ in 0..MOST_ROUNDS {
         let world = BodyWorld { reveal: super::opaque_auto::Reveal::All, ..world_at(r, &scope) };
-        let out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
+        let mut out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
+        // A trait the LANGUAGE implements at these arguments (a closure's, a fn item's or a fn
+        // pointer's `Fn*`, a tuple's `Clone`, an async block's `Future`: the Reference, "Special
+        // types and traits"): no impl's text holds it, the solver's builtin rule does, as
+        // `callee_target` asks it. Its body is built at the instance (blaze-ladder run.rs
+        // `language_owner`), so there is no distinct impl body: `Ok(None)`, the answer before
+        // e6efa3d123 read EVERY refusal as (every closure call in a program with an `inline
+        // for` refused since; tests/d106_language_bodies.rs). A `NoImpl` the solver does not
+        // hold either stays the refusal below.
+        if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out {
+            let trait_args = r.store.maps.traits.get(&module).map(|t| t.generics as usize).and_then(|n| g_args.get(..n));
+            if let Some(trait_args) = trait_args {
+                match tc::holds(&world, trait_, trait_args, &mut ground, alloc) {
+                    Ok(true) if world.gaps.borrow().is_empty() => return Ok(None),
+                    Ok(_) => {}
+                    Err(e) => out = Err(e),
+                }
+            }
+        }
         let mut fills = world.fills.into_inner();
         if r.order == BuildOrder::Reversed {
             fills.reverse();
         }
+        let gaps = world.gaps.into_inner();
         match out {
+            Ok(_) if !gaps.is_empty() => return Err(CheckFail::Gap { owner: item, gaps }),
             Ok(res) => {
                 if res.item == item {
                     return Ok(None);
                 }
-                let Ok(raw_list) = ground.view().list(res.args) else { return Ok(None) };
+                let raw_list = ground.view().list(res.args).map_err(|error| CheckFail::Check { owner: item, error })?;
                 let mut resolved_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
                     blaze_own::Vec::with_capacity_in(raw_list.len(), alloc);
                 for &t in raw_list {
-                    let Some(copied) = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, alloc) else {
-                        return Ok(None);
-                    };
+                    let copied = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, alloc).ok_or_else(|| uncopied(t))?;
                     resolved_args.push(copied);
                 }
                 return Ok(Some((res.item, resolved_args)));
             }
-            Err(tc::ResolveError::Missing(_)) if !fills.is_empty() => {
+            // A question the world noted records for: made, asked again (the Need passed on
+            // to the next round, never read as "no impl").
+            Err(tc::ResolveError::Missing(q)) if !fills.is_empty() => {
+                made += fills.len() as u64;
+                hole = Some(q);
                 make_all(r, fills, item)?;
             }
-            Err(_) => return Ok(None),
+            Err(_) if !gaps.is_empty() => return Err(CheckFail::Gap { owner: item, gaps }),
+            Err(error) => return Err(CheckFail::Resolve { owner: item, item, error, args: shown_args(ground.view(), args_list) }),
         }
     }
-    Ok(None)
+    let mut last = Vec::new_in(Global);
+    last.extend(hole);
+    Err(rounds_fail(r, item, &format!("instance resolution at ground arguments of {}", key_shown(r, item)), made, MOST_ROUNDS, last))
 }
 
 /// The program's `Copy` trait, its key filed in the key map (no body need name the trait for
@@ -2644,7 +2684,7 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
             r.store.truncate_active_consts(active_before);
             (got, asked)
         }
-        Err(e) => (Err(e), Vec::new_in(Global)),
+        Err(e) => (Err(e), Vec::new_in(r.store.tys.alloc())),
     };
     // The other anonymous constants asked with it (an enum's other discriminants) are
     // evaluated in the same round.
@@ -2710,7 +2750,7 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
 
 /// Makes every fill of a round, in the given order; a refusal named is that of the least fill
 /// (by its `Debug` text: `Shape` has no order), so the error does not depend on the order.
-pub(super) fn make_all<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fills: Vec<Fill, Global>, owner: ItemKey) -> Result<(), CheckFail> {
+pub(super) fn make_all<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mut Records<'_, 'n, S>, fills: Vec<Fill, A>, owner: ItemKey) -> Result<(), CheckFail> {
     let mut refused: Option<(String, MakeFail)> = None;
     for fill in fills {
         if let Err(e) = make(r, fill) {

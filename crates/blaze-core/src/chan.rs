@@ -35,7 +35,7 @@ use std::{
 // std's atomics as the locks' (`lock::raw`): a channel is a real handoff in blaze-core's tests,
 // never the scheduled atomics; under `--cfg blaze_check`, the model checker's.
 #[cfg(not(blaze_check))]
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
 
 #[cfg(blaze_check)]
 use blaze_check::sync::atomic::{AtomicU32, AtomicUsize, Ordering, fence};
@@ -187,7 +187,7 @@ impl<T> Shared<T> {
     }
 
     fn name() -> &'static str {
-        std::any::type_name::<T>()
+        core::any::type_name::<T>()
     }
 
     fn disconnected_from_senders(&self) -> bool {
@@ -530,11 +530,11 @@ impl<T> Sender<T> {
     /// Drops this sender, with a safeguard of its disconnect removed for a model test.
     #[cfg(test)]
     pub(crate) fn drop_planted(self, plant: Plant) {
-        let this = std::mem::ManuallyDrop::new(self);
+        let this = core::mem::ManuallyDrop::new(self);
         this.drop_with(plant);
         // SAFETY: read once out of the `ManuallyDrop`, which never drops it.
         #[expect(unsafe_code, reason = "the sender's Arc, dropped once")]
-        drop(unsafe { std::ptr::read(&this.shared) });
+        drop(unsafe { core::ptr::read(&this.shared) });
     }
 }
 
@@ -879,12 +879,12 @@ impl fmt::Display for RecvTimeoutError {
     }
 }
 
-impl<T> std::error::Error for SendError<T> {}
-impl<T> std::error::Error for TrySendError<T> {}
-impl<T> std::error::Error for SendTimeoutError<T> {}
-impl std::error::Error for RecvError {}
-impl std::error::Error for TryRecvError {}
-impl std::error::Error for RecvTimeoutError {}
+impl<T> core::error::Error for SendError<T> {}
+impl<T> core::error::Error for TrySendError<T> {}
+impl<T> core::error::Error for SendTimeoutError<T> {}
+impl core::error::Error for RecvError {}
+impl core::error::Error for TryRecvError {}
+impl core::error::Error for RecvTimeoutError {}
 
 impl<T> From<SendError<T>> for TrySendError<T> {
     fn from(error: SendError<T>) -> TrySendError<T> {

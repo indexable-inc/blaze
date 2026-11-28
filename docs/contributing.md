@@ -47,7 +47,6 @@ The crates to know first:
     crates/blaze-cas/        the content-addressed store of everything blaze keeps, which knows nothing about Rust
     crates/blaze-fuzz/       made-up and damaged inputs for the tests of what reads the store
     crates/blaze-build-script/ build scripts run as cargo runs them, with no cargo (no-rustc.md, step I)
-    crates/blaze-resolve/     cargo's resolver owned by blaze: the package model, Cargo.lock, versions, features
     .github/SECURITY.md       what to know before sharing a store, and how to report a problem
     crates/syntax/, parser/, stdx/
                               rust-analyzer's parser and syntax tree (below)
@@ -70,7 +69,7 @@ repository, and keep rust-analyzer's crate names. Edit them, build and test from
 commit like any other file. A plain clone builds:
 
     git clone https://github.com/indexable-inc/blaze && cd blaze
-    sh site/install.sh --version "$(cat .github/blaze-version)"   # the stage-0 blaze
+    sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with; .github/blaze-version is only fmt.yaml's
     blaze build --release -p blaze-cli
 
 `crates/rustc_abi` is rustc's `rustc_abi` at the pinned nightly's commit, patched in for
@@ -132,6 +131,19 @@ from blaze-own, blaze-mem or blaze-hash, or under `std::`/`alloc::`, equal its r
 column. It reads the text, resolving no names: a rename, `vec!`, `format!` and a prelude use of
 `alloc` with no path are missed, and its usage lists the rest
 (`scripts/src/bin/ambient.rs`); blaze's lints are the definition once blaze checks its own crates.
+
+Code may move between crates (splitting a crate that grew too large) under every one of these
+per-crate lists. Against the base, a crate's row may rise only by what files moved in whole from
+other crates held at the base, and must fall by what files moved out held there; a moved file may
+not hold more than it held at the base. A move is what git finds a rename (`git diff -M`), never
+declared by hand, so the tree's sum never rises, and a file that is only alike gets no credit. A
+crate held at 0 whatever its row (`tools/ratchets/sans-io-done.txt`) stays there. The rule has one
+home, `blaze_script::ratchet::Moves`. After a split, run each list's write command; the lists
+whose write never raises a row (`heap-write`, `reach-write`, `producers-write`, `sansio-write`)
+take `base` too (`{"command": "sansio-write", "base": "<rev>"}`), and then hold the receiving
+crate at what moved in. A split's new crate
+root is a new file, so it must already be `#![no_std]` and pass the per-crate checks, or the list
+refuses it.
 
 blaze's machinery stays out of the front end, in crates of its own: the code generator's backends, object and debug-info
 writing, the linker, the cargo drop-in, the store and the remote,
@@ -377,7 +389,8 @@ program's own line, then `blaze check` and `blaze test` with one executed passin
 that the binary runs (rule `proof-before-merge`; the `landing` skill has the steps). To make the
 quote, merge origin/main into the branch, build the release `blaze-cli` and `blaze-launcher` of that commit in the same target directory and run
 `cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "<that blaze>", "work": "<an empty directory>"}' > smoke.txt`
-(`scripts/src/bin/smoke.rs`; it exits 0 only for `verdict ok`). The quote, the block in smoke.txt
+(`scripts/src/bin/smoke.rs`; it exits 0 only for `verdict ok`; the smoke and its release build
+still run through cargo, a gap). The quote, the block in smoke.txt
 whose first line is `blaze-smoke 2`, goes in the pull request's body, and `land.py` puts it there
 from the file you give it. `land.py` refuses to open, resume or merge a pull request whose quote
 does not name its head's exact tree, clean, with verdict ok, or whose head no longer contains

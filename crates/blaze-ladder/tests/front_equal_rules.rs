@@ -7,7 +7,7 @@ use blaze_drive::key::{ABSENT, Key, Kind, Name};
 use blaze_engine::{CellId, Made, Phase, Planned, SVec, Stage, Task};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_ladder::crates::{Inputs, Toolchain};
-use blaze_ladder::front::{At, FnKind};
+use blaze_ladder::front_words::{At, FnKind};
 use blaze_ladder::front2::keys::{MemberKind, checker_of, member_key_of};
 use blaze_ladder::front2::internal_symbol::{InternalRefused, definition};
 use blaze_ladder::front2::program::{Front2Program, Front2Refusal, lazy::LazyProgram};
@@ -159,7 +159,7 @@ fn keep<'a>(names: &Names<'_>, frame: &'a Frame, alloc: blaze_own::Alloc<'a>) ->
         let file = &c.files[0];
         KeptCrate {
             key: c.key,
-            names: aligned(&names_record::encode(c, alloc).expect("names record"), blaze_own::testing::bump()),
+            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump()),
             items: aligned(&items_record::encode_with(c, names, alloc).expect("items record"), blaze_own::testing::bump()),
             path: frame.alloc_str(file.package.as_str()),
             text: frame.alloc_str(file.text),
@@ -482,7 +482,7 @@ fn compare_binding(provider: &'static str, plant: bool) {
             assert_ne!(w, l, "the comparison must catch the other module's definition");
             let syms = NameCell::InternalSymbols { krate: crates[1].key.prefix() };
             let bump = blaze_own::testing::bump();
-            let orig_names = blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(names.krate(1), a).expect("original provider names"), bump);
+            let orig_names = blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(erased.arena(), names.krate(1)).expect("original provider names"), bump);
             let orig_items = blaze_scope::resolve::aligned(&items_record::encode_with(names.krate(1), &names, a).expect("original provider items"), bump);
             let digest_of = |n_bytes: &[u8], i_bytes: &[u8], text: &'static str| {
                 let record = blaze_scope::names_record::NamesRecord::open(blaze_scope::names_record::Verified::check(n_bytes).expect("names record"));

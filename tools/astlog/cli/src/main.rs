@@ -6,7 +6,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use astlog_core::{Analysis, Finding, Severity, SuppressedFinding, Value, one_line};
+use blaze_data::value;
+use blaze_json::{BytesAs, KeyOrder, Style, WriteError, WriteOptions};
+use blaze_own::Alloc;
 use error_chain::args::{ArgError, Args};
+
+/// JSON as serde_json's `Display` wrote it: compact, keys in the order written.
+const JSON: WriteOptions = WriteOptions { style: Style::Compact, keys: KeyOrder::Insertion, bytes: BytesAs::Refuse };
+
+/// A JSON value of the output, in the process heap's handle.
+type Json = blaze_data::Value<Alloc<'static>>;
 
 enum Command {
     /// Evaluate rules and print derived relations (pure inspection; `scan`
@@ -201,6 +210,9 @@ enum Error {
     WriteFixed { path: PathBuf, source: std::io::Error },
 
     Findings { count: usize },
+
+    /// The `--json` output holds what JSON cannot say: a path that is not UTF-8.
+    Json { source: WriteError<Alloc<'static>> },
 }
 
 impl From<astlog_core::Error> for Error {
@@ -209,27 +221,28 @@ impl From<astlog_core::Error> for Error {
     }
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ReadRules { path, .. } => write!(f, "read rules {}", path.display()),
-            Self::Core { source } => std::fmt::Display::fmt(source, f),
+            Self::Core { source } => core::fmt::Display::fmt(source, f),
             Self::NoRelation { name, available } => {
                 write!(f, "relation `{name}` is not defined; available: {available}")
             }
             Self::WriteFixed { path, .. } => write!(f, "write {}", path.display()),
             Self::Findings { count } => write!(f, "{count} blocking finding(s)"),
+            Self::Json { source } => write!(f, "write the JSON output: {source}"),
         }
     }
 }
 
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::ReadRules { source, .. } | Self::WriteFixed { source, .. } => Some(source),
             // Transparent: the core error displays as this one, so its own source is next.
-            Self::Core { source } => std::error::Error::source(source),
-            Self::NoRelation { .. } | Self::Findings { .. } => None,
+            Self::Core { source } => core::error::Error::source(source),
+            Self::NoRelation { .. } | Self::Findings { .. } | Self::Json { .. } => None,
         }
     }
 }
@@ -247,16 +260,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    error_chain::main("astlog", || run(&command))
+    // The program's entry: the one place the process heap is taken, for the JSON output.
+    let alloc = blaze_own::Heap::process().alloc();
+    error_chain::main("astlog", || run(&command, alloc))
 }
 
-fn run(command: &Command) -> Result<(), Error> {
+fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
     match command {
         Command::Query { rules, paths, relation, json } => {
             let analysis = load(rules, paths)?;
             let selected = select(&analysis, relation.as_deref())?;
             if *json {
-                print_json(&analysis, &selected);
+                print_json(&analysis, &selected, alloc)?;
             } else {
                 print_text(&analysis, &selected);
             }
@@ -267,7 +282,7 @@ fn run(command: &Command) -> Result<(), Error> {
             let analysis = load(rules, &paths)?;
             let findings = analysis.findings()?;
             if *json {
-                print_findings_json(&findings);
+                print_findings_json(&findings, alloc)?;
             } else {
                 print_findings_text(&findings);
             }
@@ -281,7 +296,7 @@ fn run(command: &Command) -> Result<(), Error> {
             let analysis = load(rules, &paths)?;
             let suppressed = analysis.suppressed()?;
             if *json {
-                print_suppressed_json(&suppressed);
+                print_suppressed_json(&suppressed, alloc)?;
             } else {
                 print_suppressed_text(&suppressed);
             }
@@ -340,24 +355,34 @@ fn print_findings_text(findings: &[Finding]) {
 /// The `scan --json` contract consumed by CI and sibling repos: an array of
 /// `{"rule","severity","message","file","line","column","endLine",
 /// "endColumn","text"}` objects.
-fn print_findings_json(findings: &[Finding]) {
-    let rows: Vec<serde_json::Value> = findings
-        .iter()
-        .map(|finding| {
-            serde_json::json!({
-                "rule": finding.rule,
-                "severity": finding.severity.as_str(),
-                "message": finding.message,
-                "file": finding.file,
-                "line": finding.line,
-                "column": finding.column,
-                "endLine": finding.end_line,
-                "endColumn": finding.end_column,
-                "text": finding.text,
-            })
-        })
-        .collect();
-    println!("{}", serde_json::Value::Array(rows));
+fn print_findings_json(findings: &[Finding], alloc: Alloc<'static>) -> Result<(), Error> {
+    let mut rows = blaze_own::Vec::with_capacity_in(findings.len(), alloc);
+    for finding in findings {
+        rows.push(finding_json(finding, alloc));
+    }
+    print_value(&Json::List(rows), alloc)
+}
+
+/// A finding's object of `scan --json`, its fields in the contract's order.
+fn finding_json(finding: &Finding, alloc: Alloc<'static>) -> Json {
+    value!(in alloc; {
+        "rule": finding.rule,
+        "severity": finding.severity.as_str(),
+        "message": finding.message,
+        "file": finding.file,
+        "line": finding.line,
+        "column": finding.column,
+        "endLine": finding.end_line,
+        "endColumn": finding.end_column,
+        "text": finding.text,
+    })
+}
+
+/// `value` as one line of compact JSON on stdout.
+fn print_value(value: &Json, alloc: Alloc<'static>) -> Result<(), Error> {
+    let text = blaze_json::to_string_in(value, JSON, alloc).map_err(|source| Error::Json { source })?;
+    println!("{text}");
+    Ok(())
 }
 
 fn print_suppressed_text(suppressed: &[SuppressedFinding]) {
@@ -382,27 +407,16 @@ fn print_suppressed_text(suppressed: &[SuppressedFinding]) {
 
 /// The `suppressions --json` shape: the `scan --json` fields plus the
 /// suppressing comment's line and text.
-fn print_suppressed_json(suppressed: &[SuppressedFinding]) {
-    let rows: Vec<serde_json::Value> = suppressed
-        .iter()
-        .map(|entry| {
-            let finding = &entry.finding;
-            serde_json::json!({
-                "rule": finding.rule,
-                "severity": finding.severity.as_str(),
-                "message": finding.message,
-                "file": finding.file,
-                "line": finding.line,
-                "column": finding.column,
-                "endLine": finding.end_line,
-                "endColumn": finding.end_column,
-                "text": finding.text,
-                "commentLine": entry.comment_line,
-                "commentText": entry.comment_text,
-            })
-        })
-        .collect();
-    println!("{}", serde_json::Value::Array(rows));
+fn print_suppressed_json(suppressed: &[SuppressedFinding], alloc: Alloc<'static>) -> Result<(), Error> {
+    let mut rows = blaze_own::Vec::with_capacity_in(suppressed.len(), alloc);
+    for entry in suppressed {
+        let mut row = finding_json(&entry.finding, alloc);
+        let Json::Map(map) = &mut row else { unreachable!("a finding's JSON is an object") };
+        map.insert(blaze_own::String::from_str_in("commentLine", alloc), value!(in alloc; entry.comment_line));
+        map.insert(blaze_own::String::from_str_in("commentText", alloc), value!(in alloc; entry.comment_text));
+        rows.push(row);
+    }
+    print_value(&Json::List(rows), alloc)
 }
 
 fn select(analysis: &Analysis, relation: Option<&str>) -> Result<Vec<String>, Error> {
@@ -443,34 +457,29 @@ fn print_text(analysis: &Analysis, selected: &[String]) {
     }
 }
 
-fn print_json(analysis: &Analysis, selected: &[String]) {
-    let mut output = serde_json::Map::new();
+fn print_json(analysis: &Analysis, selected: &[String], alloc: Alloc<'static>) -> Result<(), Error> {
+    let mut output = blaze_data::Map::new_in(alloc);
     for name in selected {
         let relation = &analysis.database.relations[name.as_str()];
-        let rows: Vec<serde_json::Value> = relation
-            .rows()
-            .iter()
-            .map(|row| {
-                let cells: serde_json::Map<String, serde_json::Value> = relation
-                    .columns
-                    .iter()
-                    .zip(row)
-                    .map(|(column, value)| (column.clone(), json_value(analysis, value)))
-                    .collect();
-                serde_json::Value::Object(cells)
-            })
-            .collect();
-        output.insert(name.clone(), serde_json::Value::Array(rows));
+        let mut rows = blaze_own::Vec::with_capacity_in(relation.rows().len(), alloc);
+        for row in relation.rows() {
+            let mut cells = blaze_data::Map::new_in(alloc);
+            for (column, value) in relation.columns.iter().zip(row) {
+                cells.insert(blaze_own::String::from_str_in(column, alloc), json_value(analysis, value, alloc));
+            }
+            rows.push(Json::Map(cells));
+        }
+        output.insert(blaze_own::String::from_str_in(name, alloc), Json::List(rows));
     }
-    println!("{}", serde_json::Value::Object(output));
+    print_value(&Json::Map(output), alloc)
 }
 
-fn json_value(analysis: &Analysis, value: &Value) -> serde_json::Value {
+fn json_value(analysis: &Analysis, value: &Value, alloc: Alloc<'static>) -> Json {
     match value {
         Value::Node(node) => {
             let info = analysis.corpus.node_info(*node);
             let at = analysis.corpus.position(node.file, info.start);
-            serde_json::json!({
+            value!(in alloc; {
                 "path": analysis.corpus.files[node.file].path,
                 "kind": info.kind,
                 "start": info.start,
@@ -480,8 +489,8 @@ fn json_value(analysis: &Analysis, value: &Value) -> serde_json::Value {
                 "text": analysis.corpus.node_text(*node),
             })
         }
-        Value::Text(text) => serde_json::Value::String(text.to_string()),
-        Value::Int(int) => serde_json::Value::from(*int),
+        Value::Text(text) => value!(in alloc; &**text),
+        Value::Int(int) => value!(in alloc; *int),
     }
 }
 
@@ -512,6 +521,32 @@ mod tests {
         let findings = [finding(Severity::Error), finding(Severity::Warning)];
         assert_eq!(blocking_count(&findings, false), 1);
         assert_eq!(blocking_count(&findings, true), 2);
+    }
+
+    /// A finding of `scan --json` is these bytes: the contract's fields in its order, compact,
+    /// text escaped as serde_json escaped it.
+    #[test]
+    fn a_finding_is_this_json() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut it = finding(Severity::Error);
+        it.message = "a \"b\"\n\u{e9}".to_owned();
+        let text = blaze_json::to_string_in(&super::finding_json(&it, alloc), super::JSON, alloc).unwrap();
+        assert_eq!(
+            text.as_str(),
+            r#"{"rule":"r","severity":"error","message":"a \"b\"\né","file":"f.nix","line":1,"column":1,"endLine":1,"endColumn":2,"text":"t"}"#
+        );
+    }
+
+    /// A path JSON cannot say (not UTF-8) is refused naming its field, not written lossily.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut it = finding(Severity::Warning);
+        it.file = PathBuf::from(std::ffi::OsStr::from_bytes(b"f\xff.rs"));
+        let why = blaze_json::to_string_in(&super::finding_json(&it, alloc), super::JSON, alloc).unwrap_err();
+        assert!(why.to_string().starts_with("file: bytes have no JSON form"), "{why}");
     }
 
     #[test]

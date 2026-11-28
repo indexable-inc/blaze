@@ -33,7 +33,7 @@ use harness_native_ui_layout_api::{Align, FlexAxis, Flex, Justify, Opens, Side, 
 use harness_native_ui_node_api::Laid;
 
 /// Whether a child is in its parent's flow or laid over the parent's whole frame, behind or in front.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Role {
     #[default]
     Flow,
@@ -42,7 +42,7 @@ pub enum Role {
 }
 
 /// A `Grid`'s gaps, alignments and its `GridColumn`s (align, width) in order.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct GridSpec {
     pub hgap: f32,
     pub vgap: f32,
@@ -52,7 +52,7 @@ pub struct GridSpec {
 }
 
 /// A `Lazy` container's rows: how many, each how long along the main axis, and how many past the view to keep.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct LazySpec {
     pub count: u32,
     pub row: f32,
@@ -61,7 +61,7 @@ pub struct LazySpec {
 
 /// A `GrowLimit`: its height at most `share` of its nearest ancestor's whose height does not come from its content, less
 /// `keep`; `max` is its own `Size.h.max` (0: none), which still caps it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct LimitSpec {
     pub share: f32,
     pub keep: f32,
@@ -69,7 +69,7 @@ pub struct LimitSpec {
 }
 
 /// One node as the solver sees it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Item {
     pub id: u64,
     pub size: [Sizing; 2],

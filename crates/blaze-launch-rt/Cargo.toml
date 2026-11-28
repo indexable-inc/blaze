@@ -20,13 +20,21 @@ blaze-launch.workspace = true
 blaze-queue.workspace = true
 # A record's id is the BLAKE3 hash of its bytes: checked when the daemon gives one.
 blaze-blake3.workspace = true
+# `viewer`: the WebSocket handshake's `Sec-WebSocket-Accept` (SHA-1, its one home).
+blaze-sha1.workspace = true
+# `viewer`: the same accept key's base64 (standard, padded): its one home.
+blaze-base64.workspace = true
 # `zygote`: the test pool, a child's steps, the report form and the OS-call classifier it drives.
 blaze-run.workspace = true
 # `zygote`: the driver's vectors, in the allocator the caller names.
 blaze-own.workspace = true
+# Hex, its one home: record paths and ids, `BLAZE_LAUNCH_*` symbols, fault and signal lines.
+blaze-hex.workspace = true
 # `code_unwind`: a code record's unwind entry (blaze-code eh.rs), registered before its slot's
 # word is published.
 blaze-code.workspace = true
+# LEB128 of the JIT's DWARF line program (jit_debug.rs): the one home.
+blaze-leb128.workspace = true
 # `native_lib`: the native library record's descriptor (BNL2), whose one home is blaze-native's
 # descriptor.rs (sans-IO, no_std).
 blaze-native.workspace = true

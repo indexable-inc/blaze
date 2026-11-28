@@ -252,8 +252,7 @@ impl Name {
 
 impl core::fmt::Display for Name {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let b = &self.subject.0;
-        write!(f, "{}({:02x}{:02x}{:02x}{:02x}{:02x}{:02x})", self.kind.name(), b[0], b[1], b[2], b[3], b[4], b[5])
+        write!(f, "{}({})", self.kind.name(), blaze_hex::Hex(&self.subject.0[..6]))
     }
 }
 
@@ -274,10 +273,7 @@ impl blaze_hash::DigestKey for Key {
 
 impl core::fmt::Display for Key {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for byte in &self.0.0[..8] {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        core::fmt::Display::fmt(&blaze_hex::Hex(&self.0.0[..8]), f)
     }
 }
 

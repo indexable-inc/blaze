@@ -47,12 +47,109 @@ impl core::fmt::Display for Bound {
     }
 }
 
-/// An item macro call a bound refused: the macro's path, written on the item the sink is
-/// given, and the bound it passed. Nothing of the call is lowered.
+/// An item macro call (an attribute macro, a derive, or the call itself) that made nothing:
+/// the macro's path as written on the item the sink is given (`derive` when the item's derive
+/// list as a whole is refused before any one path is read), and why. Nothing of the call is
+/// lowered, and the item is never lowered as if the call were not there unseen: every refusal
+/// reaches [`Sink::refused`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal<'r> {
     pub path: &'r str,
-    pub bound: Bound,
+    pub why: Refused,
+}
+
+/// A cfg atom of an item's attribute the cfg set has no answer for yet ([`CfgAnswer::Need`]),
+/// met while blaze-expand walks the item's attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CfgNotKnown;
+
+/// Why an item macro call made nothing ([`Refusal::why`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// A bound of the expansion chain.
+    Bound(Bound),
+    /// The item's attributes leave no answer as blaze-expand walks them: a cfg atom not known
+    /// yet (a Need, [`Refused::is_need`]) or a malformed `cfg`, `cfg_attr` or item.
+    Attrs(blaze_expand::ItemAttrsError<CfgNotKnown>),
+    /// The item's text does not lex.
+    Lex(blaze_expand::LexError),
+    /// A token stream the driver builds (an attribute macro's input, a derive attribute's
+    /// copy) passed its tables' limits.
+    Stream(blaze_expand::StreamError),
+    /// The words a macro wrote the item as could not be walked beside its tokens to read
+    /// each path's mark (the probe was not made, or left step): no path is resolved without
+    /// the mark its word was written with.
+    Marks,
+    /// The probe's derive paths and the item's differ in count.
+    MarksMiscounted { marks: u32, derives: u32 },
+    /// The outline's macro call has no path or no input.
+    NoCall,
+    /// The expander has no expansion ([`Expansion::Unsupported`]).
+    Unsupported,
+    /// The path did not resolve ([`Expansion::Unresolved`]).
+    Unresolved(Unresolved),
+    /// The expansion is an error ([`Expansion::Failed`]).
+    Failed,
+}
+
+impl Refused {
+    /// Whether the refusal is an answer not known yet, which a later lowering with the answer
+    /// may not meet: a cfg atom of the item's attributes, or a step of the path's resolution
+    /// over records not held yet. Never read as "no macro".
+    pub fn is_need(self) -> bool {
+        use blaze_expand::{CfgAttrError, CfgPredicateError, ItemAttrsError};
+        matches!(
+            self,
+            Refused::Attrs(
+                ItemAttrsError::CfgAttr { error: CfgAttrError::Predicate(CfgPredicateError::Atom(CfgNotKnown)), .. }
+                    | ItemAttrsError::Cfg { error: CfgPredicateError::Atom(CfgNotKnown), .. }
+            ) | Refused::Unresolved(Unresolved::Need(_))
+        )
+    }
+}
+
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Refused::Bound(b) => write!(f, "{b}"),
+            Refused::Attrs(e) => write!(f, "the item's attributes: {e}"),
+            Refused::Lex(e) => write!(f, "the item does not lex: {e}"),
+            Refused::Stream(e) => write!(f, "{e}"),
+            Refused::Marks => f.write_str("the marks of the words a macro wrote the item as could not be read beside its tokens"),
+            Refused::MarksMiscounted { marks, derives } => write!(f, "{marks} derive path marks for {derives} derives"),
+            Refused::NoCall => f.write_str("the outline's macro call has no path or no input"),
+            Refused::Unsupported => f.write_str("the expander has no expansion (no macro of the name and shape)"),
+            Refused::Unresolved(u) => write!(f, "the path did not resolve: {u:?}"),
+            Refused::Failed => f.write_str("the expansion is an error"),
+        }
+    }
+}
+
+/// Why a macro call's path has no definition when that is NOT "names no macro of the name"
+/// (that is [`Expansion::Unsupported`]): the resolver's refusal, typed
+/// ([`crate::by_name::NoMacro`] projected to what an item call reports).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unresolved {
+    /// A step's records are not held yet (blaze-scope's `Why::NotRead`): a Need.
+    Need(blaze_scope::names::PathError),
+    /// The names library refused the path other than by "not found": private, ambiguous,
+    /// through a refused call, past a bound.
+    Path(blaze_scope::names::PathError),
+    /// Its mark gives the path no site.
+    Site(crate::mark_site::SiteRefused),
+    /// The path as written is not a path.
+    NotAPath,
+    /// A `macro_rules!` of the body, and the resolver names no crate for it.
+    LocalWithoutCrate,
+    /// A macro of crate `krate` with no source: procedural with no runner, or not read.
+    NoSource { krate: usize },
+    /// Its source makes no definition of the call's shape (blaze-scope's
+    /// `MacroDefError::Refused`).
+    NoDefinition,
+    /// The call stands in a block an expansion wrote whose names cannot be read.
+    Block(&'static str),
+    /// A derive's path names a `macro_rules!` or `macro`, which is no derive.
+    NotADerive,
 }
 
 /// What a macro call became.
@@ -61,9 +158,11 @@ pub enum Expansion {
     /// It expanded: an item call's items' text is in the output string, a body call's words
     /// in its [`BodyOut`].
     Expanded,
-    /// The expander has no way to expand it (no definition found, a proc macro not built, a
-    /// builtin not taken).
+    /// The expander has no way to expand it: the path resolved and names no macro of the
+    /// call's name and shape (an inert attribute such as `#[inline]`), or a builtin not taken.
     Unsupported,
+    /// The path's resolution has no answer: why, typed. Never read as "no macro".
+    Unresolved(Unresolved),
     /// It expanded to an error, which the expander reports.
     Failed,
 }
@@ -373,7 +472,10 @@ pub enum Outcome<'r, 'a> {
 /// Where records go.
 pub trait Sink {
     fn record(&mut self, item: &ItemRef<'_>, what: What, key: ContentId, outcome: Outcome<'_, '_>);
-    /// A macro call on `item` (its attribute, derive or the call itself) refused by a bound.
+    /// A macro call on `item` (its attribute, derive or the call itself) that made nothing:
+    /// refused by a bound, an answer not known yet ([`Refused::is_need`]), a resolver's or the
+    /// expander's refusal. Every such call is handed here, so a run lists each item lowered
+    /// without what a call of it would have made.
     fn refused(&mut self, item: &ItemRef<'_>, refusal: Refusal<'_>);
 }
 
@@ -385,7 +487,8 @@ pub struct FileStats {
     pub signatures: u64,
     pub bodies: u64,
     pub anon_consts: u64,
-    /// Lowerings that met a `cfg` atom not known yet.
+    /// Lowerings that met a `cfg` atom not known yet, and item macro calls refused by an answer
+    /// not known yet ([`Refused::is_need`]).
     pub needs: u64,
     /// Items whose own `cfg` is false.
     pub cfg_out: u64,
@@ -559,22 +662,33 @@ fn first_word_mark(stream: &TokenStream<'_>, from: usize) -> Option<crate::mark_
     tokens.get(at).and_then(|t| stream.non_transparent_mark(t.ctx)).map(crate::mark_site::TextMark::of)
 }
 
+/// `n` as a count of an item's derives.
+fn count(n: usize) -> u32 {
+    u32::try_from(n).expect("an item's derives are counted in u32")
+}
+
+/// The cfg set's answer to one atom of an attribute walk: a Need is [`CfgNotKnown`], which the
+/// walk carries out as its error, never a `false`.
+fn atom_of(cfg: &mut dyn Cfg, name: &str, value: Option<&str>) -> Result<bool, CfgNotKnown> {
+    match cfg.atom(name, value) {
+        CfgAnswer::Yes => Ok(true),
+        CfgAnswer::No => Ok(false),
+        CfgAnswer::Need => Err(CfgNotKnown),
+    }
+}
+
 /// The marks of the item's derive paths, in the order blaze-expand's `ItemAttrs::derives` lists
 /// them: `probe` walked as `derives` walks (each `cfg_attr` and true `cfg` applied), then each
-/// `#[derive(..)]`/`#[derive_const(..)]` read in order. `None` when the item's `cfg` is false or
-/// an attribute is refused (the derives are not run then either).
-fn derive_marks<'a>(probe: TokenStream<'a>, cfg: &mut dyn Cfg, alloc: Alloc<'a>) -> Option<AVec<'a, Option<crate::mark_site::TextMark>>> {
+/// `#[derive(..)]`/`#[derive_const(..)]` read in order. The item's `cfg` is true wherever this
+/// is asked (its signature was lowered live), so a probe the walk removes is out of step with
+/// the item ([`Refused::Marks`]); an attribute with no answer is [`Refused::Attrs`].
+fn derive_marks<'a>(probe: TokenStream<'a>, cfg: &mut dyn Cfg, alloc: Alloc<'a>) -> Result<AVec<'a, Option<crate::mark_site::TextMark>>, Refused> {
     let mut walk = blaze_expand::ItemAttrs::new(probe).with_cfg_version(cfg.cfg_version_enabled());
     loop {
-        let next = walk.next(&mut |name, value| match cfg.atom(name, value) {
-            CfgAnswer::Yes => Ok(true),
-            CfgAnswer::No => Ok(false),
-            CfgAnswer::Need => Err(()),
-        });
-        match next {
-            Ok(blaze_expand::NextAttr::End) => break,
-            Ok(blaze_expand::NextAttr::Call { .. }) => {}
-            Ok(blaze_expand::NextAttr::Removed) | Err(_) => return None,
+        match walk.next(&mut |name, value| atom_of(&mut *cfg, name, value)).map_err(Refused::Attrs)? {
+            blaze_expand::NextAttr::End => break,
+            blaze_expand::NextAttr::Call { .. } => {}
+            blaze_expand::NextAttr::Removed => return Err(Refused::Marks),
         }
     }
     let item = walk.item();
@@ -585,13 +699,13 @@ fn derive_marks<'a>(probe: TokenStream<'a>, cfg: &mut dyn Cfg, alloc: Alloc<'a>)
         let hash = matches!(tokens.get(at).map(|t| t.kind), Some(blaze_expand::TokenKind::Punct { char: '#', .. }));
         let bracket = matches!(tokens.get(at + 1).map(|t| t.kind), Some(blaze_expand::TokenKind::Open(blaze_expand::Delim::Bracket)));
         let Some(close) = (hash && bracket).then(|| item.close_of(at + 1)).flatten() else { break };
-        let attr = item.copy_in(at..close + 1, alloc).ok()?;
+        let attr = item.copy_in(at..close + 1, alloc).map_err(Refused::Stream)?;
         if let Some((_, paths)) = blaze_expand::derive_attr(&attr, alloc) {
             marks.extend(paths.iter().map(|p| first_word_mark(&attr, p.start as usize)));
         }
         at = close + 1;
     }
-    Some(marks)
+    Ok(marks)
 }
 
 struct Driver<'d, 'a> {
@@ -646,19 +760,14 @@ impl<'a> Driver<'_, 'a> {
                         if n.tag != ROW_LOCAL_ITEM {
                             continue;
                         }
-                        // A row that does not read back is a record this lowering wrote wrong:
-                        // counted as an error, never lowered from wrong bytes.
-                        let Ok(item) = view.local_item(*n) else {
-                            self.stats.errors += 1;
-                            continue;
-                        };
+                        // A row that does not read back is a record this lowering just wrote
+                        // wrong: a bug of the lowering (a panic that fails this one job), never
+                        // a body item skipped.
+                        let item = view.local_item(*n).expect("a local item row the lowering just wrote");
                         if item.range.is_empty() {
                             continue;
                         }
-                        let Ok(item_text) = view.text_at(item.range) else {
-                            self.stats.errors += 1;
-                            continue;
-                        };
+                        let item_text = view.text_at(item.range).expect("a local item's range in the text it was lowered from");
                         let mut s = String::new_in(self.alloc);
                         s.push_str(item_text);
                         // An item of a body written by a macro is read from its words too,
@@ -822,8 +931,10 @@ impl<'a> Driver<'_, 'a> {
     /// The derives written on `at` (`attrs`, its attributes): each path of each `#[derive(..)]`
     /// in order, its expansion queued as a text of its own, as an item macro call's is. A
     /// `#[cfg_attr(pred, ..)]` is applied under the unit's cfg set first, its derives read in
-    /// its place; one whose predicate meets a cfg atom not known yet is counted unsupported.
-    /// The item's `cfg`s are the signature's, already true here.
+    /// its place. The item's `cfg`s are the signature's, already true here. An item whose
+    /// attributes leave no answer (a cfg atom not known yet, a malformed attribute), whose text
+    /// does not lex, or whose derive paths' marks cannot be read is refused as a whole under the
+    /// path `derive`: its derives are never dropped unseen.
     fn derives(
         &mut self,
         at: &ItemRef<'_>,
@@ -841,51 +952,49 @@ impl<'a> Driver<'_, 'a> {
         if !attrs.iter().any(|a| !a.inner && matches!(a.kind, AttrKind::Other | AttrKind::CfgAttr)) {
             return;
         }
-        let Ok(tokens) = blaze_expand::lex(text, self.edition, self.alloc) else { return };
+        let tokens = match blaze_expand::lex(text, self.edition, self.alloc) {
+            Ok(tokens) => tokens,
+            Err(e) => return self.refuse(at, "derive", Refused::Lex(e)),
+        };
         // Each derive path's mark, when a macro wrote the item: walked over a probe of the same
         // tokens, so the n-th mark is the n-th use's. A probe that cannot be made, or that
-        // disagrees in count, stops the item's derives (counted failed): a derive is never
-        // resolved without the mark its text was written with.
+        // disagrees in count, refuses the item's derives: a derive is never resolved without
+        // the mark its text was written with.
         let marks = match own.filter(|w| w.any_marked()) {
             None => None,
-            Some(w) => match w.probe(text, self.edition, self.alloc).and_then(|p| derive_marks(p, &mut *self.cfg, self.alloc)) {
-                Some(marks) => Some(marks),
-                None => {
-                    self.stats.macro_calls_failed += 1;
-                    return;
+            Some(w) => {
+                let marks = match w.probe(text, self.edition, self.alloc) {
+                    Some(p) => derive_marks(p, &mut *self.cfg, self.alloc),
+                    None => Err(Refused::Marks),
+                };
+                match marks {
+                    Ok(marks) => Some(marks),
+                    Err(why) => return self.refuse(at, "derive", why),
                 }
-            },
-        };
-        let cfg = &mut *self.cfg;
-        let derives = blaze_expand::ItemAttrs::new(tokens).with_cfg_version(cfg.cfg_version_enabled()).derives(&mut |name, value| match cfg.atom(name, value) {
-            CfgAnswer::Yes => Ok(true),
-            CfgAnswer::No => Ok(false),
-            CfgAnswer::Need => Err(()),
-        });
-        let derives = match derives {
-            Ok(Some(derives)) => derives,
-            Ok(None) => return,
-            // A cfg atom not known yet, or a malformed attribute: its derives, if any, are not run.
-            Err(_) => {
-                if text.contains("derive") {
-                    self.stats.macro_calls_unsupported += 1;
-                }
-                return;
             }
         };
-        if marks.as_ref().is_some_and(|m| m.len() != derives.uses.len()) {
-            self.stats.macro_calls_failed += 1;
-            return;
+        let cfg = &mut *self.cfg;
+        let found = blaze_expand::ItemAttrs::new(tokens).with_cfg_version(cfg.cfg_version_enabled()).derives(&mut |name, value| atom_of(&mut *cfg, name, value));
+        let derives = match found {
+            Ok(Some(derives)) => derives,
+            Ok(None) => return,
+            Err(e) => return self.refuse(at, "derive", Refused::Attrs(e)),
+        };
+        if let Some(m) = marks.as_ref()
+            && m.len() != derives.uses.len()
+        {
+            let why = Refused::MarksMiscounted { marks: count(m.len()), derives: count(derives.uses.len()) };
+            return self.refuse(at, "derive", why);
         }
         for (n, u) in derives.uses.iter().enumerate() {
             if let Some(bound) = self.bound(depth) {
-                self.refuse(at, &u.path, bound);
+                self.refuse(at, &u.path, Refused::Bound(bound));
                 continue;
             }
             let path_mark = marks.as_ref().and_then(|m| m[n]);
             let mut out = BodyOut::new_in(self.alloc);
             let expansion = expand.derive(&u.path, path_mark, &derives.input, derives.facts(u), self.edition, &mut out);
-            self.queue_expansion(expansion, &out, depth, ItemContext::TopLevel, jobs);
+            self.queue_expansion(at, &u.path, expansion, &out, depth, ItemContext::TopLevel, jobs);
         }
     }
 
@@ -905,49 +1014,56 @@ impl<'a> Driver<'_, 'a> {
         if !attrs.iter().any(|a| !a.inner && matches!(a.kind, AttrKind::Other | AttrKind::CfgAttr)) {
             return false;
         }
-        let Ok(tokens) = blaze_expand::lex(at.item_text(), self.edition, self.alloc) else { return false };
+        let tokens = match blaze_expand::lex(at.item_text(), self.edition, self.alloc) {
+            Ok(tokens) => tokens,
+            Err(e) => {
+                self.refuse(at, "attribute", Refused::Lex(e));
+                return true;
+            }
+        };
         let cfg_version = self.cfg.cfg_version_enabled();
         let mut walk = blaze_expand::ItemAttrs::new(tokens).with_cfg_version(cfg_version);
         // When a macro wrote the item, a probe of the same tokens carrying their marks, walked in
         // step with `walk` (the same `cfg_attr`s applied, so the same indices): an attribute's
         // path is read by its first word's mark. A probe that cannot be made or that leaves step
-        // stops the item (counted failed), never resolves the path without its mark.
+        // refuses the item, never resolves the path without its mark.
         let mut probe = match own.filter(|w| w.any_marked()) {
             None => None,
             Some(w) => match w.probe(at.item_text(), self.edition, self.alloc) {
                 Some(p) => Some(blaze_expand::ItemAttrs::new(p).with_cfg_version(cfg_version)),
                 None => {
-                    self.stats.macro_calls_failed += 1;
+                    self.refuse(at, "attribute", Refused::Marks);
                     return true;
                 }
             },
         };
         loop {
             let cfg = &mut *self.cfg;
-            let next = walk.next(&mut |name, value| match cfg.atom(name, value) {
-                CfgAnswer::Yes => Ok(true),
-                CfgAnswer::No => Ok(false),
-                CfgAnswer::Need => Err(()),
-            });
-            // The item's own `cfg`s and a cfg atom not known yet are the signature's to report.
+            let next = walk.next(&mut |name, value| atom_of(&mut *cfg, name, value));
             let (path, attr) = match next {
                 Ok(blaze_expand::NextAttr::Call { path, attr }) => (path, attr),
-                Ok(blaze_expand::NextAttr::End | blaze_expand::NextAttr::Removed) | Err(_) => return false,
+                // No attribute macro is left, or the item's own `cfg` is false: the signature's
+                // lowering, under the same cfg set, reports that.
+                Ok(blaze_expand::NextAttr::End | blaze_expand::NextAttr::Removed) => return false,
+                // A cfg atom not known yet: the signature's lowering meets the same atom and
+                // hands the sink its Need ([`Outcome::Need`]), which lowers nothing of the item.
+                Err(e) if Refused::Attrs(e).is_need() => return false,
+                // A malformed attribute: no attribute macro is known not to be there.
+                Err(e) => {
+                    self.refuse(at, "attribute", Refused::Attrs(e));
+                    return true;
+                }
             };
             let path_mark = match probe.as_mut() {
                 None => None,
                 Some(p) => {
                     let cfg = &mut *self.cfg;
-                    let stepped = p.next(&mut |name, value| match cfg.atom(name, value) {
-                        CfgAnswer::Yes => Ok(true),
-                        CfgAnswer::No => Ok(false),
-                        CfgAnswer::Need => Err(()),
-                    });
+                    let stepped = p.next(&mut |name, value| atom_of(&mut *cfg, name, value));
                     match stepped {
                         // `#`, `[`, then the path.
                         Ok(blaze_expand::NextAttr::Call { attr: same, .. }) if same == attr => first_word_mark(p.item(), attr.start as usize + 2),
                         _ => {
-                            self.stats.macro_calls_failed += 1;
+                            self.refuse(at, &path, Refused::Marks);
                             return true;
                         }
                     }
@@ -957,62 +1073,79 @@ impl<'a> Driver<'_, 'a> {
                 Source::Expansion { depth } => depth + 1,
                 Source::File | Source::BodyItem => 1,
             };
-            let Ok(call) = walk.attr_call(attr) else {
-                self.stats.macro_calls_unsupported += 1;
-                return true;
+            let call = match walk.attr_call(attr) {
+                Ok(call) => call,
+                Err(e) => {
+                    self.refuse(at, &path, Refused::Stream(e));
+                    return true;
+                }
             };
             // Checked before the run: the attribute may be inert (`#[inline]`), but no item
             // reaches this deep but by a chain of expansions that is already past the bound.
             if let Some(bound) = self.bound(depth) {
-                self.refuse(at, &path, bound);
+                self.refuse(at, &path, Refused::Bound(bound));
                 return true;
             }
             let mut out = BodyOut::new_in(self.alloc);
             match expand.attr(&path, path_mark, call.args.as_ref(), &call.item, self.edition, &mut out) {
+                // The path resolved and names no attribute macro: an inert attribute.
                 Expansion::Unsupported => continue,
                 expansion => {
                     // The derives written before the macro ran first and are not in its input
                     // (blaze-expand `ItemAttrs::attr_call`): the first `derives_taken` of the
                     // item's derives, each on the item as a derive sees it.
                     if call.derives_taken > 0 {
-                        let marks = match probe.as_ref() {
-                            None => None,
-                            Some(p) => match derive_marks(p.item().clone(), &mut *self.cfg, self.alloc) {
-                                Some(marks) => Some(marks),
-                                None => {
-                                    self.stats.macro_calls_failed += 1;
-                                    self.queue_expansion(expansion, &out, depth, context, jobs);
-                                    return true;
-                                }
-                            },
-                        };
-                        let cfg = &mut *self.cfg;
-                        let derives = blaze_expand::ItemAttrs::new(walk.item().clone()).with_cfg_version(cfg.cfg_version_enabled()).derives(&mut |name, value| match cfg.atom(name, value) {
-                            CfgAnswer::Yes => Ok(true),
-                            CfgAnswer::No => Ok(false),
-                            CfgAnswer::Need => Err(()),
-                        });
-                        match derives {
-                            Ok(Some(derives)) if marks.as_ref().is_some_and(|m| m.len() != derives.uses.len()) => {
-                                self.stats.macro_calls_failed += 1;
-                            }
-                            Ok(Some(derives)) => {
-                                for (n, u) in derives.uses.iter().enumerate().take(call.derives_taken) {
-                                    let path_mark = marks.as_ref().and_then(|m| m[n]);
-                                    let mut derived = BodyOut::new_in(self.alloc);
-                                    let made = expand.derive(&u.path, path_mark, &derives.input, derives.facts(u), self.edition, &mut derived);
-                                    self.queue_expansion(made, &derived, depth, ItemContext::TopLevel, jobs);
-                                }
-                            }
-                            // A later `#[cfg]` false, a cfg atom not known yet or a malformed
-                            // attribute: the derives are not run, and counted.
-                            Ok(None) | Err(_) => self.stats.macro_calls_unsupported += 1,
-                        }
+                        self.derives_taken(at, &walk, probe.as_ref(), call.derives_taken, depth, expand, jobs);
                     }
-                    self.queue_expansion(expansion, &out, depth, context, jobs);
+                    self.queue_expansion(at, &path, expansion, &out, depth, context, jobs);
                     return true;
                 }
             }
+        }
+    }
+
+    /// The first `taken` derives of the item `walk` stands at (an attribute macro's item, the
+    /// derives written before it), each run on the item as a derive sees it and queued. An
+    /// item whose derives cannot be read is refused under the path `derive`.
+    fn derives_taken(
+        &mut self,
+        at: &ItemRef<'_>,
+        walk: &blaze_expand::ItemAttrs<'a>,
+        probe: Option<&blaze_expand::ItemAttrs<'a>>,
+        taken: usize,
+        depth: u32,
+        expand: &mut dyn Expand,
+        jobs: &mut AVec<'a, Job<'a>>,
+    ) {
+        let marks = match probe {
+            None => None,
+            Some(p) => match derive_marks(p.item().clone(), &mut *self.cfg, self.alloc) {
+                Ok(marks) => Some(marks),
+                Err(why) => return self.refuse(at, "derive", why),
+            },
+        };
+        let cfg = &mut *self.cfg;
+        let found = blaze_expand::ItemAttrs::new(walk.item().clone()).with_cfg_version(cfg.cfg_version_enabled()).derives(&mut |name, value| atom_of(&mut *cfg, name, value));
+        let derives = match found {
+            Ok(Some(derives)) => derives,
+            // A later `#[cfg]` of the item is false: blaze-expand's walk leaves no item for a
+            // derive, so none runs, and the attribute macro's expansion is the item's.
+            Ok(None) => return,
+            Err(e) => return self.refuse(at, "derive", Refused::Attrs(e)),
+        };
+        if let Some(m) = marks.as_ref()
+            && m.len() != derives.uses.len()
+        {
+            let why = Refused::MarksMiscounted { marks: count(m.len()), derives: count(derives.uses.len()) };
+            return self.refuse(at, "derive", why);
+        }
+        for (n, u) in derives.uses.iter().enumerate().take(taken) {
+            let path_mark = marks.as_ref().and_then(|m| m[n]);
+            let mut derived = BodyOut::new_in(self.alloc);
+            let made = expand.derive(&u.path, path_mark, &derives.input, derives.facts(u), self.edition, &mut derived);
+            // A derive's output is never a trait's member (main #2831: derived impls are
+            // top-level items).
+            self.queue_expansion(at, &u.path, made, &derived, depth, ItemContext::TopLevel, jobs);
         }
     }
 
@@ -1027,17 +1160,31 @@ impl<'a> Driver<'_, 'a> {
         }
     }
 
-    /// The call of `path` on `at`, refused by `bound`: counted and handed to the sink.
-    fn refuse(&mut self, at: &ItemRef<'_>, path: &str, bound: Bound) {
-        match bound {
-            Bound::Depth => self.stats.macro_calls_too_deep += 1,
-            Bound::Budget => self.stats.macro_calls_over_budget += 1,
+    /// The call of `path` on `at`, refused by `why`: counted by kind and handed to the sink.
+    fn refuse(&mut self, at: &ItemRef<'_>, path: &str, why: Refused) {
+        match why {
+            Refused::Bound(Bound::Depth) => self.stats.macro_calls_too_deep += 1,
+            Refused::Bound(Bound::Budget) => self.stats.macro_calls_over_budget += 1,
+            Refused::Unsupported => self.stats.macro_calls_unsupported += 1,
+            why if why.is_need() => self.stats.needs += 1,
+            _ => self.stats.macro_calls_failed += 1,
         }
-        self.sink.refused(at, Refusal { path, bound });
+        self.sink.refused(at, Refusal { path, why });
     }
 
-    /// Queues an item macro's expansion, `out`, as a text of its own read from its words.
-    fn queue_expansion(&mut self, expansion: Expansion, out: &BodyOut<'_>, depth: u32, context: ItemContext, jobs: &mut AVec<'a, Job<'a>>) {
+    /// Queues an item macro's expansion, `out`, as a text of its own read from its words, its
+    /// top-level items lowered in `context`; a call of `path` on `at` that made nothing is
+    /// refused through [`Driver::refuse`].
+    fn queue_expansion(
+        &mut self,
+        at: &ItemRef<'_>,
+        path: &str,
+        expansion: Expansion,
+        out: &BodyOut<'_>,
+        depth: u32,
+        context: ItemContext,
+        jobs: &mut AVec<'a, Job<'a>>,
+    ) {
         match expansion {
             Expansion::Expanded => {
                 self.stats.macro_calls_expanded += 1;
@@ -1045,8 +1192,9 @@ impl<'a> Driver<'_, 'a> {
                 let (text, words) = ExpansionWords::of(out, self.alloc);
                 jobs.push(Job { text: Some(text), words: Some(words), source: Source::Expansion { depth }, root: Some(self.root), context });
             }
-            Expansion::Unsupported => self.stats.macro_calls_unsupported += 1,
-            Expansion::Failed => self.stats.macro_calls_failed += 1,
+            Expansion::Unsupported => self.refuse(at, path, Refused::Unsupported),
+            Expansion::Unresolved(why) => self.refuse(at, path, Refused::Unresolved(why)),
+            Expansion::Failed => self.refuse(at, path, Refused::Failed),
         }
     }
 
@@ -1062,8 +1210,7 @@ impl<'a> Driver<'_, 'a> {
         jobs: &mut AVec<'a, Job<'a>>,
     ) {
         let ItemDetail::MacroCall { path: Some(path), input: Some(input) } = at.item.detail else {
-            self.stats.macro_calls_failed += 1;
-            return;
+            return self.refuse(at, "macro call", Refused::NoCall);
         };
         let depth = match source {
             Source::Expansion { depth } => depth + 1,
@@ -1071,7 +1218,7 @@ impl<'a> Driver<'_, 'a> {
         };
         let text = at.item_text();
         if let Some(bound) = self.bound(depth) {
-            self.refuse(at, path.of(text), bound);
+            self.refuse(at, path.of(text), Refused::Bound(bound));
             return;
         }
         let mut out = BodyOut::new_in(self.alloc);
@@ -1082,7 +1229,7 @@ impl<'a> Driver<'_, 'a> {
         };
         let input_marks = InputMarks::new(input.start, &starts, &bytes);
         let expansion = expand.expand(path.of(text), path_mark, input.of(text), input_marks, self.edition, &mut *self.cfg, &mut out);
-        self.queue_expansion(expansion, &out, depth, context, jobs);
+        self.queue_expansion(at, path.of(text), expansion, &out, depth, context, jobs);
     }
 }
 

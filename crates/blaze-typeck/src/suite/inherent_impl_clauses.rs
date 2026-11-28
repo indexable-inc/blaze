@@ -196,12 +196,11 @@ fn the_right_candidate_beside_an_unknown_one_is_still_chosen() {
 /// naming the question, never a finding (E0034) and never a check that dropped it.
 #[test]
 fn an_unknown_candidate_in_the_picking_group_leaves_the_body_not_checked() {
-    use blaze_own::Alloc;
     let (fx, [_, s]) = unknown_world();
     let (b, root) = get_body();
-    let mut cx = crate::infer::InferCtx::new_in(Alloc::global());
-    let needs = crate::world::Needs::new_in(Alloc::global());
-    match crate::check_with(&b.view(s, root), &fx, &mut cx, &needs, Plant::None, Alloc::global()) {
+    let mut cx = crate::infer::InferCtx::new_in(blaze_own::testing::heap().alloc());
+    let needs = crate::world::Needs::new_in(blaze_own::testing::heap().alloc());
+    match crate::check_with(&b.view(s, root), &fx, &mut cx, &needs, Plant::None, blaze_own::testing::heap().alloc()) {
         Ok(crate::Outcome::Need(_)) => {}
         Ok(crate::Outcome::Done(c)) => panic!("s: checked, with {:?}", c.diags.iter().map(|d| d.code.code()).collect::<Vec<_>>()),
         Err(e) => panic!("s: {e:?}"),

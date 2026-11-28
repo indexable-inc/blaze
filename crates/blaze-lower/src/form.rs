@@ -1980,14 +1980,15 @@ pub struct Unhandled {
 pub enum Why {
     Kind,
     NonStringTemplate,
-    /// A macro call the expander has no way to expand: no definition found, or a macro not
-    /// built (a proc macro, `asm!`).
+    /// A macro call the expander has no way to expand: no definition found (its path's
+    /// resolution had no answer, [`crate::Expansion::Unresolved`]), or a macro not built (a
+    /// proc macro with no runner).
     NotExpanded,
     /// A macro call that expanded to an error, which the expander reports.
     ExpansionFailed,
     /// A macro call past [`crate::EXPANSION_DEPTH`] expansions deep.
     TooDeep,
-    /// `global_asm!` or `naked_asm!`: no lowering yet (INTRINSICS.md P12); `asm!` lowers
+    /// `global_asm!`: no lowering yet (INTRINSICS.md P12); `asm!` and `naked_asm!` lower
     /// (`asm.rs`).
     Asm,
     /// An `asm!` template whose string escape makes a brace (`\u{7b}`, `\x7d`) or stands inside

@@ -105,7 +105,7 @@ pub fn publishable(namespace: Namespace, class: Class) -> Result<Publishable, Un
 mod lay {
     use core::fmt;
 
-    use blaze_cas::plain::{Namespace, seal_segment};
+    use blaze_cas::plain::Namespace;
     use blaze_ids::ContentId;
     use blaze_keyed::exec::RecordRef;
     use blaze_keyed::kind::Tag;
@@ -115,6 +115,7 @@ mod lay {
     use super::{Class, Publishable, publishable};
     use crate::read::form::PAGE_ENTRIES_MOST;
     use crate::read::{PublishError, Sealed, publish_bound};
+    use crate::segment::make;
     use crate::trust::Signer;
 
     /// One record a walk of the roots found: its key, tag, namespace, class and bytes.
@@ -228,14 +229,16 @@ mod lay {
             run.push(i);
         }
         // 3. Cut by size, in key order: the cut depends on the sorted run alone.
-        let mut segments: Vec<std::vec::Vec<u8, Alloc<'a>>, Alloc<'_>> = Vec::new_in(alloc);
+        // Each sealed by `crate::segment::make`, the one home of making a segment (a std vector
+        // in `alloc` until blaze-cas's `seal_segment` writes blaze-own's).
+        let mut segments = Vec::new_in(alloc);
         let mut records: Vec<(RecordRef, &[u8]), Alloc<'_>> = Vec::new_in(alloc);
         let mut held = 0u64;
         for &i in run.iter() {
             let candidate = &candidates[i as usize];
             let len = candidate.bytes.len() as u64;
             if !records.is_empty() && held + len > layout.segment_bytes {
-                segments.push(seal(&records, alloc)?);
+                segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
                 records.clear();
                 held = 0;
             }
@@ -243,7 +246,7 @@ mod lay {
             held += len;
         }
         if !records.is_empty() {
-            segments.push(seal(&records, alloc)?);
+            segments.push(make(Namespace::PUBLIC, records.as_slice(), alloc).map_err(LayOutError::Seal)?);
         }
         // 4. Sealed into the origin's objects.
         let mut refs: Vec<&[u8], Alloc<'_>> = Vec::with_capacity_in(segments.len(), alloc);
@@ -252,12 +255,5 @@ mod lay {
         }
         let objects = publish_bound(Namespace::PUBLIC, layout.generation, signer, bound, &refs, layout.page_entries, alloc).map_err(LayOutError::Publish)?;
         Ok(Laid { objects, published: run.len() as u32, left_out, segments: segments.len() as u32 })
-    }
-
-    /// One segment of the public namespace holding `records`.
-    fn seal<'a>(records: &[(RecordRef, &[u8])], alloc: Alloc<'a>) -> Result<std::vec::Vec<u8, Alloc<'a>>, LayOutError> {
-        let mut out = std::vec::Vec::new_in(alloc);
-        seal_segment(Namespace::PUBLIC, records, &mut out).map_err(LayOutError::Seal)?;
-        Ok(out)
     }
 }

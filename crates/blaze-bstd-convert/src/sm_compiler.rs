@@ -151,8 +151,64 @@ pub enum SmAllocMode {
     PlainAlloc,
 }
 
-/// Compile every effectful / async / IO function in `source` (or one named `only_fn`).
-pub fn compile_file_functions(source: &str, only_fn: Option<&str>) -> Vec<CompiledStateMachine> {
+/// A function the converter will not lift, by name: lifting it would change what it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmRefusal {
+    pub fn_name: String,
+    pub kind: SmRefusalKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmRefusalKind {
+    /// A path reaches the end of `block` with no value, for a function that returns
+    /// `return_type` (not `()`): the machine would have to invent one (it emitted `Ok(())`).
+    /// Either the converter lost the body's tail (an effectful `if`/`match` tail whose arm values
+    /// it does not carry) or a jump it does not lower (`break` outside a loop).
+    NoReturn { block: usize, return_type: String },
+}
+
+impl core::fmt::Display for SmRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.kind {
+            SmRefusalKind::NoReturn { block, return_type } => write!(
+                f,
+                "`{}` is not lifted: a path reaches the end of block {block} with no `{return_type}` to return",
+                self.fn_name
+            ),
+        }
+    }
+}
+
+impl core::error::Error for SmRefusal {}
+
+/// The first block left `Open` that the emitted machine would run: reached from the entry or
+/// from a suspension's resume (every resume is emitted) by branches, matches and gotos.
+fn open_block_reached(cfg: &SmCfg) -> Option<BlockId> {
+    let mut seen = vec![false; cfg.blocks.len()];
+    let mut todo = vec![cfg.entry];
+    for bb in &cfg.blocks {
+        if let Terminator::Suspend { resume, .. } = &bb.term {
+            todo.push(*resume);
+        }
+    }
+    while let Some(id) = todo.pop() {
+        if core::mem::replace(&mut seen[id.0], true) {
+            continue;
+        }
+        match &cfg.blocks[id.0].term {
+            Terminator::Open => return Some(id),
+            Terminator::Branch { then_bb, else_bb, .. } => todo.extend([*then_bb, *else_bb]),
+            Terminator::Match { arms, .. } => todo.extend(arms.iter().map(|(_, bb)| *bb)),
+            Terminator::Goto(to) => todo.push(*to),
+            Terminator::Suspend { .. } | Terminator::Return(_) => {}
+        }
+    }
+    None
+}
+
+/// Compile every effectful / async / IO function in `source` (or one named `only_fn`). A
+/// function the converter cannot lift faithfully refuses the file ([`SmRefusal`]).
+pub fn compile_file_functions(source: &str, only_fn: Option<&str>) -> Result<Vec<CompiledStateMachine>, SmRefusal> {
     compile_file_functions_opts(source, only_fn, None, SmAllocMode::PlainAlloc)
 }
 
@@ -163,7 +219,7 @@ pub fn compile_file_functions_opts(
     only_fn: Option<&str>,
     name_prefix: Option<&str>,
     alloc_mode: SmAllocMode,
-) -> Vec<CompiledStateMachine> {
+) -> Result<Vec<CompiledStateMachine>, SmRefusal> {
     let parse = SourceFile::parse(source, Edition::CURRENT);
     let root = parse.tree();
 
@@ -182,16 +238,17 @@ pub fn compile_file_functions_opts(
                     continue;
                 }
             }
-            if let Some(compiled) = compile_fn_with_context(source, &func, &fn_sigs, name_prefix, alloc_mode) {
+            if let Some(compiled) = compile_fn_with_context(source, &func, &fn_sigs, name_prefix, alloc_mode)? {
                 out.push(compiled);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Compile a single [`ast::Fn`] into an explicit sans-IO state machine if it performs any effects.
-pub fn compile_fn(source: &str, func: &ast::Fn) -> Option<CompiledStateMachine> {
+/// `Ok(None)` for a function with no effect to lift.
+pub fn compile_fn(source: &str, func: &ast::Fn) -> Result<Option<CompiledStateMachine>, SmRefusal> {
     let parse = SourceFile::parse(source, Edition::CURRENT);
     let fn_sigs = collect_file_fn_signatures(&parse.tree());
     compile_fn_with_context(source, func, &fn_sigs, None, SmAllocMode::PlainAlloc)
@@ -203,15 +260,21 @@ fn compile_fn_with_context(
     fn_sigs: &BTreeMap<String, String>,
     name_prefix: Option<&str>,
     alloc_mode: SmAllocMode,
-) -> Option<CompiledStateMachine> {
-    let body = func.body()?;
+) -> Result<Option<CompiledStateMachine>, SmRefusal> {
+    let Some(body) = func.body() else { return Ok(None) };
     if !contains_effect(body.syntax()) {
-        return None;
+        return Ok(None);
     }
 
-    let cfg = lower_fn_to_cfg(source, func, &body, fn_sigs, name_prefix)?;
+    let Some(cfg) = lower_fn_to_cfg(source, func, &body, fn_sigs, name_prefix) else { return Ok(None) };
     if cfg.suspend_count == 0 {
-        return None;
+        return Ok(None);
+    }
+    if let Some(open) = open_block_reached(&cfg) {
+        return Err(SmRefusal {
+            fn_name: cfg.fn_name.clone(),
+            kind: SmRefusalKind::NoReturn { block: open.0, return_type: cfg.return_type.clone() },
+        });
     }
 
     let liveness = compute_liveness(&cfg);
@@ -226,7 +289,7 @@ fn compile_fn_with_context(
     let bstd_driver_code = emit_bstd_driver(&cfg, &effect_kinds, alloc_mode);
     let sim_test_code = emit_sim_test(&cfg, &effect_kinds, alloc_mode);
 
-    Some(CompiledStateMachine {
+    Ok(Some(CompiledStateMachine {
         fn_name: cfg.fn_name.clone(),
         machine_name: format!("{}Machine", cfg.pascal_name),
         state_count: cfg.suspend_count + 2,
@@ -235,7 +298,7 @@ fn compile_fn_with_context(
         sans_io_code,
         bstd_driver_code,
         sim_test_code,
-    })
+    }))
 }
 
 fn collect_file_fn_signatures(root: &SourceFile) -> BTreeMap<String, String> {
@@ -970,15 +1033,14 @@ fn lower_fn_to_cfg(
         .unwrap_or_else(|| "()".to_owned());
     let returns_result = return_type.starts_with("Result<") || return_type.starts_with("core::result::Result<");
 
-    let tail_val = builder.lower_block(body);
-    let final_ret = tail_val.unwrap_or_else(|| {
-        if returns_result {
-            "Ok(())".to_owned()
-        } else {
-            "()".to_owned()
-        }
-    });
-    builder.finish_with(Terminator::Return(final_ret));
+    // A body with no tail value returns `()` only for a function of `()`. For any other return
+    // type the end stays `Open`: unreached (past a `return`) it is never emitted, and reached it is
+    // refused by name ([`SmRefusal`]); never an invented `Ok(())`.
+    match builder.lower_block(body) {
+        Some(tail) => builder.finish_with(Terminator::Return(tail)),
+        None if return_type == "()" => builder.finish_with(Terminator::Return("()".to_owned())),
+        None => {}
+    }
 
     // Also scan terminator expressions for mutations (e.g. `poll.poll(&mut events, ...)`).
     let mut extra_muts = BTreeSet::new();
@@ -2163,9 +2225,10 @@ fn emit_block_transition(
             let _ = writeln!(out, "{ipad}return {p}Step::Done({expr});");
         }
         Terminator::Open => {
-            let _ = writeln!(out, "{ipad}self.state = {done_val};");
-            let fallback = if cfg.returns_result { "Ok(())" } else { "()" };
-            let _ = writeln!(out, "{ipad}return {p}Step::Done({fallback});");
+            unreachable!(
+                "invariant emitted-blocks-terminated: {}'s block {} has no terminator, and compile_fn_with_context refuses every reached one",
+                cfg.fn_name, bb_id.0
+            );
         }
     }
 
@@ -2374,6 +2437,17 @@ fn emit_bstd_driver(
             format!("({expr}).to_owned()")
         }
     };
+    // An effect whose event carries no result (sleep, a line out) that fails ends the run in the
+    // machines' own failure shape: `Err(e.into())` from a function that returns `Result` (as a
+    // `?` would), else a panic naming the effect (as `println!` does). Never dropped.
+    let failed = |what: &str| {
+        if cfg.returns_result {
+            let msg = err_fmt(&format!("\"{what}: {{e}}\""));
+            format!("return Err({msg}.into());")
+        } else {
+            format!("panic!(\"{p} driver: {what}: {{e}}\");")
+        }
+    };
     for kind in effect_kinds {
         match kind {
             EffectKind::ReadFileString => {
@@ -2425,21 +2499,24 @@ fn emit_bstd_driver(
                 );
             }
             EffectKind::Sleep => {
+                let fail = failed("sleep");
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::Sleep {{ duration_ms }} => {{ let _ = clock.sleep(cx, core::time::Duration::from_millis(duration_ms)); {p}Event::SleepDone }}"
+                    "                    {p}Effect::Sleep {{ duration_ms }} => {{ if let Err(e) = clock.sleep(cx, core::time::Duration::from_millis(duration_ms)) {{ {fail} }} {p}Event::SleepDone }}"
                 );
             }
             EffectKind::WriteOut => {
+                let fail = failed("write to out");
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::WriteOut {{ text }} => {{ let _ = out.line(cx, text.as_str()); {p}Event::WriteOutDone }}"
+                    "                    {p}Effect::WriteOut {{ text }} => {{ if let Err(e) = out.line(cx, text.as_str()) {{ {fail} }} {p}Event::WriteOutDone }}"
                 );
             }
             EffectKind::WriteErr => {
+                let fail = failed("write to err");
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::WriteErr {{ text }} => {{ let _ = out.err_line(cx, text.as_str()); {p}Event::WriteErrDone }}"
+                    "                    {p}Effect::WriteErr {{ text }} => {{ if let Err(e) = out.err_line(cx, text.as_str()) {{ {fail} }} {p}Event::WriteErrDone }}"
                 );
             }
             EffectKind::HttpGet => {

@@ -236,7 +236,7 @@ pub fn side_sysroot<'t, S: Side>(view: &ToolchainView<'_>, asked: SideTriple<'t,
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Alloc;
+    use blaze_own::{AVec, Alloc, CollectIn};
 
     use super::{CutRefused, MACRO_TRIPLE, MacroSide, SideError, SideName, SideTriple, TargetSide, cut_triples, side_sysroot};
     use crate::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
@@ -260,7 +260,7 @@ mod tests {
     ];
 
     /// A one-crate manifest (`core` only) cut for `triple` with the one cfg atom `target_os`.
-    fn manifest(triple: &str, os: &str, alloc: Alloc<'_>) -> std::vec::Vec<u8> {
+    fn manifest<'a>(triple: &str, os: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
         let crates = [CrateIn {
             name: "core",
             version: "0.0.0",
@@ -276,7 +276,7 @@ mod tests {
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot: crate::ImplicitSysroot::None }];
         let cfg = [("target_os", Some(os))];
         let targets = [TargetIn { triple, units: &units, cfg: &cfg }];
-        record::write(&crates, &targets, alloc).expect("a record").to_vec()
+        record::write(&crates, &targets, alloc).expect("a record")
     }
 
     /// The Rust Reference, Conditional compilation, `target_os`: "Key-value option set once with
@@ -313,7 +313,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let refused = cut_triples(&[SideTriple::target("riscv64gc-unknown-linux-gnu")], None, &RECORDED, alloc);
         assert_eq!(refused.err(), Some(CutRefused::NotRecorded { side: SideName::Target, triple: "riscv64gc-unknown-linux-gnu" }));
-        let without_wasi: std::vec::Vec<&str> = RECORDED.iter().copied().filter(|t| *t != MACRO_TRIPLE).collect();
+        let without_wasi: AVec<'_, &str> = RECORDED.iter().copied().filter(|t| *t != MACRO_TRIPLE).collect_in(alloc);
         let refused = cut_triples(&[SideTriple::target("aarch64-apple-darwin")], Some(SideTriple::macros()), &without_wasi, alloc);
         assert_eq!(refused.err(), Some(CutRefused::NotRecorded { side: SideName::Macro, triple: MACRO_TRIPLE }));
         assert_eq!(cut_triples(&[], None, &RECORDED, alloc).err(), Some(CutRefused::NothingAsked));

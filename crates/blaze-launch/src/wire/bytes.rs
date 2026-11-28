@@ -16,7 +16,7 @@
 //! run_mode/received.rs). The body is `{"Bytes": {"at": uint, "part": bytes, "total": uint,
 //! "record": bytes(32)}}`, its keys in the order of their encodings (by length, then bytes).
 
-use core::alloc::Allocator;
+use crate::sink::Bytes;
 
 use super::cbor::{Reader, Writer};
 use super::{RecordId, WireError, id, variant};
@@ -39,7 +39,7 @@ pub const BYTES_RECORD_MOST: u64 = 1 << 30;
 pub const BYTES_HELD_MOST: u64 = 3 << 30;
 
 /// Writes the variant's body: `{"Bytes": {"at", "part", "total", "record"}}`.
-pub(super) fn write<A: Allocator>(to: &mut Writer<'_, A>, record: RecordId, at: u64, total: u64, part: &[u8]) {
+pub(super) fn write<O: Bytes>(to: &mut Writer<'_, O>, record: RecordId, at: u64, total: u64, part: &[u8]) {
     variant(to, NAME, 4);
     to.text("at");
     to.uint(at);
@@ -104,7 +104,7 @@ mod tests {
         let part = [7u8; 300];
         let down = Down::Bytes { record: RecordId([0xab; 32]), at: 1000, total: 1300, part: &part };
         let item = item_of(&down);
-        if let Err(why) = blaze_protocol::cbor::check(&item) {
+        if let Err(why) = crate::tests::deterministic(&item) {
             panic!("Bytes is not deterministic CBOR: {why}");
         }
         assert_eq!(Down::decode(&item), Ok((4, down)));

@@ -23,6 +23,8 @@ blaze-own.workspace = true
 blaze-mem.workspace = true
 # The round trip against `Value`, with a planted-bug control.
 blaze-sim.workspace = true
+# Appendix A's encodings, written as hex.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

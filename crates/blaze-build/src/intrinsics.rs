@@ -163,6 +163,20 @@ pub enum Which {
     FieldRepresentingTypeActualTypeId,
     /// `field_representing_type_offset(frt)` (`#[rustc_comptime]`): byte offset of a field.
     FieldRepresentingTypeOffset,
+    /// `field_representing_type_name(frt)` (`#[rustc_comptime]`): a field's identifier, a
+    /// tuple's (or tuple struct's) its index in decimal.
+    FieldRepresentingTypeName,
+    /// `type_id_variant_name(id, variant)` (`#[rustc_comptime]`): an enum variant's identifier.
+    TypeIdVariantName,
+    /// `type_id_function_ptr(id)` (`#[rustc_comptime]`): `Option<core::mem::type_info::FnPtr>`
+    /// of a fn pointer type, `None` for any other.
+    TypeIdFunctionPtr,
+    /// `offset_of::<T>(variant, field)` (`#[rustc_comptime]`, the `offset_of!` lang item): the
+    /// layout's byte offset of the field.
+    OffsetOf,
+    /// blaze's `blaze_type_name_of(id)` (`#[rustc_comptime]`, library/core/src/reflect.rs):
+    /// `type_name` of the type `id` is of.
+    BlazeTypeNameOf,
     /// `type_id_is_signed(id)` (`#[rustc_comptime]`): whether `id` is a signed integer.
     TypeIdIsSigned,
     /// `type_id_array_len(id)` (`#[rustc_comptime]`): array length, or 0 for non-arrays.
@@ -280,6 +294,7 @@ pub const TABLE: &[Entry] = &[
     e("blaze_is_unit_enum", Which::BlazeIsUnitEnum, "blaze: compile-time check whether `T` is a fieldless `enum` ADT.", "a constant `bool` from `is_unit_enum`"),
     e("blaze_record_schema_id", Which::BlazeRecordSchemaId, "blaze: canonical compile-time 64-bit structural schema ID of a record (`0` for non-records).", "a constant `u64` from `record_schema_id`"),
     e("blaze_records_disjoint", Which::BlazeRecordsDisjoint, "blaze: compile-time check that two structural record types share zero field names.", "a constant `bool` from `records_disjoint`"),
+    e("blaze_type_name_of", Which::BlazeTypeNameOf, "The type `id` is of, as a diagnostic names it.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval prints the type as `type_name` does"),
     e("blaze_variant_count", Which::BlazeVariantCount, "blaze: compile-time variant count of an `enum` ADT (`0` for non-enums).", "a constant `usize` from `variant_count`"),
     e("blaze_variant_name", Which::BlazeVariantName, "blaze: compile-time display name of variant `idx` of an `enum` ADT (`\"\"` when out of range or non-enum).", "a constant `&'static str` evaluated in `blaze-consteval`"),
     e("bswap", Which::Bswap, "Reverses the bytes in an integer type `T`.", "`bswap` (a byte: itself)"),
@@ -298,6 +313,7 @@ pub const TABLE: &[Entry] = &[
     e("discriminant_value", Which::DiscriminantValue, "Returns the value of the discriminant for the variant in 'v'; if `T` has no discriminant, returns `0`.", "the tag loaded and decoded by the layout's encoding, mapped to the discriminant"),
     e("exact_div", Which::ExactDiv, "Performs an exact division, resulting in undefined behavior where `x % y != 0` or `y == 0` or `x == T::MIN && y == -1`", "`sdiv`/`udiv exact`"),
     e("field_representing_type_actual_type_id", Which::FieldRepresentingTypeActualTypeId, "Gets the `TypeId` of the actual field type represented by a `FieldRepresentingType`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the field's `TypeId`"),
+    e("field_representing_type_name", Which::FieldRepresentingTypeName, "Gets the name of the field represented by the `FieldRepresentingType`'s `TypeId`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the field's identifier (a tuple field's index)"),
     e("field_representing_type_offset", Which::FieldRepresentingTypeOffset, "Gets the byte offset of the field represented by a `FieldRepresentingType`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the layout field offset"),
     e("float_to_int_unchecked", Which::FloatToIntUnchecked, "Converts with LLVM’s fptoui/fptosi, which may return undef for values out of range (<https://github.com/rust-lang/rust/issues/10184>). Stabilized as [`f32::to_int_unchecked`] and [`f64::to_int_unchecked`]: the value must not be `NaN` or infinite, and must be representable in the return type once truncated, else the behavior is undefined.", "`fptosi`/`fptoui` by the integer's signedness (saturating: a defined value where Rust's is undefined)"),
     e("forget", Which::Forget, "Moves a value out of scope without running drop glue.", "nothing"),
@@ -305,6 +321,7 @@ pub const TABLE: &[Entry] = &[
     e("mul_with_overflow", Which::MulWithOverflow, "Performs checked integer multiplication", "`umul_overflow`/`smul_overflow`"),
     e("needs_drop", Which::NeedsDrop, "Returns `true` if the actual type given as `T` requires drop glue; returns `false` if the actual type provided for `T` implements `Copy`.", "a constant from the drop facts"),
     e("offset", Which::Offset, "Calculates the offset from a pointer.", "`ptr_add inbounds` of `delta * size`").stepping(ElementArg::PointeeOf(0)),
+    e("offset_of", Which::OffsetOf, "The offset of a field inside a type.", "nothing at run time (`#[rustc_comptime]`, the `offset_of!` lang item): blaze-consteval returns the layout field offset"),
     e("overflow_checks", Which::OverflowChecks, "Returns whether we should perform some overflow-checking at runtime.", "the building profile's `overflow-checks`, a constant; `true` in a constant"),
     e("ptr_guaranteed_cmp", Which::PtrGuaranteedCmp, "See documentation of `<*const T>::guaranteed_eq` for details.", "`icmp eq` zero-extended to `u8` (never 2 at run time); wide pointers refused by name; the constant evaluator answers 2 (unknown) unless certain"),
     e("ptr_mask", Which::PtrMask, "Masks out bits of the pointer according to a mask.", "`ptr_addr`, `and` the mask, `ptr_with_addr` (the provenance kept)"),
@@ -329,11 +346,13 @@ pub const TABLE: &[Entry] = &[
     e("type_id_element_ty", Which::TypeIdElementTy, "Gets the element `TypeId` of an array or slice represented by this `TypeId`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns `Option<TypeId>`"),
     e("type_id_field_representing_type", Which::TypeIdFieldRepresentingType, "Gets the `FieldRepresentingType` `TypeId` for a variant and field index.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval records and returns the field's `TypeId`"),
     e("type_id_fields", Which::TypeIdFields, "Gets the number of fields at the given `variant_index` represented by this `TypeId`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the variant's field count"),
+    e("type_id_function_ptr", Which::TypeIdFunctionPtr, "Gets the `FnPtr` description of the fn pointer type represented by this `TypeId`, `None` for any other type.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval builds `Option<type_info::FnPtr>`"),
     e("type_id_is_signed", Which::TypeIdIsSigned, "Returns whether the type represented by this `TypeId` is a signed integer.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns `bool`"),
     e("type_id_points_mutably", Which::TypeIdPointsMutably, "Returns whether the pointer or reference represented by this `TypeId` is mutable.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns `bool`"),
     e("type_id_points_to", Which::TypeIdPointsTo, "Returns the pointee `TypeId` of a pointer or reference represented by this `TypeId`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns `Option<TypeId>`"),
     e("type_id_size_of", Which::TypeIdSizeOf, "Returns the byte size of the type represented by this `TypeId`, or `None` if unsized.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns `Option<usize>`"),
     e("type_id_type_of", Which::TypeIdTypeOf, "Computes the compile-time `core::mem::type_info::Type` of a concrete `TypeId`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval constructs `Type`"),
+    e("type_id_variant_name", Which::TypeIdVariantName, "Gets the name of the variant at `variant_index` of the enum represented by this `TypeId`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the variant's identifier"),
     e("type_id_variants", Which::TypeIdVariants, "Gets the number of variants of the type represented by this `TypeId`.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval returns the variant count"),
     e("type_id_vtable", Which::TypeIdVtable, "Check if a type represented by a `TypeId` implements a trait represented by a `TypeId`. If it implements the trait the dyn metadata gets returned for vtable access.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval selects the impl and returns `Option<DynMetadata<*const ()>>`"),
     e("type_name", Which::TypeName, "Gets a static string slice containing the name of a type.", "nothing at run time (\"can only be called at compile-time\"): blaze-consteval evaluates it to the text of type_name.rs"),
@@ -1123,7 +1142,12 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
         | W::TypeIdSizeOf
         | W::TypeIdPointsTo
         | W::TypeIdPointsMutably
-        | W::TypeIdVtable => {
+        | W::TypeIdVtable
+        | W::FieldRepresentingTypeName
+        | W::TypeIdVariantName
+        | W::TypeIdFunctionPtr
+        | W::OffsetOf
+        | W::BlazeTypeNameOf => {
             return Err(s.shape("a `#[rustc_comptime]` reflection intrinsic reached the intrinsic builder: it is evaluated at compile time (blaze-consteval)"));
         }
         // core reaches it in `TypeId::of`'s `const` block (blaze-consteval); a run-time call is

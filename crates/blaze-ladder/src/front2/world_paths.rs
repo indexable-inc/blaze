@@ -573,6 +573,8 @@ pub(super) struct ResolvedBodyPath {
 /// items, named and glob `use` declarations, chained `use`s, generic parameters, and macro marks
 /// identically to [`BodyWorld::path`]. Returns `None` when the path names `Self`, a local
 /// value-only item (`fn`/`const`/`static`), a shadowing generic parameter, or fails to resolve.
+/// `Err` is [`super::scope_table::value_prefix`]'s gap (a block `use` whose namespaces were not
+/// told): the caller's refusal, never "converted as written" (which lost the gap).
 #[expect(clippy::too_many_arguments, reason = "body path resolution mirrors BodyWorld::path inputs")]
 pub(super) fn resolve_body_path<'n, 'l, 'a, S: super::source::NamesSource<'n>>(
     resolver: &crate::resolve::Paths<S>,
@@ -587,12 +589,42 @@ pub(super) fn resolve_body_path<'n, 'l, 'a, S: super::source::NamesSource<'n>>(
     ns: Ns,
     mark: Option<blaze_lower::mark_site::TextMark>,
     alloc: Alloc<'a>,
+) -> Result<Option<ResolvedBodyPath>, LocalGap>
+where
+    'l: 'a,
+{
+    let Some(&first) = texts.first() else { return Ok(None) };
+    let Ok(site) = super::item_site::site_in(resolver.names, mark, first, abs, module) else { return Ok(None) };
+    let prefix = match scope {
+        Some(scope) if !abs && first != "Self" => {
+            Some(super::scope_table::value_prefix(resolver, locals, owner, module, Some(scope), first, texts.len() == 1, ns, mark, alloc)?)
+        }
+        _ => None,
+    };
+    Ok(resolve_body_path_at(resolver, locals, owner, module, params, consts, abs, texts, ns, site, prefix, alloc))
+}
+
+/// [`resolve_body_path`] past its first word's site and its block prefix (`prefix`, read only
+/// for a relative path that is not `Self` in a scope).
+#[expect(clippy::too_many_arguments, reason = "body path resolution mirrors BodyWorld::path inputs")]
+fn resolve_body_path_at<'n, 'l, 'a, S: super::source::NamesSource<'n>>(
+    resolver: &crate::resolve::Paths<S>,
+    locals: &super::locals::Locals<'l>,
+    owner: blaze_typeck::ItemKey,
+    module: blaze_id::ItemKey,
+    params: &[(Name, u32)],
+    consts: &[(u32, PTy)],
+    abs: bool,
+    texts: &[&'a str],
+    ns: Ns,
+    site: blaze_lower::mark_site::PathSite,
+    prefix: Option<(Option<super::locals::Row<'l>>, Option<super::glob_uses::Hit<'a>>)>,
+    alloc: Alloc<'a>,
 ) -> Option<ResolvedBodyPath>
 where
     'l: 'a,
 {
     let &first = texts.first()?;
-    let site = super::item_site::site_in(resolver.names, mark, first, abs, module).ok()?;
     let mut at_module = site.module;
     let mut dollar = site.dollar_crate;
     let mut resolved_abs = abs;
@@ -603,11 +635,7 @@ where
         if first == "Self" {
             return None;
         }
-        if let Some(scope) = scope {
-            let (found, glob) = super::scope_table::value_prefix(
-                resolver, locals, owner, module, Some(scope), first, texts.len() == 1, ns, mark, alloc,
-            )
-            .ok()?;
+        if let Some((found, glob)) = prefix {
             via_glob = glob;
             if let Some(row) = found {
                 match row.kind {
@@ -717,10 +745,11 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
             blaze_lower::typeck::PathNs::Type => Ns::Type,
             blaze_lower::typeck::PathNs::Value => Ns::Value,
         };
-        let mark = match super::item_site::path_mark(self.builder.marks, view, p, r) {
-            Ok(m) => m,
-            Err(_) => return Ok(None),
-        };
+        let mark = super::item_site::path_mark(self.builder.marks, view, p, r)?;
+        // A first segment the body's own items name (a row, a glob's) is resolved through them.
+        // A gap (a block `use` whose namespaces were not told) is the refusal, not "converted
+        // as written" (that lost the gap); as body.rs's path reading maps it (its form, at the
+        // path).
         let Some(resolved) = resolve_body_path(
             &self.builder.resolver,
             self.locals,
@@ -734,7 +763,9 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
             ns,
             mark,
             tys.alloc(),
-        ) else {
+        )
+        .map_err(|gap| Why::Unsupported(gap.form, r))?
+        else {
             return Ok(None);
         };
         let target = resolved.target;

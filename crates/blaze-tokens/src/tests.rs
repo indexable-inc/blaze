@@ -3,19 +3,17 @@
 //! function of the tokens alone, and `shown` is for a person and keeps an integer apart from
 //! a `.`. Each passing test prints its one line `test tests::<name> ... ok`.
 
-use std::string::String;
-use std::vec::Vec as StdVec;
-
 use blaze_format_core::{FormatError, open_as};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::Alloc;
+use blaze_own::{Arena, Erased, Inline, testing};
 use blaze_surface::{DefSite, Edition, Transparency};
+use bstd::test::{List, Text};
 use parser::SyntaxKind;
 
 use crate::form::TokensRoot;
 use crate::{
     Column, Ctx, CtxNode, Mark, MarkOf, NewToken, OpenError, Origin, TOKENS_SCHEMA, TokenRange,
-    Tokens, TokensBuilder, TokensBytes,
+    Tokens, TokensBuilder,
 };
 
 const ED: parser::Edition = parser::Edition::Edition2021;
@@ -51,7 +49,7 @@ struct Want {
 
 /// 75 tokens, across two joined words, of every lexeme kind with lexemes repeated, every
 /// origin kind and all three contexts.
-fn wanted() -> StdVec<Want> {
+fn wanted() -> List<Want> {
     let shapes: [(u32, Option<&'static str>); 9] = [
         (ident(), Some("a")),
         (plain(SyntaxKind::DOT), None),
@@ -87,33 +85,59 @@ const GROUPS: [TokenRange; 3] =
     [TokenRange::new(2, 10), TokenRange::new(2, 5), TokenRange::new(20, 75)];
 
 /// The round trip's record, and its three contexts in [`Want::ctx`] order.
-fn round_trip_record(alloc: Alloc<'_>) -> (TokensBytes<'_>, [Ctx; 3]) {
-    let mut b = TokensBuilder::new_in(alloc);
+fn round_trip_record(arena: Arena<'_>) -> (&mut [u8], [Ctx; 3]) {
+    let (b, ctxs) = round_trip_builder(arena);
+    (b.finish(arena).unwrap(), ctxs)
+}
+
+/// The round trip's builder before its `finish`, and its three contexts.
+fn round_trip_builder(arena: Arena<'_>) -> (TokensBuilder<'_>, [Ctx; 3]) {
+    let mut b = TokensBuilder::new();
     let root = Ctx::root(Edition::E2021);
     let first = b
-        .context(node(root, MarkOf::This, Transparency::SemiOpaque, Edition::E2018, false))
+        .context(arena, node(root, MarkOf::This, Transparency::SemiOpaque, Edition::E2018, false))
         .unwrap();
     let again = b
-        .context(node(root, MarkOf::This, Transparency::SemiOpaque, Edition::E2018, false))
+        .context(arena, node(root, MarkOf::This, Transparency::SemiOpaque, Edition::E2018, false))
         .unwrap();
     assert_eq!(first, again, "an equal node is the context made before");
     let outer = MarkOf::Outer(ContentId([9; 32]));
-    let second = b.context(node(first, outer, Transparency::Opaque, Edition::E2024, true)).unwrap();
+    let second =
+        b.context(arena, node(first, outer, Transparency::Opaque, Edition::E2024, true)).unwrap();
     let ctxs = [root, first, second];
     for want in wanted() {
-        b.push(NewToken {
-            word: want.word,
-            lexeme: want.lexeme,
-            joined: want.joined,
-            ctx: ctxs[want.ctx],
-            origin: want.origin,
-        })
+        b.push(
+            arena,
+            NewToken {
+                word: want.word,
+                lexeme: want.lexeme,
+                joined: want.joined,
+                ctx: ctxs[want.ctx],
+                origin: want.origin,
+            },
+        )
         .unwrap();
     }
     for group in GROUPS {
-        b.group(group).unwrap();
+        b.group(arena, group).unwrap();
     }
-    (b.finish().unwrap(), ctxs)
+    (b, ctxs)
+}
+
+/// The builder's columns and lexeme table grow in the arena and never call it back: no
+/// deallocate, grow or shrink while every token, context and group goes in, counted by
+/// `testing::CountingBump` (the record's bytes, written by `Writer`, whose buffer grows through
+/// the arena's `Bump` handle, are left out of the count). Prints
+/// `test tests::the_builder_never_frees_in_its_arena ... ok`.
+#[test]
+fn the_builder_never_frees_in_its_arena() {
+    let inline = Inline::<{ 1 << 16 }>::new();
+    let counted = Erased::new(testing::CountingBump::new(&inline));
+    let (b, _) = round_trip_builder(counted.arena());
+    counted.inner().assert_never_freed();
+    assert_eq!((counted.inner().grows(), counted.inner().shrinks()), (0, 0));
+    drop(b);
+    counted.inner().assert_never_freed();
 }
 
 /// Every column of every token reads back as it was pushed: word, kind, joined, lexeme (and
@@ -121,13 +145,12 @@ fn round_trip_record(alloc: Alloc<'_>) -> (TokensBytes<'_>, [Ctx; 3]) {
 /// view of all of them. Prints `test tests::every_column_round_trips ... ok`.
 #[test]
 fn every_column_round_trips() {
-    let heap = blaze_own::testing::heap();
-    let (bytes, ctxs) = round_trip_record(heap.alloc());
+    let (bytes, ctxs) = round_trip_record(testing::arena());
     let t = Tokens::open(&bytes).unwrap();
     let wanted = wanted();
     assert_eq!(t.len(), wanted.len());
     assert_eq!(t.lexeme_count(), 5, "a, r#fn, 'a, 1u8, 1.5: each once");
-    let mut first_seen: StdVec<&str> = StdVec::new();
+    let mut first_seen: List<&str> = List::new();
     for (i, want) in wanted.iter().enumerate() {
         assert_eq!(t.word(i), want.word, "token {i}'s word");
         assert_eq!(t.kind(i), parser::word_kind(want.word), "token {i}'s kind");
@@ -158,7 +181,7 @@ fn every_column_round_trips() {
     assert_eq!(node.mark.site, site(true));
     assert_eq!(t.node(ctxs[1]).unwrap().mark.site, site(false));
     assert_eq!(t.nodes().count(), 2);
-    assert_eq!(t.groups().collect::<StdVec<_>>(), GROUPS);
+    assert_eq!(t.groups().collect::<List<_>>(), GROUPS);
     assert_eq!(t.words(t.all()).len(), 75);
     assert!(t.parser_tokens().is_some());
 
@@ -174,7 +197,7 @@ fn every_column_round_trips() {
     }
     assert_eq!(view.lexeme_count(), t.lexeme_count(), "a view shares the lexeme table");
     assert_eq!(
-        view.groups().collect::<StdVec<_>>(),
+        view.groups().collect::<List<_>>(),
         [TokenRange::new(0, 8), TokenRange::new(0, 3)],
         "the groups inside the view, as its own ranges"
     );
@@ -187,9 +210,8 @@ fn every_column_round_trips() {
 /// `test tests::two_builders_write_equal_bytes ... ok`.
 #[test]
 fn two_builders_write_equal_bytes() {
-    let heap = blaze_own::testing::heap();
-    let (one, _) = round_trip_record(heap.alloc());
-    let (two, _) = round_trip_record(heap.alloc());
+    let (one, _) = round_trip_record(testing::arena());
+    let (two, _) = round_trip_record(testing::arena());
     assert_eq!(&one[..], &two[..]);
 }
 
@@ -198,28 +220,30 @@ fn offset_in<T>(bytes: &[u8], column: &[T], row: usize) -> usize {
     column[row..].as_ptr().addr() - bytes.as_ptr().addr()
 }
 
-fn two_idents(alloc: Alloc<'_>) -> TokensBytes<'_> {
-    let mut b = TokensBuilder::new_in(alloc);
+fn two_idents(arena: Arena<'_>) -> &mut [u8] {
+    let mut b = TokensBuilder::new();
     for (text, at) in [("a", 0), ("b", 1)] {
-        b.push(NewToken {
-            word: ident(),
-            lexeme: Some(text),
-            joined: false,
-            ctx: Ctx::root(Edition::E2021),
-            origin: Origin::Input(at),
-        })
+        b.push(
+            arena,
+            NewToken {
+                word: ident(),
+                lexeme: Some(text),
+                joined: false,
+                ctx: Ctx::root(Edition::E2021),
+                origin: Origin::Input(at),
+            },
+        )
         .unwrap();
     }
-    b.group(TokenRange::new(0, 2)).unwrap();
-    b.finish().unwrap()
+    b.group(arena, TokenRange::new(0, 2)).unwrap();
+    b.finish(arena).unwrap()
 }
 
 /// A buffer cut short is refused by blaze-format's header check. Prints
 /// `test tests::open_refuses_a_short_payload ... ok`.
 #[test]
 fn open_refuses_a_short_payload() {
-    let heap = blaze_own::testing::heap();
-    let bytes = two_idents(heap.alloc());
+    let bytes = two_idents(testing::arena());
     let short = &bytes[..bytes.len() - 16];
     assert!(
         matches!(Tokens::open(short), Err(OpenError::Format(FormatError::Header(_)))),
@@ -232,13 +256,12 @@ fn open_refuses_a_short_payload() {
 /// table's size. Prints `test tests::open_refuses_a_lexeme_out_of_range ... ok`.
 #[test]
 fn open_refuses_a_lexeme_out_of_range() {
-    let heap = blaze_own::testing::heap();
-    let mut bytes = two_idents(heap.alloc());
+    let bytes = two_idents(testing::arena());
     let at = {
-        let root = open_as::<TokensRoot>(&bytes, TOKENS_SCHEMA).unwrap();
-        offset_in(&bytes, root.lexeme_of.follow(&bytes).unwrap(), 1)
+        let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+        offset_in(bytes, root.lexeme_of.follow(bytes).unwrap(), 1)
     };
-    bytes.as_mut_slice()[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+    bytes[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
     assert_eq!(
         Tokens::open(&bytes).unwrap_err(),
         OpenError::LexemeOutOfRange { token: 1, index: 5, lexemes: 2 }
@@ -249,13 +272,12 @@ fn open_refuses_a_lexeme_out_of_range() {
 /// Prints `test tests::open_refuses_a_range_past_the_end ... ok`.
 #[test]
 fn open_refuses_a_range_past_the_end() {
-    let heap = blaze_own::testing::heap();
-    let mut bytes = two_idents(heap.alloc());
+    let bytes = two_idents(testing::arena());
     let at = {
-        let root = open_as::<TokensRoot>(&bytes, TOKENS_SCHEMA).unwrap();
-        offset_in(&bytes, root.groups.follow(&bytes).unwrap(), 0) + 4
+        let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+        offset_in(bytes, root.groups.follow(bytes).unwrap(), 0) + 4
     };
-    bytes.as_mut_slice()[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+    bytes[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(
         Tokens::open(&bytes).unwrap_err(),
         OpenError::RangePastEnd { column: Column::Groups, row: 0, end: 9, tokens: 2 }
@@ -263,21 +285,18 @@ fn open_refuses_a_range_past_the_end() {
 }
 
 /// A record of identifiers `(text, joined)`, each in one context of `transparency`.
-fn idents<'a>(alloc: Alloc<'a>, tokens: &[(&str, bool)], transparency: Transparency) -> TokensBytes<'a> {
-    let mut b = TokensBuilder::new_in(alloc);
+fn idents<'a>(arena: Arena<'a>, tokens: &[(&str, bool)], transparency: Transparency) -> &'a mut [u8] {
+    let mut b = TokensBuilder::new();
     let root = Ctx::root(Edition::E2021);
-    let ctx = b.context(node(root, MarkOf::This, transparency, Edition::E2021, false)).unwrap();
+    let ctx = b.context(arena, node(root, MarkOf::This, transparency, Edition::E2021, false)).unwrap();
     for (at, &(text, joined)) in tokens.iter().enumerate() {
-        b.push(NewToken {
-            word: ident(),
-            lexeme: Some(text),
-            joined,
-            ctx,
-            origin: Origin::Input(u32::try_from(at).unwrap()),
-        })
+        b.push(
+            arena,
+            NewToken { word: ident(), lexeme: Some(text), joined, ctx, origin: Origin::Input(u32::try_from(at).unwrap()) },
+        )
         .unwrap();
     }
-    b.finish().unwrap()
+    b.finish(arena).unwrap()
 }
 
 /// `x y x` digests alike whether it is a whole record (lexemes numbered x=0, y=1) or tokens
@@ -286,42 +305,44 @@ fn idents<'a>(alloc: Alloc<'a>, tokens: &[(&str, bool)], transparency: Transpare
 /// `test tests::digest_is_of_the_tokens_alone ... ok`.
 #[test]
 fn digest_is_of_the_tokens_alone() {
-    let heap = blaze_own::testing::heap();
+    let arena = testing::arena();
     let semi = Transparency::SemiOpaque;
-    let a_bytes = idents(heap.alloc(), &[("x", true), ("y", false), ("x", false)], semi);
-    let b_bytes =
-        idents(heap.alloc(), &[("y", false), ("x", true), ("y", false), ("x", true)], semi);
+    let a_bytes = idents(arena, &[("x", true), ("y", false), ("x", false)], semi);
+    let b_bytes = idents(arena, &[("y", false), ("x", true), ("y", false), ("x", true)], semi);
     let a = Tokens::open(&a_bytes).unwrap();
     let b = Tokens::open(&b_bytes).unwrap();
     assert_ne!(a.lexeme_of(0), b.lexeme_of(1), "the two tables number x differently");
     let digest = a.digest(a.all());
     assert_eq!(digest, b.digest(TokenRange::new(1, 4)));
 
-    let joined = idents(heap.alloc(), &[("x", false), ("y", false), ("x", false)], semi);
-    let marked = idents(heap.alloc(), &[("x", true), ("y", false), ("x", false)], Transparency::Opaque);
-    let lexeme = idents(heap.alloc(), &[("x", true), ("z", false), ("x", false)], semi);
+    let joined = idents(arena, &[("x", false), ("y", false), ("x", false)], semi);
+    let marked = idents(arena, &[("x", true), ("y", false), ("x", false)], Transparency::Opaque);
+    let lexeme = idents(arena, &[("x", true), ("z", false), ("x", false)], semi);
     for (what, bytes) in [("a joined flag", &joined), ("a mark", &marked), ("a lexeme", &lexeme)] {
         let other = Tokens::open(bytes).unwrap();
         assert_ne!(other.digest(other.all()), digest, "{what} changed and the digest did not");
     }
 
     // `local_inner` round-trips in `NodeRow` and changes the token digest.
-    let mut b = TokensBuilder::new_in(heap.alloc());
+    let mut b = TokensBuilder::new();
     let root = Ctx::root(Edition::E2021);
     let mut li_node = node(root, MarkOf::This, semi, Edition::E2021, false);
     li_node.mark.local_inner = true;
-    let li_ctx = b.context(li_node).unwrap();
+    let li_ctx = b.context(arena, li_node).unwrap();
     for (at, &(text, joined)) in [("x", true), ("y", false), ("x", false)].iter().enumerate() {
-        b.push(NewToken {
-            word: ident(),
-            lexeme: Some(text),
-            joined,
-            ctx: li_ctx,
-            origin: Origin::Input(u32::try_from(at).unwrap()),
-        })
+        b.push(
+            arena,
+            NewToken {
+                word: ident(),
+                lexeme: Some(text),
+                joined,
+                ctx: li_ctx,
+                origin: Origin::Input(u32::try_from(at).unwrap()),
+            },
+        )
         .unwrap();
     }
-    let li_bytes = b.finish().unwrap();
+    let li_bytes = b.finish(arena).unwrap();
     let li = Tokens::open(&li_bytes).unwrap();
     assert_eq!(li.mark(0).map(|m| m.local_inner), Some(true), "local_inner round-trips");
     assert_ne!(li.digest(li.all()), digest, "local_inner changed and the digest did not");
@@ -332,9 +353,9 @@ fn digest_is_of_the_tokens_alone() {
 /// `test tests::an_integer_and_a_dot_stay_two_tokens ... ok`.
 #[test]
 fn an_integer_and_a_dot_stay_two_tokens() {
-    let heap = blaze_own::testing::heap();
+    let arena = testing::arena();
     for (dot_joined, wanted) in [(true, "999 .try_into()"), (false, "999 . try_into()")] {
-        let mut b = TokensBuilder::new_in(heap.alloc());
+        let mut b = TokensBuilder::new();
         let tokens: [(u32, Option<&str>, bool); 5] = [
             (parser::word(SyntaxKind::INT_NUMBER, SyntaxKind::EOF, ED), Some("999"), true),
             (plain(SyntaxKind::DOT), None, dot_joined),
@@ -343,18 +364,21 @@ fn an_integer_and_a_dot_stay_two_tokens() {
             (plain(SyntaxKind::R_PAREN), None, false),
         ];
         for (at, (word, lexeme, joined)) in tokens.into_iter().enumerate() {
-            b.push(NewToken {
-                word,
-                lexeme,
-                joined,
-                ctx: Ctx::root(Edition::E2021),
-                origin: Origin::Input(u32::try_from(at).unwrap()),
-            })
+            b.push(
+                arena,
+                NewToken {
+                    word,
+                    lexeme,
+                    joined,
+                    ctx: Ctx::root(Edition::E2021),
+                    origin: Origin::Input(u32::try_from(at).unwrap()),
+                },
+            )
             .unwrap();
         }
-        let bytes = b.finish().unwrap();
+        let bytes = b.finish(arena).unwrap();
         let t = Tokens::open(&bytes).unwrap();
-        let kinds: StdVec<SyntaxKind> =
+        let kinds: List<SyntaxKind> =
             t.words(t.all()).iter().map(|&word| parser::word_kind(word)).collect();
         assert_eq!(
             kinds,
@@ -366,7 +390,7 @@ fn an_integer_and_a_dot_stay_two_tokens() {
                 SyntaxKind::R_PAREN
             ]
         );
-        let mut shown = String::new();
+        let mut shown = Text::new();
         t.shown(t.all(), &mut shown).unwrap();
         assert_eq!(shown, wanted);
         assert!(!shown.contains("999."), "a float in {shown:?}");

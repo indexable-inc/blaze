@@ -78,8 +78,8 @@ pub struct ModuleResolutionError {
     pub(crate) kind: ModuleResolutionErrorKind,
 }
 
-impl std::fmt::Display for ModuleResolutionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ModuleResolutionError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "failed to resolve `mod {}` declared at {}: {}",
@@ -88,14 +88,14 @@ impl std::fmt::Display for ModuleResolutionError {
     }
 }
 
-impl std::error::Error for ModuleResolutionError {}
+impl core::error::Error for ModuleResolutionError {}
 
 /// blaze: every module of one crate that could not be resolved, one per line.
 #[derive(Debug)]
 pub struct ModuleResolutionErrors(pub(crate) Vec<ModuleResolutionError>);
 
-impl std::fmt::Display for ModuleResolutionErrors {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ModuleResolutionErrors {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         for (at, error) in self.0.iter().enumerate() {
             if at > 0 {
                 writeln!(f)?;
@@ -106,7 +106,7 @@ impl std::fmt::Display for ModuleResolutionErrors {
     }
 }
 
-impl std::error::Error for ModuleResolutionErrors {}
+impl core::error::Error for ModuleResolutionErrors {}
 
 /// Defines variants similar to those of [crate::expand_module::ModError]
 #[derive(Debug)]
@@ -122,8 +122,8 @@ pub(crate) enum ModuleResolutionErrorKind {
     },
 }
 
-impl std::fmt::Display for ModuleResolutionErrorKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ModuleResolutionErrorKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ModuleResolutionErrorKind::ParseError { file } => {
                 write!(f, "cannot parse {}", file.display())
@@ -142,7 +142,7 @@ impl std::fmt::Display for ModuleResolutionErrorKind {
     }
 }
 
-impl std::error::Error for ModuleResolutionErrorKind {}
+impl core::error::Error for ModuleResolutionErrorKind {}
 
 #[derive(Clone)]
 enum SubModKind<'a, 'ast> {

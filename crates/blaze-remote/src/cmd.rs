@@ -1,5 +1,5 @@
-//! `blaze cache push | pull | status | keys`, and the doctor's rows for the cache. Each command
-//! reads the settings once ([`Settings::read`]); with no cache configured, or the cache
+//! Driver: `blaze cache push | pull | status | keys`, and the doctor's rows for the cache. Each
+//! command reads the settings once ([`Settings::read`]); with no cache configured, or the cache
 //! disabled, no bucket is made and nothing is contacted (the tests count it).
 //!
 //! - `blaze cache status`: what can leave this machine, said plainly; which namespaces the store
@@ -20,23 +20,33 @@
 //!   (`BLAZE_CACHE_ANCHOR_SEED`, read from the environment only), written to `out`. The JSON is
 //!   `{"namespace": "public", "serial": N, "issued": unix_s, "keys": [{"key": "<64 hex>",
 //!   "roles": ["build", "root"], "from": unix_s, "until": unix_s}], "out": "<path>"}`.
+//!
+//! Everything is made in the caller's allocator (`alloc`; the store in its own, `store`), the
+//! environment is the caller's [`Env`] and the time its `now_s`. `std` is named by path for
+//! what forces it: `std::path::Path` (a root, a file named), the key list's `std::fs::write`
+//! and its `std::io::Error`, blaze-cas's settings (a `std` string error) and its segment ids (a
+//! `std` vector), and, in [`main`] alone (the binary's edge), the monotonic clock
+//! `std::time::Instant` the HTTP driver's deadlines read.
 
-use std::alloc::Allocator;
-use std::{alloc::Global, path::Path};
+use core::fmt;
+use std::path::Path;
 
 use blaze_cas::plain::{Driven, Namespace, Settings as StoreSettings};
 use blaze_data::{Cursor, FromValue, ShapeError};
+use blaze_keyed::store::StoreError;
+use blaze_own::{Alloc, Box, OsStr, String, Vec, format_in, format_into, vec_in};
 
-use crate::settings::{opt_text, read_json, texts};
+use crate::settings::{FileWhy, Place, Unread, opt_text, read_json, read_whole};
 use crate::{
-    bucket::{Bucket, Failure, drive},
+    Bounded,
+    bucket::{Bucket, Failure, drive::drive},
     bundle::BundleId,
-    name::{self, Toolchain},
+    name::{self, BadName, Toolchain},
     pull::Remote,
     push::{BundleOut, Plan, Push},
     segment::SegmentId,
-    settings::{Env, Leaves, Settings},
-    trust::{KeyEntry, KeyList, PublicKey, Roles, Signer, Trusted, tier_named},
+    settings::{Env, Leaves, Settings, SettingsError},
+    trust::{BadSeed, KEY_LIST_MOST, KeyEntry, KeyList, Ledger, PublicKey, Roles, Signer, Trusted, Why, tier_named},
 };
 
 /// The words this module answers after `blaze cache`.
@@ -45,50 +55,214 @@ pub const WORDS: [&str; 4] = ["push", "pull", "status", "keys"];
 /// The usage, for the CLI's.
 pub const USAGE: &str = "blaze cache status | blaze cache pull <toolchain> <target> <cfg> [<namespace>] | blaze cache push '{\"toolchain\": ..., \"namespace\": \"public\", \"tier\": \"top\", \"bundle\": {\"target\": ..., \"cfg\": ...}}' | blaze cache keys public | blaze cache keys sign '<json>'";
 
-/// Makes the bucket a command talks to: the HTTP driver, or a test's fake.
-pub type Connect<'c> = &'c mut dyn FnMut(&Settings) -> Result<Box<dyn Bucket>, Failure>;
+/// Makes the bucket a command talks to: the HTTP driver, or a test's fake. The bucket answers
+/// in `'a`, the command's allocator, and may borrow what the maker borrows (`'k`: the binary's
+/// clock). The maker is lent for `'m`, apart from `'k`: tied to one lifetime, a maker whose
+/// type has drop glue over `'k` (a test's `impl FnMut + 'k`) would be borrowed until its own
+/// drop, which is refused.
+pub type Connect<'m, 'k, 'a> = &'m mut dyn FnMut(&Settings<'a>) -> Result<Box<dyn Bucket<'a> + 'k, Alloc<'a>>, Failure<'a>>;
 
-/// `blaze cache <words>` over HTTPS, the store opened in `alloc` (the command's).
+/// Why a command did not do what it was asked: each names the setting, the file or the
+/// namespace, never a secret's value.
+#[derive(Debug)]
+pub enum CmdError<'a> {
+    /// The words are none of the commands.
+    Usage,
+    Settings(SettingsError<'a>),
+    /// The store's settings (`<root>/store.json`) were not read, in blaze-cas's words.
+    StoreSettings(std::string::String),
+    Store(StoreError),
+    /// The cache contacts nothing: what `status` says of it.
+    ContactsNothing { status: String<Alloc<'a>> },
+    Name(BadName),
+    Failure(Failure<'a>),
+    /// The namespace is set with no anchor key.
+    NoAnchor { namespace: String<Alloc<'a>> },
+    /// The namespace is not one the store reads (those it does).
+    NotRead { namespace: String<Alloc<'a>>, reads: Vec<Namespace, Alloc<'a>> },
+    PushInput(Unread<'a>),
+    SignInput(Unread<'a>),
+    /// The tier given is neither `top` nor `fast`.
+    Tier { text: String<Alloc<'a>> },
+    /// The store is no trusted writer: it holds `here` segments, all of namespace local.
+    NotTrustedWriter { namespace: String<Alloc<'a>>, here: usize, at: Place<'a> },
+    /// The namespace is not one the store writes (those it does, set at `at`).
+    NotWritten { namespace: String<Alloc<'a>>, writes: Vec<Namespace, Alloc<'a>>, at: Place<'a> },
+    /// The key list could not be read.
+    KeyListRead { path: String<Alloc<'a>>, why: FileWhy },
+    /// A segment the store's generation names and does not hold.
+    SegmentNotFound { id: u64 },
+    /// A segment the store does not map, so its bytes cannot be pushed.
+    SegmentNotMapped { id: u64, digest: [u8; 32] },
+    /// The store holds no segment of the namespace (`other` of other namespaces).
+    NothingToPush { namespace: String<Alloc<'a>>, other: usize },
+    /// A variable is set to bytes that are not UTF-8.
+    NotUtf8 { var: &'static str },
+    Seed(BadSeed),
+    /// A key that is not 64 hex digits.
+    NotAKey { text: String<Alloc<'a>> },
+    /// A role that is neither `build` nor `root`.
+    NotARole { key: PublicKey, role: String<Alloc<'a>> },
+    FromAfterUntil { key: PublicKey, from: u64, until: u64 },
+    /// The key list is not one a decoder takes.
+    KeyList { namespace: String<Alloc<'a>>, why: Why },
+    /// The signed key list could not be written.
+    Write { path: String<Alloc<'a>>, why: std::io::Error },
+}
+
+impl<'a> From<SettingsError<'a>> for CmdError<'a> {
+    fn from(it: SettingsError<'a>) -> CmdError<'a> {
+        CmdError::Settings(it)
+    }
+}
+
+impl From<StoreError> for CmdError<'_> {
+    fn from(it: StoreError) -> Self {
+        CmdError::Store(it)
+    }
+}
+
+impl From<BadName> for CmdError<'_> {
+    fn from(it: BadName) -> Self {
+        CmdError::Name(it)
+    }
+}
+
+impl<'a> From<Failure<'a>> for CmdError<'a> {
+    fn from(it: Failure<'a>) -> CmdError<'a> {
+        CmdError::Failure(it)
+    }
+}
+
+impl fmt::Display for CmdError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CmdError::Usage => f.write_str(USAGE),
+            CmdError::Settings(it) => write!(f, "{it}"),
+            CmdError::StoreSettings(it) => f.write_str(it),
+            CmdError::Store(it) => write!(f, "{it}"),
+            CmdError::ContactsNothing { status } => write!(f, "{status}nothing was contacted"),
+            CmdError::Name(it) => write!(f, "{it}"),
+            CmdError::Failure(it) => write!(f, "{it}"),
+            CmdError::NoAnchor { namespace } => write!(f, "namespace {namespace}: no anchor key is set, so nothing of it can be trusted"),
+            CmdError::NotRead { namespace, reads } => write!(
+                f,
+                "namespace {namespace} is not one this store reads ({}); nothing was contacted. An organisation's namespace is read once `org` names it in the store's settings",
+                Spaces(reads)
+            ),
+            CmdError::PushInput(it) => write!(f, "blaze cache push: {it}: {USAGE}"),
+            CmdError::SignInput(it) => write!(f, "blaze cache keys sign: {it}: {USAGE}"),
+            CmdError::Tier { text } => write!(f, "tier {:?}: {}", text.as_str(), crate::trust::NotATier),
+            CmdError::NotTrustedWriter { namespace, here, at } => write!(
+                f,
+                "the store holds no segment of namespace {namespace} ({here} segment(s) stay here); nothing pushed. `trusted_writer` is off in {at}: this machine writes namespace local alone, which never leaves it"
+            ),
+            CmdError::NotWritten { namespace, writes, at } => write!(f, "namespace {namespace} is not one this store writes ({}, set in {at}); nothing pushed", Spaces(writes)),
+            CmdError::KeyListRead { path, why } => write!(f, "{path}: {why}"),
+            CmdError::SegmentNotFound { id } => write!(f, "segment {id}: named by the store's generation and not found in it"),
+            CmdError::SegmentNotMapped { id, digest } => write!(f, "segment {id} ({}): not mapped by this store, so its bytes cannot be pushed", blaze_hex::Hex(digest)),
+            CmdError::NothingToPush { namespace, other } => write!(f, "the store holds no segment of namespace {namespace} ({other} of other namespaces stay here); nothing pushed"),
+            CmdError::NotUtf8 { var } => write!(f, "{var} is not UTF-8"),
+            CmdError::Seed(it) => write!(f, "{it}"),
+            CmdError::NotAKey { text } => write!(f, "key {:?}: not 64 hex digits (an Ed25519 public key)", text.as_str()),
+            CmdError::NotARole { key, role } => write!(f, "key {key}: role {:?} is not `build` or `root`", role.as_str()),
+            CmdError::FromAfterUntil { key, from, until } => write!(f, "key {key}: valid from {from} after until {until}"),
+            CmdError::KeyList { namespace, why } => write!(f, "the key list of namespace {namespace}: {why}"),
+            CmdError::Write { path, why } => write!(f, "{path}: {why}"),
+        }
+    }
+}
+
+impl core::error::Error for CmdError<'_> {}
+
+/// `blaze cache <words>` over HTTPS: the binary's entry. Everything is made on `heap`, the
+/// grant `main` passes down; the HTTP client's side of it crosses to the driver's thread. The
+/// monotonic clock is read here (the one ambient read), the signing time is `now_s` moved on
+/// by it.
 #[cfg(feature = "bucket")]
-pub fn main<A: Allocator + Clone>(root: &Path, env: Env<'_>, words: &[&str], now_s: u64, alloc: A) -> Result<String, String> {
-    run(root, env, words, now_s, &mut |settings| Ok(Box::new(crate::http::HttpBucket::new(settings)?) as Box<dyn Bucket>), alloc)
+pub fn main<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, heap: &'static blaze_own::Heap) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+    use crate::http::{Clock, HttpBucket};
+    let start = std::time::Instant::now();
+    let since_start = || start.elapsed();
+    let unix_s = || now_s + start.elapsed().as_secs();
+    let clock = Clock { since_start: &since_start, unix_s: &unix_s };
+    let (alloc, shared) = (heap.alloc(), heap.shared());
+    let connect: Connect<'_, '_, 'a> = &mut |settings| {
+        let bucket = HttpBucket::new(settings, env, clock, shared, alloc)?;
+        Ok(Box::new_in(bucket, alloc) as Box<dyn Bucket<'a> + '_, Alloc<'a>>)
+    };
+    run(root, env, words, now_s, connect, alloc, alloc)
 }
 
 /// `blaze cache <words>`, the bucket made by `connect` (called only when the cache contacts
-/// a bucket and the command needs one), the store opened in `alloc`.
-pub fn run<A: Allocator + Clone>(root: &Path, env: Env<'_>, words: &[&str], now_s: u64, connect: Connect<'_>, alloc: A) -> Result<String, String> {
+/// a bucket and the command needs one), everything made in `alloc` but the store, opened in
+/// `store`.
+pub fn run<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, connect: Connect<'_, '_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
     match words {
         ["status"] => {
-            let settings = Settings::read(root, env)?;
-            let store = StoreSettings::read(root)?;
-            Ok(format!("{}{}", store_status(&store, alloc), status(&settings)))
+            let settings = Settings::read(root, env, alloc)?;
+            let store_settings = StoreSettings::read(root).map_err(CmdError::StoreSettings)?;
+            let mut out = store_status(&store_settings, alloc);
+            out.push_str(&status(&settings, alloc));
+            Ok(out)
         }
-        ["pull", toolchain, target, cfg] => pull(root, env, toolchain, target, cfg, "public", connect, alloc),
-        ["pull", toolchain, target, cfg, namespace] => pull(root, env, toolchain, target, cfg, namespace, connect, alloc),
-        ["push", json] => push(root, env, json, now_s, connect, alloc),
-        ["keys", "public"] => keys_public(root, env),
-        ["keys", "sign", json] => keys_sign(env, json),
-        _ => Err(USAGE.to_owned()),
+        ["pull", toolchain, target, cfg] => pull(root, env, toolchain, target, cfg, "public", connect, alloc, store),
+        ["pull", toolchain, target, cfg, namespace] => pull(root, env, toolchain, target, cfg, namespace, connect, alloc, store),
+        ["push", json] => push(root, env, json, now_s, connect, alloc, store),
+        ["keys", "public"] => keys_public(root, env, alloc),
+        ["keys", "sign", json] => keys_sign(env, json, alloc),
+        _ => Err(CmdError::Usage),
     }
 }
 
 /// A namespace as `status` says it.
-fn space_said(namespace: Namespace) -> String {
-    if namespace == Namespace::LOCAL {
-        return "local".to_owned();
+struct Space(Namespace);
+
+impl fmt::Display for Space {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == Namespace::LOCAL {
+            return f.write_str("local");
+        }
+        match name::space(self.0) {
+            Ok(it) => write!(f, "{it}"),
+            Err(_) => write!(f, "{:016x}", self.0.0),
+        }
     }
-    name::space(namespace).unwrap_or_else(|_| format!("{:016x}", namespace.0))
+}
+
+/// Namespaces as `status` lists them.
+struct Spaces<'s>(&'s [Namespace]);
+
+impl fmt::Display for Spaces<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, it) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}", Space(*it))?;
+        }
+        Ok(())
+    }
+}
+
+/// A setting's value as `status` shows it, or that it is not set.
+struct Said<'s, 'a>(&'s Option<String<Alloc<'a>>>);
+
+impl fmt::Display for Said<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_ref().map_or("not set", |it| it.as_str()))
+    }
 }
 
 /// What `status` says of the store's namespaces, from its settings alone (`<root>/store.json`):
 /// which it reads and which it writes, and, when no organisation is set and `trusted_writer` is
-/// off, that nothing it writes leaves this machine. Contacts nothing.
-pub fn store_status<A: Allocator + Clone>(store: &StoreSettings, alloc: A) -> String {
-    // The two namespace lists are made in the caller's allocator (blaze-cas plain/settings.rs).
-    let list = |it: Vec<Namespace, A>| it.into_iter().map(space_said).collect::<Vec<_>>().join(", ");
-    let mut out = format!("the store reads namespaces {}; it writes {}\n", list(store.reads(alloc.clone())), list(store.writes(alloc)));
+/// off, that nothing it writes leaves this machine. Contacts nothing. In `alloc`.
+pub fn store_status<'o>(store: &StoreSettings, alloc: Alloc<'o>) -> String<Alloc<'o>> {
+    // The two namespace lists are blaze-cas's (a `std` vector), in `alloc`.
+    let (reads, writes) = (store.reads(alloc), store.writes(alloc));
+    let mut out = format_in!(alloc, "the store reads namespaces {}; it writes {}\n", Spaces(&reads), Spaces(&writes));
     if let Some(org) = &store.org {
-        out.push_str(&format!("organisation {org:?}: namespace {}\n", space_said(Namespace::named(org))));
+        format_into!(&mut out, "organisation {org:?}: namespace {}\n", Space(Namespace::named(org)));
     }
     if store.trusted_writer {
         out.push_str("trusted_writer is on: what this machine builds of public or organisation code is filed in those namespaces, and `blaze cache push` may send it\n");
@@ -100,84 +274,96 @@ pub fn store_status<A: Allocator + Clone>(store: &StoreSettings, alloc: A) -> St
     out
 }
 
-/// What `status` says of the shared cache's settings.
-pub fn status(settings: &Settings) -> String {
-    let mut out = String::new();
-    match settings.leaves() {
-        Leaves::Nothing if !settings.enabled => out.push_str("the cache is disabled: blaze contacts nothing, and nothing leaves this machine\n"),
-        Leaves::Nothing => out.push_str("no cache is configured: blaze contacts nothing, and nothing leaves this machine\n"),
-        Leaves::Reads => out.push_str("reads only: blaze asks the bucket for objects by name and digest (index, statements, segments); no source, record or name of this workspace's is sent, and nothing is written\n"),
-        Leaves::Pushes => out.push_str("reads and pushes: `blaze cache push` sends this store's segments of the namespace it is given, with statements signed by this machine's key; nothing is pushed by a build\n"),
-    }
+/// What `status` says of the shared cache's settings, in `alloc`.
+pub fn status<'o>(settings: &Settings<'_>, alloc: Alloc<'o>) -> String<Alloc<'o>> {
+    let mut out = String::new_in(alloc);
+    out.push_str(match settings.leaves() {
+        Leaves::Nothing if !settings.enabled => "the cache is disabled: blaze contacts nothing, and nothing leaves this machine\n",
+        Leaves::Nothing => "no cache is configured: blaze contacts nothing, and nothing leaves this machine\n",
+        Leaves::Reads => "reads only: blaze asks the bucket for objects by name and digest (index, statements, segments); no source, record or name of this workspace's is sent, and nothing is written\n",
+        Leaves::Pushes => "reads and pushes: `blaze cache push` sends this store's segments of the namespace it is given, with statements signed by this machine's key; nothing is pushed by a build\n",
+    });
     if let Some(bucket) = settings.contacts() {
-        let said = |it: &Option<String>| it.clone().unwrap_or_else(|| "not set".to_owned());
-        out.push_str(&format!("bucket: {} at {}; anonymous reads from {}; compare-and-swap {}\n", said(&bucket.name), said(&bucket.endpoint), said(&bucket.public_url), if bucket.cas { "on" } else { "off" }));
+        format_into!(
+            &mut out,
+            "bucket: {} at {}; anonymous reads from {}; compare-and-swap {}\n",
+            Said(&bucket.name),
+            Said(&bucket.endpoint),
+            Said(&bucket.public_url),
+            if bucket.cas { "on" } else { "off" }
+        );
     }
-    for ns in &settings.namespaces {
-        out.push_str(&format!("namespace {}: {} anchor(s)", ns.name, ns.anchors.len()));
-        for key in &ns.anchors {
-            out.push_str(&format!(" {key}"));
+    for ns in settings.namespaces.iter() {
+        format_into!(&mut out, "namespace {}: {} anchor(s)", ns.name, ns.anchors.len());
+        for key in ns.anchors.iter() {
+            format_into!(&mut out, " {key}");
         }
         out.push('\n');
     }
     let set = |it: bool| if it { "set" } else { "not set" };
-    out.push_str(&format!("credentials {}; signing key {}", set(settings.credentials.is_some()), set(settings.signer.is_some())));
+    format_into!(&mut out, "credentials {}; signing key {}", set(settings.credentials.is_some()), set(settings.signer.is_some()));
     if let Some(signer) = &settings.signer {
-        out.push_str(&format!(" (public {})", signer.public()));
+        format_into!(&mut out, " (public {})", signer.public());
     }
     out.push('\n');
-    for (what, from) in &settings.from {
-        out.push_str(&format!("{what}: from the {from}\n"));
+    for (what, from) in settings.from.iter() {
+        format_into!(&mut out, "{what}: from the {from}\n");
     }
     out
 }
 
-fn trusted(settings: &Settings, toolchain: Toolchain, namespace: Namespace) -> Result<Trusted, String> {
+/// `what` is not configured: [`Failure::NotConfigured`] naming it.
+fn not_configured<'a>(what: &str, alloc: Alloc<'a>) -> CmdError<'a> {
+    CmdError::Failure(Failure::NotConfigured { missing: vec_in![alloc; String::from_str_in(what, alloc)] })
+}
+
+fn trusted<'a>(settings: &Settings<'a>, toolchain: Toolchain, namespace: Namespace, alloc: Alloc<'a>) -> Result<Trusted<'a>, CmdError<'a>> {
     let Some(ns) = settings.namespace(namespace) else {
-        return Err(Failure::NotConfigured { missing: vec![format!("namespace {} with its anchors (remote.json `namespaces`, or BLAZE_CACHE_PUBLIC_ANCHORS)", name::space(namespace).unwrap_or_default())] }.to_string());
+        let what = format_in!(alloc, "namespace {} with its anchors (remote.json `namespaces`, or BLAZE_CACHE_PUBLIC_ANCHORS)", Space(namespace));
+        return Err(not_configured(&what, alloc));
     };
     if ns.anchors.is_empty() {
-        return Err(format!("namespace {}: no anchor key is set, so nothing of it can be trusted", ns.name));
+        return Err(CmdError::NoAnchor { namespace: ns.name.clone() });
     }
-    let mut trusted = Trusted::new(toolchain);
-    trusted.anchor(namespace, ns.anchors.clone());
+    let mut trusted = Trusted::new(toolchain, alloc);
+    trusted.anchor(namespace, &ns.anchors);
     Ok(trusted)
 }
 
-fn contacts_nothing(settings: &Settings) -> String {
-    format!("{}nothing was contacted", status(settings))
+fn contacts_nothing<'a>(settings: &Settings<'_>, alloc: Alloc<'a>) -> CmdError<'a> {
+    CmdError::ContactsNothing { status: status(settings, alloc) }
 }
 
-fn pull<A: Allocator + Clone>(root: &Path, env: Env<'_>, toolchain: &str, target: &str, cfg: &str, namespace: &str, connect: Connect<'_>, alloc: A) -> Result<String, String> {
-    let settings = Settings::read(root, env)?;
+fn pull<'a>(root: &'a Path, env: Env<'_>, toolchain: &str, target: &str, cfg: &str, namespace: &str, connect: Connect<'_, '_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+    let settings = Settings::read(root, env, alloc)?;
     if settings.contacts().is_none() {
-        return Err(contacts_nothing(&settings));
+        return Err(contacts_nothing(&settings, alloc));
     }
-    let id = BundleId::new(toolchain, target, cfg).map_err(|it| it.to_string())?;
-    let ns = name::namespace_named(namespace).map_err(|it| it.to_string())?;
-    let trusted = trusted(&settings, id.toolchain.clone(), ns)?;
-    let store_settings = StoreSettings::read(root)?;
-    if !store_settings.reads(alloc.clone()).contains(&ns) {
-        return Err(format!(
-            "namespace {namespace} is not one this store reads ({}); nothing was contacted. An organisation's namespace is read once `org` names it in the store's settings",
-            store_settings.reads(alloc.clone()).into_iter().map(space_said).collect::<Vec<_>>().join(", ")
-        ));
+    let id = BundleId::new(toolchain, target, cfg)?;
+    let ns = name::namespace_named(namespace)?;
+    let trusted = trusted(&settings, id.toolchain.clone(), ns, alloc)?;
+    let store_settings = StoreSettings::read(root).map_err(CmdError::StoreSettings)?;
+    let reads = store_settings.reads(alloc);
+    if !reads.contains(&ns) {
+        return Err(CmdError::NotRead { namespace: String::from_str_in(namespace, alloc), reads: Vec::from_slice_in(&reads, alloc) });
     }
-    let mut driven = Driven::open(root, &store_settings, alloc).map_err(|it| it.to_string())?;
-    let mut bucket = connect(&settings).map_err(|it| it.to_string())?;
-    let mut remote = Remote::new(&mut *bucket, &settings.root, trusted);
-    let (bundle, segments) = remote.bundle_ahead(ns, &id).map_err(|it| it.to_string())?;
+    let mut driven = Driven::open(root, &store_settings, store)?;
+    let mut bucket = connect(&settings)?;
+    let ledger = Ledger::new(alloc);
+    let mut remote = Remote::new(&mut *bucket, &settings.root, trusted, &ledger, alloc);
+    let (bundle, segments) = remote.bundle_ahead(ns, &id)?;
     // The trust as it stands after the manifest (the key list taken once); the store checks
     // each segment's statement under the verifier of this namespace, and its bytes, once each.
     let trusted = remote.trusted().clone();
-    let verifier = trusted.verifier(ns);
-    let ids = driven.pull(&mut remote, &verifier, ns, &segments).map_err(|it| it.to_string())?;
+    let verifier = trusted.verifier(ns, &ledger);
+    let ids = driven.pull(&mut remote, &verifier, ns, &segments)?;
     let counts = remote.report.counts;
-    Ok(format!(
+    Ok(format_in!(
+        alloc,
         "pulled bundle {}/{}/{}: {} segment(s) adopted, {} requests, {} bytes received\n",
         bundle.id.toolchain.as_str(),
-        bundle.id.target,
-        bundle.id.cfg,
+        bundle.id.target.as_str(),
+        bundle.id.cfg.as_str(),
         ids.len(),
         counts.requests,
         counts.received
@@ -185,140 +371,149 @@ fn pull<A: Allocator + Clone>(root: &Path, env: Env<'_>, toolchain: &str, target
 }
 
 /// `namespace` is `public` and `tier` `top` when absent; unknown fields refused.
-struct PushInput {
-    toolchain: String,
-    namespace: String,
+struct PushInput<'a> {
+    toolchain: String<Alloc<'a>>,
+    namespace: String<Alloc<'a>>,
     /// `top` or `fast` ([`tier_named`]).
-    tier: String,
-    bundle: Option<BundleInput>,
+    tier: String<Alloc<'a>>,
+    bundle: Option<BundleInput<'a>>,
 }
 
-impl FromValue<Global> for PushInput {
-    fn from_value(c: &Cursor<'_, '_, Global>) -> Result<PushInput, ShapeError<Global>> {
+impl<'a> FromValue<Alloc<'a>> for PushInput<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<PushInput<'a>, ShapeError<Alloc<'a>>> {
         c.deny_unknown(&["toolchain", "namespace", "tier", "bundle"])?;
+        let alloc = *c.alloc();
         Ok(PushInput {
-            toolchain: c.field("toolchain")?.text()?.to_owned(),
-            namespace: opt_text(c, "namespace")?.unwrap_or_else(|| "public".to_owned()),
-            tier: opt_text(c, "tier")?.unwrap_or_else(|| "top".to_owned()),
+            toolchain: c.req("toolchain")?,
+            namespace: opt_text(c, "namespace")?.unwrap_or_else(|| String::from_str_in("public", alloc)),
+            tier: opt_text(c, "tier")?.unwrap_or_else(|| String::from_str_in("top", alloc)),
             bundle: c.opt("bundle")?,
         })
     }
 }
 
-struct BundleInput {
-    target: String,
-    cfg: String,
+struct BundleInput<'a> {
+    target: String<Alloc<'a>>,
+    cfg: String<Alloc<'a>>,
 }
 
-impl FromValue<Global> for BundleInput {
-    fn from_value(c: &Cursor<'_, '_, Global>) -> Result<BundleInput, ShapeError<Global>> {
+impl<'a> FromValue<Alloc<'a>> for BundleInput<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<BundleInput<'a>, ShapeError<Alloc<'a>>> {
         c.deny_unknown(&["target", "cfg"])?;
-        Ok(BundleInput { target: c.field("target")?.text()?.to_owned(), cfg: c.field("cfg")?.text()?.to_owned() })
+        Ok(BundleInput { target: c.req("target")?, cfg: c.req("cfg")? })
     }
 }
 
-fn push<A: Allocator + Clone>(root: &Path, env: Env<'_>, json: &str, now_s: u64, connect: Connect<'_>, alloc: A) -> Result<String, String> {
-    let input: PushInput = read_json(json.as_bytes()).map_err(|e| format!("blaze cache push: {e}: {USAGE}"))?;
-    let settings = Settings::read(root, env)?;
-    if settings.contacts().is_none() {
-        return Err(contacts_nothing(&settings));
-    }
-    let mut missing = Vec::new();
-    let bucket_settings = settings.contacts().expect("just seen");
-    if bucket_settings.endpoint.is_none() {
-        missing.push("bucket.endpoint (BLAZE_CACHE_ENDPOINT)".to_owned());
-    }
-    if bucket_settings.name.is_none() {
-        missing.push("bucket.name (BLAZE_CACHE_BUCKET)".to_owned());
-    }
-    if settings.credentials.is_none() {
-        missing.push("the access key (BLAZE_CACHE_ACCESS_KEY_ID and BLAZE_CACHE_SECRET_ACCESS_KEY)".to_owned());
-    }
-    if settings.signer.is_none() {
-        missing.push("the signing seed (BLAZE_CACHE_SIGNING_SEED)".to_owned());
-    }
-    if settings.key_list.is_none() {
-        missing.push("the signed key list (BLAZE_CACHE_KEY_LIST)".to_owned());
-    }
-    if !missing.is_empty() {
-        return Err(Failure::NotConfigured { missing }.to_string());
-    }
-    let tier = tier_named(&input.tier)?;
-    let toolchain = Toolchain::new(&input.toolchain).map_err(|it| it.to_string())?;
-    let ns = name::namespace_named(&input.namespace).map_err(|it| it.to_string())?;
-    let store_settings = StoreSettings::read(root)?;
-    let store_file = root.join(blaze_cas::plain::settings::FILE);
-    let mut driven = Driven::open(root, &store_settings, alloc.clone()).map_err(|it| it.to_string())?;
+/// What a push needs that may be missing, each by its setting.
+const PUSH_NEEDS: [&str; 5] = [
+    "bucket.endpoint (BLAZE_CACHE_ENDPOINT)",
+    "bucket.name (BLAZE_CACHE_BUCKET)",
+    "the access key (BLAZE_CACHE_ACCESS_KEY_ID and BLAZE_CACHE_SECRET_ACCESS_KEY)",
+    "the signing seed (BLAZE_CACHE_SIGNING_SEED)",
+    "the signed key list (BLAZE_CACHE_KEY_LIST)",
+];
+
+fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Connect<'_, '_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+    let input: PushInput<'a> = read_json(json.as_bytes(), alloc).map_err(CmdError::PushInput)?;
+    let settings = Settings::read(root, env, alloc)?;
+    let Some(bucket_settings) = settings.contacts() else {
+        return Err(contacts_nothing(&settings, alloc));
+    };
+    let (Some(_), Some(_), Some(_), Some(signer), Some(key_list_path)) = (&bucket_settings.endpoint, &bucket_settings.name, &settings.credentials, &settings.signer, &settings.key_list) else {
+        let absent = [
+            bucket_settings.endpoint.is_none(),
+            bucket_settings.name.is_none(),
+            settings.credentials.is_none(),
+            settings.signer.is_none(),
+            settings.key_list.is_none(),
+        ];
+        let mut missing = Vec::new_in(alloc);
+        for (absent, what) in absent.into_iter().zip(PUSH_NEEDS) {
+            if absent {
+                missing.push(String::from_str_in(what, alloc));
+            }
+        }
+        return Err(CmdError::Failure(Failure::NotConfigured { missing }));
+    };
+    let tier = tier_named(&input.tier).map_err(|_| CmdError::Tier { text: input.tier.clone() })?;
+    let toolchain = Toolchain::new(&input.toolchain)?;
+    let ns = name::namespace_named(&input.namespace)?;
+    let store_settings = StoreSettings::read(root).map_err(CmdError::StoreSettings)?;
+    let store_file = Place { dir: root, file: blaze_cas::plain::settings::FILE };
+    let mut driven = Driven::open(root, &store_settings, store)?;
     if !store_settings.trusted_writer {
         // By construction: a machine that is not a trusted writer files everything in
         // namespace local, so its store holds nothing of a namespace that can be pushed.
-        return Err(format!(
-            "the store holds no segment of namespace {} ({} segment(s) stay here); nothing pushed. `trusted_writer` is off in {}: this machine writes namespace local alone, which never leaves it",
-            input.namespace,
-            driven.core().segments().len(),
-            store_file.display()
-        ));
+        return Err(CmdError::NotTrustedWriter { namespace: input.namespace, here: driven.core().segments().len(), at: store_file });
     }
-    let pushable: Vec<Namespace> = store_settings.writes(alloc.clone()).into_iter().filter(|it| *it != Namespace::LOCAL).collect();
-    if !pushable.contains(&ns) {
-        return Err(format!(
-            "namespace {} is not one this store writes ({}, set in {}); nothing pushed",
-            input.namespace,
-            store_settings.writes(alloc.clone()).into_iter().map(space_said).collect::<Vec<_>>().join(", "),
-            store_file.display()
-        ));
+    let writes = store_settings.writes(alloc);
+    if ns == Namespace::LOCAL || !writes.contains(&ns) {
+        return Err(CmdError::NotWritten { namespace: input.namespace, writes: Vec::from_slice_in(&writes, alloc), at: store_file });
     }
-    let trusted = trusted(&settings, toolchain.clone(), ns)?;
-    let key_list_path = settings.key_list.as_ref().expect("checked");
-    let key_list = std::fs::read(key_list_path).map_err(|e| format!("{}: {e}", key_list_path.display()))?;
+    let trusted = trusted(&settings, toolchain, ns, alloc)?;
+    let key_list = match read_whole(Path::new(key_list_path.as_str()), KEY_LIST_MOST, alloc) {
+        Ok(Some(it)) => it.bytes,
+        Ok(None) => return Err(CmdError::KeyListRead { path: key_list_path.clone(), why: FileWhy::Io(std::io::ErrorKind::NotFound.into()) }),
+        Err(why) => return Err(CmdError::KeyListRead { path: key_list_path.clone(), why }),
+    };
 
-    let mut ids = Vec::new_in(alloc);
-    let mut other = 0usize;
     // The store opens lazily (a segment mapped at its first probe): a push reads every
     // segment's bytes, so every one is mapped first.
-    driven.map_all().map_err(|it| it.to_string())?;
-    let mut segments: Vec<&[u8]> = Vec::new();
-    let mut digests = Vec::new();
-    for (id, _) in driven.core().segments() {
-        let (seg, bytes) = driven.core().segment(id).ok_or_else(|| format!("segment {id}: named by the store's generation and not found in it"))?;
-        if seg.namespace != ns {
-            other += 1;
-            continue;
+    driven.map_all()?;
+    // blaze-cas takes the ids to mark published as a `std` vector, in the store's allocator.
+    let mut ids = std::vec::Vec::new_in(store);
+    let (report, counts, other) = {
+        let core = driven.core();
+        let mut other = 0usize;
+        let mut segments: Vec<&[u8], Alloc<'_>> = Vec::new_in(alloc);
+        let mut digests = Vec::new_in(alloc);
+        for (id, _) in core.segments() {
+            let Some((seg, bytes)) = core.segment(id) else {
+                return Err(CmdError::SegmentNotFound { id });
+            };
+            if seg.namespace != ns {
+                other += 1;
+                continue;
+            }
+            let Some(bytes) = bytes else {
+                return Err(CmdError::SegmentNotMapped { id, digest: seg.digest.0 });
+            };
+            ids.push(id);
+            digests.push(SegmentId(seg.digest));
+            segments.push(bytes);
         }
-        let bytes = bytes.ok_or_else(|| format!("segment {id} ({}): not mapped by this store, so its bytes cannot be pushed", blaze_format::hex::encode(&seg.digest.0)))?;
-        ids.push(id);
-        digests.push(SegmentId(seg.digest));
-        segments.push(bytes);
-    }
-    if segments.is_empty() {
-        return Err(format!("the store holds no segment of namespace {} ({other} of other namespaces stay here); nothing pushed", input.namespace));
-    }
-    let bundles = match &input.bundle {
-        None => Vec::new(),
-        Some(it) => vec![BundleOut { id: BundleId::new(&input.toolchain, &it.target, &it.cfg).map_err(|it| it.to_string())?, segments: digests }],
+        if segments.is_empty() {
+            return Err(CmdError::NothingToPush { namespace: input.namespace, other });
+        }
+        let bundles = match &input.bundle {
+            None => Vec::new_in(alloc),
+            Some(it) => vec_in![alloc; BundleOut { id: BundleId::new(&input.toolchain, &it.target, &it.cfg)?, segments: digests }],
+        };
+        let ledger = Ledger::new(alloc);
+        let plan = Plan {
+            namespace: ns,
+            root_name: &settings.root,
+            tier,
+            signer,
+            key_list: &key_list,
+            trusted,
+            segments: &segments,
+            bundles,
+            rebuilt: &[],
+            sample_per_1024: settings.sample_per_1024,
+            cas: bucket_settings.cas,
+            now_s,
+            ledger: &ledger,
+            alloc,
+        };
+        let mut machine = Push::new(plan)?;
+        let mut bucket = connect(&settings)?;
+        let report = drive(&mut machine, &mut *bucket, &mut |()| Ok(()), alloc)?;
+        (report, bucket.counts(), other)
     };
-    let signer = settings.signer.as_ref().expect("checked");
-    let plan = Plan {
-        namespace: ns,
-        root_name: settings.root.clone(),
-        tier,
-        signer,
-        key_list,
-        trusted,
-        segments,
-        bundles,
-        rebuilt: Vec::new(),
-        sample_per_1024: settings.sample_per_1024,
-        cas: bucket_settings.cas,
-        now_s,
-    };
-    let mut machine = Push::new(plan).map_err(|it| it.to_string())?;
-    let mut bucket = connect(&settings).map_err(|it| it.to_string())?;
-    let report = drive(&mut machine, &mut *bucket, &mut |()| Ok(())).map_err(|it| it.to_string())?;
-    let counts = bucket.counts();
-    drop(machine);
-    driven.publish(ids).map_err(|it| it.to_string())?;
-    Ok(format!(
+    driven.publish(ids)?;
+    Ok(format_in!(
+        alloc,
         "pushed {} records in {} segment(s) to {} ({} put, {} already there, {} bytes); {} shard(s), {} merge(s), root generation {} after {} attempt(s), {} key(s) sampled against the bucket; {} requests, {} bytes sent; {other} segment(s) of other namespaces stay here\n",
         report.records,
         report.segments_put + report.segments_present,
@@ -336,112 +531,104 @@ fn push<A: Allocator + Clone>(root: &Path, env: Env<'_>, json: &str, now_s: u64,
     ))
 }
 
-fn anchor_seed(env: Env<'_>) -> Result<Option<Signer>, String> {
-    match env("BLAZE_CACHE_ANCHOR_SEED") {
-        None => Ok(None),
-        Some(it) if it.is_empty() => Ok(None),
-        Some(it) => {
-            let text = it.into_string().map_err(|_| "BLAZE_CACHE_ANCHOR_SEED is not UTF-8".to_owned())?;
-            Signer::from_hex("the anchor seed (BLAZE_CACHE_ANCHOR_SEED)", &text).map(Some)
-        }
+/// The anchor seed, if `BLAZE_CACHE_ANCHOR_SEED` is set and not empty.
+fn anchor_seed<'a>(env: Env<'_>) -> Result<Option<Signer>, CmdError<'a>> {
+    const VAR: &str = "BLAZE_CACHE_ANCHOR_SEED";
+    match env.get_str(OsStr::from_text(VAR)) {
+        Err(_) => Err(CmdError::NotUtf8 { var: VAR }),
+        Ok(None | Some("")) => Ok(None),
+        Ok(Some(text)) => Signer::from_hex("the anchor seed (BLAZE_CACHE_ANCHOR_SEED)", text).map(Some).map_err(CmdError::Seed),
     }
 }
 
-fn keys_public(root: &Path, env: Env<'_>) -> Result<String, String> {
-    let settings = Settings::read(root, env)?;
+fn keys_public<'a>(root: &'a Path, env: Env<'_>, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+    let settings = Settings::read(root, env, alloc)?;
     let anchor = anchor_seed(env)?;
     if settings.signer.is_none() && anchor.is_none() {
-        return Err(Failure::NotConfigured { missing: vec!["the signing seed (BLAZE_CACHE_SIGNING_SEED) or the anchor seed (BLAZE_CACHE_ANCHOR_SEED)".to_owned()] }.to_string());
+        return Err(not_configured("the signing seed (BLAZE_CACHE_SIGNING_SEED) or the anchor seed (BLAZE_CACHE_ANCHOR_SEED)", alloc));
     }
-    let mut out = String::new();
+    let mut out = String::new_in(alloc);
     if let Some(signer) = &settings.signer {
-        out.push_str(&format!("signing key (a builder's, for the key list): {}\n", signer.public()));
+        format_into!(&mut out, "signing key (a builder's, for the key list): {}\n", signer.public());
     }
     if let Some(anchor) = &anchor {
-        out.push_str(&format!("anchor key (for remote.json `anchors` or BLAZE_CACHE_PUBLIC_ANCHORS): {}\n", anchor.public()));
+        format_into!(&mut out, "anchor key (for remote.json `anchors` or BLAZE_CACHE_PUBLIC_ANCHORS): {}\n", anchor.public());
     }
     Ok(out)
 }
 
 /// Every field required; unknown fields refused.
-struct SignInput {
-    namespace: String,
+struct SignInput<'a> {
+    namespace: String<Alloc<'a>>,
     serial: u64,
     issued: u64,
-    keys: Vec<KeyInput>,
-    out: std::path::PathBuf,
+    keys: Vec<KeyInput<'a>, Alloc<'a>>,
+    /// The path to write the list to.
+    out: String<Alloc<'a>>,
 }
 
-impl FromValue<Global> for SignInput {
-    fn from_value(c: &Cursor<'_, '_, Global>) -> Result<SignInput, ShapeError<Global>> {
+impl<'a> FromValue<Alloc<'a>> for SignInput<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<SignInput<'a>, ShapeError<Alloc<'a>>> {
         c.deny_unknown(&["namespace", "serial", "issued", "keys", "out"])?;
-        let mut keys = Vec::new();
-        c.field("keys")?.each(|it| {
-            keys.push(it.get::<KeyInput>()?);
-            Ok::<(), ShapeError<Global>>(())
-        })?;
-        Ok(SignInput {
-            namespace: c.field("namespace")?.text()?.to_owned(),
-            serial: c.req("serial")?,
-            issued: c.req("issued")?,
-            keys,
-            out: std::path::PathBuf::from(c.field("out")?.text()?),
-        })
+        Ok(SignInput { namespace: c.req("namespace")?, serial: c.req("serial")?, issued: c.req("issued")?, keys: c.req("keys")?, out: c.req("out")? })
     }
 }
 
 /// `revoked` false when absent; unknown fields refused.
-struct KeyInput {
-    key: String,
-    roles: Vec<String>,
+struct KeyInput<'a> {
+    key: String<Alloc<'a>>,
+    roles: Vec<String<Alloc<'a>>, Alloc<'a>>,
     from: u64,
     until: u64,
     revoked: bool,
 }
 
-impl FromValue<Global> for KeyInput {
-    fn from_value(c: &Cursor<'_, '_, Global>) -> Result<KeyInput, ShapeError<Global>> {
+impl<'a> FromValue<Alloc<'a>> for KeyInput<'a> {
+    fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<KeyInput<'a>, ShapeError<Alloc<'a>>> {
         c.deny_unknown(&["key", "roles", "from", "until", "revoked"])?;
-        Ok(KeyInput {
-            key: c.field("key")?.text()?.to_owned(),
-            roles: texts(&c.field("roles")?)?,
-            from: c.req("from")?,
-            until: c.req("until")?,
-            revoked: c.opt("revoked")?.unwrap_or(false),
-        })
+        Ok(KeyInput { key: c.req("key")?, roles: c.req("roles")?, from: c.req("from")?, until: c.req("until")?, revoked: c.opt("revoked")?.unwrap_or(false) })
     }
 }
 
-fn keys_sign(env: Env<'_>, json: &str) -> Result<String, String> {
-    let input: SignInput = read_json(json.as_bytes()).map_err(|e| format!("blaze cache keys sign: {e}: {USAGE}"))?;
+fn keys_sign<'a>(env: Env<'_>, json: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+    let input: SignInput<'a> = read_json(json.as_bytes(), alloc).map_err(CmdError::SignInput)?;
     let Some(anchor) = anchor_seed(env)? else {
-        return Err(Failure::NotConfigured { missing: vec!["the anchor seed (BLAZE_CACHE_ANCHOR_SEED)".to_owned()] }.to_string());
+        return Err(not_configured("the anchor seed (BLAZE_CACHE_ANCHOR_SEED)", alloc));
     };
-    let namespace = name::namespace_named(&input.namespace).map_err(|it| it.to_string())?;
-    let mut keys = Vec::with_capacity(input.keys.len());
-    for it in &input.keys {
-        let key = PublicKey::from_hex(&it.key).ok_or_else(|| format!("key {:?}: not 64 hex digits (an Ed25519 public key)", it.key))?;
+    let namespace = name::namespace_named(&input.namespace)?;
+    let mut keys = Vec::with_capacity_in(input.keys.len(), alloc);
+    for it in input.keys.iter() {
+        let Some(key) = PublicKey::from_hex(&it.key) else {
+            return Err(CmdError::NotAKey { text: it.key.clone() });
+        };
         let mut roles = Roles(0);
-        for role in &it.roles {
-            roles = Roles(
-                roles.0
-                    | match role.as_str() {
-                        "build" => Roles::BUILD.0,
-                        "root" => Roles::ROOT.0,
-                        other => return Err(format!("key {key}: role {other:?} is not `build` or `root`")),
-                    },
-            );
+        for role in it.roles.iter() {
+            let one = match role.as_str() {
+                "build" => Roles::BUILD,
+                "root" => Roles::ROOT,
+                _ => return Err(CmdError::NotARole { key, role: role.clone() }),
+            };
+            roles = Roles(roles.0 | one.0);
         }
         if it.from > it.until {
-            return Err(format!("key {key}: valid from {} after until {}", it.from, it.until));
+            return Err(CmdError::FromAfterUntil { key, from: it.from, until: it.until });
         }
         keys.push(KeyEntry { key, roles, revoked: it.revoked, from: it.from, until: it.until });
     }
-    let keys = crate::wire::Bounded::new(keys).map_err(|why| format!("the key list of namespace {}: {why}", input.namespace))?;
+    let keys = Bounded::new(keys).map_err(|why| CmdError::KeyList { namespace: input.namespace.clone(), why })?;
     let list = KeyList { namespace, serial: input.serial, issued: input.issued, keys };
-    let bytes = list.encode(&anchor);
-    std::fs::write(&input.out, &bytes).map_err(|e| format!("{}: {e}", input.out.display()))?;
-    Ok(format!("key list serial {} of namespace {} ({} keys, {} bytes) signed by anchor {}, written to {}\n", list.serial, input.namespace, list.keys.len(), bytes.len(), anchor.public(), input.out.display()))
+    let bytes = list.encode(&anchor, alloc);
+    std::fs::write(Path::new(input.out.as_str()), &*bytes).map_err(|why| CmdError::Write { path: input.out.clone(), why })?;
+    Ok(format_in!(
+        alloc,
+        "key list serial {} of namespace {} ({} keys, {} bytes) signed by anchor {}, written to {}\n",
+        list.serial,
+        input.namespace,
+        list.keys.len(),
+        bytes.len(),
+        anchor.public(),
+        input.out
+    ))
 }
 
 /// A doctor's verdict.
@@ -456,73 +643,84 @@ pub enum Verdict {
 
 /// One row of `blaze doctor` about the cache.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Row {
+pub struct Row<'a> {
     pub what: &'static str,
     pub verdict: Verdict,
-    pub said: String,
-    pub fix: Option<String>,
+    pub said: String<Alloc<'a>>,
+    pub fix: Option<&'static str>,
 }
 
 /// A key that expires within this many seconds is a warning.
 pub const EXPIRES_SOON_S: u64 = 30 * 86_400;
 
-/// The doctor's rows: the settings, what can leave the machine, the anchors, and the key
-/// list's validity for this machine's signing key. Contacts nothing.
-pub fn doctor(root: &Path, env: Env<'_>, now_s: u64) -> Vec<Row> {
-    let row = |what, verdict, said: String, fix: Option<&str>| Row { what, verdict, said, fix: fix.map(str::to_owned) };
-    let settings = match Settings::read(root, env) {
+/// The doctor's rows, in `alloc`: the settings, what can leave the machine, the anchors, and
+/// the key list's validity for this machine's signing key at `now_s`. Contacts nothing.
+pub fn doctor<'a>(root: &'a Path, env: Env<'_>, now_s: u64, alloc: Alloc<'a>) -> Vec<Row<'a>, Alloc<'a>> {
+    let row = |what, verdict, said: String<Alloc<'a>>, fix: Option<&'static str>| Row { what, verdict, said, fix };
+    let settings = match Settings::read(root, env, alloc) {
         Ok(it) => it,
-        Err(why) => return vec![row("cache settings", Verdict::Fault, why, Some("fix remote.json or remote-credentials.json, or the BLAZE_CACHE_* variables"))],
+        Err(why) => return vec_in![alloc; row("cache settings", Verdict::Fault, format_in!(alloc, "{why}"), Some("fix remote.json or remote-credentials.json, or the BLAZE_CACHE_* variables"))],
     };
-    let mut rows = Vec::new();
-    let first_line = status(&settings).lines().next().unwrap_or_default().to_owned();
+    let mut rows = Vec::new_in(alloc);
+    let said = status(&settings, alloc);
+    let first_line = String::from_str_in(said.lines().next().unwrap_or_default(), alloc);
     rows.push(row("cache", if settings.contacts().is_some() { Verdict::Ok } else { Verdict::Absent }, first_line, None));
     if settings.contacts().is_none() {
         return rows;
     }
     if settings.namespaces.is_empty() {
-        rows.push(row("cache anchors", Verdict::Fault, "no namespace has anchors, so every pull is refused".to_owned(), Some("set BLAZE_CACHE_PUBLIC_ANCHORS or remote.json `namespaces`")));
+        rows.push(row("cache anchors", Verdict::Fault, String::from_str_in("no namespace has anchors, so every pull is refused", alloc), Some("set BLAZE_CACHE_PUBLIC_ANCHORS or remote.json `namespaces`")));
     }
-    for ns in &settings.namespaces {
+    for ns in settings.namespaces.iter() {
         if ns.anchors.is_empty() {
-            rows.push(row("cache anchors", Verdict::Fault, format!("namespace {}: no anchor", ns.name), Some("add the anchor's public key (`blaze cache keys public` where the anchor seed is)")));
+            rows.push(row("cache anchors", Verdict::Fault, format_in!(alloc, "namespace {}: no anchor", ns.name), Some("add the anchor's public key (`blaze cache keys public` where the anchor seed is)")));
         }
     }
     let (Some(path), Some(signer)) = (&settings.key_list, &settings.signer) else {
         if settings.signer.is_some() != settings.key_list.is_some() {
-            rows.push(row("cache signing", Verdict::Fault, "a signing seed and a key list go together, and only one is set".to_owned(), Some("set both BLAZE_CACHE_SIGNING_SEED and BLAZE_CACHE_KEY_LIST, or neither")));
+            rows.push(row(
+                "cache signing",
+                Verdict::Fault,
+                String::from_str_in("a signing seed and a key list go together, and only one is set", alloc),
+                Some("set both BLAZE_CACHE_SIGNING_SEED and BLAZE_CACHE_KEY_LIST, or neither"),
+            ));
         }
         return rows;
     };
-    let bytes = match std::fs::read(path) {
-        Ok(it) => it,
-        Err(e) => {
-            rows.push(row("cache key list", Verdict::Fault, format!("{}: {e}", path.display()), None));
+    let bytes = match read_whole(Path::new(path.as_str()), KEY_LIST_MOST, alloc) {
+        Ok(Some(it)) => it.bytes,
+        Ok(None) => {
+            rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{path}: no such file"), None));
+            return rows;
+        }
+        Err(why) => {
+            rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{path}: {why}"), None));
             return rows;
         }
     };
-    let decoded = settings.namespaces.iter().find_map(|ns| KeyList::decode(&path.display().to_string(), &bytes, ns.namespace, &ns.anchors).ok().map(|list| (ns, list)));
+    let ledger = Ledger::new(alloc);
+    let decoded = settings.namespaces.iter().find_map(|ns| KeyList::decode(path, &bytes, ns.namespace, &ns.anchors, alloc, &ledger).ok().map(|list| (ns, list)));
     let Some((ns, list)) = decoded else {
-        rows.push(row("cache key list", Verdict::Fault, format!("{}: not signed by an anchor of any namespace set", path.display()), Some("sign it again with `blaze cache keys sign`")));
+        rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{path}: not signed by an anchor of any namespace set"), Some("sign it again with `blaze cache keys sign`")));
         return rows;
     };
     let me = signer.public();
     let Some(entry) = list.keys.iter().find(|it| it.key == me) else {
-        rows.push(row("cache key list", Verdict::Fault, format!("namespace {}: serial {} does not list this machine's key {me}", ns.name, list.serial), Some("add the key and sign a new serial")));
+        rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "namespace {}: serial {} does not list this machine's key {me}", ns.name, list.serial), Some("add the key and sign a new serial")));
         return rows;
     };
     let (verdict, said) = if entry.revoked {
-        (Verdict::Fault, format!("key {me} is revoked in serial {}", list.serial))
+        (Verdict::Fault, format_in!(alloc, "key {me} is revoked in serial {}", list.serial))
     } else if now_s > entry.until {
-        (Verdict::Fault, format!("key {me} expired at {} (unix s); it is {now_s}", entry.until))
+        (Verdict::Fault, format_in!(alloc, "key {me} expired at {} (unix s); it is {now_s}", entry.until))
     } else if now_s < entry.from {
-        (Verdict::Fault, format!("key {me} is valid only from {} (unix s)", entry.from))
+        (Verdict::Fault, format_in!(alloc, "key {me} is valid only from {} (unix s)", entry.from))
     } else if entry.until - now_s < EXPIRES_SOON_S {
-        (Verdict::Warn, format!("key {me} expires in {} days", (entry.until - now_s) / 86_400))
+        (Verdict::Warn, format_in!(alloc, "key {me} expires in {} days", (entry.until - now_s) / 86_400))
     } else if !entry.roles.has(Roles::BUILD) || !entry.roles.has(Roles::ROOT) {
-        (Verdict::Fault, format!("key {me} lacks the build or root role, both of which a push needs"))
+        (Verdict::Fault, format_in!(alloc, "key {me} lacks the build or root role, both of which a push needs"))
     } else {
-        (Verdict::Ok, format!("key {me}: valid until {} (unix s), serial {} of namespace {}", entry.until, list.serial, ns.name))
+        (Verdict::Ok, format_in!(alloc, "key {me}: valid until {} (unix s), serial {} of namespace {}", entry.until, list.serial, ns.name))
     };
     let fix = (verdict != Verdict::Ok).then_some("sign a new key list serial with `blaze cache keys sign`");
     rows.push(row("cache key list", verdict, said, fix));

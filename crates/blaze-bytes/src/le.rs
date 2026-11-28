@@ -43,28 +43,28 @@ mod tests {
     /// The copies every crate carried (`blaze-cas`, `blaze-query`, `blaze-image`,
     /// `blaze-premap`, `blaze-link`'s `macho/unwind.rs`): panicking reads.
     fn old_u32(bytes: &[u8], at: usize) -> u32 {
-        std::primitive::u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+        core::primitive::u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
     }
 
     fn old_u64(bytes: &[u8], at: usize) -> u64 {
-        std::primitive::u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+        core::primitive::u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
     }
 
     /// The checked copies (`syntax`, `syntax-tree`, `base-db`'s `trees.rs`).
     fn old_get_u32(bytes: &[u8], at: usize) -> Option<u32> {
-        Some(std::primitive::u32::from_le_bytes(
+        Some(core::primitive::u32::from_le_bytes(
             bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
         ))
     }
 
     fn old_get_u16(bytes: &[u8], at: usize) -> Option<u16> {
-        Some(std::primitive::u16::from_le_bytes(
+        Some(core::primitive::u16::from_le_bytes(
             bytes.get(at..at.checked_add(2)?)?.try_into().ok()?,
         ))
     }
 
     fn old_get_u64(bytes: &[u8], at: usize) -> Option<u64> {
-        Some(std::primitive::u64::from_le_bytes(
+        Some(core::primitive::u64::from_le_bytes(
             bytes.get(at..at.checked_add(8)?)?.try_into().ok()?,
         ))
     }
@@ -94,7 +94,7 @@ mod tests {
         let (low, high) = (u64(&bytes, 0), u64(&bytes, 8));
         assert_eq!(
             u128(&bytes, 0),
-            std::primitive::u128::from(low) | std::primitive::u128::from(high) << 64
+            core::primitive::u128::from(low) | core::primitive::u128::from(high) << 64
         );
         assert_eq!(get_u128(&bytes, 1), None);
     }

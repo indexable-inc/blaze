@@ -39,6 +39,8 @@ blaze-text.workspace = true
 # `DigestKey` for `Key`: a store key's table hash is its digest's first word (key.rs). No cycle:
 # blaze-hash depends on blaze-own and blaze-swiss only.
 blaze-hash.workspace = true
+# A pointer's 16-digit name, a key and a name through `{}`. On blaze-own alone.
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # `Oid`: a git unit in the Fetch task's test.

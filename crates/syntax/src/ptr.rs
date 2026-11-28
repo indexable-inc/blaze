@@ -9,7 +9,7 @@
 //! be cheaply stored, and which can be resolved to a real [`SyntaxNode`] when
 //! necessary.
 
-use std::{
+use core::{
     hash::{Hash, Hasher},
     marker::PhantomData,
 };
@@ -27,8 +27,8 @@ pub struct AstPtr<N: AstNode> {
     _ty: PhantomData<fn() -> N>,
 }
 
-impl<N: AstNode> std::fmt::Debug for AstPtr<N> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<N: AstNode> core::fmt::Debug for AstPtr<N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("AstPtr").field(&self.raw).finish()
     }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use blaze_git_fetch::{DeltaWhy, Kind, Oid, PackWhy, sha1::sha1, store::StoreWhy};
+use blaze_git_fetch::{DeltaWhy, Kind, Oid, PackWhy, store::StoreWhy};
 use blaze_own::{AString, AVec, Alloc, String as OString, Vec as OVec};
 use blaze_sim::{Broke, Config, Tape};
 
@@ -31,12 +31,7 @@ impl Mem {
         }
         // Stable per-path inode (a real filesystem does not renumber unrelated files when another
         // file is created or deleted).
-        let mut h: u32 = 2166136261;
-        for &b in rel.as_bytes() {
-            h ^= u32::from(b);
-            h = h.wrapping_mul(16777619);
-        }
-        u64::from(h.max(1))
+        u64::from(blaze_hash::fnv1a_32(rel.as_bytes()).max(1))
     }
 }
 
@@ -151,16 +146,9 @@ fn ofs(back: u64) -> std::vec::Vec<u8> {
 }
 
 /// A delta's size: 7 bits per byte, least significant first.
-fn varint(mut n: u64, out: &mut std::vec::Vec<u8>) {
-    loop {
-        let byte = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
+fn varint(n: u64, out: &mut std::vec::Vec<u8>) {
+    let (bytes, len) = blaze_leb128::encode_u64(n);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 /// A delta: base size, result size, a copy of `base[offset..offset + len]` (`0x80` with the
@@ -224,7 +212,7 @@ impl Pack {
     }
     fn finish(mut self) -> (std::vec::Vec<u8>, [u8; 20]) {
         self.bytes[8..12].copy_from_slice(&self.count.to_be_bytes());
-        let sum = sha1(&self.bytes);
+        let sum = blaze_sha1::digest(&self.bytes);
         self.bytes.extend_from_slice(&sum);
         (self.bytes, sum)
     }
@@ -256,7 +244,7 @@ fn idx(entries: &[(Oid, u64)], large: bool, pack_sum: [u8; 20]) -> std::vec::Vec
         }
     }
     out.extend_from_slice(&pack_sum);
-    let sum = sha1(&out);
+    let sum = blaze_sha1::digest(&out);
     out.extend_from_slice(&sum);
     out
 }
@@ -572,7 +560,7 @@ fn index(version: u32, entries: &[(&str, &[u8], i64)]) -> std::vec::Vec<u8> {
     out.extend_from_slice(b"TREE");
     out.extend_from_slice(&(tree.len() as u32).to_be_bytes());
     out.extend(tree);
-    let sum = sha1(&out);
+    let sum = blaze_sha1::digest(&out);
     out.extend_from_slice(&sum);
     out
 }

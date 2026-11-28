@@ -18,8 +18,6 @@ use bstd::mem::Frame;
 use super::CRATES_SHOWN;
 use crate::CliError;
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 /// The hex digits of a cause's name: its kind's byte, then its subject's 32.
 const NAME_DIGITS: usize = 66;
 
@@ -28,10 +26,8 @@ const NAME_DIGITS: usize = 66;
 /// empty for a task that is no crate's scope).
 pub(crate) fn words<'b>(on: Name, label: Option<(&str, bool)>, held: &'b Frame) -> bstd::mem::String<&'b Frame> {
     let mut digits = [0u8; NAME_DIGITS];
-    for (at, byte) in core::iter::once(on.kind as u8).chain(on.subject.0.iter().copied()).enumerate() {
-        digits[2 * at] = HEX[usize::from(byte >> 4)];
-        digits[2 * at + 1] = HEX[usize::from(byte & 0xf)];
-    }
+    digits[..2].copy_from_slice(&blaze_hex::byte(on.kind as u8));
+    digits[2..].copy_from_slice(&blaze_hex::encode_array::<32, 64>(&on.subject.0));
     // Only ASCII hex digits were written.
     let digits = core::str::from_utf8(&digits).unwrap_or("");
     match label {
@@ -46,17 +42,9 @@ pub(crate) fn words<'b>(on: Name, label: Option<(&str, bool)>, held: &'b Frame) 
 pub(crate) fn read(words: &[u8]) -> Result<(Name, &str), CliError> {
     let refused = CliError::Text { what: "a waited finding whose words are not its cause's name and its crate (blaze-cli not_checked/waited.rs `words`)" };
     let (Some(digits), Some(b'\x1f')) = (words.get(..NAME_DIGITS), words.get(NAME_DIGITS)) else { return Err(refused) };
-    // By range, never a search of `HEX`: 66 digits a finding, and tempo's no-op reads 31,000.
-    let nibble = |digit: u8| match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        _ => None,
-    };
-    let mut bytes = [0u8; 33];
-    for (at, pair) in digits.chunks_exact(2).enumerate() {
-        let (Some(high), Some(low)) = (nibble(pair[0]), nibble(pair[1])) else { return Err(refused) };
-        bytes[at] = high << 4 | low;
-    }
+    // Lowercase only, as `words` writes: a table lookup a digit (66 a finding, and tempo's no-op
+    // reads 31,000).
+    let Ok(bytes) = blaze_hex::decode_lower_array::<33>(digits) else { return Err(refused) };
     let Some(kind) = Kind::from_u8(bytes[0]) else { return Err(refused) };
     let mut subject = [0u8; 32];
     subject.copy_from_slice(&bytes[1..]);
@@ -194,7 +182,10 @@ mod tests {
         let root = Name::new(Kind::Script, ContentId([7; 32]));
         let said = words(root, Some(("a", true)), &frame);
         assert_eq!(read(said.as_str().as_bytes()).expect("its own form"), (root, "a (macro side)"));
-        assert!(read(b"not a name\x1fa").is_err());
+        match read(b"not a name\x1fa") {
+            Err(crate::CliError::Text { .. }) => {}
+            other => panic!("another form is refused by its words, not {other:?}"),
+        }
         let scope = |n: u8| Name::new(Kind::CrateScope, ContentId([n; 32]));
         let body = |n: u8| Name::new(Kind::BodyCheck, ContentId([n; 32]));
         let mut waits = blaze_own::Vec::new_in(&frame);

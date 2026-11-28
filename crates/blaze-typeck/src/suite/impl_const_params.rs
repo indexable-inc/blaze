@@ -24,8 +24,6 @@
 //! Before the fix, `instance::unify_header` made a TYPE variable for `N`, and building
 //! `[?T; ?N]` refused it ("resolving an instance: .. Sort"), as 519 instances of the walk did.
 
-use blaze_own::Alloc;
-
 use crate::fixture::Fx;
 use crate::ids::Mutbl;
 use crate::portable::{PNode, PortableTys};
@@ -51,11 +49,11 @@ fn const_param_impl_resolves_at_an_instance() {
     fx.use_trait(kind);
     fx.finish();
 
-    let mut ground = PortableTys::new_in(Alloc::global());
+    let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let u8_g = ground.intern(PNode::Uint(crate::ids::UintTy::U8)).expect("intern");
     let arr4 = ground.array_n(u8_g, 4).expect("intern");
     let args = ground.intern_list(&[arr4]).expect("intern");
-    let r = crate::resolve_instance(&fx, kind_fn, args, &mut ground, Alloc::global())
+    let r = crate::resolve_instance(&fx, kind_fn, args, &mut ground, blaze_own::testing::heap().alloc())
         .unwrap_or_else(|e| panic!("resolving an instance: {e}"));
     assert_eq!(r.item, impl_kind, "`<[u8; 4] as Kind>::kind` is the impl's `kind`");
     let want_n = ground.usize_value(4).expect("intern");

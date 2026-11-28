@@ -21,6 +21,8 @@ blaze-int.workspace = true
 # The reference the property test holds this crate to, test-only: the normal graph has none.
 blake3.workspace = true
 blaze-sim.workspace = true
+# The vectors' and examples' digests as hex.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

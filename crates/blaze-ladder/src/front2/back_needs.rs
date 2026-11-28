@@ -1,7 +1,7 @@
 //! What the code builder calls on its own account for what a reached body WRITES, queued by
 //! the walk ([`super::reach::reach`]) on demand, so every fn the build asks for was checked and
 //! tabled first. The builder's own list of always-possible calls (a panic, drop glue) is the
-//! seam's [`crate::front::FnLang::ALL`], queued for every program; what is here is queued only
+//! seam's [`crate::front_words::FnLang::ALL`], queued for every program; what is here is queued only
 //! when a reached body needs it:
 //!
 //! - a `format_args!` placeholder: core's `rt::Argument` constructor for its trait
@@ -21,7 +21,6 @@
 //! A constructor that cannot be found is filed in the census as failed with its cause (the
 //! program's `left_out` in a survey, its refusal in a run), never skipped.
 
-use std::alloc::Global;
 use std::boxed::Box;
 use std::format;
 use std::vec::Vec;
@@ -105,7 +104,7 @@ impl BackNeeds {
     /// Reads checked body `c` of `owner` (its lowering `body`, when the caller has it: a
     /// `format_args!` and an index are read from it) and queues what the builder will call for
     /// it; a constructor not found is pushed to `fns` as failed.
-    pub(super) fn read(&mut self, r: &mut Records<'_, '_>, owner: ItemKey, body: Option<&Body<'_>>, c: &Checked<'_>, queue: &mut Vec<(ItemKey, Option<Reached>), Global>, fns: &mut Vec<(ItemKey, Reached), Global>) {
+    pub(super) fn read<Q: core::alloc::Allocator, F: core::alloc::Allocator>(&mut self, r: &mut Records<'_, '_>, owner: ItemKey, body: Option<&Body<'_>>, c: &Checked<'_>, queue: &mut Vec<(ItemKey, Option<Reached>), Q>, fns: &mut Vec<(ItemKey, Reached), F>) {
         // A fn named as a value: walked like a callee (a trait's fn at the instance).
         for d in c.expr_defs.column::<1>().iter() {
             match *d {
@@ -166,7 +165,7 @@ impl BackNeeds {
         // (`c.types`). A type read through this view is refused as past an empty table.
         let view = body.typeck.view(tc::PTys::EMPTY);
         let mut wanted = placeholder_traits(body);
-        wanted.retain(|&t| !core::mem::replace(&mut self.fmt_done[fmt_slot(t)], true));
+        wanted.retain(|t| !core::mem::replace(&mut self.fmt_done[fmt_slot(*t)], true));
         for x in view.exprs.iter() {
             match *x {
                 tc::Expr::Index { base, .. } if !self.overloaded_index => {
@@ -225,7 +224,7 @@ fn lang_trait_fn(r: &mut Records<'_, '_>, owner: ItemKey, lang: &str, name: &str
             Ok(w) => w,
             Err(e) => return refuse(format!("its head: {e:?}")),
         };
-        let mut fills: Vec<Fill, Global> = Vec::new_in(Global);
+        let mut fills: Vec<Fill, blaze_own::Alloc<'static>> = Vec::new_in(r.store.work_alloc());
         fills.push(Fill::Store(want));
         if let Err(e) = make_all(r, fills, owner) {
             return refuse(format!("making its head: {e}"));

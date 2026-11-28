@@ -1,6 +1,6 @@
 //! See docs for `SyntaxError`.
 
-use std::fmt;
+use core::fmt;
 
 use crate::{TextRange, TextSize};
 
@@ -42,4 +42,4 @@ impl fmt::Display for SyntaxError {
     }
 }
 
-impl std::error::Error for SyntaxError {}
+impl core::error::Error for SyntaxError {}

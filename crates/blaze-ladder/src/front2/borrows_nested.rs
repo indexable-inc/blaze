@@ -19,11 +19,19 @@
 //! or the future's VALUE (or `'static`) it is a requirement the owner's flow emits at the
 //! expression ([`Requirements`], closures and async blocks alike); any other is filed as a
 //! refusal by name, never as a finding.
+//!
+//! An inline `const { .. }` block's body is a flow of its own too ([`FlowOf::ConstBlock`],
+//! blaze-flow-lower const_block.rs `lower_const_block`), checked after the owner's in
+//! expression order ([`next_nested`]): an anonymous constant names none of the owner's
+//! locals and its result is laid `'static` in its own flow, so it puts no requirement on the
+//! owner, which takes its value as a constant ([`NestedFacts`] says each such body is checked).
+//! Its outlives results are its own findings, as an item initializer's are
+//! ([`FlowOf::is_nested`] is `false`).
 
 use blaze_flow::{Flow, Origin};
 use blaze_flow_lower::{
     AdtFacts, CallBounds, CalleeFacts, ClosureFlow, External, Facts, FieldRegion, Need, ParamOrigin, Refusal, Requirement, Shape, lower, lower_async,
-    lower_async_fn, lower_closure, lower_closure_as_fn_once, lower_closure_external,
+    lower_async_fn, lower_closure, lower_closure_as_fn_once, lower_closure_external, lower_const_block,
 };
 use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
@@ -37,6 +45,8 @@ pub enum FlowOf {
     Owner,
     Closure(tc::ExprId),
     AsyncBlock(tc::ExprId),
+    /// An inline `const { .. }` block's body (module doc): not nested in the requirement sense.
+    ConstBlock(tc::ExprId),
 }
 
 impl FlowOf {
@@ -46,7 +56,7 @@ impl FlowOf {
     /// so its outlives result is the fn's own finding, as a fn body's is.
     pub fn is_nested(self, view: &tc::BodyView<'_>) -> bool {
         match self {
-            FlowOf::Owner => false,
+            FlowOf::Owner | FlowOf::ConstBlock(_) => false,
             FlowOf::AsyncBlock(e) if view.coroutine.is_some() && e == view.root => false,
             FlowOf::Closure(_) | FlowOf::AsyncBlock(_) => true,
         }
@@ -217,6 +227,10 @@ impl Facts for NestedFacts<'_, '_> {
     fn async_bodies_checked(&self) -> bool {
         true
     }
+    // `borrows_of` lowers and checks every const block's body ([`FlowOf::ConstBlock`]).
+    fn const_block_bodies_checked(&self) -> bool {
+        true
+    }
     fn is_future(&self, ty: tc::PTy) -> Option<bool> {
         self.facts.is_future(ty)
     }
@@ -337,36 +351,39 @@ impl Facts for NestedFacts<'_, '_> {
     }
 }
 
-/// The item-relative range of the closure or async block `of` is the flow of, when it is a
-/// nested one (`FlowOf::is_nested`); `None` for the owner's flow: where a refusal of that flow
-/// is (borrows.rs `BorrowVerdict::within`).
+/// The item-relative range of the closure, async block or const block `of` is the flow of,
+/// when it is a nested one (`FlowOf::is_nested`) or a const block's; `None` for the owner's
+/// flow: where a refusal of that flow is (borrows.rs `BorrowVerdict::within`).
 pub fn nested_range(view: &tc::BodyView<'_>, of: FlowOf) -> Option<(u32, u32)> {
     match of {
         FlowOf::Closure(e) | FlowOf::AsyncBlock(e) if of.is_nested(view) => view.expr_ranges.get(e.ix()).map(|r| (r.start, r.end)),
+        FlowOf::ConstBlock(e) => view.expr_ranges.get(e.ix()).map(|r| (r.start, r.end)),
         _ => None,
     }
 }
 
-/// The flow after `at` in the body's order: the owner's first, then each closure and async block
-/// in expression order. `None` after the last. One pass over the expressions in all.
+/// The flow after `at` in the body's order: the owner's first, then each closure, async block
+/// and const block in expression order. `None` after the last. One pass over the expressions in
+/// all.
 pub fn next_nested(view: &tc::BodyView<'_>, at: FlowOf) -> Option<FlowOf> {
     let from = match at {
         FlowOf::Owner => 0,
-        FlowOf::Closure(e) | FlowOf::AsyncBlock(e) => e.ix() + 1,
+        FlowOf::Closure(e) | FlowOf::AsyncBlock(e) | FlowOf::ConstBlock(e) => e.ix() + 1,
     };
     for i in from..view.exprs.len() {
         let e = tc::ExprId(i as u32);
         match view.exprs[i] {
             tc::Expr::Closure { .. } => return Some(FlowOf::Closure(e)),
             tc::Expr::AsyncBlock { .. } => return Some(FlowOf::AsyncBlock(e)),
+            tc::Expr::ConstBlock { .. } => return Some(FlowOf::ConstBlock(e)),
             _ => {}
         }
     }
     None
 }
 
-/// Lowers flow `of` of the body: the owner's (an `async fn`'s with its suspensions), a closure's
-/// or an async block's.
+/// Lowers flow `of` of the body: the owner's (an `async fn`'s with its suspensions), a
+/// closure's, an async block's or a const block's.
 pub fn flow_of<'a>(
     of: FlowOf,
     view: &tc::BodyView<'_>,
@@ -383,6 +400,7 @@ pub fn flow_of<'a>(
         FlowOf::Owner => lower(view, done, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
         FlowOf::Closure(e) => lower_closure(view, done, e, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
         FlowOf::AsyncBlock(e) => lower_async(view, done, e, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
+        FlowOf::ConstBlock(e) => lower_const_block(view, done, e, facts, alloc).map(|l| (l.flow, l.params, l.coarse)),
     }
 }
 

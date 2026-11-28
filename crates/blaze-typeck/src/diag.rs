@@ -46,6 +46,12 @@ pub enum DiagCode {
     IfWithoutElse,
     /// E0282: type annotations needed.
     AnnotationsNeeded,
+    /// E0282: a record literal with `..` and no base (`{ a: 1, .. }`, `#![blaze::records]`)
+    /// takes its other fields' defaults from its type, and no type is expected there at all
+    /// (records.md, "Values": it needs a known expected record type and says so). `name` is
+    /// the first written field (rules/adt.rs `expr_record`, state 0). An expected type still
+    /// undecided is [`DiagCode::AnnotationsNeeded`]; one that is not a record, `Mismatch`.
+    RecordDefaultsNeedType,
     /// E0283: type annotations needed, a trait goal other than `Sized` still ambiguous at the
     /// end ("cannot satisfy `A: Conv<_>`"; rustc's `maybe_report_ambiguity`).
     CannotSatisfy,
@@ -75,6 +81,11 @@ pub enum DiagCode {
     PrivateMethod,
     /// E0609: no field on type.
     NoField,
+    /// E0616: a field the body may not name ([`World::member_visible`]; the Reference,
+    /// "Visibility and privacy"), named by `offset_of!` (rules/field.rs `expr_offset_of`).
+    ///
+    /// [`World::member_visible`]: crate::world::World::member_visible
+    PrivateField,
     /// E0610: a primitive type has no fields.
     PrimitiveField,
     /// E0560: a struct has no field so named.
@@ -177,6 +188,12 @@ pub enum DiagCode {
     RequiresUnsafe,
     /// E0784: a union's struct pattern that names other than exactly one field (rules/pat.rs).
     UnionPatternFields,
+    /// E0408: a name one alternative of an or-pattern binds and the alternative at the finding
+    /// does not (`name`; rules/pat.rs `unify_or_bindings`).
+    OrPatternUnbound,
+    /// E0409: a name an alternative of an or-pattern binds with another annotation (`ref`,
+    /// `ref mut`, `mut`) than the first alternative does (`name`; rules/pat.rs).
+    OrPatternBindingMode,
     /// E0271: an associated type resolves to a different type than a required equality.
     ProjectionMismatch,
     /// E0004: non-exhaustive patterns in a structural union `match`; `expected` names the first
@@ -188,6 +205,24 @@ pub enum DiagCode {
     /// E0391: recursive cycle while inferring a return-type `_` placeholder (e.g. `Result<T, _>`
     /// or `-> _`); add an explicit return/error type to break the cycle.
     InferredErrorSetCycle,
+    /// `become` of what is no call (RFC 3407, rustc's check_tail_calls.rs: "`become` requires a
+    /// function call"; an operator is no call): at the operand. rustc gives the `become`
+    /// findings no code (rules/tail_call.rs).
+    BecomeNotACall,
+    /// `become` of a call whose callee is no fn item and no fn pointer (a closure, a call
+    /// through an `Fn*` trait): at the callee, `found` its type.
+    BecomeCallee,
+    /// `become` in a closure or an async block (an async fn's body is one): at the `become`.
+    BecomeInClosure,
+    /// `become` in a body that is no fn's (a const's, a static's): at the `become`.
+    BecomeOutsideFn,
+    /// `become` whose callee's inputs and output (regions erased, after inference) are not the
+    /// caller's: at the `become`, `expected` the caller's signature as a fn pointer, `found`
+    /// the callee's.
+    BecomeSignature,
+    /// `become` whose callee's ABI is not the caller's: at the `become`, the two signatures
+    /// as `BecomeSignature`.
+    BecomeAbi,
 }
 
 impl DiagCode {
@@ -209,7 +244,7 @@ impl DiagCode {
             | DiagCode::TargetFeatureToSafeFnPointer => "E0308",
             DiagCode::TargetFeatureContextUnread => "E0000",
             DiagCode::IfWithoutElse => "E0317",
-            DiagCode::AnnotationsNeeded => "E0282",
+            DiagCode::AnnotationsNeeded | DiagCode::RecordDefaultsNeedType => "E0282",
             DiagCode::CannotSatisfy => "E0283",
             DiagCode::ProjectionMismatch => "E0271",
             DiagCode::NonExhaustiveMatch => "E0004",
@@ -225,6 +260,7 @@ impl DiagCode {
             DiagCode::AmbiguousMethod => "E0034",
             DiagCode::PrivateMethod => "E0624",
             DiagCode::NoField => "E0609",
+            DiagCode::PrivateField => "E0616",
             DiagCode::PrimitiveField => "E0610",
             DiagCode::NoSuchFieldInit => "E0560",
             DiagCode::MissingFields => "E0063",
@@ -264,6 +300,14 @@ impl DiagCode {
             DiagCode::AsmOperandType | DiagCode::AsmRegister => "E0000",
             DiagCode::RequiresUnsafe => "E0133",
             DiagCode::UnionPatternFields => "E0784",
+            DiagCode::OrPatternUnbound => "E0408",
+            DiagCode::OrPatternBindingMode => "E0409",
+            DiagCode::BecomeNotACall
+            | DiagCode::BecomeCallee
+            | DiagCode::BecomeInClosure
+            | DiagCode::BecomeOutsideFn
+            | DiagCode::BecomeSignature
+            | DiagCode::BecomeAbi => "E0000",
         }
     }
 }

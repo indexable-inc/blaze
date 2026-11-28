@@ -565,14 +565,14 @@ mod tests {
             for &(start, len) in &words {
                 for edition in EDITIONS {
                     let ident = &text[start..start + len];
-                    std::hint::black_box(SyntaxKind::from_keyword(ident, edition));
-                    std::hint::black_box(SyntaxKind::from_keyword_in(
+                    core::hint::black_box(SyntaxKind::from_keyword(ident, edition));
+                    core::hint::black_box(SyntaxKind::from_keyword_in(
                         text.as_bytes(),
                         start,
                         len,
                         edition,
                     ));
-                    std::hint::black_box(SyntaxKind::from_contextual_keyword(ident, edition));
+                    core::hint::black_box(SyntaxKind::from_contextual_keyword(ident, edition));
                 }
             }
         });

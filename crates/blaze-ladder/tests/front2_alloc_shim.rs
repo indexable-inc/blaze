@@ -53,7 +53,7 @@
 use std::alloc::Global;
 
 use blaze_ladder::crates::{Inputs, Toolchain};
-use blaze_ladder::front::FnKind;
+use blaze_ladder::front_words::FnKind;
 use blaze_ladder::front2::program::Front2Program;
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;

@@ -1,4 +1,4 @@
-use std::format;
+use ::alloc::format;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Kind, Name};

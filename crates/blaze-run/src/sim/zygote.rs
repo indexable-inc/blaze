@@ -68,7 +68,7 @@ fn report_of(row: u32, panics: bool) -> Vec<u8> {
         false => Outcome::Returned,
     };
     let report = Report { row, outcome, keep: Ok(()), entered: &entered, reads: &reads };
-    wire::encode(&report, Alloc::global()).expect("a sim report encodes").as_slice().to_vec()
+    wire::encode(&report, blaze_own::testing::heap().alloc()).expect("a sim report encodes").as_slice().to_vec()
 }
 
 fn draw_script(tape: &Tape, report_len: usize) -> Script {
@@ -232,7 +232,7 @@ fn expect_ok(sim: &Sim, how: How, finished: &crate::zygote::Finished<'_>) -> Res
 fn run_with(tape: &Tape, plant: Plant, width_now: u32) -> Result<(), Broke> {
     let pass_len = report_of(0, false).len();
     let scripts: Vec<Script> = (0..ROWS).map(|_| draw_script(tape, pass_len)).collect();
-    let mut pool = Pool::new(width_now, Alloc::global()).map_err(harness)?;
+    let mut pool = Pool::new(width_now, blaze_own::testing::heap().alloc()).map_err(harness)?;
     pool.plant = plant;
     for row in 0..ROWS as u32 {
         pool.ask(row, TestId(key(u64::from(row) + 500)), BUDGET).map_err(harness)?;
@@ -241,12 +241,12 @@ fn run_with(tape: &Tape, plant: Plant, width_now: u32) -> Result<(), Broke> {
     let mut seen = [false; ROWS];
     let mut now = Nanos(0);
     let mut next_pid = 100u32;
-    let mut out: Own<Effect, Alloc<'static>> = Own::new_in(Alloc::global());
+    let mut out: Own<Effect, Alloc<'static>> = Own::new_in(blaze_own::testing::heap().alloc());
     for _ in 0..200_000 {
         pool.pump(&mut out);
         pool.tick(now, &mut out);
         oracle(pool.running() <= width_now as usize, || format!("{} children at width {width_now}", pool.running()))?;
-        for effect in core::mem::replace(&mut out, Own::new_in(Alloc::global())).iter() {
+        for effect in core::mem::replace(&mut out, Own::new_in(blaze_own::testing::heap().alloc())).iter() {
             match *effect {
                 Effect::Fork { row } => {
                     let pid = ChildId(next_pid);
@@ -351,8 +351,8 @@ fn the_oracle_catches_a_killed_child_counted_as_passed() {
 fn a_report_cut_at_every_byte_is_no_report() {
     let whole = report_of(3, true);
     for keep in 0..whole.len() {
-        let mut pool = Pool::new(1, Alloc::global()).expect("width 1");
-        let mut out: Own<Effect, Alloc<'static>> = Own::new_in(Alloc::global());
+        let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+        let mut out: Own<Effect, Alloc<'static>> = Own::new_in(blaze_own::testing::heap().alloc());
         pool.ask(3, TestId(key(3)), BUDGET).expect("asked");
         pool.pump(&mut out);
         assert_eq!(out.as_slice(), &[Effect::Fork { row: 3 }]);
@@ -373,8 +373,8 @@ fn a_report_cut_at_every_byte_is_no_report() {
 /// refused by name.
 #[test]
 fn a_result_gives_the_plan_its_exit_and_the_record_its_ending() {
-    let mut pool = Pool::new(2, Alloc::global()).expect("width 2");
-    let mut out: Own<Effect, Alloc<'static>> = Own::new_in(Alloc::global());
+    let mut pool = Pool::new(2, blaze_own::testing::heap().alloc()).expect("width 2");
+    let mut out: Own<Effect, Alloc<'static>> = Own::new_in(blaze_own::testing::heap().alloc());
     pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
     assert_eq!(pool.ask(0, TestId(key(1)), BUDGET), Err(PoolError::TwoAsked { row: 0 }));
     pool.pump(&mut out);
@@ -395,8 +395,8 @@ fn a_result_gives_the_plan_its_exit_and_the_record_its_ending() {
 
 #[test]
 fn output_keeps_its_last_bytes_and_counts_all() {
-    let mut pool = Pool::new(1, Alloc::global()).expect("width 1");
-    let mut out: Own<Effect, Alloc<'static>> = Own::new_in(Alloc::global());
+    let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
+    let mut out: Own<Effect, Alloc<'static>> = Own::new_in(blaze_own::testing::heap().alloc());
     pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
     pool.pump(&mut out);
     pool.forked(0, ChildId(1), Nanos(0)).expect("forked");
@@ -448,7 +448,7 @@ fn a_report_round_trips_and_every_cut_and_every_flip_is_refused() {
     for (n, outcome) in outcomes.into_iter().enumerate() {
         let keep = if n == 1 { Err(NotKept::Clock) } else { Ok(()) };
         let report = Report { row: 6, outcome, keep, entered: &entered, reads: &reads };
-        let bytes = wire::encode(&report, Alloc::global()).expect("encodes");
+        let bytes = wire::encode(&report, blaze_own::testing::heap().alloc()).expect("encodes");
         let bytes = bytes.as_slice();
         let Ok(Message::Ended(back)) = wire::open(bytes) else { panic!("does not open: {:?}", wire::open(bytes)) };
         assert_eq!((back.row, back.outcome, back.keep), (6, outcome, keep));
@@ -483,10 +483,10 @@ fn stacks_round_trip_without_allocating() {
 fn a_report_refuses_lists_out_of_order_and_lengths_over_their_caps() {
     let unsorted = [FnName(key(2)), FnName(key(1))];
     let report = Report { row: 0, outcome: Outcome::Returned, keep: Ok(()), entered: &unsorted, reads: &[] };
-    assert!(matches!(wire::encode(&report, Alloc::global()), Err(WireError::Order { .. })));
+    assert!(matches!(wire::encode(&report, blaze_own::testing::heap().alloc()), Err(WireError::Order { .. })));
     let long = "x".repeat(TEXT_CAP + 1);
     let report = Report { row: 0, outcome: Outcome::Panicked { message: &long, at: None }, keep: Ok(()), entered: &[], reads: &[] };
-    assert!(matches!(wire::encode(&report, Alloc::global()), Err(WireError::TooLong { .. })));
+    assert!(matches!(wire::encode(&report, blaze_own::testing::heap().alloc()), Err(WireError::TooLong { .. })));
     // A header that claims a body past the cap is refused before its body is waited for.
     let mut bytes = report_of(0, false);
     bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -499,7 +499,7 @@ fn a_report_refuses_lists_out_of_order_and_lengths_over_their_caps() {
 fn a_child_takes_its_steps_in_order_and_reports_once() {
     let env = [("HOME", "/nonexistent"), ("PATH", "/usr/bin")];
     let spec = Spec { row: 4, temp: "/tmp/blaze-test/t4", env: &env, control: None };
-    let mut child = Child::new(spec, Alloc::global()).expect("a good spec");
+    let mut child = Child::new(spec, blaze_own::testing::heap().alloc()).expect("a good spec");
     let mut names = Vec::new();
     while let Some(step) = child.next() {
         names.push(step.index());
@@ -518,35 +518,35 @@ fn a_child_takes_its_steps_in_order_and_reports_once() {
     assert_eq!(child.saw(Op::Spawn { program: "/bin/sh" }), Allowed::Go);
     assert_eq!(child.keep(), Err(NotKept::Clock));
     let mut entered = [FnName(key(5)), FnName(key(1)), FnName(key(5))];
-    let bytes = child.report(Ending::Returned, &mut entered, Alloc::global()).expect("reports");
+    let bytes = child.report(Ending::Returned, &mut entered, blaze_own::testing::heap().alloc()).expect("reports");
     let Ok(Message::Ended(back)) = wire::open(bytes.as_slice()) else { panic!("the child's report does not open") };
     assert_eq!(back.entered().collect::<Vec<_>>(), vec![FnName(key(1)), FnName(key(5))]);
     assert_eq!(back.reads().collect::<Vec<_>>(), vec![read_name(&Asked::File("Cargo.toml"))]);
     assert_eq!(back.keep, Err(NotKept::Clock));
-    assert!(child.report(Ending::Returned, &mut [], Alloc::global()).is_err());
+    assert!(child.report(Ending::Returned, &mut [], blaze_own::testing::heap().alloc()).is_err());
 }
 
 #[test]
 fn a_refusal_decides_the_outcome_and_a_bad_spec_is_refused_before_the_fork() {
     let spec = Spec { row: 1, temp: "/tmp/t1", env: &[], control: Some("/tmp/launcher.sock") };
-    let mut child = Child::new(spec, Alloc::global()).expect("a good spec");
+    let mut child = Child::new(spec, blaze_own::testing::heap().alloc()).expect("a good spec");
     let mut steps = Vec::new();
     while let Some(step) = child.next() {
         steps.push(step.index());
     }
     assert_eq!(steps, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(child.saw(Op::Open { at: Where::Outside("/etc/hosts"), access: Access::Write }), Allowed::Stop);
-    let bytes = child.report(Ending::Panicked { message: "io error", at: None }, &mut [], Alloc::global()).expect("reports");
+    let bytes = child.report(Ending::Panicked { message: "io error", at: None }, &mut [], blaze_own::testing::heap().alloc()).expect("reports");
     let Ok(Message::Ended(back)) = wire::open(bytes.as_slice()) else { panic!("does not open") };
     assert_eq!(back.outcome, Outcome::Refused { refusal: Refusal::Write, what: "/etc/hosts" });
 
     let unsorted = [("PATH", "/usr/bin"), ("HOME", "/h")];
-    let bad = |spec| Child::new(spec, Alloc::global()).err();
+    let bad = |spec| Child::new(spec, blaze_own::testing::heap().alloc()).err();
     assert_eq!(bad(Spec { row: 0, temp: "/tmp/t", env: &unsorted, control: None }), Some(ChildError::EnvOrder { at: 1 }));
     assert_eq!(bad(Spec { row: 0, temp: "/tmp/t", env: &[("TMPDIR", "/x")], control: None }), Some(ChildError::EnvTemp));
     assert_eq!(bad(Spec { row: 0, temp: "tmp/t", env: &[], control: None }), Some(ChildError::NotCanonical { path: "tmp/t" }));
     assert_eq!(bad(Spec { row: 0, temp: "/tmp/../t", env: &[], control: None }), Some(ChildError::NotCanonical { path: "/tmp/../t" }));
-    assert!(matches!(seatbelt("/tmp/a\"b", None, Alloc::global()), Err(ChildError::Unsayable { .. })));
+    assert!(matches!(seatbelt("/tmp/a\"b", None, blaze_own::testing::heap().alloc()), Err(ChildError::Unsayable { .. })));
 }
 
 // The classifier.

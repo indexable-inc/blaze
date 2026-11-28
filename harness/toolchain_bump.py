@@ -31,8 +31,7 @@ A bump, in order (each step names itself when it fails, and stops there):
     The gate refuses a registry written from another commit than library/UPSTREAM's;
  5. moves the pins written down elsewhere: the old toolchain name, rustc version line and
     commit in crates/rustc_lexer/Cargo.toml, the toolchain's names and `rustc -V` in README.md, docs/toolchain.md,
-    Cargo.toml's rust-version, and the flake's rust-overlay input (`nix flake
-    update rust-overlay`, when nix is on PATH);
+    Cargo.toml's rust-version;
  6. installs the nightly with rustup.
 
 What it leaves to you, which it prints at the end: answers.py --write on each of x86-64 Linux,
@@ -335,10 +334,6 @@ async def bump(date):
     await lints(new[2])
     move_mentions(old, new)
     async with asyncio.TaskGroup() as group:
-        if shutil.which("nix"):
-            group.create_task(run("flake", "nix", "flake", "update", "rust-overlay", bound=600))
-        else:
-            print("note: nix is not on PATH: run `nix flake update rust-overlay` where it is")
         if shutil.which("rustup"):
             # For cargo's link line in the harnesses and an editor's rust-analyzer; blaze reads
             # no rust-src.

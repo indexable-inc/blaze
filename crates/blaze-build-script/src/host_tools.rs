@@ -273,8 +273,6 @@ pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, alloc: Alloc<'a>) 
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Alloc;
-
     use super::{HostToolError, MARK, RUN_KIND, RUN_KIND_HOST_TOOL, granted, host_tools, marked, run_kind, runs_out_dir};
     use blaze_pins::CLANG_JSON as PIN;
 
@@ -284,7 +282,7 @@ mod tests {
     /// for sha3-asm".
     #[test]
     fn the_pin_table_grants_perl_to_sha3_asm_only() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mac = host_tools(PIN, "aarch64-apple-darwin", alloc).expect("the macOS row");
         assert_eq!(mac.iter().map(|t| t.name).collect::<std::vec::Vec<_>>(), ["hostname", "make", "nm", "perl", "sh", "uname"]);
         let perl = *mac.iter().find(|t| t.name == "perl").expect("perl's row");
@@ -316,7 +314,7 @@ mod tests {
     #[test]
     fn unsorted_names_are_refused() {
         let text = r#"{"host_tools": {"t": {"names": "perl make", "make": {"path": "/usr/bin/make", "reads": "", "runs": "", "needed_by": "x", "runs_out_dir": "no"}, "perl": {"path": "/usr/bin/perl", "reads": "", "runs": "", "needed_by": "y", "runs_out_dir": "no"}}}}"#;
-        assert_eq!(host_tools(text, "t", Alloc::global()).err(), Some(HostToolError::Unsorted { target: "t" }));
+        assert_eq!(host_tools(text, "t", blaze_own::testing::heap().alloc()).err(), Some(HostToolError::Unsorted { target: "t" }));
     }
 
     /// D112: a row without `runs_out_dir`, or with a value other than yes or no, is refused by

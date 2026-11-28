@@ -79,6 +79,10 @@ mod ties;
 mod fields;
 pub(crate) use fields::{NO_ROW, declared_lifetimes, freeze_field_regions};
 
+/// The linearity check (linear.md, errors-must-be-handled.md phase 2) of each body.
+#[path = "borrow_linear.rs"]
+mod linear;
+
 /// The region projection of an ADT's head. A body holds a share of these immutable
 /// columns, so reading a field never copies the other fields' regions into its frame.
 pub type AdtFieldRegions = Arc<FieldRegions, Alloc<'static>>;
@@ -162,6 +166,12 @@ pub enum BorrowRefused {
     /// which trait, the ADT's library item when its key begins one, and why the selection gave
     /// no answer (the refused candidate impl, by key and crate, for a gap).
     FactUnknown { adt: tc::ItemKey, item: Option<blaze_id::ItemKey>, fact: &'static str, why: ImplsUnknown },
+    /// A fact the gathering reads could not be read (a head the store could not make, a node of
+    /// the type table, a head's region facts, a nested ADT's `Copy` or `Drop` answer, a walk
+    /// past its bound): the first such, by what and where ([`FactUnread`]). Never checked under
+    /// the default the reading left behind (rule 3: before, each was taken as "not Copy", "no
+    /// clause", "needs drop" or "no head", accepting or refusing the body on a guess).
+    FactUnread(FactUnread),
     /// The body's types over the store's table could not be viewed.
     TypeTable(tc::CheckError),
     /// The lowering refused a form, by name, at an item-relative range.
@@ -187,6 +197,13 @@ pub enum BorrowRefused {
     /// such ADT of the body by checker key, why its row was not made, and how many others of
     /// the body were not made either (borrows_unmade.rs).
     AdtNotMade { adt: tc::ItemKey, why: AdtUnmade, others: u32, start: u32, end: u32 },
+    /// The linearity check (blaze-flow-lower linear.rs) asked about ADT `adt` where it met it
+    /// (`at`: an expression's, pattern's or statement's range, or a local's place rows), and
+    /// the summaries borrow_linear.rs gathered for the body hold no answer for it: a bug of
+    /// the asking or the gathering (each gathered ADT is made or the body is refused before
+    /// the check runs), named by the ADT's path (`path`, rule 19: the key alone names nothing
+    /// to a reader and is elided from notes) and where. Never taken as unmarked.
+    LinearUngathered { adt: tc::ItemKey, path: Words, at: blaze_flow_lower::linear::MetAt },
     /// The lowering refused a call of `callee` (or the body of `callee` itself), with an
     /// argument or the result carrying a lifetime, at the item-relative `start..end`, because
     /// its head regions were not read from its head record (`Form::RegionsUnread`, D148): the
@@ -236,6 +253,7 @@ impl BorrowRefused {
             BorrowRefused::Untyped(Untyped::TypeErrors) => "the body has type errors",
             BorrowRefused::Untyped(Untyped::TypesNotChecked) => "the body's types were not checked",
             BorrowRefused::FactUnknown { .. } => "a trait fact of an ADT is not known",
+            BorrowRefused::FactUnread(_) => "a fact the borrow check reads could not be read",
             BorrowRefused::TypeTable(_) => "the body's type table could not be read",
             BorrowRefused::Lower(_) => "the flow lowering refused a form",
             BorrowRefused::Stricter(_) => "a borrow finding under a relation stricter than Rust's, which may be the relation's own",
@@ -244,6 +262,7 @@ impl BorrowRefused {
                 "a closure or async block needs a lifetime relation its owner must prove that is no requirement on the closure value's regions"
             }
             BorrowRefused::AdtNotMade { .. } => "an ADT the body moves or drops could not be made from the records",
+            BorrowRefused::LinearUngathered { .. } => "the linearity check asked about an ADT its gathered summaries hold no answer for",
             BorrowRefused::RegionsUnread { .. } => "a callee's head regions were not read",
             BorrowRefused::CallUnrelated { .. } => "the call could not be related through the callee's signature",
         }
@@ -255,6 +274,7 @@ impl BorrowRefused {
             BorrowRefused::Lower(r) | BorrowRefused::Stricter(r) => Some((r.range.start, r.range.end)),
             BorrowRefused::NestedOutlives { start, end, .. } => Some((*start, *end)),
             BorrowRefused::AdtNotMade { start, end, .. } => Some((*start, *end)),
+            BorrowRefused::LinearUngathered { at: blaze_flow_lower::linear::MetAt::Range { lo, hi }, .. } => Some((*lo, *hi)),
             BorrowRefused::RegionsUnread { start, end, .. } => Some((*start, *end)),
             BorrowRefused::CallUnrelated { start, end, .. } => Some((*start, *end)),
             _ => None,
@@ -289,6 +309,17 @@ impl core::fmt::Display for BorrowRefused {
                 }
             }
             Self::CallUnrelated { lacks, shape_why, .. } => write!(f, "[{}] ", call_relation_reason(*lacks, *shape_why))?,
+            // The unread fact's class first: what the "refused by cause" line counts by.
+            Self::FactUnread(u) => write!(f, "[{}] ", u.class())?,
+            // The class first, then the ADT by path and where it was met (rule 19).
+            Self::LinearUngathered { path, at, .. } => {
+                use blaze_flow_lower::linear::MetAt;
+                write!(f, "[LinearUngathered] `{}` ", path.as_str())?;
+                match at {
+                    MetAt::Range { lo, hi } => write!(f, "met at {lo}..{hi}; ")?,
+                    MetAt::Row { local } => write!(f, "met laying out the rows of local {local}; ")?,
+                }
+            }
             // The stricter step by form and reason, first: the class the refusals are counted by.
             Self::Stricter(r) => {
                 if let Some((form, why)) = stricter_reason(r.form) {
@@ -310,6 +341,13 @@ impl core::fmt::Display for BorrowRefused {
                     None => "hidden",
                 };
                 write!(f, "[{} -> {}] ", endpoint(*from), endpoint(*into))?;
+            }
+            // A closure's refusal by its condition, first: the class the refusals are counted
+            // by (each condition a different fix).
+            Self::Lower(r) => {
+                if let blaze_flow_lower::Form::Closure { why } = r.form {
+                    write!(f, "[Closure/{why:?}] ")?;
+                }
             }
             _ => {}
         }
@@ -408,6 +446,9 @@ fn stricter_reason(form: blaze_flow_lower::Form) -> Option<(&'static str, &'stat
                 blaze_flow_lower::Unified::AggregateHub => "AggregateHub",
             },
         ),
+        // A closure's inputs laid per call since its expecting trait object was not read
+        // (closure.rs `object_sig_unread`: a `let`'s written type).
+        Form::ClosureObjectSigUnread => ("ClosureObjectSigUnread", "ObjectUnread"),
         // blaze-flow-lower records no other form as `coarse` (lib.rs `Lowered::coarse`): no
         // bracket, the note's rest names the form by its `Debug`.
         _ => return None,
@@ -588,6 +629,10 @@ pub struct BorrowFacts<'a> {
     unknown: AVec<'a, (u128, &'static str)>,
     /// Why each of `unknown` was not known, in its order.
     unknown_why: AVec<'a, ImplsUnknown>,
+    /// The first fact the gathering could not read ([`FactUnread`]): the gathering goes on past
+    /// it, so every read row is still filed (rule 21: the refusal is keyed by what it read),
+    /// and the command refuses the body by it ([`BorrowRefused::FactUnread`]).
+    unread: Option<FactUnread>,
     /// Each ADT of the body's types whose row the store could not make, and why, sorted by
     /// checker key (borrows_unmade.rs; the lowering refuses such an ADT as `UnknownAdt`).
     unmade: AVec<'a, (u128, AdtUnmade)>,
@@ -693,6 +738,7 @@ impl<'a> BorrowFacts<'a> {
             items: AVec::new_in(alloc),
             unknown: AVec::new_in(alloc),
             unknown_why: AVec::new_in(alloc),
+            unread: None,
             unmade: AVec::new_in(alloc),
             reads: AVec::new_in(alloc),
             implied: super::adt_outlives::OutlivesBuf::new_in(alloc),
@@ -732,6 +778,11 @@ impl<'a> BorrowFacts<'a> {
     /// Why each of [`BorrowFacts::unknown`] was not known, in its order.
     pub fn unknown_why(&self) -> &[ImplsUnknown] {
         &self.unknown_why
+    }
+
+    /// The first fact the gathering could not read, if any: the body is then not checked.
+    pub fn unread(&self) -> Option<FactUnread> {
+        self.unread
     }
 
     /// Each ADT whose row was not made, and why, by checker key.
@@ -1117,15 +1168,10 @@ fn field_lead(tys: tc::PTys<'_>, t: tc::PTy) -> FieldLead {
     }
 }
 
-/// Asks the store for one head, evaluating the array lengths it names, at most [`MOST_LENS`];
-/// `false` when it cannot be made (the fact then stays unknown, and the lowering says so by
-/// name where it matters). A caller that files why asks [`ensure_why`].
-fn ensure_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, w: Want) -> bool {
-    ensure_why(r, w).is_ok()
-}
-
-/// [`ensure_one`] with the store's refusal kept, by its class: the last `HeadError` met (an
-/// array length that did not evaluate is the `NeedConst` that asked for it).
+/// Asks the store for one head, evaluating the array lengths it names, at most [`MOST_LENS`],
+/// with the store's refusal kept, by its class: the last `HeadError` met (an array length that
+/// did not evaluate is the `NeedConst` that asked for it). A gathering site asks
+/// [`ensure_fact`], which names what the head was for.
 fn ensure_why<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, w: Want) -> Result<(), HeadClass> {
     let mut lens = 0;
     loop {
@@ -1147,11 +1193,87 @@ fn ensure_why<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, w: Want) -> Re
     }
 }
 
-/// A container's head (an impl's, or a trait's with its members) made: `false` when it cannot
-/// be.
-fn container_head<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, lib: blaze_id::ItemKey, is_trait: bool) -> bool {
-    let wants: &[Want] = if is_trait { &[Want::Head(lib), Want::Members(lib)] } else { &[Want::Impl(lib)] };
-    wants.iter().all(|&w| ensure_one(r, w))
+/// [`ensure_why`] of `want`, the head of checker key `item` a fact is read from, its refusal
+/// the fact's ([`FactUnread::Unmade`], `what` naming the fact). Before, a refusal here was a
+/// `bool` the gathering dropped (`ensure_one`), and the fact was read from no head.
+fn ensure_fact<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, item: tc::ItemKey, want: Want, what: &'static str) -> Result<(), FactUnread> {
+    ensure_why(r, want).map_err(|class| FactUnread::Unmade { item, why: AdtUnmade::Head(class), what })
+}
+
+/// A container's head (an impl's, or a trait's with its members) made, `item` its checker key;
+/// the store's refusal of either want is the fact's.
+fn container_head<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, item: tc::ItemKey, lib: blaze_id::ItemKey, is_trait: bool) -> Result<(), FactUnread> {
+    if is_trait {
+        ensure_fact(r, item, Want::Head(lib), "a trait's head")?;
+        ensure_fact(r, item, Want::Members(lib), "a trait's members")
+    } else {
+        ensure_fact(r, item, Want::Impl(lib), "an impl's head")
+    }
+}
+
+/// Keeps `why` in `slot` when it holds none yet: the first unread fact is the body's refusal
+/// ([`BorrowFacts::unread`]); the reading goes on so every read row is still filed (rule 21).
+fn note_unread(slot: &mut Option<FactUnread>, why: FactUnread) {
+    if slot.is_none() {
+        *slot = Some(why);
+    }
+}
+
+/// `result`'s error kept in `slot` ([`note_unread`]); whether it was `Ok`.
+fn noted<T>(slot: &mut Option<FactUnread>, result: Result<T, FactUnread>) -> Option<T> {
+    match result {
+        Ok(v) => Some(v),
+        Err(why) => {
+            note_unread(slot, why);
+            None
+        }
+    }
+}
+
+/// A fact the gathering ([`gather_facts`]) could not read, by what and where (rule 19). Each
+/// was once a default the reading took and went on with: no head, no clause, "not `Copy`",
+/// "needs drop". The body is refused by the first ([`BorrowRefused::FactUnread`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactUnread {
+    /// The head of checker key `item` that `what` is read from was not made: the store's
+    /// refusal by class (`AdtUnmade::Head`), a key that begins no library item
+    /// (`NoLibraryKey`), or a want answered with no row (`NoRow`, a bug of the store, named).
+    Unmade { item: tc::ItemKey, why: AdtUnmade, what: &'static str },
+    /// A node or list of a type table did not read while reading `what` of `item` (`None`: a
+    /// walk over the body's own or an evaluator's interned types, named by `what` alone): the
+    /// tables are the checked ones, so this is their invariant broken (`Malformed`), named.
+    Table { item: Option<tc::ItemKey>, what: &'static str, error: tc::CheckError },
+    /// The store's rows disagree with themselves while reading `what` of `item` (a type
+    /// parameter past the declared count, an argument list shorter than a parameter it is
+    /// indexed by): an invariant of the made heads broken, named.
+    Malformed { item: tc::ItemKey, what: &'static str },
+    /// A head's region facts (head_record.rs `RegionReader`) were not read for `what`.
+    Regions { what: &'static str, unread: tc::region_facts::RegionsUnread },
+    /// The selection gave no answer whether `adt`, an ADT another ADT's summary reaches, has
+    /// the trait `fact` names (`Copy`, `Drop`), and why.
+    Impls { adt: tc::ItemKey, fact: &'static str, why: ImplsUnknown },
+    /// A walk of `what` from `item` went past its stated bound of `most` steps (rule 18).
+    Bound { item: tc::ItemKey, what: &'static str, most: u32 },
+    /// The `impl Trait` return rows of `trait_` (rpitit.rs `trait_rows`) were refused at
+    /// `item` (`Need::Refused`; its words stay with rpitit.rs until it gives a typed why).
+    Rpitit { trait_: tc::ItemKey, item: tc::ItemKey },
+}
+
+impl FactUnread {
+    /// The class, for the note's bracket and a census.
+    pub fn class(&self) -> &'static str {
+        match self {
+            FactUnread::Unmade { why: AdtUnmade::Head(_), .. } => "Unmade/Head",
+            FactUnread::Unmade { why: AdtUnmade::NoLibraryKey, .. } => "Unmade/NoLibraryKey",
+            FactUnread::Unmade { why: AdtUnmade::NoRow, .. } => "Unmade/NoRow",
+            FactUnread::Table { .. } => "Table",
+            FactUnread::Malformed { .. } => "Malformed",
+            FactUnread::Regions { .. } => "Regions",
+            FactUnread::Impls { .. } => "Impls",
+            FactUnread::Bound { .. } => "Bound",
+            FactUnread::Rpitit { .. } => "Rpitit",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1207,15 +1329,17 @@ fn copy_impl_state<'n, 'a, S: NamesSource<'n>>(
     }
     let mut saw_neg = false;
     for &imp in list.iter() {
-        if !r.store.impls.contains_key(&imp)
-            && let Some(lib) = r.keys.library_in(r.names, imp)
-        {
-            let _ = ensure_one(r, Want::Impl(lib));
+        // The impl's polarity is its head's: one not made is not known, never taken as
+        // positive (that took the ADT as `Copy` on no answer and accepted a use after a move).
+        if !r.store.impls.contains_key(&imp) {
+            let lib = r.keys.library_in(r.names, imp).ok_or(ImplsUnknown::ImplUnmade { imp, why: AdtUnmade::NoLibraryKey })?;
+            ensure_why(r, Want::Impl(lib)).map_err(|class| ImplsUnknown::ImplUnmade { imp, why: AdtUnmade::Head(class) })?;
         }
         match r.store.impls.get(&imp).map(|h| h.polarity) {
-            Some(tc::ImplPolarity::Positive) | None => return Ok(CopyImpl::Positive),
+            Some(tc::ImplPolarity::Positive) => return Ok(CopyImpl::Positive),
             Some(tc::ImplPolarity::Negative) => saw_neg = true,
             Some(tc::ImplPolarity::Reservation) => {}
+            None => return Err(ImplsUnknown::ImplUnmade { imp, why: AdtUnmade::NoRow }),
         }
     }
     Ok(if saw_neg { CopyImpl::Negative } else { CopyImpl::None })
@@ -1223,20 +1347,53 @@ fn copy_impl_state<'n, 'a, S: NamesSource<'n>>(
 
 /// Whether an `AUTO_COPY_PUB` struct `root` is `Copy` (for instantiations where its required
 /// generic parameters are `Copy`), pushing its required-parameter mask onto `need` when
-/// `generics > 0`. Iterative worklist (no recursion), bounded to 256 steps.
+/// `generics > 0`. Iterative worklist (no recursion), bounded to [`MOST_AUTO_COPY_STEPS`].
+/// `Ok((false, None))` only for a field type that is not `Copy`; a fact the walk could not read
+/// (a head not made, a node of the table, the selection's answer, the bound) is the error,
+/// never "not `Copy`" (that refused a valid copy as a move).
 fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     langs: BorrowLangs,
     root: tc::ItemKey,
     need: &mut AVec<'a, bool>,
     alloc: Alloc<'a>,
-) -> Option<(bool, Option<(u32, u32)>)> {
-    let generics = r.store.adts.get(&root)?.generics;
-    let g_usize = usize::try_from(generics).ok()?;
+) -> Result<(bool, Option<(u32, u32)>), FactUnread> {
+    let generics = r.store.adts.get(&root).ok_or(FactUnread::Unmade { item: root, why: AdtUnmade::NoRow, what: "an auto-`Copy` struct's row" })?.generics;
     let start = need.len();
-    for _ in 0..g_usize {
-        need.push(false);
+    need.resize(start + generics as usize, false);
+    let walked = auto_copy_walk(r, langs, root, start, need, alloc);
+    match walked {
+        Ok(true) if generics > 0 => {
+            let start = u32::try_from(start).map_err(|_| FactUnread::Bound { item: root, what: "a body's copy-argument masks", most: u32::MAX })?;
+            Ok((true, Some((start, generics))))
+        }
+        Ok(copy) => {
+            need.truncate(start);
+            Ok((copy, None))
+        }
+        Err(why) => {
+            need.truncate(start);
+            Err(why)
+        }
     }
+}
+
+/// The most steps one [`auto_copy_of`] walk takes (rule 18): past it, the walk is refused by
+/// name ([`FactUnread::Bound`]), never answered "not `Copy`".
+const MOST_AUTO_COPY_STEPS: u32 = 256;
+
+/// [`auto_copy_of`]'s walk of `root`'s fields: whether every field is `Copy`, each type
+/// parameter a field needs `Copy` set in `need[start..]`.
+fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    langs: BorrowLangs,
+    root: tc::ItemKey,
+    start: usize,
+    need: &mut AVec<'a, bool>,
+    alloc: Alloc<'a>,
+) -> Result<bool, FactUnread> {
+    const WHAT: &str = "an auto-`Copy` struct's field types";
+    let table = |error| FactUnread::Table { item: Some(root), what: WHAT, error };
     let mut stack: AVec<'a, (tc::PTy, Option<usize>)> = AVec::new_in(alloc);
     let mut envs: AVec<'a, (Option<usize>, tc::List)> = AVec::new_in(alloc);
     let mut nested_need: AVec<'a, bool> = AVec::new_in(alloc);
@@ -1248,14 +1405,10 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
     let mut steps = 0u32;
     while let Some((ty, env)) = stack.pop() {
         steps += 1;
-        if steps > 256 {
-            need.truncate(start);
-            return Some((false, None));
+        if steps > MOST_AUTO_COPY_STEPS {
+            return Err(FactUnread::Bound { item: root, what: WHAT, most: MOST_AUTO_COPY_STEPS });
         }
-        let Ok(node) = r.store.tys.view().node(ty) else {
-            need.truncate(start);
-            return Some((false, None));
-        };
+        let node = r.store.tys.view().node(ty).map_err(table)?;
         match node {
             tc::PNode::Bool
             | tc::PNode::Char
@@ -1273,58 +1426,42 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
                 stack.push((inner, env));
             }
             tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
-                let Ok(items) = r.store.tys.view().list(l) else {
-                    need.truncate(start);
-                    return Some((false, None));
-                };
-                for &item in items {
+                for &item in r.store.tys.view().list(l).map_err(table)? {
                     stack.push((item, env));
                 }
             }
             tc::PNode::Param(p) => match env {
                 None => {
-                    let Ok(pi) = usize::try_from(p) else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    };
-                    if let Some(slot) = need.get_mut(start + pi) {
-                        *slot = true;
-                    } else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    }
+                    let slot = need
+                        .get_mut(start + p as usize)
+                        .ok_or(FactUnread::Malformed { item: root, what: "an auto-`Copy` struct's field names a type parameter past its generics" })?;
+                    *slot = true;
                 }
                 Some(e) => {
-                    let &(parent, args_list) = envs.get(e)?;
-                    let Ok(items) = r.store.tys.view().list(args_list) else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    };
-                    let Ok(pi) = usize::try_from(p) else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    };
-                    let Some(&arg) = items.get(pi) else {
-                        need.truncate(start);
-                        return Some((false, None));
-                    };
+                    let &(parent, args_list) =
+                        envs.get(e).ok_or(FactUnread::Malformed { item: root, what: "an auto-`Copy` walk's environment was not pushed" })?;
+                    let items = r.store.tys.view().list(args_list).map_err(table)?;
+                    let &arg = items
+                        .get(p as usize)
+                        .ok_or(FactUnread::Malformed { item: root, what: "a nested ADT's field names a type parameter past its arguments" })?;
                     stack.push((arg, parent));
                 }
             },
             tc::PNode::Adt(nested_k, nested_args) => {
-                if !r.store.adts.contains_key(&nested_k)
-                    && let Some(lib) = r.keys.library_in(r.names, nested_k)
-                {
-                    let _ = ensure_one(r, Want::Adt(lib));
+                if !r.store.adts.contains_key(&nested_k) {
+                    let lib = r.keys.library_in(r.names, nested_k).ok_or(FactUnread::Unmade {
+                        item: nested_k,
+                        why: AdtUnmade::NoLibraryKey,
+                        what: "an ADT an auto-`Copy` struct's field names",
+                    })?;
+                    ensure_fact(r, nested_k, Want::Adt(lib), "an ADT an auto-`Copy` struct's field names")?;
                 }
-                match copy_impl_state(r, langs.copy, nested_k, alloc) {
-                    Ok(CopyImpl::Positive) => {
+                let copy = copy_impl_state(r, langs.copy, nested_k, alloc).map_err(|why| FactUnread::Impls { adt: nested_k, fact: "Copy", why })?;
+                match copy {
+                    CopyImpl::Positive => {
                         nested_need.clear();
-                        let mask = fields::copy_args_of(r, langs, nested_k, Some(true), &mut nested_need, alloc);
-                        let Ok(args) = r.store.tys.view().list(nested_args) else {
-                            need.truncate(start);
-                            return Some((false, None));
-                        };
+                        let mask = fields::copy_args_of(r, langs, nested_k, Some(true), &mut nested_need, alloc)?;
+                        let args = r.store.tys.view().list(nested_args).map_err(table)?;
                         match mask {
                             Some((ms, ml))
                                 if usize::try_from(ml).ok() == Some(args.len())
@@ -1344,41 +1481,40 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
                             }
                         }
                     }
-                    Ok(CopyImpl::None)
-                        if r.store.is_auto_copy_pub(r.names, r.keys, nested_k)
-                            && matches!(has_impl(r, langs.drop, nested_k), Ok(false) | Err(ImplsUnknown::NoLangItem))
-                            && !matches!(copy_impl_state(r, langs.clone, nested_k, alloc), Ok(CopyImpl::Negative)) =>
-                    {
+                    CopyImpl::None if r.store.is_auto_copy_pub(r.names, r.keys, nested_k) => {
+                        // No `Drop` impl (none without the lang item) and no negative `Clone`
+                        // impl: each asked in turn, an unanswered one the walk's error.
+                        let has_drop = match has_impl(r, langs.drop, nested_k) {
+                            Ok(has) => has,
+                            Err(ImplsUnknown::NoLangItem) => false,
+                            Err(why) => return Err(FactUnread::Impls { adt: nested_k, fact: "Drop", why }),
+                        };
+                        if has_drop {
+                            return Ok(false);
+                        }
+                        match copy_impl_state(r, langs.clone, nested_k, alloc) {
+                            Ok(CopyImpl::Negative) => return Ok(false),
+                            Ok(CopyImpl::None | CopyImpl::Positive) | Err(ImplsUnknown::NoLangItem) => {}
+                            Err(why) => return Err(FactUnread::Impls { adt: nested_k, fact: "Clone", why }),
+                        }
                         let env_id = envs.len();
                         envs.push((env, nested_args));
-                        if let Some(nrow) = r.store.adts.get(&nested_k) {
-                            for f in nrow.fields.iter() {
-                                stack.push((f.ty, Some(env_id)));
-                            }
-                        } else {
-                            need.truncate(start);
-                            return Some((false, None));
+                        let nrow = r.store.adts.get(&nested_k).ok_or(FactUnread::Unmade {
+                            item: nested_k,
+                            why: AdtUnmade::NoRow,
+                            what: "an ADT an auto-`Copy` struct's field names",
+                        })?;
+                        for f in nrow.fields.iter() {
+                            stack.push((f.ty, Some(env_id)));
                         }
                     }
-                    _ => {
-                        need.truncate(start);
-                        return Some((false, None));
-                    }
+                    CopyImpl::None | CopyImpl::Negative => return Ok(false),
                 }
             }
-            _ => {
-                need.truncate(start);
-                return Some((false, None));
-            }
+            _ => return Ok(false),
         }
     }
-    if g_usize == 0 {
-        need.truncate(start);
-        return Some((true, None));
-    }
-    let start_u32 = u32::try_from(start).ok()?;
-    let len_u32 = u32::try_from(g_usize).ok()?;
-    Some((true, Some((start_u32, len_u32))))
+    Ok(true)
 }
 
 /// Whether `trait_` has an impl for the ADT `adt`: refused when the question could not be
@@ -1483,6 +1619,9 @@ pub enum ImplsUnknown {
     /// it: the least such candidate by key, the crate it is written in when known, and the
     /// candidate's key, header and why it was refused, in words.
     RefusedCandidate { candidate: blaze_id::ItemKey, krate: Option<usize>, why: Words },
+    /// An impl the selection answered with (checker key `imp`) has no head here, so its
+    /// polarity is not known: why its head was not made.
+    ImplUnmade { imp: tc::ItemKey, why: AdtUnmade },
 }
 
 /// The facts of the body of `owner` checked as `c`, gathered before it is lowered: per ADT its
@@ -1575,10 +1714,17 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         let mut param_traits: AVec<'a, (u32, tc::ItemKey, usize, usize)> = AVec::new_in(alloc);
         {
             let owner_regions = r.store.regions.reader(r.store.work_alloc());
-            let owner_views = owner_regions.clauses(owner).ok();
+            // Kept as read: an error is the body's refusal where a clause's lifetimes are needed
+            // (before, `.ok()` and the clause taken with no lifetimes).
+            let owner_views = owner_regions.clauses(owner);
+            // An owner whose outlives hold a type clause (`T: 'a`) reads its clause columns, so
+            // the read is filed (rule 21); an unread outlives list is noted and the read filed.
             let mut read_owner_clauses = match owner_regions.outlives(owner) {
                 Ok(os) => os.iter().any(|o| matches!(o, tc::region_facts::Outlives::Type { .. })),
-                Err(_) => true,
+                Err(unread) => {
+                    note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's outlives, for whether its clause columns are read", unread });
+                    true
+                }
             };
             if let Some(head) = r.store.fns.get(&owner)
                 && let super::types::SelfTy::Trait(lib) = head.self_
@@ -1604,7 +1750,14 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                             g.param_copy.push(i);
                         } else {
                             let lt_start = lt_pool.len();
-                            if let Some(views) = owner_views
+                            let views = match owner_views {
+                                Ok(views) => Some(views),
+                                Err(unread) => {
+                                    note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's clause columns, for a parameter's trait lifetimes", unread });
+                                    None
+                                }
+                            };
+                            if let Some(views) = views
                                 && let Ok(nth_u32) = u32::try_from(nth)
                                 && let Some(cv) = views.iter().find(|v| v.nth == nth_u32)
                             {
@@ -1654,10 +1807,14 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                         continue;
                     }
                     visited.push((t, t_lo, t_len));
-                    if !r.store.trait_defs.contains_key(&t)
-                        && let Some(lib) = r.keys.library_in(r.names, t)
-                    {
-                        ensure_one(r, Want::Members(lib));
+                    if !r.store.trait_defs.contains_key(&t) {
+                        const WHAT: &str = "a parameter's trait, for its `Copy` and outlives supertraits";
+                        match r.keys.library_in(r.names, t) {
+                            Some(lib) => {
+                                noted(&mut g.unread, ensure_fact(r, t, Want::Members(lib), WHAT));
+                            }
+                            None => note_unread(&mut g.unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                        }
                     }
                     if let Some(def) = r.store.trait_defs.get(&t) {
                         let tys = r.store.tys.view();
@@ -1694,7 +1851,13 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                                 clauses_recorded.push(t);
                                 g.reads.push(clauses_read(t.0, &t_regions, r.store.tys.view(), alloc));
                             }
-                            t_regions.clauses(t).ok()
+                            match t_regions.clauses(t) {
+                                Ok(views) => Some(views),
+                                Err(unread) => {
+                                    note_unread(&mut g.unread, FactUnread::Regions { what: "a supertrait's clause columns, for its lifetimes", unread });
+                                    None
+                                }
+                            }
                         } else {
                             None
                         };
@@ -1779,42 +1942,46 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
     opaques.dedup();
     for &k in items.iter() {
         let key = tc::ItemKey(k);
+        // A callee's, value's or container's head not made is the body's refusal (before, each
+        // `ensure_one` answer was dropped and the callee filed `NotMade` with no why).
+        const CALLEE: &str = "a callee or value item the body names";
         if !r.store.fns.contains_key(&key) && !r.store.ctors.contains_key(&key) {
             match r.keys.origin(key).cloned() {
                 Some(Origin::Item(lib)) => {
                     match r.names.detail_of(lib) {
                         Some(blaze_surface::ItemDetail::Variant { .. }) => {
                             if let Some((parent, _)) = r.names.variant_of(lib) {
-                                ensure_one(r, Want::Adt(parent));
+                                noted(&mut g.unread, ensure_fact(r, checker_of(parent), Want::Adt(parent), "a variant's enum, a constructor the body names"));
                             }
                         }
                         Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union) => {
-                            ensure_one(r, Want::Adt(lib));
+                            noted(&mut g.unread, ensure_fact(r, key, Want::Adt(lib), "an ADT, a constructor the body names"));
                         }
                         _ => {
-                            ensure_one(r, Want::Fn(lib));
+                            noted(&mut g.unread, ensure_fact(r, key, Want::Fn(lib), CALLEE));
                         }
                     }
                 }
                 Some(Origin::Member { container, kind, .. }) => {
-                    if let Some(lib) = r.keys.library_in(r.names, container) {
-                        match r.names.detail_of(lib) {
+                    match r.keys.library_in(r.names, container) {
+                        Some(lib) => match r.names.detail_of(lib) {
                             Some(blaze_surface::ItemDetail::Impl) => {
-                                container_head(r, lib, false);
+                                noted(&mut g.unread, container_head(r, container, lib, false));
                             }
                             Some(blaze_surface::ItemDetail::Trait) => {
-                                container_head(r, lib, true);
+                                noted(&mut g.unread, container_head(r, container, lib, true));
                             }
                             Some(blaze_surface::ItemDetail::Struct | blaze_surface::ItemDetail::Enum | blaze_surface::ItemDetail::Union)
                                 if kind == super::keys::MemberKind::Ctor =>
                             {
-                                ensure_one(r, Want::Adt(lib));
+                                noted(&mut g.unread, ensure_fact(r, container, Want::Adt(lib), "an ADT, a constructor the body names"));
                             }
                             _ => {}
-                        }
+                        },
+                        None => note_unread(&mut g.unread, FactUnread::Unmade { item: container, why: AdtUnmade::NoLibraryKey, what: "a member's container" }),
                     }
                     if let Some(w) = member_fn_want(r.names, &*r.keys, key) {
-                        ensure_one(r, w);
+                        noted(&mut g.unread, ensure_fact(r, key, w, CALLEE));
                     }
                 }
                 None => {}
@@ -1866,10 +2033,14 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 if seen.len() >= 32 {
                     break;
                 }
-                if !r.store.trait_defs.contains_key(&cur)
-                    && let Some(lib) = r.keys.library_in(r.names, cur)
-                {
-                    ensure_one(r, Want::Members(lib));
+                if !r.store.trait_defs.contains_key(&cur) {
+                    const WHAT: &str = "the enclosing impl's trait or a supertrait of it";
+                    match r.keys.library_in(r.names, cur) {
+                        Some(lib) => {
+                            noted(&mut g.unread, ensure_fact(r, cur, Want::Members(lib), WHAT));
+                        }
+                        None => note_unread(&mut g.unread, FactUnread::Unmade { item: cur, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                    }
                 }
                 let mut sups: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
                 if let Some(def) = r.store.trait_defs.get(&cur) {
@@ -1890,7 +2061,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     if let Some(impls) = answer_impls(r, sup, tc_shape)
                         && let &[imp] = &impls[..]
                         && let Some(lib) = r.keys.library_in(r.names, imp)
-                        && container_head(r, lib, false)
+                        && noted(&mut g.unread, container_head(r, imp, lib, false)).is_some()
                         && let Some(sup_ih) = r.store.impls.get(&imp)
                     {
                         g.owner_trait_impls.push(blaze_flow_lower::OwnerTraitImpl {
@@ -1931,7 +2102,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         if let Some(lib) = r.keys.library_in(r.names, tc::ItemKey(k))
             && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
         {
-            container_head(r, lib, false);
+            noted(&mut g.unread, container_head(r, tc::ItemKey(k), lib, false));
         }
     }
     for &k in items.iter() {
@@ -2055,7 +2226,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             if let Some(lib) = r.keys.library_in(r.names, tk)
                 && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait))
             {
-                container_head(r, lib, true);
+                noted(&mut g.unread, container_head(r, tk, lib, true));
                 r.store.ensure_assoc_regions(r.names, r.keys, lib);
             }
             let stys = r.store.tys.view();
@@ -2095,7 +2266,11 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         let mut self_outlives: AVec<'a, tc::regions::Region> = AVec::new_in(alloc);
         let mut recorded: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
         let mut assoc_copy_cache: AVec<'a, (u128, bool)> = AVec::new_in(alloc);
-        let mut reaches_copy = |r: &mut Records<'_, 'n, S>, start: tc::ItemKey, reads: &mut AVec<'a, Read>| -> bool {
+        let mut reaches_copy = |r: &mut Records<'_, 'n, S>,
+                                start: tc::ItemKey,
+                                reads: &mut AVec<'a, Read>,
+                                unread: &mut Option<FactUnread>|
+         -> bool {
             visited.clear();
             stack.clear();
             stack.push(start);
@@ -2107,10 +2282,16 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     continue;
                 }
                 visited.push(t);
-                if !r.store.trait_defs.contains_key(&t)
-                    && let Some(lib) = r.keys.library_in(r.names, t)
-                {
-                    ensure_one(r, Want::Members(lib));
+                // The trait's members not made is the body's refusal (before, a dropped `bool`
+                // and the trait read as reaching no `Copy`).
+                if !r.store.trait_defs.contains_key(&t) {
+                    const WHAT: &str = "a trait bounding an alias, for whether it reaches `Copy`";
+                    match r.keys.library_in(r.names, t) {
+                        Some(lib) => {
+                            noted(unread, ensure_fact(r, t, Want::Members(lib), WHAT));
+                        }
+                        None => note_unread(unread, FactUnread::Unmade { item: t, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                    }
                 }
                 if let Some(def) = r.store.trait_defs.get(&t) {
                     let tys = r.store.tys.view();
@@ -2157,7 +2338,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                             }
                             let mut found = false;
                             for &sup in sups.iter() {
-                                if reaches_copy(r, sup, &mut g.reads) {
+                                if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
                                     found = true;
                                     break;
                                 }
@@ -2188,7 +2369,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                         }
                         let mut found = false;
                         for &sup in sups.iter() {
-                            if reaches_copy(r, sup, &mut g.reads) {
+                            if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
                                 found = true;
                                 break;
                             }
@@ -2217,7 +2398,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                     }
                 }
                 for &sup in owner_sups.iter() {
-                    if reaches_copy(r, sup, &mut g.reads) {
+                    if reaches_copy(r, sup, &mut g.reads, &mut g.unread) {
                         is_copy = true;
                         break;
                     }
@@ -2242,7 +2423,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         }
         for &tk_u128 in traits.iter() {
             let tk = tc::ItemKey(tk_u128);
-            ensure_rpitit_trait_rows(r, tk);
+            ensure_rpitit_trait_rows(r, tk, &mut g.unread);
             let Some(tr_rows) = r.store.rpitit_traits.get(&tk) else { continue };
             let Some(trait_types) = r.keys.library_in(r.names, tk).and_then(|lib| r.store.maps.traits.get(&lib)).map(|th| th.generics) else {
                 continue;
@@ -2278,7 +2459,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             last_imp = Some(imp_u128);
             let imp_k = tc::ItemKey(imp_u128);
             let Some(tr) = r.store.impls.get(&imp_k).and_then(|ih| ih.trait_) else { continue };
-            ensure_rpitit_trait_rows(r, tr);
+            ensure_rpitit_trait_rows(r, tr, &mut g.unread);
             let Some(ih) = r.store.impls.get(&imp_k) else { continue };
             let Some(tr_rows) = r.store.rpitit_traits.get(&tr) else { continue };
             for s in tr_rows.rows.iter() {
@@ -2294,7 +2475,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             if !r.store.fns.contains_key(&impl_fn)
                 && let Some(w) = member_fn_want(r.names, &*r.keys, impl_fn)
             {
-                ensure_one(r, w);
+                noted(&mut g.unread, ensure_fact(r, impl_fn, w, "an impl's fn defining a trait's `impl Trait` return"));
             }
             items.push(impl_fn.0);
             if let Some(f) = r.store.fns.get(&impl_fn) {
@@ -2339,7 +2520,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         for &ok_u128 in opaques.iter() {
             let ok = tc::ItemKey(ok_u128);
             if r.store.rpitit_defaults.contains_key(&ok) && r.store.regions.made(ok).is_none() {
-                ensure_twin_opaque_regions(r, ok);
+                ensure_twin_opaque_regions(r, ok, &mut g.unread);
             }
         }
     }
@@ -2540,24 +2721,39 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 let copy = Some(true);
                 let copy_need = match plant {
                     FactsPlant::NoCopyArgs => None,
-                    _ => fields::copy_args_of(r, langs, key, copy, &mut g.copy_need, alloc),
+                    _ => noted(&mut g.unread, fields::copy_args_of(r, langs, key, copy, &mut g.copy_need, alloc)).flatten(),
                 };
                 (copy, copy_need)
             }
-            Ok(CopyImpl::None)
-                if no_drop
-                    && r.store.is_auto_copy_pub(r.names, r.keys, key)
-                    && !matches!(copy_impl_state(r, langs.clone, key, alloc), Ok(CopyImpl::Negative)) =>
-            {
-                match auto_copy_of(r, langs, key, &mut g.copy_need, alloc) {
-                    Some((true, mask)) => {
-                        let copy_need = match plant {
-                            FactsPlant::NoCopyArgs => None,
-                            _ => mask,
-                        };
-                        (Some(true), copy_need)
+            Ok(CopyImpl::None) if no_drop && r.store.is_auto_copy_pub(r.names, r.keys, key) => {
+                // An auto-`Copy` ADT's `Clone` answer decides it (a negative `Clone` impl: not
+                // `Copy`); an answer not given is the body's refusal, not "has no `Clone`"
+                // (before, `!matches!(.., Ok(Negative))` took every error as a pass).
+                let clone_negative = match copy_impl_state(r, langs.clone, key, alloc) {
+                    Ok(state) => state == CopyImpl::Negative,
+                    Err(ImplsUnknown::NoLangItem) => false,
+                    Err(why) => {
+                        note_unread(&mut g.unread, FactUnread::Impls { adt: key, fact: "Clone", why });
+                        true
                     }
-                    _ => (Some(false), None),
+                };
+                if clone_negative {
+                    (Some(false), None)
+                } else {
+                    match auto_copy_of(r, langs, key, &mut g.copy_need, alloc) {
+                        Ok((true, mask)) => {
+                            let copy_need = match plant {
+                                FactsPlant::NoCopyArgs => None,
+                                _ => mask,
+                            };
+                            (Some(true), copy_need)
+                        }
+                        Ok((false, _)) => (Some(false), None),
+                        Err(why) => {
+                            note_unread(&mut g.unread, why);
+                            (None, None)
+                        }
+                    }
                 }
             }
             Ok(CopyImpl::None | CopyImpl::Negative) => (Some(false), None),
@@ -2593,6 +2789,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             &mut g.drop_strict_need,
             &mut g.drop_lt_need,
             &mut g.reads,
+            &mut g.unread,
             alloc,
         );
         let needs_drop = drop_summary.needs_drop;
@@ -2710,6 +2907,9 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
     }
     if let Some(guard) = alias_guard {
         guard.push_reads(&mut g.reads);
+        if let Some(why) = guard.unread() {
+            note_unread(&mut g.unread, why);
+        }
     }
     // Evaluate instantiated structural drop glue for concrete body `PNode::Adt` types whose
     // uninstantiated ADT summary had `needs_drop && !drop_impl` (e.g. `Flatten<...>`,
@@ -2732,6 +2932,9 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
         }
         if let Some(ev) = eval {
             ev.push_reads(&mut g.reads);
+            if let Some(why) = ev.unread() {
+                note_unread(&mut g.unread, why);
+            }
         }
         g.inst_drop.sort_unstable_by_key(|&(k, _)| k);
     }
@@ -2752,7 +2955,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
             if let Some(lib) = r.keys.library_in(r.names, tc::ItemKey(k))
                 && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
             {
-                container_head(r, lib, false);
+                noted(&mut g.unread, container_head(r, tc::ItemKey(k), lib, false));
             }
         }
     }
@@ -3140,7 +3343,7 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
                 continue;
             }
             let tk = tc::ItemKey(a.0);
-            ensure_rpitit_trait_rows(r, tk);
+            ensure_rpitit_trait_rows(r, tk, &mut g.unread);
             if let Some(opaque) = r.store.rpitit_traits.get(&tk).and_then(|tr| tr.rows.iter().find(|s| s.name == a.1)).map(|s| s.opaque) {
                 a.2 = r.store.regions.made(opaque).and_then(|f| f.regions().opaque_captures).or_else(|| r.store.maps.opaque_lifetimes.get(&opaque).copied());
             }
@@ -3152,8 +3355,11 @@ pub fn gather_facts_planted<'n, 'a, S: NamesSource<'n>>(
 
 /// Files `FiledRegions` for a provided trait fn's RPITIT `Twin` opaque (`rpitit::default_key`)
 /// by cloning its source opaque's regions and rewriting `Opaque(source, args)` to
-/// `Opaque(twin, args)` in each clause column root.
-fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, twin_k: tc::ItemKey) {
+/// `Opaque(twin, args)` in each clause column root. The source's owner fn not made is the
+/// body's refusal, kept in `unread` (before, a dropped `bool`). A clause column that does not
+/// swap or lay is still skipped, and a twin whose regions do not file is left unfiled: those
+/// are not yet refusals here.
+fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, twin_k: tc::ItemKey, unread: &mut Option<FactUnread>) {
     let Some((source, owner)) = r.store.rpitit_defaults.get(&twin_k).map(|t| (t.source, t.owner)) else {
         return;
     };
@@ -3163,7 +3369,7 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
     if r.store.regions.made(source).is_none()
         && let Some(w) = member_fn_want(r.names, &*r.keys, owner)
     {
-        ensure_one(r, w);
+        noted(unread, ensure_fact(r, owner, w, "a provided trait fn, for its `impl Trait` return's regions"));
     }
     let Some(src_filed) = r.store.regions.made(source) else {
         return;
@@ -3262,7 +3468,10 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
 
 /// Populate `Store::rpitit_traits` for `trait_` if not already computed (e.g. when borrow
 /// checking runs against a warm cached `Checked` record without re-running typeck in this process).
-fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, trait_: tc::ItemKey) {
+/// What it could not read (the trait's head, a fn its rows need, the rows' own refusal) is
+/// kept in `unread`, the body's refusal; before, each was dropped and the trait read as having
+/// no rows.
+fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, trait_: tc::ItemKey, unread: &mut Option<FactUnread>) {
     if r.store.rpitit_traits.contains_key(&trait_) {
         return;
     }
@@ -3270,28 +3479,50 @@ fn ensure_rpitit_trait_rows<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, 
     if !matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait)) {
         return;
     }
-    container_head(r, lib, true);
+    if noted(unread, container_head(r, trait_, lib, true)).is_none() {
+        return;
+    }
     if !r.store.maps.traits.get(&lib).is_some_and(super::rpitit::may_have_rows) {
         return;
     }
-    for _ in 0..256 {
+    const WHAT: &str = "a fn a trait's `impl Trait` return rows need";
+    for _ in 0..MOST_RPITIT_STEPS {
         let step = {
-            let Some(t) = r.store.maps.traits.get(&lib) else { return };
-            let Some(extra) = r.store.trait_defs.get(&trait_) else { return };
+            let Some(t) = r.store.maps.traits.get(&lib) else {
+                note_unread(unread, FactUnread::Unmade { item: trait_, why: AdtUnmade::NoRow, what: "a trait's head, for its `impl Trait` return rows" });
+                return;
+            };
+            let Some(extra) = r.store.trait_defs.get(&trait_) else {
+                note_unread(unread, FactUnread::Unmade { item: trait_, why: AdtUnmade::NoRow, what: "a trait's members, for its `impl Trait` return rows" });
+                return;
+            };
             match super::rpitit::trait_rows(r.store, trait_, t, &extra.assoc) {
                 Ok(_) => None,
                 Err(super::rpitit::Need::Fn(fk)) => Some(fk),
-                Err(super::rpitit::Need::Refused(..)) => None,
+                Err(super::rpitit::Need::Refused(item, _)) => {
+                    note_unread(unread, FactUnread::Rpitit { trait_, item });
+                    None
+                }
             }
         };
-        let Some(fk) = step else { break };
-        if let Some(w) = member_fn_want(r.names, &*r.keys, fk) {
-            ensure_one(r, w);
-        } else {
-            break;
+        let Some(fk) = step else { return };
+        match member_fn_want(r.names, &*r.keys, fk) {
+            Some(w) => {
+                if noted(unread, ensure_fact(r, fk, w, WHAT)).is_none() {
+                    return;
+                }
+            }
+            None => {
+                note_unread(unread, FactUnread::Malformed { item: fk, what: "a fn a trait's `impl Trait` return rows need, which is no member fn" });
+                return;
+            }
         }
     }
+    note_unread(unread, FactUnread::Bound { item: trait_, what: "the fns a trait's `impl Trait` return rows need", most: MOST_RPITIT_STEPS });
 }
+
+/// The most fns [`ensure_rpitit_trait_rows`] makes for one trait's rows (rule 18).
+const MOST_RPITIT_STEPS: u32 = 256;
 
 /// The variances of ADT `key`'s parameters, lifetimes first then its type and const
 /// parameters in order, from the ADT facts (adt_facts.rs, every parameter computed by the
@@ -3447,6 +3678,10 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
                 if !r.store.maps.trait_lifetimes.contains_key(&tr_key)
                     && let Some(lib) = r.keys.library_in(r.names, tr_key)
                 {
+                    // Not a dropped answer: a trait whose head is refused has no
+                    // `trait_lifetimes` row, so the lay below refuses each ADT that names it
+                    // by name (`AdtFactsRefusal`), and the lowering takes the ADT's relations
+                    // as `VarianceUnknown`, never a guess. The class is kept there, not here.
                     let _ = ensure_why(r, Want::Head(lib));
                 }
             }
@@ -3529,7 +3764,7 @@ fn move_words(kind: MoveFindingKind) -> (&'static str, &'static str) {
 /// What a stricter relation can make falsely (`check_borrows`, blaze-flow-lower
 /// `Lowered::coarse`).
 pub(super) fn reads_regions(d: &BorrowDiagnostic) -> bool {
-    !matches!(d.code, "E0382" | "E0507" | "E0508" | "E0509")
+    !matches!(d.code, "E0382" | "E0507" | "E0508" | "E0509" | "linear" | "must_handle")
 }
 
 /// An invalidated loan's code and words, from the statement at `at` and the access of it that
@@ -3631,8 +3866,9 @@ fn gap_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, callee: tc::ItemKey
 /// (stalled_goals.rs `AsyncInteriors::witness_all`, over the facts `gather_facts` reads, their
 /// one home) and every stalled row decided on the exact interiors (`decide_stalled_goals`),
 /// exactly as `check_borrows` does before its borrow lowerings. What it read goes into `reads`
-/// (rule 21). A body whose table cannot be viewed lowers no block: each stalled row is then
-/// `FutureWitness` by `decide_stalled_goals`, never a pass (rule 3).
+/// (rule 21). A body whose table cannot be viewed, or whose facts were not all read
+/// ([`BorrowFacts::unread`], [`BorrowFacts::unknown`]), lowers no block: each stalled row is
+/// then `FutureWitness` by `decide_stalled_goals`, never a pass (rule 3).
 pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
@@ -3649,7 +3885,10 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
         reads.extend_from_slice(facts.ties.reads());
         let reader = r.store.regions.reader(alloc);
         let lowering = facts.read_by(&reader, r.store.tys.view());
-        if let Ok(tys) = body.tys.view(&r.store.tys) {
+        // Facts the gathering could not read or answer lower no block, so each stalled row is
+        // `FutureWitness`, never a pass decided on a default (rule 3).
+        let whole = facts.unread().is_none() && facts.unknown().is_empty();
+        if whole && let Ok(tys) = body.tys.view(&r.store.tys) {
             let view = body.typeck.view(tys);
             let requirements = Requirements::new_in(alloc);
             interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), alloc);
@@ -3699,7 +3938,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     done: &tc::Checked<'_>,
     reads: &mut AVec<'a, Read>,
     interiors: &mut AsyncInteriors<'a>,
-    mut show: Option<&mut dyn core::fmt::Write>,
+    mut show: Option<&mut (dyn core::fmt::Write + '_)>,
     plant: FactsPlant,
     alloc: Alloc<'a>,
 ) -> BorrowVerdict<'a> {
@@ -3710,6 +3949,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     }
     let langs = BorrowLangs::of(r.index);
     let facts = gather_facts_planted(r, body.owner, done, langs, plant, alloc);
+    linear::check_body(r, body, done, &facts, langs, reads, &mut verdict, show.as_deref_mut(), alloc);
     // Every fn's signature regions are its head record's, read in place (D148): the lowering's
     // facts are the gathered ones with the head records' reader. The control
     // (`FactsPlant::NoAliases`) gives none: every call carrying a lifetime is then refused.
@@ -3737,6 +3977,12 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     if let (Some(&(adt, fact)), Some(&why)) = (facts.unknown().first(), facts.unknown_why().first()) {
         let item = r.keys.library_in(r.names, tc::ItemKey(adt));
         verdict.refused = Some(BorrowRefused::FactUnknown { adt: tc::ItemKey(adt), item, fact, why });
+        return verdict;
+    }
+    // A fact the gathering could not read refuses the body by what and where, before any
+    // lowering reads the default the gathering went on with (rule 3).
+    if let Some(why) = facts.unread() {
+        verdict.refused = Some(BorrowRefused::FactUnread(why));
         return verdict;
     }
     let tys = match body.tys.view(&r.store.tys) {
@@ -3784,7 +4030,8 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
                 FlowOf::AsyncBlock(block) => {
                     blaze_flow_lower::lower_async(&view, done, block, &nested, alloc).map(|la| (la.flow, la.params, la.externals, la.coarse))
                 }
-                FlowOf::Owner => continue,
+                // Not listed by `nested_inner_first`: checked below, with the owner's.
+                FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
             }
         };
         let (flow, params, mut externals, flow_coarse) = match lowered {
@@ -3817,7 +4064,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         }
         let made = match of {
             FlowOf::Closure(e) | FlowOf::AsyncBlock(e) => e,
-            FlowOf::Owner => continue,
+            FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
         };
         for &n in needs.iter() {
             requirements.add(made, n);
@@ -3827,7 +4074,9 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     let mut next = if verdict.refused.is_some() { None } else { Some(FlowOf::Owner) };
     while let Some(of) = next {
         // Checked above, innermost first: closures and every async block but an `async fn`'s
-        // root (whose placeholders are the signature's: its results are the fn's own).
+        // root (whose placeholders are the signature's: its results are the fn's own). Here:
+        // the owner's flow, then each inline const block's (borrows_nested.rs
+        // `FlowOf::ConstBlock`: its results its own, after every closure in it was checked).
         if of.is_nested(&view) {
             next = next_nested(&view, of);
             continue;
@@ -3990,9 +4239,11 @@ pub(super) fn file_flow<'a>(
 /// One lowered flow in the flow's text form, then what that form leaves out: each statement's
 /// item-relative range, the placeholders, which locals mention which origins, the known
 /// relations and each loan's statement. For a test that must show why a finding was made.
-fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
-    struct W<'w>(&'w mut dyn core::fmt::Write);
-    impl core::fmt::Write for W<'_> {
+fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut (dyn core::fmt::Write + '_)) -> core::fmt::Result {
+    // The sink's object lifetime is its own (`'o`), apart from the borrow (`'w`): under `&mut`
+    // it is invariant, so one lifetime for both would hold the borrow as long as the sink.
+    struct W<'w, 'o>(&'w mut (dyn core::fmt::Write + 'o));
+    impl core::fmt::Write for W<'_, '_> {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
             self.0.write_str(s)
         }
@@ -4028,7 +4279,7 @@ fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut dyn core::fmt::
 
 /// What the facts say of each head the body calls: its callee facts, lifetime part, generic
 /// shape and declared bounds, or why its lifetime part was not read.
-fn show_facts(facts: ReadBy<'_, '_>, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+fn show_facts(facts: ReadBy<'_, '_>, out: &mut (dyn core::fmt::Write + '_)) -> core::fmt::Result {
     use core::fmt::Write as _;
     for &k in facts.facts.items() {
         let key = tc::ItemKey(k);
@@ -4059,7 +4310,7 @@ fn show_facts(facts: ReadBy<'_, '_>, out: &mut dyn core::fmt::Write) -> core::fm
 impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// As [`ProjectWorld::check_borrows`], writing each flow the borrow check ran over to `show`
     /// ([`show_flow`]'s form) before its check: a test's view of why a finding was made.
-    pub fn check_borrows_shown<'a>(&mut self, body: BodyRef<'n>, show: &mut dyn core::fmt::Write, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+    pub fn check_borrows_shown<'a>(&mut self, body: BodyRef<'n>, show: &mut (dyn core::fmt::Write + '_), alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
         self.check_borrows_in(body, Some(show), FactsPlant::None, alloc)
     }
 
@@ -4080,7 +4331,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// they were checked clean, its moves and borrows over the same lowered body and `Checked`
     /// record (nothing lowered or checked twice). A body whose types were not checked clean is
     /// [`BorrowRefused::Untyped`]: not checked, never clean.
-    fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, show: Option<&mut dyn core::fmt::Write>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+    fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
         let mut borrows: Option<BorrowVerdict<'a>> = None;
         let mut reads: AVec<'a, Read> = AVec::new_in(alloc);
         let mut decision: Option<Decision<'a>> = None;
@@ -7107,6 +7358,129 @@ fn main() {}
                 matches!(bad.refused, Some(BorrowRefused::RegionsUnread { unlaid: Some(Unlaid::ObjectDefault), .. })),
                 "{name} must refuse with Unlaid::ObjectDefault, got: {bad:?}"
             );
+        }
+    }
+}
+
+/// A body whose output is an opaque type relates its returned value's FREE regions into the
+/// opaque's (blaze-flow-lower lib.rs `signature`, `outlives_slots`), never a `dyn`'s predicate
+/// slots, which hold the object's own `for<..>` regions. The real case is blaze-manifest
+/// native.rs `NativeInputs::granted` (blaze's self-check: "a lifetime must outlive another and
+/// the signature does not say so" at the body, with or without `where 'a: 's`).
+#[cfg(test)]
+mod opaque_output_free_regions_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+extern crate alloc;
+use alloc::vec::Vec;
+
+pub struct S<'a>(Vec<&'a str>);
+
+pub struct Input<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Input<'a> {
+    pub fn granted(&self, package: &str, on: impl Fn(&str) -> bool) -> bool {
+        on(package) && !self.name.is_empty()
+    }
+}
+
+pub struct Inputs<'a> {
+    pub inputs: Vec<Input<'a>>,
+}
+
+impl<'a> S<'a> {
+    // The brief's reduction: no closure, no `dyn` (control for the cause: clean before too).
+    pub fn plain_iter<'s>(&'s self) -> impl Iterator<Item = &'s &'a str> + 's {
+        self.0.iter()
+    }
+
+    // A closure capturing a `&'s dyn Fn(&str) -> bool` and calling through it.
+    pub fn dyn_capture_iter<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s &'a str> + 's {
+        self.0.iter().filter(move |x| on(x))
+    }
+
+    // The `dyn` itself returned in the opaque after a call through it.
+    pub fn dyn_returned<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Fn(&str) -> bool + 's {
+        let _ = on("x");
+        on
+    }
+
+    // NEGATIVE: the hidden type holds `'s` (the slice iterator), the opaque promises `'static`.
+    pub fn static_bound_bad<'s>(&'s self) -> impl Iterator<Item = &'s &'a str> + 'static {
+        self.0.iter()
+    }
+
+    // NEGATIVE: the hidden type names `'o`, which the opaque does not capture (`use<..>`).
+    pub fn uncaptured_bad<'s, 'o>(&'s self, o: &'o u8) -> impl Sized + use<'s, 'a> {
+        let _ = self;
+        o
+    }
+}
+
+impl<'a> Inputs<'a> {
+    // blaze-manifest native.rs `NativeInputs::granted`, as written there (explicit `'a: 's`).
+    pub fn granted_where<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s Input<'a>> + 's
+    where
+        'a: 's,
+    {
+        self.inputs.iter().filter(move |input| input.granted(package, on))
+    }
+
+    // The same without the `where` (implied by `&'s Inputs<'a>`).
+    pub fn granted_implied<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s Input<'a>> + 's {
+        self.inputs.iter().filter(move |input| input.granted(package, on))
+    }
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn an_opaque_output_relates_free_regions_only() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
+        let files = [("/opaque_free/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "opaque_free", dir: "/opaque_free/", root: "/opaque_free/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let member = |method: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Member { name, .. } = body else { return None };
+                    (name == method).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture method {method}"))
+        };
+        // Positives: Rust accepts each. A failure prints the flows the check ran over (which
+        // origin pair it could not prove: the deciding output if the cause is another).
+        for name in ["plain_iter", "dyn_capture_iter", "dyn_returned", "granted_where", "granted_implied"] {
+            let mut shown = std::string::String::new();
+            let (types, borrows) = world.check_borrows_shown(member(name), &mut shown, alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}\n{shown}");
+        }
+        // Negatives: rustc rejects each (`+ 'static` over a `'s` hidden type; E0700 for `'o`).
+        for name in ["static_bound_bad", "uncaptured_bad"] {
+            let (types, bad) = world.check_borrows(member(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
+            assert!(!bad.findings.is_empty(), "{name} must report a lifetime error: {bad:?}");
         }
     }
 }

@@ -14,7 +14,6 @@
 
 use alloc::vec::Vec;
 use core::mem::offset_of;
-use alloc::alloc::Global;
 
 use blaze_format::{
     FormatError, Part, Persist, Placed, Record, SchemaHash, Slice, Writer, WriterIn, open_as, schema_of,
@@ -149,8 +148,9 @@ pub fn read_to_func_in<A: core::alloc::Allocator + Copy>(
     Ok(read(&aligned)?.to_func_in(alloc))
 }
 
-/// A function on the global heap, as the store keeps one: its record is [`to_bytes`] of it.
-impl Persist for Func<Global> {
+/// A function in any allocator, as the store keeps one: its record is [`to_bytes`] of it (the
+/// bytes do not depend on the allocator).
+impl<A: core::alloc::Allocator + Send + Sync + 'static> Persist for Func<A> {
     const SCHEMA: SchemaHash = SCHEMA;
     type Ref<'a> = View<'a>;
 

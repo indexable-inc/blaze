@@ -39,7 +39,9 @@ no target declares (a fixture, data a test reads), nor a package under such a di
     command   tests-check   each crate's tests count is at or under its row; one over is
                             refused, naming its first three sites (the new ones given `base`);
                             an effect column of a crate in the EXCEPTIONS section is not
-                            refused, only said; under a row is said, to be lowered by hand
+                            refused, only said; under a row is said, to be lowered by hand;
+                            with `base`, no row is above the base's but by the counts of
+                            files moved in whole from other crates, as they stood there
               tests-write   writes the list from the tree: the FIRST snapshot only; it refuses
                             when the list exists (after it, rows only go down, by hand)
               tests-report  every crate by its total, with whether it is on the rebuilt path:
@@ -86,7 +88,8 @@ const TESTS_HEADER: &str = "# What each crate's TEST code takes from Rust's `std
                             # crate (its directory under crates/): the columns of std-alloc.txt read in test code (is_std:\n\
                             # test targets' roots without `#![no_std]`), then lines naming the real file system, the real\n\
                             # clock, OS threads, the environment, randomness not from the test's tape, and a `std` hash\n\
-                            # map. Only shrinks; a crate with no row is held to 0 (decision D72, docs/v2/plan/decisions.json).\n\
+                            # map. Only shrinks; a crate with no row is held to 0, except by a file moved in whole from another\n\
+                            # crate, counted as it stood at the base (decision D72, docs/v2/plan/decisions.json).\n\
                             # Written once by scripts/src/bin/ambient.rs (`{\"command\": \"tests-write\"}`), then lowered by\n\
                             # hand; checked by `{\"command\": \"tests-check\"}`.\n\
                             # crate\tstd\tis_std\talloc\tvec_box\tfs\tclock\tthreads\tenv\trandom\tstd_hash\n";
@@ -296,7 +299,7 @@ impl fmt::Display for TestsListError {
     }
 }
 
-impl std::error::Error for TestsListError {}
+impl core::error::Error for TestsListError {}
 
 fn parse_tests_list(text: &str) -> Result<TestsList, TestsListError> {
     let mut list = TestsList::default();
@@ -367,12 +370,14 @@ struct Verdict {
 }
 
 /// `counts` against `list`, `base_rows` the base's list (when it had one), `added` the lines
-/// added since the base (when one was given).
+/// added since the base (when one was given), `moves` the files moved whole between crates
+/// since it (`ratchet::Moves`).
 fn tests_problems(
     counts: &BTreeMap<String, Vec<TestSite>>,
     list: &TestsList,
     base_rows: Option<&BTreeMap<String, TestRow>>,
     added: Option<&BTreeMap<String, BTreeSet<usize>>>,
+    moves: &Moves<WIDTH>,
 ) -> Verdict {
     let mut out = Verdict::default();
     let crates: BTreeSet<&String> = counts.keys().chain(list.rows.keys()).collect();
@@ -425,17 +430,24 @@ fn tests_problems(
         }
     }
     if let Some(base) = base_rows {
-        for (krate, n) in &list.rows {
+        let crates: BTreeSet<String> = list.rows.keys().cloned().chain(moves.crates()).collect();
+        for krate in &crates {
+            let n = list.rows.get(krate).copied().unwrap_or([0; WIDTH]);
             let was = base.get(krate).copied().unwrap_or([0; WIDTH]);
             for column in 0..WIDTH {
-                if n[column] > was[column] {
-                    out.wrong.push(format!(
-                        "{TESTS_LIST}: the row `{krate}`'s `{}` is {} and was {} at the base: the list only shrinks ({TESTS_RULE})",
-                        COLUMNS[column], n[column], was[column]
-                    ));
-                }
+                out.wrong.extend(moves.rise(TESTS_LIST, krate, column, Some(COLUMNS[column]), n[column], was[column], TESTS_RULE));
             }
         }
+        out.wrong.extend(moves.grown(TESTS_LIST, &COLUMNS, TESTS_RULE));
+    }
+    out
+}
+
+/// Each file's tests' counts, by column (what [`Moves`] reads).
+fn test_files(counts: &BTreeMap<String, Vec<TestSite>>) -> ratchet::FileCounts<WIDTH> {
+    let mut out: ratchet::FileCounts<WIDTH> = BTreeMap::new();
+    for it in counts.values().flatten() {
+        out.entry(it.path.clone()).or_insert([0; WIDTH])[it.column] += 1;
     }
     out
 }
@@ -621,14 +633,22 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
                 fail(SCRIPT, &format!("{TESTS_LIST} could not be read: `{{\"command\": \"tests-write\"}}` makes the first snapshot"))
             };
             let list = parse_tests_list(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-            let (base_rows, added) = match base {
+            let (base_rows, since, moves) = match base {
                 Some(base) => {
-                    let (_, added) = at_base(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-                    (base_tests_rows(root, base), Some(added))
+                    let (_, since) = at_base(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+                    let rows = base_tests_rows(root, base);
+                    let moves = match rows {
+                        Some(_) => ratchet::moves_since(root, base, &since, &test_files(&counts), |at| {
+                            test_files(&count_tests(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))))
+                        })
+                        .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                        None => Moves::none(),
+                    };
+                    (rows, Some(since), moves)
                 }
-                None => (None, None),
+                None => (None, None, Moves::none()),
             };
-            let found = tests_problems(&counts, &list, base_rows.as_ref(), added.as_ref());
+            let found = tests_problems(&counts, &list, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
             for line in &found.notes {
                 println!("{SCRIPT}: {line}");
             }
@@ -694,14 +714,41 @@ pub(super) fn selftest() {
     // The ratchet: `fs` held at 0 is refused at lib.rs:6; excepted, it is only said.
     let mut list = TestsList::default();
     list.rows.insert("a".to_owned(), [3, 0, 0, 1, 0, 1, 1, 0, 0, 1]);
-    let said = tests_problems(&counts, &list, None, None);
+    let said = tests_problems(&counts, &list, None, None, &Moves::none());
     expect(
         said.wrong.len() == 1 && said.wrong[0].contains("`fs` 1 over 0") && said.wrong[0].contains("crates/a/src/lib.rs:6"),
         &format!("an `fs` over its row: {:?}", said.wrong),
     );
     list.exceptions.insert("a".to_owned(), "its subject is the machine".to_owned());
-    let said = tests_problems(&counts, &list, None, None);
+    let said = tests_problems(&counts, &list, None, None, &Moves::none());
     expect(said.wrong.is_empty() && said.notes.len() == 1, &format!("an excepted crate: {said:?}"));
+    // A test file moved whole from `x` to `y`, with its row moved by hand: `fs` 2 at the base
+    // in `x`, then 2 in `y`, passes; grown to 3 it is refused by name; a new crate `z` is not.
+    let fs = Effect::Fs.column();
+    let (from, to) = ("crates/x/tests/m.rs", "crates/y/tests/m.rs");
+    let sites = |path: &str, n: usize| -> Vec<TestSite> { (1..=n).map(|line| TestSite { path: path.to_owned(), line, column: fs }).collect() };
+    let fs_row = |n: usize| -> TestRow {
+        let mut it = [0; WIDTH];
+        it[fs] = n;
+        it
+    };
+    let base = BTreeMap::from([("x".to_owned(), fs_row(2))]);
+    let then = test_files(&BTreeMap::from([("x".to_owned(), sites(from, 2))]));
+    let moved = || vec![ratchet::Moved { from: from.to_owned(), from_crate: "x".to_owned(), to: to.to_owned(), to_crate: "y".to_owned() }];
+    let check = |tree: BTreeMap<String, Vec<TestSite>>| {
+        let rows = tree.iter().map(|(krate, it)| (krate.clone(), tally_tests(it))).collect();
+        let moves = Moves::of(moved(), &then, &test_files(&tree));
+        tests_problems(&tree, &TestsList { rows, exceptions: BTreeMap::new() }, Some(&base), None, &moves).wrong
+    };
+    let said = check(BTreeMap::from([("y".to_owned(), sites(to, 2))]));
+    expect(said.is_empty(), &format!("a test file moved between crates unchanged passes: {said:?}"));
+    let said = check(BTreeMap::from([("y".to_owned(), sites(to, 3))]));
+    expect(
+        said.iter().any(|it| it.contains("crates/y/tests/m.rs, moved whole from `x`") && it.contains("has 3 `fs`") && it.contains("1 over")),
+        &format!("a test file moved and grown is refused by name: {said:?}"),
+    );
+    let said = check(BTreeMap::from([("y".to_owned(), sites(to, 2)), ("z".to_owned(), sites("crates/z/tests/n.rs", 1))]));
+    expect(said.iter().any(|it| it.contains("the row `z`'s `fs` is 1 and was 0 at the base")), &format!("a new test file in a new crate: {said:?}"));
     let back = parse_tests_list(&render_tests(&counts, &list.exceptions)).unwrap_or_else(|e| failed(&e));
     expect(
         back.rows.get("a") == row.as_ref() && back.exceptions == list.exceptions,

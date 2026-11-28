@@ -1,6 +1,7 @@
+use blaze_own::testing::TestHeap;
 use blaze_sim::Config;
 
-use super::{Fuse8, HEADER};
+use super::{Fuse8, FuseError, HEADER};
 use crate::rng::SplitMix64;
 
 fn random(seed: u64, n: usize) -> Vec<u64> {
@@ -17,11 +18,11 @@ fn a_filter_never_hides_a_key_it_was_built_of() {
         let mut keys: Vec<u64> = tape.vec(0..=most, "keys", |tape| tape.int("key"));
         let repeated: usize = tape.int_in(0..=keys.len(), "repeated");
         keys.extend_from_within(..repeated);
-        let filter = Fuse8::of(keys.clone());
-        let mut bytes = Vec::new();
-        filter.encode(&mut bytes);
+        let filter = Fuse8::of_in(&keys, TestHeap);
+        let mut bytes = blaze_own::Vec::new_in(TestHeap);
+        filter.encode_into(&mut bytes);
         assert_eq!(bytes.len(), filter.encoded_len());
-        let decoded = Fuse8::decode(&bytes).unwrap();
+        let decoded = Fuse8::decode_in(&bytes, TestHeap).unwrap();
         assert_eq!(decoded, filter);
         for key in keys {
             assert!(filter.contains(key), "{key:#x} hidden");
@@ -33,7 +34,7 @@ fn a_filter_never_hides_a_key_it_was_built_of() {
 fn every_size_up_to_a_thousand_holds_its_keys() {
     for n in 0..if cfg!(miri) { 40 } else { 1000 } {
         let keys = random(n as u64, n);
-        let filter = Fuse8::of(keys.clone());
+        let filter = Fuse8::of_in(&keys, TestHeap);
         assert!(keys.iter().all(|&key| filter.contains(key)), "a filter of {n} keys");
     }
 }
@@ -43,7 +44,7 @@ fn every_size_up_to_a_thousand_holds_its_keys() {
 fn a_large_filter_is_about_nine_bits_a_key_and_rarely_wrong() {
     const N: usize = 200_000;
     let keys = random(1, N);
-    let filter = Fuse8::of(keys.clone());
+    let filter = Fuse8::of_in(&keys, TestHeap);
     assert!(keys.iter().all(|&key| filter.contains(key)));
     let bits = 8.0 * filter.encoded_len() as f64 / N as f64;
     assert!(bits < 9.5, "{bits} bits a key");
@@ -54,11 +55,12 @@ fn a_large_filter_is_about_nine_bits_a_key_and_rarely_wrong() {
 
 #[test]
 fn decode_refuses_what_a_build_does_not_make() {
-    let mut good = Vec::new();
-    Fuse8::of(random(3, 100)).encode(&mut good);
+    let mut encoded = blaze_own::Vec::new_in(TestHeap);
+    Fuse8::of_in(&random(3, 100), TestHeap).encode_into(&mut encoded);
+    let good: Vec<u8> = encoded.as_slice().to_vec();
     let refused = |bytes: &[u8], why: &str| {
-        let error = Fuse8::decode(bytes).unwrap_err();
-        assert!(error.contains(why), "{error:?} does not say {why:?}");
+        let error: FuseError = Fuse8::decode_in(bytes, TestHeap).unwrap_err();
+        assert!(error.what().contains(why), "{error:?} does not say {why:?}");
     };
     refused(&good[..HEADER - 1], "shorter");
     refused(&good[..good.len() - 1], "another length");

@@ -559,7 +559,7 @@ mod tests {
     /// Encodes `rec`, opens it, checks every field and entry, encodes the view again and checks
     /// the bytes are equal; returns the bytes.
     fn round_trip(rec: &TapesRecord<'_>) -> Own<u8, Alloc<'static>> {
-        let mut bytes = Own::new_in(Alloc::global());
+        let mut bytes = Own::new_in(blaze_own::testing::heap().alloc());
         encode(rec, &mut bytes).expect("a well-formed record encodes");
         let view = open(bytes.as_slice()).expect("written bytes open");
         assert_eq!((view.kind(), view.test(), view.address(), view.path(), view.len()), (rec.kind, rec.test, rec.address, rec.path, rec.tapes.len()));
@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(view.tape(rec.tapes.len()), None);
         let mut buf = [Entry { primitives: 0, tape: &[] }; 8];
         let again_rec = view.record(&mut buf).expect("at most 8 entries in this test");
-        let mut again = Own::new_in(Alloc::global());
+        let mut again = Own::new_in(blaze_own::testing::heap().alloc());
         encode(&again_rec, &mut again).expect("the view encodes");
         assert_eq!(again.as_slice(), bytes.as_slice(), "the {:?} record round-trips byte-equal", rec.kind);
         // Cut at every length: refused by name, never a panic and never a shorter record.
@@ -597,9 +597,9 @@ mod tests {
         assert_ne!(super::MAGIC, postings::MAGIC, "one magic per record kind");
         let (test, address, path) = (TestId(key(7)), Address(key(9)), "blaze_run::tapes::tests::magic");
         let failing = [Entry { primitives: 1, tape: b"1" }];
-        let mut tapes = Own::new_in(Alloc::global());
+        let mut tapes = Own::new_in(blaze_own::testing::heap().alloc());
         encode(&TapesRecord { kind: TapeKind::Failing, test, address, path, tapes: &failing }, &mut tapes).expect("a well-formed record encodes");
-        let posted = postings::encode(&[(Ask::Fn(FnName(key(1))), test)], Alloc::global()).expect("one row encodes");
+        let posted = postings::encode(&[(Ask::Fn(FnName(key(1))), test)], blaze_own::testing::heap().alloc()).expect("one row encodes");
         // Controls: each reader opens its own record.
         assert_eq!(open(tapes.as_slice()).map(|v| v.len()), Ok(1));
         assert_eq!(Postings::open(posted.as_slice()).map(|p| p.len()), Ok(1));
@@ -650,7 +650,7 @@ mod tests {
         assert_eq!(open(bytes.as_slice()).expect("opens").searched(), Some(SeedRange { first: 0, end: 256 }));
 
         // An unsorted pair: refused by encode, and by open when the bytes are swapped by hand.
-        let mut out = Own::new_in(Alloc::global());
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
         let unsorted = [Entry { primitives: 1, tape: b"1 3" }, Entry { primitives: 1, tape: b"1 2" }];
         let refused = encode(&TapesRecord { kind: TapeKind::Regression, test, address, path, tapes: &unsorted }, &mut out);
         assert_eq!(refused, Err(TapesError::Order { tape: 1 }));
@@ -665,24 +665,24 @@ mod tests {
         assert_eq!(open(&swapped).map(|v| v.len()), Err(TapesError::Order { tape: 1 }));
         // One tape twice, even under two versions, is two values under one key (rule 21).
         let twice = [Entry { primitives: 1, tape: b"5" }, Entry { primitives: 2, tape: b"5" }];
-        let mut out = Own::new_in(Alloc::global());
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
         assert_eq!(
             encode(&TapesRecord { kind: TapeKind::Corpus, test, address, path, tapes: &twice }, &mut out),
             Err(TapesError::Order { tape: 1 })
         );
 
         // Caps and forms, each by name.
-        let mut out = Own::new_in(Alloc::global());
+        let mut out = Own::new_in(blaze_own::testing::heap().alloc());
         assert_eq!(
             encode(&TapesRecord { kind: TapeKind::Failing, test, address, path, tapes: &[] }, &mut out),
             Err(TapesError::Count { kind: TapeKind::Failing, count: 0 })
         );
         // 65 tapes, sorted (four-digit numbers sort as text in numeric order).
-        let mut texts = Own::new_in(Alloc::global());
+        let mut texts = Own::new_in(blaze_own::testing::heap().alloc());
         for n in 0..65u64 {
             texts.push(blaze_sim::text::print(&[1_000 + n]));
         }
-        let mut many = Own::new_in(Alloc::global());
+        let mut many = Own::new_in(blaze_own::testing::heap().alloc());
         for text in texts.iter() {
             many.push(Entry { primitives: 1, tape: text.as_bytes() });
         }
@@ -708,7 +708,7 @@ mod tests {
         assert!(out.is_empty(), "no refused record left bytes behind");
 
         // Another version, kind or trailing bytes are not this record.
-        let mut good = Own::new_in(Alloc::global());
+        let mut good = Own::new_in(blaze_own::testing::heap().alloc());
         encode(&rec, &mut good).expect("encodes");
         let mut other = good.as_slice().to_vec();
         other[4] = 2;

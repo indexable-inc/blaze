@@ -141,7 +141,7 @@ pub fn no_address_word(view: &CodeView<'_>, insts: u32) -> Result<usize, Address
             }
             _ => {}
         }
-        if row.kind == SiteKind::Call && (rd != 16 || inst(code, at + 8) != 0xd63f_0200) {
+        if row.kind == SiteKind::Call && (rd != 16 || inst(code, at + 8) != blaze_code::a64::BLR_X16) {
             return Err(AddressWord::SiteForm { at: here, what: "a load into x16, then blr x16" });
         }
         site += 1;

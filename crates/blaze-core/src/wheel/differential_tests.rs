@@ -285,7 +285,7 @@ fn a_wheel_in_its_steady_state_allocates_nothing() {
     let mut fired = Vec::with_capacity(8);
     let round = |wheel: &mut Wheel<u32>, fired: &mut Vec<u32>, now: u64| {
         let handles: [Handle; 8] =
-            std::array::from_fn(|k| wheel.insert(now + 1 + 1_000 * k as u64, k as u32));
+            core::array::from_fn(|k| wheel.insert(now + 1 + 1_000 * k as u64, k as u32));
         for handle in &handles[..4] {
             wheel.cancel(*handle);
         }

@@ -1,13 +1,18 @@
 //! Pointer affordances and input relationships shared by native UI modules. Component names stay stable across the host and module images.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
 use harness_native_flecs::prelude::*;
 
 /// Responds to the pointer: hit-tested topmost first, the `(Hovered, e)` target while under it.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Hoverable;
 
 /// The system pointer's shape, as macOS names them (harness-native's window.rs maps each to an NSCursor). There is no wait
 /// cursor: the app never blocks. macOS conventions, not the web's: controls (buttons, rows, chips) keep the arrow.
-#[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Pointer {
     #[default]
@@ -40,7 +45,7 @@ pub enum Pointer {
 /// in script (prims.flecs: `ui.Field` is Text, `ui.Button` Arrow) so views inherit it. A Cursor makes its node a hit target
 /// (Flecs adds Hoverable with it). The input pass (harness-native-ui-input) resolves the topmost hit node's Cursor, or its
 /// nearest ancestor's, into [`PointerShape`]; a node that says none is the arrow.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub shape: Pointer,
 }
@@ -55,7 +60,7 @@ impl Cursor {
 /// the shape it began with. `node` is false where no hit node is under the pointer (or was pressed): the host's own zones
 /// (a terminal grid, a draggable edge) decide there, and it composes the final shape (harness-native's
 /// `App::pointer_shape`).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PointerShape {
     pub shape: Pointer,
     pub node: bool,
@@ -66,15 +71,15 @@ pub struct PointerShape {
 pub struct Hovered;
 
 /// A button-like node. Flecs adds Hoverable and Focusable with it.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Pressable;
 
 /// A node that can receive keyboard focus.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Focusable;
 
 /// `(Pressed, e)` on the app: the node the pointer went down on, until it is let go.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Pressed;
 
 /// `(Focused, e)` on the app: the node that has the keys.
@@ -83,7 +88,7 @@ pub struct Focused;
 
 /// The part of a node that takes the pointer, in points from its laid top left (a canvas shape's bounds, where the shape
 /// is laid over its whole canvas). Without it the whole laid rectangle does.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct HitBox {
     pub x: f32,
     pub y: f32,
@@ -92,11 +97,11 @@ pub struct HitBox {
 }
 
 /// A node that can be carried or dragged by a press-and-move.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Draggable;
 
 /// Words shown in the system tooltip while the pointer rests on this node (or a node inside it).
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct Tooltip {
     pub text: ScriptString,
 }
@@ -109,11 +114,11 @@ pub struct Action {
 
 /// Added by the input system on the frame a Pressable was released over, removed at the start of the next. An event as a
 /// tag: it changes on user actions only, never per frame.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct Activated;
 
 /// A Field's text and caret (a byte offset); Focusable comes with it.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct Editable {
     pub buffer: ScriptString,
     pub caret: i32,
@@ -121,7 +126,7 @@ pub struct Editable {
 
 /// The pointer, singleton, written by the host from window events: position in window points, whether the primary button
 /// is down, and whether it went down or up this frame.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct PointerState {
     pub x: f32,
     pub y: f32,

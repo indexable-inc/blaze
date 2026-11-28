@@ -306,10 +306,10 @@ impl<K: Hashed, A: Allocator + Clone> Set<K, A> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
     use std::collections::BTreeMap;
     use std::format;
 
+    use blaze_own::Alloc;
     use blaze_sim::{Broke, Config as SimConfig, check};
 
     use super::Table;
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn the_table_is_a_map() {
         check(SimConfig::cases(500), |tape| {
-            let mut table: Table<u32, u32, Global> = Table::new_in(Global);
+            let mut table: Table<u32, u32, Alloc<'static>> = Table::new_in(blaze_own::testing::heap().alloc());
             let mut model = BTreeMap::new();
             for step in 0..tape.index(400, "steps") as u32 {
                 let key = tape.index(64, "key") as u32;
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn compact_table_respects_75_percent_load_and_take_all() {
-        let mut table: Table<u64, u64, Global> = Table::new_in(Global);
+        let mut table: Table<u64, u64, Alloc<'static>> = Table::new_in(blaze_own::testing::heap().alloc());
         // 12 entries fit in a 16-bucket table at 75% load factor without growing to 32.
         for i in 0..12u64 {
             assert_eq!(table.insert(i, i * 10), None);

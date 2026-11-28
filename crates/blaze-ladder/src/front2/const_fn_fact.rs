@@ -26,12 +26,12 @@
 //! - a closure: not a fn item (a call of one in a constant is the evaluator's own `Unsupported`
 //!   refusal, blaze-consteval machine/code.rs), so never asked here.
 
-use std::alloc::Global;
 use std::boxed::Box;
 use std::format;
 use std::vec::Vec;
 
 use blaze_consteval::{Fact, FnKind};
+use blaze_own::Alloc;
 use blaze_surface::ItemDetail;
 use blaze_typeck::ItemKey;
 
@@ -120,7 +120,7 @@ fn member_fact<'n, S: NamesSource<'n>>(
 /// (blaze-consteval machine/late.rs). `made` holds the callees made in this evaluation: each
 /// is made at most once (rule 18), so a fact still missing after its record is made is named
 /// ([`ConstFail::FnFact`] with `made`), never made again. Any other fact is the refusal.
-pub(super) fn answer<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, made: &mut Vec<ItemKey, Global>, callee: ItemKey, fact: Fact) -> Result<(), ConstFail> {
+pub(super) fn answer<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, made: &mut Vec<ItemKey, Alloc<'static>>, callee: ItemKey, fact: Fact) -> Result<(), ConstFail> {
     let want = match fact {
         Fact::Signature => super::heads::member_fn_want(r.names, &*r.keys, callee),
         Fact::TraitMembers => match r.keys.origin(callee) {

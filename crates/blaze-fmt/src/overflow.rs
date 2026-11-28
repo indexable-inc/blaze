@@ -2,7 +2,7 @@
 
 //! Rewrite a list some items with overflow.
 
-use std::cmp::min;
+use core::cmp::min;
 
 use crate::ast;
 use crate::ast::token::Delimiter;

@@ -2,7 +2,7 @@
 name = "test-utils"
 version = "0.0.0"
 repository.workspace = true
-description = "Assorted testing utilities for rust-analyzer."
+description = "Snapshot tests (expect!), text diffs, $0 range markers and benchmark inputs for the crates that came from rust-analyzer; a dev-dependency only"
 
 authors.workspace = true
 edition.workspace = true
@@ -13,7 +13,6 @@ rust-version.workspace = true
 doctest = false
 
 [dependencies]
-blaze-hash.workspace = true
 # Avoid adding deps here, this crate is widely used in tests it should compile fast!
 dissimilar.workspace = true
 blaze-text-size.workspace = true
@@ -21,7 +20,6 @@ blaze-text-size.workspace = true
 blaze-core.workspace = true
 
 paths.workspace = true
-stdx.workspace = true
 
 [dev-dependencies]
 # The round trip of `expect!`'s literals, as a property with its planted-bug control.

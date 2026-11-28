@@ -30,6 +30,7 @@ use blaze_ladder::front2::heads::{HeadError, Want};
 use blaze_ladder::front2::source::{NamesSource, Records};
 use blaze_ladder::front2::tables::head::{CellFailure, ConstRefused, FreezeError, HeadDone, MOST_MAKING, NotTheirs, SeededHeads, want_bytes};
 use blaze_ladder::front2::types::Why;
+use blaze_ladder::resolve::ResolveError;
 use blaze_own::Alloc;
 use bstd::Cx;
 use bstd::mem::Frame;
@@ -378,6 +379,21 @@ impl Cause {
             let constant = cause_label(records, Want::Head(*c), g);
             cause.words = leak(g, format_args!("{} (constant `{constant}`)", cause.group));
         }
+        // A path that did not resolve: which segment, why, the module it was looked up in and,
+        // where it can be read, its text. Words and group both: a group is one unresolved path
+        // in one module, so the closing lines rank the paths by how many heads each stops
+        // (check-11, 2026-11-28: "heads: 1322 head(s) failed: a path did not resolve (Path)"
+        // named no path). No key in either (module docs): the module by its path.
+        if let FreezeError::Head { error: HeadError::Item(item, Why::Resolve(ResolveError::Path(e), r)), .. } = error {
+            let module = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, e.module);
+            let module = module.path().unwrap_or("an unnamed module");
+            let detail = match written_path(records, *item, r.start, r.end, e.at) {
+                Some(text) => leak(g, format_args!("{why}: `{text}`: {e}; looked up in `{module}`")),
+                None => leak(g, format_args!("{why}: {e}; looked up in `{module}`; its text is not shown: its range {}..{} cuts no path of the item's own text (it is of a member's text or of a type macro's expansion)", r.start, r.end)),
+            };
+            cause.group = detail;
+            cause.words = detail;
+        }
         cause
     }
 
@@ -413,6 +429,23 @@ pub(crate) fn cause_label<'n>(records: &'n Records<'n>, want: Want, g: Alloc<'st
         Some(path) => leak(g, format_args!("{path}")),
         None => leak(g, format_args!("unnamed item {key:x}")),
     }
+}
+
+/// The text of a path that did not resolve, at `start..end` of `item`'s own text, written with
+/// more than `at` segments (`at` the one that did not resolve); `None` where that range is no
+/// path of that text. A trait's or an impl's head also reads its members' texts, and a type
+/// macro's expansion is a text of its own: their ranges are of those texts, which a head's
+/// error does not name (front2 header_written.rs says the same of an impl's member). So the
+/// text is shown for a head lowered over its own text alone, and only when the slice is
+/// spelled as a path: another text's range is never shown as this one's path.
+fn written_path<'n>(records: &'n Records<'n>, item: blaze_id::ItemKey, start: u32, end: u32, at: usize) -> Option<&'n str> {
+    use blaze_surface::ItemDetail;
+    if matches!(records.detail_of(item)?, ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::Impl) {
+        return None;
+    }
+    let text = records.signature_text_of(item)?.text.get(start as usize..end as usize)?;
+    let spelled = !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '<' | '>' | ',' | ' ' | '$' | '\'' | '&' | '(' | ')' | '[' | ']' | ';' | '=' | '\n'));
+    (spelled && text.split("::").count() > at).then_some(text)
 }
 
 #[derive(Clone, Copy)]

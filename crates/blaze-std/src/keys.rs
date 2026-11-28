@@ -8,7 +8,6 @@
 //! the message, and its "decryption" an XOR with the material: enough for a program's logic
 //! to be tested against, and not cryptography.
 
-use alloc::vec::Vec;
 use core::fmt;
 
 use crate::{
@@ -25,39 +24,40 @@ use crate::{
 #[derive(Debug)]
 pub struct SimKey {
     pub name: KeyName,
-    pub material: Vec<u8>,
+    /// What the test scripted: a key's bytes are the test's own, so the keychain borrows them.
+    pub material: &'static [u8],
     /// Whether it lives in hardware: then it is used and never fetched.
     pub hardware: bool,
 }
 
 /// Secret bytes fetched from the keychain. No `Debug`, `Display` or `Clone`, and zeroed when
 /// dropped; read only through [`Secret::expose`], which says so at its call.
-pub struct Secret {
-    bytes: Vec<u8>,
+pub struct Secret<'a> {
+    bytes: Bytes<'a>,
 }
 
-impl Secret {
+impl Secret<'_> {
     /// The secret's bytes: every use of them is this call, by name.
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn expose(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 }
 
-impl Drop for Secret {
+impl Drop for Secret<'_> {
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     fn drop(&mut self) {
-        for byte in &mut self.bytes {
+        for byte in self.bytes.as_mut_slice() {
             *byte = 0;
         }
         // The zeroing is of memory about to be freed: kept from being optimized away.
-        core::hint::black_box(&self.bytes);
+        core::hint::black_box(self.bytes.as_slice());
     }
 }
 
@@ -91,12 +91,13 @@ pub const SIGNATURE_LEN: usize = 32;
 
 /// The simulation's signature of `message` under `material`.
 fn simulated_signature(material: &[u8], message: &[u8]) -> [u8; SIGNATURE_LEN] {
-    // alloc: the simulated digest's input, freed as this returns.
-    let mut input = Vec::with_capacity(8 + material.len() + message.len());
-    input.extend_from_slice(&(material.len() as u64).to_le_bytes());
-    input.extend_from_slice(material);
-    input.extend_from_slice(message);
-    blaze_ids::b3::hash(&input)
+    // The digest is fed in pieces: the same bytes as hashing their concatenation, with none
+    // allocated.
+    let mut hasher = blaze_ids::b3::Hasher::new();
+    hasher.update(&(material.len() as u64).to_le_bytes());
+    hasher.update(material);
+    hasher.update(message);
+    hasher.finalize()
 }
 
 /// The keychain: from [`Io::keys`].
@@ -167,13 +168,15 @@ impl Keys {
         })
     }
 
-    /// The secret `key` holds. A key in hardware is refused: it never leaves it.
-    pub fn fetch(&self, cx: &Cx, key: &KeyName) -> Result<Secret, KeysError> {
+    /// The secret `key` holds, its bytes in `into` (zeroed when the secret drops). A key in
+    /// hardware is refused: it never leaves it.
+    pub fn fetch<'a>(&self, cx: &Cx, key: &KeyName, into: Bytes<'a>) -> Result<Secret<'a>, KeysError> {
+        let mut bytes = into;
         self.with_key(cx, KeysOp::Fetch, key, |found| match found.hardware {
             true => Err(Refused::Host("the key is in hardware and never leaves it")),
-            // alloc: the secret's bytes, zeroed and freed when it is dropped.
-            false => Ok(Secret { bytes: found.material.clone() }),
-        })
+            false => bytes.try_extend(found.material).map_err(Refused::from),
+        })?;
+        Ok(Secret { bytes })
     }
 }
 

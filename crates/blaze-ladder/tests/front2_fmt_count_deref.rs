@@ -9,7 +9,7 @@
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
-use blaze_ladder::run::{FrontChoice, NewFront, run_with};
+use blaze_ladder::run::{NewFront, run};
 
 const EDITION: &str = "2024";
 
@@ -346,7 +346,7 @@ pub extern "C" fn main() -> i32 {
         shelf: None,
         overflow: blaze_build::OverflowChecks::On,
     };
-    let status = run_with(&files, "src/main.rs", None, FrontChoice::New(new), blaze_own::testing::heap().shared())
+    let status = run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("build/run failed: {e}"));
     // 4 + 4 + 4 + 5 + 6 + 9 (counts = 32) + (70 + 6 = 76) + (71 + 6 = 77) = 185.
     assert_eq!(status, 185);

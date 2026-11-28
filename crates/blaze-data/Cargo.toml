@@ -16,6 +16,8 @@ doctest = false
 [dependencies]
 # `String`, `Vec`: every owner takes the caller's allocator.
 blaze-own.workspace = true
+# A byte string's digits in a value's debug form (`h'..'`); on blaze-own alone.
+blaze-hex.workspace = true
 
 [features]
 # `ToValue`/`FromValue` for std's `String`, `Vec` and (unix) `PathBuf`, for callers that still

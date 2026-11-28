@@ -32,7 +32,7 @@
 //!   fixed at the take. Under `Visibility::AfterCommit` (arena.rs), a key put before it and not
 //!   yet committed is absent too: a private arena put is in no segment. Evidence: the same test
 //!   (its oracle), and its controls
-//!   [`tests::the_oracle_catches_a_snapshot_that_sees_an_uncommitted_put`]. Under
+//!   [`tests::the_oracle_catches_every_snapshot_plant`] (`CommitsFirst`). Under
 //!   `Visibility::InArena`, a key put before the take reads its exact bytes through it from the
 //!   shared arena (the take seals the puts since the last into a run; the view holds the arena
 //!   and its runs' and blocks' watermarks at the take, so a later put is absent): evidence in
@@ -41,7 +41,7 @@
 //! A snapshot is taken from a WHOLE store ([`Lent::snapshot_in`] maps every segment first,
 //! [`Lent::map_all`]): a lazy store has rows not mapped yet, and a snapshot over it would answer
 //! "absent" for a committed key (control:
-//! [`tests::the_oracle_catches_a_snapshot_over_a_lazy_store`]). It never maps, fetches or falls
+//! [`tests::the_oracle_catches_every_snapshot_plant`], `SkipsMapAll`). It never maps, fetches or falls
 //! back to the `Lent` (rule 3): absent through a snapshot is absent from what it lists.
 //!
 //! THE ENGINE'S USE. The phase loop commits its puts (`CommandStore::commit_puts`), takes one
@@ -65,7 +65,7 @@
 //! index search.
 
 use core::fmt;
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_core::{Driver, Mapping};
 use blaze_own::Share;
@@ -95,6 +95,8 @@ const _: () = assert!(SNAPSHOT_SEGMENTS_MOST >= 1024, "no store the old cap admi
 
 /// Why a snapshot could not be taken or read, by name (rule 19).
 #[derive(Clone, Debug)]
+// An error of this type is propagated, matched by variant, or given to bstd::error::ignored (errors-must-be-handled.md).
+#[blaze::must_handle]
 pub enum SnapshotError {
     /// The store's owner refused while making the store whole for the snapshot (`doing`).
     Lent { doing: &'static str, why: LentError },

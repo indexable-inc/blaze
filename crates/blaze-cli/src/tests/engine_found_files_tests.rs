@@ -223,7 +223,7 @@ fn a_found_file_s_body_edit_on_the_ready_driver_is_the_literal_twin_s() {
         let io = world(32, &[("src/lib.rs", lib), ("src/a.rs", GOOD)]);
         write(&io, "src/a.rs", BAD);
         let mut ready = opts(&io, 2, false);
-        ready.driver = crate::engine_ready_edit::Driver::Ready;
+        ready.driver = Some(crate::engine_ready_edit::Driver::Ready);
         let before = stdout(&io).len();
         let (_, checked) = super::engine_check_tests::engine_opts(&io, ready);
         let printed = stdout(&io).split_off(before);

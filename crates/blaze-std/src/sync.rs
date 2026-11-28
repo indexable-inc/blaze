@@ -11,6 +11,7 @@
 //! | readers that never block a writer who replaces the whole value | [`Swap`] |
 //! | compute a key once while others asking for it wait | [`Flight`] |
 //! | make one value once while others asking for it wait | [`Once`] |
+//! | cache a pure function's value per key, shared by threads, never waiting | [`Memo`] (its compute [`Immutable`]) |
 //! | hand values from one task to another | [`Chan`] (bounded only) |
 //! | count, flag, publish once, number events | [`Counter`], [`Flag`], [`PublishOnce`], [`Seq`] |
 //! | hold two locks | [`RankedLock`], in rank order ([`ranks`]) |
@@ -49,6 +50,8 @@
 
 #[expect(unsafe_code, reason = "`PublishOnce`'s one slot, written once before it is published, with its SAFETY")]
 mod atomics;
+// `parties` tasks wait for each other, each under its own `Cx`.
+mod barrier;
 pub mod chan;
 pub mod flight;
 pub mod freeze;
@@ -63,8 +66,14 @@ mod once_tests;
 // A value one owner fills once while readers read it in place or wait through their `Cx`
 // (D179's PUBLISHED).
 mod published;
+// A value per key computed by a pure function outside every lock, the first publish kept,
+// read lock-free in place (D179's CLAIMED, each value PUBLISHED; shared-memo.md).
+#[expect(unsafe_code, reason = "`Memo`'s published entry and table pointers and its `Send`/`Sync`/`Immutable` impls, with their SAFETY")]
+mod memo;
 
 pub use atomics::{Counter, Flag, PublishOnce, Seq};
+pub use memo::{Agree, AssumedPure, Immutable, MEMO_SHARDS, Memo, MemoError, MemoOpts, MemoTryError};
+pub use barrier::{Arrived, Barrier, BarrierError, BarrierOpts};
 pub use chan::{Chan, Closed, RecvError, SendError};
 pub use flight::{Flight, FlightError};
 pub use freeze::{Building, Frozen};

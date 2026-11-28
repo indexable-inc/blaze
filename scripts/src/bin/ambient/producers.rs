@@ -41,7 +41,7 @@
 //! class is closed by the type (a result key takes a `ProducerId<P>`, decision D105), not here.
 
 use super::heap::{
-    ColumnSpec, RatchetCounts, RatchetSite, TableListError, TablePolicy, added_since, check_table_problems, load_table_rows,
+    ColumnSpec, RatchetCounts, RatchetSite, TableListError, TablePolicy, check_table_problems, load_table_rows, table_base,
     parse_table_rows, render_table, report_problems, write_table,
 };
 use super::*;
@@ -62,7 +62,9 @@ call's literal domain or a domain constant (one passed to `Hasher::new`, `Conten
 A domain separator (a kind of key and at most one layout number: "blaze-drive task key 1") and an
 integer FORMAT constant are never counted.
   producers-check  each crate at or under its row; with "base", an over names the added lines
-  producers-write  rewrite the list from the tree (refused when a crate rose: it only falls)
+  producers-write  rewrite the list from the tree (refused when a crate rose: it only falls; given
+                   "base", a crate files moved into whole is first held at what they held there,
+                   and a moved file that grew is refused, by the check too)
   producers-sites  every counted string outside tests, `crate<TAB>path:line<TAB>why<TAB>text`
 "#;
 
@@ -71,7 +73,7 @@ pub(super) const PRODUCERS_LIST: &str = "tools/ratchets/producer-strings.txt";
 
 const PRODUCERS_HEADER: &str = "# The typed-in producer strings in key code (decision D105), outside test code, by crate (its\n\
                                 # directory under crates/): a hash domain with a date, two or more numbers, a name for\n\
-                                # code, or a literal passed to `producer(..)`. Only falls; a crate with no row is held to 0.\n\
+                                # code, or a literal passed to `producer(..)`. Only falls; a crate with no row is held to 0, except by a file moved in whole from another crate, counted as it stood at the base.\n\
                                 # The way down: the producer's id from the entry's table (`blaze_ids::producer`).\n\
                                 # Written by scripts/src/bin/ambient.rs (`{\"command\": \"producers-write\"}`), checked by\n\
                                 # `{\"command\": \"producers-check\"}`.\n\
@@ -405,16 +407,22 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         }
         return;
     }
-    let (listed, rows) = load_table_rows(&PRODUCERS_POLICY, root, command == "producers-write");
+    let (listed, mut rows) = load_table_rows(&PRODUCERS_POLICY, root, command == "producers-write");
+    let at_base = base.map(|base| table_base(&PRODUCERS_POLICY, root, base, &counts, |_: &ProducerUse| 0, count_producers));
+    let grown = || at_base.as_ref().map_or(Vec::new(), |at| at.moves.grown(PRODUCERS_LIST, &[], PRODUCERS_POLICY.rule));
     if command == "producers-write" {
-        // The first write takes the tree as it stands; after it, rows only fall.
-        let over = if listed.is_some() { producer_problems_rows(&counts, &rows, None).0 } else { Vec::new() };
+        // The first write takes the tree as it stands; after it, rows only fall, but for a crate
+        // files moved into whole, given `base` (`TableBase::raise`).
+        if let Some(at) = &at_base {
+            at.raise(&mut rows);
+        }
+        let over = if listed.is_some() { [producer_problems_rows(&counts, &rows, None).0, grown()].concat() } else { Vec::new() };
         write_table(PRODUCERS_LIST, root, &over, &render_producers(&counts));
         println!("{SCRIPT}: wrote {PRODUCERS_LIST}: {total} producer strings outside tests ({in_tests} in tests, not held)");
         return;
     }
-    let added = base.map(|base| added_since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())));
-    let (over, under) = producer_problems_rows(&counts, &rows, added.as_ref());
+    let (mut over, under) = producer_problems_rows(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
+    over.extend(grown());
     report_problems(&over, &under);
     println!("{SCRIPT}: {total} producer strings outside tests, each crate at or under its row in {PRODUCERS_LIST}");
 }

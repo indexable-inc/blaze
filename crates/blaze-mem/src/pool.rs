@@ -637,7 +637,7 @@ impl<T> Clone for Shared<'_, T> {
     fn clone(&self) -> Self {
         let before = self.counted().owners.fetch_add(1, Ordering::Relaxed);
         if before >= MAX_OWNERS {
-            std::process::abort();
+            crate::sync::abort();
         }
         Shared { pool: self.pool, index: self.index, ptr: self.ptr }
     }

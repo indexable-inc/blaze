@@ -1,16 +1,23 @@
 //! [`OsString`] and [`PathBuf`] in an allocator, on unix, where an `OsStr` is any bytes.
+//!
+//! Their bytes are a `blaze_own::Vec<u8, A>`; `std` is named for `OsStr`, `OsStrExt` and `Path`
+//! alone, the borrowed forms they deref to: a bridge kept for the callers not yet moved. The
+//! forms new code takes are blaze-own's, beside it: `OsString::as_host` gives a
+//! [`blaze_own::OsStr`], `PathBuf::as_host_path` a [`blaze_own::HostPath`] and
+//! `PathBuf::as_rooted` a [`blaze_own::RootedPath`]; when the last std caller has moved, `Deref`
+//! switches to them and std's names go.
 
-use std::{
-    alloc::Allocator,
+use core::alloc::Allocator;
+use core::{
     borrow::Borrow,
     cmp::Ordering,
-    ffi::OsStr,
     fmt,
     hash::{Hash, Hasher},
     ops::Deref,
-    os::unix::ffi::OsStrExt,
-    path::Path,
 };
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+use blaze_own::Vec;
 
 use super::String;
 
@@ -102,11 +109,44 @@ impl<A: Allocator> OsString<A> {
     pub fn into_path_buf(self) -> PathBuf<A> {
         PathBuf { bytes: self.bytes }
     }
+
+    /// The bytes as blaze-own's [`blaze_own::OsStr`], the form new code takes (std's `OsStr`,
+    /// which `Deref` still gives, stays for the callers not yet moved). Free.
+    #[inline]
+    pub fn as_host(&self) -> &blaze_own::OsStr {
+        blaze_own::OsStr::from_bytes(&self.bytes)
+    }
+
+    /// A copy of `text` in `alloc`; one allocation of its length, panicking with an
+    /// `AllocFailure` when refused (as `from_os_str_in`).
+    pub fn from_host_in(text: &blaze_own::OsStr, alloc: A) -> OsString<A> {
+        let mut bytes = Vec::with_capacity_in(text.len(), alloc);
+        bytes.extend_from_slice(text.as_bytes());
+        OsString { bytes }
+    }
+
+    /// Appends `text`.
+    #[inline]
+    pub fn push_host(&mut self, text: &blaze_own::OsStr) {
+        self.bytes.extend_from_slice(text.as_bytes());
+    }
+}
+
+impl<A: Allocator> AsRef<blaze_own::OsStr> for OsString<A> {
+    fn as_ref(&self) -> &blaze_own::OsStr {
+        self.as_host()
+    }
+}
+
+impl<A: Allocator> AsRef<blaze_own::HostPath> for OsString<A> {
+    fn as_ref(&self) -> &blaze_own::HostPath {
+        blaze_own::HostPath::from_bytes(&self.bytes)
+    }
 }
 
 impl<A: Allocator> From<String<A>> for OsString<A> {
     fn from(text: String<A>) -> OsString<A> {
-        OsString { bytes: super::into_std_bytes(text) }
+        OsString { bytes: text.into_bytes() }
     }
 }
 
@@ -312,6 +352,41 @@ impl<A: Allocator> PathBuf<A> {
         OsString { bytes: self.bytes }
     }
 
+    /// The path as blaze-own's [`blaze_own::HostPath`], the form new code takes (std's `Path`,
+    /// which `Deref` still gives, stays for the callers not yet moved). Free. Note the two
+    /// compare differently: `HostPath` by bytes, std's `Path` (and so this type's `Eq`) by
+    /// components, so no `Borrow<HostPath>` is offered.
+    #[inline]
+    pub fn as_host_path(&self) -> &blaze_own::HostPath {
+        blaze_own::HostPath::from_bytes(&self.bytes)
+    }
+
+    /// The path as a [`blaze_own::RootedPath`] when it starts at the root, else the refusal
+    /// naming it. One byte read.
+    #[inline]
+    pub fn as_rooted(&self) -> Result<&blaze_own::RootedPath, blaze_own::NotRooted<'_>> {
+        blaze_own::RootedPath::new(self.as_host_path())
+    }
+
+    /// A copy of `path` in `alloc`; one allocation of its length, panicking with an
+    /// `AllocFailure` when refused (as `from_path_in`).
+    pub fn from_host_path_in(path: &blaze_own::HostPath, alloc: A) -> PathBuf<A> {
+        let mut bytes = Vec::with_capacity_in(path.as_bytes().len(), alloc);
+        bytes.extend_from_slice(path.as_bytes());
+        PathBuf { bytes }
+    }
+
+    /// [`PathBuf::push`] for a [`blaze_own::HostPath`]: a rooted `path` replaces it; otherwise
+    /// a `/` goes between unless it already ends in one or is empty.
+    pub fn push_host(&mut self, path: &blaze_own::HostPath) {
+        if path.is_rooted() {
+            self.bytes.clear();
+        } else if self.bytes.last().is_some_and(|&last| last != b'/') {
+            self.bytes.push(b'/');
+        }
+        self.bytes.extend_from_slice(path.as_bytes());
+    }
+
     #[inline]
     pub fn into_bytes(self) -> Vec<u8, A> {
         self.bytes
@@ -320,7 +395,7 @@ impl<A: Allocator> PathBuf<A> {
 
 impl<A: Allocator> From<String<A>> for PathBuf<A> {
     fn from(text: String<A>) -> PathBuf<A> {
-        PathBuf { bytes: super::into_std_bytes(text) }
+        PathBuf { bytes: text.into_bytes() }
     }
 }
 
@@ -348,6 +423,18 @@ impl<A: Allocator> AsRef<Path> for PathBuf<A> {
 impl<A: Allocator> AsRef<OsStr> for PathBuf<A> {
     fn as_ref(&self) -> &OsStr {
         self.as_os_str()
+    }
+}
+
+impl<A: Allocator> AsRef<blaze_own::HostPath> for PathBuf<A> {
+    fn as_ref(&self) -> &blaze_own::HostPath {
+        self.as_host_path()
+    }
+}
+
+impl<A: Allocator> AsRef<blaze_own::OsStr> for PathBuf<A> {
+    fn as_ref(&self) -> &blaze_own::OsStr {
+        blaze_own::OsStr::from_bytes(&self.bytes)
     }
 }
 
@@ -409,5 +496,34 @@ impl<A: Allocator> PartialEq<Path> for PathBuf<A> {
 impl<A: Allocator> PartialEq<&Path> for PathBuf<A> {
     fn eq(&self, other: &&Path) -> bool {
         self.as_path() == *other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::{HostPath, Inline, OsStr};
+
+    use super::{OsString, PathBuf};
+
+    /// The blaze-own views see exactly the bytes std's do, and `push_host` joins as `push`:
+    /// std's form is the oracle, in an inline buffer (no heap).
+    #[test]
+    fn host_views_match_the_std_bridge() {
+        let buffer = Inline::<256>::new();
+        let mut path = PathBuf::from_host_path_in(HostPath::from_text("/a"), &buffer);
+        path.push_host(HostPath::from_text("b"));
+        let mut theirs = PathBuf::from_path_in("/a", &buffer);
+        theirs.push("b");
+        assert_eq!(path.as_host_path().as_bytes(), theirs.as_os_str().as_encoded_bytes());
+        assert_eq!(path.as_rooted().ok().map(|rooted| rooted.as_bytes()), Some(&b"/a/b"[..]));
+        path.push_host(HostPath::from_text("/root"));
+        assert_eq!(path.as_host_path().as_bytes(), b"/root");
+        let relative = PathBuf::from_host_path_in(HostPath::from_text("x"), &buffer);
+        assert!(relative.as_rooted().is_err());
+
+        let mut text = OsString::from_host_in(OsStr::from_bytes(b"k\xff"), &buffer);
+        text.push_host(OsStr::from_text("v"));
+        assert_eq!(text.as_host().as_bytes(), text.as_os_str().as_encoded_bytes());
+        assert_eq!(text.as_host().as_bytes(), b"k\xffv");
     }
 }

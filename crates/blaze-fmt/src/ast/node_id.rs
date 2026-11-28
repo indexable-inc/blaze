@@ -1,7 +1,7 @@
 //! Node ids, as `compiler/rustc_ast/src/node_id.rs` at rust-lang/rust 12433c307 (MIT or
 //! Apache-2.0) has them. Nothing is resolved here, so every node carries the dummy id.
 
-use std::fmt;
+use core::fmt;
 
 use crate::span::LocalExpnId;
 

@@ -22,6 +22,8 @@ blaze-own.workspace = true
 blaze-text.workspace = true
 # `Hasher::new_derive_key`: a rule set's identity, which joins every finding record's key.
 blaze-blake3.workspace = true
+# FNV-1a's one home: `variants`' module hash. The examples also take `HashMap`/`HashSet` from it.
+blaze-hash.workspace = true
 # `memchr`, `memrchr`: line bounds, for the rules that read the comment above a site.
 blaze-memchr.workspace = true
 # `Item`: an outline's entries, which `Units::plan` makes a file's lint units of.
@@ -32,10 +34,13 @@ blaze-phf.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
-# `Alloc::global()`: the handle the tests and the example lint in.
+# `testing`: the heap the tests lint in.
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# `outline`: a file's items, whose own bytes the tests and the example lint one by one.
+# `outline`: a file's items, whose own bytes the tests and the examples lint one by one.
 blaze-file-items.workspace = true
+# The examples are bstd programs: output, clock, arguments, folder and heap are grants; `run`
+# times its files on the pool with `par::reduce`.
+blaze-std.workspace = true
 
 [lints]
 workspace = true

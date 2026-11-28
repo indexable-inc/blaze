@@ -42,7 +42,10 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     /// iteratively up to a fixed depth bound.
     pub(crate) fn ground(&mut self, ty: PTy) -> Result<PTy, BuildError> {
         const MAX_OVERLAY_DEPTH: u32 = 32;
-        if !matches!(self.v.own_ty(ty), Ok(Some(_))) {
+        // A handle past the overlay (`Err(BadRow)`) is a malformed body, never a record handle:
+        // reading it in `from` would ground another type.
+        let own = self.v.own_ty(ty).map_err(|_| self.malformed("a type handle past the body's own overlay"))?;
+        if own.is_none() {
             return ground(self.from, ty, self.subst.args, self.subst.ground, self.subst.scratch, self.adts.facts()).map_err(|e| self.facts(e));
         }
         enum Frame<A: Allocator> {
@@ -66,7 +69,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         let mut cur_ty = ty;
         let mut cur_depth: u32 = 0;
         loop {
-            let mut resolved = if let Ok(Some(node)) = self.v.own_ty(cur_ty) {
+            let own = self.v.own_ty(cur_ty).map_err(|_| self.malformed("a type handle past the body's own overlay"))?;
+            let mut resolved = if let Some(node) = own {
                 if cur_depth >= MAX_OVERLAY_DEPTH {
                     return Err(self.unsupported("a deeply nested type of the body's own overlay"));
                 }

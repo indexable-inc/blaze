@@ -34,7 +34,7 @@ fn key(n: u32) -> Key {
     Key(key)
 }
 
-fn message(panic: &(dyn std::any::Any + Send)) -> String {
+fn message(panic: &(dyn core::any::Any + Send)) -> String {
     panic
         .downcast_ref::<String>()
         .cloned()
@@ -101,11 +101,7 @@ fn a_job_waiting_on_a_key_nobody_will_finish_fails_naming_the_key() {
             move |it| _ = tx.send(it.map_err(|it| message(&*it))),
         );
     }
-    let named = at.0.iter().fold(String::new(), |mut text, byte| {
-        use std::fmt::Write as _;
-        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
-        text
-    });
+    let named = blaze_hex::Hex(&at.0);
     for _ in 0..2 {
         let failed = rx
             .recv_timeout(LONG)
@@ -195,13 +191,6 @@ fn a_stall_inside_a_scope_fails_its_job_before_its_caller() {
     );
 }
 
-fn hex(key: Key) -> String {
-    key.0.iter().fold(String::new(), |mut text, byte| {
-        use std::fmt::Write as _;
-        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
-        text
-    })
-}
 
 /// The poolborrow stall (2026-11-02): the daemon's loop thread joins the wait graph at its
 /// first query (a client, a thread on no fiber) and then runs, waiting on nothing in it, for
@@ -255,7 +244,7 @@ fn a_client_thread_in_the_graph_does_not_hide_a_stall_of_the_pools_jobs() {
             .expect_err("a stalled job fails");
         assert!(failed.starts_with("stalled: "), "{failed}");
         assert!(
-            failed.contains(&format!("key {}, claimed by job ", hex(at))),
+            failed.contains(&format!("key {}, claimed by job ", blaze_hex::Hex(&at.0))),
             "the stall names the key: {failed}"
         );
     }
@@ -296,14 +285,14 @@ fn a_wait_on_a_key_a_still_client_holds_fails_once_the_outside_says_it_is_quiet(
     });
     let said = waits.expect("found").to_string();
     assert!(
-        said.contains(&format!("waits for key {}, claimed by job ", hex(at))),
+        said.contains(&format!("waits for key {}, claimed by job ", blaze_hex::Hex(&at.0))),
         "the stall names the key and its claimer: {said}"
     );
     let failed =
         rx.recv_timeout(LONG).expect("the waiter fails within LONG").expect_err("the waiter fails");
     assert!(failed.starts_with("stalled: "), "{failed}");
     assert!(
-        failed.contains(&format!("key {}, claimed by job ", hex(at))),
+        failed.contains(&format!("key {}, claimed by job ", blaze_hex::Hex(&at.0))),
         "the waiter's failure names the key: {failed}"
     );
     sched::key_done(at);

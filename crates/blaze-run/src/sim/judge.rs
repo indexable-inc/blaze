@@ -11,7 +11,7 @@
 //! `test sim::judge::a_judge_pairing_by_position_misses_a_deletion_then_an_addition ... ok`,
 //! `test sim::judge::each_kind_says_its_words_and_round_trips ... ok`.
 
-use blaze_own::{AVec, Alloc, Vec as OwnVec};
+use blaze_own::{AVec, Vec as OwnVec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -233,7 +233,7 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
     let asked_reads = drawn.iter().filter(|one| one.has_head).fold(0, |all, one| all | one.reads);
     let reads: Vec<(ReadName, ReadDigest)> =
         (0..READS).filter(|k| bit(asked_reads, *k)).map(|k| (read(k), ReadDigest(key(80 + k)))).collect();
-    let head_bytes = encode(&rows, &reads, Alloc::global()).map_err(harness)?;
+    let head_bytes = encode(&rows, &reads, blaze_own::testing::heap().alloc()).map_err(harness)?;
     let head = Head::open(head_bytes.as_slice()).map_err(harness)?;
 
     let mut moved: Vec<FnName> = (0..CODE).filter(|k| bit(code_moved, *k)).map(code).collect();
@@ -254,7 +254,7 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
         base_checkout: CheckoutKey(key(1)),
         tree_checkout: CheckoutKey(key(2)),
     };
-    let mut out: AVec<'_, JudgeFinding> = OwnVec::new_in(Alloc::global());
+    let mut out: AVec<'_, JudgeFinding> = OwnVec::new_in(blaze_own::testing::heap().alloc());
     judge(&change, &mut out).map_err(harness)?;
     let got: Vec<(TestId, Kind)> = out.as_slice().iter().map(|finding| (finding.test, finding.kind())).collect();
 
@@ -347,7 +347,7 @@ fn each_kind_says_its_words_and_round_trips() {
         })
         .collect();
     let reads = [(read(0), ReadDigest(key(80))), (read(1), ReadDigest(key(81)))];
-    let head_bytes = encode(&rows, &reads, Alloc::global()).expect("the head encodes");
+    let head_bytes = encode(&rows, &reads, blaze_own::testing::heap().alloc()).expect("the head encodes");
     let head = Head::open(head_bytes.as_slice()).expect("the head opens");
     let mut moved = vec![code(0), own(0), own(5)];
     moved.sort();
@@ -361,7 +361,7 @@ fn each_kind_says_its_words_and_round_trips() {
         base_checkout: CheckoutKey(key(1)),
         tree_checkout: CheckoutKey(key(2)),
     };
-    let mut out: AVec<'_, JudgeFinding> = OwnVec::new_in(Alloc::global());
+    let mut out: AVec<'_, JudgeFinding> = OwnVec::new_in(blaze_own::testing::heap().alloc());
     judge(&change, &mut out).expect("the change is judged");
     let mut text = String::new();
     for finding in out.as_slice() {

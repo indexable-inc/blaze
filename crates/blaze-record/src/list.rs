@@ -14,7 +14,8 @@
 
 #![blaze::sans_io]
 
-use core::{alloc::Allocator, fmt};
+use core::alloc::Allocator;
+use core::fmt;
 
 use blaze_ids::ContentId;
 use blaze_own::Vec as OwnVec;

@@ -93,13 +93,13 @@ pub fn io_uring_setup_errno() -> Option<i32> {
     // SAFETY: a null `io_uring_params`, which a kernel that takes the call refuses (`EFAULT`)
     // before it makes anything.
     let made = unsafe {
-        libc::syscall(linux::nr::IO_URING_SETUP as core::ffi::c_long, 8u32, std::ptr::null_mut::<core::ffi::c_void>())
+        libc::syscall(linux::nr::IO_URING_SETUP as core::ffi::c_long, 8u32, core::ptr::null_mut::<core::ffi::c_void>())
     };
     assert!(made < 0, "io_uring_setup with no parameters made a ring");
     std::io::Error::last_os_error().raw_os_error()
 }
 
-fn message(panic: &(dyn std::any::Any + Send)) -> &str {
+fn message(panic: &(dyn core::any::Any + Send)) -> &str {
     match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
         (Some(it), _) => *it,
         (_, Some(it)) => it.as_str(),

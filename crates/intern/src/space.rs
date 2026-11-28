@@ -22,15 +22,13 @@
 //! - [`Slots`] reads committed region words as atomic pointers in place: the safe version is
 //!   a `Vec` behind a lock, as an ID column grows while others read it.
 
-use std::{
+use core::{
     alloc::Layout,
     marker::PhantomData,
     ptr::NonNull,
-    sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
 };
+use std::sync::OnceLock;
 
 use blaze_mem::{Region, Tag};
 
@@ -129,7 +127,7 @@ pub(crate) fn zeroed<T: Zeroed>(len: usize) -> &'static [T] {
     // SAFETY: `claim` gives `len * size_of::<T>()` committed bytes aligned for `T`, all zero
     // (fresh pages, claimed by no one before) and never freed; zero bytes are a `T` (`Zeroed`),
     // so every element is initialized. A wrong length or alignment would read past the claim.
-    unsafe { std::slice::from_raw_parts(at.as_ptr(), len) }
+    unsafe { core::slice::from_raw_parts(at.as_ptr(), len) }
 }
 
 /// `value` moved into fresh claimed space, never dropped or freed: `Box::leak` without the
@@ -175,7 +173,7 @@ pub(crate) struct Published<T: 'static> {
 
 impl<T: 'static> Published<T> {
     pub(crate) fn new() -> Published<T> {
-        Published { at: AtomicPtr::new(std::ptr::null_mut()), _shares: PhantomData }
+        Published { at: AtomicPtr::new(core::ptr::null_mut()), _shares: PhantomData }
     }
 
     /// What was stored last, as `order` sees it; `None` before the first store.
@@ -190,7 +188,7 @@ impl<T: 'static> Published<T> {
 
     #[inline]
     pub(crate) fn store(&self, value: &'static T, order: Ordering) {
-        self.at.store(std::ptr::from_ref(value).cast_mut(), order);
+        self.at.store(core::ptr::from_ref(value).cast_mut(), order);
     }
 }
 
@@ -265,7 +263,7 @@ pub(crate) struct Slots<T> {
 #[cfg(blaze_check)]
 impl<T> Slots<T> {
     pub(crate) fn new() -> Slots<T> {
-        Slots { levels: std::array::from_fn(|_| crate::sync::OnceLock::new()) }
+        Slots { levels: core::array::from_fn(|_| crate::sync::OnceLock::new()) }
     }
 
     fn level(index: usize) -> (usize, usize) {
@@ -282,7 +280,7 @@ impl<T> Slots<T> {
         let (level, at) = Self::level(index);
         // alloc: the model checker's build only, once a doubling of the column
         let slots = self.levels[level].get_or_init(|| {
-            (0..1usize << level).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect()
+            (0..1usize << level).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect()
         });
         &slots[at]
     }
@@ -307,7 +305,7 @@ mod tests {
                                 assert_eq!(at.as_ptr().addr() % align.max(LINE), 0);
                                 // SAFETY: `claim` gave `size.max(1)` committed bytes.
                                 let bytes =
-                                    unsafe { std::slice::from_raw_parts(at.as_ptr(), size) };
+                                    unsafe { core::slice::from_raw_parts(at.as_ptr(), size) };
                                 assert!(bytes.iter().all(|&byte| byte == 0), "fresh space is zero");
                                 // SAFETY: as above; the bytes are this claim's alone.
                                 unsafe { at.as_ptr().write_bytes(0xa5, size.max(1)) };
@@ -364,7 +362,7 @@ mod tests {
         assert!(slots.get(0).is_none_or(|slot| slot.load(Ordering::Relaxed).is_null()));
         let value = place(5u64);
         let far = 1 << 20;
-        slots.ensure(far).store(std::ptr::from_ref(value).cast_mut(), Ordering::Release);
+        slots.ensure(far).store(core::ptr::from_ref(value).cast_mut(), Ordering::Release);
         assert_eq!(
             slots.get(far).unwrap().load(Ordering::Acquire),
             std::ptr::from_ref(value).cast_mut()

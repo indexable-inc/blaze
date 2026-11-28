@@ -22,7 +22,7 @@
 //! address's call: its offset is the return address's own), and why the walk ended
 //! ([`WalkEnd`]). `null`: the host's handler does not walk (not AArch64).
 
-use core::alloc::Allocator;
+use crate::sink::Bytes;
 
 use super::cbor::{Reader, Writer};
 use super::run::Symbol;
@@ -256,7 +256,7 @@ pub struct Fault {
     pub callers: Option<Callers>,
 }
 
-fn write_callers<A: Allocator>(to: &mut Writer<'_, A>, callers: Option<Callers>) {
+fn write_callers<O: Bytes>(to: &mut Writer<'_, O>, callers: Option<Callers>) {
     let Some(callers) = callers else {
         to.null();
         return;
@@ -307,7 +307,7 @@ fn read_callers(from: &mut Reader<'_>) -> Result<Option<Callers>, WireError> {
     Ok(Some(Callers { len: len as u8, ret, at, end }))
 }
 
-fn write_around<A: Allocator>(to: &mut Writer<'_, A>, around: Option<Around>) {
+fn write_around<O: Bytes>(to: &mut Writer<'_, O>, around: Option<Around>) {
     let Some(around) = around else {
         to.null();
         return;
@@ -337,7 +337,7 @@ fn read_around(from: &mut Reader<'_>) -> Result<Option<Around>, WireError> {
     Ok(Some(Around { start, len: read.len() as u8, bytes }))
 }
 
-fn write_words<A: Allocator>(to: &mut Writer<'_, A>, words: &[u64]) {
+fn write_words<O: Bytes>(to: &mut Writer<'_, O>, words: &[u64]) {
     to.array(words.len());
     for &word in words {
         to.uint(word);
@@ -356,7 +356,7 @@ fn read_words<const N: usize>(from: &mut Reader<'_>, what: &'static str) -> Resu
     Ok(words)
 }
 
-fn write_regs<A: Allocator>(to: &mut Writer<'_, A>, regs: Option<Regs>) {
+fn write_regs<O: Bytes>(to: &mut Writer<'_, O>, regs: Option<Regs>) {
     match regs {
         None => to.null(),
         Some(Regs::Arm64(a)) => {
@@ -415,7 +415,7 @@ fn read_regs(from: &mut Reader<'_>) -> Result<Option<Regs>, WireError> {
     }
 }
 
-fn write_spot<A: Allocator>(to: &mut Writer<'_, A>, spot: Option<Spot>) {
+fn write_spot<O: Bytes>(to: &mut Writer<'_, O>, spot: Option<Spot>) {
     let Some(spot) = spot else {
         to.null();
         return;
@@ -449,7 +449,7 @@ fn read_spot(from: &mut Reader<'_>) -> Result<Option<Spot>, WireError> {
 }
 
 /// Writes the variant's body.
-pub(super) fn write<A: Allocator>(to: &mut Writer<'_, A>, fault: &Fault) {
+pub(super) fn write<O: Bytes>(to: &mut Writer<'_, O>, fault: &Fault) {
     variant(to, NAME, 9);
     to.text("at");
     write_spot(to, fault.at);

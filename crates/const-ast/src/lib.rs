@@ -39,6 +39,9 @@
 #![cfg_attr(not(blaze_const_eval), forbid(unsafe_code))]
 #![cfg_attr(blaze_const_eval, deny(unsafe_code))]
 #![cfg_attr(blaze_const_eval, feature(intrinsics))]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 mod builder;
 mod kinds;

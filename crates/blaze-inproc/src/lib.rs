@@ -810,10 +810,11 @@ impl CellView {
 /// Whether AArch64 lets one thread change `instruction` while another may run it (Arm ARM
 /// B2.2.5, "concurrent modification and execution of instructions").
 pub(crate) fn is_concurrently_modifiable(instruction: u32) -> bool {
-    let b_or_bl = instruction & 0x7c00_0000 == 0x1400_0000;
-    let nop = instruction == 0xd503_201f;
+    use blaze_code::a64::{B_OR_BL, BRK, NOP};
+    let b_or_bl = instruction & B_OR_BL.0 == B_OR_BL.1;
+    let nop = instruction == NOP;
     let isb = instruction == 0xd503_3fdf;
-    let brk = instruction & 0xffe0_001f == 0xd420_0000;
+    let brk = instruction & BRK.0 == BRK.1;
     let svc = instruction & 0xffe0_001f == 0xd400_0001;
     b_or_bl || nop || isb || brk || svc
 }

@@ -19,9 +19,10 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_cas::plain::Namespace;
+use blaze_own::{Alloc, CollectIn, Vec};
 
 use crate::{
-    name::{self, BadName, Toolchain},
+    name::{self, BadName, ObjectName, Toolchain},
     shard::Root,
 };
 
@@ -47,28 +48,29 @@ pub struct Policy {
 pub const POLICY: Policy = Policy { keep: 7, idle_s: 14 * 86_400, grace: 64 };
 
 /// The prefixes of toolchains to delete, sorted.
-pub fn toolchains(namespace: Namespace, current: &Toolchain, seen: &[Seen], now_s: u64, policy: Policy) -> Result<Vec<String>, BadName> {
-    let mut by_use: Vec<&Seen> = seen.iter().collect();
-    by_use.sort_by(|a, b| b.last_push.cmp(&a.last_push).then(a.toolchain.cmp(&b.toolchain)));
-    let mut out = Vec::new();
+pub fn toolchains<'a>(namespace: Namespace, current: &Toolchain, seen: &[Seen], now_s: u64, policy: Policy, alloc: Alloc<'a>) -> Result<Vec<ObjectName, Alloc<'a>>, BadName> {
+    let mut by_use: Vec<&Seen, Alloc<'a>> = seen.iter().collect_in(alloc);
+    // A total order (last push, then name), so an unstable sort is exact.
+    by_use.sort_unstable_by(|a, b| b.last_push.cmp(&a.last_push).then(a.toolchain.cmp(&b.toolchain)));
+    let mut out = Vec::new_in(alloc);
     for (rank, it) in by_use.into_iter().enumerate() {
         if it.toolchain == *current || rank < policy.keep || now_s.saturating_sub(it.last_push) <= policy.idle_s {
             continue;
         }
         out.push(name::toolchain_prefix(namespace, &it.toolchain)?);
     }
-    out.sort();
+    out.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
     Ok(out)
 }
 
 /// The index generations under `root`'s toolchain to delete: listed, not named by a run, and
 /// older than the root by more than the grace.
-pub fn generations(root: &Root, listed: &[u64], policy: Policy) -> Vec<u64> {
-    let mut out: Vec<u64> = listed
+pub fn generations<'a>(root: &Root<'_>, listed: &[u64], policy: Policy, alloc: Alloc<'a>) -> Vec<u64, Alloc<'a>> {
+    let mut out: Vec<u64, Alloc<'a>> = listed
         .iter()
         .copied()
         .filter(|g| !root.runs.iter().any(|run| run.generation == *g) && root.generation.saturating_sub(*g) > policy.grace)
-        .collect();
+        .collect_in(alloc);
     out.sort_unstable();
     out.dedup();
     out

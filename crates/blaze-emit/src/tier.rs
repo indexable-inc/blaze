@@ -8,7 +8,7 @@ use blaze_lir::Verified;
 use blaze_own::Alloc;
 use blaze_tier::{Arch, Emitted, Machine, Names, Tier, TierError, TierName};
 
-use crate::{EmitError, Isa, Os, RecordEmitError, emit_record};
+use crate::{EmitError, Isa, Os, RecordEmitError, Selector, emit_record};
 
 /// The Reference tier: every value in its stack cell, arm64 only.
 pub struct Reference;
@@ -59,6 +59,27 @@ fn refused(error: RecordEmitError) -> TierError {
         RecordEmitError::Emit(EmitError::Asm { inst, line: _, why, token: _ }) => {
             TierError::Refused { tier: TIER, inst: Some(inst), what: why }
         }
+        // The cell emitter runs no mid-end pass and no selector: these four come only from the
+        // sota tier's path (sota/mod.rs), which shares `EmitError`. Each is carried with its
+        // identity under the tier that raised it, never as a Reference refusal.
+        RecordEmitError::Emit(EmitError::Pass { pass, error }) => {
+            TierError::Pass { tier: TierName::Sota, pass: pass.as_str(), error }
+        }
+        RecordEmitError::Emit(EmitError::PassBrokeVerify { pass, why }) => {
+            TierError::PassBrokeVerify { tier: TierName::Sota, pass: pass.as_str(), why }
+        }
+        // The selector's own refusal, which names its tier and instruction; the selector and op
+        // stay in `EmitError::Selector`, which the seam's error has no field for.
+        RecordEmitError::Emit(EmitError::Selector { selector: _, inst: _, op: _, error }) => error,
+        // The seam has no field for a `RecordFault`: the selector is kept by its own reason.
+        RecordEmitError::Emit(EmitError::SelectorRecord { selector, why: _ }) => TierError::Refused {
+            tier: TierName::Sota,
+            inst: None,
+            what: match selector {
+                Selector::Misel => "misel's machine code does not convert into a code record (a bug of misel)",
+                Selector::Isel => "isel's machine code does not convert into a code record (a bug of isel)",
+            },
+        },
         RecordEmitError::NoSymbol { of } => TierError::NoName { tier: TIER, of },
         RecordEmitError::CName { of: _ } => {
             TierError::Refused { tier: TIER, inst: None, what: "a C name given for a reference other than a function or a static" }

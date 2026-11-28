@@ -3,13 +3,13 @@
 //! baseline.
 
 use blaze_hash::hash_map::Entry;
-use std::{
+use core::{
     cell::UnsafeCell,
     ptr,
     sync::atomic::{AtomicU8, Ordering},
 };
 
-use super::{Lock, claim_flight, flight, give_way, hex, task};
+use super::{Lock, claim_flight, flight, give_way, task};
 use crate::{
     Cancelled, Key,
     sched::{self, CounterId, Wait},
@@ -50,7 +50,7 @@ pub(super) struct Sharded<V> {
 
 impl<V: Clone + Send + Sync + 'static> Sharded<V> {
     pub(super) fn new() -> Sharded<V> {
-        let count = (4 * std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+        let count = (4 * std::thread::available_parallelism().map_or(1, core::num::NonZero::get))
             .next_power_of_two()
             .max(64);
         Sharded {
@@ -94,7 +94,7 @@ impl<V: Clone + Send + Sync + 'static> Sharded<V> {
         // As the table's: a task that gave way waits for that run first (`sched::before_claim`),
         // so the oracle compares the two under one scheduler rule.
         if let Err(stuck) = sched::before_claim() {
-            panic!("{stuck}; it asked for key {} next", hex(&key));
+            panic!("{stuck}; it asked for key {} next", blaze_hex::Hex(&key.0[..8]));
         }
         let me = task(sched::job_here());
         loop {
@@ -115,7 +115,7 @@ impl<V: Clone + Send + Sync + 'static> Sharded<V> {
                 assert!(
                     entry.runner != me,
                     "key {} is asked by the task that runs it: its value depends on itself",
-                    hex(&key)
+                    blaze_hex::Hex(&key.0[..8])
                 );
                 if entry.flight == 0 {
                     entry.flight = claim_flight(entry.runner, entry.scope);
@@ -130,7 +130,7 @@ impl<V: Clone + Send + Sync + 'static> Sharded<V> {
                 && let Err(cycle) = sched::wait(Wait::Key(flight(number)))
             {
                 // alloc: a give-way's record, rare
-                sched::gave_way_on(key, hex(&key).into_boxed_str(), flight(number), &cycle);
+                sched::gave_way_on(key, blaze_hex::Hex(&key.0[..8]).to_string().into_boxed_str(), flight(number), &cycle);
                 self.unlink(&key, &waiter);
                 return Err(give_way());
             }
@@ -195,7 +195,7 @@ impl<V: Clone + Send + Sync + 'static> Sharded<V> {
                 assert!(
                     slot.get().runner != me,
                     "key {} is held by the task that holds it already",
-                    hex(&key)
+                    blaze_hex::Hex(&key.0[..8])
                 );
                 return None;
             }

@@ -15,7 +15,11 @@ doctest = false
 
 [dependencies]
 blaze-own.workspace = true
-blaze-data.workspace = true
+# Config values, `--file-lines` and `--json` through blaze-data; `std` for the impls of std's
+# `String`, `Vec` and `PathBuf`, which the crate still holds.
+blaze-data = { workspace = true, features = ["std"] }
+# `--file-lines`, macro selector overrides and the JSON emitter.
+blaze-json.workspace = true
 blaze-toml.workspace = true
 blaze-semver.workspace = true
 # The version the pinned nightly's rustfmt is built with (rust-lang/rust's Cargo.lock at
@@ -29,11 +33,12 @@ diff.workspace = true
 blaze-unicode.workspace = true
 # The iterator adaptors rustfmt's code calls (`stdx::iter`); syntax brings stdx in already.
 stdx.workspace = true
-serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 blaze-trace.workspace = true
 
+# The workspace's members, targets and editions (`workspace.rs` drives `layout` over the disk).
 blaze-manifest.workspace = true
+# A package's edition, as `layout` reads it.
+edition.workspace = true
 intern.workspace = true
 parser.workspace = true
 # The pinned nightly's lexer, cooked into rustc's tokens by `parse::lexer`.
@@ -46,6 +51,10 @@ blaze-sys.workspace = true
 
 [dev-dependencies]
 test-utils.workspace = true
+# parse/lower/tests.rs: `lowered.txt`'s per-file hash, 64-bit FNV-1a of the `Debug` text.
+blaze-hash.workspace = true
+# `testing::heap()`: the tests' allocator (emitter tests, tests/format.rs), in place of `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

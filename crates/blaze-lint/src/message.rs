@@ -328,5 +328,12 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                 _ => {}
             }
         }
+        // A module rule's (rules.rs): its kind's words.
+        module => match crate::rules::by_template(module) {
+            Some(module) => crate::rules::show(module, range, args, out),
+            None => {
+                out.str("`").str(range).str("`");
+            }
+        },
     }
 }

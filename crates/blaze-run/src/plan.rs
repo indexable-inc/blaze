@@ -255,12 +255,12 @@ impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             PlanError::NoWidth => write!(f, "a test plan of width 0 would start nothing (rule 18)"),
-            PlanError::TwoAsked { test } => write!(f, "test {} is asked twice", Hex(&test.0)),
+            PlanError::TwoAsked { test } => write!(f, "test {} is asked twice", Hex(&test.0[..8])),
             PlanError::HeadOrder { row } => write!(f, "the suite head's row {row} is not after the row before it"),
-            PlanError::NotLooking { test } => write!(f, "an answer for test {}, which waits for none", Hex(&test.0)),
-            PlanError::NotRunning { test } => write!(f, "an end for test {}, which is not running", Hex(&test.0)),
+            PlanError::NotLooking { test } => write!(f, "an answer for test {}, which waits for none", Hex(&test.0[..8])),
+            PlanError::NotRunning { test } => write!(f, "an end for test {}, which is not running", Hex(&test.0[..8])),
             PlanError::KilledUnasked { test } => {
-                write!(f, "test {} ended killed, but its deadline had not passed (rule 18: only the plan kills)", Hex(&test.0))
+                write!(f, "test {} ended killed, but its deadline had not passed (rule 18: only the plan kills)", Hex(&test.0[..8]))
             }
             PlanError::Decided => write!(f, "a test plan decides once"),
         }

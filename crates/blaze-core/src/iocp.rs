@@ -259,7 +259,7 @@ impl Request {
                 // the completion is taken, or, ended at once, until it is ended here (see
                 // `Request`).
                 return sys::started(unsafe {
-                    ReadFile(*raw, into, len(rest), std::ptr::null_mut(), overlapped)
+                    ReadFile(*raw, into, len(rest), core::ptr::null_mut(), overlapped)
                 });
             }
             Op::Write { raw, bytes, at, put, .. } => {
@@ -272,7 +272,7 @@ impl Request {
                         *raw,
                         rest.as_ptr(),
                         len(rest.len()),
-                        std::ptr::null_mut(),
+                        core::ptr::null_mut(),
                         overlapped,
                     )
                 });
@@ -290,7 +290,7 @@ impl Request {
                         handle_of(pipe),
                         buffer.ptr(),
                         BUFFER as u32,
-                        std::ptr::null_mut(),
+                        core::ptr::null_mut(),
                         overlapped,
                     )
                 })
@@ -304,7 +304,7 @@ impl Request {
                         handle_of(pipe),
                         rest.as_ptr(),
                         len(rest.len()),
-                        std::ptr::null_mut(),
+                        core::ptr::null_mut(),
                         overlapped,
                     )
                 })
@@ -594,7 +594,7 @@ pub struct Iocp {
     in_flight: usize,
     /// What the threads allocated doing their file effects.
     #[cfg(test)]
-    thread_allocations: Arc<std::sync::atomic::AtomicU64>,
+    thread_allocations: Arc<core::sync::atomic::AtomicU64>,
     /// Completions of requests the port handed back.
     #[cfg(test)]
     packets: u64,
@@ -623,7 +623,7 @@ impl Iocp {
         // alloc: setup, the flag the threads share.
         let woken = Arc::new(Wake::new());
         #[cfg(test)]
-        let thread_allocations = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let thread_allocations = Arc::new(core::sync::atomic::AtomicU64::new(0));
         // alloc: setup, the descriptors the threads keep for reads into memory.
         let descriptors = Arc::new(Descriptors::new());
         let workers = (0..threads.max(1))
@@ -689,7 +689,7 @@ impl Iocp {
             spawning: reserved(),
             conns: Slab::new(CONNS, MemTag::Io).map_err(mem)?,
             // SAFETY: all zeros is an entry of nothing, written over before it is read.
-            entries: unsafe { std::mem::zeroed() },
+            entries: unsafe { core::mem::zeroed() },
             locks: crate::locks::Locks::new(),
             in_flight: 0,
             #[cfg(test)]
@@ -717,7 +717,7 @@ impl Iocp {
     }
 
     /// Where the TCP listen `listen` listens, for one asked of port 0.
-    pub fn local_addr(&self, listen: Tag) -> Option<std::net::SocketAddr> {
+    pub fn local_addr(&self, listen: Tag) -> Option<core::net::SocketAddr> {
         let id = self.listens.get(&listen)?;
         match &self.requests.get(*id)?.op {
             Op::Accept(accepting) => accepting.listener.local_addr(),
@@ -1188,7 +1188,7 @@ impl Iocp {
             return Err(error);
         }
         // The input the request writing it owns, as the kernel reads it until its completion.
-        let input = std::mem::take(&mut finish.command.stdin);
+        let input = core::mem::take(&mut finish.command.stdin);
         let spawn = self.spawned(tag, Some(process), job, finish);
         let spawned = self.spawns.get_mut(spawn).expect("just made");
         let followed = process::follow(&spawned.job, &self.port, spawn.to_bits() as usize)
@@ -1278,7 +1278,7 @@ impl Iocp {
             abandon(None, &job, &mut finish, &mut self.dirs);
             return Err(error);
         }
-        let input = std::mem::take(&mut finish.command.stdin);
+        let input = core::mem::take(&mut finish.command.stdin);
         let spawn = self.spawned(tag, None, job, finish);
         let spawned = self.spawns.get(spawn).expect("just made");
         if let Err(error) = process::follow(&spawned.job, &self.port, spawn.to_bits() as usize) {
@@ -1451,7 +1451,7 @@ impl Iocp {
             warm.pid
         );
         drop(warm);
-        let mut failing = std::mem::take(&mut self.failing);
+        let mut failing = core::mem::take(&mut self.failing);
         failing.extend(self.runs.drain().map(|(_, spawn)| spawn));
         for &spawn in &failing {
             let Some(spawned) = self.spawns.get_mut(spawn) else { continue };
@@ -1653,7 +1653,7 @@ impl Iocp {
         let shut = net::hang_up(&connection.socket);
         // What is in flight on it ends now: a receive as empty, a send as failed (`ended`).
         // SAFETY: an open socket; no `OVERLAPPED` names every request on it.
-        unsafe { CancelIoEx(net::raw(&connection.socket).as_handle(), std::ptr::null()) };
+        unsafe { CancelIoEx(net::raw(&connection.socket).as_handle(), core::ptr::null()) };
         for (recv, _, into) in connection.recvs.drain(..) {
             self.ready.push(Completion { tag: recv, done: Done::Read(into) });
         }
@@ -1706,7 +1706,7 @@ impl Iocp {
                     if got > 0 && filled < *want {
                         break 'step After::Again;
                     }
-                    let bytes = std::mem::take(bytes);
+                    let bytes = core::mem::take(bytes);
                     self.ready.push(Completion { tag, done: Done::Read(bytes) });
                     After::Over(Then::Nothing)
                 }
@@ -1773,7 +1773,7 @@ impl Iocp {
                             // SAFETY: the read's completion was taken, so the kernel writes the
                             // buffer no more; it wrote `got` bytes of it.
                             let read = unsafe {
-                                std::slice::from_raw_parts(buffer.ptr(), (got as usize).min(BUFFER))
+                                core::slice::from_raw_parts(buffer.ptr(), (got as usize).min(BUFFER))
                             };
                             let into = if *err { &mut spawned.err } else { &mut spawned.out };
                             // alloc: the process's output, `Exit`'s payload, grown as it comes.
@@ -1923,7 +1923,7 @@ impl Iocp {
                             // `most` bytes of the spare room after the `Vec`'s length (reserved
                             // by `Iocp::recv`), and writes them no more.
                             unsafe { bytes.set_len(bytes.len() + (got as usize).min(*most)) };
-                            Done::Read(std::mem::take(bytes))
+                            Done::Read(core::mem::take(bytes))
                         }
                         // Hung up, here or by the peer: no more bytes.
                         Err(_)
@@ -1936,9 +1936,9 @@ impl Iocp {
                                 )
                             ) || code == Some(WSAECONNRESET as u32) =>
                         {
-                            Done::Read(std::mem::take(bytes))
+                            Done::Read(core::mem::take(bytes))
                         }
-                        Err(error) => Done::unread(std::mem::take(bytes), error),
+                        Err(error) => Done::unread(core::mem::take(bytes), error),
                     };
                     self.ready.push(Completion { tag, done });
                     if let Some(connection) = self.conns.get_mut(*conn) {
@@ -1959,19 +1959,19 @@ impl Iocp {
                             match *put == bytes.len() {
                                 true => {
                                     bytes.clear();
-                                    Done::Sent(std::mem::take(bytes))
+                                    Done::Sent(core::mem::take(bytes))
                                 }
                                 false => Done::unsent(
-                                    std::mem::take(bytes),
+                                    core::mem::take(bytes),
                                     format_args!("{shown:?} took no more bytes"),
                                 ),
                             }
                         }
                         Err(_) if code == Some(ERROR_OPERATION_ABORTED) => Done::unsent(
-                            std::mem::take(bytes),
+                            core::mem::take(bytes),
                             format_args!("{shown:?} hung up before all of it was sent"),
                         ),
-                        Err(error) => Done::unsent(std::mem::take(bytes), error),
+                        Err(error) => Done::unsent(core::mem::take(bytes), error),
                     };
                     self.ready.push(Completion { tag, done });
                     if let Some(connection) = self.conns.get_mut(conn) {
@@ -1987,7 +1987,7 @@ impl Iocp {
                 // SAFETY: the read's completion was taken, so the kernel writes the buffer no
                 // more until the read is asked for again, after the bytes are taken; it wrote
                 // `got` of them. The buffer is the request's, which stays in the slab.
-                let read = unsafe { std::slice::from_raw_parts(buffer.ptr(), got) };
+                let read = unsafe { core::slice::from_raw_parts(buffer.ptr(), got) };
                 match self.answered(warm, read) {
                     Ok(()) => return self.put(id),
                     Err(fault) => Then::Unwarm(warm, fault),
@@ -2152,7 +2152,7 @@ impl Iocp {
             journaling.querier = Some(Arc::clone(&querier));
             // alloc: once per watch, as it opens.
             journaling.shown = journal.shown().to_owned();
-            opened = Some((querier, std::mem::take(&mut journaling.unmarked)));
+            opened = Some((querier, core::mem::take(&mut journaling.unmarked)));
         }
         if let Some(batch) = taken.batch {
             self.ready.push(Completion { tag, done: Done::Journaled(batch) });
@@ -2194,7 +2194,7 @@ impl Iocp {
     fn journal_read(&mut self, tag: Tag, mut journal: Box<usn::Journal>, result: io::Result<u32>) {
         let Some(journaling) = self.journals.get_mut(&tag) else { return };
         journaling.request = None;
-        let hurried = std::mem::take(&mut journaling.hurrying);
+        let hurried = core::mem::take(&mut journaling.hurrying);
         if journaling.stopping {
             drop(journal);
             self.unjournal(tag, "it was stopped");
@@ -2518,7 +2518,7 @@ fn work_on(
     port: &Port,
     back: &Sender<Back>,
     woken: &Wake,
-    #[cfg(test)] counted: &std::sync::atomic::AtomicU64,
+    #[cfg(test)] counted: &core::sync::atomic::AtomicU64,
 ) {
     let mut kept = Kept {
         // alloc: setup, the paths this thread's file effects are joined in, grown to the longest.
@@ -2534,7 +2534,7 @@ fn work_on(
                 let (done, used) =
                     blaze_alloc_count::measure(|| file(root, descriptors, effect, &mut kept));
                 #[cfg(test)]
-                counted.fetch_add(used.allocations, std::sync::atomic::Ordering::Relaxed);
+                counted.fetch_add(used.allocations, core::sync::atomic::Ordering::Relaxed);
                 #[cfg(not(test))]
                 let done = file(root, descriptors, effect, &mut kept);
                 // alloc: an error path.
@@ -2817,7 +2817,7 @@ mod tests {
     struct Recording;
 
     impl Confine for Recording {
-        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, String> {
+        fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, crate::ConfineError> {
             let mut line = format!("echo read>record& {}", command.program.display());
             for arg in &command.args {
                 line.push(' ');
@@ -2831,13 +2831,15 @@ mod tests {
             })
         }
 
-        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
             match std::fs::read(scratch.join("record")) {
                 Ok(record) if record.trim_ascii() == b"read" => Ok(Traced {
                     files: vec![(PathBuf::from(r"C:\Windows\win.ini"), None)],
                     ..Traced::default()
                 }),
-                other => Err(format!("no record: {other:?}")),
+                other => Err(crate::ConfineError::NoRecord {
+                    code: other.err().and_then(|error| error.raw_os_error()).map(crate::OsCode),
+                }),
             }
         }
     }
@@ -2887,14 +2889,11 @@ mod tests {
     struct Tiny;
 
     impl Confine for Tiny {
-        fn confine(&self, command: &Command, _: &Path) -> Result<Confined, String> {
-            Err(format!(
-                "{}: confine asked of a sandbox with a warm launcher",
-                command.program.display()
-            ))
+        fn confine(&self, _: &Command, _: &Path) -> Result<Confined, crate::ConfineError> {
+            Err(crate::ConfineError::NoSandbox { what: "confine asked of a sandbox with a warm launcher" })
         }
 
-        fn traced(&self, _: &Command, _: &Path) -> Result<Traced, String> {
+        fn traced(&self, _: &Command, _: &Path) -> Result<Traced, crate::ConfineError> {
             Ok(Traced::default())
         }
 
@@ -2910,7 +2909,7 @@ mod tests {
             })
         }
 
-        fn hand(&self, command: &Command, _: &Path, handed: &Handed) -> Result<Vec<u8>, String> {
+        fn hand(&self, command: &Command, _: &Path, handed: &Handed) -> Result<Vec<u8>, crate::ConfineError> {
             let arg = |at: usize| {
                 command
                     .args
@@ -3970,14 +3969,14 @@ mod tests {
                 .map(|(n, file)| Effect::ReadAll { file: file.clone(), tag: Tag(n as u64) })
                 .collect();
             out.clear();
-            let before = driver.thread_allocations.load(std::sync::atomic::Ordering::Relaxed);
+            let before = driver.thread_allocations.load(core::sync::atomic::Ordering::Relaxed);
             let ((), used) = blaze_alloc_count::measure(|| {
                 effects.append(&mut asked);
                 driver.submit(&mut effects);
                 until(&mut driver, &mut out, FILES);
             });
             let threads =
-                driver.thread_allocations.load(std::sync::atomic::Ordering::Relaxed) - before;
+                driver.thread_allocations.load(core::sync::atomic::Ordering::Relaxed) - before;
             for done in &out {
                 assert_eq!(done.done, Done::Read(patterned(20 << 10, done.tag.0 as u8)));
             }
@@ -4144,7 +4143,7 @@ mod tests {
             receiving.clear();
             out.clear();
             let ((), used) = blaze_alloc_count::measure(|| {
-                let (bytes, into) = (std::mem::take(&mut sending), std::mem::take(&mut receiving));
+                let (bytes, into) = (core::mem::take(&mut sending), core::mem::take(&mut receiving));
                 effects.push(Effect::Send { conn: client, bytes, tag: Tag(3) });
                 effects.push(Effect::Recv { conn: server, most: 64, into, tag: Tag(4) });
                 driver.submit(&mut effects);
@@ -4162,7 +4161,7 @@ mod tests {
                     Completion { tag: Tag(3), done: Done::Sent(sent) },
                     Completion { tag: Tag(4), done: Done::Read(read) },
                 ] if sent.is_empty() && read == b"ping" => {
-                    (sending, receiving) = (std::mem::take(sent), std::mem::take(read));
+                    (sending, receiving) = (core::mem::take(sent), core::mem::take(read));
                 }
                 other => panic!("{other:?}"),
             }

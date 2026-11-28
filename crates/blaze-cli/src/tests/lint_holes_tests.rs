@@ -350,9 +350,9 @@ type FileBytes = (ContentId, std::vec::Vec<(u16, u32, u32, usize, usize)>, std::
 fn lint_with(cx: &bstd::cx::Cx, text: &str, (items, units, whole): &(std::vec::Vec<u8>, std::vec::Vec<crate::engine_lints::UnitPart, Global>, blaze_drive::Name), prior: Option<&crate::engine_lints::Prior>, rules: &RuleSet) -> (FileBytes, usize, LintCounts, crate::engine_lints::FileLinted) {
     let under = crate::engine_lints::Under { tool: ContentId([7; 32]), rules: rules.id(), edition: 4 };
     let mut counts = LintCounts::default();
-    let made = crate::engine_lints::lint_text(cx, text, PATH, items, *whole, units, prior, &under, rules, &mut counts).ok().expect("the file linted");
+    let made = bstd::test::expect_ok(crate::engine_lints::lint_text(cx, text, PATH, items, *whole, units, prior, &under, rules, &mut counts));
     let record = &made.record;
-    let payload = record.payload_bytes().ok().expect("a lint record's payload is its own").to_vec();
+    let payload = record.payload_bytes().expect("a lint record's payload is its own").to_vec();
     let bytes = (record.out, record.findings.iter().copied().collect(), record.messages.iter().copied().collect(), payload);
     let relinted = made.relinted.len();
     (bytes, relinted, counts, made)

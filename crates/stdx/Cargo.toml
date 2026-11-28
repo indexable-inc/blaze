@@ -2,7 +2,7 @@
 name = "stdx"
 version = "0.0.0"
 repository.workspace = true
-description = "Missing batteries for standard libraries for rust-analyzer."
+description = "What rust-analyzer's crates still take from their missing batteries; deleted with its last caller (D172)."
 
 authors.workspace = true
 edition.workspace = true
@@ -13,18 +13,15 @@ rust-version.workspace = true
 doctest = false
 
 [dependencies]
+# `child`'s wait to a deadline; `lend`'s tests.
 blaze-core.workspace = true
-blaze-trace.workspace = true
-# Think twice before adding anything here
 
 [dev-dependencies]
 blaze-sim.workspace = true
 
+# `ensure_sufficient_stack`'s segments, until its callers bound their recursion (rule 18).
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 stacker.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
 
 [lints]
 workspace = true

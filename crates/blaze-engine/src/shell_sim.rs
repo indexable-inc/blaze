@@ -40,14 +40,14 @@
 //! adapter's worked example is the `Outlines` kind at the end.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
+use core::sync::atomic::{AtomicU64, Ordering};
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::string::String;
+use ::alloc::vec::Vec as StdVec;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::string::String;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use std::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Kind, Name};

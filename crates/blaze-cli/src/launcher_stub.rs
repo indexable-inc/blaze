@@ -17,63 +17,10 @@ pub(crate) const STUB_SLOT_MAGIC: &[u8; 16] = b"BZSTUB_SLOT_0001";
 pub(crate) const STUB_SLOT_UNPATCHED: &[u8; 16] = b"UNPATCHED_CFG_01";
 pub(crate) const STUB_SLOT_PATCHED: &[u8; 16] = b"PATCHED_STUB_001";
 
-/// Encodes `bytes` as lowercase hex onto `out`.
-pub(crate) fn encode_hex(bytes: &[u8], out: &mut AString<'_>) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in bytes {
-        if let (Some(&hi), Some(&lo)) = (HEX.get(usize::from(b >> 4)), HEX.get(usize::from(b & 0x0f))) {
-            out.push(char::from(hi));
-            out.push(char::from(lo));
-        }
-    }
-}
-
-/// Decodes an even-length lowercase/uppercase hex string into `out`.
-pub(crate) fn decode_hex_into(hex: &str, out: &mut AVec<'_, u8>) -> Result<(), &'static str> {
-    let digits = hex.as_bytes();
-    if !digits.len().is_multiple_of(2) {
-        return Err("hex string has odd length");
-    }
-    let digit = |it: u8| match it {
-        b'0'..=b'9' => Some(it - b'0'),
-        b'a'..=b'f' => Some(it - b'a' + 10),
-        b'A'..=b'F' => Some(it - b'A' + 10),
-        _ => None,
-    };
-    out.reserve(digits.len() / 2);
-    for pair in digits.chunks_exact(2) {
-        let high = digit(pair[0]).ok_or("invalid hex digit")?;
-        let low = digit(pair[1]).ok_or("invalid hex digit")?;
-        out.push((high << 4) | low);
-    }
-    Ok(())
-}
-
-/// Decodes a 64-character hex string into a fixed 32-byte digest.
-pub(crate) fn decode_hex32(hex: &str) -> Result<[u8; 32], &'static str> {
-    if hex.len() != 64 {
-        return Err("expected 64 hex digits");
-    }
-    let digit = |it: u8| match it {
-        b'0'..=b'9' => Some(it - b'0'),
-        b'a'..=b'f' => Some(it - b'a' + 10),
-        b'A'..=b'F' => Some(it - b'A' + 10),
-        _ => None,
-    };
-    let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-        let high = digit(pair[0]).ok_or("invalid hex digit")?;
-        let low = digit(pair[1]).ok_or("invalid hex digit")?;
-        *slot = (high << 4) | low;
-    }
-    Ok(out)
-}
-
-/// Decodes a hex-encoded UTF-8 string into an allocated `AString`.
-pub(crate) fn decode_hex_str<'a>(hex: &str, alloc: Alloc<'a>) -> Result<AString<'a>, &'static str> {
-    let mut raw = Vec::new_in(alloc);
-    decode_hex_into(hex, &mut raw)?;
-    let text = core::str::from_utf8(raw.as_slice()).map_err(|_| "hex-decoded bytes are not valid UTF-8")?;
+/// Decodes a hex-encoded UTF-8 string (either case) into an allocated `AString`.
+fn decode_hex_str<'a>(hex: &str, alloc: Alloc<'a>) -> Result<AString<'a>, FieldWhy> {
+    let raw = blaze_hex::decode_in(hex.as_bytes(), alloc).map_err(FieldWhy::Hex)?;
+    let text = core::str::from_utf8(raw.as_slice()).map_err(|_| FieldWhy::NotUtf8)?;
     Ok(String::from_str_in(text, alloc))
 }
 
@@ -472,7 +419,28 @@ pub(crate) enum JitManifestError {
     BadMode,
     BadVersion,
     MissingField(&'static str),
-    InvalidField { field: &'static str, why: &'static str },
+    InvalidField { field: &'static str, why: FieldWhy },
+}
+
+/// Why one field of a `JitBuildManifest` does not read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FieldWhy {
+    /// The field is not hex (either case), or not the digits its fixed size takes.
+    Hex(blaze_hex::DecodeError),
+    /// The hex-decoded bytes are not UTF-8.
+    NotUtf8,
+    /// `scope_kind` is neither `whole` nor `bin`.
+    NotAScope,
+}
+
+impl fmt::Display for FieldWhy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FieldWhy::Hex(why) => why.fmt(f),
+            FieldWhy::NotUtf8 => f.write_str("hex-decoded bytes are not valid UTF-8"),
+            FieldWhy::NotAScope => f.write_str("expected `whole` or `bin`"),
+        }
+    }
 }
 
 impl fmt::Display for JitManifestError {
@@ -495,51 +463,51 @@ impl<'a> JitBuildManifest<'a> {
         let _ = writeln!(out, "mode=jit-exec");
         let _ = writeln!(out, "version={JIT_MANIFEST_VERSION}");
         out.push_str("blaze_hex=");
-        encode_hex(self.blaze.as_bytes(), out);
+        blaze_hex::encode_append(self.blaze.as_bytes(), out);
         out.push('\n');
         out.push_str("checkout_hex=");
-        encode_hex(self.checkout.as_bytes(), out);
+        blaze_hex::encode_append(self.checkout.as_bytes(), out);
         out.push('\n');
         out.push_str("store_home_hex=");
-        encode_hex(self.store_home.as_bytes(), out);
+        blaze_hex::encode_append(self.store_home.as_bytes(), out);
         out.push('\n');
         if let Some(cargo_home) = self.cargo_home.as_ref() {
             out.push_str("cargo_home_hex=");
-            encode_hex(cargo_home.as_bytes(), out);
+            blaze_hex::encode_append(cargo_home.as_bytes(), out);
             out.push('\n');
         }
         if let Some(sdk_root) = self.sdk_root.as_ref() {
             out.push_str("sdk_root_hex=");
-            encode_hex(sdk_root.as_bytes(), out);
+            blaze_hex::encode_append(sdk_root.as_bytes(), out);
             out.push('\n');
         }
         out.push_str("cert=");
-        encode_hex(&self.cert, out);
+        blaze_hex::encode_append(&self.cert, out);
         out.push('\n');
         out.push_str("package_hex=");
-        encode_hex(self.package.as_bytes(), out);
+        blaze_hex::encode_append(self.package.as_bytes(), out);
         out.push('\n');
         out.push_str("bin_hex=");
-        encode_hex(self.bin.as_bytes(), out);
+        blaze_hex::encode_append(self.bin.as_bytes(), out);
         out.push('\n');
         out.push_str("manifest_hex=");
-        encode_hex(self.manifest.as_bytes(), out);
+        blaze_hex::encode_append(self.manifest.as_bytes(), out);
         out.push('\n');
         out.push_str("root_hex=");
-        encode_hex(self.root.as_bytes(), out);
+        blaze_hex::encode_append(self.root.as_bytes(), out);
         out.push('\n');
         out.push_str("edition_hex=");
-        encode_hex(self.edition.as_bytes(), out);
+        blaze_hex::encode_append(self.edition.as_bytes(), out);
         out.push('\n');
         let _ = writeln!(out, "scope_kind={}", self.scope_kind.as_str());
         out.push_str("toolchain=");
-        encode_hex(&self.toolchain, out);
+        blaze_hex::encode_append(&self.toolchain, out);
         out.push('\n');
         out.push_str("pgo_key=");
-        encode_hex(&self.pgo_key, out);
+        blaze_hex::encode_append(&self.pgo_key, out);
         out.push('\n');
         out.push_str("launcher_digest=");
-        encode_hex(&self.launcher_digest, out);
+        blaze_hex::encode_append(&self.launcher_digest, out);
         out.push('\n');
     }
 
@@ -565,7 +533,7 @@ impl<'a> JitBuildManifest<'a> {
         };
         let dec_32 = |field: &'static str| -> Result<[u8; 32], JitManifestError> {
             let raw = req(field)?;
-            decode_hex32(raw).map_err(|why| JitManifestError::InvalidField { field, why })
+            blaze_hex::decode_array::<32>(raw.as_bytes()).map_err(|why| JitManifestError::InvalidField { field, why: FieldWhy::Hex(why) })
         };
 
         let blaze = dec_str("blaze_hex")?;
@@ -588,7 +556,7 @@ impl<'a> JitBuildManifest<'a> {
         let scope_raw = req("scope_kind")?;
         let scope_kind = JitScopeKind::parse(scope_raw).ok_or(JitManifestError::InvalidField {
             field: "scope_kind",
-            why: "expected `whole` or `bin`",
+            why: FieldWhy::NotAScope,
         })?;
         let toolchain = dec_32("toolchain")?;
         let pgo_key = dec_32("pgo_key")?;
@@ -615,8 +583,8 @@ impl<'a> JitBuildManifest<'a> {
 
     /// Decodes a hex-encoded `JitBuildManifest` (passed by `blaze-launcher` via `--manifest <hex>`).
     pub(crate) fn decode_hex(hex: &str, alloc: Alloc<'a>) -> Result<JitBuildManifest<'a>, JitManifestError> {
-        let mut raw = Vec::new_in(alloc);
-        decode_hex_into(hex, &mut raw).map_err(|why| JitManifestError::InvalidField { field: "manifest", why })?;
+        let raw = blaze_hex::decode_in(hex.as_bytes(), alloc)
+            .map_err(|why| JitManifestError::InvalidField { field: "manifest", why: FieldWhy::Hex(why) })?;
         Self::decode(raw.as_slice(), alloc)
     }
 }
@@ -654,7 +622,7 @@ mod tests {
 
         // Hex round-trip as passed from blaze-launcher to `blaze jit-exec`.
         let mut hex = String::new_in(alloc);
-        encode_hex(encoded.as_bytes(), &mut hex);
+        blaze_hex::encode_append(encoded.as_bytes(), &mut hex);
         let decoded_hex = JitBuildManifest::decode_hex(hex.as_str(), alloc).expect("hex round trip");
         assert_eq!(decoded_hex, original);
 

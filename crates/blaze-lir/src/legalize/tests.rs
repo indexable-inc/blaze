@@ -1,9 +1,8 @@
 //! Legalize's two checks (INTRINSICS.md P3): a vector add made scalar computes what the
 //! vector add means, and an `f128` add becomes the call of compiler_builtins' `__addtf3`.
 
-use std::alloc::Global;
-
 use blaze_own::Alloc;
+use blaze_own::testing::{TestHeap, heap};
 
 use super::{LegalizeError, QuadRoutines, SoftFloat, legalize};
 use crate::{
@@ -39,7 +38,7 @@ const F128: Param = Param::of(Ty::F128);
 /// `fn(a0..a3, b0..b3: i32) -> (i32, i32, i32, i32)`: the lanes of `<a> + <b>` as
 /// `<4 x i32>`, built with `insert`, `add` and `extract`.
 fn add_v4i32() -> Func<Alloc<'static>> {
-    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, Alloc::global());
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
     let sig = b.sig(Conv::C, Variadic::No, &[I32; 8], &[I32; 4]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
@@ -60,7 +59,7 @@ fn add_v4i32() -> Func<Alloc<'static>> {
 
 /// `fn(x: f128, y: f128) -> f128 { x + y }`, with a reference for `__addtf3` (place 0).
 fn add_f128() -> (Func<Alloc<'static>>, RefId) {
-    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, Alloc::global());
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
     let sig = b.sig(Conv::C, Variadic::No, &[F128, F128], &[F128]);
     b.set_signature(sig);
     let addtf3 = b.reference(RefKind::Func, 0);
@@ -94,7 +93,7 @@ fn next(state: &mut u64) -> u64 {
 #[test]
 fn scalarize_add_v4i32() {
     let mut func = add_v4i32();
-    let stats = legalize(&mut func, &NoRoutines, Alloc::global()).expect("a vector add legalizes");
+    let stats = legalize(&mut func, &NoRoutines, heap().alloc()).expect("a vector add legalizes");
     assert!(stats.scalarized >= 1, "{stats:?}");
     assert!(func.tys.iter().all(|&ty| !Ty(ty).is_vector()), "a vector is left:\n{}", print(func.view()));
     let mut state = 0x5eed_u64;
@@ -104,7 +103,7 @@ fn scalarize_add_v4i32() {
             _ => next(&mut state) as u32,
         });
         let args: [Val; 8] = core::array::from_fn(|k| Val::Int(u128::from(inputs[k])));
-        let outcome = run_in(func.view(), &args, 10_000, Global).expect("the scalar function runs in the evaluator");
+        let outcome = run_in(func.view(), &args, 10_000, TestHeap).expect("the scalar function runs in the evaluator");
         let Outcome::Returned(values) = outcome else {
             panic!("case {case}: {outcome:?}");
         };
@@ -124,7 +123,7 @@ fn scalarize_add_v4i32() {
 fn f128_add_becomes_call() {
     assert_eq!(SoftFloat::AddTf3.symbol(), "__addtf3");
     let (mut func, addtf3) = add_f128();
-    let stats = legalize(&mut func, &AddOnly(addtf3), Alloc::global()).expect("an f128 add legalizes");
+    let stats = legalize(&mut func, &AddOnly(addtf3), heap().alloc()).expect("an f128 add legalizes");
     assert_eq!((stats.calls, stats.routines), (1, SoftFloat::AddTf3.bit()), "{stats:?}");
     let text = print(func.view());
     let callee = addtf3.to_string();
@@ -132,6 +131,6 @@ fn f128_add_becomes_call() {
     assert!(!text.contains("fadd"), "an `fadd` is left:\n{text}");
 
     let (mut unbound, _) = add_f128();
-    let refused = legalize(&mut unbound, &NoRoutines, Alloc::global());
+    let refused = legalize(&mut unbound, &NoRoutines, heap().alloc());
     assert_eq!(refused, Err(LegalizeError::NoRoutine(SoftFloat::AddTf3)));
 }

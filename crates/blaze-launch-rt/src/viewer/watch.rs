@@ -12,7 +12,8 @@
 use core::fmt;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use blaze_sys::Errno;
+use blaze_sys::posix::io::{PollEvents, PollFd};
+use blaze_sys::{Errno, Fd};
 
 /// What the kernel said.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,8 +55,8 @@ pub enum Exit {
 }
 
 /// The pollfd of descriptor `fd`, for its reads.
-pub fn pollin(fd: i32) -> libc::pollfd {
-    libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
+pub fn pollin(fd: Fd) -> PollFd {
+    PollFd::new(fd, PollEvents::IN)
 }
 
 #[cfg(target_os = "macos")]
@@ -69,7 +70,7 @@ mod macos {
     use blaze_own::AVec;
     use blaze_sys::{
         Errno, Path, Timespec,
-        posix::io::{CWD, Filter, Kevent, KeventFlags, NoteFlags, OpenFlags, OwnedFd, kevent, kqueue, openat},
+        posix::io::{CWD, Filter, Kevent, KeventFlags, NoteFlags, OpenFlags, OwnedFd, PollEvents, PollFd, kevent, kqueue, openat},
     };
 
     use super::{Exit, Seen, WatchError, pollin, refused};
@@ -106,8 +107,8 @@ mod macos {
 
         /// The descriptors to poll for reads: the kqueue's alone (it polls readable while it
         /// holds an event).
-        pub fn poll_fds(&self, into: &mut AVec<'_, libc::pollfd>) {
-            into.push(pollin(self.kq.fd().raw()));
+        pub fn poll_fds(&self, into: &mut AVec<'_, PollFd>) {
+            into.push(pollin(self.kq.fd()));
         }
 
         /// Process `pid`'s exit watched: an `EVFILT_PROC` `NOTE_EXIT`, one shot.
@@ -131,8 +132,8 @@ mod macos {
 
         /// What the kqueue holds, read without waiting, appended to `seen`; `polled` is what
         /// [`Watch::poll_fds`] pushed, after the poll.
-        pub fn take(&mut self, polled: &[libc::pollfd], seen: &mut AVec<'_, Seen>) -> Result<(), WatchError> {
-            if !polled.iter().any(|fd| fd.revents != 0) {
+        pub fn take(&mut self, polled: &[PollFd], seen: &mut AVec<'_, Seen>) -> Result<(), WatchError> {
+            if !polled.iter().any(|fd| fd.found() != PollEvents::NONE) {
                 return Ok(());
             }
             let empty = Kevent {
@@ -175,6 +176,7 @@ mod linux {
     use blaze_sys::{
         Errno, Path,
         linux::{InotifyEvents, InotifyFlags, InotifyMask, OwnedFd, inotify_add_watch, inotify_init1, pidfd_open, read},
+        posix::io::{PollEvents, PollFd},
     };
 
     use super::{Exit, Seen, WatchError, pollin, refused};
@@ -207,10 +209,10 @@ mod linux {
         }
 
         /// The descriptors to poll for reads: the inotify descriptor, then each pidfd.
-        pub fn poll_fds(&self, into: &mut AVec<'_, libc::pollfd>) {
-            into.push(pollin(self.inotify.fd().raw()));
+        pub fn poll_fds(&self, into: &mut AVec<'_, PollFd>) {
+            into.push(pollin(self.inotify.fd()));
             for (_, pidfd) in self.exits.iter().flatten() {
-                into.push(pollin(pidfd.fd().raw()));
+                into.push(pollin(pidfd.fd()));
             }
         }
 
@@ -233,11 +235,11 @@ mod linux {
 
         /// What is ready, read without waiting, appended to `seen`; `polled` is what
         /// [`Watch::poll_fds`] pushed, after the poll.
-        pub fn take(&mut self, polled: &[libc::pollfd], seen: &mut AVec<'_, Seen>) -> Result<(), WatchError> {
+        pub fn take(&mut self, polled: &[PollFd], seen: &mut AVec<'_, Seen>) -> Result<(), WatchError> {
             let Some((inotify, pidfds)) = polled.split_first() else {
                 return Ok(());
             };
-            if inotify.revents != 0 {
+            if inotify.found() != PollEvents::NONE {
                 let gone = InotifyMask::DELETE_SELF.bits()
                     | InotifyMask::MOVE_SELF.bits()
                     | InotifyMask::IGNORED.bits()
@@ -261,7 +263,7 @@ mod linux {
             // pidfds were pushed in the slots' order.
             let mut ready = pidfds.iter();
             for slot in self.exits.iter_mut().filter(|slot| slot.is_some()) {
-                if ready.next().is_some_and(|fd| fd.revents != 0)
+                if ready.next().is_some_and(|fd| fd.found() != PollEvents::NONE)
                     && let Some((pid, _closed)) = slot.take()
                 {
                     seen.push(Seen::Exited(pid));

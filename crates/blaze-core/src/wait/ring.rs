@@ -31,7 +31,7 @@ use std::{
 };
 
 use super::{
-    Clock, Deadline, Monotonic, Once, WaitError, Waited,
+    CallError, Clock, Deadline, Monotonic, Once, WaitError, Waited,
     linux::{KERNEL_SIGSET, WAITING_MASK},
     parking::Futex,
     reaping::Children,
@@ -710,10 +710,10 @@ pub(crate) struct Kids;
 impl Children for Kids {
     type Reaped = (c_int, libc::rusage);
 
-    fn reap_now(&mut self, pid: i32) -> io::Result<Option<Self::Reaped>> {
+    fn reap_now(&mut self, pid: i32) -> Result<Option<Self::Reaped>, CallError> {
         let mut status = 0;
         // SAFETY: all-zero bytes is a valid `rusage`.
-        let mut rusage: libc::rusage = unsafe { std::mem::zeroed() };
+        let mut rusage: libc::rusage = unsafe { core::mem::zeroed() };
         // `WNOHANG` never blocks; an interruption is retried a few times, then is the error.
         for _ in 0..4 {
             // SAFETY: live locals the call writes and does not keep.
@@ -722,10 +722,10 @@ impl Children for Kids {
                 0 => return Ok(None),
                 n if n == pid => return Ok(Some((status, rusage))),
                 _ if errno() == i32::from(Errno::Intr.raw()) => {}
-                _ => return Err(io::Error::last_os_error()),
+                _ => return Err(CallError::Os(io::Error::last_os_error())),
             }
         }
-        Err(io::Error::from_raw_os_error(i32::from(Errno::Intr.raw())))
+        Err(CallError::Os(io::Error::from_raw_os_error(i32::from(Errno::Intr.raw()))))
     }
 
     fn exited<C: Clock>(

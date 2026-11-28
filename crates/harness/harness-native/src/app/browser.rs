@@ -40,10 +40,15 @@ use harness_native_render::media::{BrowserSpec, Media, Spec as MediaSpec, browse
 use harness_native_ui_browser_api::{BrowserFocus, BrowserView};
 use harness_native_ui_input_api::Cursor;
 use harness_native_ui_text_api::Surface;
-use harness_proto::browser::{self as hb, AppDown, AppUp, Extension, Ime, KeyKind, Nav, PointerKind, ViewInfo, mods};
-use harness_proto::cbor;
-use harness_proto::msg::{Reply, Request};
-use std::cell::RefCell;
+use harness_proto::browser::{self as hb, KeyKind, PointerKind, mods};
+use crate::proto::{self, AppDown, AppUp, H, Reply, Request, owned};
+
+/// The host's protocol in the app's protocol allocator ([`crate::proto::H`]).
+type Extension = hb::Extension<H>;
+type ViewInfo = hb::ViewInfo<H>;
+type Ime = hb::Ime<H>;
+type Nav = hb::Nav<H>;
+use core::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -208,10 +213,14 @@ pub(super) struct Browser {
     ui: HashMap<String, UiView>,
     /// What UI views' pages posted (`AppDown::Message`) since the last [`App::ui_messages`].
     ui_inbox: Vec<(u64, String)>, // alloc: the messages between two drains
+    /// What the Mach link's buffers and each message's bytes are made in (the app's heap, main thread only).
+    alloc: blaze_own::Alloc<'static>,
+    /// What the protocol's messages are held in (`App::shared`, src/proto.rs).
+    shared: H,
 }
 
 impl Browser {
-    pub(super) fn new(wake: Wake, clip: u64, pane: u64) -> Self {
+    pub(super) fn new(wake: Wake, clip: u64, pane: u64, alloc: blaze_own::Alloc<'static>, shared: H) -> Self {
         Self {
             conn: Conn::Idle,
             inbox: Rc::default(),
@@ -252,7 +261,14 @@ impl Browser {
             drag: None,
             ui: HashMap::new(),
             ui_inbox: Vec::new(),
+            alloc,
+            shared,
         }
+    }
+
+    /// `s` in the protocol's allocator.
+    fn text(&self, s: &str) -> proto::Str {
+        proto::text(s, self.shared)
     }
 
     /// Whether `view` is one of the app's UI views, open now.
@@ -277,7 +293,7 @@ impl Browser {
     /// Send `m` to the host; a refused send breaks the link, naming what was sent and why.
     fn up(&mut self, m: &AppUp) {
         let sent = match self.host.borrow().as_ref() {
-            Some(h) => h.send(&cbor::encode(m), &[]),
+            Some(h) => h.send(&proto::encode(m, self.shared), &[], self.alloc),
             None => return,
         };
         if let Err(e) = sent {
@@ -316,11 +332,11 @@ impl Browser {
     /// Ask the daemon for the host, once, on a thread of its own.
     fn ask(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let wake = self.wake.clone();
+        let (wake, a) = (self.wake.clone(), self.shared);
         let spawned = std::thread::Builder::new().name("harness-browser-ask".into()).spawn(move || {
-            let r = match crate::link::request(Request::Browser) {
-                Ok(Ok(Reply::Browser { service, .. })) => Ok(service),
-                Ok(Ok(other)) => Err(format!("the daemon answered `browser` with {other:?}")),
+            let r = match crate::link::request(Request::Browser, a) {
+                Ok(Ok(Reply::Browser { service, .. })) => Ok(owned(&service)),
+                Ok(Ok(other)) => Err(format!("the daemon answered `browser` with {}", proto::describe(&other, a))),
                 Ok(Err(e)) => Err(format!("the daemon refused `browser`: {e}")),
                 Err(e) => Err(format!("no daemon to ask for it ({}): {e}", crate::link::sock().display())),
             };
@@ -339,29 +355,30 @@ impl Browser {
         let port = RecvPort::new().map_err(|e| format!("making the app's receive port: {e}"))?;
         let mine = port.make_send().map_err(|e| format!("making a send right to the app's port: {e}"))?;
         let inbox = self.inbox.clone();
-        let wake = self.wake.clone();
-        let source = Source::on_main_queue(
-            port,
-            Box::new(move |m: Result<Msg, harness_mach::Error>| {
+        let (wake, alloc, a) = (self.wake.clone(), self.alloc, self.shared);
+        let handler: harness_mach::Handler = blaze_own::Box::new_in(
+            move |m: Result<Msg<'static>, harness_mach::Error>| {
                 let mut i = inbox.borrow_mut();
                 match m {
-                    Ok(Msg { body, ports }) => match cbor::decode::<AppDown>(&body) {
-                        Ok(d) => i.downs.push((d, ports)),
-                        Err(e) => i.broke = Some(format!("the host sent a message the app cannot read: {e}")),
+                    Ok(Msg { body, ports }) => match proto::decode::<AppDown>(&body, a) {
+                        Ok(d) => i.downs.push((d, ports.into_iter().collect())),
+                        Err(e) => i.broke = Some(format!("the host sent {e}")),
                     },
                     Err(e) => i.broke = Some(format!("receiving from the host: {e}")),
                 }
                 drop(i);
                 wake();
-            }),
-        )
+            },
+            alloc,
+        );
+        let source = Source::on_main_queue(port, handler, alloc)
         .map_err(|e| format!("draining the app's port on the main queue: {e}"))?;
         // What was asked on an earlier link is answered on that link's port, which is gone: an open still waiting
         // would hold the pane (it opens nothing while one is) forever.
         self.opening.clear();
         self.ext_req = None;
         self.ui_reset();
-        host.send(&cbor::encode(&AppUp::Hello { schema: harness_proto::SCHEMA }), &[&mine])
+        host.send(&proto::encode(&AppUp::Hello { schema: harness_proto::SCHEMA }, a), &[&mine], alloc)
             .map_err(|e| format!("sending hello to {service}: {e}"))?;
         *self.host.borrow_mut() = Some(host);
         self.conn = Conn::Live { _source: source };
@@ -620,7 +637,7 @@ impl App {
         if !s.open {
             self.set_web(WebState { open: true, ..s });
         }
-        let now = self.browser.views.get(&s.view).map(|v| v.url.clone()).unwrap_or_default();
+        let now = self.browser.views.get(&s.view).map(|v| owned(&v.url)).unwrap_or_default();
         self.browser.url = Some(if now == BLANK { String::new() } else { now });
         self.poke();
     }
@@ -673,7 +690,8 @@ impl App {
             let view = self.web().view;
             let req = self.browser.req();
             self.browser.opening.insert(req, Opening::Popup);
-            self.browser.up(&AppUp::Action { req, view, extension: id.to_owned() });
+            let extension = self.browser.text(id);
+            self.browser.up(&AppUp::Action { req, view, extension });
             self.browser.menu = false;
             return;
         }
@@ -698,7 +716,8 @@ impl App {
             }
             "store" => {
                 self.browser.menu = false;
-                self.browser.up(&AppUp::Manage { url: Some(STORE.into()) });
+                let url = Some(self.browser.text(STORE));
+                self.browser.up(&AppUp::Manage { url });
             }
             _ => eprintln!("harness-native: browser: no action web:{a}"),
         }
@@ -733,7 +752,8 @@ impl App {
             Some(UiState::Want) if b.live() => {
                 let req = b.req();
                 b.opening.insert(req, Opening::Ui(key.to_owned()));
-                b.up(&AppUp::Open { req, url: url.to_owned(), ui: true });
+                let url = b.text(url);
+                b.up(&AppUp::Open { req, url, ui: true });
                 if let Some(u) = b.ui.get_mut(key) {
                     u.state = UiState::Opening(req);
                 }
@@ -770,12 +790,13 @@ impl App {
             eprintln!("harness-native: browser: a post to UI view {view} is not sent: the harness browser is not linked");
             return;
         }
-        self.browser.up(&AppUp::Post { view, msg: msg.to_owned() });
+        let msg = self.browser.text(msg);
+        self.browser.up(&AppUp::Post { view, msg });
     }
 
     /// What UI views' pages posted (`window.harnessPost`) since the last call, in order: the view and the text.
     pub(super) fn ui_messages(&mut self) -> Vec<(u64, String)> {
-        std::mem::take(&mut self.browser.ui_inbox)
+        core::mem::take(&mut self.browser.ui_inbox)
     }
 
     // ---- each frame -----------------------------------------------------------------------------------------------
@@ -785,7 +806,7 @@ impl App {
     pub(super) fn browser_frame_start(&mut self, dt: f32) {
         let mut nodes: Vec<(u64, BrowserView)> = Vec::new(); // alloc: this frame's browser nodes
         self.world.new_query::<&BrowserView>().each_entity(|e, bv| nodes.push((*e.id(), bv.clone())));
-        if std::mem::take(&mut self.browser.lost) {
+        if core::mem::take(&mut self.browser.lost) {
             // The host that held the pane's page is gone, and another's views are numbered from one again.
             let s = self.web();
             self.set_web(WebState { view: 0, ..s });
@@ -833,6 +854,7 @@ impl App {
             if let Some(url) = url {
                 let req = self.browser.req();
                 self.browser.opening.insert(req, Opening::Pane);
+                let url = self.browser.text(&url);
                 self.browser.up(&AppUp::Open { req, url, ui: false });
             }
         }
@@ -849,9 +871,10 @@ impl App {
         }
         let Some(media) = self.browser.media.clone() else { return };
         let (host, errors) = (self.browser.host.clone(), self.browser.latch_errors.clone());
+        let (alloc, a) = (self.browser.alloc, self.browser.shared);
         media.borrow_mut().set_browser_latch(Box::new(move |view, generation, slot| {
             if let Some(h) = host.borrow().as_ref()
-                && let Err(e) = h.send(&cbor::encode(&AppUp::Latched { view, generation, slot }), &[])
+                && let Err(e) = h.send(&proto::encode(&AppUp::Latched { view, generation, slot }, a), &[], alloc)
             {
                 errors.borrow_mut().push(format!("the harness browser's link broke sending latched for view {view}: {e}"));
             }
@@ -863,9 +886,9 @@ impl App {
     fn browser_drain(&mut self) {
         let (downs, broke) = {
             let mut i = self.browser.inbox.borrow_mut();
-            (std::mem::take(&mut i.downs), i.broke.take())
+            (core::mem::take(&mut i.downs), i.broke.take())
         };
-        let latch: Vec<String> = std::mem::take(&mut *self.browser.latch_errors.borrow_mut());
+        let latch: Vec<String> = core::mem::take(&mut *self.browser.latch_errors.borrow_mut());
         if let Some(why) = broke.or_else(|| latch.into_iter().next()) {
             self.browser.fail(why);
         }
@@ -1012,7 +1035,7 @@ impl App {
                     eprintln!("harness-native: browser: {error}");
                     u.state = UiState::Failed(error);
                 }
-                b.closed.insert(view, why);
+                b.closed.insert(view, owned(&why));
                 b.watched.remove(&view);
                 b.sized.remove(&view);
                 if b.popup == Some(view) {
@@ -1025,16 +1048,17 @@ impl App {
             }
             AppDown::Extensions { req, extensions } => {
                 if b.ext_req == Some(req) {
-                    b.extensions = Some(extensions);
+                    b.extensions = Some(extensions.into_iter().collect());
                 }
             }
-            AppDown::Message { view, msg } => b.ui_inbox.push((view, msg)),
+            AppDown::Message { view, msg } => b.ui_inbox.push((view, owned(&msg))),
             AppDown::Link { view, url } => {
                 // A UI view's page went for a link outside it: the link opens where a chat's would.
                 eprintln!("harness-native: browser: UI view {view} opens {url}");
                 self.open_target(&url, false);
             }
             AppDown::Error { req, error } => {
+                let error = owned(&error);
                 eprintln!("harness-native: browser: the host refused: {error}");
                 match req.and_then(|r| b.opening.remove(&r).map(|o| (r, o))) {
                     Some((_, Opening::Src(src))) => {
@@ -1128,7 +1152,8 @@ impl App {
         {
             let req = self.browser.req();
             self.browser.opening.insert(req, Opening::Src(src.to_owned()));
-            self.browser.up(&AppUp::Open { req, url: src.to_owned(), ui: false });
+            let url = self.browser.text(src);
+            self.browser.up(&AppUp::Open { req, url, ui: false });
         }
         if view.is_some_and(|v| v == 0) {
             view = None;
@@ -1159,7 +1184,7 @@ impl App {
             card.action(&format!("web:show:{v}"));
         }
         let (title, url, loading) = info.map_or((String::new(), src.to_owned(), view.is_none() && !src.is_empty()), |i| {
-            (if i.title.is_empty() { short(&i.url).to_owned() } else { i.title.clone() }, i.url.clone(), i.loading)
+            (if i.title.is_empty() { short(&i.url).to_owned() } else { owned(&i.title) }, owned(&i.url), i.loading)
         });
         if let Some(m) = card.part("meta") {
             if let Some(t) = m.part("title") {
@@ -1213,7 +1238,7 @@ impl App {
             if let Some(t) = bar.part("url").and_then(|u| u.part("text")) {
                 let shown = match &self.browser.url {
                     Some(draft) => format!("{draft}\u{258F}"),
-                    None => info.as_ref().map(|i| i.url.clone()).filter(|u| u != BLANK).unwrap_or_default(),
+                    None => info.as_ref().map(|i| owned(&i.url)).filter(|u| u != BLANK).unwrap_or_default(),
                 };
                 t.text(&shown);
             }
@@ -1231,7 +1256,7 @@ impl App {
         let hovered: Vec<u64> = w
             .entity_named(APP)
             .target(Hovered::id(), 0)
-            .map(|t| std::iter::successors(Some(t), |n| n.parent()).take(4).map(|n| *n.id()).collect())
+            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(4).map(|n| *n.id()).collect())
             .unwrap_or_default();
         view::for_each_of(holder, floats, |f, view, _| {
             if view == 0 {
@@ -1273,10 +1298,10 @@ impl App {
             Some(list) => {
                 for x in list.iter().filter(|e| e.enabled) {
                     let (about, action) = match &x.popup {
-                        Some(_) => (x.version.clone(), format!("web:ext:{}", x.id)),
+                        Some(_) => (owned(&x.version), format!("web:ext:{}", x.id)),
                         None => ("No popup".to_owned(), String::new()),
                     };
-                    rows.push((if action.is_empty() { "ui.MenuNote" } else { "ui.MenuItem" }, x.name.clone(), about, action));
+                    rows.push((if action.is_empty() { "ui.MenuNote" } else { "ui.MenuItem" }, owned(&x.name), about, action));
                 }
             }
         }
@@ -1341,7 +1366,7 @@ impl App {
     fn browser_under(&self) -> Option<(u64, u64, Laid)> {
         let w = self.world.world_ref();
         let hit = w.entity_named(APP).target(Hovered::id(), 0)?;
-        let node = std::iter::successors(Some(hit), |n| n.parent()).take(4).find(|n| n.has(BrowserView::id()))?;
+        let node = core::iter::successors(Some(hit), |n| n.parent()).take(4).find(|n| n.has(BrowserView::id()))?;
         let id = *node.id();
         let live = Some(id) == self.web_page()
             || node.has(BrowserFocus::id())
@@ -1411,7 +1436,7 @@ impl App {
             let Some(target) = pane.part(part).map(|p| p.id()) else { return false };
             w.entity_named(APP)
                 .target(Hovered::id(), 0)
-                .is_some_and(|h| std::iter::successors(Some(h), |n| n.parent()).take(12).any(|n| *n.id() == target))
+                .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(12).any(|n| *n.id() == target))
         };
         let (on_menu, on_bar) = (on("menu"), on("bar"));
         if !on_menu && !on_bar {
@@ -1474,6 +1499,7 @@ impl App {
                     if !url.is_empty() {
                         let view = self.web().view;
                         if view != 0 {
+                            let url = self.browser.text(&url);
                             self.browser.up(&AppUp::Nav { view, go: Nav::Go { url } });
                         }
                     }
@@ -1496,13 +1522,14 @@ impl App {
             return true;
         }
         let mods = bits(k.mods, false) | if matches!(k.action, KeyAction::Repeat) { mods::IS_REPEAT } else { 0 };
-        let unmod = k.unshifted.map(String::from).unwrap_or_default();
+        let unmod = self.browser.text(&k.unshifted.map(String::from).unwrap_or_default());
         let release = matches!(k.action, KeyAction::Release);
         let kind = if release { KeyKind::Up } else { KeyKind::Down };
-        self.browser.up(&AppUp::Key { view, ev: hb::Key { kind, code: k.code, chars: k.text.to_owned(), unmod: unmod.clone(), mods } });
+        let chars = self.browser.text(k.text);
+        self.browser.up(&AppUp::Key { view, ev: hb::Key { kind, code: k.code, chars: chars.clone(), unmod: unmod.clone(), mods } });
         // What the key typed, as CEF's CHAR events (not for Command or Control chords: those are commands).
         if !release && !k.text.is_empty() && !k.mods.cmd && !k.mods.ctrl {
-            self.browser.up(&AppUp::Key { view, ev: hb::Key { kind: KeyKind::Char, code: k.code, chars: k.text.to_owned(), unmod, mods } });
+            self.browser.up(&AppUp::Key { view, ev: hb::Key { kind: KeyKind::Char, code: k.code, chars, unmod, mods } });
         }
         true
     }
@@ -1520,7 +1547,8 @@ impl App {
         };
         let mods = mods::COMMAND;
         for kind in [KeyKind::Down, KeyKind::Up] {
-            self.browser.up(&AppUp::Key { view, ev: hb::Key { kind, code, chars: c.into(), unmod: c.into(), mods } });
+            let (chars, unmod) = (self.browser.text(c), self.browser.text(c));
+            self.browser.up(&AppUp::Key { view, ev: hb::Key { kind, code, chars, unmod, mods } });
         }
         true
     }
@@ -1556,7 +1584,8 @@ impl App {
         }
         let Some(view) = self.focused_view() else { return false };
         self.browser.marked = None;
-        self.browser.up(&AppUp::Ime { view, ev: Ime::Commit { text: text.to_owned(), replace: None } });
+        let text = self.browser.text(text);
+        self.browser.up(&AppUp::Ime { view, ev: Ime::Commit { text, replace: None } });
         self.poke();
         true
     }
@@ -1571,7 +1600,7 @@ impl App {
             Some(s) if !s.is_empty() => {
                 let n = s.encode_utf16().count() as u32;
                 self.browser.marked = Some(s.to_owned());
-                Ime::Set { text: s.to_owned(), sel: [n, n], replace: None }
+                Ime::Set { text: self.browser.text(s), sel: [n, n], replace: None }
             }
             Some(_) => {
                 self.browser.marked = None;

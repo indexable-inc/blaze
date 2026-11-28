@@ -20,7 +20,7 @@
 //!   The table replaced is kept until the runs are dropped, so nothing that read it, nor a
 //!   claim's run word, is ever left dangling, at no more than the size of the table now.
 
-use std::{cell::UnsafeCell, iter, marker::PhantomData, mem, ptr};
+use core::{cell::UnsafeCell, iter, marker::PhantomData, mem, ptr};
 
 use blaze_queue::SegQueue;
 

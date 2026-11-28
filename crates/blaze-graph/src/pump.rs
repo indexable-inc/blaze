@@ -20,7 +20,7 @@
 //! clones: a waiter is a node on its own stack, linked into its run's entry, and the runner
 //! writes each waiter its clone.
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 use crate::{
     Cancelled, Key,
@@ -91,12 +91,12 @@ pub fn gave_way() -> u64 {
 /// The switching job's give-ways, which move with it (a loop compares them before and after an
 /// item, which may resume on another thread). Not inlined, as [`gave_way`] is not.
 #[inline(never)]
-pub(crate) fn take_gave_ways() -> Option<std::num::NonZeroUsize> {
-    std::num::NonZeroUsize::new(GAVE_WAYS.with(|it| it.replace(0)) as usize)
+pub(crate) fn take_gave_ways() -> Option<core::num::NonZeroUsize> {
+    core::num::NonZeroUsize::new(GAVE_WAYS.with(|it| it.replace(0)) as usize)
 }
 
 #[inline(never)]
-pub(crate) fn put_gave_ways(taken: std::num::NonZeroUsize) {
+pub(crate) fn put_gave_ways(taken: core::num::NonZeroUsize) {
     GAVE_WAYS.with(|it| it.set(taken.get() as u64));
 }
 
@@ -175,7 +175,7 @@ impl<V: Clone + Send + Sync + 'static> Flights<V> {
         key: Key,
         run: impl FnOnce() -> Result<V, Cancelled>,
     ) -> Result<V, Cancelled> {
-        self.get_or_run_named(key, |it| it.push_str(&hex(&key)), run)
+        self.get_or_run_named(key, |it| it.push_str(&blaze_hex::Hex(&key.0[..8]).to_string()), run)
     }
 
     /// [`Flights::get_or_run`], a wait's span (see [`WaitSpans`]) naming what it waits for by
@@ -208,7 +208,7 @@ impl<V: Clone + Send + Sync + 'static> Flights<V> {
                 Asked::Itself => {
                     panic!(
                         "key {} is asked by the task that runs it: its value depends on itself",
-                        hex(&key)
+                        blaze_hex::Hex(&key.0[..8])
                     )
                 }
                 Asked::Wait { flight, runner } => (flight, runner),
@@ -245,7 +245,7 @@ impl<V: Clone + Send + Sync + 'static> Flights<V> {
                 Idle::Itself => {
                     panic!(
                         "key {} is asked by the task that runs it: its value depends on itself",
-                        hex(&key)
+                        blaze_hex::Hex(&key.0[..8])
                     )
                 }
             };
@@ -264,7 +264,7 @@ impl<V: Clone + Send + Sync + 'static> Flights<V> {
     ///
     /// [`NotHeld`]: another task runs `key` now, or this task does already.
     pub fn hold(&self, key: Key) -> Result<Held<'_, V>, NotHeld> {
-        self.hold_named(key, |it| it.push_str(&hex(&key)))
+        self.hold_named(key, |it| it.push_str(&blaze_hex::Hex(&key.0[..8]).to_string()))
     }
 
     /// [`Flights::hold`], the hold a span `hold` (see [`WaitSpans::held`]) naming what is held
@@ -522,29 +522,18 @@ fn wait<V>(
     Ok(waiter.ended().unwrap_or_else(|| {
         unreachable!(
             "a wait on the flight {flight:?} of the run of key {} ended before the run wrote its waiters",
-            hex(&key)
+            blaze_hex::Hex(&key.0[..8])
         )
     }))
 }
 
-fn hex(key: &Key) -> String {
-    // alloc: for the panic of a key that asks for itself, once, or a wait's span while profiling
-    key.0.iter().take(8).fold(String::new(), |mut text, it| {
-        use std::fmt::Write as _;
-        write!(text, "{it:02x}").expect("writing to a String cannot fail");
-        text
-    })
-}
-
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
-    use std::{
-        sync::{
-            Arc, Barrier,
-            atomic::{AtomicU32, AtomicUsize, Ordering},
-        },
+    use core::{
+        sync::atomic::{AtomicU32, AtomicUsize, Ordering},
         time::Duration,
     };
+    use std::sync::{Arc, Barrier};
 
     use blaze_alloc_count::{Used, measure};
     use blaze_ids::rng::SplitMix64 as Rng;
@@ -620,14 +609,14 @@ mod tests {
     fn a_run_nobody_waits_for_takes_no_lock_of_the_process() {
         let flights = Flights::<u32>::new();
         assert_eq!(flights.get_or_run(key(u32::MAX), || Ok(0)), Ok(0));
-        let before = GLOBAL_TAKEN.with(std::cell::Cell::get);
+        let before = GLOBAL_TAKEN.with(core::cell::Cell::get);
         for n in 0..1000u32 {
             let value = flights.get_or_run(key(n), || {
                 flights.get_or_run(key(n + 1_000_000), || Ok(n)).map(|it| it + 1)
             });
             assert_eq!(value, Ok(n + 1));
         }
-        assert_eq!(GLOBAL_TAKEN.with(std::cell::Cell::get), before);
+        assert_eq!(GLOBAL_TAKEN.with(core::cell::Cell::get), before);
         assert_eq!(flights.running(), 0);
     }
 
@@ -650,9 +639,9 @@ mod tests {
             }
         });
         started.wait();
-        let before = GLOBAL_TAKEN.with(std::cell::Cell::get);
+        let before = GLOBAL_TAKEN.with(core::cell::Cell::get);
         assert_eq!(flights.run_if_idle(key(2), || panic!("ran a key another task runs")), None);
-        assert_eq!(GLOBAL_TAKEN.with(std::cell::Cell::get), before, "giving way takes no lock");
+        assert_eq!(GLOBAL_TAKEN.with(core::cell::Cell::get), before, "giving way takes no lock");
         finish.wait();
         assert_eq!(runner.join().unwrap(), Ok(2));
         assert_eq!(flights.run_if_idle(key(2), || Ok(3)), Some(Ok(3)));
@@ -912,7 +901,7 @@ mod tests {
                 assert_eq!(self.running[at].fetch_add(1, Ordering::SeqCst), 0, "key {at} twice");
                 let _out = Out(&self.running[at]);
                 for spin in 0..self.spins[at] {
-                    std::hint::black_box(spin);
+                    core::hint::black_box(spin);
                 }
                 let mut value = at as u64 * 1000;
                 for &dep in &self.deps[at] {

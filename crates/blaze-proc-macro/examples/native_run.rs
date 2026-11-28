@@ -25,10 +25,6 @@ use bstd::{mem::Bytes, mem::TASK_FRAME, path::Path as BPath};
 
 const TARGET: &str = "aarch64-apple-darwin";
 
-fn hex(bytes: &[u8]) -> std::string::String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// A file's bytes through the effect layer.
 fn read(folder: &str, name: &str) -> std::vec::Vec<u8> {
     let (io, root) = native_world(Path::new(folder)).unwrap_or_else(|e| panic!("{folder}: {e}"));
@@ -60,11 +56,7 @@ fn main() -> ExitCode {
     };
     let compiler: [u8; 32] = {
         let digest = shelf.rsplit('/').next().expect("the shelf folder's name");
-        let mut out = [0u8; 32];
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&digest[2 * i..2 * i + 2], 16).expect("the shelf folder is named by its sha256");
-        }
-        out
+        blaze_hex::decode_array(digest.as_bytes()).expect("the shelf folder is named by its sha256")
     };
     let links = rest.first().map(std::string::String::as_str);
     let package = PackageFacts { name, version, links, ..PackageFacts::default() };
@@ -137,9 +129,9 @@ fn main() -> ExitCode {
     };
     let mut scratch: AVec<'_, u8> = Vec::new_in(alloc);
     let key = base(&inputs, &mut scratch);
-    println!("key {} (native, {TARGET}, {sysroot_key}, compiler {}, features {feature_list:?})", hex(&key.0), hex(&compiler));
+    println!("key {} (native, {TARGET}, {sysroot_key}, compiler {}, features {feature_list:?})", blaze_hex::Hex(&key.0), blaze_hex::Hex(&compiler));
     for tool in tool_keys.iter() {
-        println!("host tool {} granted (D71), binary sha256 {}; the record is marked {}", tool.name, hex(&tool.digest), host_tools::MARK);
+        println!("host tool {} granted (D71), binary sha256 {}; the record is marked {}", tool.name, blaze_hex::Hex(&tool.digest), host_tools::MARK);
     }
 
     let mut records: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
@@ -182,12 +174,12 @@ fn main() -> ExitCode {
             println!("run {pass}:   out file {} {} bytes", file.name.as_str(), file.bytes.len());
         }
         for file in o.stored.iter() {
-            println!("run {pass}:   stored file {} {} bytes {:?} sha256 {}", file.name.as_str(), file.len, file.mode, hex(&file.sha256));
+            println!("run {pass}:   stored file {} {} bytes {:?} sha256 {}", file.name.as_str(), file.len, file.mode, blaze_hex::Hex(&file.sha256));
         }
         println!(
             "run {pass}: sysroot headers read {} digest {}; reads outside the grant's folders {}",
             ran.headers_read,
-            hex(&ran.headers.0),
+            blaze_hex::Hex(&ran.headers.0),
             ran.other_reads
         );
         let mut encoded: AVec<'_, u8> = Vec::new_in(alloc);
@@ -195,7 +187,7 @@ fn main() -> ExitCode {
         println!("run {pass}: record {} bytes, sha256 {}", encoded.len(), {
             let mut sha = blaze_sha256::Sha256::new();
             sha.update(&encoded);
-            hex(&sha.finish())
+            blaze_hex::Hex(&sha.finish()).to_string()
         });
         records.push(encoded.to_vec());
     }

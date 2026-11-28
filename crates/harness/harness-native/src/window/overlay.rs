@@ -400,7 +400,7 @@ pub fn screen_room(window: &NSWindow, view: &NSView) -> Option<[f32; 4]> {
 pub fn local(view: &NSView, event: &NSEvent) -> NSPoint {
     let at = event.locationInWindow();
     match (event.window(view.mtm()), view.window()) {
-        (Some(from), Some(to)) if !std::ptr::eq(&*from, &*to) => {
+        (Some(from), Some(to)) if !core::ptr::eq(&*from, &*to) => {
             view.convertPoint_fromView(to.convertPointFromScreen(from.convertPointToScreen(at)), None)
         }
         _ => view.convertPoint_fromView(at, None),

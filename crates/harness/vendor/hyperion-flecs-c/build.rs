@@ -75,7 +75,9 @@ fn main() {
             .include(libc.join("include"))
             .file(libc.join("libc.c"));
     } else {
-        b.flag_if_supported("-fno-sanitize=undefined");
+        // Given, not probed: every clang and every gcc since 4.9 takes it, and a probe is one more compile (and one more
+        // row in blaze's pinned probe table, pins/answers/clang.json) for a question whose answer never changes.
+        b.flag("-fno-sanitize=undefined");
     }
     b.compile("denflecs");
     for p in ["csrc", "wasm-libc"] {

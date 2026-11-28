@@ -26,6 +26,7 @@ use bstd::path::Path;
 
 use blaze_cas::plain::{CACHEDIR_SIGNATURE, CACHEDIR_TAG, FORMS, Lent, PlaceName, store_leaf};
 use blaze_core::Driver;
+use blaze_own::CollectIn as _;
 
 use super::{STORE_DIR, STORE_ROOT, StoreAlloc};
 use crate::CliError;
@@ -213,33 +214,36 @@ pub(crate) fn note_once<D: Driver>(cx: &Cx, blaze: &Dir<ReadWrite>, lent: &Lent<
     if found.len() > 0 {
         let total_bytes: u64 = found.iter().map(|it| it.bytes).sum();
         let noun = if found.len() == 1 { "store" } else { "stores" };
-        let headline = std::format!(
+        let frame = cx.frame();
+        let headline = bstd::mem::format_in!(
+            frame,
             "{} other-version {noun} ({}) — active: ~/.blaze/{STORE_DIR}",
             found.len(),
             blaze_report::ui::fmt_bytes(total_bytes),
         );
-        let owned_rows: std::vec::Vec<(std::string::String, std::string::String)> = found
+        let owned_rows = found
             .iter()
             .map(|form| {
                 let path = match &form.kind {
-                    FormKind::Legacy => std::format!("~/.blaze/{STORE_ROOT}"),
-                    FormKind::Folder(name) => std::format!("~/.blaze/{STORE_ROOT}/{}", name.as_str()),
+                    FormKind::Legacy => bstd::mem::format_in!(frame, "~/.blaze/{STORE_ROOT}"),
+                    FormKind::Folder(name) => bstd::mem::format_in!(frame, "~/.blaze/{STORE_ROOT}/{}", name.as_str()),
                 };
                 let label = match &form.kind {
                     FormKind::Legacy => "format <=4",
                     FormKind::Folder(_) => "other version",
                 };
                 let fnoun = if form.files == 1 { "file" } else { "files" };
-                let detail = std::format!(
+                let detail = bstd::mem::format_in!(
+                    frame,
                     "{label} · {} {fnoun} · {}",
                     blaze_report::ui::fmt_count(form.files),
                     blaze_report::ui::fmt_bytes(form.bytes)
                 );
                 (path, detail)
             })
-            .collect();
-        let rows: std::vec::Vec<(&str, &str)> = owned_rows.iter().map(|(l, r)| (l.as_str(), r.as_str())).collect();
-        let action = std::format!("run `blaze clean` to remove (auto-expires after {EXPIRY_DAYS} days)");
+            .collect_in(frame);
+        let rows = owned_rows.iter().map(|(l, r)| (l.as_str(), r.as_str())).collect_in(frame);
+        let action = bstd::mem::format_in!(frame, "run `blaze clean` to remove (auto-expires after {EXPIRY_DAYS} days)");
         let rendered = blaze_report::ui::Theme::PLAIN.notice_group(
             "note",
             blaze_report::palette::Token::Warning,

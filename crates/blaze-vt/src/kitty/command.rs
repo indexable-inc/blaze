@@ -214,80 +214,14 @@ impl<'a> Parser<'a> {
             Some(2) => Quiet::Failures,
             Some(_) => return Err(CommandError::InvalidFormat),
         };
-        let len = decode_base64_loose(&mut self.data).map_err(|_| CommandError::InvalidData)?;
+        // simdutf's loose `base64_to_binary`, as ghostty reads the payload.
+        let len = blaze_base64::STANDARD_FORGIVING
+            .decode_in_place(&mut self.data)
+            .map_err(|_| CommandError::InvalidData)?;
         self.data.truncate(len);
         Ok(Command { control, quiet, data: self.data })
     }
 }
-
-/// simdutf's `base64_to_binary` (loose last chunk, ghostty's simd path) in place: ASCII
-/// whitespace skipped, at most two `=` at the end, a last chunk of two or three symbols allowed,
-/// one refused, and with padding the symbols and `=` a multiple of four. Returns the length.
-pub(crate) fn decode_base64_loose(buf: &mut [u8]) -> Result<usize, InvalidBase64> {
-    let is_space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r');
-    let mut end = buf.len();
-    let mut pad = 0usize;
-    while end > 0 {
-        let b = buf[end - 1];
-        if is_space(b) {
-            end -= 1;
-        } else if b == b'=' {
-            pad += 1;
-            end -= 1;
-        } else {
-            break;
-        }
-    }
-    if pad > 2 {
-        return Err(InvalidBase64);
-    }
-    let (mut acc, mut k, mut out, mut symbols) = (0u32, 0usize, 0usize, 0usize);
-    for i in 0..end {
-        let b = buf[i];
-        if is_space(b) {
-            continue;
-        }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(InvalidBase64),
-        };
-        acc = acc << 6 | u32::from(v);
-        k += 1;
-        symbols += 1;
-        if k == 4 {
-            buf[out] = (acc >> 16) as u8;
-            buf[out + 1] = (acc >> 8) as u8;
-            buf[out + 2] = acc as u8;
-            out += 3;
-            (acc, k) = (0, 0);
-        }
-    }
-    match k {
-        0 => {}
-        2 => {
-            buf[out] = (acc >> 4) as u8;
-            out += 1;
-        }
-        3 => {
-            buf[out] = (acc >> 10) as u8;
-            buf[out + 1] = (acc >> 2) as u8;
-            out += 2;
-        }
-        _ => return Err(InvalidBase64),
-    }
-    if pad > 0 && (symbols + pad) % 4 != 0 {
-        return Err(InvalidBase64);
-    }
-    Ok(out)
-}
-
-/// The payload is not base64 as simdutf reads it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct InvalidBase64;
 
 /// A parsed command and its decoded payload (a path for the file and shared-memory media).
 #[derive(Debug)]
@@ -1277,27 +1211,5 @@ mod tests {
         // An empty value is no number.
         assert_eq!(parse(b"s=,v=1").unwrap_err(), CommandError::InvalidCharacter);
         assert_eq!(parse(b";%%%").unwrap_err(), CommandError::InvalidData);
-    }
-
-    #[test]
-    fn base64_loose_forms() {
-        let dec = |s: &[u8]| {
-            let mut v = s.to_vec();
-            decode_base64_loose(&mut v).map(|n| v[..n].to_vec())
-        };
-        assert_eq!(dec(b"QUFBQQ"), Ok(b"AAAA".to_vec()));
-        assert_eq!(dec(b"QUFBQQ=="), Ok(b"AAAA".to_vec()));
-        assert_eq!(dec(b"QUF BQQ\n=\n="), Ok(b"AAAA".to_vec()));
-        assert_eq!(dec(b"QUFBQUE"), Ok(b"AAAAA".to_vec()));
-        assert_eq!(dec(b"QUFBQUE="), Ok(b"AAAAA".to_vec()));
-        assert_eq!(dec(b""), Ok(b"".to_vec()));
-        assert_eq!(dec(b"QUFBQUE=="), Err(InvalidBase64));
-        assert_eq!(dec(b"QUFBQQ==="), Err(InvalidBase64));
-        assert_eq!(dec(b"QUFBQ"), Err(InvalidBase64));
-        assert_eq!(dec(b"Q"), Err(InvalidBase64));
-        assert_eq!(dec(b"QU=FB"), Err(InvalidBase64));
-        assert_eq!(dec(b"QU-B"), Err(InvalidBase64));
-        // Loose: the bits after the last byte are not checked.
-        assert_eq!(dec(b"QR"), Ok(b"A".to_vec()));
     }
 }

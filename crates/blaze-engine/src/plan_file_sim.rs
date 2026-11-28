@@ -25,9 +25,9 @@
 //!   [`EngineError::OutOfTurn`]; a file planned again that no request planned is
 //!   [`EngineError::FiledUnplanned`].
 
-use std::collections::BTreeMap;
+use ::alloc::collections::BTreeMap;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
-use std::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};

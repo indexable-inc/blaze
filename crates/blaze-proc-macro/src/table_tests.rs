@@ -181,7 +181,7 @@ fn the_oracle_catches_a_name_given_before_the_bytes_are_whole() {
 fn body(order: &[u32]) -> Vec<u8> {
     let owned: Vec<(ContentId, Vec<u8>, Vec<u8>)> = order.iter().map(|k| (key(*k), list(*k), answer(*k))).collect();
     let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> = owned.iter().map(|(key, list, answer)| (&key.0[..], &list[..], super::Answer::Loose(&answer[..]))).collect();
-    let mut file = file_of(&krate(), None, &mut rows).unwrap_or_else(|error| panic!("{error}"));
+    let mut file = file_of(&krate(), None, &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
     file.truncate(file.len() - SEAL_LEN);
     file
 }
@@ -278,7 +278,7 @@ fn a_table_is_a_function_of_its_rows_and_finds_each_by_its_key() {
 /// two diagnostics: the loose form [`super::answer_into`] writes.
 fn rich_answer(source: &str) -> Vec<u8> {
     use blaze_expand::{Edition, ProcDiagnostic as D, ProcLevel, Produced, Reads, Text, TokenOrigin as O, Transparency};
-    let alloc = blaze_own::Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let tokens = blaze_expand::lex(source, Edition::E2021, alloc).expect("the source lexes");
     let mut origins = blaze_own::Vec::new_in(alloc);
     // Input 3, 4, 5 (stride 1), one made token, the same definition token twice (stride 0),
@@ -303,12 +303,12 @@ fn rich_answer(source: &str) -> Vec<u8> {
 /// run. Expected line: `table: 2 answers of 3 distinct forms read back; found and run rows wrote one table`.
 #[test]
 fn a_dense_answer_read_back_is_the_answer_that_was_run() {
-    let alloc = blaze_own::Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let sources = ["pub fn r#a ( x : u8 ) -> & 'static str { \"h\u{e9}\" . len ( ) + 1u8 as usize ; a :: b ( 1.5f32 , b'c' ) }", "struct S ; impl S { fn f ( & self ) { } }"];
     let owned: Vec<(ContentId, Vec<u8>, Vec<u8>)> = sources.iter().zip(0u32..).map(|(source, k)| (key(k), list(k), rich_answer(source))).collect();
     let all_run = |upto: usize| {
         let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> = owned[..upto].iter().map(|(key, list, answer)| (&key.0[..], &list[..], super::Answer::Loose(&answer[..]))).collect();
-        let mut file = file_of(&krate(), None, &mut rows).unwrap_or_else(|error| panic!("{error}"));
+        let mut file = file_of(&krate(), None, &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
         file.truncate(file.len() - SEAL_LEN);
         file
     };
@@ -329,7 +329,7 @@ fn a_dense_answer_read_back_is_the_answer_that_was_run() {
     let first = Table::of(Whole { body: all_run(1) }).unwrap_or_else(|what| panic!("its own body is no table: {what}"));
     let mut rows: Vec<(&[u8], &[u8], super::Answer<'_>)> =
         vec![(&owned[1].0.0[..], &owned[1].1[..], super::Answer::Loose(&owned[1].2[..])), (first.row(0).key, first.list(first.row(0).list), super::Answer::Kept(first.row(0).answer))];
-    let mut mixed = file_of(&krate(), Some(&first.atoms()), &mut rows).unwrap_or_else(|error| panic!("{error}"));
+    let mut mixed = file_of(&krate(), Some(&first.atoms()), &mut rows, blaze_own::testing::heap().alloc()).unwrap_or_else(|error| panic!("{error}"));
     mixed.truncate(mixed.len() - SEAL_LEN);
     assert!(mixed == both, "found and run rows wrote another table than the same rows all run");
     std::println!("table: 2 answers of 3 distinct forms read back; found and run rows wrote one table");

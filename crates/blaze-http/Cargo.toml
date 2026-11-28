@@ -20,6 +20,8 @@ blaze-core.workspace = true
 blaze-base64.workspace = true
 # The SHA-256 of a pinned certificate (h3's `serverCertificateHashes` check).
 blaze-sha256.workspace = true
+# A proxy credential's `%XX` escapes read; a refused pin's digest in words.
+blaze-hex.workspace = true
 # quinn-proto's datagram buffers. Under `h3`.
 bytes = { workspace = true, optional = true }
 # Gzip bodies, decoded as they come.
@@ -39,6 +41,8 @@ quinn-proto = { workspace = true, optional = true }
 h3 = ["dep:quinn-proto", "dep:bytes"]
 
 [dev-dependencies]
+# The tests' allocator: `blaze_own::testing::heap()`, never the global heap named in place.
+blaze-own = { workspace = true, features = ["testing"] }
 # The certificates of the in-memory rustls server the TLS test speaks to and of the h3 pair.
 rcgen.workspace = true
 # The driver loop's simulation under scheduled wakes (`driver/tests.rs`).

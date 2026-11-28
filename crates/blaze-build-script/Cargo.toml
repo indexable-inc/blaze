@@ -33,6 +33,8 @@ blaze-surface.workspace = true
 blaze-pins.workspace = true
 # `c_tasks_probe`: pins/answers/clang.json read with the no_std pull reader (no tree built).
 blaze-json.workspace = true
+# Hex, its one home: probe subjects, pins, `OUT_DIR` names, refusals' digests.
+blaze-hex.workspace = true
 
 [dev-dependencies]
 # `Alloc::global()` in the tests and the census; `testing::heap()`, a test's root allocator (D102).
@@ -40,10 +42,16 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 # The census's entry frame and each test's top frame: memory from the OS, handed down.
 blaze-mem.workspace = true
 blaze-sim.workspace = true
+# git_tests.rs: a hand-built delta's two sizes, LEB128 by its one home.
+blaze-leb128.workspace = true
 # The census reads the lock and every package's manifest, as blaze-unit-graph's example does.
 blaze-manifest = { workspace = true, default-features = false }
 # The census reads sources from the fetch store's records (`PackView`), never cargo's caches.
 blaze-fetch.workspace = true
+# git_tests.rs and its neighbours: the object ids and index trailers of the packs they build.
+blaze-sha1.workspace = true
+# git_tests.rs: a path's stable inode, 32-bit FNV-1a (its one home).
+blaze-hash.workspace = true
 
 [lints]
 workspace = true

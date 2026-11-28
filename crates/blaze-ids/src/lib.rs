@@ -15,7 +15,7 @@
 #![register_tool(blaze)]
 #![deny(unsafe_code)]
 
-use std::{alloc::Global, fmt, hash, marker::PhantomData, num::NonZeroUsize};
+use core::{alloc::Allocator, fmt, hash, marker::PhantomData, num::NonZeroUsize};
 
 // The once-cell, the spin lock and the atomics are blaze-swiss's: `core`'s atomics, or the
 // model checker's in a model build (docs/v2/plan/design/model-checker.md, "The switch").
@@ -36,20 +36,20 @@ pub mod crc32c;
 /// [`ContentId::of_array`] and [`ContentId::of_each`]: many IDs into the caller's slots.
 mod each;
 pub mod fuse;
+/// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest
+/// (docs/v2/plan/design/key-parts.md).
+pub mod key;
 pub mod keyed;
 mod many;
+pub use many::ManyScratch;
 pub mod names;
 pub mod producer;
 pub use blaze_radix as radix;
 pub use blaze_rng as rng;
 mod std_hash;
-// blaze-data's forms of the IDs (`ToValue`, `FromValue`): one byte string each.
+// blaze-data's forms of the IDs (`ToValue`, `FromValue`): one byte string each, the IDs' only
+// persisted form.
 mod data;
-// serde's forms of the IDs, for the crates above that persist them with serde: behind the
-// `serde` feature, which they turn on (the root manifest's entry), so this crate depends on no
-// crate from outside the workspace (docs/v2/plan/design/bottom.md, "Also decided on 2026-11-15").
-#[cfg(feature = "serde")]
-mod wire;
 
 pub use blaze_hash::fixed_width_writes;
 
@@ -86,16 +86,28 @@ impl ContentId {
     /// AVX-512, 8 elsewhere), and its last block, whatever its length, beside other inputs'
     /// last blocks. A longer input goes through the hasher, which hashes its whole chunks
     /// side by side.
-    pub fn of_many(domain: &'static str, inputs: &[&[u8]]) -> Vec<ContentId> {
+    ///
+    /// The IDs are in a vector of `alloc`, and the call's scratch in `alloc` too, freed before
+    /// it returns.
+    pub fn of_many_in<A: Allocator + Clone>(
+        domain: &'static str,
+        inputs: &[&[u8]],
+        alloc: A,
+    ) -> blaze_own::Vec<ContentId, A> {
         hashed(inputs.iter().map(|it| it.len()).sum(), inputs.len());
-        many::of_many(context_key(domain), inputs)
+        many::of_many_in(context_key(domain), inputs, alloc)
     }
 
-    /// [`ContentId::of_many`] into `out` (cleared first): a warm call with room allocates
-    /// nothing.
-    pub fn of_many_into(domain: &'static str, inputs: &[&[u8]], out: &mut Vec<ContentId>) {
+    /// [`ContentId::of_many_in`] into `out` (cleared first), working in the caller's `scratch`:
+    /// a warm call whose `out` and `scratch` have the room allocates nothing.
+    pub fn of_many_into<A: Allocator, B: Allocator + Clone>(
+        domain: &'static str,
+        inputs: &[&[u8]],
+        out: &mut blaze_own::Vec<ContentId, A>,
+        scratch: &mut ManyScratch<B>,
+    ) {
         hashed(inputs.iter().map(|it| it.len()).sum(), inputs.len());
-        many::of_many_into::<b3::Many>(context_key(domain), inputs, out)
+        many::of_many_into::<b3::Many, A, B>(context_key(domain), inputs, out, scratch)
     }
 
     /// The first 128 bits, as a result's fingerprint.
@@ -115,14 +127,14 @@ impl fmt::Debug for ContentId {
 impl fmt::Display for ContentId {
     /// The first 12 hex digits, as git shows a short id.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0[..6].iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0[..6]), f)
     }
 }
 
 impl fmt::LowerHex for ContentId {
     /// All 64 hex digits.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0), f)
     }
 }
 
@@ -216,7 +228,7 @@ fn context_key_in<'a>(slots: &'a DomainKeys, domain: &'static str) -> &'a Contex
             Some(entry) => entry,
             None => slot.get_or_init(|| (domain, b3::context_key(domain))),
         };
-        if std::ptr::eq(*name, domain) || *name == domain {
+        if core::ptr::eq(*name, domain) || *name == domain {
             return key;
         }
         at = (at + 1) & (DOMAIN_SLOTS - 1);
@@ -333,13 +345,13 @@ impl<T> PartialEq for Idx<T> {
 impl<T> Eq for Idx<T> {}
 
 impl<T> PartialOrd for Idx<T> {
-    fn partial_cmp(&self, other: &Idx<T>) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Idx<T>) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl<T> Ord for Idx<T> {
-    fn cmp(&self, other: &Idx<T>) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Idx<T>) -> core::cmp::Ordering {
         self.raw.cmp(&other.raw)
     }
 }
@@ -412,13 +424,18 @@ pub trait Interner<T>: Sync {
 /// different shards share no counter. Indices are dense but for the unused rest of each
 /// shard's last block: every index is below [`Sharded::end`], at most `BLOCK - 1` per shard
 /// past [`Interner::len`].
-pub struct Sharded<T> {
-    slots: Chunks<T>,
+///
+/// Its chunks, shards and indexes are in `A`, the allocator its maker names
+/// ([`Sharded::new_in`]).
+pub struct Sharded<T, A: Allocator + Clone> {
+    slots: Chunks<T, A>,
     /// The first index no shard has claimed.
     next: AtomicU64,
-    shards: Box<[Shard]>,
+    shards: blaze_own::Box<[Shard<A>], A>,
     /// `shards.len() - 1`.
     mask: usize,
+    /// Where a chunk of slots is made, the first time an index falls in it.
+    alloc: A,
 }
 
 /// How many indices a shard claims at a time.
@@ -446,14 +463,6 @@ impl Shards {
     pub fn count(self) -> usize {
         self.0 as usize
     }
-
-    /// For a table made once per process (a `static` interner), which has no scheduler to ask:
-    /// [`Shards::for_workers`] of the machine's available parallelism, read once, here, by
-    /// name. A table with a maker that knows its worker count passes it instead.
-    pub fn for_this_machine() -> Shards {
-        let workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-        Shards::for_workers(workers)
-    }
 }
 
 /// Chunk `k` holds `FIRST << k` slots, so an index's chunk and place in it are arithmetic and
@@ -461,7 +470,7 @@ impl Shards {
 const FIRST: usize = 64;
 const CHUNKS: usize = 27;
 
-type Chunks<T> = [Once<Box<[Once<(ContentId, T)>]>>; CHUNKS];
+type Chunks<T, A> = [Once<blaze_own::Box<[Once<(ContentId, T)>], A>>; CHUNKS];
 
 /// The indices `next..end` a shard has claimed and not yet handed out.
 struct Claimed {
@@ -479,7 +488,7 @@ struct Line<T>(T);
 /// lock on a line apart from the index's level, which every find reads.
 #[cfg_attr(all(target_arch = "aarch64", target_vendor = "apple"), repr(C, align(128)))]
 #[cfg_attr(not(all(target_arch = "aarch64", target_vendor = "apple")), repr(C, align(64)))]
-struct Shard {
+struct Shard<A: Allocator + Clone> {
     /// The one lock of `Sharded`, held only to probe again, insert into the index and claim a
     /// block of indices: O(1), never the copy of a growth, never across a call
     /// (docs/v2/plan/design/end-state.md D179), and a find never takes it. A spin lock, as
@@ -488,9 +497,9 @@ struct Shard {
     /// How many values the shard has, written under `lock`.
     len: AtomicU32,
     /// The shard's values by [`probe_hash`]: a find is one control word and one slot, then
-    /// the slot's ID compared only on a tag match. On the global heap, as the interner's
-    /// chunks are.
-    index: Index<Global>,
+    /// the slot's ID compared only on a tag match. In the interner's allocator, as its chunks
+    /// are.
+    index: Index<A>,
 }
 
 /// Bits 64..128 of the ID: its probe's start (the low bits) and tag (the top seven). The shard
@@ -507,21 +516,27 @@ fn chunk_of(raw: u32) -> (usize, usize) {
     (chunk, raw as usize - FIRST * ((1 << chunk) - 1))
 }
 
-impl<T: Send + Sync> Sharded<T> {
-    pub fn new(shards: Shards) -> Sharded<T> {
+impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
+    /// No values, `shards` shards, its shards, indexes and chunks in `alloc`: the shards are
+    /// allocated here, an index's table on its shard's first value and a chunk of slots the
+    /// first time an index falls in it.
+    pub fn new_in(shards: Shards, alloc: A) -> Sharded<T, A> {
         let count = shards.count();
+        // alloc: once per interner made, its shards
+        let mut made = blaze_own::Vec::with_capacity_in(count, alloc.clone());
+        for _ in 0..count {
+            made.push(Shard {
+                lock: Line(Spin::new("ids.sharded.claim", Claimed { next: 0, end: 0 })),
+                len: AtomicU32::new(0),
+                index: Index::new_in(alloc.clone()),
+            });
+        }
         Sharded {
-            slots: std::array::from_fn(|_| Once::new()),
+            slots: core::array::from_fn(|_| Once::new()),
             next: AtomicU64::new(0),
-            shards: (0..count)
-                .map(|_| Shard {
-                    lock: Line(Spin::new("ids.sharded.claim", Claimed { next: 0, end: 0 })),
-                    len: AtomicU32::new(0),
-                    index: Index::new_in(Global),
-                })
-                // alloc: once per interner made, its shards
-                .collect(),
+            shards: made.into_boxed_slice(),
             mask: count - 1,
+            alloc,
         }
     }
 
@@ -536,20 +551,20 @@ impl<T: Send + Sync> Sharded<T> {
         self.slots[chunk].get()?.get(at)?.get()
     }
 
-    fn shard(&self, id: &ContentId) -> &Shard {
+    fn shard(&self, id: &ContentId) -> &Shard<A> {
         let mut word = [0; 4];
         word.copy_from_slice(&id.0[..4]);
         &self.shards[u32::from_le_bytes(word) as usize & self.mask]
     }
 
     /// The index of `id` in `shard`, taking no lock.
-    fn probe(&self, shard: &Shard, id: &ContentId) -> Option<Idx<T>> {
+    fn probe(&self, shard: &Shard<A>, id: &ContentId) -> Option<Idx<T>> {
         let is = |raw: u32| self.slot(raw).expect("an index entry before its value").0 == *id;
         shard.index.find(probe_hash(id), is).map(Idx::from_raw)
     }
 }
 
-impl<T: Send + Sync> Interner<T> for Sharded<T> {
+impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded<T, A> {
     fn intern(&self, id: ContentId, value: impl FnOnce() -> T) -> Idx<T> {
         if let Some(found) = self.find(&id) {
             return found;
@@ -597,7 +612,14 @@ impl<T: Send + Sync> Interner<T> for Sharded<T> {
             let (chunk, at) = chunk_of(raw);
             let slots = self.slots[chunk]
                 // alloc: once per chunk of slots, each twice the last: amortized, never per intern
-                .get_or_init(|| (0..FIRST << chunk).map(|_| Once::new()).collect());
+                .get_or_init(|| {
+                    let len = FIRST << chunk;
+                    let mut made = blaze_own::Vec::with_capacity_in(len, self.alloc.clone());
+                    for _ in 0..len {
+                        made.push(Once::new());
+                    }
+                    made.into_boxed_slice()
+                });
             if slots[at].set((id, value)).is_err() {
                 unreachable!("index {raw} handed out twice");
             }
@@ -635,10 +657,22 @@ impl<T: Send + Sync> Interner<T> for Sharded<T> {
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::testing::TestHeap;
+
     use super::*;
 
     /// Four shards, as for one worker: few, so tests meet on shards and grow them.
     const SHARDS: Shards = Shards::for_workers(NonZeroUsize::MIN);
+
+    /// An interner of [`SHARDS`] on the test heap (D102).
+    fn sharded<T: Send + Sync>() -> Sharded<T, TestHeap> {
+        Sharded::new_in(SHARDS, TestHeap)
+    }
+
+    /// [`ContentId::of_many_in`] on the test heap, as a slice's owner the tests compare.
+    fn of_many(domain: &'static str, inputs: &[&[u8]]) -> std::vec::Vec<ContentId> {
+        ContentId::of_many_in(domain, inputs, TestHeap).as_slice().to_vec()
+    }
 
     /// The tag-then-part each caller (base-db's `input.rs` and `lib.rs`, hir-def's `deps`,
     /// blaze-items' `key.rs`) wrote by hand before [`Hasher::opt_part`].
@@ -705,12 +739,13 @@ mod tests {
         for domain in DOMAINS {
             let expected: Vec<ContentId> =
                 inputs.iter().map(|it| ContentId::of(domain, it)).collect();
-            assert_eq!(ContentId::of_many(domain, &inputs), expected, "{domain:?}");
+            assert_eq!(of_many(domain, &inputs), expected, "{domain:?}");
         }
-        assert_eq!(ContentId::of_many("blaze v2 a 1", &[]), Vec::new());
+        assert_eq!(of_many("blaze v2 a 1", &[]), Vec::new());
     }
 
-    /// `of_many_into` is `of_many`, and a warm one into a buffer with room allocates nothing.
+    /// `of_many_into` is `of_many_in`, and a warm one into an `out` and a scratch with room
+    /// allocates nothing in either's allocator, nor on the process heap.
     #[cfg(not(blaze_check))]
     #[test]
     fn a_warm_of_many_into_allocates_nothing() {
@@ -718,14 +753,18 @@ mod tests {
         // Under Miri, enough inputs for every lane count `of_many` batches by.
         let count = if cfg!(miri) { 40 } else { 600 };
         let inputs: Vec<&[u8]> = (0..count).map(|n| &bytes[n % 7..n % 7 + n % 1_100]).collect();
-        let expected = ContentId::of_many("blaze v2 a 1", &inputs);
-        let mut out = Vec::new();
-        ContentId::of_many_into("blaze v2 a 1", &inputs, &mut out);
-        assert_eq!(out, expected);
+        let expected = of_many("blaze v2 a 1", &inputs);
+        let counted = blaze_own::testing::Counting::new(TestHeap);
+        let mut out = blaze_own::Vec::new_in(&counted);
+        let mut scratch = ManyScratch::new_in(&counted);
+        ContentId::of_many_into("blaze v2 a 1", &inputs, &mut out, &mut scratch);
+        assert_eq!(out.as_slice(), expected.as_slice());
+        let cold = counted.allocations();
         blaze_alloc_count::assert_at_most(0, "a warm of_many_into", || {
-            ContentId::of_many_into("blaze v2 a 1", &inputs, &mut out);
+            ContentId::of_many_into("blaze v2 a 1", &inputs, &mut out, &mut scratch);
         });
-        assert_eq!(out, expected);
+        assert_eq!(counted.allocations(), cold, "a warm of_many_into allocated in its scratch");
+        assert_eq!(out.as_slice(), expected.as_slice());
     }
 
     /// A warm [`Hasher::new`] finds its domain's key by address and allocates nothing, and
@@ -753,7 +792,7 @@ mod tests {
                 .flat_map(|len| (0..copies).map(move |copy| (len, copy)))
                 .map(|(len, copy)| &bytes[copy * 31..copy * 31 + len])
                 .collect();
-            let many = ContentId::of_many("blaze v2 a 1", &inputs);
+            let many = of_many("blaze v2 a 1", &inputs);
             for (input, id) in inputs.iter().zip(&many) {
                 let mut expected = blake3::Hasher::new_derive_key("blaze v2 a 1");
                 expected.update(input);
@@ -769,7 +808,7 @@ mod tests {
 
     #[test]
     fn ids_of_one_tag_are_told_apart_by_their_value() {
-        let interner = Sharded::<u32>::new(SHARDS);
+        let interner = sharded::<u32>();
         let mut ids = Vec::new();
         for n in 0..200u32 {
             let mut bytes = [0; 32];
@@ -789,7 +828,7 @@ mod tests {
 
     #[test]
     fn a_find_in_an_empty_shard_makes_no_table() {
-        let interner = Sharded::<u8>::new(SHARDS);
+        let interner = sharded::<u8>();
         assert_eq!(interner.find(&id(3)), None);
         assert!(interner.shards.iter().all(|shard| shard.index.capacity() == 0));
     }
@@ -830,7 +869,7 @@ mod tests {
             assert!(count.is_power_of_two() && count >= 4 * workers, "{workers}: {count}");
             assert!(count < 8 * workers, "{workers}: {count}");
         }
-        assert_eq!(Sharded::<u8>::new(SHARDS).shards.len(), SHARDS.count());
+        assert_eq!(sharded::<u8>().shards.len(), SHARDS.count());
     }
 
     /// Every shard on lines of its own, and the lock on a line apart from the index.
@@ -838,10 +877,10 @@ mod tests {
     #[test]
     fn a_shard_keeps_its_lock_on_its_own_line() {
         let line = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) { 128 } else { 64 };
-        assert_eq!(align_of::<Shard>(), line);
-        assert_eq!(size_of::<Shard>() % line, 0);
+        assert_eq!(align_of::<Shard<TestHeap>>(), line);
+        assert_eq!(size_of::<Shard<TestHeap>>() % line, 0);
         assert_eq!(size_of::<Line<Spin<Claimed>>>(), line);
-        assert_eq!(std::mem::offset_of!(Shard, len), line);
+        assert_eq!(core::mem::offset_of!(Shard<TestHeap>, len), line);
     }
 
     /// Real threads, 8 and as many as the machine has, interning overlapping keys into few
@@ -870,7 +909,7 @@ mod tests {
         let counts = if cfg!(miri) { [2, 3] } else { [8, cores] };
         for threads in counts {
             let (made, dropped) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            let interner = Sharded::<Made<'_>>::new(SHARDS);
+            let interner = sharded::<Made<'_>>();
             let seen: Vec<Vec<(u64, Idx<Made<'_>>)>> = std::thread::scope(|scope| {
                 let workers: Vec<_> = (0..threads as u64)
                     .map(|worker| {
@@ -910,7 +949,7 @@ mod tests {
 
     #[test]
     fn a_value_may_intern_into_its_own_interner() {
-        let interner = Sharded::<u64>::new(SHARDS);
+        let interner = sharded::<u64>();
         let outer = interner.intern(id(1), || *interner.get(interner.intern(id(2), || 2)) + 1);
         assert_eq!(*interner.get(outer), 3);
         assert_eq!(interner.find(&id(2)).map(|it| *interner.get(it)), Some(2));
@@ -920,7 +959,7 @@ mod tests {
     #[cfg(not(blaze_check))]
     #[test]
     fn indices_are_dense_but_for_each_shards_last_block() {
-        let interner = Sharded::<u64>::new(SHARDS);
+        let interner = sharded::<u64>();
         for n in 0..30_000 {
             interner.intern(id(n), || n);
         }
@@ -989,7 +1028,7 @@ mod tests {
     fn an_interner_maps_both_ways() {
         // Under Miri, enough for each shard's index to grow four times and three slot chunks.
         const COUNT: u64 = if cfg!(miri) { 300 } else { 20_000 };
-        let interner = Sharded::<u64>::new(SHARDS);
+        let interner = sharded::<u64>();
         let indices: Vec<_> = (0..COUNT).map(|n| interner.intern(id(n), || n)).collect();
         assert_eq!(interner.len(), COUNT as usize);
         for (n, &idx) in indices.iter().enumerate() {
@@ -1006,7 +1045,7 @@ mod tests {
     #[cfg(not(blaze_check))]
     #[test]
     fn values_never_move() {
-        let interner = Sharded::<String>::new(SHARDS);
+        let interner = sharded::<String>();
         let first = interner.intern(id(0), || "zero".to_owned());
         let at = interner.get(first) as *const String;
         let count = if cfg!(miri) { 400 } else { 50_000 };
@@ -1020,7 +1059,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "threads_claim_each_key_exactly_once is its Miri-sized form")]
     fn threads_intern_one_index_per_value() {
-        let interner = Sharded::<u64>::new(SHARDS);
+        let interner = sharded::<u64>();
         let seen: Vec<Vec<Idx<u64>>> = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8u64)
                 .map(|worker| {
@@ -1126,7 +1165,7 @@ mod model {
 
     /// One execution's interner, the ID of each key, and every value it made.
     struct Model {
-        interner: Sharded<Counted>,
+        interner: Sharded<Counted, blaze_own::testing::TestHeap>,
         ids: Vec<ContentId>,
         made: Spin<Vec<Arc<AtomicBool>>>,
         history: History<Set>,
@@ -1138,7 +1177,7 @@ mod model {
             let ids =
                 keys.into_iter().zip(0..).map(|((shard, tag), key)| id(shard, tag, key)).collect();
             Arc::new(Model {
-                interner: Sharded::new(SHARDS),
+                interner: Sharded::new_in(SHARDS, blaze_own::testing::TestHeap),
                 ids,
                 made: Spin::new("ids.test.made", Vec::new()),
                 history: History::new(),

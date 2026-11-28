@@ -98,7 +98,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     for parse in &parses {
         for event in parse.tree().syntax().preorder_with_tokens() {
             if let WalkEvent::Enter(it) = event {
-                std::hint::black_box((it.kind(), it.text_range()));
+                core::hint::black_box((it.kind(), it.text_range()));
                 elements += 1;
             }
         }
@@ -110,7 +110,7 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     for parse in &parses {
         let mut of_file = Vec::new();
         for (i, node) in parse.tree().syntax().descendants().enumerate() {
-            std::hint::black_box((node.kind(), node.text_range()));
+            core::hint::black_box((node.kind(), node.text_range()));
             if i % 16 == 0 {
                 of_file.push(SyntaxNodePtr::new(&node));
             }
@@ -122,21 +122,12 @@ fn measure(texts: &[Arc<str>], outline: bool) -> Measured {
     for (parse, of_file) in parses.iter().zip(&ptrs) {
         let root = parse.tree().syntax().clone();
         for ptr in of_file {
-            std::hint::black_box(ptr.to_node(&root));
+            core::hint::black_box(ptr.to_node(&root));
         }
     }
     let found = start.elapsed();
-    // A parse's tree is dropped on a thread of its own, so the next count waits for it.
+    // A parse's tree is freed where it is dropped, so the next count starts from here.
     drop(parses);
-    let mut last = HELD.load(Ordering::Relaxed);
-    loop {
-        blaze_graph::spin::busy(Duration::from_millis(300));
-        let now = HELD.load(Ordering::Relaxed);
-        if now == last {
-            break;
-        }
-        last = now;
-    }
     Measured { parsed, held, walked, held_walked, nodes, found, elements }
 }
 

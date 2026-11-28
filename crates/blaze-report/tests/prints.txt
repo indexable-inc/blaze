@@ -1,6 +1,6 @@
 # std's `println!`, `print!`, `eprintln!` and `eprint!` left, a crate a line: each panics when its
-# stream's reader is gone. A command's path writes with `blaze_report::outln!` and its kin
-# (`blaze_report::out`). `tests/prints.rs` holds each crate to its number: it only goes down.
+# stream's reader is gone. A command's path writes through the bstd `Out` it was handed.
+# `tests/prints.rs` holds each crate to its number: it only goes down.
 bgit 6
 blaze-alloc-count 1
 blaze-answer 6

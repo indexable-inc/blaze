@@ -154,9 +154,9 @@ fn place(world: &mut World, core: &mut FirstCall<'_>, out: &mut Own<Do, Alloc<'_
 
 fn run(tape: &Tape, slip: Slip) -> Result<(), Broke> {
     let config = Config { most_slots: 8, most_waiters: THREADS as u32, ask_bound: BOUND };
-    let mut core = FirstCall::new(config, Alloc::global());
+    let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
     core.slip = slip;
-    let mut out = Own::new_in(Alloc::global());
+    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
     let mut world = World {
         words: Vec::new(),
         symbols: Vec::new(),
@@ -240,8 +240,8 @@ fn every_first_call_asks_once_publishes_once_and_wakes_after_the_store() {
 #[test]
 fn two_threads_one_instance_made_once() {
     let config = Config { most_slots: 4, most_waiters: 4, ask_bound: BOUND };
-    let mut core = FirstCall::new(config, Alloc::global());
-    let mut out = Own::new_in(Alloc::global());
+    let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
+    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
     let slot = core.slot_of(symbol(1), &mut out).expect("a slot");
     assert_eq!(out.as_slice(), &[Do::Stub { slot }]);
     out.clear();

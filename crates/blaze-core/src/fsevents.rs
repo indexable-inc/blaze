@@ -511,7 +511,7 @@ const COOKIE_AREA: &str = ".blaze/v2/fsevents";
 fn cookies(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let number = WATCHES.fetch_add(1, Ordering::Relaxed);
     let area = root.join(COOKIE_AREA); // alloc: setup, once per watch.
-    let pid = std::process::id();
+    let pid = blaze_sys::posix::thread::getpid().cast_unsigned();
     let start = match started(pid) {
         Started::At(start) => start,
         Started::NoProcess | Started::Unknown(_) => {
@@ -541,7 +541,7 @@ enum Started {
 /// `process_age` reads its own), one call with no file opened.
 fn started(pid: u32) -> Started {
     let Ok(pid) = i32::try_from(pid) else { return Started::NoProcess };
-    let mut info = std::mem::MaybeUninit::<thread::rusage_info_v4>::zeroed();
+    let mut info = core::mem::MaybeUninit::<thread::rusage_info_v4>::zeroed();
     // SAFETY: the flavour says the buffer is a `rusage_info_v4`, which `info` is, for the
     // kernel to fill; it keeps nothing.
     let got = unsafe { thread::proc_pid_rusage(pid, thread::RUSAGE_INFO_V4, info.as_mut_ptr().cast()) };
@@ -781,12 +781,12 @@ unsafe impl<S: Tell> Send for Watch<S> {}
 
 /// A watch's [`Shared`], at an address of its own that the stream's callback reads by: made
 /// in [`Watch::new`], freed when the watch drops, after its `Drop` has ended any stream.
-struct Owned<S>(std::ptr::NonNull<Shared<S>>);
+struct Owned<S>(core::ptr::NonNull<Shared<S>>);
 
 impl<S> Owned<S> {
     fn new(shared: Shared<S>) -> Owned<S> {
         // alloc: setup, once per watch: the callback's state at an address that never moves.
-        Owned(std::ptr::NonNull::from(Box::leak(Box::new(shared))))
+        Owned(core::ptr::NonNull::from(Box::leak(Box::new(shared))))
     }
 
     fn get(&self) -> &Shared<S> {
@@ -835,14 +835,14 @@ impl<S: Tell> Watch<S> {
         c_string(&cookies, &mut c_path)?;
         // SAFETY: a NUL-terminated path; the string is released in `Drop`.
         let cookie_string = unsafe {
-            (fw.string_create_with_file_system_representation)(std::ptr::null(), c_path.as_ptr().cast())
+            (fw.string_create_with_file_system_representation)(core::ptr::null(), c_path.as_ptr().cast())
         };
         if cookie_string.is_null() {
             _ = std::fs::remove_dir_all(&cookies);
             return Err(io::Error::other("CoreFoundation made no string of the cookies' path"));
         }
         // SAFETY: a NUL-terminated label; no attributes is a serial queue.
-        let queue = unsafe { dispatch_queue_create(c"blaze-fsevents".as_ptr(), std::ptr::null()) };
+        let queue = unsafe { dispatch_queue_create(c"blaze-fsevents".as_ptr(), core::ptr::null()) };
         if queue.is_null() {
             // SAFETY: made above, released once, not used after.
             unsafe { (fw.release)(cookie_string) };
@@ -884,7 +884,7 @@ impl<S: Tell> Watch<S> {
             shared: Owned::new(shared),
             queue,
             cookie_string,
-            stream: std::ptr::null_mut(),
+            stream: core::ptr::null_mut(),
             c_path,
         })
     }
@@ -1021,7 +1021,7 @@ impl<S: Tell> Watch<S> {
         let fw = self.fw;
         let dir_string = unsafe {
             (fw.string_create_with_file_system_representation)(
-                std::ptr::null(),
+                core::ptr::null(),
                 self.c_path.as_ptr().cast(),
             )
         };
@@ -1038,7 +1038,7 @@ impl<S: Tell> Watch<S> {
         // SAFETY: `count` CFStrings of `strings`, retained by the array with the callbacks of
         // CF types.
         let paths = unsafe {
-            (fw.array_create)(std::ptr::null(), strings.as_ptr(), count, fw.type_array_callbacks)
+            (fw.array_create)(core::ptr::null(), strings.as_ptr(), count, fw.type_array_callbacks)
         };
         // SAFETY: made above, released once; the array holds its own reference.
         unsafe { (fw.release)(dir_string) };
@@ -1058,7 +1058,7 @@ impl<S: Tell> Watch<S> {
         // callback, however the watch moves.
         let stream = unsafe {
             (fw.stream_create)(
-                std::ptr::null(),
+                core::ptr::null(),
                 heard::<S>,
                 &context,
                 paths,
@@ -1102,10 +1102,10 @@ impl<S: Tell> Watch<S> {
         // during it; `ending` outlives the call, which returns once the work has run.
         unsafe { dispatch_sync_f(self.queue, (&raw mut ending).cast(), end_on_queue) };
         // SAFETY: a serial queue: this runs after any callback queued before the invalidation.
-        unsafe { dispatch_sync_f(self.queue, std::ptr::null_mut(), nothing) };
+        unsafe { dispatch_sync_f(self.queue, core::ptr::null_mut(), nothing) };
         // SAFETY: invalidated, with no callback left to run; released once, not used after.
         unsafe { (self.fw.stream_release)(self.stream) };
-        self.stream = std::ptr::null_mut();
+        self.stream = core::ptr::null_mut();
         let mut writing = lock(&self.shared.get().writing);
         for tag in lock(&self.shared.get().flushes).drain(..) {
             _ = with_cookie(&mut writing, tag, |it| std::fs::remove_file(it));
@@ -1149,7 +1149,7 @@ impl<S: Tell> Watch<S> {
     /// Every event its journal streams heard since last asked, with what became of each.
     #[cfg(test)]
     pub(crate) fn take_trace(&self) -> Vec<Traced> {
-        std::mem::take(&mut *lock(&self.shared.get().trace))
+        core::mem::take(&mut *lock(&self.shared.get().trace))
     }
 }
 
@@ -1161,7 +1161,7 @@ impl<S> Drop for Watch<S> {
             // SAFETY: as in `stop`.
             unsafe { dispatch_sync_f(self.queue, (&raw mut ending).cast(), end_on_queue) };
             // SAFETY: as in `stop`.
-            unsafe { dispatch_sync_f(self.queue, std::ptr::null_mut(), nothing) };
+            unsafe { dispatch_sync_f(self.queue, core::ptr::null_mut(), nothing) };
             // SAFETY: as in `stop`.
             unsafe { (self.fw.stream_release)(self.stream) };
         }
@@ -1221,12 +1221,12 @@ extern "C" fn heard<S: Tell>(
     }
     // SAFETY: FSEvents passes `count` aligned `FSEventStreamEventFlags` (`u32`), alive and
     // unchanged for the callback; a shorter array would be read past.
-    let flags = unsafe { std::slice::from_raw_parts(flags, count) };
+    let flags = unsafe { core::slice::from_raw_parts(flags, count) };
     // SAFETY: as above, `count` C string pointers: the stream is made without
     // kFSEventStreamCreateFlagUseCFTypes (`start`), so `paths` is a `char **`, not a CFArray.
-    let paths = unsafe { std::slice::from_raw_parts(paths.cast::<*const c_char>(), count) };
+    let paths = unsafe { core::slice::from_raw_parts(paths.cast::<*const c_char>(), count) };
     // SAFETY: as above, `count` `FSEventStreamEventId`s (`u64`).
-    let ids = unsafe { std::slice::from_raw_parts(ids, count) };
+    let ids = unsafe { core::slice::from_raw_parts(ids, count) };
     #[cfg(test)]
     {
         let ((), used) = blaze_alloc_count::measure(|| hear(shared, flags, paths, ids));
@@ -1488,7 +1488,7 @@ mod tests {
     fn a_dead_owners_cookie_folder_is_swept_and_a_live_ones_kept() {
         let root = root("sweep");
         let area = root.join(COOKIE_AREA);
-        let pid = std::process::id();
+        let pid = blaze_sys::posix::thread::getpid().cast_unsigned();
         let Started::At(start) = started(pid) else { panic!("this process has no start") };
         let names = [
             (format!("{pid}-{start}-0"), true),

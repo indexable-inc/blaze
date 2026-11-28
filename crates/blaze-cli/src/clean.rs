@@ -40,6 +40,21 @@ use bstd::mem::{Bytes, Frame};
 use bstd::path::{Path, PathError};
 use bstd::Cx;
 
+/// Why clean.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A cause said on stdout with what was left, the clean going on.
+    SaidAndCleanGoesOn,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidAndCleanGoesOn => "said-and-clean-goes-on: the cause is said on stdout with what it leaves (the checkout's answers left rooted, by name); a broken manifest is a reason to clean, so the clean goes on",
+        }
+    }
+}
+
 /// THE ONE LIST of what blaze writes under a checkout's `.blaze/v2` ([`CHECKOUT_STATE`]). Each
 /// writer names its file from here ([`CheckoutEntry::path`]: print.rs `PROFILE`, engine_start.rs
 /// `START_PROFILE`, store.rs `OLD_CHECKOUT`), and `clean` accepts exactly these names
@@ -310,7 +325,7 @@ pub fn run(
     heap: &'static blaze_own::Heap,
 ) -> Result<bstd::entry::Status, crate::CliError> {
     // The home, read here at the edge (rule 75).
-    let home = env.and_then(|env| env.get(&bstd::env::VarName::new("HOME").ok()?).ok().flatten());
+    let home = crate::env_var(env, "HOME")?;
     run_with_store(cx, fs, args.each().skip(2), home, out, Some(StoreClean { host, rng, heap }))
 }
 
@@ -348,9 +363,6 @@ pub(crate) fn run_with_store<'w>(
     }
     let frame = cx.frame();
     let checkout = crate::checkout::checkout(dir, frame)?;
-    // Best-effort non-blocking shutdown of any resident daemon(s) before removing checkout or
-    // shared store state (Wave 7, rule 70). `--store` / `--all` deletes the HOME-wide store
-    // shared by every checkout, so shut down every daemon under `<HOME>/.blaze/v2/daemon/`.
     #[cfg(unix)]
     let (root, lead) = match &checkout {
         crate::checkout::Checkout::Under(under) => (fs.open_dir(cx, under)?, bstd::mem::format_in!(frame, "{under}/")),
@@ -439,22 +451,41 @@ pub(crate) fn run_with_store<'w>(
                         crate::checkout::Checkout::Under(under) => under.as_str(),
                         crate::checkout::Checkout::Here => "",
                     };
+                    // The checkout's answers are keyed as `check` keys them (engine_check.rs `edge`:
+                    // the located root, then its served root's text). Where either cannot be made
+                    // the answers are left rooted and that is said with the cause: never unrooted
+                    // under another key, which would clear nothing and say nothing (rule 3). The
+                    // clean itself goes on: a broken manifest is a reason to clean.
                     let checkout_at = match crate::run_package::locate(cx, fs, &checkout, frame) {
-                        Ok(located) => located.at,
-                        Err(_) => checkout_rel,
+                        Ok(located) => Some(located.at),
+                        Err(why) => {
+                            let said = out.line(cx, format_args!("cached answers for {checkout_rel:?} left rooted: its workspace root was not found: {why}"));
+                            bstd::error::ignored(why, Ignore::SaidAndCleanGoesOn);
+                            said?;
+                            None
+                        }
                     };
-                    let checkout_key = match crate::engine_script_reads::Served::at_edge(cx.is_simulated(), checkout_at, frame) {
-                        Ok(served) => served.root_text().unwrap_or(checkout_at),
-                        Err(_) => checkout_at,
+                    let checkout_key = match checkout_at.map(|at| (at, crate::engine_script_reads::Served::at_edge(cx.is_simulated(), at, frame))) {
+                        Some((at, Ok(served))) => Some(served.root_text().unwrap_or(at)),
+                        Some((at, Err(why))) => {
+                            out.line(cx, format_args!("cached answers for {at:?} left rooted: the checkout's root was not resolved: {why}"))?;
+                            None
+                        }
+                        None => None,
                     };
-                    let store_home = crate::store::Home::of(cx, fs, home)?;
-                    let boot = sc.host.boot().ok().map(|b| crate::store::boot_fact(&b));
-                    let facts = crate::store::Facts { boot, nonce: crate::store::nonce(sc.rng) };
-                    let lent = store_home.open_store(&blaze_cas::plain::Settings::default(), facts, sc.heap.alloc())?;
-                    let unrooted = crate::engine_answer::unroot_checkout(&lent, checkout_key, frame)?;
-                    if unrooted > 0 {
-                        let noun = if unrooted == 1 { "root" } else { "roots" };
-                        out.line(cx, format_args!("cleared {unrooted} cached answer {noun} for this checkout in {}{}", lead.as_str(), own_store.as_str()))?;
+                    if let Some(checkout_key) = checkout_key {
+                        let store_home = crate::store::Home::of(cx, fs, home)?;
+                        let boot = crate::store::boot_or_said(cx, sc.host, out)?;
+                        let facts = crate::store::Facts { boot, nonce: crate::store::nonce(sc.rng) };
+                        let lent = store_home.open_store(&blaze_cas::plain::Settings::default(), facts, sc.heap.alloc())?;
+                        let unrooted = crate::engine_answer::unroot_checkout(&lent, checkout_key, frame)?;
+                        if unrooted > 0 {
+                            let noun = if unrooted == 1 { "root" } else { "roots" };
+                            out.line(cx, format_args!("cleared {unrooted} cached answer {noun} for this checkout in {}{}", lead.as_str(), own_store.as_str()))?;
+                            any = true;
+                        }
+                    } else {
+                        // Said above, with its cause: not "nothing to remove".
                         any = true;
                     }
                 }

@@ -667,6 +667,9 @@ pub struct PushHandled {
     pub unpack: UnpackStats,
     pub updated_refs: u32,
     pub rejected_refs: u32,
+    /// Why the pushed pack was refused, when it was. The client only gets git's one-line
+    /// `unpack error invalid packfile`; the typed cause is kept here for the server's log.
+    pub unpack_error: Option<GitError>,
 }
 
 /// Sans-IO Git `receive-pack` server compatible with standard `git push`.
@@ -813,9 +816,10 @@ impl ReceivePackServer {
             }
             match unpack_pack_into_store_planted(pack_slice, store, limits.pack, alloc, plant) {
                 Ok(stats) => handled.unpack = stats,
-                Err(_) => {
+                Err(e) => {
                     unpack_ok = false;
                     unpack_err_msg = b"unpack error invalid packfile\n";
+                    handled.unpack_error = Some(e);
                 }
             }
         } else if any_non_delete {

@@ -1,4 +1,14 @@
 //! What a leaf primitive shows: words, a glyph, a picture. The host's typesetter measures and shapes them.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
+use blaze_own::{AString, Alloc};
+use blaze_text::{Put, Show, Writes};
 use harness_native_flecs::prelude::*;
 
 /// The words of a `Text` or `Label`; wraps at its laid-out width. Set from script (`Text: {s: "Hello"}`) or by feature code.
@@ -11,7 +21,7 @@ pub struct Text {
 /// `` `code` `` in the code face on a chip in `chip` (dark, light) `chip_radius` round (0: the painter's
 /// `markdown::CHIP_RADIUS`), its glyphs in `code` (dark, light), `[links](url)` as their words in `link`, bold in `strong`.
 /// An ink left unset (alpha 0) is the text's own. The markers are not shown; blocks (fences, lists) are the host's rows.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct MarkdownText {
     pub chip_dark: harness_native_ui_look_api::Rgba,
     pub chip_light: harness_native_ui_look_api::Rgba,
@@ -67,7 +77,7 @@ pub struct InlineRef {
 /// its label `(InlineMark, <a ui.inline.marks child>)`; neither while nothing is known, and then the chip is drawn in its
 /// component's `unknown` state with no mark, never a guessed one. `picture`: a local PNG or JPEG drawn in the icon's place
 /// (a link's page's favicon; empty: the state's glyph).
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct InlineLive {
     pub key: ScriptString,
     pub tip: ScriptString,
@@ -79,7 +89,7 @@ pub struct InlineLive {
 /// the Media cache under `key` (as a Shader's or a Video's are, [`Surface`]) and sets `ready`, and only then does the card
 /// add its live view line (`hn.PeekPage`, a `Surface` of `key`), so a card never holds room for a view it lacks. Until
 /// one does, the card is the page's OpenGraph data.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct PageView {
     pub url: ScriptString,
     pub key: u64,
@@ -89,18 +99,18 @@ pub struct PageView {
 /// On a `MarkdownText`'s entity, set by its host: which of its inline components (`tag`, their index in the words) the
 /// pointer is over, and whether it is held down. The painter draws that chip's plate in `ui.inline.hover`'s or
 /// `ui.inline.pressed`'s Fill and underlines its label; gone when the pointer leaves.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct InlineHot {
     pub tag: u32,
     pub pressed: bool,
 }
 
 /// `(InlineState, state)`: the state child of its component a live inline component is drawn as (exclusive).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct InlineState;
 
 /// `(InlineMark, mark)`: the mark drawn after a live inline component's label (exclusive).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct InlineMark;
 
 /// Where a truncated line loses its words for the ellipsis.
@@ -118,14 +128,14 @@ pub enum TruncateMode {
 
 /// Its `Text` is one line: when layout gives it less than its natural width (see `LayoutPriority`), the host cuts it to
 /// what fits with an ellipsis at `mode`, measured by its typesetter (`harness_native_ui_layout::typeset::elide`).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Truncate {
     pub mode: TruncateMode,
 }
 
 /// The `Text` beside it is set on one line, never wrapped: cut with an ellipsis to the width layout gives it (Finder's
 /// sidebar rows). Its height is one line's whatever its width. A tag.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct OneLine;
 
 /// What a one-line node (`OneLine`, `Truncate`) shows of `text`: its first line that is not blank, with an ellipsis when
@@ -133,16 +143,42 @@ pub struct OneLine;
 /// line break must never reach the shaper: it would measure and draw every line from the node's origin, over its
 /// neighbours. Measuring and drawing both go through this, so they agree.
 #[must_use]
-pub fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+pub fn first_line(text: &str) -> FirstLine<'_> {
     if !text.contains(['\n', '\r']) {
-        return std::borrow::Cow::Borrowed(text);
+        return FirstLine { line: text, more: false };
     }
     let mut lines = text.lines().map(str::trim_end).skip_while(|l| l.trim().is_empty());
-    let first = lines.next().unwrap_or("");
-    if lines.any(|l| !l.trim().is_empty()) {
-        std::borrow::Cow::Owned(format!("{first} \u{2026}"))
-    } else {
-        std::borrow::Cow::Borrowed(first)
+    let line = lines.next().unwrap_or("");
+    FirstLine { line, more: lines.any(|l| !l.trim().is_empty()) }
+}
+
+/// [`first_line`]'s answer, with no allocation: the line, and whether more lines follow (shown as `line …`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FirstLine<'a> {
+    pub line: &'a str,
+    pub more: bool,
+}
+
+impl<'a> FirstLine<'a> {
+    /// The text as it is shown, borrowed when no ellipsis is added.
+    #[must_use]
+    pub fn as_str(self) -> Option<&'a str> {
+        if self.more { None } else { Some(self.line) }
+    }
+
+    /// The text as it is shown, in `alloc`.
+    #[must_use]
+    pub fn text_in<'b>(self, alloc: Alloc<'b>) -> AString<'b> {
+        blaze_text::text_in(alloc, |out| out.show(&self))
+    }
+}
+
+impl Show for FirstLine<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str(self.line);
+        if self.more {
+            out.str(" \u{2026}");
+        }
     }
 }
 
@@ -200,7 +236,7 @@ pub struct Frames {
 /// light flickering a little and falling on the ground under it: pixel art, as a step's item is. For a pane with
 /// nothing in it yet. `on`: whether it shows. `lit`: a stamp (the frame clock's time, say) its owner changes to have it
 /// struck again: it goes dark and lights anew, flaring a little past full before it settles.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Lantern {
     pub on: bool,
     pub lit: f32,
@@ -210,7 +246,7 @@ pub struct Lantern {
 /// step does: `exec` a terminal with a blinking cursor, `read` a book turning a page, `net` the world turning, `think` a
 /// crystal, ...; harness-native-render block.rs draws each, none is a file). When `face` changes the old item sinks away
 /// and the new one rises in over `turn` seconds (0: at once). A picture without a file, its texels on whole device pixels, centred in the node's box.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct PixelBlock {
     pub face: ScriptString,
     pub turn: f32,
@@ -221,7 +257,7 @@ pub struct PixelBlock {
 /// and from `exit` (when it is after `start`) the letters burn away into embers. A picture without a file. `glow` is how
 /// bright the hottest fire burns, in SDR whites: 0 or 1 is no brighter than white; above, the flames, the white-hot
 /// letters and the embers rise past it by their heat (an HDR10 video at 203-nit white and a 1000-nit peak sets 4.93).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct BlazeMark {
     pub start: f32,
     pub exit: f32,
@@ -247,7 +283,7 @@ pub struct Kip {
 /// Where a `Kip`'s feet stand in its node's box, instead of where its own box puts them: at `x`, `y` (fractions of the
 /// box from its top left) moved `dx`, `dy` points. Such a node measures nothing: it is laid on what Kip stands on (an
 /// `Overlay` on the composer, his feet on its top edge) and he is drawn past its edges.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct KipStand {
     pub x: f32,
     pub y: f32,
@@ -257,7 +293,7 @@ pub struct KipStand {
 
 /// A block caret after the last glyph a node's words show (a `Pose.cut` types them on), in `ink`, from `at` to `until`
 /// seconds on the frame clock: solid while glyphs are arriving, then blinking, on for half of every `blink` seconds.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Caret {
     pub at: f32,
     pub until: f32,
@@ -293,7 +329,7 @@ pub struct Highlight {
 /// Number the lines of a node's words from `first`, as an editor's gutter does: each line of the text (not each wrapped row)
 /// gets its number, right-aligned `gap` points left of the words, in the muted ink. The room for them is the parent's (its
 /// padding or the gap before the words).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct LineNumbers {
     pub first: u32,
     pub gap: f32,
@@ -327,7 +363,7 @@ pub enum VectorFit {
 /// SVG's do. Drawn by the host's path pass: fills
 /// with their winding (`even_odd` for the even-odd rule) and an edge one device pixel soft, strokes round at their ends
 /// and joins, both cut to the clip the node sits in.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct Vector {
     pub d: ScriptString,
     pub view_x: f32,
@@ -353,7 +389,7 @@ pub struct Vector {
 /// Words at a point of a `Vector`'s user space (SVG's `<text>`): `s` set `size` user units tall (bold when said), its
 /// baseline at `y`, starting at, centred on or ending at `x` (`anchor` 0, 1, 2), in the node's `Fill`. The point goes
 /// through the node's `Vector` (its transform, view box and fit) as a path's would; its `d` may be empty.
-#[derive(Component, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Default, PartialEq)]
 pub struct VectorText {
     pub s: ScriptString,
     pub x: f32,
@@ -432,14 +468,18 @@ pub fn register(world: &World) {
 
 #[cfg(test)]
 mod tests {
-    use super::one_line;
+    use super::first_line;
 
     #[test]
     fn one_line_never_breaks() {
-        assert_eq!(one_line("plain"), "plain");
-        assert_eq!(one_line("395: a\n396: b"), "395: a \u{2026}");
-        assert_eq!(one_line("\n\n  first  \n"), "  first");
-        assert_eq!(one_line("a\r\nb"), "a \u{2026}");
-        assert_eq!(one_line("\n"), "");
+        let alloc = blaze_own::testing::heap().alloc();
+        let shown = |text: &str| first_line(text).text_in(alloc);
+        assert!(shown("plain") == "plain");
+        assert!(first_line("plain").as_str() == Some("plain"), "a single line is borrowed");
+        assert!(shown("395: a\n396: b") == "395: a \u{2026}");
+        assert!(first_line("395: a\n396: b").as_str().is_none(), "the ellipsis is added only when shown");
+        assert!(shown("\n\n  first  \n") == "  first");
+        assert!(shown("a\r\nb") == "a \u{2026}");
+        assert!(shown("\n") == "");
     }
 }

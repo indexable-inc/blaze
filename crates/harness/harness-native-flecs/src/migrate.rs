@@ -11,12 +11,18 @@
 //! 2. the registered step for the version change, if any, which sees the old value by field name and may set the new one.
 //!
 //! [`convert_all`] converts every instance first and returns them only if all succeeded, so a caller commits all or none.
-//! [`convert_json`] is the same for values read as JSON (scene data, saved state).
+//! [`convert_json`] is the same for values read as JSON (scene data, saved state), over [`blaze_data::Value`].
+//!
+//! A core over the recipes: every function that keeps text takes `alloc` and returns it in that allocator; nothing is read
+//! but its arguments and the inventory. The inventory (`inventory::collect!`, a link-time registry) is the one registration
+//! there is no blaze home for yet: blaze's Tier-0 comptime reflection would list every `Layout` type at compile time instead.
+use blaze_data::Value;
+use blaze_own::{Alloc, String, Vec};
+use blaze_text::{Put, Show, Shown, Writes, text_in};
+use core::fmt;
 use hyperion_layout::layout::{Field, Prim, Recipe};
-use serde_json::{Map, Value};
 
 /// One field (or enum constant, or choice variant) of a type's golden. `at` is the offset, or the constant's value.
-#[derive(Debug)]
 pub struct GoldenField {
     pub name: &'static str,
     pub ty: &'static str,
@@ -24,7 +30,6 @@ pub struct GoldenField {
 }
 
 /// A layout type's recorded shape, submitted by the derive (the source of `layouts.lock`).
-#[derive(Debug)]
 pub struct Golden {
     /// `crate::Name`.
     pub key: &'static str,
@@ -46,10 +51,39 @@ pub fn goldens() -> impl Iterator<Item = &'static Golden> {
     inventory::iter::<Golden>.into_iter()
 }
 
+/// `a` and `b` name the same crate, `-` and `_` alike (a package name and its crate name).
+fn same_crate(a: &str, b: &str) -> bool {
+    let norm = |c: u8| if c == b'-' { b'_' } else { c };
+    a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| norm(x) == norm(y))
+}
+
 /// The golden of the type named `name` (the world name, the type's name) in api crate `krate`, if there is exactly that one.
 #[must_use]
 pub fn golden_of(krate: &str, name: &str) -> Option<&'static Golden> {
-    goldens().find(|g| g.name == name && g.krate.replace('-', "_") == krate.replace('-', "_"))
+    goldens().find(|g| g.name == name && same_crate(g.krate, krate))
+}
+
+/// Why a hand-written step refused, naming the field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StepError {
+    /// The new type has no field of that name.
+    NoField { field: &'static str },
+    /// The value set is not the field's size.
+    Size { field: &'static str, field_bytes: usize, value_bytes: usize },
+    /// The old value the step needs is not there (`old.get(..).ok_or(StepError::Missing { field: ".." })?`).
+    Missing { field: &'static str },
+}
+
+impl Show for StepError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            StepError::NoField { field } => out.str("the new type has no field ").str(field),
+            StepError::Size { field, field_bytes, value_bytes } => {
+                out.str("field ").str(field).str(" is ").int(field_bytes).str(" bytes, not ").int(value_bytes)
+            }
+            StepError::Missing { field } => out.str("the old value has no field ").str(field),
+        };
+    }
 }
 
 /// A hand-written conversion for one version step of a component, run after the automatic field mapping.
@@ -60,25 +94,30 @@ pub struct Migration {
     pub krate: &'static str,
     pub from: u32,
     pub to: u32,
-    pub step: fn(&OldValue<'_>, &mut NewValue<'_>) -> Result<(), String>,
+    pub step: fn(&OldValue<'_>, &mut NewValue<'_>) -> Result<(), StepError>,
 }
 
 inventory::collect!(Migration);
 
-/// The registered steps of `component`, lowest `from` first.
+/// The registered steps of `component`, lowest `from` first (registration order among equal ones), in `alloc`.
 #[must_use]
-pub fn steps_of(component: &str) -> Vec<&'static Migration> {
-    let mut v: Vec<_> = inventory::iter::<Migration>.into_iter().filter(|m| m.component == component).collect();
-    v.sort_by_key(|m| m.from);
+pub fn steps_of<'a>(component: &str, alloc: Alloc<'a>) -> Vec<&'static Migration, Alloc<'a>> {
+    let mut v = Vec::new_in(alloc);
+    for m in inventory::iter::<Migration>.into_iter().filter(|m| m.component == component) {
+        v.push(m);
+    }
+    v.sort_stable_by(|a, b| a.from.cmp(&b.from), alloc);
     v
 }
 
-/// Register a migration step of component `$ty` from version `$from` to `$to`. `$f` is `|old, new| -> Result<(), String>`;
-/// `old.get::<f32>("gap")` reads an old field by name, `new.set("spacing", v)` writes a new one.
+/// Register a migration step of component `$ty` from version `$from` to `$to`. `$f` is
+/// `|old, new| -> Result<(), StepError>`; `old.get::<f32>("gap")` reads an old field by name, `new.set("spacing", v)` writes
+/// a new one.
 ///
 /// ```ignore
 /// harness_native_flecs::migration!(Flex, 1 => 2, |old, new| {
-///     new.set("gap", old.get::<f32>("spacing").ok_or("no spacing")? * 2.0)
+///     let spacing = old.get::<f32>("spacing").ok_or(StepError::Missing { field: "spacing" })?;
+///     new.set("gap", spacing * 2.0)
 /// });
 /// ```
 #[macro_export]
@@ -93,87 +132,173 @@ macro_rules! migration {
     };
 }
 
-/// Something went wrong converting a value, in words for the person who changed the layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Problem(pub String);
+/// What made a value not convertible.
+#[derive(Clone, Copy)]
+pub enum Why {
+    /// The old bytes could not be read as the old type's number.
+    Unreadable,
+    /// The old number does not fit the new type.
+    DoesNotFit { value: f64, into: &'static Recipe },
+    /// A choice whose tag is not a number.
+    UnreadableTag,
+    /// The old value is none of the old choice's constants.
+    UnknownChoice { value: i64 },
+    /// The old choice's name is not one of the new type's.
+    ChoiceGone { choice: &'static str },
+    /// The types differ in a way only a migration step can bridge.
+    NeedsStep { was: &'static Recipe, now: &'static Recipe },
+    /// The value is shorter than the old layout, or the default shorter than the new.
+    Short { bytes: usize, layout: usize },
+    /// A registered step refused.
+    Step { component: &'static str, from: u32, to: u32, error: StepError },
+    /// A JSON value of the wrong kind for the field.
+    Expected { wanted: &'static Recipe, found: &'static str },
+}
 
-impl core::fmt::Display for Problem {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(&self.0)
+/// Something went wrong converting a value, in words for the person who changed the layout: the field's path (`a.b`, empty
+/// for the value itself) and why.
+pub struct Problem<'a> {
+    pub at: String<Alloc<'a>>,
+    pub why: Why,
+}
+
+impl Show for Problem<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        if !self.at.is_empty() {
+            out.str(self.at.as_str()).str(": ");
+        }
+        match self.why {
+            Why::Unreadable => out.str("cannot read the old value"),
+            Why::DoesNotFit { value, into } => out.str("the old value ").float(value).str(" does not fit ").show(&Named(into)),
+            Why::UnreadableTag => out.str("a choice with an unreadable tag"),
+            Why::UnknownChoice { value } => out.str("the old value ").int(value).str(" is not a known choice"),
+            Why::ChoiceGone { choice } => out.str("the choice `").str(choice).str("` no longer exists"),
+            Why::NeedsStep { was, now } => {
+                out.str("was ").show(&Named(was)).str(", is now ").show(&Named(now)).str(": add a migration step for this field")
+            }
+            Why::Short { bytes, layout } => out.str("a value of ").int(bytes).str(" bytes, the layout is ").int(layout),
+            Why::Step { component, from, to, error } => {
+                out.str(component).str(" migration ").int(from).str(" -> ").int(to).str(": ").show(&error)
+            }
+            Why::Expected { wanted, found } => out.str("expected ").show(&Named(wanted)).str(", found ").str(found),
+        };
     }
 }
 
-impl std::error::Error for Problem {}
+/// For `unwrap`, `expect` and `{:?}`: the text is `Show`'s.
+impl fmt::Debug for Problem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
 
-/// What converting did that a person may want to know.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Report {
+/// The bridge `core::error::Error` needs: the text is `Show`'s.
+impl fmt::Display for Problem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for Problem<'_> {}
+
+/// A [`Problem`] of one of [`convert_all`]'s instances.
+pub struct InstanceProblem<'a> {
+    pub instance: usize,
+    pub problem: Problem<'a>,
+}
+
+impl Show for InstanceProblem<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("instance ").int(self.instance).str(": ").show(&self.problem);
+    }
+}
+
+/// A recipe's name for a person: the primitive's name, `[T; n]`, "a record", "a choice of named values".
+struct Named(&'static Recipe);
+
+impl Show for Named {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self.0 {
+            Recipe::Prim { name, .. } => out.str(name),
+            Recipe::Array { len, elem, .. } => out.str("[").show(&Named(*elem)).str("; ").int(*len).str("]"),
+            Recipe::Struct { .. } => out.str("a record"),
+            Recipe::Enum { .. } => out.str("a choice of named values"),
+            Recipe::Opaque { shape, .. } => out.show(&Named(*shape)),
+        };
+    }
+}
+
+/// What converting did that a person may want to know. Each name is a field's path from the value (`a.b`).
+pub struct Report<'a> {
     /// `(old, new)` field names matched through `renamed_from`.
-    pub renamed: Vec<(String, String)>,
+    pub renamed: Vec<(String<Alloc<'a>>, String<Alloc<'a>>), Alloc<'a>>,
     /// Fields the new type has and the old did not: they keep their default.
-    pub defaulted: Vec<String>,
+    pub defaulted: Vec<String<Alloc<'a>>, Alloc<'a>>,
     /// Fields the old type had and the new does not: their values are gone.
-    pub dropped: Vec<String>,
+    pub dropped: Vec<String<Alloc<'a>>, Alloc<'a>>,
     /// Fields whose number type changed (`gap: f32 -> f64`).
-    pub widened: Vec<String>,
+    pub widened: Vec<String<Alloc<'a>>, Alloc<'a>>,
 }
 
-impl Report {
-    fn absorb(&mut self, prefix: &str, other: Report) {
-        let p = |s: String| if prefix.is_empty() { s } else { format!("{prefix}.{s}") };
-        self.renamed.extend(other.renamed.into_iter().map(|(a, b)| (p(a), p(b))));
-        self.defaulted.extend(other.defaulted.into_iter().map(p));
-        self.dropped.extend(other.dropped.into_iter().map(p));
-        self.widened.extend(other.widened.into_iter().map(p));
-    }
-
-    /// One line, empty when nothing needed saying.
+impl<'a> Report<'a> {
+    /// An empty report in `alloc`.
     #[must_use]
-    pub fn describe(&self) -> String {
-        let mut parts = Vec::new();
+    pub fn new_in(alloc: Alloc<'a>) -> Self {
+        Self { renamed: Vec::new_in(alloc), defaulted: Vec::new_in(alloc), dropped: Vec::new_in(alloc), widened: Vec::new_in(alloc) }
+    }
+}
+
+/// One line, empty when nothing needed saying (`renamed a -> b; new, defaulted: c; dropped: d; widened: e: f32 -> f64`).
+impl Show for Report<'_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        let mut first = true;
+        let mut part = |out: &mut P, label: &str| {
+            if !first {
+                out.str("; ");
+            }
+            first = false;
+            out.str(label);
+        };
         if !self.renamed.is_empty() {
-            parts.push(format!("renamed {}", self.renamed.iter().map(|(a, b)| format!("{a} -> {b}")).collect::<Vec<_>>().join(", ")));
+            part(out, "renamed ");
+            for (i, (a, b)) in self.renamed.iter().enumerate() {
+                if i > 0 {
+                    out.str(", ");
+                }
+                out.str(a.as_str()).str(" -> ").str(b.as_str());
+            }
         }
-        if !self.defaulted.is_empty() {
-            parts.push(format!("new, defaulted: {}", self.defaulted.join(", ")));
+        for (label, names) in [("new, defaulted: ", &self.defaulted), ("dropped: ", &self.dropped), ("widened: ", &self.widened)] {
+            if !names.is_empty() {
+                part(out, label);
+                out.join(names.iter().map(String::as_str), ", ");
+            }
         }
-        if !self.dropped.is_empty() {
-            parts.push(format!("dropped: {}", self.dropped.join(", ")));
-        }
-        if !self.widened.is_empty() {
-            parts.push(format!("widened: {}", self.widened.join(", ")));
-        }
-        parts.join("; ")
     }
 }
 
-fn problem(s: String) -> Problem {
-    Problem(s)
+/// `path.name`, or `name` at the root, in `alloc`.
+fn join<'a>(path: &str, name: &str, alloc: Alloc<'a>) -> String<Alloc<'a>> {
+    text_in(alloc, |o| if path.is_empty() { o.str(name) } else { o.str(path).str(".").str(name) })
 }
 
-fn prim_name(r: &Recipe) -> String {
-    match r {
-        Recipe::Prim { name, .. } => (*name).to_owned(),
-        Recipe::Array { len, elem, .. } => format!("[{}; {len}]", prim_name(elem)),
-        Recipe::Struct { .. } => "a record".to_owned(),
-        Recipe::Enum { .. } => "a choice of named values".to_owned(),
-        Recipe::Opaque { shape, .. } => prim_name(shape),
-    }
+fn problem<'a>(at: &str, why: Why, alloc: Alloc<'a>) -> Problem<'a> {
+    Problem { at: String::from_str_in(at, alloc), why }
 }
 
 fn read_num(kind: Prim, b: &[u8]) -> Option<f64> {
     Some(match kind {
-        Prim::Bool => f64::from(u8::from(b[0] != 0)),
-        Prim::U8 => f64::from(b[0]),
-        Prim::U16 => f64::from(u16::from_ne_bytes(b[..2].try_into().ok()?)),
-        Prim::U32 => f64::from(u32::from_ne_bytes(b[..4].try_into().ok()?)),
-        Prim::U64 => u64::from_ne_bytes(b[..8].try_into().ok()?) as f64,
-        Prim::I8 => f64::from(b[0] as i8),
-        Prim::I16 => f64::from(i16::from_ne_bytes(b[..2].try_into().ok()?)),
-        Prim::I32 => f64::from(i32::from_ne_bytes(b[..4].try_into().ok()?)),
-        Prim::I64 => i64::from_ne_bytes(b[..8].try_into().ok()?) as f64,
-        Prim::F32 => f64::from(f32::from_ne_bytes(b[..4].try_into().ok()?)),
-        Prim::F64 => f64::from_ne_bytes(b[..8].try_into().ok()?),
+        Prim::Bool => f64::from(u8::from(*b.first()? != 0)),
+        Prim::U8 => f64::from(*b.first()?),
+        Prim::U16 => f64::from(u16::from_ne_bytes(b.get(..2)?.try_into().ok()?)),
+        Prim::U32 => f64::from(u32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
+        Prim::U64 => u64::from_ne_bytes(b.get(..8)?.try_into().ok()?) as f64,
+        Prim::I8 => f64::from(*b.first()? as i8),
+        Prim::I16 => f64::from(i16::from_ne_bytes(b.get(..2)?.try_into().ok()?)),
+        Prim::I32 => f64::from(i32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
+        Prim::I64 => i64::from_ne_bytes(b.get(..8)?.try_into().ok()?) as f64,
+        Prim::F32 => f64::from(f32::from_ne_bytes(b.get(..4)?.try_into().ok()?)),
+        Prim::F64 => f64::from_ne_bytes(b.get(..8)?.try_into().ok()?),
         Prim::Ptr | Prim::Str => return None,
     })
 }
@@ -211,56 +336,70 @@ fn struct_fields(r: &Recipe) -> Option<&'static [Field]> {
     }
 }
 
-fn convert_value(path: &str, old: &Recipe, new: &Recipe, ob: &[u8], nb: &mut [u8], renames: &[(&str, &str)], report: &mut Report) -> Result<(), Problem> {
+/// Convert the value at `path` (its full path from the root, empty there). Report entries carry full paths.
+#[allow(clippy::too_many_arguments, reason = "one recursive walk: the two recipes, the two byte ranges, the renames, the report and the allocator")]
+fn convert_value<'a>(
+    path: &str,
+    old: &'static Recipe,
+    new: &'static Recipe,
+    ob: &[u8],
+    nb: &mut [u8],
+    renames: &[(&str, &str)],
+    report: &mut Report<'a>,
+    alloc: Alloc<'a>,
+) -> Result<(), Problem<'a>> {
     if old.hash() == new.hash() {
         nb[..new.size()].copy_from_slice(&ob[..old.size()]);
         return Ok(());
     }
     if let (Some(a), Some(b)) = (prim_kind(old), prim_kind(new)) {
-        let v = read_num(a, ob).ok_or_else(|| problem(format!("{path}: cannot read the old value")))?;
+        let v = read_num(a, ob).ok_or_else(|| problem(path, Why::Unreadable, alloc))?;
         if !write_num(b, v, nb) {
-            return Err(problem(format!("{path}: the old value {v} does not fit {}", prim_name(new))));
+            return Err(problem(path, Why::DoesNotFit { value: v, into: new }, alloc));
         }
-        report.widened.push(format!("{path}: {} -> {}", prim_name(old), prim_name(new)));
+        report.widened.push(text_in(alloc, |o| o.str(path).str(": ").show(&Named(old)).str(" -> ").show(&Named(new))));
         return Ok(());
     }
     if let (Some(of), Some(nf)) = (struct_fields(old), struct_fields(new)) {
-        let nested = renames;
-        let mut inner = Report::default();
         for n in nf {
-            let renamed = nested.iter().find(|(new_name, _)| *new_name == n.name).map(|(_, o)| *o);
-            let found = of.iter().find(|o| o.name == n.name).map(|o| (o, false)).or_else(|| renamed.and_then(|r| of.iter().find(|o| o.name == r).map(|o| (o, true))));
+            let here = join(path, n.name, alloc);
+            let renamed = renames.iter().find(|(new_name, _)| *new_name == n.name).map(|(_, o)| *o);
+            let found = of
+                .iter()
+                .find(|o| o.name == n.name)
+                .map(|o| (o, false))
+                .or_else(|| renamed.and_then(|r| of.iter().find(|o| o.name == r).map(|o| (o, true))));
             match found {
                 Some((o, was_renamed)) => {
                     if was_renamed {
-                        inner.renamed.push((o.name.to_owned(), n.name.to_owned()));
+                        report.renamed.push((join(path, o.name, alloc), join(path, n.name, alloc)));
                     }
-                    let mut sub = Report::default();
-                    convert_value(n.name, o.ty, n.ty, &ob[o.offset..o.offset + o.ty.size()], &mut nb[n.offset..n.offset + n.ty.size()], &[], &mut sub)
-                        .map_err(|e| problem(if path.is_empty() { e.0 } else { format!("{path}.{}", e.0) }))?;
-                    inner.absorb(n.name, sub);
+                    let (ob, nb) = (&ob[o.offset..o.offset + o.ty.size()], &mut nb[n.offset..n.offset + n.ty.size()]);
+                    convert_value(here.as_str(), o.ty, n.ty, ob, nb, &[], report, alloc)?;
                 }
-                None => inner.defaulted.push(n.name.to_owned()),
+                None => report.defaulted.push(here),
             }
         }
         for o in of {
-            let kept = nf.iter().any(|n| n.name == o.name) || nested.iter().any(|(new_name, old_name)| *old_name == o.name && nf.iter().any(|n| n.name == *new_name));
+            let kept = nf.iter().any(|n| n.name == o.name)
+                || renames.iter().any(|(new_name, old_name)| *old_name == o.name && nf.iter().any(|n| n.name == *new_name));
             if !kept {
-                inner.dropped.push(o.name.to_owned());
+                report.dropped.push(join(path, o.name, alloc));
             }
         }
-        report.absorb("", inner);
         return Ok(());
     }
     if let (Recipe::Enum { consts: oc, size: os, .. }, Recipe::Enum { consts: nc, tag, .. }) = (old, new) {
-        let tag_kind = prim_kind(tag).ok_or_else(|| problem(format!("{path}: a choice with an unreadable tag")))?;
-        let value = read_num(prim_for_size(*os), ob).unwrap_or(0.0) as i64;
-        let name = oc.iter().find(|(_, v)| *v == value).map(|(n, _)| *n).ok_or_else(|| problem(format!("{path}: the old value {value} is not a known choice")))?;
-        let to = nc.iter().find(|(n, _)| *n == name).ok_or_else(|| problem(format!("{path}: the choice `{name}` no longer exists")))?;
-        write_num(tag_kind, to.1 as f64, nb);
+        let tag_kind = prim_kind(tag).ok_or_else(|| problem(path, Why::UnreadableTag, alloc))?;
+        let value = read_num(prim_for_size(*os), ob).ok_or_else(|| problem(path, Why::Unreadable, alloc))? as i64;
+        let name = oc.iter().find(|(_, v)| *v == value).map(|(n, _)| *n).ok_or_else(|| problem(path, Why::UnknownChoice { value }, alloc))?;
+        let to = nc.iter().find(|(n, _)| *n == name).ok_or_else(|| problem(path, Why::ChoiceGone { choice: name }, alloc))?;
+        if !write_num(tag_kind, to.1 as f64, nb) {
+            return Err(problem(path, Why::DoesNotFit { value: to.1 as f64, into: *tag }, alloc));
+        }
         return Ok(());
     }
-    Err(problem(format!("{path}: was {}, is now {}: add a migration step for this field", prim_name(old), prim_name(new))))
+    Err(problem(path, Why::NeedsStep { was: old, now: new }, alloc))
 }
 
 fn prim_for_size(size: usize) -> Prim {
@@ -298,10 +437,13 @@ pub struct NewValue<'a> {
 
 impl NewValue<'_> {
     /// Set the new field `name` to `v`, which must be the field's size.
-    pub fn set<T: Copy + 'static>(&mut self, name: &str, v: T) -> Result<(), String> {
-        let f = struct_fields(self.recipe).and_then(|fs| fs.iter().find(|f| f.name == name)).ok_or_else(|| format!("the new type has no field {name}"))?;
+    ///
+    /// # Errors
+    /// [`StepError::NoField`] or [`StepError::Size`], naming the field.
+    pub fn set<T: Copy + 'static>(&mut self, name: &'static str, v: T) -> Result<(), StepError> {
+        let f = struct_fields(self.recipe).and_then(|fs| fs.iter().find(|f| f.name == name)).ok_or(StepError::NoField { field: name })?;
         if f.ty.size() != size_of::<T>() {
-            return Err(format!("field {name} is {} bytes, not {}", f.ty.size(), size_of::<T>()));
+            return Err(StepError::Size { field: name, field_bytes: f.ty.size(), value_bytes: size_of::<T>() });
         }
         // SAFETY: bounds are the field's own; `T` is plain data.
         unsafe { self.bytes.as_mut_ptr().add(f.offset).cast::<T>().write_unaligned(v) };
@@ -309,40 +451,57 @@ impl NewValue<'_> {
     }
 }
 
-/// Convert one value from `old` to `new`. `default` is the new type's default value (its bytes), the base the fields only
-/// the new type has keep. `steps` run last, in order.
+/// Convert one value from `old` to `new`, the bytes and the report in `alloc`. `default` is the new type's default value
+/// (its bytes), the base the fields only the new type has keep. `steps` run last, in order.
 ///
 /// # Errors
 /// A [`Problem`] naming the field when a type cannot be mapped or a step fails.
-pub fn convert(old: &'static Recipe, new: &'static Recipe, renames: &[(&str, &str)], steps: &[&Migration], default: &[u8], bytes: &[u8]) -> Result<(Vec<u8>, Report), Problem> {
-    if bytes.len() < old.size() || default.len() < new.size() {
-        return Err(problem(format!("a value of {} bytes, the old layout is {}", bytes.len(), old.size())));
-    }
-    let mut out = default[..new.size()].to_vec();
-    let mut report = Report::default();
-    convert_value("", old, new, bytes, &mut out, renames, &mut report)?;
-    for s in steps {
-        (s.step)(&OldValue { recipe: old, bytes }, &mut NewValue { recipe: new, bytes: &mut out }).map_err(|e| problem(format!("{} migration {} -> {}: {e}", s.component, s.from, s.to)))?;
-    }
-    Ok((out, report))
-}
-
-/// Convert every instance, returning all of them or the first problem: nothing is half done.
-///
-/// # Errors
-/// The first [`Problem`], with the entity index it happened on.
-pub fn convert_all<E: Copy>(
+pub fn convert<'a>(
     old: &'static Recipe,
     new: &'static Recipe,
     renames: &[(&str, &str)],
     steps: &[&Migration],
     default: &[u8],
-    instances: &[(E, Vec<u8>)],
-) -> Result<(Vec<(E, Vec<u8>)>, Report), Problem> {
-    let mut out = Vec::with_capacity(instances.len());
-    let mut report = Report::default();
+    bytes: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<(Vec<u8, Alloc<'a>>, Report<'a>), Problem<'a>> {
+    if bytes.len() < old.size() {
+        return Err(problem("", Why::Short { bytes: bytes.len(), layout: old.size() }, alloc));
+    }
+    if default.len() < new.size() {
+        return Err(problem("", Why::Short { bytes: default.len(), layout: new.size() }, alloc));
+    }
+    let mut out = Vec::from_slice_in(&default[..new.size()], alloc);
+    let mut report = Report::new_in(alloc);
+    convert_value("", old, new, bytes, &mut out, renames, &mut report, alloc)?;
+    for s in steps {
+        (s.step)(&OldValue { recipe: old, bytes }, &mut NewValue { recipe: new, bytes: &mut out })
+            .map_err(|error| problem("", Why::Step { component: s.component, from: s.from, to: s.to, error }, alloc))?;
+    }
+    Ok((out, report))
+}
+
+/// One converted instance of [`convert_all`]: its entity and its new bytes.
+pub type Converted<'a, E> = (E, Vec<u8, Alloc<'a>>);
+
+/// Convert every instance, returning all of them or the first problem: nothing is half done. The report is the first
+/// instance's (every instance of one type changes the same way).
+///
+/// # Errors
+/// The first [`Problem`], with the instance index it happened on.
+pub fn convert_all<'a, E: Copy>(
+    old: &'static Recipe,
+    new: &'static Recipe,
+    renames: &[(&str, &str)],
+    steps: &[&Migration],
+    default: &[u8],
+    instances: &[(E, &[u8])],
+    alloc: Alloc<'a>,
+) -> Result<(Vec<Converted<'a, E>, Alloc<'a>>, Report<'a>), InstanceProblem<'a>> {
+    let mut out = Vec::with_capacity_in(instances.len(), alloc);
+    let mut report = Report::new_in(alloc);
     for (i, (e, bytes)) in instances.iter().enumerate() {
-        let (b, r) = convert(old, new, renames, steps, default, bytes).map_err(|p| problem(format!("instance {i}: {p}")))?;
+        let (b, r) = convert(old, new, renames, steps, default, bytes, alloc).map_err(|problem| InstanceProblem { instance: i, problem })?;
         if i == 0 {
             report = r;
         }
@@ -351,42 +510,54 @@ pub fn convert_all<E: Copy>(
     Ok((out, report))
 }
 
-fn json_kind(v: &Value, r: &Recipe) -> bool {
+fn json_kind(v: &Value<Alloc<'_>>, r: &Recipe) -> bool {
     match r {
-        Recipe::Prim { kind: Prim::Bool, .. } => v.is_boolean(),
-        Recipe::Prim { kind: Prim::Str | Prim::Ptr, .. } => v.is_string() || v.is_null(),
-        Recipe::Prim { .. } => v.is_number(),
-        Recipe::Array { len, elem, .. } => v.as_array().is_some_and(|a| a.len() == *len && a.iter().all(|x| json_kind(x, elem))),
-        Recipe::Struct { .. } => v.is_object(),
-        Recipe::Enum { consts, .. } => v.as_str().is_some_and(|s| consts.iter().any(|(n, _)| *n == s)) || v.is_number(),
+        Recipe::Prim { kind: Prim::Bool, .. } => matches!(v, Value::Bool(_)),
+        Recipe::Prim { kind: Prim::Str | Prim::Ptr, .. } => matches!(v, Value::Text(_) | Value::Null),
+        Recipe::Prim { .. } => matches!(v, Value::Int(_) | Value::Float(_)),
+        Recipe::Array { len, elem, .. } => v.as_list().is_some_and(|a| a.len() == *len && a.iter().all(|x| json_kind(x, elem))),
+        Recipe::Struct { .. } => matches!(v, Value::Map(_)),
+        Recipe::Enum { consts, .. } => v.as_str().is_some_and(|s| consts.iter().any(|(n, _)| *n == s)) || matches!(v, Value::Int(_) | Value::Float(_)),
         Recipe::Opaque { .. } => true,
     }
 }
 
-fn check_obj(path: &str, obj: &mut Map<String, Value>, fields: &'static [Field], renames: &[(&str, &str)], report: &mut Report) -> Result<(), Problem> {
+fn check_obj<'a>(
+    path: &str,
+    obj: &mut blaze_data::Map<Alloc<'a>>,
+    fields: &'static [Field],
+    renames: &[(&str, &str)],
+    report: &mut Report<'a>,
+    alloc: Alloc<'a>,
+) -> Result<(), Problem<'a>> {
     for (new_name, old_name) in renames {
-        if !obj.contains_key(*new_name)
-            && let Some(v) = obj.remove(*old_name)
+        if !obj.contains_key(new_name)
+            && let Some(v) = obj.remove(old_name)
         {
-            obj.insert((*new_name).to_owned(), v);
-            report.renamed.push(((*old_name).to_owned(), (*new_name).to_owned()));
+            obj.insert(String::from_str_in(new_name, alloc), v);
+            report.renamed.push((join(path, old_name, alloc), join(path, new_name, alloc)));
         }
     }
-    let unknown: Vec<String> = obj.keys().filter(|k| !fields.iter().any(|f| f.name == k.as_str())).cloned().collect();
+    let mut unknown = Vec::new_in(alloc);
+    for (k, _) in obj.iter() {
+        if !fields.iter().any(|f| f.name == k) {
+            unknown.push(String::from_str_in(k, alloc));
+        }
+    }
     for k in unknown {
-        obj.remove(&k);
-        report.dropped.push(k);
+        obj.remove(k.as_str());
+        report.dropped.push(join(path, k.as_str(), alloc));
     }
     for f in fields {
-        let here = if path.is_empty() { f.name.to_owned() } else { format!("{path}.{}", f.name) };
+        let here = join(path, f.name, alloc);
         match obj.get_mut(f.name) {
             None => report.defaulted.push(here),
             Some(v) => {
                 if !json_kind(v, f.ty) {
-                    return Err(problem(format!("{here}: expected {}, found {}", prim_name(f.ty), json_word(v))));
+                    return Err(Problem { at: here, why: Why::Expected { wanted: f.ty, found: json_word(v) } });
                 }
-                if let (Value::Object(inner), Some(fs)) = (v, struct_fields(f.ty)) {
-                    check_obj(&here, inner, fs, &[], report)?;
+                if let (Some(inner), Some(fs)) = (v.as_map_mut(), struct_fields(f.ty)) {
+                    check_obj(here.as_str(), inner, fs, &[], report, alloc)?;
                 }
             }
         }
@@ -394,51 +565,130 @@ fn check_obj(path: &str, obj: &mut Map<String, Value>, fields: &'static [Field],
     Ok(())
 }
 
-fn json_word(v: &Value) -> &'static str {
+fn json_word(v: &Value<Alloc<'_>>) -> &'static str {
     match v {
         Value::Null => "nothing",
         Value::Bool(_) => "a yes/no",
-        Value::Number(_) => "a number",
-        Value::String(_) => "text",
-        Value::Array(_) => "a list",
-        Value::Object(_) => "a record",
+        Value::Int(_) | Value::Float(_) => "a number",
+        Value::Text(_) => "text",
+        Value::Bytes(_) => "bytes",
+        Value::List(_) => "a list",
+        Value::Map(_) => "a record",
     }
 }
 
 /// Bring a component value read as JSON (a scene or saved state) to the current layout: fields renamed with `renamed_from` are
 /// moved, fields the type no longer has are dropped (listed in the report, for a warning), missing fields are left out so they
-/// take their default, and a value of the wrong type is a [`Problem`] naming the field.
+/// take their default, and a value of the wrong type is a [`Problem`] naming the field. New keys and the report are in
+/// `alloc`, the allocator `value` lives in.
 ///
 /// # Errors
 /// A [`Problem`] when `value` is not a record or a field has the wrong type.
-pub fn convert_json(recipe: &'static Recipe, renames: &[(&str, &str)], value: &mut Value) -> Result<Report, Problem> {
-    let (Some(obj), Some(fields)) = (value.as_object_mut(), struct_fields(recipe)) else {
-        return Err(problem(format!("expected a record of {}, found {}", prim_name(recipe), json_word(value))));
+pub fn convert_json<'a>(recipe: &'static Recipe, renames: &[(&str, &str)], value: &mut Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<Report<'a>, Problem<'a>> {
+    let found = json_word(value);
+    let (Some(obj), Some(fields)) = (value.as_map_mut(), struct_fields(recipe)) else {
+        return Err(problem("", Why::Expected { wanted: recipe, found }, alloc));
     };
-    let mut report = Report::default();
-    check_obj("", obj, fields, renames, &mut report)?;
+    let mut report = Report::new_in(alloc);
+    check_obj("", obj, fields, renames, &mut report, alloc)?;
     Ok(report)
 }
 
+/// Two layout types of one crate with the same name (the lock keys by `crate::Name`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LockError {
+    pub key: &'static str,
+}
+
+impl Show for LockError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("two layout types named ").str(self.key).str(": the lock keys by crate and type name, rename one");
+    }
+}
+
 /// The lines of `layouts.lock` for every layout type compiled into this image, sorted, then one `migration:Name:from:to` line per
-/// registered step. `tools/layouts.py` writes the lock from `den-native --dump-layouts`, which prints this.
+/// registered step, in `alloc`. `tools/layouts.py` writes the lock from `den-native --dump-layouts`, which prints this.
 ///
 /// # Errors
 /// Two types of one crate with the same name (the lock keys by `crate::Name`).
-pub fn lock_lines() -> Result<Vec<String>, String> {
-    let mut lines: Vec<(String, String)> = Vec::new();
+pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'a>>, LockError> {
+    let mut lines: Vec<(&'static str, String<Alloc<'a>>), Alloc<'a>> = Vec::new_in(alloc);
     for g in goldens() {
-        let fields: Vec<String> = g.fields.iter().map(|f| if f.ty.is_empty() { format!("{}@{}", f.name, f.at) } else { format!("{}@{}:{}", f.name, f.at, f.ty) }).collect();
-        let line = format!("{} v={} kind={} size={} align={} f={}", g.key, g.version, g.kind, g.size, g.align, fields.join("|"));
-        if lines.iter().any(|(k, _)| k == g.key) {
-            return Err(format!("two layout types named {}: the lock keys by crate and type name, rename one", g.key));
+        if lines.iter().any(|(k, _)| *k == g.key) {
+            return Err(LockError { key: g.key });
         }
-        lines.push((g.key.to_owned(), line));
+        let line = text_in(alloc, |o| {
+            o.str(g.key).str(" v=").int(g.version).str(" kind=").str(g.kind).str(" size=").int(g.size).str(" align=").int(g.align).str(" f=");
+            for (i, f) in g.fields.iter().enumerate() {
+                if i > 0 {
+                    o.str("|");
+                }
+                o.str(f.name).str("@").int(f.at);
+                if !f.ty.is_empty() {
+                    o.str(":").str(f.ty);
+                }
+            }
+            o
+        });
+        lines.push((g.key, line));
     }
-    lines.sort();
-    let mut out: Vec<String> = lines.into_iter().map(|(_, l)| l).collect();
-    let mut steps: Vec<String> = inventory::iter::<Migration>.into_iter().map(|m| format!("migration:{}:{}:{}", m.component, m.from, m.to)).collect();
-    steps.sort();
-    out.extend(steps);
+    lines.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut steps = Vec::new_in(alloc);
+    for m in inventory::iter::<Migration> {
+        steps.push(text_in(alloc, |o| o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to)));
+    }
+    steps.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut out = Vec::with_capacity_in(lines.len() + steps.len(), alloc);
+    for (_, l) in lines {
+        out.push(l);
+    }
+    for s in steps {
+        out.push(s);
+    }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static F32: Recipe = Recipe::Prim { name: "f32", kind: Prim::F32, size: 4, align: 4 };
+    static F64: Recipe = Recipe::Prim { name: "f64", kind: Prim::F64, size: 8, align: 8 };
+    static FLEX_FIELDS: [Field; 2] = [Field { name: "gap", offset: 0, ty: &F32 }, Field { name: "grow", offset: 4, ty: &F32 }];
+    static FLEX: Recipe = Recipe::Struct { fields: &FLEX_FIELDS, size: 8, align: 4 };
+    static FLEX2_FIELDS: [Field; 1] = [Field { name: "gap", offset: 0, ty: &F64 }];
+    static FLEX2: Recipe = Recipe::Struct { fields: &FLEX2_FIELDS, size: 8, align: 8 };
+
+    /// A component value as a scene writes it today (`{"spacing": 2.5, "old": 1}` under a type renamed to `gap`).
+    #[test]
+    fn json_in_the_scene_shape_is_renamed_dropped_and_defaulted() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut v = blaze_json::read_in(br#"{"spacing":2.5,"old":1}"#, blaze_json::Limits::SHIPPED, alloc).unwrap();
+        let report = convert_json(&FLEX, &[("gap", "spacing")], &mut v, alloc).unwrap();
+        assert!(report.renamed.len() == 1 && report.renamed[0].0 == "spacing" && report.renamed[0].1 == "gap");
+        assert!(report.dropped.len() == 1 && report.dropped[0] == "old");
+        assert!(report.defaulted.len() == 1 && report.defaulted[0] == "grow");
+        assert_eq!(v.get("gap").and_then(Value::as_f64), Some(2.5));
+        let line = text_in(alloc, |o| o.show(&report));
+        assert_eq!(line.as_str(), "renamed spacing -> gap; new, defaulted: grow; dropped: old");
+    }
+
+    #[test]
+    fn json_of_the_wrong_kind_names_the_field() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut v = blaze_json::read_in(br#"{"gap":"wide"}"#, blaze_json::Limits::SHIPPED, alloc).unwrap();
+        let Err(p) = convert_json(&FLEX, &[], &mut v, alloc) else { panic!("a text in a number field converted") };
+        assert_eq!(text_in(alloc, |o| o.show(&p)).as_str(), "gap: expected f32, found text");
+    }
+
+    #[test]
+    fn bytes_widen_a_field_and_drop_another() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut old = [0u8; 8];
+        old[..4].copy_from_slice(&1.5f32.to_ne_bytes());
+        let (bytes, report) = convert(&FLEX, &FLEX2, &[], &[], &[0; 8], &old, alloc).unwrap();
+        assert_eq!(f64::from_ne_bytes(bytes[..8].try_into().unwrap()), 1.5);
+        assert!(report.widened.len() == 1 && report.widened[0] == "gap: f32 -> f64");
+        assert!(report.dropped.len() == 1 && report.dropped[0] == "grow");
+    }
 }

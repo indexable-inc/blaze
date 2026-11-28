@@ -587,13 +587,13 @@ mod tests {
             b"Ga=p,i=10000000000",
             b"25a1;s",
         ];
-        fn summary(r: Result<ApcCommand<'_>, Dropped>) -> std::string::String {
+        fn summary(r: Result<ApcCommand<'_>, Dropped>) -> alloc::string::String {
             match r {
                 Ok(ApcCommand::Kitty(c)) => {
-                    std::format!("kitty {:?} {:?}", c.control, c.data.as_slice())
+                    alloc::format!("kitty {:?} {:?}", c.control, c.data.as_slice())
                 }
-                Ok(ApcCommand::Glyph(g)) => std::format!("glyph {g:?}"),
-                Err(e) => std::format!("dropped {e:?}"),
+                Ok(ApcCommand::Glyph(g)) => alloc::format!("glyph {g:?}"),
+                Err(e) => alloc::format!("dropped {e:?}"),
             }
         }
         blaze_sim::check(blaze_sim::Config::cases(400), |tape| {

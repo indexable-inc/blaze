@@ -28,8 +28,8 @@ fn cell_value(made: u64, i: usize, cell: u32) -> u128 {
 /// suspends while it is live (each cancel path showing the first cell of every live future,
 /// as their drops would), then read whole and ended with `slot_dead`. Futures live in any
 /// interleaving: one held across several others, others in sequence.
-fn awaits_body(t: &Tape) -> Result<(Func<Global>, Shape), BuildError> {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     own_sig(&mut b);
     let observe_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
     let observe = b.reference(RefKind::Func, 0);
@@ -48,7 +48,7 @@ fn awaits_body(t: &Tape) -> Result<(Func<Global>, Shape), BuildError> {
         live.push(false);
     }
     let (mut made, mut points) = (0u64, 0u32);
-    let finish = |b: &mut Builder<Global, Full>, (slot, cells): (SlotId, u32)| {
+    let finish = |b: &mut Builder<TestHeap, Full>, (slot, cells): (SlotId, u32)| {
         for cell in 0..cells {
             let at = b.slot_addr(slot);
             let seen = b.load(Ty::I64, Flags::NONE, at, 8 * cell as i32, MemAttrs::default());
@@ -118,7 +118,7 @@ fn awaits_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let (func, shape) = awaits_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted(view, shape, plant, Global).map_err(|e| match e {
+    let split = split_planted(view, shape, plant, TestHeap).map_err(|e| match e {
         CoroutineError::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
         _ => Broke::Harness(format!("the pass refused: {e}\n{}", print(view))),
     })?;
@@ -146,8 +146,8 @@ fn control_conflicting_slots_placed_on_each_other() {
 /// A body of two sequential awaits' futures of 64 bytes, each made live and filled, held
 /// across one suspend, read and ended; and, when `hold` says, `held`, a slot of 8 bytes made
 /// live before the first and read after the last. No prefix: what the two tests below lay out.
-fn sequential_awaits(hold: bool) -> (Func<Global>, Shape, [SlotId; 2], SlotId) {
-    let mut b = Builder::<Global, Full>::new_in(64, Global);
+fn sequential_awaits(hold: bool) -> (Func<TestHeap>, Shape, [SlotId; 2], SlotId) {
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     own_sig(&mut b);
     let observe_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
     let observe = b.reference(RefKind::Func, 0);
@@ -212,7 +212,7 @@ fn sequential_awaits(hold: bool) -> (Func<Global>, Shape, [SlotId; 2], SlotId) {
 }
 
 /// The byte range a kept slot takes in `split`'s state.
-fn range_of(split: &Split<Global>, slot: SlotId) -> (u32, u32) {
+fn range_of(split: &Split<TestHeap>, slot: SlotId) -> (u32, u32) {
     let field = split
         .layout
         .fields
@@ -230,7 +230,7 @@ fn range_of(split: &Split<Global>, slot: SlotId) -> (u32, u32) {
 #[test]
 fn two_awaits_in_sequence_share_bytes() {
     let (func, shape, futures, _) = sequential_awaits(false);
-    let split = split(func.view(), shape, Global).expect("the body splits");
+    let split = split(func.view(), shape, TestHeap).expect("the body splits");
     let size = split.layout.size;
     assert!(size <= 72, "state of two sequential 64-byte awaits must be at most 72 bytes, was {size}");
     assert_eq!(range_of(&split, futures[0]), range_of(&split, futures[1]), "the two futures' bytes are one range");
@@ -238,7 +238,7 @@ fn two_awaits_in_sequence_share_bytes() {
         panic!("{broke}");
     }
     // The control: overlap off, the same body's state is the sum.
-    let planted = split_planted(func.view(), shape, Plant::NoOverlap, Global).expect("the body splits");
+    let planted = split_planted(func.view(), shape, Plant::NoOverlap, TestHeap).expect("the body splits");
     assert_eq!(planted.layout.size, 136, "with overlap off the state is 64 + 64 + the tag, aligned to 8");
 }
 
@@ -249,7 +249,7 @@ fn two_awaits_in_sequence_share_bytes() {
 #[test]
 fn a_slot_borrowed_across_both_awaits_does_not_share() {
     let (func, shape, futures, held) = sequential_awaits(true);
-    let split = split(func.view(), shape, Global).expect("the body splits");
+    let split = split(func.view(), shape, TestHeap).expect("the body splits");
     let kept = range_of(&split, held);
     for future in futures {
         let other = range_of(&split, future);

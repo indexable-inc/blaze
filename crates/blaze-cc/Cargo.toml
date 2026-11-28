@@ -16,6 +16,8 @@ doctest = false
 [dependencies]
 # Every buffer, path and record in the allocator passed in.
 blaze-own.workspace = true
+# A declaration dump's lowercase hex words read (`decls`).
+blaze-hex.workspace = true
 # The driver alone (driver.rs, front.rs): the served child, its channel and deadlines.
 blaze-std.workspace = true
 # The roots a run may see, the mounts that spell them, the read list and its proof.

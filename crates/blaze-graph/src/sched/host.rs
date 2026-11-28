@@ -20,16 +20,18 @@
 //! Every call into the scheduler is made with the fiber switched out, on its worker's stack, as
 //! the driver's are ([`super::fiber`]).
 
-use std::{
+use core::{
     cell::{Cell, OnceCell},
-    panic::{self, AssertUnwindSafe},
+    panic::AssertUnwindSafe,
     ptr::{self, NonNull},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use std::{
+    panic,
+    sync::Arc,
     thread::{self, Thread},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use super::{
@@ -606,7 +608,7 @@ impl<'a> Host<'a> {
     /// Where the thread's stack could not be found or the kernel refused the advice, naming
     /// the range: a refusal over a live stack is a bug in how the range was found, which the
     /// pool stops on as on a refused park, never a page kept quietly.
-    pub(crate) fn give_back_stacks(&mut self) -> std::io::Result<usize> {
+    pub(crate) fn give_back_stacks(&mut self) -> Result<usize, super::stack::StackError> {
         let _switch = DriverSpan::open(Driving::Switch);
         for fiber in self.idle.drain(..) {
             exit(fiber);
@@ -1148,11 +1150,11 @@ fn set_retry(to: bool) -> bool {
     RETRY.with(|it| it.replace(to))
 }
 
-pub(super) fn take_retry() -> Option<std::num::NonZeroUsize> {
-    set_retry(false).then_some(std::num::NonZeroUsize::MIN)
+pub(super) fn take_retry() -> Option<core::num::NonZeroUsize> {
+    set_retry(false).then_some(core::num::NonZeroUsize::MIN)
 }
 
-pub(super) fn put_retry(_: std::num::NonZeroUsize) {
+pub(super) fn put_retry(_: core::num::NonZeroUsize) {
     set_retry(true);
 }
 
@@ -1325,12 +1327,12 @@ pub fn innermost_scope() -> Option<CounterId> {
 }
 
 /// The scope's counter id plus one, so a counter of id 0 is a value: `None` for no scope.
-pub(super) fn take_scope() -> Option<std::num::NonZeroUsize> {
+pub(super) fn take_scope() -> Option<core::num::NonZeroUsize> {
     let scope = with_scope(|it| it.replace(super::NONE));
-    (scope != super::NONE).then(|| std::num::NonZeroUsize::MIN.saturating_add(scope as usize))
+    (scope != super::NONE).then(|| core::num::NonZeroUsize::MIN.saturating_add(scope as usize))
 }
 
-pub(super) fn put_scope(taken: std::num::NonZeroUsize) {
+pub(super) fn put_scope(taken: core::num::NonZeroUsize) {
     let taken = u32::try_from(taken.get() - 1).expect("a scope taken is a counter's id");
     with_scope(|it| it.set(taken));
 }

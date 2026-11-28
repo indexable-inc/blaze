@@ -10,7 +10,7 @@ use super::mouse::{
     Pixels, Size, SurfacePos,
 };
 use super::paste::{self, PasteOpts};
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 const BOTH: [Platform; 2] = [Platform::MacOs, Platform::Other];
 
@@ -31,7 +31,7 @@ fn text(key: Key, mods: Mods, utf8: &'static str) -> KeyEvent<'static> {
 }
 
 fn enc(e: &KeyEvent<'_>, o: &EncodeOpts) -> Vec<u8> {
-    let mut buf = std::vec![0u8; key::max_len(e)];
+    let mut buf = alloc::vec![0u8; key::max_len(e)];
     key::encode(e, o, &mut buf).unwrap().to_vec()
 }
 
@@ -70,7 +70,7 @@ fn inv10_legacy_modifier_param() {
     for (m, p) in sets {
         // Locks and sides do not change it.
         let m = m | Mods::CAPS_LOCK | Mods::NUM_LOCK | Mods::ALT_RIGHT_SIDE;
-        is(k(Key::ArrowRight, m), opts(), &std::format!("\x1b[1;{p}C"));
+        is(k(Key::ArrowRight, m), opts(), &alloc::format!("\x1b[1;{p}C"));
     }
 }
 
@@ -86,7 +86,7 @@ fn inv10_kitty_modifier_bits() {
         (Mods::NUM_LOCK, 129),
         (S | A | C | U | Mods::CAPS_LOCK | Mods::NUM_LOCK, 208),
     ] {
-        is(k(Key::F13, m), kitty(KittyFlags::DISAMBIGUATE), &std::format!("\x1b[57376;{p}u"));
+        is(k(Key::F13, m), kitty(KittyFlags::DISAMBIGUATE), &alloc::format!("\x1b[57376;{p}u"));
     }
 }
 
@@ -97,10 +97,10 @@ fn inv10_legacy_arrows() {
     for (key, f) in
         [(Key::ArrowUp, 'A'), (Key::ArrowDown, 'B'), (Key::ArrowRight, 'C'), (Key::ArrowLeft, 'D')]
     {
-        is(k(key, Mods::NONE), opts(), &std::format!("\x1b[{f}"));
-        is(k(key, Mods::NONE), app, &std::format!("\x1bO{f}"));
-        is(k(key, S), opts(), &std::format!("\x1b[1;2{f}"));
-        is(k(key, S), app, &std::format!("\x1b[1;2{f}"));
+        is(k(key, Mods::NONE), opts(), &alloc::format!("\x1b[{f}"));
+        is(k(key, Mods::NONE), app, &alloc::format!("\x1bO{f}"));
+        is(k(key, S), opts(), &alloc::format!("\x1b[1;2{f}"));
+        is(k(key, S), app, &alloc::format!("\x1b[1;2{f}"));
     }
 }
 
@@ -109,9 +109,9 @@ fn inv10_legacy_arrows() {
 fn inv10_legacy_home_end() {
     let app = EncodeOpts { cursor_key_application: true, ..opts() };
     for (key, f) in [(Key::Home, 'H'), (Key::End, 'F')] {
-        is(k(key, Mods::NONE), opts(), &std::format!("\x1b[{f}"));
-        is(k(key, Mods::NONE), app, &std::format!("\x1bO{f}"));
-        is(k(key, C), opts(), &std::format!("\x1b[1;5{f}"));
+        is(k(key, Mods::NONE), opts(), &alloc::format!("\x1b[{f}"));
+        is(k(key, Mods::NONE), app, &alloc::format!("\x1bO{f}"));
+        is(k(key, C), opts(), &alloc::format!("\x1b[1;5{f}"));
     }
 }
 
@@ -119,8 +119,8 @@ fn inv10_legacy_home_end() {
 #[test]
 fn inv10_legacy_insert_delete_pgup_pgdn() {
     for (key, n) in [(Key::Insert, 2), (Key::Delete, 3), (Key::PageUp, 5), (Key::PageDown, 6)] {
-        is(k(key, Mods::NONE), opts(), &std::format!("\x1b[{n}~"));
-        is(k(key, A), opts(), &std::format!("\x1b[{n};3~"));
+        is(k(key, Mods::NONE), opts(), &alloc::format!("\x1b[{n}~"));
+        is(k(key, A), opts(), &alloc::format!("\x1b[{n};3~"));
     }
 }
 
@@ -143,8 +143,8 @@ fn inv10_legacy_f1_f4() {
 fn inv10_legacy_f5_f12_and_no_f13() {
     let keys = [Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12];
     for (key, n) in keys.into_iter().zip([15, 17, 18, 19, 20, 21, 23, 24]) {
-        is(k(key, Mods::NONE), opts(), &std::format!("\x1b[{n}~"));
-        is(k(key, C | S), opts(), &std::format!("\x1b[{n};6~"));
+        is(k(key, Mods::NONE), opts(), &alloc::format!("\x1b[{n}~"));
+        is(k(key, C | S), opts(), &alloc::format!("\x1b[{n};6~"));
     }
     for key in [Key::F13, Key::F20, Key::F25] {
         is(k(key, Mods::NONE), opts(), "");
@@ -170,8 +170,8 @@ fn inv10_legacy_keypad() {
     ];
     for (key, t, f) in keys {
         is(text(key, Mods::NONE, t), opts(), t);
-        is(text(key, Mods::NONE, t), kpam, &std::format!("\x1bO{f}"));
-        is(text(key, S, t), kpam, &std::format!("\x1bO2{f}"));
+        is(text(key, Mods::NONE, t), kpam, &alloc::format!("\x1bO{f}"));
+        is(text(key, S, t), kpam, &alloc::format!("\x1bO2{f}"));
         is(text(key, Mods::NONE, t), numlock, t);
     }
     is(k(Key::NumpadEnter, Mods::NONE), opts(), "\r");
@@ -280,8 +280,8 @@ fn inv10_ctrl_char_c0_table() {
         let t = [c];
         let e = KeyEvent { mods: C, utf8: &t, ..KeyEvent::default() };
         let want = match c {
-            b'i' | b'm' => std::format!("\x1b[{c};5u").into_bytes(),
-            _ => std::vec![c - b'a' + 1],
+            b'i' | b'm' => alloc::format!("\x1b[{c};5u").into_bytes(),
+            _ => alloc::vec![c - b'a' + 1],
         };
         for platform in BOTH {
             assert_eq!(enc(&e, &EncodeOpts { platform, ..opts() }), want);
@@ -406,7 +406,7 @@ fn inv10_kitty_disambiguate_functional_codes() {
         (Key::AltRight, 57449),
         (Key::MetaRight, 57450),
     ] {
-        is(k(key, Mods::NONE), all, &std::format!("\x1b[{code}u"));
+        is(k(key, Mods::NONE), all, &alloc::format!("\x1b[{code}u"));
         is(k(key, Mods::NONE), o, "");
     }
 }
@@ -611,13 +611,13 @@ fn inv10_mouse_button_codes() {
     ] {
         assert_eq!(
             menc(&me(Some(b), MouseAction::Press, Mods::NONE, 0.0, 0.0), &o),
-            std::format!("\x1b[<{code};1;1M").as_bytes()
+            alloc::format!("\x1b[<{code};1;1M").as_bytes()
         );
     }
     for (m, add) in [(S, 4), (A, 8), (C, 16), (S | A | C, 28)] {
         assert_eq!(
             menc(&me(L, MouseAction::Press, m, 0.0, 0.0), &o),
-            std::format!("\x1b[<{add};1;1M").as_bytes()
+            alloc::format!("\x1b[<{add};1;1M").as_bytes()
         );
     }
     assert_eq!(menc(&me(L, MouseAction::Motion, S, 0.0, 0.0), &o), b"\x1b[<36;1;1M");

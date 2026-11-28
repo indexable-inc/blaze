@@ -109,7 +109,7 @@ pub use asm::{ASM_NORETURN, AsmArch, AsmKind, AsmOperand, AsmPiece, AsmReg};
 pub use path_miss::{MissWhy, PathAnswer, PathMiss, PathPrefix, Refusal};
 /// The fix offered for a name that does not resolve: `Checked::suggests` and `suggest::pick`.
 pub use rules::suggest;
-pub use error::{CheckError, Limit, Malformed, ParamSite, Recorded, Stop, UndecidedLeaf};
+pub use error::{CheckError, Limit, Malformed, ParamSite, Recorded, RegionColumnWhy, Stop, UndecidedLeaf};
 pub use filed::Filed;
 pub use hash::{ContentHash, StableHasher};
 pub use ids::{
@@ -305,6 +305,9 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     m.args_inline(output)?;
     // What only `unsafe` code may do, over the settled types and callees (rules/unsafety.rs).
     m.unsafety()?;
+    // Each `become`'s callee signature against the caller's, over the settled types
+    // (rules/tail_call.rs).
+    m.tail_call_signatures()?;
     // Opt-in checked complexity cost contracts (`#[blaze::cost(..)]`, rules/cost.rs).
     m.cost_contract()?;
     // Sans-IO capability firewall (`#[blaze::capability]` in `#![blaze::sans_io]` ADTs).

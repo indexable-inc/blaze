@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicUsize;
+use core::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,12 +59,7 @@ pub fn app_icon_cache_dir() -> Option<PathBuf> {
 
 /// Deterministic 64-bit FNV-1a hash formatted as 16 lowercase hex chars for cache filenames.
 fn fnv1a_64_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in input.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", blaze_hash::fnv1a_64(input.as_bytes()))
 }
 
 /// Parse a PID from an IOKit `IOUserClientCreator` string such as `"pid 465, WindowServer"`.
@@ -335,28 +330,25 @@ pub fn lookup_or_cache_app_icon(app_bundle_path: &str) -> Option<String> {
 ///
 /// Refuses `pid == 0` or values exceeding `i32::MAX` so POSIX `kill(0, sig)` / `kill(-1, sig)`
 /// can never broadcast to a process group.
-pub fn send_process_signal(pid: u32, sigkill: bool) -> Result<(), String> {
+pub fn send_process_signal(pid: u32, sigkill: bool) -> Result<(), SignalError> {
     if pid == 0 {
-        return Err("refusing to signal pid 0 (process group / kernel_task)".to_owned());
+        return Err(SignalError::PidZero);
     }
-    let raw_pid = i32::try_from(pid)
-        .map_err(|_| format!("pid {pid} exceeds POSIX pid_t range (i32::MAX)"))?;
+    let raw_pid = i32::try_from(pid).map_err(|_| SignalError::PidOutOfRange { pid })?;
 
     const SIGKILL: i32 = 9;
     const SIGTERM: i32 = 15;
     let sig = if sigkill { SIGKILL } else { SIGTERM };
-    let sig_name = if sigkill { "SIGKILL" } else { "SIGTERM" };
+    let signal = if sigkill { "SIGKILL" } else { "SIGTERM" };
 
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::macos_proc::kill_pid(raw_pid, sig)
-            .map_err(|err| format!("failed to send {sig_name} to pid {pid}: {err}"))
+        blaze_sys::macos_proc::kill_pid(raw_pid, sig).map_err(|errno| SignalError::Kill { signal, pid, errno })
     }
 
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        blaze_sys::posix::signal::kill(raw_pid, sig)
-            .map_err(|err| format!("failed to send {sig_name} to pid {pid}: {err}"))
+        blaze_sys::posix::signal::kill(raw_pid, sig).map_err(|errno| SignalError::Kill { signal, pid, errno })
     }
 
     #[cfg(not(any(
@@ -364,8 +356,56 @@ pub fn send_process_signal(pid: u32, sigkill: bool) -> Result<(), String> {
         all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
     )))]
     {
-        let _ = (raw_pid, sig, sig_name);
-        Err(format!("send_process_signal(pid={pid}) is unsupported on this platform"))
+        let _ = (raw_pid, sig, signal);
+        Err(SignalError::Unsupported { pid })
+    }
+}
+
+/// Why [`send_process_signal`] sent nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SignalError {
+    /// pid 0 is the caller's process group (and `kernel_task`): never signalled.
+    PidZero,
+    /// A pid past POSIX `pid_t`'s range (`i32::MAX`), which `kill` would read as a group.
+    PidOutOfRange { pid: u32 },
+    /// `kill(pid, signal)` failed.
+    Kill { signal: &'static str, pid: u32, errno: blaze_sys::Errno },
+    /// This target has no `kill` in blaze-sys.
+    Unsupported { pid: u32 },
+}
+
+impl blaze_text::Show for SignalError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
+        match *self {
+            SignalError::PidZero => _ = out.str("refusing to signal pid 0 (process group / kernel_task)"),
+            SignalError::PidOutOfRange { pid } => {
+                _ = out.str("pid ").int(pid).str(" exceeds POSIX pid_t range (i32::MAX)")
+            }
+            SignalError::Kill { signal, pid, errno } => {
+                _ = out
+                    .str("failed to send ")
+                    .str(signal)
+                    .str(" to pid ")
+                    .int(pid)
+                    .str(": ")
+                    .str(errno.name())
+                    .str(" (")
+                    .int(errno.raw())
+                    .str("): ")
+                    .str(errno.what())
+            }
+            SignalError::Unsupported { pid } => {
+                _ = out.str("send_process_signal(pid=").int(pid).str(") is unsupported on this platform")
+            }
+        }
+    }
+}
+
+/// The bridge `{}` callers need: the text is `Show`'s.
+impl core::fmt::Display for SignalError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 
@@ -707,11 +747,11 @@ fn folder_proc_worker_loop() {
 #[allow(clashing_extern_declarations)]
 mod macos {
     use std::collections::HashMap;
-    use std::ffi::{c_char, c_void};
+    use core::ffi::{c_char, c_void};
     use std::fs;
-    use std::mem::size_of;
+    use core::mem::size_of;
     use std::path::Path;
-    use std::ptr::{null, null_mut};
+    use core::ptr::{null, null_mut};
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1294,7 +1334,7 @@ mod macos {
 
     fn c_bytes_to_str(bytes: &[u8]) -> &str {
         let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        std::str::from_utf8(&bytes[..nul]).unwrap_or("")
+        core::str::from_utf8(&bytes[..nul]).unwrap_or("")
     }
 
     pub(super) fn sample_processes(
@@ -1356,7 +1396,7 @@ mod macos {
                         bsd.ppid,
                         bsd.uid,
                         bsd.start_time_secs,
-                        std::str::from_utf8(bsd.name_bytes()).unwrap_or(""),
+                        core::str::from_utf8(bsd.name_bytes()).unwrap_or(""),
                         c_bytes_to_str(&bsd.comm),
                         31usize,
                     ),
@@ -1365,7 +1405,7 @@ mod macos {
                         ki.ppid,
                         0,
                         ki.start_time_secs,
-                        std::str::from_utf8(ki.name_bytes()).unwrap_or(""),
+                        core::str::from_utf8(ki.name_bytes()).unwrap_or(""),
                         "",
                         16usize,
                     ),
@@ -1539,7 +1579,7 @@ mod macos {
             let cg_img = unsafe {
                 ns_img.CGImageForProposedRect_context_hints(&raw mut proposed, None, None)
             }?;
-            let src_cg_ptr = std::ptr::from_ref::<CGImage>(&*cg_img).cast::<c_void>();
+            let src_cg_ptr = core::ptr::from_ref::<CGImage>(&*cg_img).cast::<c_void>();
 
             // Resample into a crisp 48×48 RGBA8 Retina canvas.
             // SAFETY: CoreGraphics calls operate on owned handles released by RAII guards.
@@ -1623,7 +1663,7 @@ mod macos {
                 return None;
             }
             // SAFETY: `ptr` is non-null and valid for `len as usize` contiguous bytes in `out_data`.
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, len as usize) };
             Some(bytes.to_vec())
         })
     }
@@ -1701,8 +1741,9 @@ mod tests {
 
     #[test]
     fn send_process_signal_refuses_pid_zero() {
-        assert!(send_process_signal(0, false).is_err());
-        assert!(send_process_signal(0, true).is_err());
+        assert!(send_process_signal(0, false) == Err(SignalError::PidZero));
+        assert!(send_process_signal(0, true) == Err(SignalError::PidZero));
+        assert!(send_process_signal(u32::MAX, true) == Err(SignalError::PidOutOfRange { pid: u32::MAX }));
     }
 
     #[test]
@@ -1717,7 +1758,7 @@ mod tests {
             let mut out = Vec::new();
             out.extend_from_slice(&argc.to_ne_bytes());
             out.extend_from_slice(exec_path.as_bytes());
-            out.extend(std::iter::repeat_n(0u8, pad_nuls.max(1)));
+            out.extend(core::iter::repeat_n(0u8, pad_nuls.max(1)));
             for arg in argv {
                 out.extend_from_slice(arg.as_bytes());
                 out.push(0);
@@ -1762,8 +1803,8 @@ mod tests {
         assert!(parsed_long.ends_with('…'));
 
         // `argc` above 64 is clamped cleanly without panicking.
-        let many_args: Vec<&str> = std::iter::once("/usr/bin/tool")
-            .chain(std::iter::repeat_n("x", 80))
+        let many_args: Vec<&str> = core::iter::once("/usr/bin/tool")
+            .chain(core::iter::repeat_n("x", 80))
             .collect();
         let buf_many = build_procargs2(100, "/usr/bin/tool", 2, &many_args, &["ENV=1"]);
         let parsed_many = parse_kern_procargs2(&buf_many);
@@ -1800,7 +1841,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn live_sample_snapshot_populates_real_host_telemetry() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let s1 = sample_snapshot(alloc);
         let s2 = sample_snapshot(alloc);
 

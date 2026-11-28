@@ -23,14 +23,13 @@
 //! as a whole would call every closure `Copy`.
 
 use core::cell::RefCell;
-use std::alloc::Global;
-use std::vec::Vec;
 
 use blaze_build::layout::LayoutFacts;
 use blaze_build::{BuildError, Instance};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Vec};
 use blaze_typeck::{ItemKey, LangItem, List, PNode, PTy, PortableTys, ResolveError};
 
+use crate::fn_shim::past_ground;
 use crate::seam::{FrontEnd, LangRefusal};
 
 /// The record walk's builtin clone of one `Self` ([`language_clone`]): the trait's `clone` (the
@@ -63,38 +62,46 @@ pub(crate) struct LanguageClone {
 ///   `expl_impl_clone_on_copy` checks), and keying the copy by `Self: Copy` would need that
 ///   answer in the instance's name (run.rs `build_from` does: [`Clones::key_args`]).
 ///
-/// `None` for any other call.
-pub(crate) fn language_clone<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Option<LanguageClone> {
-    let clone = program.lang_trait_fn(LangItem::Clone, "clone")?;
+/// `Ok(None)` for any other call; `Err` when its arguments are not in the ground table (an
+/// unreadable instance is malformed, never "not this shim").
+pub(crate) fn language_clone<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<LanguageClone>, BuildError> {
+    let Some(clone) = program.lang_trait_fn(LangItem::Clone, "clone") else { return Ok(None) };
     if called.item != clone {
-        return None;
+        return Ok(None);
     }
-    let view = ground.view();
-    let &[me] = view.list(called.args).ok()? else { return None };
-    match view.node(me).ok()? {
+    let Some(me) = only_arg(called, ground)? else { return Ok(None) };
+    Ok(match ground.view().node(me).map_err(past_ground)? {
         PNode::FnDef(..) | PNode::FnPtr(..) => Some(LanguageClone { clone, bytes: true }),
         PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } | PNode::Adt(..) => {
             Some(LanguageClone { clone, bytes: false })
         }
         _ => None,
-    }
+    })
+}
+
+/// The single argument of `called` (a `Clone` method's `Self`), `Ok(None)` when it has another
+/// count; `Err` when its list is not in the ground table.
+fn only_arg(called: Instance, ground: &PortableTys<'_>) -> Result<Option<PTy>, BuildError> {
+    Ok(match ground.view().list(called.args).map_err(past_ground)? {
+        &[me] => Some(me),
+        _ => None,
+    })
 }
 
 /// Builtin `Clone::clone` for types that can never have a user-written `impl Clone` (checked
 /// before `FrontEnd::resolve`). `PNode::Adt` is intentionally excluded here so an explicit
 /// `impl Clone for S` always wins via `resolve`; see [`language_clone_adt`].
-pub(crate) fn language_clone_unconditional<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Option<LanguageClone> {
-    let clone = program.lang_trait_fn(LangItem::Clone, "clone")?;
+pub(crate) fn language_clone_unconditional<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<LanguageClone>, BuildError> {
+    let Some(clone) = program.lang_trait_fn(LangItem::Clone, "clone") else { return Ok(None) };
     if called.item != clone {
-        return None;
+        return Ok(None);
     }
-    let view = ground.view();
-    let &[me] = view.list(called.args).ok()? else { return None };
-    match view.node(me).ok()? {
+    let Some(me) = only_arg(called, ground)? else { return Ok(None) };
+    Ok(match ground.view().node(me).map_err(past_ground)? {
         PNode::FnDef(..) | PNode::FnPtr(..) => Some(LanguageClone { clone, bytes: true }),
         PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } => Some(LanguageClone { clone, bytes: false }),
         _ => None,
-    }
+    })
 }
 
 /// Builtin `Clone::clone` fallback for a Blaze-edition `AUTO_COPY_PUB` struct after
@@ -113,12 +120,7 @@ pub(crate) fn language_clone_adt<P: FrontEnd>(
     if called.item != clone {
         return Ok(None);
     }
-    let me = {
-        let view = ground.view();
-        let Ok(&[me]) = view.list(called.args) else { return Ok(None) };
-        let Ok(PNode::Adt(..)) = view.node(me) else { return Ok(None) };
-        me
-    };
+    let Some(me) = adt_self(called, ground)? else { return Ok(None) };
     if program.holds(caller, trait_, me, ground)? {
         Ok(Some(LanguageClone { clone, bytes: false }))
     } else {
@@ -133,19 +135,27 @@ pub(crate) fn language_clone_adt<P: FrontEnd>(
 /// whose inner `source.clone()` hits [`language_clone_unconditional`]. `PNode::Adt` is
 /// intentionally excluded here so an explicit `impl Clone for S` (which may override
 /// `clone_from`) always wins via `resolve`; see [`language_clone_from_adt`].
-pub(crate) fn language_clone_from_unconditional<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Option<ItemKey> {
-    let clone_from = program.lang_trait_fn(LangItem::Clone, "clone_from")?;
+pub(crate) fn language_clone_from_unconditional<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
+    let Some(clone_from) = program.lang_trait_fn(LangItem::Clone, "clone_from") else { return Ok(None) };
     if called.item != clone_from {
-        return None;
+        return Ok(None);
     }
-    let view = ground.view();
-    let &[me] = view.list(called.args).ok()? else { return None };
-    match view.node(me).ok()? {
+    let Some(me) = only_arg(called, ground)? else { return Ok(None) };
+    Ok(match ground.view().node(me).map_err(past_ground)? {
         PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } => {
             Some(clone_from)
         }
         _ => None,
-    }
+    })
+}
+
+/// `called`'s single argument when it is an ADT (the `AUTO_COPY_PUB` path), `Ok(None)` for
+/// any other `Self`; an unreadable list or node is `ResolveError::Check`, the record's own
+/// error, as [`Clones::note`] reports it.
+fn adt_self(called: Instance, ground: &PortableTys<'_>) -> Result<Option<PTy>, ResolveError> {
+    let view = ground.view();
+    let &[me] = view.list(called.args).map_err(ResolveError::Check)? else { return Ok(None) };
+    Ok(matches!(view.node(me).map_err(ResolveError::Check)?, PNode::Adt(..)).then_some(me))
 }
 
 /// Builtin `Clone::clone_from` fallback for a Blaze-edition `AUTO_COPY_PUB` struct after
@@ -164,12 +174,7 @@ pub(crate) fn language_clone_from_adt<P: FrontEnd>(
     if called.item != clone_from {
         return Ok(None);
     }
-    let me = {
-        let view = ground.view();
-        let Ok(&[me]) = view.list(called.args) else { return Ok(None) };
-        let Ok(PNode::Adt(..)) = view.node(me) else { return Ok(None) };
-        me
-    };
+    let Some(me) = adt_self(called, ground)? else { return Ok(None) };
     if program.holds(caller, trait_, me, ground)? {
         Ok(Some(clone_from))
     } else {
@@ -186,28 +191,28 @@ pub(crate) struct LanguageFrom {
 
 /// Recognizes a call to `From::from` where `Self` is a structural union `Dst` and `T` is a strict
 /// member or strict sub-union of `Dst` (`Src != Dst`).
-pub(crate) fn language_from<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Option<LanguageFrom> {
-    let from = program.lang_trait_fn(LangItem::From, "from")?;
+pub(crate) fn language_from<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<LanguageFrom>, BuildError> {
+    let Some(from) = program.lang_trait_fn(LangItem::From, "from") else { return Ok(None) };
     if called.item != from {
-        return None;
+        return Ok(None);
     }
     let view = ground.view();
-    let &[dst, src] = view.list(called.args).ok()? else { return None };
+    let &[dst, src] = view.list(called.args).map_err(past_ground)? else { return Ok(None) };
     if dst == src {
-        return None;
+        return Ok(None);
     }
-    let PNode::Union(dst_l) = view.node(dst).ok()? else { return None };
-    let dst_members = view.list(dst_l).ok()?;
-    let ok = match view.node(src).ok()? {
+    let PNode::Union(dst_l) = view.node(dst).map_err(past_ground)? else { return Ok(None) };
+    let dst_members = view.list(dst_l).map_err(past_ground)?;
+    let ok = match view.node(src).map_err(past_ground)? {
         PNode::Union(src_l) => {
-            let src_members = view.list(src_l).ok()?;
+            let src_members = view.list(src_l).map_err(past_ground)?;
             !src_members.is_empty()
                 && src_members.len() < dst_members.len()
                 && src_members.iter().all(|sm| dst_members.iter().any(|dm| dm == sm))
         }
         _ => dst_members.iter().any(|&dm| dm == src),
     };
-    ok.then_some(LanguageFrom { from })
+    Ok(ok.then_some(LanguageFrom { from }))
 }
 
 /// Builtin `FnPtr` trait method (`addr`, `as_ptr`, `from_ptr`) for a function pointer `Self`
@@ -227,21 +232,34 @@ pub(crate) fn is_language_fn_ptr_item<P: FrontEnd>(program: &P, item: ItemKey) -
 }
 
 /// Recognizes a call to a builtin `FnPtr` trait method where `Self` is a function pointer.
-pub(crate) fn language_fn_ptr<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Option<LanguageFnPtr> {
+pub(crate) fn language_fn_ptr<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<LanguageFnPtr>, BuildError> {
     if !is_language_fn_ptr_item(program, called.item) {
-        return None;
+        return Ok(None);
     }
-    let view = ground.view();
-    let &[me] = view.list(called.args).ok()? else { return None };
-    matches!(view.node(me).ok()?, PNode::FnPtr(..)).then_some(LanguageFnPtr { item: called.item })
+    let Some(me) = only_arg(called, ground)? else { return Ok(None) };
+    Ok(matches!(ground.view().node(me).map_err(past_ground)?, PNode::FnPtr(..)).then_some(LanguageFnPtr { item: called.item }))
 }
 
-/// Why a builtin clone's `Self: Copy` has no answer: the solver's (a record it could not make),
-/// or a closure's environment that could not be grounded at its arguments.
+/// Why a builtin clone's `Self: Copy` has no answer, or a shim's fn item self was not resolved
+/// (fn_item_resolve.rs): the solver's (a record it could not make, a selection refused), or a
+/// build fact (a closure's environment that could not be grounded at its arguments, a shim
+/// instance's arguments past the ground table).
 #[derive(Debug)]
 pub(crate) enum NoteError {
     Resolve(ResolveError),
     Build(BuildError),
+}
+
+impl From<ResolveError> for NoteError {
+    fn from(e: ResolveError) -> Self {
+        NoteError::Resolve(e)
+    }
+}
+
+impl From<BuildError> for NoteError {
+    fn from(e: BuildError) -> Self {
+        NoteError::Build(e)
+    }
 }
 
 /// A `Clone::clone` instance whose `Self` is a type the language gives `Clone`.
@@ -261,49 +279,49 @@ pub(crate) struct Clones {
     copy: Option<ItemKey>,
     /// Ground `Self`, whether it is `Copy`, and the tabled fn whose world asked it (the one
     /// the built function's own calls resolve in), in the order met; a handful a build.
-    copies: RefCell<Vec<(PTy, bool, usize), Global>>,
+    copies: RefCell<Vec<(PTy, bool, usize), Alloc<'static>>>,
 }
 
 impl Clones {
     /// Asks the lang items once per build; a lookup the front end refuses stops it by name.
-    pub(crate) fn of<P: FrontEnd>(program: &P) -> Result<Clones, LangRefusal> {
+    /// `alloc` is the build's: it holds the `Self` met for the build.
+    pub(crate) fn of<P: FrontEnd>(program: &P, alloc: Alloc<'static>) -> Result<Clones, LangRefusal> {
         Ok(Clones {
             clone: program.lang_trait_fn(LangItem::Clone, "clone"),
             copy: program.lang_item(LangItem::Copy)?,
-            copies: RefCell::new(Vec::new_in(Global)),
+            copies: RefCell::new(Vec::new_in(alloc)),
         })
     }
 
     /// `called` as a builtin `clone` (module doc), including `AUTO_COPY_PUB` ADTs (used once
-    /// an instance has already been declared as the trait's `clone`); `None` for any other call.
-    pub(crate) fn shim_of(&self, called: Instance, ground: &PortableTys<'_>) -> Option<CloneShim> {
-        let clone = self.clone?;
+    /// an instance has already been declared as the trait's `clone`); `Ok(None)` for any other
+    /// call; `Err` when its arguments are not in the ground table.
+    pub(crate) fn shim_of(&self, called: Instance, ground: &PortableTys<'_>) -> Result<Option<CloneShim>, BuildError> {
+        let Some(clone) = self.clone else { return Ok(None) };
         if called.item != clone {
-            return None;
+            return Ok(None);
         }
-        let view = ground.view();
-        let &[me] = view.list(called.args).ok()? else { return None };
-        match view.node(me).ok()? {
+        let Some(me) = only_arg(called, ground)? else { return Ok(None) };
+        Ok(match ground.view().node(me).map_err(past_ground)? {
             PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Adt(..) => {
                 Some(CloneShim { clone, me })
             }
             _ => None,
-        }
+        })
     }
 
     /// Like [`Clones::shim_of`] excluding `PNode::Adt`, checked before `FrontEnd::resolve` so an
     /// explicit `impl Clone for S` always takes precedence.
-    pub(crate) fn shim_of_non_adt(&self, called: Instance, ground: &PortableTys<'_>) -> Option<CloneShim> {
-        let clone = self.clone?;
+    pub(crate) fn shim_of_non_adt(&self, called: Instance, ground: &PortableTys<'_>) -> Result<Option<CloneShim>, BuildError> {
+        let Some(clone) = self.clone else { return Ok(None) };
         if called.item != clone {
-            return None;
+            return Ok(None);
         }
-        let view = ground.view();
-        let &[me] = view.list(called.args).ok()? else { return None };
-        match view.node(me).ok()? {
+        let Some(me) = only_arg(called, ground)? else { return Ok(None) };
+        Ok(match ground.view().node(me).map_err(past_ground)? {
             PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..) => Some(CloneShim { clone, me }),
             _ => None,
-        }
+        })
     }
 
     /// The tabled index of `called` as a builtin clone: the trait's `clone` row (`None` when the
@@ -318,7 +336,10 @@ impl Clones {
         ground: &mut PortableTys<'_>,
         alloc: Alloc<'_>,
     ) -> Option<Result<usize, NoteError>> {
-        let shim = self.shim_of(called, ground)?;
+        let shim = match self.shim_of(called, ground) {
+            Ok(shim) => shim?,
+            Err(e) => return Some(Err(NoteError::Build(e))),
+        };
         let c = program.fn_index(shim.clone)?;
         Some(self.note(program, facts, caller, shim, ground, alloc).map(|()| c))
     }
@@ -333,7 +354,10 @@ impl Clones {
         ground: &mut PortableTys<'_>,
         alloc: Alloc<'_>,
     ) -> Option<Result<usize, NoteError>> {
-        let shim = self.shim_of_non_adt(called, ground)?;
+        let shim = match self.shim_of_non_adt(called, ground) {
+            Ok(shim) => shim?,
+            Err(e) => return Some(Err(NoteError::Build(e))),
+        };
         let c = program.fn_index(shim.clone)?;
         Some(self.note(program, facts, caller, shim, ground, alloc).map(|()| c))
     }
@@ -356,11 +380,9 @@ impl Clones {
         if called.item != clone {
             return None;
         }
-        let me = {
-            let view = ground.view();
-            let &[me] = view.list(called.args).ok()? else { return None };
-            let PNode::Adt(..) = view.node(me).ok()? else { return None };
-            me
+        let me = match adt_self(called, ground) {
+            Ok(me) => me?,
+            Err(e) => return Some(Err(NoteError::Resolve(e))),
         };
         match program.holds(caller, trait_, me, ground) {
             Ok(true) => {}
@@ -446,7 +468,7 @@ impl Clones {
 #[cfg(test)]
 mod auto_copy_pub_tests {
     use crate::refusal::SourceFile;
-    use crate::run::{FrontChoice, NewFront, run_with};
+    use crate::run::{NewFront, run};
 
     const BLAZE: NewFront<'static> = NewFront {
         package: "ladder",
@@ -502,7 +524,7 @@ impl Clone for u32 {
         text.push_str(PRELUDE);
         text.push_str(body);
         let files = [SourceFile { path: "src/main.rs", text: text.as_str() }];
-        run_with(&files, "src/main.rs", None, FrontChoice::New(front), blaze_own::testing::heap().shared()).map_err(|e| {
+        run(&files, "src/main.rs", None, front, blaze_own::testing::heap().shared()).map_err(|e| {
             use core::fmt::Write as _;
             let mut s = blaze_own::String::new_in(alloc);
             let _ = write!(s, "{e}");

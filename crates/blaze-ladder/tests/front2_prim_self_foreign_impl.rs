@@ -220,7 +220,7 @@ fn records() -> &'static Records<'static> {
     let mut crate_names: Vec<&'static str> = Vec::new();
     let mut keys: Vec<CrateItemKey> = Vec::new();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.items.push(aligned(&items_record::encode(c, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
         kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), f.text)).collect());
         crate_names.push(c.name);
@@ -306,9 +306,9 @@ fn a_primitive_self_impl_outside_core_answers_its_goal() {
             Some(u) => Shape::Uint(u),
             None => Shape::Adt(checker_of(self_key)),
         };
-        let mut b = Buckets::lazy(records);
+        let mut b = Buckets::lazy_in(records, blaze_own::testing::heap().alloc());
         b.admit(records, Homes::ANY);
-        let keys = Keys::new();
+        let keys = Keys::new_in(blaze_own::testing::heap().alloc());
         b.admit_asked(records, &keys, Homes::ANY, Ask::Trait(checker_of(mul), shape)).unwrap_or_else(|e| panic!("admit `Mul` at {shape:?}: {e}"));
         let candidates = b.trait_candidates(checker_of(mul), shape, Homes::ANY);
         let held = candidates.contains(&row.key);

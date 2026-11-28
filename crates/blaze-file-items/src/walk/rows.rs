@@ -342,13 +342,16 @@ impl<'a> Stacks<'a> {
 ///
 /// With [`Bodies::Parsed`] the grammar parses every body with the rest: the same rows, and the
 /// findings inside the bodies too.
+///
+/// It grows in `scratch` (emptied first) and copies the outline into `alloc` at its exact size.
 pub(crate) fn outline<'a, C: Compress, F: Feed>(
     text: &str,
     edition: Edition,
     bodies: Bodies,
+    scratch: &mut OutlineScratch<'_>,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    outline_with_extensions::<C, F>(text, edition, bodies, parser::Extensions::NONE, alloc)
+    outline_with_extensions::<C, F>(text, edition, bodies, parser::Extensions::NONE, scratch, alloc)
 }
 
 /// [`outline`] with explicit blaze syntax extensions ([`parser::Extensions`]) enabled on the
@@ -358,6 +361,7 @@ pub(crate) fn outline_with_extensions<'a, C: Compress, F: Feed>(
     edition: Edition,
     bodies: Bodies,
     extensions: parser::Extensions,
+    scratch: &mut OutlineScratch<'_>,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
     assert!(
@@ -365,8 +369,8 @@ pub(crate) fn outline_with_extensions<'a, C: Compress, F: Feed>(
         "a source file of {} bytes: an outline's ranges are u32 pairs",
         text.len()
     );
-    let mut buffers = blaze_mem::scratch::lend::<Buffers>();
-    let Buffers { out, working } = &mut *buffers;
+    scratch.empty();
+    let OutlineScratch { out, working } = scratch;
     let lexed = LexedStr::new(edition, text);
     working.columns.fill(&lexed, edition);
     let Columns { words, starts, ends, flags } = &working.columns;
@@ -394,10 +398,11 @@ pub(crate) fn outline_tokens<'a, C: Compress, F: Feed>(
     text: &str,
     tokens: &TokenColumns<'_>,
     edition: Edition,
+    scratch: &mut OutlineScratch<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Outline<'a>, TokensRefused> {
-    let mut buffers = blaze_mem::scratch::lend::<Buffers>();
-    let Buffers { out, working } = &mut *buffers;
+    scratch.empty();
+    let OutlineScratch { out, working } = scratch;
     working.columns.mark(text, tokens)?;
     let Columns { words, flags, .. } = &working.columns;
     let seen = Seen { text, words, starts: &tokens.starts, ends: &tokens.ends, flags };
@@ -1080,9 +1085,14 @@ mod tests {
     use super::*;
 
     /// Each row `drive` leaves of `text`: its detail, its name and how many attributes it has.
-    fn driven(text: &str, drive: impl for<'t, 'o> FnOnce(&mut Rows<'t, 'o, 'static>)) -> std::vec::Vec<(ItemDetail, Option<std::string::String>, usize)> {
-        let mut buffers = blaze_mem::scratch::lend::<Buffers>();
-        let Buffers { out, working } = &mut *buffers;
+    fn driven(
+        text: &'static str,
+        drive: impl for<'t, 'o> FnOnce(&mut Rows<'t, 'o, 'static>),
+    ) -> blaze_own::AVec<'static, (ItemDetail, Option<&'static str>, usize)> {
+        use blaze_own::CollectIn as _;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut scratch = OutlineScratch::new_in(alloc);
+        let OutlineScratch { out, working } = &mut scratch;
         let edition = Edition::Edition2024;
         working.columns.fill(&LexedStr::new(edition, text), edition);
         let Columns { words, starts, ends, flags } = &working.columns;
@@ -1092,8 +1102,8 @@ mod tests {
         });
         out.items
             .iter()
-            .map(|item| (item.detail, item.name.map(|name| std::string::String::from(item.text(text, name))), item.attrs.to_usize().len()))
-            .collect()
+            .map(|item| (item.detail, item.name.map(|name| item.text(text, name)), item.attrs.to_usize().len()))
+            .collect_in(alloc)
     }
 
     /// `Sink::abandon`: "All its children are attached to its parent instead" (crates/parser
@@ -1116,7 +1126,7 @@ mod tests {
             rows.abandon(entry, 3);
             rows.complete(file, SOURCE_FILE, 3);
         });
-        assert_eq!(rows, [(ItemDetail::Struct, Some("S".into()), 0)]);
+        assert_eq!(rows.as_slice(), [(ItemDetail::Struct, Some("S"), 0)]);
     }
 
     /// `Sink::extend_to`: the finished node starts where the open one did, so what the open
@@ -1142,7 +1152,7 @@ mod tests {
             rows.abandon(entry, 7);
             rows.complete(file, SOURCE_FILE, 7);
         });
-        assert_eq!(rows, [(ItemDetail::Struct, Some("S".into()), 1)]);
+        assert_eq!(rows.as_slice(), [(ItemDetail::Struct, Some("S"), 1)]);
     }
 
     /// `Sink::precede`: the new node opens before the finished one and holds it and every node
@@ -1166,6 +1176,6 @@ mod tests {
             rows.abandon(entry, 3);
             rows.complete(file, SOURCE_FILE, 3);
         });
-        assert_eq!(rows, [(ItemDetail::Struct, Some("S".into()), 0)]);
+        assert_eq!(rows.as_slice(), [(ItemDetail::Struct, Some("S"), 0)]);
     }
 }

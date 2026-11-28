@@ -17,7 +17,7 @@ use super::*;
 use crate::{linked::Waited, wait::Deadline};
 
 /// Folders `sh` and `cat` are read from: the loader, the libraries, the binaries.
-const SYSTEM: [&std::ffi::CStr; 5] = [c"/bin", c"/usr", c"/lib", c"/etc", c"/lib64"];
+const SYSTEM: [&core::ffi::CStr; 5] = [c"/bin", c"/usr", c"/lib", c"/etc", c"/lib64"];
 
 fn sh(script: &str, dir: &std::path::Path) -> Command {
     Command {

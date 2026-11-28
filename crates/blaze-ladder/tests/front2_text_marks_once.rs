@@ -128,7 +128,7 @@ fn solved(bump: blaze_own::Bump<'static>) -> (CrateItemKey, OneExpansion<'static
     let (call, text) = made.next().expect("`m!()` made a text");
     assert!(made.next().is_none(), "the crate's one macro call is its one expansion");
     let file = krate.files.first().expect("the crate's root file");
-    let names_bytes = names_record::encode(krate, alloc).unwrap_or_else(|e| panic!("the names record: {e:?}"));
+    let names_bytes = names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let items_bytes = items_record::encode(krate, alloc).unwrap_or_else(|e| panic!("the items record: {e:?}"));
     let one = OneExpansion {
         names: aligned(&names_bytes, bump),

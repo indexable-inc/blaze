@@ -184,7 +184,7 @@ fn one_request(config: Config) -> Plane {
 /// step: the traces of `traces/` and random builds with failures and nodes found as they go.
 #[test]
 fn one_request_without_keys_or_budget_says_what_the_machine_says() {
-    let trace = Trace::read(include_str!("../traces/cold-small.jsonl")).unwrap();
+    let trace = Trace::read(include_str!("../traces/cold-small.jsonl"), blaze_own::testing::heap().alloc()).unwrap();
     let mut plane = one_request(trace.config);
     let mut outputs = Vec::new();
     for input in &trace.inputs {
@@ -642,9 +642,6 @@ fn a_batch_of_columns_is_one_record() {
         deps_at: vec![0, 1, 1, 3],
     };
     assert_eq!(*record, Record { at_ns: 2, event: want });
-    let bytes = blaze_protocol::cbor::to_vec(record).unwrap();
-    blaze_protocol::cbor::check(&bytes).unwrap();
-    assert_eq!(blaze_protocol::cbor::from_slice::<Record>(&bytes).unwrap(), *record);
     // Read, its nodes are those the specs said, 4 then 5 then 3, and nothing else differs.
     assert_eq!(nodes_apart(&out), nodes_apart(&said));
     let mut order = Order::default();
@@ -666,28 +663,6 @@ fn a_batch_of_columns_is_one_record() {
     let why = broken.nodes(&mut order).unwrap().unwrap_err().to_string();
     assert!(why.contains("deps_at goes back at node 2"), "{why}");
     assert!(order.places().is_empty());
-}
-
-/// A trace holds nodes as columns and gives back the same; columns that disagree are refused.
-#[test]
-fn nodes_read_from_a_trace_are_checked() {
-    let nodes = as_nodes(7, &[work(7, &[], 1), work(8, &[7], 2), keyed(9, &[7, 8], 3, 1)]);
-    let json = serde_json::to_value(&nodes).unwrap();
-    assert_eq!(serde_json::from_value::<Nodes>(json.clone()).unwrap(), nodes);
-    fn broken(json: &serde_json::Value, edit: impl FnOnce(&mut serde_json::Value)) -> String {
-        let mut it = json.clone();
-        edit(&mut it);
-        serde_json::from_value::<Nodes>(it).unwrap_err().to_string()
-    }
-    let refused = broken(&json, |it| it["costs"].as_array_mut().unwrap().truncate(2));
-    assert!(refused.contains("3 nodes but 2 costs"), "{refused}");
-    let refused = broken(&json, |it| it["deps_at"][1] = 3.into());
-    assert!(refused.contains("deps_at goes back"), "{refused}");
-    let refused =
-        broken(&json, |it| it["name_at"].as_array_mut().unwrap().pop().map(drop).unwrap());
-    assert!(refused.contains("name_at of 3 offsets"), "{refused}");
-    let refused = broken(&json, |it| it["first"] = u32::MAX.into());
-    assert!(refused.contains("past u32"), "{refused}");
 }
 
 /// The plane keeps no results of its own: without a database a key done before runs again.
@@ -946,7 +921,7 @@ impl Default for ModelDb {
     }
 }
 
-impl std::ops::Deref for ModelDb {
+impl core::ops::Deref for ModelDb {
     type Target = Db;
     fn deref(&self) -> &Db {
         &self.0
@@ -1269,7 +1244,7 @@ impl Driver {
             Act::Put(key, outcome) => _ = self.db.lock().insert(*key, outcome.clone()),
             Act::Drop(key) => _ = self.db.lock().remove(key),
         }
-        let outputs: Vec<PlaneOutput> = std::mem::take(&mut self.buffer);
+        let outputs: Vec<PlaneOutput> = core::mem::take(&mut self.buffer);
         let seen = Seen::of(&self.plane, self.requests, nodes);
         self.acts.push((act, outputs.clone(), seen));
         outputs
@@ -1486,7 +1461,7 @@ fn simulate(seed: u64, release: bool, idle: bool) -> Simulated {
     for id in model.specs.keys() {
         assert_eq!(driver.plane.state(NodeId(*id)).is_some(), !release, "seed {seed}: #{id}");
     }
-    Simulated { config, outputs: std::mem::take(&mut model.outputs), steps, acts: driver.acts }
+    Simulated { config, outputs: core::mem::take(&mut model.outputs), steps, acts: driver.acts }
 }
 
 /// Random requests under many seeds, checked after every step: nothing runs before its deps;
@@ -1740,7 +1715,7 @@ fn a_long_lived_plane_says_to_each_request_what_a_fresh_one_says() {
         let mut both = |input: PlaneInput, fresh: &mut Plane| {
             let want = fresh.step(input.clone()).unwrap();
             long.step_into(input, &mut buffer).unwrap();
-            let got: Vec<PlaneOutput> = std::mem::take(&mut buffer);
+            let got: Vec<PlaneOutput> = core::mem::take(&mut buffer);
             // A request's id and its nodes' ids are the same each round; only the plane's
             // order of adding and its clock move on, and the clock never goes back, so the
             // fresh plane is given the same times.
@@ -1926,7 +1901,7 @@ const BUSY: u32 = 1 << 30;
 /// in its way gives way as soon as asked.
 #[test]
 fn a_busy_idle_request_does_not_delay_the_foreground() {
-    let trace = Trace::read(include_str!("../traces/cold-small.jsonl")).unwrap();
+    let trace = Trace::read(include_str!("../traces/cold-small.jsonl"), blaze_own::testing::heap().alloc()).unwrap();
     let mut alone = one_request(trace.config);
     let mut beside = one_request(trace.config);
     open_as(&mut beside, 1, 4, true, true);

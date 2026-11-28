@@ -22,7 +22,7 @@
         standard library; `toolchain/library.rs` computes the same): after any change to library/.
     library.py check '{}'
         fails when library/DIGEST is not the digest of library/ as it is: a change to library/
-        without `digest` after it (the gate runs this; agents.json H7).
+        without `digest` after it (the gate runs this; agents/howto/H7.json).
     library.py archive '{"out": "<dir>", "tree": "library"}'
         writes <dir>/<tree>-<digest>.tar.xz, the asset of a release a blaze without a checkout
         downloads that shipped tree from once, checking its files against the digest

@@ -11,6 +11,9 @@ use hyperion_ecs::component::Error;
 use hyperion_ecs::{Id, sys};
 use hyperion_ecs_core::identity::{ApiK, component_id};
 
+/// The longest resolve fault a module image reports in full.
+const FAULT_BYTES: usize = 512;
+
 static HOST: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn mark_host() {
@@ -29,7 +32,19 @@ pub(crate) fn resolve<T: ComponentId>(w: hyperion_ecs::World) -> Id {
         Err(Error::NotAComponent(_)) if is_host() => register::<T>(w),
         Err(e) if is_host() => panic!("{e}"),
         Err(e) => {
-            hyperion_ecs::hooks::fault(T::NAME, &e.to_string());
+            // hyperion's error is a foreign `Display`; written inline (no allocator in a module's resolve), its sizes named
+            // when it does not fit.
+            use blaze_text::{PutDisplay, Writes};
+            let mut line = blaze_own::FixedString::<FAULT_BYTES>::new();
+            line.put_display(&e);
+            match line.text() {
+                Ok(text) => hyperion_ecs::hooks::fault(T::NAME, text),
+                Err(over) => {
+                    let mut short = blaze_own::FixedString::<FAULT_BYTES>::new();
+                    short.str("a component error of ").int(over.needed).str(" bytes (more than ").int(over.capacity).str(" kept)");
+                    hyperion_ecs::hooks::fault(T::NAME, short.as_str());
+                }
+            }
             0
         }
     }
@@ -67,7 +82,7 @@ pub(crate) fn rethrow() {
     let mut buf = [0u8; 1024];
     let n = hyperion_panic::take(&mut buf);
     if n != 0 {
-        panic!("{}", String::from_utf8_lossy(&buf[..n.min(buf.len())]));
+        panic!("{}", blaze_text::Shown(blaze_own::OsStr::from_bytes(&buf[..n.min(buf.len())])));
     }
 }
 

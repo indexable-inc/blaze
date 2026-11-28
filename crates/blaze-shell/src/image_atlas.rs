@@ -9,11 +9,11 @@
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
-use std::ffi::c_void;
+use core::ffi::c_void;
 #[cfg(target_os = "macos")]
 use std::path::Path;
 #[cfg(target_os = "macos")]
-use std::ptr::NonNull;
+use core::ptr::NonNull;
 
 #[cfg(target_os = "macos")]
 use blaze_ui::shaders::GlyphInst;
@@ -65,7 +65,7 @@ fn probe_image_size_uncached(path: &Path) -> Option<(u32, u32)> {
         return None;
     }
     if is_svg_path(path) {
-        let text = std::str::from_utf8(&bytes).ok()?;
+        let text = core::str::from_utf8(&bytes).ok()?;
         return parse_svg_dims(text);
     }
     if let Some(seq) = crate::avif_dav1d::parse_avif_sequence(&bytes) {
@@ -366,7 +366,7 @@ mod mac_imageio {
 
     pub(super) unsafe fn cf_str(s: &str) -> *mut OpaqueCFString {
         // SAFETY: `s` is valid UTF-8 for the duration of `CFStringCreateWithBytes`.
-        unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, CF_UTF8, 0) }
+        unsafe { CFStringCreateWithBytes(core::ptr::null(), s.as_ptr(), s.len() as isize, CF_UTF8, 0) }
     }
 
     pub(super) fn unpremultiply_rgba(rgba: &mut [u8]) {
@@ -391,16 +391,16 @@ fn decode_cg_image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
     use mac_imageio::*;
     // SAFETY: `bytes` is valid for `CFDataCreate`; every CF/CG handle is null-checked & released.
     unsafe {
-        let cf_data = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+        let cf_data = CFDataCreate(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
         if cf_data.is_null() {
             return None;
         }
-        let src = CGImageSourceCreateWithData(cf_data, std::ptr::null());
+        let src = CGImageSourceCreateWithData(cf_data, core::ptr::null());
         CFRelease(cf_data.cast());
         if src.is_null() {
             return None;
         }
-        let img = CGImageSourceCreateImageAtIndex(src, 0, std::ptr::null());
+        let img = CGImageSourceCreateImageAtIndex(src, 0, core::ptr::null());
         CFRelease(src.cast());
         if img.is_null() {
             return None;
@@ -415,7 +415,7 @@ fn decode_cg_image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(target_os = "macos")]
 unsafe fn read_frame_delay_ms(src: *const mac_imageio::OpaqueCGImageSource, idx: usize) -> u64 {
     use mac_imageio::*;
-    let dict = unsafe { CGImageSourceCopyPropertiesAtIndex(src, idx, std::ptr::null()) };
+    let dict = unsafe { CGImageSourceCopyPropertiesAtIndex(src, idx, core::ptr::null()) };
     if dict.is_null() {
         return 83;
     }
@@ -463,7 +463,7 @@ unsafe fn decode_frame_rgba(
     dst_h: usize,
 ) -> Option<Vec<u8>> {
     use mac_imageio::*;
-    let img = unsafe { CGImageSourceCreateImageAtIndex(src, frame_idx, std::ptr::null()) };
+    let img = unsafe { CGImageSourceCreateImageAtIndex(src, frame_idx, core::ptr::null()) };
     if img.is_null() {
         return None;
     }
@@ -630,22 +630,16 @@ fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
         let hex = s.strip_prefix('#')?;
         match hex.len() {
             3 => {
-                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let digit = |at: usize| blaze_hex::nibble(hex.as_bytes()[at]).map(|d| d * 17);
+                let (r, g, b) = (digit(0)?, digit(1)?, digit(2)?);
                 Some([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0])
             }
             6 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let [r, g, b] = blaze_hex::decode_array::<3>(hex.as_bytes()).ok()?;
                 Some([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, 1.0])
             }
             8 => {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                let [r, g, b, a] = blaze_hex::decode_array::<4>(hex.as_bytes()).ok()?;
                 Some([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, a as f64 / 255.0])
             }
             _ => None,
@@ -862,7 +856,7 @@ unsafe fn draw_svg_text(
         CTFontCreateUIFontForLanguage(
             if bold { CT_UI_BOLD } else { CT_UI_SYSTEM },
             px_size,
-            std::ptr::null(),
+            core::ptr::null(),
         )
     };
     if font.is_null() {
@@ -884,7 +878,7 @@ unsafe fn draw_svg_text(
     let vals: [*const c_void; 2] = [font.cast(), cg_col];
     let attrs = unsafe {
         CFDictionaryCreate(
-            std::ptr::null(),
+            core::ptr::null(),
             keys.as_ptr(),
             vals.as_ptr(),
             2,
@@ -892,11 +886,11 @@ unsafe fn draw_svg_text(
             &kCFTypeDictionaryValueCallBacks,
         )
     };
-    let astr = unsafe { CFAttributedStringCreate(std::ptr::null(), cf_text, attrs) };
+    let astr = unsafe { CFAttributedStringCreate(core::ptr::null(), cf_text, attrs) };
     let line = if !astr.is_null() {
         unsafe { CTLineCreateWithAttributedString(astr) }
     } else {
-        std::ptr::null_mut()
+        core::ptr::null_mut()
     };
     if !line.is_null() {
         let mut asc = 0.0;
@@ -1114,7 +1108,7 @@ impl Drop for AnimBackend {
         {
             // SAFETY: owned `CGImageSource` handle created by `CGImageSourceCreateWithData`.
             unsafe { mac_imageio::CFRelease(src.cast()) };
-            *src = std::ptr::null_mut();
+            *src = core::ptr::null_mut();
         }
     }
 }
@@ -1140,7 +1134,7 @@ impl Drop for SendImageSource {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { mac_imageio::CFRelease(self.0.cast()) };
-            self.0 = std::ptr::null_mut();
+            self.0 = core::ptr::null_mut();
         }
     }
 }
@@ -1435,11 +1429,11 @@ impl ImageAtlas {
         // SAFETY: `bytes` lives through `CFDataCreate`; ownership of `src` is either moved into
         // `AnimatedSource` (which frees it on Drop) or released before returning.
         unsafe {
-            let cf_data = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+            let cf_data = CFDataCreate(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
             if cf_data.is_null() {
                 return None;
             }
-            let src = CGImageSourceCreateWithData(cf_data, std::ptr::null());
+            let src = CGImageSourceCreateWithData(cf_data, core::ptr::null());
             CFRelease(cf_data.cast());
             if src.is_null() {
                 return None;
@@ -1582,11 +1576,11 @@ mod tests {
                 circle: false,
                 clip_id: 0,
             };
-            let (insts, anim) = atlas.rasterize_quads(std::slice::from_ref(&q), 0, 1000.0);
+            let (insts, anim) = atlas.rasterize_quads(core::slice::from_ref(&q), 0, 1000.0);
             assert_eq!(insts.len(), 1);
             assert!(anim, "header-dark.webp must be recognized as animated");
             atlas.pending.clear();
-            let (_, _) = atlas.rasterize_quads(std::slice::from_ref(&q), 400, 1000.0);
+            let (_, _) = atlas.rasterize_quads(core::slice::from_ref(&q), 400, 1000.0);
             assert!(!atlas.pending.is_empty(), "advancing timestamp must upload next animation frame");
         }
         if life.is_file() {
@@ -1602,7 +1596,7 @@ mod tests {
                 circle: false,
                 clip_id: 0,
             };
-            let (insts, anim) = atlas.rasterize_quads(std::slice::from_ref(&q), 0, 1000.0);
+            let (insts, anim) = atlas.rasterize_quads(core::slice::from_ref(&q), 0, 1000.0);
             assert_eq!(insts.len(), 1);
             assert!(anim, "docs/demo.avif must be recognized as animated");
         }
@@ -1657,7 +1651,7 @@ pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> O
         CGContextSetShouldAntialias(ctx, true);
 
         let cf_text = CFStringCreateWithBytes(
-            std::ptr::null(),
+            core::ptr::null(),
             text.as_ptr(),
             text.len() as isize,
             CF_UTF8,
@@ -1669,15 +1663,15 @@ pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> O
         }
 
         let build_line = |pt: f64| -> (*mut OpaqueCTFont, *mut OpaqueCTLine, f64, f64, f64) {
-            let font = CTFontCreateUIFontForLanguage(2, pt, std::ptr::null());
+            let font = CTFontCreateUIFontForLanguage(2, pt, core::ptr::null());
             if font.is_null() {
-                return (std::ptr::null_mut(), std::ptr::null_mut(), 0.0, 0.0, 0.0);
+                return (core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0, 0.0);
             }
             let fg = CGColorCreateGenericRGB(0.93, 0.94, 0.96, 1.0);
             let keys = [kCTFontAttributeName, kCTForegroundColorAttributeName];
             let vals = [font as *const c_void, fg as *const c_void];
             let attrs = CFDictionaryCreate(
-                std::ptr::null(),
+                core::ptr::null(),
                 keys.as_ptr(),
                 vals.as_ptr(),
                 if fg.is_null() { 1 } else { 2 },
@@ -1689,19 +1683,19 @@ pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> O
             }
             if attrs.is_null() {
                 CFRelease(font.cast());
-                return (std::ptr::null_mut(), std::ptr::null_mut(), 0.0, 0.0, 0.0);
+                return (core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0, 0.0);
             }
-            let attr_s = CFAttributedStringCreate(std::ptr::null(), cf_text, attrs);
+            let attr_s = CFAttributedStringCreate(core::ptr::null(), cf_text, attrs);
             CFRelease(attrs.cast());
             if attr_s.is_null() {
                 CFRelease(font.cast());
-                return (std::ptr::null_mut(), std::ptr::null_mut(), 0.0, 0.0, 0.0);
+                return (core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0, 0.0);
             }
             let line = CTLineCreateWithAttributedString(attr_s);
             CFRelease(attr_s.cast());
             if line.is_null() {
                 CFRelease(font.cast());
-                return (std::ptr::null_mut(), std::ptr::null_mut(), 0.0, 0.0, 0.0);
+                return (core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0, 0.0);
             }
             let (mut asc, mut desc, mut lead) = (0.0f64, 0.0f64, 0.0f64);
             let lw = CTLineGetTypographicBounds(line, &mut asc, &mut desc, &mut lead);
@@ -1812,47 +1806,47 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
 
         let make_font = |pt: f64| -> *mut OpaqueCTFont {
             if let Some(bytes) = font_bytes.filter(|b| !b.is_empty()) {
-                let cf_data = CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
+                let cf_data = CFDataCreate(core::ptr::null(), bytes.as_ptr(), bytes.len() as isize);
                 if cf_data.is_null() {
-                    return std::ptr::null_mut();
+                    return core::ptr::null_mut();
                 }
                 let provider = CGDataProviderCreateWithCFData(cf_data);
                 CFRelease(cf_data.cast());
                 if provider.is_null() {
-                    return std::ptr::null_mut();
+                    return core::ptr::null_mut();
                 }
                 let cg_font = CGFontCreateWithDataProvider(provider);
                 CGDataProviderRelease(provider);
                 if cg_font.is_null() {
-                    return std::ptr::null_mut();
+                    return core::ptr::null_mut();
                 }
                 let ct_font =
-                    CTFontCreateWithGraphicsFont(cg_font, pt, std::ptr::null(), std::ptr::null());
+                    CTFontCreateWithGraphicsFont(cg_font, pt, core::ptr::null(), core::ptr::null());
                 CGFontRelease(cg_font);
                 ct_font
             } else if let Some(name) = font_name.filter(|s| !s.is_empty()) {
                 let cf_name = cf_str(name);
                 if cf_name.is_null() {
-                    return std::ptr::null_mut();
+                    return core::ptr::null_mut();
                 }
-                let ct_font = CTFontCreateWithName(cf_name, pt, std::ptr::null());
+                let ct_font = CTFontCreateWithName(cf_name, pt, core::ptr::null());
                 CFRelease(cf_name.cast());
                 ct_font
             } else {
-                CTFontCreateUIFontForLanguage(CT_UI_SYSTEM, pt, std::ptr::null())
+                CTFontCreateUIFontForLanguage(CT_UI_SYSTEM, pt, core::ptr::null())
             }
         };
 
         let build_line = |pt: f64| -> (*mut OpaqueCTFont, *mut OpaqueCTLine, f64, f64, f64) {
             let font = make_font(pt);
             if font.is_null() {
-                return (std::ptr::null_mut(), std::ptr::null_mut(), 0.0, 0.0, 0.0);
+                return (core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0, 0.0);
             }
             let fg = CGColorCreateGenericRGB(fg_r, fg_g, fg_b, fg_a);
             let keys = [kCTFontAttributeName, kCTForegroundColorAttributeName];
             let vals = [font as *const c_void, fg as *const c_void];
             let attrs = CFDictionaryCreate(
-                std::ptr::null(),
+                core::ptr::null(),
                 keys.as_ptr(),
                 vals.as_ptr(),
                 if fg.is_null() { 1 } else { 2 },
@@ -1864,19 +1858,19 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
             }
             if attrs.is_null() {
                 CFRelease(font.cast());
-                return (std::ptr::null_mut(), std::ptr::null_mut(), 0.0, 0.0, 0.0);
+                return (core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0, 0.0);
             }
-            let attr_s = CFAttributedStringCreate(std::ptr::null(), cf_text, attrs);
+            let attr_s = CFAttributedStringCreate(core::ptr::null(), cf_text, attrs);
             CFRelease(attrs.cast());
             if attr_s.is_null() {
                 CFRelease(font.cast());
-                return (std::ptr::null_mut(), std::ptr::null_mut(), 0.0, 0.0, 0.0);
+                return (core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0, 0.0);
             }
             let line = CTLineCreateWithAttributedString(attr_s);
             CFRelease(attr_s.cast());
             if line.is_null() {
                 CFRelease(font.cast());
-                return (std::ptr::null_mut(), std::ptr::null_mut(), 0.0, 0.0, 0.0);
+                return (core::ptr::null_mut(), core::ptr::null_mut(), 0.0, 0.0, 0.0);
             }
             let (mut asc, mut desc, mut lead) = (0.0f64, 0.0f64, 0.0f64);
             let lw = CTLineGetTypographicBounds(line, &mut asc, &mut desc, &mut lead);
@@ -1947,16 +1941,16 @@ pub(crate) fn rasterize_png_bytes_rgba(
     // SAFETY: `png_bytes` is valid for `CFDataCreate`; every CF/CG handle is null-checked and
     // released before returning; `buf` holds `w_px * h_px * 4` bytes and outlives `ctx`.
     let ok = unsafe {
-        let cf_data = CFDataCreate(std::ptr::null(), png_bytes.as_ptr(), png_bytes.len() as isize);
+        let cf_data = CFDataCreate(core::ptr::null(), png_bytes.as_ptr(), png_bytes.len() as isize);
         if cf_data.is_null() {
             return None;
         }
-        let src = CGImageSourceCreateWithData(cf_data, std::ptr::null());
+        let src = CGImageSourceCreateWithData(cf_data, core::ptr::null());
         CFRelease(cf_data.cast());
         if src.is_null() {
             return None;
         }
-        let img = CGImageSourceCreateImageAtIndex(src, 0, std::ptr::null());
+        let img = CGImageSourceCreateImageAtIndex(src, 0, core::ptr::null());
         CFRelease(src.cast());
         if img.is_null() {
             return None;
@@ -2031,7 +2025,7 @@ pub(crate) fn shape_and_raster_ligature_alpha(
     // past the `CGContext` drop so CoreGraphics never writes out of bounds.
     unsafe {
         let cf_str = CFStringCreateWithBytes(
-            std::ptr::null(),
+            core::ptr::null(),
             text.as_ptr(),
             text.len() as isize,
             CF_UTF8,
@@ -2041,7 +2035,7 @@ pub(crate) fn shape_and_raster_ligature_alpha(
             return None;
         }
         let cf_lig = CFNumberCreate(
-            std::ptr::null(),
+            core::ptr::null(),
             CF_SINT32,
             (&lig_val as *const i32).cast(),
         );
@@ -2056,7 +2050,7 @@ pub(crate) fn shape_and_raster_ligature_alpha(
         ];
         let vals = [font_ptr, cf_lig.cast::<c_void>(), kCFBooleanTrue];
         let attrs = CFDictionaryCreate(
-            std::ptr::null(),
+            core::ptr::null(),
             keys.as_ptr(),
             vals.as_ptr(),
             keys.len() as isize,
@@ -2068,7 +2062,7 @@ pub(crate) fn shape_and_raster_ligature_alpha(
             CFRelease(cf_str.cast());
             return None;
         }
-        let attr_str = CFAttributedStringCreate(std::ptr::null(), cf_str, attrs);
+        let attr_str = CFAttributedStringCreate(core::ptr::null(), cf_str, attrs);
         CFRelease(cf_str.cast());
         CFRelease(attrs.cast());
         if attr_str.is_null() {

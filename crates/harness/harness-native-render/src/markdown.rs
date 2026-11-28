@@ -11,11 +11,12 @@
 //! LaTeX math (`$…$`, `\(…\)`, and `$$…$$`, `\[…\]` in display style) is typeset (math.rs) and leaves a hole as wide and
 //! tall as the formula, which the painter draws it in; one that does not typeset is its source as written, as inline code.
 //! Ranges are UTF-16 units of the plain text, as layouts count.
-use std::sync::Arc;
-
+use blaze_own::{Alloc, Rc};
 use harness_native_ui_look_api::MathLook;
 
-use crate::math::Typeset;
+use harness_native_ui_inline::Forms;
+
+use crate::math::{Formulas, Typeset};
 use crate::text::{Face, Hole, Run};
 
 /// Inline markdown set: the words shown, the faces over them, the code spans (each drawn on a chip), the links (their
@@ -41,7 +42,8 @@ pub struct InlineMath {
     pub at: usize,
     pub source: String,
     pub display: bool,
-    pub set: Arc<Typeset>,
+    /// Shared with the [`Formulas`] that typeset it (the words' owner's, in its long-lived allocator).
+    pub set: Rc<Typeset<'static>, Alloc<'static>>,
 }
 
 impl InlineMath {
@@ -162,7 +164,7 @@ impl Inline {
         let mut out: Vec<Hole> = self
             .tags
             .iter()
-            .flat_map(|t| std::iter::once(hole(t.start, if t.tag.plain { 0.0 } else { REF_ICON_EM })).chain(t.mark().map(|m| hole(m, MARK_EM))))
+            .flat_map(|t| core::iter::once(hole(t.start, if t.tag.plain { 0.0 } else { REF_ICON_EM })).chain(t.mark().map(|m| hole(m, MARK_EM))))
             .chain(self.math.iter().map(|f| f.hole(size, look)))
             .collect();
         out.sort_by_key(|h| h.start);
@@ -177,7 +179,7 @@ const MATH_MAX: usize = 4000;
 /// is displayed. `$…$` and `\(…\)` are inline, `$$…$$` and `\[…\]` displayed; a backslash before a `$` is no delimiter (an
 /// escape: a dollar). A formula has something in it, and stops short of a blank line, of the next code span and of
 /// [`MATH_MAX`] bytes, so a delimiter never closed does not swallow the words.
-fn math_at(chars: &[char], i: usize) -> Option<(std::ops::Range<usize>, usize, bool)> {
+fn math_at(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, usize, bool)> {
     let (open, close, display) = match (chars[i], chars.get(i + 1)) {
         ('\\', Some('(')) => (2, close_of(chars, i + 2, &['\\', ')']), false),
         ('\\', Some('[')) => (2, close_of(chars, i + 2, &['\\', ']']), true),
@@ -246,11 +248,21 @@ fn dollar_close(chars: &[char], i: usize) -> Option<usize> {
 
 /// The formula `chars[i..next]` (its LaTeX `tex`) set into `out` at `at`: a hole it is drawn in when it typesets, else
 /// its source as written, as inline code.
-fn emit_math(out: &mut Inline, at: &mut usize, chars: &[char], i: usize, tex: std::ops::Range<usize>, next: usize, display: bool) {
+#[expect(clippy::too_many_arguments, reason = "the parser's cursor (out, at, chars, i) and one formula's span, as before")]
+fn emit_math(
+    out: &mut Inline,
+    at: &mut usize,
+    chars: &[char],
+    i: usize,
+    tex: core::ops::Range<usize>,
+    next: usize,
+    display: bool,
+    formulas: &mut Formulas<'static>,
+) {
     let source: String = chars[i..next].iter().collect();
     let latex: String = chars[tex].iter().collect();
     let start = *at;
-    match crate::math::typeset(&latex, display) {
+    match formulas.typeset(&latex, display) {
         Ok(set) => {
             out.text.push(crate::text::HOLE);
             *at += crate::text::HOLE.len_utf16();
@@ -299,9 +311,10 @@ pub fn chip_room(units: &[u16], lo: usize, hi: usize, size: f32) -> (f32, f32) {
     (before, side(spaced(units.get(hi))))
 }
 
-/// `src` read as inline markdown.
+/// `src` read as inline markdown: its components and component links by `forms` (the scene's vocabulary, inline.rs's
+/// [`crate::inline::forms`]), its formulas typeset by (and remembered in) `formulas`.
 #[must_use]
-pub fn inline(src: &str) -> Inline {
+pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inline {
     if let Some(plain) = src.strip_prefix(PLAIN) {
         return plain_atoms(plain);
     }
@@ -322,7 +335,7 @@ pub fn inline(src: &str) -> Inline {
         let c = chars[i];
         // A formula, before an escape takes its `\(` for a bracket or emphasis its `_` and `*`.
         if let Some((tex, next, display)) = math_at(&chars, i) {
-            emit_math(&mut out, &mut at, &chars, i, tex, next, display);
+            emit_math(&mut out, &mut at, &chars, i, tex, next, display, formulas);
             i = next;
             continue;
         }
@@ -385,7 +398,7 @@ pub fn inline(src: &str) -> Inline {
                         out.strike.push((s, at));
                         strike = None;
                     }
-                    None if n <= 2 && left && has_closer(&chars, i + n, '~', n) => strike = Some((at, n)),
+                    None if n <= 2 && left && has_closer(&chars, i + n, '~', n, forms) => strike = Some((at, n)),
                     _ => {
                         for _ in 0..n {
                             push(&mut out, &mut at, '~');
@@ -412,7 +425,7 @@ pub fn inline(src: &str) -> Inline {
                         spans.push((s, at, kind));
                         *slot = None;
                         *used += want;
-                    } else if opens && slot.is_none() && has_closer(&chars, i + n, c, want) {
+                    } else if opens && slot.is_none() && has_closer(&chars, i + n, c, want, forms) {
                         *slot = Some(at);
                         *used += want;
                     }
@@ -438,7 +451,7 @@ pub fn inline(src: &str) -> Inline {
                     }
                     out.links.push((start, at, href));
                     i = next;
-                } else if let Some((tag, next)) = harness_native_ui_inline::tag(&chars, i) {
+                } else if let Some((tag, next)) = forms.tag(&chars, i) {
                     // An inline component: a hole for its icon, then its label (plain words), all in the chip's face.
                     emit_tag(&mut out, &mut at, tag);
                     i = next;
@@ -451,10 +464,10 @@ pub fn inline(src: &str) -> Inline {
                 // [words](url): the words, the url dropped. A link holds no link (GitHub's rule): an address in its
                 // words is words.
                 Some((words, url, next)) => {
-                    let inner = inline(&chars[words].iter().collect::<String>());
+                    let inner = inline(&chars[words].iter().collect::<String>(), forms, formulas);
                     // A link to what a component is (a pull request) is that component's chip, its words kept.
                     let href: String = chars[url.clone()].iter().collect();
-                    if let Some(tag) = harness_native_ui_inline::from_url(href.trim(), Some(&inner.text)) {
+                    if let Some(tag) = forms.from_url(href.trim(), Some(&inner.text)) {
                         emit_tag(&mut out, &mut at, tag);
                         i = next;
                         continue;
@@ -487,7 +500,7 @@ pub fn inline(src: &str) -> Inline {
                 // A bare https://, http:// or www. address: its words as written, a link to it.
                 Some((next, href)) => {
                     // An address of what a component is (a pull request): its chip.
-                    if let Some(tag) = harness_native_ui_inline::from_url(&href, None) {
+                    if let Some(tag) = forms.from_url(&href, None) {
                         emit_tag(&mut out, &mut at, tag);
                         i = next;
                         continue;
@@ -575,10 +588,10 @@ fn flanking(chars: &[char], i: usize, n: usize) -> (bool, bool) {
 /// Whether a run of `want` `c`s closes later in `chars` (from `from`), so an opener is one: never one inside a code
 /// span, link, component or address ([`atom`]), which the reading takes whole. A tilde's closer is a right-flanking run
 /// of exactly as many; emphasis's any run of as many or more after something other than white space.
-fn has_closer(chars: &[char], from: usize, c: char, want: usize) -> bool {
+fn has_closer(chars: &[char], from: usize, c: char, want: usize, forms: &Forms) -> bool {
     let mut j = from;
     while j < chars.len() {
-        if let Some(next) = atom(chars, j) {
+        if let Some(next) = atom(chars, j, forms) {
             j = next;
             continue;
         }
@@ -598,7 +611,7 @@ fn has_closer(chars: &[char], from: usize, c: char, want: usize) -> bool {
 
 /// Where a construct [`inline`] reads whole ends, when one starts at `i`: a formula, an escape, a code span (or an unclosed run of
 /// ticks, which stays ticks), a link, an inline component, an autolink or a bare address.
-fn atom(chars: &[char], i: usize) -> Option<usize> {
+fn atom(chars: &[char], i: usize, forms: &Forms) -> Option<usize> {
     if let Some((_, next, _)) = math_at(chars, i) {
         return Some(next);
     }
@@ -606,7 +619,7 @@ fn atom(chars: &[char], i: usize) -> Option<usize> {
         '\\' => chars.get(i + 1).is_some_and(|n| n.is_ascii_punctuation()).then_some(i + 2),
         '`' => Some(code_span(chars, i).map_or(i + run(chars, i, '`'), |(_, next)| next)),
         '[' => link(chars, i).map(|(_, _, next)| next),
-        '<' => autolink(chars, i).map(|(_, _, next)| next).or_else(|| harness_native_ui_inline::tag(chars, i).map(|(_, next)| next)),
+        '<' => autolink(chars, i).map(|(_, _, next)| next).or_else(|| forms.tag(chars, i).map(|(_, next)| next)),
         _ => bare_url(chars, i).map(|(next, _)| next),
     }
 }
@@ -623,7 +636,7 @@ fn code_span(chars: &[char], i: usize) -> Option<(String, usize)> {
 }
 
 /// The link `[words](url)` at `i`: its words' and url's ranges in `chars`, and where it ends.
-fn link(chars: &[char], i: usize) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, usize)> {
+fn link(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, core::ops::Range<usize>, usize)> {
     let j = i + 1 + chars[i + 1..].iter().position(|&t| t == ']')?;
     if chars.get(j + 1) != Some(&'(') {
         return None;
@@ -635,7 +648,7 @@ fn link(chars: &[char], i: usize) -> Option<(std::ops::Range<usize>, std::ops::R
 /// The autolink at `i` (CommonMark's): `<scheme:anything>` (a scheme of 2 to 32 letters, digits, `+`, `.` or `-` after a
 /// letter; no space, `<` or `>` in it), a link to itself, or `<someone@host>`, a `mailto:` link. Its words (the address,
 /// without the brackets), where it goes and where it ends.
-fn autolink(chars: &[char], i: usize) -> Option<(std::ops::Range<usize>, String, usize)> {
+fn autolink(chars: &[char], i: usize) -> Option<(core::ops::Range<usize>, String, usize)> {
     let end = i + 1 + chars[i + 1..].iter().position(|&t| t == '>' || t == '<' || t.is_whitespace() || t.is_control())?;
     if chars[end] != '>' || end == i + 1 {
         return None;
@@ -853,6 +866,16 @@ pub fn table(lines: &[&str]) -> Option<(Table, usize)> {
 mod tests {
     use super::*;
 
+    /// `src` read with no components and formulas of its own (each test's calls typeset afresh).
+    fn inline(src: &str) -> Inline {
+        read(src, &Forms::default())
+    }
+
+    /// `src` read with the vocabulary `forms`.
+    fn read(src: &str, forms: &Forms) -> Inline {
+        super::inline(src, forms, &mut Formulas::new(blaze_own::testing::heap().alloc()))
+    }
+
     /// Each formula's source as written and whether it is displayed.
     fn maths(m: &Inline) -> Vec<(&str, bool)> {
         m.math.iter().map(|f| (f.source.as_str(), f.display)).collect()
@@ -932,10 +955,11 @@ mod tests {
     /// form's label for a bare one); other links and addresses stay links; a link's host follows its words.
     #[test]
     fn links_to_pull_requests_are_chips() {
-        use harness_native_ui_inline::{Form, install};
+        use harness_native_ui_inline::Form;
         let pr = Form { label: "#{n}".to_owned(), mark: true, href: "https://github.com/{repo}/pull/{n}".to_owned(), url: String::new(), plain: false };
         let link = Form { url: "href".to_owned(), ..Form::default() };
-        install(std::collections::BTreeMap::from([("PR".to_owned(), pr), ("Link".to_owned(), link)]));
+        let forms = Forms::new(std::collections::BTreeMap::from([("PR".to_owned(), pr), ("Link".to_owned(), link)]));
+        let inline = |src: &str| read(src, &forms);
         let url = "https://github.com/indexable-inc/blaze/pull/1770";
         let m = inline(&format!("- [charts]({url}) and {url}. Also [docs](https://x.dev/a), https://x.dev/b"));
         let tags: Vec<(&str, &str)> = m.tags.iter().map(|t| (t.tag.name.as_str(), t.tag.label.as_str())).collect();

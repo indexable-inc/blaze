@@ -78,7 +78,7 @@ fn run(cases: &[&'static str]) -> Vec<(&'static str, Outcome)> {
     let heap = blaze_own::testing::heap();
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut buckets = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut out = Vec::new();
     for &name in cases {
         let key = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[name] }, heap.alloc())

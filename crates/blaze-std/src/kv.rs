@@ -26,10 +26,10 @@
 //! crash is never listed), and a delete is a remove. A host that offers a store directly (a
 //! wasm worker's) would be a second provider; none exists yet.
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use core::fmt;
 
 use blaze_mem::Frame;
+use blaze_own::{FixedString, Vec};
 
 use crate::{
     Plant, Stopped,
@@ -50,8 +50,31 @@ pub struct Key(Path);
 /// What [`Key::new`] refused.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
 pub struct KeyError {
-    pub key: String,
+    /// The refused key, inline: its first [`KEY_MOST`] bytes, cut at a character's boundary
+    /// (a key is never longer, so only a [`KeyWhy::TooLong`] one is cut; `len` says by how
+    /// much).
+    pub key: FixedString<KEY_MOST>,
+    /// The refused key's length in bytes.
+    pub len: usize,
     pub why: KeyWhy,
+}
+
+impl KeyError {
+    /// `raw` refused for `why`, its start kept inline: no allocation.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
+    fn of(raw: &str, why: KeyWhy) -> KeyError {
+        let mut cut = raw.len().min(KEY_MOST);
+        while !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut key = FixedString::new();
+        // It fits: `cut` is at most `KEY_MOST`, the string's room.
+        let _fits = key.try_push_str(&raw[..cut]);
+        KeyError { key, len: raw.len(), why }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,7 +101,10 @@ impl KeyWhy {
 
 impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "key {:?} {}", self.key, self.why.says())
+        match self.len > self.key.len() {
+            true => write!(f, "key {:?}.. ({} bytes) {}", self.key.as_str(), self.len, self.why.says()),
+            false => write!(f, "key {:?} {}", self.key.as_str(), self.why.says()),
+        }
     }
 }
 
@@ -121,8 +147,7 @@ impl Key {
     #[blaze::nonblocking]
     pub fn new(raw: &str) -> Result<Key, KeyError> {
         if let Some(why) = refused(raw) {
-            // alloc: an error's message.
-            return Err(KeyError { key: raw.to_owned(), why });
+            return Err(KeyError::of(raw, why));
         }
         Ok(Key(Path::new(raw).expect("a key is one part of a relative path")))
     }

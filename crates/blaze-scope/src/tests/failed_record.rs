@@ -41,7 +41,6 @@ fn the_failed_calls_reason_round_trips_through_the_names_record() {
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
     let erased = blaze_own::Erased::new(&frame);
     let bump = erased.bump();
-    let alloc = bump.alloc();
     let crates: [CrateInput<'static>; 1] = [input("maker", "/maker/lib.rs", &[])];
     let names = resolve_crates(&crates, Sysroot::default(), &TEXTS, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let c = names.crates()[0];
@@ -53,7 +52,7 @@ fn the_failed_calls_reason_round_trips_through_the_names_record() {
             _ => None,
         })
         .expect("`make!(struct foo)` failed, and the solve noted it");
-    let written = encode(c, alloc).unwrap_or_else(|e| panic!("encode: {e:?}"));
+    let written = encode(blaze_own::Arena::of(bump), c).unwrap_or_else(|e| panic!("encode: {e:?}"));
     let bytes = aligned(&written, bump);
     let record = NamesRecord::open(Verified::check(bytes).unwrap_or_else(|e| panic!("check: {e:?}")));
     let row = record.failed(call, bump).unwrap_or_else(|e| panic!("failed: {e:?}")).expect("a failed call's row is in the record");
@@ -68,7 +67,7 @@ fn the_failed_calls_reason_round_trips_through_the_names_record() {
     assert!(record.failed(c.root, bump).unwrap_or_else(|e| panic!("failed: {e:?}")).is_none());
 
     // Deterministic: a second encode writes equal bytes.
-    let again = encode(c, alloc).unwrap_or_else(|e| panic!("encode: {e:?}"));
+    let again = encode(blaze_own::Arena::of(bump), c).unwrap_or_else(|e| panic!("encode: {e:?}"));
     assert_eq!(written[..], again[..]);
 
     // An old home's record (version 1, before the failed-calls section) is refused.

@@ -21,6 +21,8 @@ libsqlite3-sys.workspace = true
 [dev-dependencies]
 blaze-sim.workspace = true
 blaze-sql = { workspace = true, features = ["plant"] }
+# A blob's `x'..'` literal in the tests' SQL text.
+blaze-hex.workspace = true
 
 [lints]
 workspace = true

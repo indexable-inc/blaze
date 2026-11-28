@@ -117,16 +117,7 @@ pub fn store_base() -> Result<PathBuf, TestStoreError> {
 
 /// The store of the world `world`: one directory per key under [`store_base`].
 pub fn store_root(world: ContentId) -> Result<PathBuf, TestStoreError> {
-    Ok(store_base()?.join(hex(&world.0)))
-}
-
-fn hex(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        out.push(char::from_digit(u32::from(byte >> 4), 16).expect("a nibble is a hex digit"));
-        out.push(char::from_digit(u32::from(byte & 0xf), 16).expect("a nibble is a hex digit"));
-    }
-    out
+    Ok(store_base()?.join(blaze_hex::Hex(&world.0).to_string()))
 }
 
 /// Why the toolchain's records or the program over them could not be made, each by name.
@@ -491,7 +482,7 @@ fn write_toolchain(
     for (scope, c) in scopes.iter().zip(toolchain.iter()) {
         let krate = c.name;
         store.put(section_key(world, c.key, "exports"), &scope.record)?;
-        let n = names_record::encode(scope.names, alloc).map_err(|why| TestStoreError::NamesRecord { krate, why })?;
+        let n = names_record::encode(blaze_own::testing::arena(), scope.names).map_err(|why| TestStoreError::NamesRecord { krate, why })?;
         store.put(section_key(world, c.key, "names"), &n)?;
         let i = items_record::encode_with(scope.names, &names, alloc).map_err(|why| TestStoreError::ItemsRecord { krate, why })?;
         store.put(section_key(world, c.key, "items"), &i)?;
@@ -559,7 +550,11 @@ struct StoreLoad {
 
 impl StoreLoad {
     fn toolchain(&self, krate: usize, key: ContentId) -> Option<&'static [u8]> {
-        self.store.get(key).unwrap_or_else(|e| panic!("crate `{}`: {e}", self.crates[krate].name))
+        // Matched, not `unwrap_or_else`: that discards the must-handle error by its kind.
+        match self.store.get(key) {
+            Ok(found) => found,
+            Err(e) => panic!("crate `{}`: {e}", self.crates[krate].name),
+        }
     }
 }
 
@@ -660,7 +655,7 @@ pub fn front_over_records(shelf_dir: &str, user: &'static UserCrate<'static>, al
     let scope = resolve_crate(&crates[0], &deps, sysroot, &own_texts, 0, &Serial, prepares, bump).map_err(|why| TestStoreError::Program { why })?;
     let own: &'static CrateNames<'static> = scope.names;
     let krate = own.name;
-    let names = aligned(&names_record::encode(own, alloc).map_err(|why| TestStoreError::NamesRecord { krate, why })?, bump);
+    let names = aligned(&names_record::encode(blaze_own::testing::arena(), own).map_err(|why| TestStoreError::NamesRecord { krate, why })?, bump);
     let items = aligned(&items_record::encode(own, alloc).map_err(|why| TestStoreError::ItemsRecord { krate, why })?, bump);
     let program_took = program_start.elapsed();
     let files = own.files.iter().map(|f| (leak(f.package.as_str()), f.text)).collect();
@@ -691,7 +686,7 @@ pub fn front_over_records(shelf_dir: &str, user: &'static UserCrate<'static>, al
     }));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(crate_names, alloc)));
     let records: &'static Records<'static> = Box::leak(Box::new(Records::new(keys, load, log, frame, alloc)));
-    let front = Front2::from_records(records, frame, lang_crates).map_err(TestStoreError::Front)?;
+    let front = Front2::from_records(records, frame, lang_crates, blaze_own::testing::heap().alloc()).map_err(TestStoreError::Front)?;
     Ok(OverRecords {
         front,
         records,

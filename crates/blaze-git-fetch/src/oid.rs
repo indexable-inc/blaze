@@ -1,11 +1,11 @@
 //! Git's object id: the SHA-1 of an object's kind, length and bytes. A name, never a proof
-//! (see [`crate::sha1`]).
+//! (see blaze-sha1's crate doc).
 
 #![blaze::sans_io]
 
 use core::fmt;
 
-use crate::sha1::Sha1;
+use blaze_sha1::Sha1;
 
 /// An object id.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,35 +67,18 @@ impl Oid {
 
     /// Forty lower- or upper-case hex digits.
     pub fn parse_hex(hex: &[u8]) -> Option<Oid> {
-        if hex.len() != 40 {
-            return None;
-        }
-        let mut out = [0u8; 20];
-        for (byte, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
-            let hi = (pair[0] as char).to_digit(16)?;
-            let lo = (pair[1] as char).to_digit(16)?;
-            *byte = (hi * 16 + lo) as u8;
-        }
-        Some(Oid(out))
+        blaze_hex::decode_array(hex).ok().map(Oid)
     }
 
     /// Its forty lower-case hex digits.
     pub fn hex(&self) -> [u8; 40] {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut out = [0u8; 40];
-        for (pair, byte) in out.chunks_exact_mut(2).zip(self.0) {
-            pair[0] = DIGITS[usize::from(byte >> 4)];
-            pair[1] = DIGITS[usize::from(byte & 15)];
-        }
-        out
+        blaze_hex::encode_array(&self.0)
     }
 }
 
 impl fmt::Display for Oid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hex = self.hex();
-        // Hex digits are ASCII.
-        f.write_str(core::str::from_utf8(&hex).map_err(|_| fmt::Error)?)
+        fmt::Display::fmt(&blaze_hex::Hex(&self.0), f)
     }
 }
 

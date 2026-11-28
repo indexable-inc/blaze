@@ -2,7 +2,7 @@
 //!
 //! Types here don't know about AST, this allows re-using them for both AST and
 //! HIR.
-use std::fmt;
+use core::fmt;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RangeOp {

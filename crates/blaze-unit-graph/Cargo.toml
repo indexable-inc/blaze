@@ -16,6 +16,8 @@ doctest = false
 [dependencies]
 # `String`, `Vec`, `BTreeMap`: every owner in the caller's allocator.
 blaze-own.workspace = true
+# A missing record's key in words (`SourceError`).
+blaze-hex.workspace = true
 # The packages' facts (`layout::Member`) and the lock (`lock::Lock`), on blaze's own crates only.
 blaze-manifest = { workspace = true, default-features = false }
 # A registry dependency's requirement, matched against the lock's versions when two of one name are locked.
@@ -37,8 +39,9 @@ blaze-ids.workspace = true
 blaze-toml.workspace = true
 
 [dev-dependencies]
-# `Alloc::global()` in the tests and the example.
-blaze-own = { workspace = true, features = ["std", "testing"] }
+# `blaze_own::testing`: the tests' heap and bump (no `Alloc::global()`); `testing` turns on
+# blaze-own's `std` itself.
+blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 
 [lints]

@@ -1,11 +1,12 @@
-//! blaze's types: one arena per type-checking task, the inference tables, relating, folding,
-//! canonicalization and the portable form.
+//! blaze's types: one arena per type-checking task, the inference tables, relating and folding.
+//! Canonicalization for the trait solver lives in blaze-solve (`canon`), the portable form in
+//! blaze-typeck (`portable`).
 //!
 //! Layout: a term is a row of a column set (`kind: u8`, `a: u32`, `b: u32`, `flags: u16`) in
 //! [`Tys`], named by a 4-byte id whose low two bits say its class (type, region, const, list).
 //! Rows are hash-consed through an open-addressed index probed sixteen tags at a time with
 //! `core::simd`, so equal terms are equal ids and comparing types is comparing `u32`s. Every
-//! walk (relate, fold, canonicalize, export, print) runs on an explicit stack: no recursion,
+//! walk (relate, fold, print) runs on an explicit stack: no recursion,
 //! however deep a type. Everything is allocated in the `Alloc<'a>` the task names.
 //!
 //! The reference is the vendored rustc at this nightly: `vendor/rustc_type_ir` and
@@ -28,12 +29,14 @@
 // first probe, so a batch's cache misses overlap.
 #![feature(hint_prefetch)]
 #![register_tool(blaze)]
+// Not yet on the blaze edition only because the tests (src/tests.rs) still build Rust std's
+// `Vec`/`String` with `vec!`/`format!`; shipped code names no `std` or `alloc` path.
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
 extern crate std;
 
-mod canon;
 mod cx;
 mod error;
 mod flags;
@@ -44,10 +47,8 @@ mod index;
 mod infer;
 mod kind;
 mod memo;
-mod portable;
 mod print;
 mod relate;
-mod solve;
 pub mod effect_ty;
 pub mod pat_ty;
 pub mod product_row;
@@ -62,9 +63,8 @@ mod tys;
 #[cfg(test)]
 mod tests;
 
-pub use canon::{CanonBuf, CanonKind, CanonVar, Canonical, Mode};
 pub use cx::{Outlives, Snapshot, TyCx};
-pub use error::{FoldError, ResponseError, TypeError};
+pub use error::{FoldError, TypeError};
 pub use flags::{Flags, markers};
 pub use infer::{VarId, VarSnapshot, Vars};
 pub use fold::{AllInvariant, BoundTo, VarianceOf};
@@ -72,7 +72,5 @@ pub use ids::{
     Arg, ArgKind, Const, Def, FloatTy, InferTy, IntTy, List, Mutability, Node, Pred, Region, Ty, UintTy, Universe,
     VarKind, Variance,
 };
-pub use portable::{ImportError, PTy, PTys};
 pub use print::{DefaultNames, Names, Out, decimal, print};
-pub use solve::{Ctx, Obligation, Solver};
 pub use tys::{AliasKind, ConstKind, FnHeader, PredKind, RegionKind, TyKind, Tys};

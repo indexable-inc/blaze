@@ -1,6 +1,6 @@
 // Follows `src/tools/rustfmt/src/types.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-use std::ops::Deref;
+use core::ops::Deref;
 
 use crate::ast::{self, FnRetTy, Mutability, Term};
 use crate::span::{BytePos, Pos, Span, symbol::kw};

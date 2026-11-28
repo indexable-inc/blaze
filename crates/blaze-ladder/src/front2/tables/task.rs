@@ -564,13 +564,18 @@ impl StretchFront {
         let lang_crates = view.lang_crates();
         let index = super::super::index::IndexIn::from_source_in(view, lang_crates, alloc).map_err(TaskError::Lang)?;
         view.records().name_lang_crates(lang_crates);
-        let borrowed = index.borrow();
-        let pointers = super::super::receiver::Pointers::find(&borrowed, crate::resolve::Paths { names: view });
+        // The borrowed view ends in this block: an `Index<'n>`'s drop glue reaches its
+        // `Alloc<'n>` (IndexOwned's tables; Vec's `Drop` takes no `#[may_dangle]` allocator), so
+        // a view still in scope where `index` moves into `Self` is a move while borrowed (E0505).
+        let (pointers, lang_count) = {
+            let borrowed = index.borrow();
+            (super::super::receiver::Pointers::find(&borrowed, crate::resolve::Paths { names: view }), borrowed.lang_count())
+        };
         let (recorded, _) = recorder.take_item().map_err(TaskError::Full)?;
         let mut reads = blaze_own::Vec::with_capacity_in(recorded.len(), alloc);
         reads.extend_from_slice(&recorded);
         reads.sort_unstable();
-        let mut langs = blaze_own::Vec::with_capacity_in(borrowed.lang_count(), alloc);
+        let mut langs = blaze_own::Vec::with_capacity_in(lang_count, alloc);
         for &krate in lang_crates {
             if tables.records().proc_macro(krate) == Some(true) {
                 continue;
@@ -801,7 +806,7 @@ impl<'n> StretchStore<'n> {
 
     /// Takes any recorded exhaustion of the stretch heads frame, returning `(used, reserved)`.
     pub fn take_exhaustion(&self) -> Option<(usize, usize)> {
-        self.heads_frame.take_exhaustion().map(|used| (used, self.heads_frame.reserved()))
+        self.heads_frame.take_refusal().map(|full| (full.used, self.heads_frame.reserved()))
     }
 
     /// Number of times this stretch store rolled over (due to taint or exceeding `cap`).
@@ -1735,7 +1740,9 @@ fn body_world<'v, 'n, 'w, 's>(
         }
         None => {
             let lang_crates = view.lang_crates();
-            let index = Index::from_source(view, lang_crates).map_err(TaskError::Lang)?;
+            // In the world's allocator: the index lives in the body's front, dropped with the
+            // world before `alloc` ends (the guard's contract above).
+            let index = Index::from_source_in(view, lang_crates, world_alloc).map_err(TaskError::Lang)?;
             view.records().name_lang_crates(lang_crates);
             (index, None)
         }
@@ -2651,7 +2658,7 @@ pub fn keep_checked<'a, F: blaze_flow_lower::Facts>(
 }
 
 /// D119 Wave 4: `blaze_flow_lower::Facts` + `blaze_body_lower::BodyFacts` answered directly
-/// over any [`crate::seam::FrontEnd`] (`Front` or `Front2Program`) for fn row `fn_index` and
+/// over any [`crate::seam::FrontEnd`] (`Front2Program` or `LazyProgram`) for fn row `fn_index` and
 /// its clean [`blaze_typeck::Checked`] record.
 pub struct FrontEndKeepFacts<'a, P> {
     pub program: &'a P,
@@ -2759,7 +2766,7 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
         None
     }
     fn constant_initializer(&self) -> bool {
-        matches!(self.program.function(self.fn_index).kind, crate::front::FnKind::Const | crate::front::FnKind::Static)
+        matches!(self.program.function(self.fn_index).kind, crate::front_words::FnKind::Const | crate::front_words::FnKind::Static)
     }
     fn fn_binders(&self) -> bool {
         true
@@ -2881,7 +2888,7 @@ impl<P: crate::seam::FrontEnd> blaze_body_lower::BodyFacts for FrontEndKeepFacts
 
     fn trait_item(&self, item: blaze_typeck::ItemKey) -> Option<bool> {
         if let Some(i) = self.program.fn_index(item) {
-            return Some(matches!(self.program.function(i).kind, crate::front::FnKind::Trait(_)));
+            return Some(matches!(self.program.function(i).kind, crate::front_words::FnKind::Trait(_)));
         }
         None
     }
@@ -3412,6 +3419,24 @@ mod kept_body_tests {
         Enum { discr_ty: blaze_typeck::PTy, variants: AVec<'a, blaze_body_drops::VariantDrop<'a>> },
     }
 
+    /// Why [`FlowDropFacts::build`] made no plan: the flow's bound, or a fact of a dropped place
+    /// that could not be read (never read as "not an enum" or as the default repr).
+    #[derive(Debug)]
+    enum DropFactsError {
+        Bound(blaze_flow::Bound),
+        /// The type of the place dropped by `stmt` is not in the body's type table.
+        PlaceTy { stmt: blaze_body::Stmt, error: blaze_body::TyError },
+        /// The front end could not answer the dropped enum's `#[repr]` or a variant's
+        /// discriminant.
+        Layout { adt: blaze_typeck::ItemKey, error: blaze_build::layout::Missing },
+    }
+
+    impl From<blaze_flow::Bound> for DropFactsError {
+        fn from(b: blaze_flow::Bound) -> Self {
+            DropFactsError::Bound(b)
+        }
+    }
+
     /// DropFacts over `blaze_body_flow::Projected` + `blaze_flow::moves::inits` + `FrontEnd`,
     /// supporting full structural (struct/tuple) and enum-variant partial drops.
     struct FlowDropFacts<'a, P> {
@@ -3431,7 +3456,7 @@ mod kept_body_tests {
             proj: &blaze_body_flow::Projected<Alloc<'a>>,
             alloc: Alloc<'a>,
             arena: &'a blaze_mem::Frame,
-        ) -> Result<Self, blaze_flow::Bound> {
+        ) -> Result<Self, DropFactsError> {
             let st = blaze_flow::moves::inits(&proj.flow, blaze_flow::record::Plant::None, alloc)?;
             let find_node = |want: blaze_typeck::PNode| -> Option<blaze_typeck::PTy> {
                 for (idx, n) in tys.nodes().enumerate() {
@@ -3591,12 +3616,12 @@ mod kept_body_tests {
                     blaze_flow::DropKind::Flag => PreDrop::Maybe,
                     blaze_flow::DropKind::Open => {
                         let place_ty = body.local(body.place(place).local).ty;
-                        let node = body.body().ty(&tys, place_ty).ok();
-                        if let Some(blaze_typeck::PNode::Adt(adt_key, adt_args)) = node
+                        let node = body.body().ty(&tys, place_ty).map_err(|error| DropFactsError::PlaceTy { stmt, error })?;
+                        if let blaze_typeck::PNode::Adt(adt_key, adt_args) = node
                             && let Some(info) = program.adt(adt_key)
                             && matches!(info.kind, blaze_typeck::AdtKind::Enum)
                         {
-                            let repr = program.repr(adt_key).ok().unwrap_or(blaze_build::layout::ReprAttrs::RUST);
+                            let repr = program.repr(adt_key).map_err(|error| DropFactsError::Layout { adt: adt_key, error })?;
                             let (discr_node, width): (blaze_typeck::PNode, u32) = match repr.int {
                                 Some(blaze_build::layout::IntRepr::Signed(it)) => {
                                     let w = match it {
@@ -3625,7 +3650,10 @@ mod kept_body_tests {
                             let mut variants = AVec::new_in(alloc);
                             for (vi, variant) in info.variants.iter().enumerate() {
                                 let v_idx = u32::try_from(vi).unwrap_or(0);
-                                let raw_d = program.discriminant(adt_key, v_idx).ok().flatten().unwrap_or_else(|| i128::from(v_idx));
+                                let raw_d = program
+                                    .discriminant(adt_key, v_idx)
+                                    .map_err(|error| DropFactsError::Layout { adt: adt_key, error })?
+                                    .unwrap_or_else(|| i128::from(v_idx));
                                 let discr = raw_d.cast_unsigned() & mask;
                                 let vfp = child_flow_place(fp, blaze_flow::Proj::Downcast(v_idx));
                                 let vkind = match vfp {
@@ -3902,7 +3930,7 @@ mod kept_body_tests {
             self.program.lang_trait_fn(lang, name)
         }
         fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-            self.program.fn_lang(crate::front::FnLang::named(name)?)
+            self.program.fn_lang(crate::front_words::FnLang::named(name)?)
         }
         fn drop_impl(&self, ty: blaze_typeck::PTy, ground: &mut blaze_typeck::PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> {
             let Some((trait_, f)) = self.program.drop_trait() else { return Ok(None) };
@@ -4057,7 +4085,7 @@ mod kept_body_tests {
         alloc: Alloc<'static>,
         out_alloc: Alloc<'a>,
     ) -> Result<(EvalProgram<'a>, u32), AString<'a>> {
-        use crate::front::{FnKind, FnLang};
+        use crate::front_words::{FnKind, FnLang};
         let Some(entry_row) = program.entry() else {
             let mut s = AString::new_in(out_alloc);
             let _ = write!(s, "no entry");
@@ -4735,7 +4763,7 @@ mod kept_body_tests {
             let Some(i) = self.program.fn_index(item) else { return blaze_consteval::FnKind::NotConst };
             let function = self.program.function(i);
             match function.kind {
-                crate::front::FnKind::Ctor => self.program.ctor_of(item).map_or(blaze_consteval::FnKind::NotConst, |(adt, variant)| blaze_consteval::FnKind::Ctor { adt, variant }),
+                crate::front_words::FnKind::Ctor => self.program.ctor_of(item).map_or(blaze_consteval::FnKind::NotConst, |(adt, variant)| blaze_consteval::FnKind::Ctor { adt, variant }),
                 _ if function.const_fn => blaze_consteval::FnKind::Const,
                 _ => blaze_consteval::FnKind::NotConst,
             }
@@ -4874,19 +4902,8 @@ pub extern "C" fn main() -> i32 {
         let mut diffs = AString::new_in(alloc);
 
         let check_files = |label: &str, files: &[(&str, &str)], compared: &mut u32, diffs: &mut AString<'_>| {
-            let mut views = AVec::with_capacity_in(files.len(), alloc);
-            for &(path, text) in files {
-                views.push(crate::refusal::SourceFile { path, text });
-            }
-            let mut attrs = crate::front::BlazeAttrs::default();
-            let Ok(mut program) = crate::front::Front::new(&views, "src/main.rs", &mut attrs, alloc) else {
-                return;
-            };
-            let Ok(checked) = crate::seam::FrontEnd::check_all(&mut program) else {
-                return;
-            };
-            let program = &program;
-            let checked = &checked;
+            with_front2(files, alloc, |program, checked| {
+            let program: &crate::front2::program::Front2Program<'_> = program;
             let n = crate::seam::FrontEnd::fn_count(program);
             let mut raw_kept: AVec<'_, Option<AVec<'_, u8>>> = AVec::with_capacity_in(n, alloc);
             for i in 0..n {
@@ -4911,7 +4928,7 @@ pub extern "C" fn main() -> i32 {
 
             for i in 0..n {
                 let function = crate::seam::FrontEnd::function(program, i);
-                if !matches!(function.kind, crate::front::FnKind::Const | crate::front::FnKind::Static)
+                if !matches!(function.kind, crate::front_words::FnKind::Const | crate::front_words::FnKind::Static)
                     || function.body.is_none()
                     || function.condition
                 {
@@ -4984,6 +5001,7 @@ pub extern "C" fn main() -> i32 {
                     }
                 }
             }
+            });
         };
 
         check_files("const_oracle_src", &[("src/main.rs", CONST_ORACLE_SRC)], &mut compared, &mut diffs);

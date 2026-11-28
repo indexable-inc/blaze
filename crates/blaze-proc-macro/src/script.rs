@@ -30,7 +30,9 @@ use blaze_build_script::{
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_wasi::{Answer, Errno, Stop, W32, W64, Width};
-use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, ResourceLimiter, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails};
+use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails};
+
+use crate::wasmtime_edge::{Fault, Guest, Limiter, fault};
 
 use crate::{
     host::{MAX_WASM_STACK, fuel_cost},
@@ -49,9 +51,6 @@ const WASI: &str = <W32 as Width>::MODULE;
 
 /// 64-bit (`memory64`) WASI's module, for the calls `blaze_wasi` leaves out.
 const WASI_64: &str = <W64 as Width>::MODULE;
-
-/// The most elements a module's tables may hold.
-const TABLE_MAX: usize = 1 << 20;
 
 /// Which limit stopped a script.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,8 +93,8 @@ pub struct ScriptError {
     pub why: ScriptWhy,
 }
 
-impl std::fmt::Display for ScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let package = &self.package;
         match &self.why {
             ScriptWhy::Limit(limit, why) => write!(f, "the build script of {package} ran past its {limit:?} limit: {why}"),
@@ -113,7 +112,7 @@ impl std::fmt::Display for ScriptError {
     }
 }
 
-impl std::error::Error for ScriptError {}
+impl core::error::Error for ScriptError {}
 
 /// Why the runtime could not be made.
 #[derive(Debug)]
@@ -124,8 +123,8 @@ pub enum RuntimeError {
     Link(wasmtime::Error),
 }
 
-impl std::fmt::Display for RuntimeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RuntimeError::Engine(error) => write!(f, "Wasmtime could not make the build-script engine: {error:#}"),
             RuntimeError::Link(error) => write!(f, "the build-script host's calls could not be linked: {error:#}"),
@@ -133,7 +132,7 @@ impl std::fmt::Display for RuntimeError {
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl core::error::Error for RuntimeError {}
 
 /// The engine and linker build scripts run in, and the store their compiled modules are kept in.
 pub struct ScriptRuntime {
@@ -172,39 +171,18 @@ pub struct ScriptHost {
     stop: Option<Stop>,
 }
 
-struct Limiter {
-    memory: usize,
-    peak: usize,
-    over: bool,
-}
-
-impl ResourceLimiter for Limiter {
-    fn memory_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        if desired > self.memory {
-            self.over = true;
-            return Ok(false);
-        }
-        self.peak = self.peak.max(desired);
-        Ok(true)
-    }
-
-    fn table_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        Ok(desired <= TABLE_MAX)
-    }
-}
-
 /// Runs `f` on the module's memory and the run's host; a [`Stop`] it returns is kept and ends
 /// the instance.
 fn with<R>(caller: &mut Caller<'_, ScriptHost>, f: impl FnOnce(&mut [u8], &mut ScriptHost) -> Result<R, Stop>) -> wasmtime::Result<R> {
     let Some(memory) = caller.data().memory else {
-        return Err(wasmtime::Error::msg("the script called the host before its memory was found"));
+        return Err(fault(Fault::CalledBeforeMemory(Guest::BuildScript)));
     };
     let (mem, host) = memory.data_and_store_mut(caller);
     match f(mem, host) {
         Ok(it) => Ok(it),
         Err(stop) => {
             host.stop.get_or_insert(stop);
-            Err(wasmtime::Error::msg("a call of the host stopped the build script"))
+            Err(fault(Fault::HostStopped(Guest::BuildScript)))
         }
     }
 }
@@ -378,7 +356,7 @@ fn imports<W: ScriptWidth>(l: &mut Linker<ScriptHost>) -> wasmtime::Result<()> {
 #[derive(Default)]
 struct Bytes(Vec<u8>);
 
-impl std::hash::Hasher for Bytes {
+impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
         let digest = blaze_sha256::digest(&self.0);
         let mut word = [0; 8];
@@ -453,7 +431,8 @@ impl ScriptRuntime {
     }
 
     /// The record's base key of `script` run by `loaded` with `env`.
-    pub fn base(&self, loaded: &LoadedScript, script: &Script, env: &Env<'_>) -> ContentId {
+    /// `alloc` holds the key's scratch encoding for the call.
+    pub fn base(&self, loaded: &LoadedScript, script: &Script, env: &Env<'_>, alloc: Alloc<'_>) -> ContentId {
         // This runner is the wasm one: a native script never reaches it (D65).
         let inputs = KeyInputs {
             module: loaded.sha256,
@@ -468,7 +447,7 @@ impl ScriptRuntime {
             limits: script.limits,
             runner: RunnerKey::Wasm,
         };
-        let mut scratch = blaze_own::Vec::new_in(Alloc::global());
+        let mut scratch = blaze_own::Vec::new_in(alloc);
         // Brief S1: the `links` dependencies' files the sandbox serves are not text of this
         // script; their content is in the key (`DepViews::key`: the base itself with none).
         script.deps.key(key::base(&inputs, &mut scratch))
@@ -477,7 +456,7 @@ impl ScriptRuntime {
     /// `script` run by `loaded`: its outputs and reads. `env` is the environment `script.env`
     /// was made from. Nothing is looked up or kept (the `Script` task's record is the cache).
     pub fn run<'a>(&self, loaded: &LoadedScript, script: Arc<Script>, env: &Env<'_>, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
-        let base = self.base(loaded, &script, env);
+        let base = self.base(loaded, &script, env, alloc);
         self.fresh(loaded, script, base, alloc)
     }
 
@@ -496,7 +475,7 @@ impl ScriptRuntime {
         let host = ScriptHost {
             sandbox: ScriptSandbox::new(Arc::clone(&script)),
             memory: None,
-            limiter: Limiter { memory: usize::try_from(limits.memory).unwrap_or(usize::MAX), peak: 0, over: false },
+            limiter: Limiter::new(usize::try_from(limits.memory).unwrap_or(usize::MAX)),
             stop: None,
         };
         let mut store = WasmStore::new(&self.engine, host);
@@ -516,7 +495,7 @@ impl ScriptRuntime {
             outputs.add_file(name, bytes, file_limits, alloc).map_err(|error| named(ScriptWhy::File { name: name.to_owned(), error }))?;
         }
         c_inputs(sandbox, &mut outputs, alloc);
-        let reads = std::mem::take(&mut host.sandbox.reads);
+        let reads = core::mem::take(&mut host.sandbox.reads);
         Ok(ScriptRun { outputs, base, reads, fuel, peak_memory: host.limiter.peak, spawns: host.sandbox.spawns })
     }
 }
@@ -565,7 +544,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
 fn start(store: &mut WasmStore<ScriptHost>, loaded: &LoadedScript) -> wasmtime::Result<()> {
     let instance = loaded.pre.instantiate(&mut *store)?;
     let Some(memory) = instance.get_memory(&mut *store, "memory") else {
-        return Err(wasmtime::Error::msg("the module exports no memory"));
+        return Err(fault(Fault::NoMemory));
     };
     store.data_mut().memory = Some(memory);
     let start: TypedFunc<(), ()> = instance.get_typed_func(&mut *store, "_start")?;

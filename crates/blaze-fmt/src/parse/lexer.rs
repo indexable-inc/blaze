@@ -458,7 +458,7 @@ impl<'src> Lexer<'src> {
                 break (this_spacing, next_tok);
             }
         };
-        let this_tok = std::mem::replace(&mut self.token, next_tok);
+        let this_tok = core::mem::replace(&mut self.token, next_tok);
         (this_tok, this_spacing)
     }
 

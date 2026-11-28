@@ -1,4 +1,9 @@
 //! Flex layout components (the Clay model, docs/ui-model.md section 4). Plain data: layout reads these and writes `Laid`.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
 use harness_native_flecs::prelude::*;
 use harness_native_ui_spring_api::Spring;
 
@@ -117,11 +122,11 @@ pub struct Centre {
 /// Out of room, this child gives up its length along its parent's main axis before its siblings do (down to its `min`):
 /// a row's name cut with an ellipsis before its count or badge is. A tag: sugar for `LayoutPriority: {value: -1}` (a
 /// `LayoutPriority` on the same node wins).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct ShrinkFirst;
 
 /// Width over height: when one axis is `Grow` or `Fixed` and the other `Fit`, the other follows.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Aspect {
     pub ratio: f32,
 }
@@ -149,7 +154,7 @@ pub struct Viewport {
 /// window is on (less the menu bar and the Dock; the whole screen in full screen), in view points from the main view's
 /// top-left corner, so `x` and `y` are usually negative. A singleton the host writes each frame. A world with no screen (a
 /// headless test, a video) has none, and there the viewport is the screen.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Screen {
     pub x: f32,
     pub y: f32,
@@ -171,7 +176,7 @@ pub struct GrowLimit {
 /// On a scroll that holds editable words (`ui.field.GrowingTextArea`): when the caret moves out of view its host glides
 /// the scroll, on a spring of `omega` (rad/s) and `zeta`, until the caret's line shows `margin` points inside the view
 /// (`harness_native_ui_view::field::FieldScroll`).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct CaretScroll {
     pub margin: f32,
     pub omega: f32,
@@ -188,7 +193,7 @@ pub struct ScrollState {
 /// How big a scroll's content is (points, padding included, never less than the scroll itself): what its overlay scroller
 /// and its host's physics measure against. Written by layout from the scroll's laid-out children, unless the scroll is
 /// `ScrollFed`.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct ScrollExtent {
     pub w: f32,
     pub h: f32,
@@ -196,11 +201,11 @@ pub struct ScrollExtent {
 
 /// On a scroll whose content its host draws itself (a terminal's grid over its scrollback): the host writes its
 /// `ScrollExtent` and `ScrollState`, and layout leaves the extent alone. A tag.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct ScrollFed;
 
 /// An axis a scroll moves along.
-#[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ScrollAxis {
     /// Up and down: the knob on the trailing edge.
@@ -245,20 +250,20 @@ pub struct Scroller {
 
 /// A part of its parent scroll's overlay scroller: the knob, or the track under it, along `axis`. Layout places it and
 /// hides it while the scroller is hidden; its pointer is the arrow (prims.flecs). A node.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct ScrollerPart {
     pub axis: ScrollAxis,
     pub track: bool,
 }
 
 /// Leave a scroll's overlay scroller off: its parts stay hidden and the pointer never wakes them. A tag.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct NoScroller;
 
 /// How shown a scroller is, written by motion: `shown` 0 (gone) to 1, and how wide each axis's knob is, 0 thin to 1
 /// wide over its track; the scroll it last saw, how long it has been still since (seconds), and whether it has started
 /// (a scroller flashes once when its scroll first appears, as AppKit's do).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct ScrollerState {
     pub shown: Spring,
     pub wide_x: Spring,
@@ -284,7 +289,7 @@ impl ScrollerState {
 /// What the pointer does to a scroller, written by input: the axes it is near (bit 1 down, bit 2 across), the axis a knob
 /// drag holds (the same bits, 0 for none) and how far along the knob it took hold, a press on the track paging along `page`
 /// toward `goal` on `glide`, and whether the button's press has been taken (`held`, until it is let go).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct ScrollerGrip {
     pub near: u8,
     pub drag: u8,
@@ -306,7 +311,7 @@ pub const fn axis_bit(axis: ScrollAxis) -> u8 {
 
 /// One axis of an overlay scroller as laid out: its track and knob (`[x, y, w, h]`, window points), where the knob's travel
 /// starts along the axis, how far it travels (track less the knob at rest, unbanded), and how far the content scrolls.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct ScrollerAxis {
     pub track: [f32; 4],
     pub knob: [f32; 4],
@@ -395,11 +400,11 @@ pub fn scroll_quietly(e: EntityView<'_>, s: ScrollState) {
 }
 
 /// `(AnchoredTo, node)`: an overlay is placed against `node`'s `Laid`. Exclusive; deleting the anchor removes the link.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Default)]
 pub struct AnchoredTo;
 
 /// Which side of its anchor an overlay opens on.
-#[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Opens {
     Top,
@@ -412,7 +417,7 @@ pub enum Opens {
 /// The side an anchored node opens on, its nudge, and where along that side it sits against its anchor: `align` Start
 /// lines up their leading edges (left, or top on a Left or Right side), Center centres it on the anchor, End lines up
 /// their trailing edges (any other `Align` is Start). Layout flips it to the other side and slides it to stay on screen.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Side {
     pub edge: Opens,
     pub dx: f32,
@@ -421,7 +426,7 @@ pub struct Side {
 }
 
 /// One child's cross-axis alignment, instead of its container's `Flex.align` (SwiftUI's per-child alignment).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct AlignSelf {
     pub align: Align,
 }
@@ -436,7 +441,7 @@ pub struct AlignmentGuide {
 
 /// When siblings do not fit along their container's main axis, lower `value`s give up room first (each down to its minimum)
 /// before higher ones give any. Absent is 0. SwiftUI's `.layoutPriority`: the name truncates before the badge.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct LayoutPriority {
     pub value: f32,
 }
@@ -465,7 +470,7 @@ pub struct GridRow;
 
 /// One column of a `Grid`, as a non-Node child of it, in column order: how its cells align across it and how wide it is
 /// (`Fit` its widest cell, `Fixed`, or `Grow` to share the grid's spare width).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct GridColumn {
     pub align: Align,
     pub w: Sizing,
@@ -494,20 +499,20 @@ pub struct Lazy {
 /// either side, exist; the rows above and below them are spacers as tall as those rows were measured (`estimate` points
 /// each before they ever were). Kept by `harness_native_ui_view::lazy_stack`; put it in a `ui.Scroll`. Layout lays it out as
 /// a plain column.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct LazyStack {
     pub estimate: f32,
     pub overscan: f32,
 }
 
 /// Which of its `Lazy` container's rows a child is.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LazyIndex {
     pub i: u32,
 }
 
 /// The rows of a `Lazy` container in view, `first..last` (written by layout).
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LazyRange {
     pub first: u32,
     pub last: u32,
@@ -552,7 +557,7 @@ pub struct ViewThatFits;
 /// parent's main axis (1 all of it, 0 none), at its spot among its siblings. Layout keeps its own size and moves it with
 /// the flow; its neighbours get the rest. SwiftUI's list removal: a row going out folds away as it fades and the rows
 /// after it slide up into the space. `harness_native_ui_view::leave` puts it on a node leaving a flow; motion eases it.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Component, Clone, Copy, Default, PartialEq)]
 pub struct Collapse {
     pub k: f32,
 }
