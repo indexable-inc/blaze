@@ -3,7 +3,7 @@
 //! the verifier then judges (`parse` checks the text, not what it means).
 
 use alloc::{borrow::ToOwned, string::String, string::ToString, vec::Vec};
-use core::fmt;
+use core::{alloc::Allocator, fmt};
 use alloc::alloc::Global;
 
 use blaze_format::SpanRef;
@@ -328,10 +328,14 @@ impl<'t, 'a> Line<'t, 'a> {
     }
 }
 
-/// Reads a function from its text form.
+/// Reads a function from its text form, on the global heap: [`parse_in`] with `Global`.
 pub fn parse(text: &str) -> Result<Func<Global>> {
-    // alloc: the function, parse being a test and tool path
-    let mut func = Func::new_in(Head::default(), Global);
+    parse_in(text, Global)
+}
+
+/// Reads a function from its text form, its columns in `alloc`.
+pub fn parse_in<A: Allocator + Clone>(text: &str, alloc: A) -> Result<Func<A>> {
+    let mut func = Func::new_in(Head::default(), alloc);
     let mut header = false;
     let mut in_block = false;
     for (index, raw) in text.lines().enumerate() {
@@ -380,7 +384,7 @@ pub fn parse(text: &str) -> Result<Func<Global>> {
     Ok(func)
 }
 
-fn parse_header(line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Result<()> {
+fn parse_header<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
     line.keyword("func")?;
     func.head.ptr_bits = line.id("ptr", "the pointer width, `ptr64`")?;
     line.keyword("sig")?;
@@ -444,7 +448,7 @@ fn span_ref(line: &mut Line<'_, '_>) -> Result<SpanRef> {
     Ok(SpanRef { anchor, index })
 }
 
-fn table(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Result<()> {
+fn table<A: Allocator>(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
     match keyword {
         "type" => {
             next_row(line, "t", func.compounds.len())?;
@@ -667,7 +671,7 @@ fn table(keyword: &str, line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Res
 
 /// An `asm` row: its text goes in as the builder writes it, its template's text pieces,
 /// then its operands' registers, then its clobbers.
-fn asm(line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Result<()> {
+fn asm<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
     next_row(line, "a", func.asms.len())?;
     line.keyword("options")?;
     line.punct('[', "`[`")?;
@@ -771,7 +775,7 @@ fn target(line: &mut Line<'_, '_>, words: &mut Vec<u32>) -> Result<()> {
     Ok(())
 }
 
-fn instruction(line: &mut Line<'_, '_>, func: &mut Func<Global>) -> Result<()> {
+fn instruction<A: Allocator>(line: &mut Line<'_, '_>, func: &mut Func<A>) -> Result<()> {
     let at = func.ops.len();
     let has_value = matches!(line.toks.get(1), Some(Tok::Punct('=')));
     if has_value {

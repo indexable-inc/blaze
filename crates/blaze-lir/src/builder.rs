@@ -29,7 +29,7 @@
 
 use alloc::vec::Vec;
 use core::{hash::BuildHasher, marker::PhantomData};
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_format::SpanRef;
 use blaze_hash::{FixedState, Map, MapOpts};

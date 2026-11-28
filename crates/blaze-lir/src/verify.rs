@@ -21,7 +21,7 @@
 //! head, and so the dominance rule above, unchanged, is what refuses in its output any value
 //! that would cross a poll outside the state.
 
-use alloc::alloc::Allocator;
+use core::alloc::Allocator;
 use blaze_own::Vec;
 use core::fmt;
 

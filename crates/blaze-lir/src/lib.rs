@@ -95,7 +95,7 @@ pub use func::PositionField;
 pub use flags::{AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
 pub use func::{Block, BlockKind, Func, Head, Value, View};
 pub use op::{End, Field, Info, Layout, Op, Operands, Res};
-pub use parse::{ParseError, parse};
+pub use parse::{ParseError, parse, parse_in};
 pub use print::print;
 pub use simplify::{
     amac, bce, bce_hoist, coldsplit, coro_opt, devirt, egraph, escape, gemm, ifconv, jump_thread, loopnest,
