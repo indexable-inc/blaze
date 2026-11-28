@@ -62,16 +62,16 @@ pub(super) struct MemberIndex<'n> {
 #[derive(Clone)]
 pub(super) struct LocalEntry<'n> {
     pub member: Option<(ItemKey, MemberRow<'n>)>,
-    pub chain: Chain,
+    pub chain: Chain<'n>,
 }
 
 /// Per-crate cache of body-local item derivation chains built once on the first unhinted
 /// `locate_local` miss in a crate, eliminating repeated O(crate_fns) lex scans.
 pub(super) struct LocalIndex<'n> {
     pub by_key: Map<ItemKey, LocalEntry<'n>, Alloc<'n>>,
-    pub after_call: Vec<LocalEntry<'n>, Global>,
+    pub after_call: Vec<LocalEntry<'n>, Alloc<'n>>,
     pub after_call_next: usize,
-    pub nested_queue: Vec<Chain, Global>,
+    pub nested_queue: Vec<Chain<'n>, Alloc<'n>>,
     pub read: usize,
 }
 
@@ -312,8 +312,9 @@ fn probe_container_member<'n, C: MemberCatalog<'n>>(
     found
 }
 
-/// A body the search lowers: a free fn's (its library key), a member fn's (its checker key).
-type Chain = Vec<LowerTarget, Global>;
+/// A body the search lowers: a free fn's (its library key), a member fn's (its checker key),
+/// in the program's allocator.
+type Chain<'n> = Vec<LowerTarget, Alloc<'n>>;
 
 /// A fn whose body holds items, read by text in the search: its library key, for a member its
 /// container's library key and its own checker key, its text and its name.
@@ -656,7 +657,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         }
         let reading = Reading { edition, atoms, alloc };
         let mut by_key: Map<ItemKey, LocalEntry<'n>, Alloc<'n>> = Map::new_in(alloc);
-        let mut after_call: Vec<LocalEntry<'n>, Global> = Vec::new_in(Global);
+        let mut after_call: Vec<LocalEntry<'n>, Alloc<'n>> = Vec::new_in(alloc);
         let mut read = 0usize;
         for &Searched { lib, member, text, name } in tops.iter() {
             read += 1;
@@ -675,7 +676,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             // it has no key of its own (`Unkeyed`: a block module's container, or one after a
             // statement macro call, whose locals are reached by their own route below); a
             // walk that could not read the line is the walk's refusal, never "not indexed".
-            let chain_of = |within: u32| -> Result<Option<Chain>, LazyRefusal> {
+            let chain_of = |within: u32| -> Result<Option<Chain<'n>>, LazyRefusal> {
                 let keys = match walked.chain_to(within, alloc) {
                     Ok(Ok(keys)) => keys,
                     Ok(Err(_unkeyed)) => return Ok(None),
@@ -683,7 +684,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                         return Err(LazyRefusal::Head { item: self.refused_shown(checker_of(lib)), why: format!("the chain to an item declared in its body did not read: {r}").into_boxed_str() });
                     }
                 };
-                let mut c: Chain = Vec::new_in(Global);
+                let mut c: Chain<'n> = Vec::new_in(alloc);
                 c.push(first);
                 c.extend(keys.iter().skip(1).map(|&k| LowerTarget::Free(k)));
                 Ok(Some(c))
@@ -717,7 +718,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 }
             }
         }
-        self.local_rows.insert(krate, LocalIndex { by_key, after_call, after_call_next: 0, nested_queue: Vec::new_in(Global), read });
+        self.local_rows.insert(krate, LocalIndex { by_key, after_call, after_call_next: 0, nested_queue: Vec::new_in(alloc), read });
         Ok(())
     }
 
@@ -731,7 +732,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             && checker_of(lib) == key
         {
             let chain = crate::front2::nested_exports::enclosing_bodies(names, alloc, lib).map_err(|r| LazyRefusal::Row { function: self.refused_shown(key), refusal: Box::new(r) })?;
-            let mut targets: Chain = Vec::new_in(Global);
+            let mut targets: Chain<'n> = Vec::new_in(alloc);
             targets.extend(chain.iter().map(|&k| LowerTarget::Free(k)));
             return self.lower_chain(key, &targets).and_then(|()| self.filed_local(key, krate, "the start rule's chain of the bodies around the process's exported start"));
         }
@@ -750,7 +751,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let mut lowered = 0usize;
         let read = self.local_rows.get(&krate).map_or(0, |ix| ix.read);
         loop {
-            let next_work: Option<(Option<(ItemKey, MemberRow<'n>)>, Chain)> = {
+            let next_work: Option<(Option<(ItemKey, MemberRow<'n>)>, Chain<'n>)> = {
                 let Some(ix) = self.local_rows.get_mut(&krate) else { break };
                 if let Some(chain) = ix.nested_queue.pop() {
                     Some((None, chain))

@@ -412,12 +412,13 @@ impl Front2Program<'_> {
 }
 
 /// One trait as a trait object sees it (blaze-build's `vtable::ObjectTrait`, owned).
+/// Its rows live in the program's type table's allocator (`store.tys.alloc()`), as `super_tys`.
 struct ObjectTable {
-    supers: Vec<blaze_build::vtable::ObjectSuper, Global>,
+    supers: Vec<blaze_build::vtable::ObjectSuper, Alloc<'static>>,
     /// The portable type table holding `supers`' argument trees (`None` when no supertrait
     /// carries generic arguments).
     super_tys: Option<PortableTys<'static>>,
-    methods: Vec<blaze_build::vtable::ObjectMethod, Global>,
+    methods: Vec<blaze_build::vtable::ObjectMethod, Alloc<'static>>,
     shape: ContentId,
 }
 
@@ -593,14 +594,16 @@ pub(super) fn ensure_want<'n, S: super::source::NamesSource<'n>>(
 }
 
 /// `tables` (the whole program passes an empty map once; the lazy program its own map, per
-/// body, so a trait is made once per command).
-fn object_tables<'n, S: super::source::NamesSource<'n>>(
+/// body, so a trait is made once per command). `asked` and `tables` are in their owner's
+/// allocator (`A`, `M`); the tables' rows in `store.tys.alloc()`, the walk's scratch in
+/// `store.work_alloc()`.
+fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocator, M: core::alloc::Allocator + Clone>(
     r: &mut Records<'_, 'n, S>,
-    mut asked: Vec<ItemKey, Global>,
-    tables: &mut HashMap<ItemKey, ObjectTable, Global>,
+    mut asked: Vec<ItemKey, A>,
+    tables: &mut HashMap<ItemKey, ObjectTable, M>,
     mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
 ) -> Result<(), Front2Refusal> {
-    let mut refused: HashMap<ItemKey, (), Global> = HashMap::new_in(Global);
+    let mut refused: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(r.store.work_alloc());
     let mut steps = 0;
     while let Some(&k) = asked.last() {
         steps += 1;
@@ -627,9 +630,9 @@ fn object_tables<'n, S: super::source::NamesSource<'n>>(
             let supers_written = r.store.maps.supers.get(&lib).ok_or_else(|| String::from("made, but no supertraits filed under its key"))?;
             let view = r.store.tys.view();
             let err_super = |sk: ItemKey, detail: core::fmt::Arguments<'_>| format!("its supertrait {}: {detail}", fn_shown(r, sk));
-            let mut supers = Vec::with_capacity_in(supers_written.len(), Global);
+            let mut supers = Vec::with_capacity_in(supers_written.len(), r.store.tys.alloc());
             let mut super_tys: Option<PortableTys<'static>> = None;
-            let mut copied: Vec<PTy, Global> = Vec::new_in(Global);
+            let mut copied: Vec<PTy, Alloc<'static>> = Vec::new_in(r.store.work_alloc());
             let mut waiting = false;
             for &(s, args) in supers_written.iter() {
                 let sk = checker_of(s);
@@ -668,7 +671,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>>(
             }
             let allow_by_value_self = r.index.lang("fn_once").is_some_and(|l| checker_of(l) == k)
                 || r.index.lang("async_fn_once").is_some_and(|l| checker_of(l) == k);
-            let mut methods = Vec::with_capacity_in(head.members.len(), Global);
+            let mut methods = Vec::with_capacity_in(head.members.len(), r.store.tys.alloc());
             for m in head.members.iter() {
                 let dispatch = match &m.shape {
                     tc::dyn_compat::MemberShape::Fn(f) => method_dispatch(m, f, allow_by_value_self),

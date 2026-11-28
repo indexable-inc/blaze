@@ -751,7 +751,7 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// The object table of each `dyn` principal a checked body's types name, and of every
     /// supertrait under it, made once per trait: the seam's `object_trait` (fill.rs
     /// `body_objects`).
-    objects: HashMap<ItemKey, ObjectTable, Global>,
+    objects: HashMap<ItemKey, ObjectTable, Alloc<'n>>,
     /// Each async block's state recipe, made with its owner body's check (front2
     /// coroutine_recipes.rs `recipes_of`, as `Front2Program` makes them), sorted by (owner,
     /// ordinal): the seam's `coroutine_recipe`. Kept past `done` (a later instance's state of the
@@ -931,7 +931,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             live: AVec::new_in(alloc),
             const_values: AVec::new_in(alloc),
             statics: crate::front2::statics::Statics { values: Vec::new_in(Global), kinds: Vec::new_in(Global), foreign: Vec::new_in(Global) },
-            objects: HashMap::new_in(Global),
+            objects: HashMap::new_in(alloc),
             recipes: Vec::new_in(Global),
             start: None,
             langs,

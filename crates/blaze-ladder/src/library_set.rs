@@ -77,7 +77,6 @@ pub fn toolchain_for(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>, pa
 #[cfg(test)]
 mod tests {
     use blaze_build::OverflowChecks;
-    use blaze_own::Alloc;
 
     use super::{Library, library_of};
     use crate::refusal::SourceFile;
@@ -90,7 +89,7 @@ mod tests {
     fn of(text: &str, shelf: Option<&str>) -> Library {
         let files = [SourceFile { path: "src/main.rs", text }];
         // The roots here write no `cfg(panic)`: the strategy is named, Rust's default.
-        library_of(&files, "src/main.rs", new(shelf), blaze_build::Panic::Unwind, Alloc::global()).expect("decided")
+        library_of(&files, "src/main.rs", new(shelf), blaze_build::Panic::Unwind, blaze_own::testing::heap().alloc()).expect("decided")
     }
 
     /// A `#![no_core]` root that names no toolchain crate is given none, even with a shelf
