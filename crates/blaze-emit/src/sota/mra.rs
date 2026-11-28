@@ -45,9 +45,6 @@ use super::mfunc::{
 // Constants & Zero-`as` Numeric Helpers
 // -----------------------------------------------------------------------------
 
-/// Maximum fixed-point dataflow iterations (bounded progress, Rule 18).
-const MAX_DATAFLOW_ITERS: usize = 32;
-
 /// Maximum deduplicated coalescing neighbors retained per `VReg` (Rule 18 bounded O(1) lookup).
 const MAX_COPY_EDGES_PER_VREG: usize = 16;
 
@@ -284,8 +281,12 @@ pub struct MRaOut {
 /// Typed register-allocation failure returned by [`allocate_mfunc`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MRaError {
-    /// Input or rewritten `MFunc` failed structural verification.
-    VerifyFailed(MVerifyError),
+    /// The `MFunc` handed in failed structural verification: a bug of whatever made it (the
+    /// selector, or a pre-RA pass), found before allocation started. Its `MInst`s are the input's.
+    InputMalformed(MVerifyError),
+    /// The `MFunc` this allocator rewrote failed structural verification: a bug of the
+    /// allocator. Its `MInst`s are the rewritten function's, not the input's.
+    OutputMalformed(MVerifyError),
     /// Input `MFunc` is not in SSA form (`func.is_ssa == false`).
     NotInSsa,
     /// Function exceeds `u32` indexing limits.
@@ -296,8 +297,10 @@ pub enum MRaError {
     UnsupportedVRegClass { vreg: VReg, class: VRegClass },
     /// A `ParallelCopy` contains duplicate destinations, mismatched banks, or illegal registers.
     InvalidParallelCopy { inst: MInst },
-    /// Bounded dataflow analysis did not converge within [`MAX_DATAFLOW_ITERS`].
-    LivenessDidNotConverge,
+    /// The fixed point `phase` took `steps` steps, past `bound`: the height of its lattice (64
+    /// physical-register bits per block or per edge), which a monotone dataflow cannot pass. A
+    /// bug of the dataflow, never a size limit.
+    LivenessDidNotConverge { phase: LivenessPhase, steps: u64, bound: u64 },
     /// Single instruction requires more spilled FP/NEON operands than reserved scratch registers.
     SpillScratchExhausted { inst: MInst },
     /// A virtual register is used in SSA form without any defining instruction or parallel copy.
@@ -313,6 +316,32 @@ impl fmt::Display for MRaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
     }
+}
+
+/// Which fixed point of [`allocate_mfunc`] a [`MRaError::LivenessDidNotConverge`] names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LivenessPhase {
+    /// The forward reach of physical-register definitions (round-robin over `block_order`;
+    /// `steps` counts rounds).
+    PhysDefReach,
+    /// The backward liveness of physical registers (worklist; `steps` counts blocks popped).
+    PhysLive,
+}
+
+/// The most rounds a round-robin forward bit-vector dataflow over `n_blocks` blocks can take:
+/// every round but the last grows at least one of the 128 bits (`in` and `out`, 64 each) of
+/// some block, and neither shrinks.
+fn round_robin_bound(n_blocks: usize) -> u64 {
+    u64::try_from(n_blocks).unwrap_or(u64::MAX).saturating_mul(128).saturating_add(1)
+}
+
+/// The most pops a backward bit-vector worklist over `n_blocks` blocks and `n_edges` edges can
+/// take: each block once from the seed, then once per predecessor each time a block's 64-bit
+/// `in` grows, which it does at most 64 times.
+fn worklist_bound(n_blocks: usize, n_edges: usize) -> u64 {
+    let blocks = u64::try_from(n_blocks).unwrap_or(u64::MAX);
+    let edges = u64::try_from(n_edges).unwrap_or(u64::MAX);
+    blocks.saturating_add(edges.saturating_mul(64)).saturating_add(1)
 }
 
 // -----------------------------------------------------------------------------
@@ -2977,7 +3006,7 @@ pub fn allocate_mfunc<'a>(
     if (opts.spill_base_off & 15) != 0 || opts.spill_base_off > MAX_SPILL_BYTE_OFF {
         return Err(MRaError::InvalidSpillOffset { off: opts.spill_base_off });
     }
-    mverify(func).map_err(MRaError::VerifyFailed)?;
+    mverify(func).map_err(MRaError::InputMalformed)?;
 
     let n_blocks = func.block_insts.len();
     let n_vregs = func.vreg_class.len();
@@ -3123,8 +3152,14 @@ pub fn allocate_mfunc<'a>(
     }
 
     // Bounded forward dataflow for `phys_def_reach` (tells `Bl`/`Blr`/`Ret` which arg/ret regs are written).
+    // Bounded by the lattice's height (rule 18), not a guess: the fixed 32 rounds this replaced
+    // refused functions whose `block_order` lays a chain of edges backwards (one round per
+    // hop), which converge, only later.
+    let reach_bound = round_robin_bound(func.block_order.len());
+    let mut reach_rounds: u64 = 0;
     let mut reach_converged = false;
-    for _ in 0..MAX_DATAFLOW_ITERS {
+    while reach_rounds < reach_bound {
+        reach_rounds += 1;
         let mut changed = false;
         for &blk in func.block_order.iter() {
             let b = to_idx(blk.0);
@@ -3148,7 +3183,11 @@ pub fn allocate_mfunc<'a>(
         }
     }
     if !reach_converged {
-        return Err(MRaError::LivenessDidNotConverge);
+        return Err(MRaError::LivenessDidNotConverge {
+            phase: LivenessPhase::PhysDefReach,
+            steps: reach_rounds,
+            bound: reach_bound,
+        });
     }
 
     // Precompute per-linear-instruction implicit physical uses (at `Bl`/`Blr` and `Ret`).
@@ -3303,15 +3342,15 @@ pub fn allocate_mfunc<'a>(
             worklist.push(blk);
         }
     }
-    let max_worklist_steps = func
-        .block_order
-        .len()
-        .saturating_mul(MAX_DATAFLOW_ITERS)
-        .saturating_add(1);
-    let mut steps = 0usize;
+    let max_worklist_steps = worklist_bound(func.block_order.len(), func.block_preds_data.len());
+    let mut steps: u64 = 0;
     while let Some(blk) = worklist.pop() {
         if steps >= max_worklist_steps {
-            return Err(MRaError::LivenessDidNotConverge);
+            return Err(MRaError::LivenessDidNotConverge {
+                phase: LivenessPhase::PhysLive,
+                steps,
+                bound: max_worklist_steps,
+            });
         }
         steps += 1;
         let b = to_idx(blk.0);
@@ -4715,7 +4754,7 @@ pub fn allocate_mfunc<'a>(
     };
     let spill_bytes = spills.total_bytes_aligned16()?;
 
-    mverify(func).map_err(MRaError::VerifyFailed)?;
+    mverify(func).map_err(MRaError::OutputMalformed)?;
 
     Ok(MRaOut {
         clobbers,
@@ -7069,7 +7108,7 @@ mod tests {
     #[test]
     fn mra_sparse_vreg_liveness_matches_dense_oracle_across_cfgs() {
         use super::{
-            HOT_BLOCK_WEIGHT_MIN, MAX_DATAFLOW_ITERS, NONE_U32, RangeNode, block_raw_weight,
+            HOT_BLOCK_WEIGHT_MIN, NONE_U32, RangeNode, block_raw_weight,
             compute_sparse_vreg_liveness_with, range_list_add, range_list_shorten_def, slice_at,
             slice_set, subslice, to_idx, u32_of, visit_op_defs, visit_op_uses,
         };
@@ -7215,7 +7254,10 @@ mod tests {
                 for &(g, b_u32) in global_defs.iter() {
                     dense_bitset_set(&mut v_def, to_idx(b_u32) * words_per_block, g);
                 }
-                for _ in 0..MAX_DATAFLOW_ITERS {
+                // The oracle runs to its fixed point: a round that changes nothing ends it, and
+                // every other round grows a bit of `total_words` words of `in` and `out`.
+                let mut oracle_converged = false;
+                for _ in 0..=(2 * 64 * total_words) {
                     let mut changed = false;
                     for &blk in func.block_order.iter().rev() {
                         let b = to_idx(blk.0);
@@ -7235,9 +7277,11 @@ mod tests {
                         }
                     }
                     if !changed {
+                        oracle_converged = true;
                         break;
                     }
                 }
+                assert!(oracle_converged, "the dense oracle reached its fixed point");
             }
 
             // 2. Run production sparse per-global-VReg backward CFG BFS and record every bit.
@@ -8557,5 +8601,218 @@ mod tests {
             "second load in FP spill swap must use V31, not clobber live V30: ops={:?}",
             out_fp.ops
         );
+    }
+
+    /// A [`chain_fn`] function and its calls' clobber rows.
+    struct Chain {
+        func: MFunc<'static>,
+        calls: Vec<(u32, CallClobbers), Alloc<'static>>,
+    }
+
+    /// `f(base: x0, callee: x1) -> u64` over `n_blocks >= 2` blocks in a chain (block `i` jumps
+    /// to `i + 1`), laid out `[0, n - 1, .., 1]` when `backwards`, else in order. The entry makes
+    /// `keep` values `base + 1 ..= base + keep` and writes `x2` (a physical definition the
+    /// forward reach carries down the chain); every later block steps a counter (from `base`)
+    /// by one; every `call_every`th middle block (`0`: none) calls `callee` by `blr` with the C
+    /// ABI's clobbers; the last block returns the counter plus the kept values
+    /// ([`chain_expected`]). The kept values are live across every block and every call.
+    fn chain_fn(n_blocks: usize, backwards: bool, keep: usize, call_every: usize, alloc: Alloc<'static>) -> Chain {
+        assert!(n_blocks >= 2, "a chain has an entry and an exit");
+        let mut func = new_ssa(Os::MacOs);
+        let mut calls: Vec<(u32, CallClobbers), Alloc<'static>> = Vec::new_in(alloc);
+        let mut blocks: Vec<crate::sota::mfunc::MBlock, Alloc<'static>> = Vec::with_capacity_in(n_blocks, alloc);
+        for _ in 0..n_blocks {
+            blocks.push(func.new_block(false));
+        }
+        let v_base = func.alloc_vreg(VRegClass::Gpr64);
+        let v_fn = func.alloc_vreg(VRegClass::Gpr64);
+        let mut kept: Vec<VReg, Alloc<'static>> = Vec::with_capacity_in(keep, alloc);
+        for _ in 0..keep {
+            kept.push(func.alloc_vreg(VRegClass::Gpr64));
+        }
+        let mut counters: Vec<VReg, Alloc<'static>> = Vec::with_capacity_in(n_blocks, alloc);
+        counters.push(v_base);
+        for _ in 1..n_blocks {
+            counters.push(func.alloc_vreg(VRegClass::Gpr64));
+        }
+        let mut order: Vec<usize, Alloc<'static>> = Vec::with_capacity_in(n_blocks, alloc);
+        order.push(0);
+        if backwards {
+            order.extend((1..n_blocks).rev());
+        } else {
+            order.extend(1..n_blocks);
+        }
+
+        for &i in order.iter() {
+            let blk = blocks[i];
+            func.begin_block(blk);
+            if i == 0 {
+                func.push_inst(MOp::Mov { dst: MReg::V(v_base), src: MReg::p(PReg::X0), wide: true }, MInstFlags::NONE);
+                func.push_inst(MOp::Mov { dst: MReg::V(v_fn), src: MReg::gpr(1), wide: true }, MInstFlags::NONE);
+                func.push_inst(MOp::MovImm { dst: MReg::gpr(2), imm: 0, wide: true }, MInstFlags::NONE);
+                for (k, &v) in kept.iter().enumerate() {
+                    let imm12 = u16::try_from(k + 1).expect("a kept value's step fits imm12");
+                    func.push_inst(
+                        MOp::AddImm { dst: MReg::V(v), rn: MReg::V(v_base), imm12, shift12: false, wide: true, sets_flags: false },
+                        MInstFlags::NONE,
+                    );
+                }
+            } else {
+                func.push_inst(
+                    MOp::AddImm {
+                        dst: MReg::V(counters[i]),
+                        rn: MReg::V(counters[i - 1]),
+                        imm12: 1,
+                        shift12: false,
+                        wide: true,
+                        sets_flags: false,
+                    },
+                    MInstFlags::NONE,
+                );
+                if call_every != 0 && i + 1 < n_blocks && i % call_every == 0 {
+                    let blr = func.push_inst(MOp::Blr { target: MReg::V(v_fn) }, MInstFlags::CALL);
+                    calls.push((blr.0, CallClobbers::C_ABI_ARM64));
+                }
+            }
+            if i + 1 < n_blocks {
+                func.push_inst(MOp::B { target: blocks[i + 1] }, MInstFlags::TERMINATOR);
+            } else {
+                let mut acc = counters[i];
+                for &v in kept.iter() {
+                    let next = func.alloc_vreg(VRegClass::Gpr64);
+                    func.push_inst(
+                        MOp::AddReg { dst: MReg::V(next), rn: MReg::V(acc), rm: MReg::V(v), shift: None, wide: true, sets_flags: false },
+                        MInstFlags::NONE,
+                    );
+                    acc = next;
+                }
+                func.push_inst(MOp::Mov { dst: MReg::p(PReg::X0), src: MReg::V(acc), wide: true }, MInstFlags::NONE);
+                func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            }
+            func.end_block(blk);
+        }
+        func.rebuild_cfg(alloc);
+        Chain { func, calls }
+    }
+
+    /// What a [`chain_fn`] function returns for `base`: the counter (`base + n_blocks - 1`) plus
+    /// `base + 1 ..= base + keep`, wrapping.
+    fn chain_expected(n_blocks: usize, keep: usize, base: u64) -> u64 {
+        let n = u64::try_from(n_blocks).expect("block count fits u64");
+        let k = u64::try_from(keep).expect("keep fits u64");
+        base.wrapping_add(n - 1).wrapping_add(k.wrapping_mul(base)).wrapping_add(k * (k + 1) / 2)
+    }
+
+    /// A callee that writes junk into every caller-saved GPR it may (`x0..=x17`; `x18` is the
+    /// platform's on macOS) and returns: a value the caller kept in one of them is lost.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn junk_callee(alloc: Alloc<'static>) -> blaze_inproc::exec::Executable {
+        let mut f = MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: false, ret_live_gprs: DEFAULT_RET_LIVE_GPRS, alloc });
+        let b0 = f.new_block(false);
+        f.begin_block(b0);
+        for r in 0u8..=17 {
+            f.push_inst(MOp::MovImm { dst: MReg::gpr(r), imm: 0xdead_0000 + u64::from(r), wide: true }, MInstFlags::NONE);
+        }
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(b0);
+        f.rebuild_cfg(alloc);
+        let leaf = MRaOut {
+            clobbers: CallClobbers::C_ABI_ARM64,
+            used_callee_saved_gprs: 0,
+            used_callee_saved_fps: 0,
+            spill_bytes: 0,
+            stats: super::MRaStats::default(),
+        };
+        compile_executable(&f, &leaf, alloc)
+    }
+
+    /// Runs an allocated [`chain_fn`] function on hardware against [`chain_expected`], with
+    /// `callee` as its callee; the frame also saves `x30`, which its `blr`s overwrite.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    fn run_chain(chain: &Chain, out: &MRaOut, n_blocks: usize, keep: usize, callee: &blaze_inproc::exec::Executable, alloc: Alloc<'static>) {
+        let framed = MRaOut { used_callee_saved_gprs: out.used_callee_saved_gprs | (1u32 << 30), ..*out };
+        let exec = compile_executable(&chain.func, &framed, alloc);
+        // SAFETY: an AAPCS64 function of `(base: u64, callee: u64) -> u64` whose frame saves every
+        // callee-saved register it writes and `x30`; `callee` is a live AAPCS64 function.
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
+        for base in [0u64, 1, 1000, u64::MAX - 7] {
+            assert_eq!(f(base, callee.code_address()), chain_expected(n_blocks, keep, base), "n_blocks {n_blocks}, keep {keep}, base {base}");
+        }
+    }
+
+    /// K values live across a call, for K from 1 to well past the callee-saved registers (10,
+    /// `x19..=x28`) and every allocatable GPR: each allocates, in both modes, spilling what does
+    /// not fit, and computes its sum on hardware with a callee that destroys every caller-saved
+    /// register. More values across the call than callee-saved registers must spill (the control
+    /// that the call really constrains them).
+    #[test]
+    fn mra_allocates_k_values_live_across_a_call_for_k_past_the_register_count() {
+        let alloc = test_alloc();
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        let callee = junk_callee(alloc);
+        for keep in 1..=40usize {
+            for fast_mode in [false, true] {
+                // Blocks: entry, one middle block with the call, exit.
+                let mut chain = chain_fn(3, false, keep, 1, alloc);
+                assert_eq!(chain.calls.len(), 1, "one call");
+                let calls = chain.calls.clone();
+                let out = allocate_mfunc(&mut chain.func, MRaOpts { call_clobbers: &calls, fast_mode, ..MRaOpts::default() }, alloc)
+                    .unwrap_or_else(|e| panic!("{keep} values across a call (fast_mode {fast_mode}): {e}"));
+                assert_eq!(mverify(&chain.func), Ok(()));
+                // `keep` values and the counter cross the call; 10 callee-saved GPRs hold them.
+                if keep + 1 > 10 {
+                    assert!(out.stats.spill_slots_used > 0, "{keep} values across a call spill (fast_mode {fast_mode})");
+                }
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                run_chain(&chain, &out, 3, keep, &callee, alloc);
+            }
+        }
+    }
+
+    /// A chain laid out backwards needs about one round of the forward reach per block: 200
+    /// blocks took past the old fixed 32 rounds (`LivenessDidNotConverge`, a refusal of a
+    /// function that converges) and allocate under the lattice-height bound. Restoring a fixed
+    /// round count below the chain's length makes the backwards case fail; the same chain laid
+    /// out forwards, which needs few rounds, is the control that the layout is the cause.
+    #[test]
+    fn mra_reach_converges_on_a_chain_laid_out_backwards() {
+        let alloc = test_alloc();
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        let callee = junk_callee(alloc);
+        for backwards in [true, false] {
+            for fast_mode in [false, true] {
+                let mut chain = chain_fn(200, backwards, 4, 0, alloc);
+                let out = allocate_mfunc(&mut chain.func, MRaOpts { fast_mode, ..MRaOpts::default() }, alloc)
+                    .unwrap_or_else(|e| panic!("a 200-block chain (backwards {backwards}, fast_mode {fast_mode}): {e}"));
+                assert_eq!(mverify(&chain.func), Ok(()));
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                run_chain(&chain, &out, 200, 4, &callee, alloc);
+                let _ = out;
+            }
+        }
+        // The bounds are the lattice's height, past any chain of this size.
+        assert!(super::round_robin_bound(200) > 200);
+        assert_eq!(super::worklist_bound(3, 2), 3 + 2 * 64 + 1);
+    }
+
+    /// The size class of a large real function (`blaze_typeck`'s `lower_node`: 341 LIR blocks,
+    /// 2680 instructions, many calls): 3000 blocks laid out backwards, 16 values live across all
+    /// of them and across a call every 50 blocks, allocated in both modes and run on hardware.
+    #[test]
+    fn mra_allocates_thousands_of_blocks_with_values_live_across_calls() {
+        let alloc = test_alloc();
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        let callee = junk_callee(alloc);
+        for fast_mode in [false, true] {
+            let mut chain = chain_fn(3000, true, 16, 50, alloc);
+            assert!(chain.calls.len() >= 50, "calls along the chain");
+            let calls = chain.calls.clone();
+            let out = allocate_mfunc(&mut chain.func, MRaOpts { call_clobbers: &calls, fast_mode, ..MRaOpts::default() }, alloc)
+                .unwrap_or_else(|e| panic!("3000 blocks, 16 values across calls (fast_mode {fast_mode}): {e}"));
+            assert_eq!(mverify(&chain.func), Ok(()));
+            assert!(out.stats.spill_slots_used > 0, "17 values across a call spill");
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            run_chain(&chain, &out, 3000, 16, &callee, alloc);
+        }
     }
 }

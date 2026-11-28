@@ -47,7 +47,7 @@ use super::mfunc::{
     mverify,
 };
 use super::mopt::{MOptStats, optimize_mfunc};
-use super::mra::{MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc};
+use super::mra::{LivenessPhase, MRaError, MRaOpts, MRaOut, MRaStats, allocate_mfunc};
 use super::msched::{MSchedStats, TargetModel, schedule_mfunc};
 
 const TIER: TierName = TierName::Sota;
@@ -244,23 +244,16 @@ pub fn emit_mfunc_ssa_a64<'a>(
         }
         (MOptStats::default(), MSchedStats::default())
     } else {
-        mverify(&sel.mfunc).map_err(map_verify_err)?;
+        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::Selected, e, Some(&sel.origin)))?;
         let target_model = TargetModel::from_machine(opts.machine);
         let mopt_pre = optimize_mfunc(&mut sel.mfunc, alloc);
         if !sel.unwind_entries.is_empty() {
             add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
         }
-        mverify(&sel.mfunc).map_err(|_| TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel internal post-mopt_pre mverify failure",
-        })?;
+        // `mopt` renumbers instructions: from here an `MInst` names no LIR instruction.
+        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::AfterMoptPre, e, None))?;
         let msched_pre = schedule_mfunc(&mut sel.mfunc, target_model, alloc);
-        mverify(&sel.mfunc).map_err(|_| TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel internal post-msched_pre mverify failure",
-        })?;
+        mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::AfterMschedPre, e, None))?;
         (mopt_pre, msched_pre)
     };
 
@@ -278,7 +271,12 @@ pub fn emit_mfunc_ssa_a64<'a>(
         spill_base_off: sel.spill_base_off,
         fast_mode: opts.fast_mode,
     };
-    let mra_out = allocate_mfunc(&mut sel.mfunc, mra_opts, alloc).map_err(map_mra_err)?;
+    // In fast mode no pass ran between selection and `mra`: the input's `MInst`s are the
+    // selection's, so a refusal naming one names the LIR instruction it was selected for, and
+    // `mra`'s input check is the first check of the selection's output.
+    let mra_origin = if opts.fast_mode { Some(&sel.origin) } else { None };
+    let mra_out = allocate_mfunc(&mut sel.mfunc, mra_opts, alloc)
+        .map_err(|e| map_mra_err(e, opts.fast_mode, mra_origin))?;
 
     // 8. Exact AAPCS64 / preserve_all_cold prologue & epilogue lowering + incoming stack-arg patching.
     let frame_info = insert_prologue_epilogue(
@@ -306,7 +304,7 @@ pub fn emit_mfunc_ssa_a64<'a>(
     };
 
     // 10. Post-RA structural verification & 1-pass binary encoding with >32KB branch relaxation.
-    mverify(&sel.mfunc).map_err(map_verify_err)?;
+    mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::PostRa, e, None))?;
     let encoded = mencode(&sel.mfunc, alloc).map_err(map_encode_err)?;
 
     // 11. Assemble final `Emitted<'a>` code record directly from `EncodedMFunc` + side tables.
@@ -331,56 +329,193 @@ pub fn emit_mfunc_ssa_a64<'a>(
     Ok((emitted, frame_info.final_clobbers, stats))
 }
 
-fn map_verify_err(_err: MVerifyError) -> TierError {
-    TierError::Refused {
-        tier: TIER,
-        inst: None,
-        what: "misel internal mverify failure",
+/// Which LIR instruction each run of selected machine instructions came from: rows of `(first
+/// MInst, LIR instruction or NONE_U32)` in instruction order, one per lowered LIR instruction,
+/// and a `NONE_U32` row where code no single LIR instruction owns begins (a block's entry copies,
+/// the tail's edge-split and trap blocks). True of the selection's numbering only: a pass that
+/// renumbers instructions (`mopt`, `msched`, `mra`'s rewrite) ends it.
+struct LirOrigin<'a> {
+    rows: Vec<(u32, u32), Alloc<'a>>,
+}
+
+impl LirOrigin<'_> {
+    /// Code from machine instruction `at` on was selected for LIR instruction `lir` (or for none:
+    /// `NONE_U32`).
+    fn mark(&mut self, at: usize, lir: u32) {
+        self.rows.push((u32_of(at).unwrap_or(u32::MAX), lir));
+    }
+
+    /// The LIR instruction machine instruction `m` was selected for, where one was.
+    fn lir_inst_of(&self, m: MInst) -> Option<u32> {
+        let after = self.rows.partition_point(|&(start, _)| start <= m.0);
+        let &(_, lir) = self.rows.get(after.checked_sub(1)?)?;
+        (lir != NONE_U32).then_some(lir)
     }
 }
 
-fn map_mra_err(err: MRaError) -> TierError {
-    match err {
-        MRaError::FunctionTooLarge | MRaError::InvalidSpillOffset { .. } => TierError::TooLarge {
-            tier: TIER,
-            what: "register allocation frame or function size",
-        },
-        MRaError::UndefinedVReg { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: UndefinedVReg",
-        },
-        MRaError::UninitializedSpillSlot { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: UninitializedSpillSlot",
-        },
-        MRaError::SpillScratchExhausted { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: SpillScratchExhausted",
-        },
-        MRaError::LivenessDidNotConverge => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: LivenessDidNotConverge",
-        },
-        MRaError::MissingCallClobbers { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: call instruction has no CallClobbers row",
-        },
-        MRaError::InvalidParallelCopy { .. } => TierError::Refused {
-            tier: TIER,
-            inst: None,
-            what: "misel mra: InvalidParallelCopy",
-        },
-        MRaError::VerifyFailed(_) | MRaError::NotInSsa | MRaError::UnsupportedVRegClass { .. } => {
-            TierError::Refused {
-                tier: TIER,
-                inst: None,
-                what: "misel register allocation refused function",
+/// Where in `misel`'s pipeline an `mverify` refusal was met, which says whose bug it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum VerifyStage {
+    /// The selection's output, checked before `mopt` (full mode).
+    Selected,
+    /// `mra`'s check of what it is handed, in fast mode: no pass ran after the selection, so this
+    /// is the first check of the selection's output and its bug is the selection's.
+    MraInputFast,
+    /// `mra`'s check of what it is handed, in full mode (after `msched_pre`, which was checked).
+    MraInputFull,
+    AfterMoptPre,
+    AfterMschedPre,
+    /// What `mra` rewrote: its bug.
+    MraOutput,
+    /// After the prologue, the epilogue and the post-RA passes.
+    PostRa,
+}
+
+/// `$stage: <the MVerifyError variant>`, a `&'static str` for each variant (`TierError::Refused`
+/// holds no more): exhaustive, so a new variant is named here or does not build.
+macro_rules! mverify_variant_what {
+    ($stage:literal, $err:expr) => {
+        match $err {
+            MVerifyError::ColumnLengthMismatch => concat!($stage, ": ColumnLengthMismatch"),
+            MVerifyError::EmptyFunction => concat!($stage, ": EmptyFunction"),
+            MVerifyError::BlockOutOfBounds { .. } => concat!($stage, ": BlockOutOfBounds"),
+            MVerifyError::DuplicateBlockInOrder { .. } => concat!($stage, ": DuplicateBlockInOrder"),
+            MVerifyError::InvalidBlockRange { .. } => concat!($stage, ": InvalidBlockRange"),
+            MVerifyError::InvalidCfgCsr { .. } => concat!($stage, ": InvalidCfgCsr"),
+            MVerifyError::InvalidBranchTarget { .. } => concat!($stage, ": InvalidBranchTarget"),
+            MVerifyError::InvalidTerminatorPlacement { .. } => {
+                concat!($stage, ": InvalidTerminatorPlacement (an instruction after a terminator)")
             }
+            MVerifyError::MissingExitTerminator { .. } => {
+                concat!($stage, ": MissingExitTerminator (the last block falls off the function)")
+            }
+            MVerifyError::InvalidNoteChain { .. } => concat!($stage, ": InvalidNoteChain"),
+            MVerifyError::UnloweredVReg { .. } => concat!($stage, ": UnloweredVReg"),
+            MVerifyError::UnloweredParallelCopy { .. } => concat!($stage, ": UnloweredParallelCopy"),
+            MVerifyError::InvalidParallelCopyRange { .. } => concat!($stage, ": InvalidParallelCopyRange"),
+            MVerifyError::VRegOutOfBounds { .. } => concat!($stage, ": VRegOutOfBounds"),
+            MVerifyError::VRegClassMismatch { .. } => {
+                concat!($stage, ": VRegClassMismatch (a vreg of the wrong register class for its operand)")
+            }
+            MVerifyError::InvalidPReg { .. } => concat!($stage, ": InvalidPReg"),
+            MVerifyError::ReservedPlatformReg { .. } => concat!($stage, ": ReservedPlatformReg (x18)"),
+            MVerifyError::IllegalPRegForOperand { .. } => concat!($stage, ": IllegalPRegForOperand"),
+            MVerifyError::InvalidEncodingOperand { .. } => {
+                concat!($stage, ": InvalidEncodingOperand (an immediate, shift or address mode AArch64 does not encode)")
+            }
+            MVerifyError::VFlagDefOnNonFlagWriter { .. } => concat!($stage, ": VFlagDefOnNonFlagWriter"),
+            MVerifyError::VFlagUseOnNonFlagReader { .. } => concat!($stage, ": VFlagUseOnNonFlagReader"),
+            MVerifyError::OverlappingLiveVFlags { .. } => {
+                concat!($stage, ": OverlappingLiveVFlags (flags read after another flag write in the block)")
+            }
+            MVerifyError::UndefinedVFlagUse { .. } => {
+                concat!($stage, ": UndefinedVFlagUse (flags read with no write earlier in the block)")
+            }
+        }
+    };
+}
+
+fn mverify_what(stage: VerifyStage, err: MVerifyError) -> &'static str {
+    match stage {
+        VerifyStage::Selected => mverify_variant_what!("misel's selection made machine code that does not verify", err),
+        VerifyStage::MraInputFast => mverify_variant_what!(
+            "misel's selection made machine code that does not verify (met by mra's input check: fast mode checks nothing before it)",
+            err
+        ),
+        VerifyStage::MraInputFull => mverify_variant_what!("misel mra was handed machine code that does not verify", err),
+        VerifyStage::AfterMoptPre => mverify_variant_what!("misel's pre-RA mopt made machine code that does not verify", err),
+        VerifyStage::AfterMschedPre => mverify_variant_what!("misel's pre-RA msched made machine code that does not verify", err),
+        VerifyStage::MraOutput => mverify_variant_what!("misel mra rewrote the function into machine code that does not verify", err),
+        VerifyStage::PostRa => mverify_variant_what!("misel's post-RA machine code does not verify", err),
+    }
+}
+
+/// The machine instruction an `mverify` refusal names, where it names one.
+const fn mverify_inst(err: MVerifyError) -> Option<MInst> {
+    match err {
+        MVerifyError::ColumnLengthMismatch
+        | MVerifyError::EmptyFunction
+        | MVerifyError::BlockOutOfBounds { .. }
+        | MVerifyError::DuplicateBlockInOrder { .. }
+        | MVerifyError::InvalidBlockRange { .. }
+        | MVerifyError::InvalidCfgCsr { .. }
+        | MVerifyError::MissingExitTerminator { .. } => None,
+        MVerifyError::InvalidBranchTarget { inst, .. }
+        | MVerifyError::InvalidTerminatorPlacement { inst, .. }
+        | MVerifyError::InvalidNoteChain { inst, .. }
+        | MVerifyError::UnloweredVReg { inst, .. }
+        | MVerifyError::UnloweredParallelCopy { inst }
+        | MVerifyError::InvalidParallelCopyRange { inst }
+        | MVerifyError::VRegOutOfBounds { inst, .. }
+        | MVerifyError::VRegClassMismatch { inst, .. }
+        | MVerifyError::InvalidPReg { inst, .. }
+        | MVerifyError::ReservedPlatformReg { inst, .. }
+        | MVerifyError::IllegalPRegForOperand { inst, .. }
+        | MVerifyError::InvalidEncodingOperand { inst }
+        | MVerifyError::VFlagDefOnNonFlagWriter { inst, .. }
+        | MVerifyError::VFlagUseOnNonFlagReader { inst, .. }
+        | MVerifyError::OverlappingLiveVFlags { inst, .. }
+        | MVerifyError::UndefinedVFlagUse { inst, .. } => Some(inst),
+    }
+}
+
+/// `err`, met at `stage`, as `misel`'s refusal: the stage and the variant named, and the LIR
+/// instruction the machine instruction it names was selected for when `origin` still numbers
+/// the function's instructions.
+fn mverify_refusal(stage: VerifyStage, err: MVerifyError, origin: Option<&LirOrigin<'_>>) -> TierError {
+    let inst = match (origin, mverify_inst(err)) {
+        (Some(origin), Some(m)) => origin.lir_inst_of(m),
+        _ => None,
+    };
+    TierError::Refused { tier: TIER, inst, what: mverify_what(stage, err) }
+}
+
+/// `mra`'s refusal as `misel`'s, every variant named. `origin` is the selection's numbering when
+/// no pass renumbered the function before `mra` (fast mode): a variant naming an input `MInst`
+/// then names the LIR instruction it was selected for.
+fn map_mra_err(err: MRaError, fast_mode: bool, origin: Option<&LirOrigin<'_>>) -> TierError {
+    let at = |m: MInst| origin.and_then(|o| o.lir_inst_of(m));
+    let refused = |inst: Option<u32>, what: &'static str| TierError::Refused { tier: TIER, inst, what };
+    match err {
+        MRaError::InputMalformed(e) => {
+            let stage = if fast_mode { VerifyStage::MraInputFast } else { VerifyStage::MraInputFull };
+            mverify_refusal(stage, e, origin)
+        }
+        MRaError::OutputMalformed(e) => mverify_refusal(VerifyStage::MraOutput, e, None),
+        MRaError::NotInSsa => refused(None, "misel mra: the function handed in is not in SSA form (NotInSsa)"),
+        MRaError::FunctionTooLarge => TierError::TooLarge {
+            tier: TIER,
+            what: "misel mra: an instruction, range or register index past u32 (FunctionTooLarge)",
+        },
+        MRaError::InvalidSpillOffset { .. } => TierError::TooLarge {
+            tier: TIER,
+            what: "misel mra: a spill slot offset past AArch64's 16 MiB frame reach, or a misaligned spill base (InvalidSpillOffset)",
+        },
+        MRaError::UnsupportedVRegClass { .. } => {
+            refused(None, "misel mra: a live vreg of class Nzcv, which has no register or spill form (UnsupportedVRegClass)")
+        }
+        MRaError::InvalidParallelCopy { inst } => refused(
+            at(inst),
+            "misel mra: a ParallelCopy with a duplicate destination, mismatched banks or an illegal register (InvalidParallelCopy)",
+        ),
+        MRaError::LivenessDidNotConverge { phase: LivenessPhase::PhysDefReach, .. } => refused(
+            None,
+            "misel mra: the physical-register reach dataflow passed its lattice height (LivenessDidNotConverge: a dataflow bug)",
+        ),
+        MRaError::LivenessDidNotConverge { phase: LivenessPhase::PhysLive, .. } => refused(
+            None,
+            "misel mra: the physical-register liveness worklist passed its lattice height (LivenessDidNotConverge: a dataflow bug)",
+        ),
+        MRaError::SpillScratchExhausted { inst } => refused(
+            at(inst),
+            "misel mra: one instruction needs more spilled operands than the reserved scratch registers (SpillScratchExhausted)",
+        ),
+        MRaError::UndefinedVReg { .. } => refused(None, "misel mra: a vreg used with no definition (UndefinedVReg)"),
+        MRaError::UninitializedSpillSlot { .. } => {
+            refused(None, "misel mra: a spill slot read that no store writes (UninitializedSpillSlot)")
+        }
+        MRaError::MissingCallClobbers { inst, .. } => {
+            refused(at(inst), "misel mra: a call instruction has no CallClobbers row (MissingCallClobbers)")
         }
     }
 }
@@ -2069,6 +2204,9 @@ enum CallCallee {
 
 struct SelectOut<'a> {
     mfunc: MFunc<'a>,
+    /// Which LIR instruction each run of `mfunc`'s instructions was selected for, until a pass
+    /// renumbers them.
+    origin: LirOrigin<'a>,
     targets: TargetTable<'a>,
     relro: RelroData<'a>,
     trap_kinds: Vec<(TrapKind, Option<u32>, Held), Alloc<'a>>,
@@ -2090,6 +2228,8 @@ struct Selector<'a, 'v> {
     opts: MIseOpts<'v>,
     alloc: Alloc<'a>,
     mfunc: MFunc<'a>,
+    /// Which LIR instruction each run of `mfunc`'s instructions was selected for.
+    origin: LirOrigin<'a>,
     targets: TargetTable<'a>,
     relro: RelroData<'a>,
     data_relro_off: Vec<Option<u32>, Alloc<'a>>,
@@ -10414,6 +10554,7 @@ fn select_mfunc_ssa<'a>(
         opts,
         alloc,
         mfunc,
+        origin: LirOrigin { rows: Vec::with_capacity_in(n_insts.saturating_add(n_blocks).saturating_add(1), alloc) },
         targets: TargetTable::new(alloc),
         relro: RelroData::new(alloc),
         data_relro_off: vec_filled(view.datas.len(), None, alloc),
@@ -10487,6 +10628,9 @@ fn select_mfunc_ssa<'a>(
         sel.cur_weight = mra_weight_for_lir_block(layout, lir_b);
         sel.live_cmp = None;
         sel.mfunc.begin_block(entry_mblk);
+        // The block's entry copies (parameters, the landing pad's exception pointer) are no
+        // one LIR instruction's.
+        sel.origin.mark(sel.mfunc.ops.len(), NONE_U32);
 
         // Entry block: lower incoming register & stack parameters cleanly!
         if lir_b == 0 {
@@ -10586,6 +10730,7 @@ fn select_mfunc_ssa<'a>(
         let range = view.block(Block(b_u32));
         let start_inst = view.params(Block(b_u32)).end;
         for inst in start_inst..range.end {
+            sel.origin.mark(sel.mfunc.ops.len(), u32_of(inst).unwrap_or(NONE_U32));
             sel.lower_inst(inst, next_lir, &mut scratch_pairs)?;
         }
 
@@ -10607,7 +10752,9 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    // 6. Emit deferred non-fallthrough `Br` edge-split blocks at the tail.
+    // 6. Emit deferred non-fallthrough `Br` edge-split blocks at the tail (no one LIR
+    // instruction's code, nor are the trap blocks after them).
+    sel.origin.mark(sel.mfunc.ops.len(), NONE_U32);
     let n_splits = sel.deferred_splits.len();
     for si in 0..n_splits {
         let Some(&sp) = sel.deferred_splits.get(si) else {
@@ -10618,7 +10765,11 @@ fn select_mfunc_ssa<'a>(
         let pe = ps.saturating_add(usize::from(sp.copy_len)).min(sel.deferred_pairs.len());
         if ps < pe {
             let start = u32_of(sel.mfunc.copy_pairs.len()).unwrap_or(u32::MAX);
-            let len = u16::try_from(pe - ps).unwrap_or(u16::MAX);
+            // `ParallelCopy`'s length is a u16: more pairs on one edge are refused, never cut.
+            let len = u16::try_from(pe - ps).map_err(|_| TierError::TooLarge {
+                tier: TIER,
+                what: "misel: one edge's parallel copy (past 65535 pairs)",
+            })?;
             for k in ps..ps + usize::from(len) {
                 if let Some(&pair) = sel.deferred_pairs.get(k) {
                     sel.mfunc.copy_pairs.push(pair);
@@ -10657,6 +10808,7 @@ fn select_mfunc_ssa<'a>(
 
     Ok(SelectOut {
         mfunc: sel.mfunc,
+        origin: sel.origin,
         targets: sel.targets,
         relro: sel.relro,
         trap_kinds: sel.trap_kinds,
@@ -16586,5 +16738,75 @@ mod tests {
                 "saved value via cold relocated path was clobbered!"
             );
         }
+    }
+
+    /// Names the two callees of `blaze_lir::random::pass_input` (`PURE_REF`, `LOG_REF`: places
+    /// 0 and 1).
+    struct PassCallees;
+    impl Names for PassCallees {
+        fn name(&self, of: Outside) -> Option<Named<'_>> {
+            match of {
+                Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("pass_input_pure"))),
+                Outside::Func(1) => Some(Named::Symbol(Symbol::of_name("pass_input_log"))),
+                _ => None,
+            }
+        }
+
+        fn routines(&self) -> RoutinePlaces {
+            RoutinePlaces::NONE
+        }
+    }
+
+    /// `a64_covers` answers `Yes(Misel)` exactly when `check_misel_subset` accepts (sota/mod.rs),
+    /// and a refusal after it is `EmitError::Selector`, a hard error. So over every generated
+    /// function of both corpora (`random::flat` over the whole integer core, and `pass_input`'s
+    /// loops, switches, memory and calls), in both modes (fast mode is the tests' profile and
+    /// runs no `mverify` of the selection before `mra`): accepted implies made. A failure
+    /// prints the refusal, which names the stage, the `MVerifyError` or `MRaError` variant and
+    /// (fast mode, selection) the LIR instruction. Counted: at least one flat function was
+    /// accepted, so the check ran.
+    #[test]
+    fn every_function_misel_accepts_is_made_in_both_modes() {
+        use blaze_sim::{Broke, Config, Tape};
+
+        /// One generated function, both modes: accepted implies made; `accepted[corpus]` counts
+        /// the accepted function-modes.
+        fn one(view: blaze_lir::View<'_>, names: &dyn Names, accepted: &core::cell::Cell<[u32; 2]>, corpus: usize) -> Result<(), Broke> {
+            let alloc = test_alloc();
+            let verified = verify(view).map_err(|why| Broke::Harness(std::format!("the generator made LIR that does not verify: {why:?}")))?;
+            for fast_mode in [false, true] {
+                let opts = MIseOpts { fast_mode, ..default_opts() };
+                if super::check_misel_subset(&view, names, opts).is_err() {
+                    continue;
+                }
+                let mut n = accepted.get();
+                n[corpus] += 1;
+                accepted.set(n);
+                if let Err(refused) = emit_mfunc_ssa_a64(verified, names, opts, alloc) {
+                    return Err(Broke::Oracle(std::format!(
+                        "misel's subset check accepted the function (fast_mode {fast_mode}) and misel refused it: {refused}\n{}",
+                        blaze_lir::print(view)
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        let accepted = core::cell::Cell::new([0u32; 2]);
+        blaze_sim::check(Config::cases(300), |tape: &Tape| {
+            let (func, _args) = blaze_lir::random::flat(tape, &blaze_lir::random::FULL, test_alloc())
+                .map_err(|why| Broke::Harness(std::format!("flat: {why:?}")))?;
+            one(func.view(), &NoNames, &accepted, 0)
+        });
+        blaze_sim::check(Config::cases(300), |tape: &Tape| {
+            let input = blaze_lir::random::pass_input(tape, test_alloc())
+                .map_err(|why| Broke::Harness(std::format!("pass_input: {why:?}")))?;
+            one(input.func.view(), &PassCallees, &accepted, 1)
+        });
+
+        let [flat_n, pass_n] = accepted.get();
+        std::eprintln!("misel accepted {flat_n} flat and {pass_n} pass_input function-modes; every one was made");
+        // The proof the check ran; `pass_n` is printed (misel may refuse a whole corpus's forms).
+        assert!(flat_n > 0, "misel accepted no flat function: {flat_n} flat, {pass_n} pass_input");
     }
 }
