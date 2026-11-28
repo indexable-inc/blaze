@@ -1279,7 +1279,12 @@ impl IntrinsicClass {
             | Which::BlazeRecordSchemaId
             | Which::BlazeRecordsDisjoint
             | Which::BlazeVariantCount
-            | Which::BlazeVariantName => IntrinsicClass::Reflection,
+            | Which::BlazeVariantName
+            | Which::FieldRepresentingTypeName
+            | Which::TypeIdVariantName
+            | Which::TypeIdFunctionPtr
+            | Which::OffsetOf
+            | Which::BlazeTypeNameOf => IntrinsicClass::Reflection,
 
             Which::PtrMetadata | Which::AggregateRawPtr => IntrinsicClass::UnsizedMeta,
 

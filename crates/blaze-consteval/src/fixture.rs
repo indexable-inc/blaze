@@ -336,6 +336,12 @@ pub struct World {
     statics: Vec<ItemKey>,
     /// The ADTs standing for core's `UnsafeCell` ([`World::unsafe_cell_is`]).
     cells: Vec<ItemKey>,
+    /// The text of each field and variant name declared by [`World::strukt`] and
+    /// [`World::enum_`]: what [`TypeNames`](blaze_build::type_name::TypeNames) gives.
+    name_texts: Vec<(Name, String)>,
+    /// Whether [`TypeNames::field_name`](blaze_build::type_name::TypeNames::field_name) answers
+    /// (default `true`); `false` stands for a world that holds no field text.
+    pub field_names_known: bool,
 }
 
 /// A const or a static.
@@ -403,6 +409,15 @@ impl World {
             unit: None,
             statics: Vec::new_in(heap()),
             cells: Vec::new_in(heap()),
+            name_texts: Vec::new_in(heap()),
+            field_names_known: true,
+        }
+    }
+
+    fn name_text_known(&mut self, text: &str) {
+        let name = Name::of(text);
+        if !self.name_texts.iter().any(|(n, _)| *n == name) {
+            self.name_texts.push((name, String::from_str_in(text, heap())));
         }
     }
 
@@ -683,6 +698,9 @@ impl World {
 
     fn strukt_typed(&mut self, name: &str, tys: &[(&str, PTy)]) -> ItemKey {
         let k = self.fx.strukt(name, 0, tys);
+        for &(n, _) in tys {
+            self.name_text_known(n);
+        }
         let fs: Vec<Field> = tys.iter().map(|&(n, ty)| Field { name: Name::of(n), ty }).collect_in(heap());
         let v = Variant { key: k, name: Name::of(name), ctor: CtorKind::Braces, fields: List { start: 0, len: fs.len() as u32 } };
         self.adts.push(AdtRow { key: k, kind: AdtKind::Struct, variants: vec_in![heap(); v], fields: fs });
@@ -718,6 +736,7 @@ impl World {
         let mut vs = Vec::new_in(heap());
         let mut fields = Vec::new_in(heap());
         for (i, (vname, ts)) in variants.iter().enumerate() {
+            self.name_text_known(vname);
             let start = fields.len() as u32;
             for (j, &ty) in ts.iter().enumerate() {
                 fields.push(Field { name: Name::of_index(j as u32), ty });
@@ -1070,6 +1089,59 @@ impl LayoutFacts for World {
     }
 }
 
+/// The fixture's names: an item's path is its declared name (the world is one flat module),
+/// a variant's and a named field's text the one [`World::strukt`] or [`World::enum_`] wrote.
+impl blaze_build::type_name::TypeNames for World {
+    fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
+        match self.names.iter().find(|(_, k)| *k == item) {
+            Some((name, _)) => {
+                out(name);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        match self.name_texts.iter().find(|(n, _)| *n == name) {
+            Some((_, text)) => {
+                out(text);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
+        let Some(row) = self.adts.iter().find(|r| r.key == adt && r.kind == AdtKind::Enum) else {
+            return false;
+        };
+        let Some(v) = row.variants.get(variant as usize) else {
+            return false;
+        };
+        self.name_text(v.name, out)
+    }
+
+    fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
+        if !self.field_names_known {
+            return false;
+        }
+        let Some(row) = self.adts.iter().find(|r| r.key == adt) else {
+            return false;
+        };
+        let Some(v) = row.variants.get(variant as usize) else {
+            return false;
+        };
+        if v.ctor == CtorKind::Tuple || field >= v.fields.len {
+            return false;
+        }
+        let Some(f) = row.fields.get((v.fields.start + field) as usize) else {
+            return false;
+        };
+        self.name_text(f.name, out)
+    }
+}
+
 impl ConstWorld for World {
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
         Ok(self.bodies.iter().find(|b| b.key == item).map(|b| Typed::new(b.body.view(b.tys.view()), &b.checked, &b.text, b.lits.lend(), b.hash)))
@@ -1077,6 +1149,10 @@ impl ConstWorld for World {
 
     fn fn_kind(&self, item: ItemKey) -> FnKind {
         self.kinds.iter().find(|(k, _)| *k == item).map_or(FnKind::NotConst, |&(_, f)| f)
+    }
+
+    fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {
+        Some(self)
     }
 
     fn code_id(&self, item: ItemKey) -> ContentId {

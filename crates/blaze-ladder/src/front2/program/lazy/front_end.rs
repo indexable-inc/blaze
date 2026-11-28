@@ -960,4 +960,8 @@ impl<'n, S: NamesSource<'n>> blaze_build::type_name::TypeNames for LazyProgram<'
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
         crate::front2::type_name::variant_name(self.front.names, &self.front.keys, adt, variant, out)
     }
+
+    fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
+        crate::front2::type_name::field_name(self.front.names, &self.front.keys, adt, variant, field, out)
+    }
 }

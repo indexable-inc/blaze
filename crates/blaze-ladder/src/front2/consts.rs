@@ -815,6 +815,10 @@ impl<'n, S: NamesSource<'n>> blaze_build::type_name::TypeNames for ConstsWorld<'
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
         super::type_name::variant_name(self.names, self.keys, adt, variant, out)
     }
+
+    fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
+        super::type_name::field_name(self.names, self.keys, adt, variant, field, out)
+    }
 }
 
 /// Where an evaluation starts ([`Consts::value_at`]): `item` at no arguments; a trait's
