@@ -319,6 +319,24 @@ impl From<EngineError> for CliError {
     }
 }
 
+/// Why engine_check.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A later error of a check that already fails with an earlier one, which is returned.
+    AfterFailure,
+    /// The error of an attempt the check recovers from by starting again (`check`'s recovery).
+    Recovered,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFailure => "after-failure: the check already fails with an earlier error, which is returned; this one was met after it on the way out",
+            Ignore::Recovered => "recovered: the attempt's base named a record no longer in the store; the check starts again from another base or none, counted on the profile's base line (rule 78)",
+        }
+    }
+}
+
 /// A file's slot (its path in the checkout) as text, or the typed error naming the file and
 /// the site `at` ([`EngineCheckError::PathNotUtf8`]).
 fn slot_str<'b>(slot: &'b [u8], name: Option<Name>, at: &'static str) -> Result<&'b str, EngineCheckError> {
@@ -2392,6 +2410,11 @@ pub(crate) fn open_pinned_standing<R>(
     };
     let started = start(standing, phases, rng);
     if let Some((name, why)) = refused.get() {
+        // The refused page is the cause returned: the start ran without its input, so its own
+        // failure came of the refusal (an early return here dropped it unread).
+        if let Err(error) = started {
+            bstd::error::ignored(error, Ignore::AfterFailure);
+        }
         return Err(EngineCheckError::StartPage { name, why }.into());
     }
     let started = started?;
@@ -3491,6 +3514,12 @@ fn check_live<'f, 's: 'f>(
             }
             break (attempt, request_mem_slot);
         };
+        // The attempt's error is the recovery's reason, counted on the profile's `base:` line
+        // (`first_missing`): the check starts again, so it is ignored by name (looping dropped it).
+        match attempt {
+            Ok(Err(error)) => bstd::error::ignored(error, Ignore::Recovered),
+            Ok(Ok(_)) | Err(work::Panicked) => {}
+        }
         recoveries += 1;
         first_missing.get_or_insert(unreadable.kind());
         board = eager_watch.then(|| board_in(heap, &asking, phases.now().since_start()));
@@ -3521,15 +3550,27 @@ fn check_live<'f, 's: 'f>(
         (None, Some(stage)) => bstd::mem::format_in!(heap.alloc(), "failed after stage {stage:?}: {error}\n"),
         (None, None) => bstd::mem::format_in!(heap.alloc(), "failed before the first stage: {error}\n"),
     };
-    crate::engine_status::write_status(board, crate::engine_status::Heading::End, board.now(&clock), &mut text)
-        .and_then(|()| write!(text, "{phases}"))
-        .map_err(|_| CliError::Text { what: "could not format the failed engine-check profile" })?;
-    // Publish before writing stderr so a closed error stream still leaves the profile.
-    crate::print::ensure_checkout_ignore(cx, root)?;
-    root.publish(cx, &Path::new(print::PROFILE)?, bstd::fs::Content::bytes(text.as_bytes()), bstd::fs::Durable::No)?;
-    err.write_all(cx, text.as_bytes())?;
-    err.flush(cx)?;
+    let formatted = crate::engine_status::write_status(board, crate::engine_status::Heading::End, board.now(&clock), &mut text).and_then(|()| write!(text, "{phases}"));
+    // The check's own error is the one returned: a failed profile of it is ignored by name (each
+    // `?` here returned the profile's error and dropped the check's).
+    let profiled = match formatted {
+        Ok(()) => failed_profile(cx, root, err, text.as_bytes()),
+        Err(core::fmt::Error) => Err(CliError::Text { what: "could not format the failed engine-check profile" }),
+    };
+    if let Err(also) = profiled {
+        bstd::error::ignored(also, Ignore::AfterFailure);
+    }
     Err(error)
+}
+
+/// The failed check's profile `text` published at the checkout's profile path, then written to
+/// `err` ([`check`]'s failure path): published first, so a closed error stream still leaves it.
+fn failed_profile(cx: &Cx, root: &Dir<ReadWrite>, err: &Out, text: &[u8]) -> Result<(), CliError> {
+    crate::print::ensure_checkout_ignore(cx, root)?;
+    root.publish(cx, &Path::new(print::PROFILE)?, bstd::fs::Content::bytes(text), bstd::fs::Durable::No)?;
+    err.write_all(cx, text)?;
+    err.flush(cx)?;
+    Ok(())
 }
 
 /// The check's status board ([`crate::engine_status::Board`]) boxed on the process heap, made in
@@ -5066,7 +5107,26 @@ fn checking<'f, 's: 'f>(
     let drained = pipeline.drain(cx);
     drop(pipeline);
     let joined = scope.join(cx).map_err(CliError::Pool);
-    let drove = drained.and(joined).and(drove)?;
+    // The first error in this order is returned and the later ones ignored by name (`and` dropped
+    // them unread): the pipeline's drain, the pool's join, the drive.
+    let drove = match (drained, joined, drove) {
+        (Ok(()), Ok(()), drove) => drove?,
+        (Err(first), joined, drove) => {
+            if let Err(also) = joined {
+                bstd::error::ignored(also, Ignore::AfterFailure);
+            }
+            if let Err(also) = drove {
+                bstd::error::ignored(also, Ignore::AfterFailure);
+            }
+            return Err(first);
+        }
+        (Ok(()), Err(first), drove) => {
+            if let Err(also) = drove {
+                bstd::error::ignored(also, Ignore::AfterFailure);
+            }
+            return Err(first);
+        }
+    };
     drop(job_alloc);
     drop(jobs);
     // The ready driver runs no names task (engine_ready_edit.rs `admit`), so nothing is found
@@ -7936,7 +7996,13 @@ fn read_needed<'h>(
                 };
                 for item in part {
                     if stopped.is_some() {
-                        break;
+                        // Past the first stop the part's items are not read; an error among them
+                        // is a later one, ignored by name (a `break` here dropped them unread).
+                        match item {
+                            ReadOut::Err(error) => bstd::error::ignored(error, Ignore::AfterFailure),
+                            ReadOut::Done { .. } | ReadOut::NeedStore { .. } | ReadOut::NeedOutline { .. } => {}
+                        }
+                        continue;
                     }
                     match item {
                         ReadOut::Done { at, close, one } => {
@@ -9295,8 +9361,10 @@ fn plan<'h, 'm>(
                     }
                 };
                 for item in part {
+                    // Each chunk's task gives one item per file of its slice of the wave, so the
+                    // wave holds a file for every item (a `break` here dropped the rest unread).
                     let Some(want) = wave_iter.next() else {
-                        break;
+                        panic!("engine_check.rs `plan`: an outline chunk gave more items than its slice of the wave has files (invariant: one item per file)");
                     };
                     match item {
                         StandingOut::Done(one, probed) => {
@@ -9310,12 +9378,19 @@ fn plan<'h, 'm>(
                                 Ok(Some(held)) => crate::engine_store::outline_from(want.name, key, held.bytes, alloc).map_err(|why| EngineCheckError::OutlineBack(why).into()),
                             };
                             match back {
-                                Ok(record) => {
-                                    files.read_back += 1;
-                                    let slot = slot_str(&want.slot, Some(want.name), "plan")?;
-                                    let path = sweep::real_path_in(slot, probed.0, alloc);
-                                    handles.push(Err(Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed))));
-                                }
+                                // A slot that is not UTF-8 stops the plan after the wave's
+                                // workers are joined (a `?` here left `handles` unjoined).
+                                Ok(record) => match slot_str(&want.slot, Some(want.name), "plan") {
+                                    Ok(slot) => {
+                                        files.read_back += 1;
+                                        let path = sweep::real_path_in(slot, probed.0, alloc);
+                                        handles.push(Err(Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed))));
+                                    }
+                                    Err(error) => {
+                                        stopped.get_or_insert(error.into());
+                                        handles.push(Err(Err(())));
+                                    }
+                                },
                                 Err(error) => {
                                     stopped.get_or_insert(error);
                                     handles.push(Err(Err(())));
@@ -9357,12 +9432,19 @@ fn plan<'h, 'm>(
                             Ok(Some(held)) => crate::engine_store::outline_from(want.name, key, held.bytes, alloc).map_err(|why| EngineCheckError::OutlineBack(why).into()),
                         };
                         match back {
-                            Ok(record) => {
-                                files.read_back += 1;
-                                let slot = slot_str(&want.slot, Some(want.name), "plan")?;
-                                let path = sweep::real_path_in(slot, probed.0, alloc);
-                                handles.push(Err(Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed))));
-                            }
+                            // A slot that is not UTF-8 stops the plan after the wave's workers
+                            // are joined (a `?` here left `handles` unjoined).
+                            Ok(record) => match slot_str(&want.slot, Some(want.name), "plan") {
+                                Ok(slot) => {
+                                    files.read_back += 1;
+                                    let path = sweep::real_path_in(slot, probed.0, alloc);
+                                    handles.push(Err(Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(record) }, probed))));
+                                }
+                                Err(error) => {
+                                    stopped.get_or_insert(error.into());
+                                    handles.push(Err(Err(())));
+                                }
+                            },
                             Err(error) => {
                                 stopped.get_or_insert(error);
                                 handles.push(Err(Err(())));
@@ -9396,8 +9478,12 @@ fn plan<'h, 'm>(
             };
             match joined {
                 Ok(Ok((one, probed))) => {
-                    if let Ok(record) = &one.made {
-                        wants(&record.parts, &record.paths, &record.path_bytes, Some(want.root), want.external, None, &mut seen_rust, &mut seen_data, &mut next, &mut pending_data, alloc)?;
+                    // A refused want stops the plan once every handle is joined (a `?` here left
+                    // the rest of `handles` unjoined).
+                    if let Ok(record) = &one.made
+                        && let Err(error) = wants(&record.parts, &record.paths, &record.path_bytes, Some(want.root), want.external, None, &mut seen_rust, &mut seen_data, &mut next, &mut pending_data, alloc)
+                    {
+                        stopped.get_or_insert(error);
                     }
                     let flags = (if want.module { PLACE_MODULE } else { 0 }) | want.found | (if want.external { PLACE_EXTERNAL } else { 0 });
                     places.push((want.name, blaze_engine::pages::FilePlace { unit: want.root, edition: want.edition, flags }));
@@ -9414,9 +9500,17 @@ fn plan<'h, 'm>(
                 }
             }
         }
-        scope.join(cx).map_err(CliError::Pool)?;
-        if let Some(error) = stopped {
-            return Err(error);
+        // The pool's own failure first, as before; the wave's stop is then a later one, ignored
+        // by name (a `?` on the join dropped `stopped`).
+        match (scope.join(cx), stopped) {
+            (Err(pool), stopped) => {
+                if let Some(error) = stopped {
+                    bstd::error::ignored(error, Ignore::AfterFailure);
+                }
+                return Err(CliError::Pool(pool));
+            }
+            (Ok(()), Some(error)) => return Err(error),
+            (Ok(()), None) => {}
         }
         wave = next;
         if wave.is_empty() && !found_walked {
@@ -9575,15 +9669,28 @@ impl RecordKeys<'_> {
         let result = run(&|name| match self.get(name) {
             Ok(key) => key,
             Err(error) => {
-                refused.set(Some(error));
+                // The first refusal is kept; a later one is ignored by name, never written over it.
+                match refused.take() {
+                    None => refused.set(Some(error)),
+                    Some(first) => {
+                        refused.set(Some(first));
+                        bstd::error::ignored(error, Ignore::AfterFailure);
+                    }
+                }
                 None
             }
         });
-        if let Some(error) = refused.into_inner() {
+        // A refusal is the cause returned: the stage ran with its answer read as no key, so its
+        // own error came of it (an early return dropped `result` unread).
+        let refusal = match refused.into_inner() {
+            Some(error) => Some(error),
+            None => self.base.and_then(StoredPages::refusal).map(crate::engine_answer::page_error),
+        };
+        if let Some(error) = refusal {
+            if let Err(also) = result {
+                bstd::error::ignored(also, Ignore::AfterFailure);
+            }
             return Err(error);
-        }
-        if let Some(error) = self.base.and_then(StoredPages::refusal) {
-            return Err(crate::engine_answer::page_error(error));
         }
         result
     }
