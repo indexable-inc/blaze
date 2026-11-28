@@ -977,13 +977,34 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     /// writes or moves `q` while it lives, so a pattern proved through the reference at a
     /// switch is proved of `q` there ([`Pass::narrow`]).
     refs: Vec<(u32, Option<u32>, Place), A>,
+    /// Per row: behind a reference, every `Deref` on its path is through a `&mut` (`DerefBox`
+    /// is owned), so while the owner's flow still uses its root local no other path to it is
+    /// usable (the borrow check), and only code given a way to that local can write it
+    /// ([`Pass::touched`]). A row through a `&`, a raw pointer or an overloaded deref's
+    /// reference is reached by any code ([`Pass::reopen_reached`]).
+    unique: Vec<bool, A>,
+    /// Per row: its path names one place (no `Index` or `Subslice`: `Proj::Index` is any
+    /// index, so `a[i]` and `a[j]` share the row), so a proof about it is a proof about the
+    /// place written later ([`Pass::shut`]).
+    exact: Vec<bool, A>,
+    /// Per call and drop statement, `(stmt, local)` for each local whose referents the code it
+    /// runs may reach (the locals it is given, and every local those may have taken a way to:
+    /// [`Pass::find_reach`]), sorted; a lone `(stmt, u32::MAX)`: every local (past
+    /// [`MOST_TOUCHED`]).
+    touched: Vec<(u32, u32), A>,
     alloc: A,
 }
 
+/// The most `(stmt, local)` rows [`Pass::touched`] holds; past it, a statement reaches every
+/// local (stricter, never a pass).
+const MOST_TOUCHED: usize = 1 << 20;
+
 /// The second half of a state (`st[m + q]` for row `q`, `m` the row count): for a row behind a
 /// reference (untracked), nonzero when it may hold what its type holds. It is set for every such
-/// row at entry, after any call, suspension, drop or write through a reference, and on a
-/// cancel edge; a proof that the place holds nothing (`if let None = &self.x`, `if
+/// row at entry, after any suspension or write through a reference, and on a cancel edge; after
+/// a call or a drop, for the rows that code may reach ([`Pass::reopen_reached`]: a row through
+/// `&mut`s only is reached only by code given a way to its root local); a drop of the place
+/// itself leaves it holding nothing (the assignment's own drop); a proof that the place holds nothing (`if let None = &self.x`, `if
 /// self.x.is_none()` switched on, a matched `None` behind a reference) clears it until then,
 /// so `self.x = Some(e)` there overwrites nothing ([`Pass::write_dest`]). Joined by OR, as the
 /// rows are: a place is shut only when every path into the block proved it empty.
@@ -1016,6 +1037,9 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             calls: Vec::new_in(alloc),
             lends: Vec::new_in(alloc),
             refs: Vec::new_in(alloc),
+            unique: Vec::new_in(alloc),
+            exact: Vec::new_in(alloc),
+            touched: Vec::new_in(alloc),
             alloc,
         };
         for _ in 0..flow.locals {
@@ -1035,6 +1059,19 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             if let Some(list) = p.rows.get_mut(row.local.index()) {
                 list.push(q as u32);
             }
+            // Parents come first, so theirs are known.
+            let (up_unique, up_exact) = match row.parent {
+                Some(u) => (p.unique.get(u.index()).copied().unwrap_or(false), p.exact.get(u.index()).copied().unwrap_or(false)),
+                None => (true, true),
+            };
+            let here_unique = match (row.proj, row.parent) {
+                (Some(Proj::Deref), Some(u)) => {
+                    matches!(p.ty.get(u.index()).copied().flatten().map(|t| p.types.tys.node(t)), Some(Ok(PNode::Ref(blaze_typeck::Mutbl::Mut, _))))
+                }
+                _ => true,
+            };
+            p.unique.push(up_unique && here_unique);
+            p.exact.push(up_exact && !matches!(row.proj, Some(Proj::Index | Proj::Subslice { .. })));
         }
         // Rows are made parent first, so a parent's mask is known before its children's.
         for q in 0..m {
@@ -1127,6 +1164,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             }
         }
         p.find_refs();
+        p.find_reach();
         // Each `bool` switch on a variant test's result (`x.is_none()`, `!x.is_some()`: the
         // `!` swaps the targets, not the switched value): edge 0 is `true` (lib.rs `BranchOn`,
         // `switch(p, &[t, f])`), so the receiver is `on_true` there and `on_false` on edge 1.
@@ -1199,6 +1237,117 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
+    /// [`Pass::touched`]. Over the whole flow (in no order, so sound for any path): local `a`
+    /// may take a way to local `b`'s referents when a write to `a` or behind it reads `b`
+    /// (`a = b`, `a = &b.f`, `(*a).f = b`, an aggregate of `b`), when a call writing `a` is given
+    /// `b`, and between any two operands of one call (`v.push(r)`: `v` may keep `r`). A call
+    /// reaches what its operands reach, transitively; a drop of `p` what `p`'s local does.
+    fn find_reach(&mut self) {
+        let flow = self.flow;
+        let local = |p: Place| flow.places[p.index()].local.index() as u32;
+        let mut edges: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
+        let mut ops: Vec<u32, A> = Vec::new_in(self.alloc);
+        for row in flow.stmts.iter() {
+            ops.clear();
+            let to = match row.kind {
+                StmtKind::Assign { dest, value } => {
+                    match value {
+                        Value::Use(Operand::Copy(p) | Operand::Move(p)) | Value::Borrow { place: p, .. } => ops.push(local(p)),
+                        Value::Use(Operand::Const) => {}
+                        Value::Aggregate(o) => {
+                            for &x in flow.ops(o).iter() {
+                                if let Operand::Copy(p) | Operand::Move(p) = x {
+                                    ops.push(local(p));
+                                }
+                            }
+                        }
+                    }
+                    local(dest)
+                }
+                StmtKind::Call { args, dest } => {
+                    for &x in flow.ops(args).iter() {
+                        if let Operand::Copy(p) | Operand::Move(p) = x {
+                            ops.push(local(p));
+                        }
+                    }
+                    for &a in ops.iter() {
+                        for &b in ops.iter() {
+                            if a != b {
+                                edges.push((a, b));
+                            }
+                        }
+                    }
+                    local(dest)
+                }
+                _ => continue,
+            };
+            for &b in ops.iter() {
+                if b != to {
+                    edges.push((to, b));
+                }
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let n = flow.locals as usize;
+        let mut seen: Vec<u32, A> = Vec::new_in(self.alloc);
+        seen.resize(n, 0);
+        let mut stack: Vec<u32, A> = Vec::new_in(self.alloc);
+        let mut reached: Vec<u32, A> = Vec::new_in(self.alloc);
+        for (i, row) in flow.stmts.iter().enumerate() {
+            stack.clear();
+            match row.kind {
+                StmtKind::Call { args, .. } => {
+                    for &x in flow.ops(args).iter() {
+                        if let Operand::Copy(p) | Operand::Move(p) = x {
+                            stack.push(local(p));
+                        }
+                    }
+                }
+                StmtKind::Drop(p) => stack.push(local(p)),
+                _ => continue,
+            }
+            let stamp = i as u32 + 1;
+            reached.clear();
+            while let Some(l) = stack.pop() {
+                let Some(s) = seen.get_mut(l as usize) else { continue };
+                if *s == stamp {
+                    continue;
+                }
+                *s = stamp;
+                reached.push(l);
+                let lo = edges.partition_point(|&(a, _)| a < l);
+                let hi = edges.partition_point(|&(a, _)| a <= l);
+                stack.extend(edges[lo..hi].iter().map(|&(_, b)| b));
+            }
+            if self.touched.len() + reached.len() > MOST_TOUCHED {
+                self.touched.push((i as u32, u32::MAX));
+                continue;
+            }
+            reached.sort_unstable();
+            self.touched.extend(reached.iter().map(|&l| (i as u32, l)));
+        }
+    }
+
+    /// After call or drop `s`: each row behind a reference that the code it ran may have written
+    /// may hold what its type holds again ([`OPEN`]): a row not [`Pass::unique`], or one whose
+    /// local `s` reached ([`Pass::touched`]).
+    fn reopen_reached(&self, st: &mut [u8], s: Stmt) {
+        let lo = self.touched.partition_point(|&(x, _)| x < s.0);
+        let hi = self.touched.partition_point(|&(x, _)| x <= s.0);
+        let reached = &self.touched[lo..hi];
+        let all = reached.last().is_some_and(|&(_, l)| l == u32::MAX);
+        for q in 0..self.flow.places.len() {
+            if !self.deref[q] {
+                continue;
+            }
+            let l = self.flow.places[q].local.index() as u32;
+            if all || !self.unique[q] || reached.binary_search_by_key(&l, |&(_, x)| x).is_ok() {
+                st[self.open_at(q)] = OPEN;
+            }
+        }
+    }
+
     /// The place reference row `r` refers to ([`Pass::refs`]).
     fn referent(&self, r: Place) -> Option<Place> {
         self.refs.iter().find(|&&(x, f, _)| x as usize == r.index() && f.is_none()).map(|&(_, _, q)| q)
@@ -1259,8 +1408,20 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    /// Row `at` behind a reference, and every row under it, proved to hold nothing.
+    /// Row `at` behind a reference, and every row under it, proved to hold nothing; a row that
+    /// is not [`Pass::exact`] (`a[i]`, standing for every element) is not.
     fn shut(&self, st: &mut [u8], at: Place) {
+        for q in self.subtree(at) {
+            if self.deref[q] && self.exact[q] {
+                st[self.open_at(q)] = 0;
+            }
+        }
+    }
+
+    /// Row `at` behind a reference just dropped, and every row under it: nothing is there until
+    /// the write that follows the drop (an assignment's), exact or not, since that write is to
+    /// the same place.
+    fn shut_dropped(&self, st: &mut [u8], at: Place) {
         for q in self.subtree(at) {
             if self.deref[q] {
                 st[self.open_at(q)] = 0;
@@ -1938,7 +2099,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     }
                 }
                 // The callee may write through any reference it reaches ([`OPEN`]).
-                self.reopen_all(st);
+                self.reopen_reached(st, s);
                 self.write_dest(st, dest, s, out.as_deref_mut());
                 if !self.untracked(dest) {
                     self.zero(st, dest);
@@ -1955,10 +2116,17 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     self.ends(st, p, s, out);
                 }
             }
-            // A drop runs code that may write through a reference ([`OPEN`]).
+            // A drop runs code that may write through a reference it reaches ([`OPEN`]). Behind
+            // a reference, the dropped place then holds nothing until it is written (it may not
+            // be read): the `Drop` an assignment `self.x = v` runs first (lib.rs `AssignDone`,
+            // "Assignment also runs the destructor of its left-hand operand") ends what a proof
+            // left there, nothing, and the write after it overwrites nothing.
             StmtKind::Drop(p) => {
                 self.ends(st, p, s, out);
-                self.reopen_all(st);
+                self.reopen_reached(st, s);
+                if self.deref[p.index()] {
+                    self.shut_dropped(st, p);
+                }
             }
             // Rule 5: the future may be dropped here, where no code of the body runs, so a
             // linear value live across it is a finding (a must-handle error is not: the cancel

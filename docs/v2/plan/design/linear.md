@@ -379,6 +379,18 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   ..) { due = Some(e) }` are clean; `Some(_)` proved, or a write between, stays `Overwritten`.
   The reference stays sound because borrowck forbids writes and moves while the shared loan
   lives. Not proved: a test whose temporaries `Drop` between the call and the switch.
+  Round 6 (P5, uncompiled): a call or `Drop` re-opens only the rows its code may reach
+  (`Pass::reopen_reached`). A row whose every `Deref` is through a `&mut` (`Pass::unique`) is
+  reached only by code given a way to its root local: the locals the call is given, closed
+  over a flow-insensitive "may take a way to" relation (`a = b`, `a = &b.f`, `(*a).f = b`, an
+  aggregate, a call's result from its operands, and any two operands of one call;
+  `Pass::find_reach`, bounded by `MOST_TOUCHED`, past which every row re-opens). A row through
+  a `&`, a raw pointer or an overloaded deref is re-opened by any call. The `Drop` an
+  assignment runs on its left side first leaves that place holding nothing. So `match
+  self.fault { None => self.fault = Some(CliError::from(e)), Some(_) => ignored(e, ..) }` is
+  clean, a field nested in fields and a captured `Option` in an `FnMut` closure too. An
+  indexed place (`self.slots[i]`, `Proj::Index` standing for every element: `Pass::exact`) is
+  never proved; a call given `self` between the test and the write re-opens it.
 - **Dump of marks (2026-11-28 round 4).** `check_borrows_shown` also writes, per body past the
   gate, each reached ADT that is marked or holds a marked value, with the fields that hold
   (borrow_linear.rs `show_marked`; test `front2_linear.rs`

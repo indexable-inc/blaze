@@ -808,6 +808,97 @@ fn tuple_written_between(a: Result<u8, E>, flag: bool) -> Result<(), E> {
     }
 }
 
+pub struct Noisy {
+    pub n: u32,
+}
+
+impl Drop for Noisy {
+    fn drop(&mut self) {}
+}
+
+#[blaze::must_handle]
+pub enum Fault {
+    Loud(Noisy),
+    Code(u32),
+}
+
+pub fn fault_of(e: E) -> Fault {
+    match e {
+        E::NotFound => Fault::Code(0),
+        E::Other(n) => Fault::Code(n),
+    }
+}
+
+#[blaze::consumes]
+pub fn ignored(f: Fault) {
+    let _ = f;
+}
+
+pub struct Inner {
+    pub fault: Option<Fault>,
+}
+
+pub struct Keeper {
+    pub fault: Option<Fault>,
+    pub inner: Inner,
+    pub slots: [Option<Fault>; 2],
+}
+
+pub fn reset(k: &mut Keeper) {
+    if let Some(f) = k.fault.take() {
+        ignored(f);
+    }
+}
+
+fn keep_field(k: &mut Keeper, error: E) {
+    match k.fault {
+        None => k.fault = Some(fault_of(error)),
+        Some(_) => ignored(fault_of(error)),
+    }
+}
+
+fn keep_nested_field(k: &mut Keeper, error: E) {
+    match k.inner.fault {
+        None => k.inner.fault = Some(fault_of(error)),
+        Some(_) => ignored(fault_of(error)),
+    }
+}
+
+fn keep_in_closure(a: E, b: E) -> Option<Fault> {
+    let mut first: Option<Fault> = None;
+    let mut keep = |e: E| match first {
+        None => first = Some(fault_of(e)),
+        Some(_) => ignored(fault_of(e)),
+    };
+    keep(a);
+    keep(b);
+    first
+}
+
+fn keep_indexed(k: &mut Keeper, i: usize, error: E) {
+    match k.slots[i] {
+        None => k.slots[i] = Some(fault_of(error)),
+        Some(_) => ignored(fault_of(error)),
+    }
+}
+
+fn keep_wrong_arm(k: &mut Keeper, error: E) {
+    match k.fault {
+        None => ignored(fault_of(error)),
+        Some(_) => k.fault = Some(fault_of(error)),
+    }
+}
+
+fn keep_call_between(k: &mut Keeper, error: E) {
+    match k.fault {
+        None => {
+            reset(k);
+            k.fault = Some(fault_of(error));
+        }
+        Some(_) => ignored(fault_of(error)),
+    }
+}
+
 fn const_block_consumes() -> u32 {
     const {
         let t = Txn { id: 3 };
@@ -1273,6 +1364,29 @@ fn a_library_method_is_charged_per_argument() {
     for n in ["map_or_default_marked", "err_payload_dropped"] {
         found_saying(&rows, n, "may drop it without returning it");
         refused_by(&rows, n, "linear");
+    }
+}
+
+/// P5 (round 6): the "keep the first" form, `match k.fault { None => k.fault =
+/// Some(fault_of(error)), Some(_) => ignored(..) }`, with a payload that needs dropping
+/// (`Fault::Loud(Noisy)`). Two things re-opened the proof before the write: the call
+/// `fault_of(error)` (every call re-opened every row behind a reference) and the `Drop` the
+/// assignment runs on its left side first (lib.rs `AssignDone`). Now a call or drop re-opens
+/// only rows it may reach (linear.rs `Pass::reopen_reached`: a row through `&mut`s only, from
+/// a local the code is not given a way to, stays proved), and a dropped place holds nothing.
+/// Accepted: `keep_field` (a field of `*k`), `keep_nested_field` (`k.inner.fault`) and
+/// `keep_in_closure` (a captured `Option` in an `FnMut` closure, the engine_start.rs 788 shape).
+/// FINDINGS (`must_handle`): `keep_indexed` (`k.slots[i]`: no proof through an index, whose row
+/// stands for every element), `keep_wrong_arm` (the write in the `Some(_)` arm) and
+/// `keep_call_between` (`reset(k)` between, given a way to `*k`).
+#[test]
+fn a_kept_first_fault_behind_a_reference_is_no_overwrite() {
+    let rows = verdicts(&["keep_field", "keep_nested_field", "keep_in_closure", "keep_indexed", "keep_wrong_arm", "keep_call_between"]);
+    for n in ["keep_field", "keep_nested_field", "keep_in_closure"] {
+        accepted(&rows, n);
+    }
+    for n in ["keep_indexed", "keep_wrong_arm", "keep_call_between"] {
+        refused_by(&rows, n, "must_handle");
     }
 }
 
