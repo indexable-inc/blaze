@@ -697,6 +697,7 @@ dependencies = [
  "blaze-mem",
  "blaze-own",
  "blaze-sim",
+ "blaze-std",
  "blaze-trace",
  "libc",
 ]
