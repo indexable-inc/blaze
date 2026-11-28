@@ -2559,7 +2559,7 @@ fn bound_arg_types_into(v: &View<'_>, ty: lf::TypeId, out: &mut impl FnMut(lf::T
 }
 
 /// The written types a type is made of, in order (the work list's children).
-pub(super) fn children(v: &View<'_>, t: lf::TypeId, out: &mut Vec<lf::TypeId, Global>) -> Result<(), Why> {
+pub(super) fn children<A: core::alloc::Allocator>(v: &View<'_>, t: lf::TypeId, out: &mut Vec<lf::TypeId, A>) -> Result<(), Why> {
     children_into(v, t, &mut |id| out.push(id))
 }
 
