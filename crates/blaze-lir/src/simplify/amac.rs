@@ -38,7 +38,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, each, filled},
+    dce::{Item, NONE, each, filled, for_each_use},
     prefetch::PREFETCH_READ_L1_INTRINSIC,
 };
 use crate::{
@@ -590,19 +590,6 @@ fn is_nonvolatile_scalar_store(view: &View<'_>, inst: usize) -> bool {
 #[inline]
 fn is_assoc_int_reduction_op(op: Op, ty: Ty) -> bool {
     ty.is_scalar() && ty.is_int() && matches!(op, Op::Add | Op::Xor | Op::Or | Op::And)
-}
-
-fn for_each_value_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
-    each(view, inst, |item| match item {
-        Item::Value(v) => f(v),
-        Item::Edge(edge) => {
-            if let Some((start, count)) = edge.args {
-                for k in 0..count {
-                    f(at_u32(view.extra, start + k));
-                }
-            }
-        }
-    });
 }
 
 /// Strips up to 8 nested `Op::PtrAdd` operations to recover a pointer's root object.
@@ -1829,7 +1816,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 continue;
             }
             for inst in view.block(Block(b32)) {
-                for_each_value_use(view, inst, |v| {
+                for_each_use(view, inst, |v| {
                     let vb = at_u32(&inst_block, to_idx(v));
                     if is_outer_blk(vb) {
                         let allowed_hdr_param = matches!(outer_shape, OuterShape::HeaderBody { .. })
@@ -1877,7 +1864,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 all_load_ptrs.push(at_u32(view.extra, lat));
             }
             let mut all_ops_inv = !is_load;
-            for_each_value_use(view, inst, |v| {
+            for_each_use(view, inst, |v| {
                 if outer_reductions.iter().any(|r| r.param_inst == v) {
                     ob_ok = false;
                 }
@@ -1975,7 +1962,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             }
             let mut uses_dep = false;
             let mut ok = true;
-            for_each_value_use(view, inst, |v| {
+            for_each_use(view, inst, |v| {
                 if outer_reductions.iter().any(|r| r.param_inst == v) {
                     ok = false;
                 }
@@ -2051,7 +2038,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                         return false;
                     }
                     let mut ok = true;
-                    for_each_value_use(view, inst, |v| {
+                    for_each_use(view, inst, |v| {
                         if !check_arm_val(v, Some(blk)) {
                             ok = false;
                         }
@@ -2146,7 +2133,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 store_bases.push(st_base);
             }
 
-            for_each_value_use(view, inst, |v| {
+            for_each_use(view, inst, |v| {
                 // Non-reduction instructions in `outer_latch` may NOT read any reduction accumulator,
                 // reduction update, or skipped `Rotated` exit condition.
                 if outer_reductions.iter().any(|r| r.param_inst == v || r.update_inst == v)
@@ -2235,7 +2222,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                         continue;
                     }
                     let mut u = view.op(inst) != Op::Load;
-                    for_each_value_use(view, inst, |v| {
+                    for_each_use(view, inst, |v| {
                         if !at_bool(iu, to_idx(v)) {
                             u = false;
                         }
@@ -2357,13 +2344,13 @@ fn detect_amac_nest<A: Allocator + Copy>(
         };
         for inst in ih_body_start..ih_term {
             if view.op(inst) != Op::Assume {
-                for_each_value_use(view, inst, &mut note_live);
+                for_each_use(view, inst, &mut note_live);
             }
         }
         if inner_body_blk != inner_hdr {
             for inst in ib_range.start..ib_range.end {
                 if view.op(inst) != Op::Assume {
-                    for_each_value_use(view, inst, &mut note_live);
+                    for_each_use(view, inst, &mut note_live);
                 }
             }
         }
@@ -2375,7 +2362,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     let end = view.terminator(Block(blk));
                     for inst in start..end {
                         if view.op(inst) != Op::Assume {
-                            for_each_value_use(view, inst, &mut note_live);
+                            for_each_use(view, inst, &mut note_live);
                         }
                     }
                 }
@@ -2411,13 +2398,13 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 if oi == iv_next_inst {
                     continue;
                 }
-                for_each_value_use(view, to_idx(oi), |v| {
+                for_each_use(view, to_idx(oi), |v| {
                     if v == iv_next_inst {
                         skip_iv_next_in_ob = false;
                     }
                 });
             }
-            for_each_value_use(view, ob_term, |v| {
+            for_each_use(view, ob_term, |v| {
                 if v == iv_next_inst {
                     skip_iv_next_in_ob = false;
                 }
@@ -2426,7 +2413,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 if view.op(inst) == Op::Assume {
                     continue;
                 }
-                for_each_value_use(view, inst, |v| {
+                for_each_use(view, inst, |v| {
                     if v == iv_next_inst {
                         skip_iv_next_in_ob = false;
                     }
@@ -2437,7 +2424,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     if view.op(inst) == Op::Assume {
                         continue;
                     }
-                    for_each_value_use(view, inst, |v| {
+                    for_each_use(view, inst, |v| {
                         if v == iv_next_inst {
                             skip_iv_next_in_ob = false;
                         }
@@ -2451,7 +2438,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                             if view.op(inst) == Op::Assume {
                                 continue;
                             }
-                            for_each_value_use(view, inst, |v| {
+                            for_each_use(view, inst, |v| {
                                 if v == iv_next_inst {
                                     skip_iv_next_in_ob = false;
                                 }
@@ -2787,7 +2774,7 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
             continue;
         }
         let mut w = 0u32;
-        for_each_value_use(view, inst, |v| {
+        for_each_use(view, inst, |v| {
             let vi = to_idx(v);
             if vi >= inst_start && vi < inst_end {
                 let dep_idx = vi - inst_start;
@@ -2826,7 +2813,7 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
             at_u32(&feeds_wave, idx)
         };
         if my_w != NONE {
-            for_each_value_use(view, inst, |v| {
+            for_each_use(view, inst, |v| {
                 let vi = to_idx(v);
                 if vi >= inst_start && vi < inst_end && view.op(vi) != Op::Load {
                     let dep_idx = vi - inst_start;

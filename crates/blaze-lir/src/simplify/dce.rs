@@ -127,6 +127,25 @@ pub(super) fn each(view: &View<'_>, inst: usize, mut f: impl FnMut(Item)) {
     }
 }
 
+/// Hands `f` every value the instruction `inst` reads, its targets' arguments included (a
+/// `jump`'s, a `br`'s and a `switch`'s block arguments): the walk a use, escape or liveness
+/// scan needs. [`each`] alone hands a target's arguments inside [`Item::Edge`], so a scan that
+/// matches only [`Item::Value`] misses every value passed on an edge (the `rotate_loops` bug
+/// of 2026-11-28: a header parameter passed on the exit block's `jump` was not seen escaping).
+/// The one home of this walk; passes do not keep copies.
+pub(super) fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
+    each(view, inst, |item| match item {
+        Item::Value(v) => f(v),
+        Item::Edge(edge) => {
+            if let Some((start, count)) = edge.args {
+                for &arg in &view.extra[start..start + count] {
+                    f(arg);
+                }
+            }
+        }
+    });
+}
+
 /// `len` copies of `item` in `alloc`.
 pub(super) fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<T, A> {
     Vec::from_elem_in(item, len, *alloc)
