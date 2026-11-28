@@ -18,13 +18,22 @@
 //! strings first differ, by the CPU's SIMD). The invalidation oracle, `blaze-v2-proof`, uses
 //! both; it holds what compares two builds' records (`under`, `over`, `apart`).
 //!
-//! Everything here but [`bytes`]' detection of the CPU's paths is on `core`: a setting is read
-//! in the allocator its caller names, and a refusal borrows what it names from its input. The
-//! root is not `no_std` yet: [`bytes::fastest`] reads the CPU in place (see there).
+//! Everything here is on `core`: a setting is read in the allocator its caller names, a
+//! refusal borrows what it names from its input, and the CPU's vector paths arrive as a
+//! [`bytes::Paths`] the driver made once (nothing reads the machine here).
 
+#![no_std]
 #![feature(allocator_api)]
+// blaze's lints and its core marker name their tool; inert under rustc.
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
 
 pub mod bytes;
+
+pub use bytes::Paths;
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -294,9 +303,10 @@ impl<E: fmt::Display> fmt::Display for VerifyError<'_, E> {
 
 impl<E: fmt::Display + fmt::Debug> core::error::Error for VerifyError<'_, E> {}
 
-/// `Ok` when `recomputed` is the bytes `hit` holds, else the [`Mismatch`] naming where.
-pub fn compare<'a>(hit: &Hit<'a>, recomputed: &[u8]) -> Result<(), Mismatch<'a>> {
-    let Some(at) = bytes::first_difference(hit.stored, recomputed) else { return Ok(()) };
+/// `Ok` when `recomputed` is the bytes `hit` holds, else the [`Mismatch`] naming where; compared
+/// by the fastest of `paths`.
+pub fn compare<'a>(paths: Paths, hit: &Hit<'a>, recomputed: &[u8]) -> Result<(), Mismatch<'a>> {
+    let Some(at) = bytes::first_difference(paths, hit.stored, recomputed) else { return Ok(()) };
     Err(Mismatch {
         function: hit.function,
         identity: hit.identity,
@@ -310,8 +320,13 @@ pub fn compare<'a>(hit: &Hit<'a>, recomputed: &[u8]) -> Result<(), Mismatch<'a>>
 }
 
 /// Checks `hit` when `setting` samples it: `Ok(false)` when it does not, `Ok(true)` when
-/// `step` computed it again to the same bytes.
-pub fn check<'a, R: Recompute>(setting: &Setting, hit: &Hit<'a>, step: &R) -> Result<bool, VerifyError<'a, R::Error>> {
+/// `step` computed it again to the same bytes (compared by the fastest of `paths`).
+pub fn check<'a, R: Recompute>(
+    setting: &Setting,
+    paths: Paths,
+    hit: &Hit<'a>,
+    step: &R,
+) -> Result<bool, VerifyError<'a, R::Error>> {
     if !setting.sampled(&hit.identity) {
         return Ok(false);
     }
@@ -320,7 +335,7 @@ pub fn check<'a, R: Recompute>(setting: &Setting, hit: &Hit<'a>, step: &R) -> Re
         identity: hit.identity,
         why,
     })?;
-    compare(hit, &recomputed).map_err(VerifyError::Mismatch)?;
+    compare(paths, hit, &recomputed).map_err(VerifyError::Mismatch)?;
     Ok(true)
 }
 

@@ -17,17 +17,16 @@
 //! short outputs, most of what the checks compare, the call and the byte loop are the whole
 //! cost. `scalar` is the reference every path is tested against (`tests.rs`).
 //!
-//! Still ambient (rule 75), and the one reason the crate is not `no_std`: [`available`] reads
-//! the CPU in place (`std::arch`'s detection macros) and [`fastest`] keeps its answer in a
-//! process-wide `OnceLock`. The end state takes the CPU's features as a value its driver found
-//! once (`blaze_sys::cpu::CpuFeatures::detect`), as a proof type only detection makes, so a
-//! vector path is never run on a value a caller made up; bstd hands no such grant yet.
+//! Nothing is read from the machine here (rule 75): the CPU's features arrive as a [`Paths`],
+//! made once by the driver from what `blaze_sys::CpuFeatures::detect` found at its entry
+//! ([`Paths::detected`], whose `unsafe` is that promise), or from what the build enables for
+//! every CPU it runs on ([`Paths::built`], safe). No static caches an answer.
 
 #![allow(unsafe_code)]
 
-use std::sync::OnceLock;
+use blaze_sys::CpuFeatures;
 
-/// A way to compare, in the order [`fastest`] prefers them.
+/// A way to compare, in the order [`Paths::fastest`] prefers them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Simd {
     Avx512,
@@ -37,45 +36,76 @@ pub enum Simd {
     Scalar,
 }
 
-/// The paths this CPU can run, fastest first; [`Simd::Scalar`] is always last.
-pub fn available() -> Vec<Simd> {
-    let mut paths = Vec::with_capacity(5); // alloc: once per process through `fastest`, and in the tests that run every path
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::arch::is_x86_feature_detected!("avx512bw") {
-            paths.push(Simd::Avx512);
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            paths.push(Simd::Avx2);
-        }
-        if std::arch::is_x86_feature_detected!("sse2") {
-            paths.push(Simd::Sse2);
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            paths.push(Simd::Neon);
-        }
-    }
-    paths.push(Simd::Scalar);
-    paths
+impl Simd {
+    /// Every path, fastest first; [`Simd::Scalar`], which runs everywhere, last.
+    pub const PREFERRED: [Simd; 5] = [Simd::Avx512, Simd::Avx2, Simd::Sse2, Simd::Neon, Simd::Scalar];
 }
 
-/// The first of [`available`], detected once per process.
-pub fn fastest() -> Simd {
-    static FASTEST: OnceLock<Simd> = OnceLock::new();
-    *FASTEST.get_or_init(|| available()[0])
+/// The paths this CPU runs: the proof a vector path is taken under. Made only from features
+/// detection found ([`Paths::detected`]) or the build enables ([`Paths::built`]), so a vector
+/// path never runs on a value a caller made up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Paths(CpuFeatures);
+
+impl Paths {
+    /// The paths of the features the build enables for every CPU it runs on (`-C
+    /// target-feature`): SSE2 on x86-64 and NEON on aarch64 at least. Needs no detection.
+    pub const fn built() -> Paths {
+        Paths(CpuFeatures::built())
+    }
+
+    /// The paths of `cpu`.
+    ///
+    /// # Safety
+    ///
+    /// `cpu` holds no feature the CPU this process runs on lacks: what
+    /// `blaze_sys::CpuFeatures::detect` returned on it, or fewer. A vector path of a feature
+    /// the CPU lacks executes an instruction it does not have.
+    pub const unsafe fn detected(cpu: CpuFeatures) -> Paths {
+        Paths(cpu)
+    }
+
+    /// Whether `simd` runs on this CPU: [`Simd::Scalar`] always, a vector path when its
+    /// architecture is this one and its features are held.
+    pub const fn runs(self, simd: Simd) -> bool {
+        match simd {
+            Simd::Scalar => true,
+            Simd::Avx512 => {
+                cfg!(target_arch = "x86_64") && self.0.contains(CpuFeatures::AVX512F.with(CpuFeatures::AVX512BW))
+            }
+            Simd::Avx2 => cfg!(target_arch = "x86_64") && self.0.contains(CpuFeatures::AVX2),
+            // SSE2 is in x86-64's baseline: every x86-64 CPU has it.
+            Simd::Sse2 => cfg!(target_arch = "x86_64"),
+            Simd::Neon => cfg!(target_arch = "aarch64") && self.0.contains(CpuFeatures::NEON),
+        }
+    }
+
+    /// The paths this CPU runs, fastest first; [`Simd::Scalar`] is always last.
+    pub fn available(self) -> impl Iterator<Item = Simd> {
+        Simd::PREFERRED.into_iter().filter(move |&simd| self.runs(simd))
+    }
+
+    /// The first of [`Paths::available`].
+    pub const fn fastest(self) -> Simd {
+        let mut at = 0;
+        // Bounded: the last of `PREFERRED`, `Scalar`, always runs.
+        while !self.runs(Simd::PREFERRED[at]) {
+            at += 1;
+        }
+        Simd::PREFERRED[at]
+    }
 }
 
 /// The first offset at which `a` and `b` differ, or where the shorter ends; `None` when they
-/// are equal.
-pub fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
-    first_difference_with(fastest(), a, b)
+/// are equal. By [`Paths::fastest`] of `paths`.
+pub fn first_difference(paths: Paths, a: &[u8], b: &[u8]) -> Option<usize> {
+    first_difference_with(paths, paths.fastest(), a, b)
 }
 
-/// [`first_difference`] by `path`, which must be one of [`available`]'s.
-pub fn first_difference_with(path: Simd, a: &[u8], b: &[u8]) -> Option<usize> {
+/// [`first_difference`] by `path`, which must be one of `paths`' (a panic naming both
+/// otherwise).
+pub fn first_difference_with(paths: Paths, path: Simd, a: &[u8], b: &[u8]) -> Option<usize> {
+    assert!(paths.runs(path), "the path {path:?} does not run on this CPU ({paths:?})");
     let n = a.len().min(b.len());
     let longer = a.len() != b.len();
     let (a, b) = (&a[..n], &b[..n]);
@@ -83,26 +113,23 @@ pub fn first_difference_with(path: Simd, a: &[u8], b: &[u8]) -> Option<usize> {
         Simd::Scalar => scalar(a, b, 0),
         #[cfg(target_arch = "x86_64")]
         Simd::Avx512 => {
-            assert!(std::arch::is_x86_feature_detected!("avx512bw"), "this CPU has no AVX-512BW");
-            // SAFETY: the CPU has AVX-512BW, checked above.
+            // SAFETY: `paths` runs AVX-512 (asserted above), so the CPU has AVX-512F and
+            // AVX-512BW (`Paths`' contract).
             unsafe { avx512(a, b) }
         }
         #[cfg(target_arch = "x86_64")]
         Simd::Avx2 => {
-            assert!(std::arch::is_x86_feature_detected!("avx2"), "this CPU has no AVX2");
-            // SAFETY: the CPU has AVX2, checked above.
+            // SAFETY: `paths` runs AVX2 (asserted above), so the CPU has it.
             unsafe { avx2(a, b) }
         }
         #[cfg(target_arch = "x86_64")]
         Simd::Sse2 => {
-            assert!(std::arch::is_x86_feature_detected!("sse2"), "this CPU has no SSE2");
-            // SAFETY: the CPU has SSE2, checked above.
+            // SAFETY: an x86-64 CPU has SSE2 (its baseline).
             unsafe { sse2(a, b) }
         }
         #[cfg(target_arch = "aarch64")]
         Simd::Neon => {
-            assert!(std::arch::is_aarch64_feature_detected!("neon"), "this CPU has no NEON");
-            // SAFETY: the CPU has NEON, checked above.
+            // SAFETY: `paths` runs NEON (asserted above), so the CPU has it.
             unsafe { neon(a, b) }
         }
         #[allow(unreachable_patterns)]
