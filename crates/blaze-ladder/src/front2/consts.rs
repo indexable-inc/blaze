@@ -175,7 +175,7 @@ pub enum ConstFail {
     /// Constants whose values need each other (blaze-consteval's `Refusal::Cycle`), in the
     /// order met, the first needed again last; `shown`: each by its path (rule 19). rustc's
     /// E0391, "cycle detected when const-evaluating": no value, the program is refused.
-    Cycle { chain: Vec<ItemKey, Global>, shown: Box<str> },
+    Cycle { chain: Vec<ItemKey, Alloc<'static>>, shown: Box<str> },
 }
 
 impl ConstFail {
@@ -267,7 +267,8 @@ fn cycle_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, chain: &[ItemKey]) -
             _ => shown.push_str(&format!(", which needs {name}")),
         }
     }
-    let mut kept = Vec::with_capacity_in(chain.len(), Global);
+    // Carried in the refusal, which outlives the body: the store's own allocator.
+    let mut kept = Vec::with_capacity_in(chain.len(), r.store.tys.alloc());
     kept.extend_from_slice(chain);
     ConstFail::Cycle { chain: kept, shown: shown.into_boxed_str() }
 }
@@ -302,14 +303,16 @@ fn adt_row<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,item: ItemKey, adt
 /// A body's literals' texts, owned; lent as [`Lits`].
 struct LitTable {
     text: String,
-    exprs: (Vec<ExprId, Global>, Vec<Range, Global>),
-    pats: (Vec<PatId, Global>, Vec<Range, Global>),
+    exprs: (Vec<ExprId, Alloc<'static>>, Vec<Range, Alloc<'static>>),
+    pats: (Vec<PatId, Alloc<'static>>, Vec<Range, Alloc<'static>>),
 }
 
 impl LitTable {
     /// Every literal of `body`, read where it was written (`View::text_at`), never at its site.
-    fn of(view: &View<'_>, body: &TypeckBody<'_>, item: ItemKey) -> Result<LitTable, ConstFail> {
-        let mut t = LitTable { text: String::new(), exprs: (Vec::new_in(Global), Vec::new_in(Global)), pats: (Vec::new_in(Global), Vec::new_in(Global)) };
+    /// `alloc`: kept with the checked body in [`Consts`] past the body's check, so the store's
+    /// own allocator (`store.tys.alloc()`), never the per-body scratch.
+    fn of(view: &View<'_>, body: &TypeckBody<'_>, item: ItemKey, alloc: Alloc<'static>) -> Result<LitTable, ConstFail> {
+        let mut t = LitTable { text: String::new(), exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
         let put = |text: &mut String, s: &str| {
             let start = text.len() as u32;
             text.push_str(s);
@@ -991,7 +994,8 @@ impl<'n> Consts<'n> {
         // ([`Consts::first`]), and the failed one evaluated again: never a nested evaluation.
         // One already on the list needs itself: the refusal it failed with is returned.
         let active_before = r.store.active_consts_len();
-        let mut firsts: Vec<LibKey, Global> = Vec::new_in(Global);
+        // Lives across body checks (which reset the per-body scratch): the store's allocator.
+        let mut firsts: Vec<LibKey, Alloc<'static>> = Vec::new_in(r.store.tys.alloc());
         let mut rounds = 0u32;
         let result = loop {
             let step = match firsts.last().copied() {
@@ -1048,7 +1052,8 @@ impl<'n> Consts<'n> {
     /// `r.consts` is currently taken by this evaluator.
     pub(super) fn eval_const_need<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, c: LibKey) -> Result<(), ConstFail> {
         let active_before = r.store.active_consts_len();
-        let mut firsts: Vec<LibKey, Global> = Vec::new_in(Global);
+        // Lives across body checks (which reset the per-body scratch): the store's allocator.
+        let mut firsts: Vec<LibKey, Alloc<'static>> = Vec::new_in(r.store.tys.alloc());
         firsts.push(c);
         r.store.push_active_const(c);
         let mut rounds = 0u32;
@@ -1185,8 +1190,9 @@ impl<'n> Consts<'n> {
         let mut out = Ok(());
         let mut steps = 0u32;
         // The callees whose missing record (an impl's fn's signature) this evaluation made
-        // (const_fn_fact.rs `answer`): each at most once.
-        let mut made: Vec<ItemKey, Global> = Vec::new_in(Global);
+        // (const_fn_fact.rs `answer`): each at most once. Lives across the bodies the loop
+        // checks: the store's allocator, not the per-body scratch.
+        let mut made: Vec<ItemKey, Alloc<'static>> = Vec::new_in(r.store.tys.alloc());
         while let Some(n) = settle.next() {
             steps += 1;
             if steps > MOST_STEPS {
@@ -1392,7 +1398,7 @@ impl<'n> Consts<'n> {
             if let Some(d) = checked.diags.first() {
                 return Err(ConstFail::Diag { item, code: format!("{:?}", d.code).into_boxed_str() });
             }
-            let lits = LitTable::of(&view, &lowered.typeck, item)?;
+            let lits = LitTable::of(&view, &lowered.typeck, item, r.store.tys.alloc())?;
             (checked, lits)
         };
         let strip_expr_adjusts = |checked: &mut Checked<'static>, expr: tc::ExprId| {
