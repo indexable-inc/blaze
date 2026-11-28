@@ -658,10 +658,14 @@ mod tests {
         let path = VarName::new("PATH").expect("a name");
         let narrowed = whole.only(core::slice::from_ref(&path));
         for name in ["HOME", "BLAZE_NO_TELEMETRY"] {
-            assert!(matches!(own_var(&narrowed, name), Err(OwnError::EnvNotAllowed(_))), "{name} read as unset through a narrowed env");
-            assert!(matches!(own_var(&whole, name), Ok(Some(_))), "{name} not read where it may be");
+            match own_var(&narrowed, name) {
+                Err(OwnError::EnvNotAllowed(_)) => {}
+                Err(other) => panic!("{name} through a narrowed env: {other:?}"),
+                Ok(_) => panic!("{name} read as unset through a narrowed env"),
+            }
+            assert!(bstd::test::expect_ok(own_var(&whole, name)).is_some(), "{name} not read where it may be");
         }
-        assert!(matches!(own_var(&narrowed, "PATH"), Ok(None)), "an allowed, unset variable");
+        assert!(bstd::test::expect_ok(own_var(&narrowed, "PATH")).is_none(), "an allowed, unset variable");
     }
 
     /// Asserts: the launcher is found beside the binary; a hosted program gets
@@ -759,13 +763,15 @@ mod tests {
         assert_eq!(var(&vars, "BLAZE_LAUNCH_EXPLORE", &frame).as_slice(), ["1"]);
 
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        assert!(matches!(
-            explore_env(OpenExplore::Open, Telemetry::DisabledByEnv, &mut vars),
-            Err(OwnError::OpenWithoutTelemetry { .. })
-        ));
-        assert!(matches!(
-            explore_env(OpenExplore::Open, Telemetry::Comptime, &mut vars),
-            Err(OwnError::OpenWithoutTelemetry { .. })
-        ));
+        match explore_env(OpenExplore::Open, Telemetry::DisabledByEnv, &mut vars) {
+            Err(OwnError::OpenWithoutTelemetry { .. }) => {}
+            Err(other) => panic!("--open with telemetry disabled by the env: {other:?}"),
+            Ok(_) => panic!("--open with telemetry disabled by the env was taken"),
+        }
+        match explore_env(OpenExplore::Open, Telemetry::Comptime, &mut vars) {
+            Err(OwnError::OpenWithoutTelemetry { .. }) => {}
+            Err(other) => panic!("--open with telemetry off at comptime: {other:?}"),
+            Ok(_) => panic!("--open with telemetry off at comptime was taken"),
+        }
     }
 }
