@@ -29,6 +29,8 @@ pub mod body_scopes;
 #[cfg(test)]
 mod body_host_include_tests;
 #[cfg(test)]
+mod lifetime_shadow_tests;
+#[cfg(test)]
 mod method_probe_tests;
 pub mod body_left;
 pub mod body_reads;
