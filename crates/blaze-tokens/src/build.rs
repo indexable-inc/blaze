@@ -4,9 +4,9 @@
 //!
 //! The builder's columns live in the arena its caller borrows for `'b` and do not carry it:
 //! each method that may grow one takes the [`Arena`] first, and nothing is freed (the arena's
-//! reset frees it all). The record's bytes are written once, by [`Writer`], in the arena's
-//! [`Alloc`](blaze_own::Alloc) handle, so they are the bytes the allocator-carrying builder
-//! wrote.
+//! reset frees it all). The record's bytes are written once, by [`Writer`] over the arena's
+//! [`Bump`](blaze_own::Bump) handle, and handed back as a slice of the arena, so they are the
+//! bytes the allocator-carrying builder wrote.
 
 use core::fmt;
 use core::hash::BuildHasher;
@@ -14,16 +14,12 @@ use core::mem::offset_of;
 
 use blaze_format_core::{Own, Placed, Writer, WriterOpts};
 use blaze_hash::{FixedState, FrameMap};
-use blaze_own::{AVec, Arena, FrameVec};
+use blaze_own::{Arena, FrameVec};
 
 use crate::form::{
     Ctx, CtxNode, MAX_TOKENS, NO_LEXEME, NodeRow, Origin, PAD, TOKENS_SCHEMA, TokenRange,
     TokensRoot, check_word, lexeme_span, needs_lexeme, wide,
 };
-
-/// A finished token record's bytes, in the arena's [`Alloc`](blaze_own::Alloc) handle
-/// ([`TokensBuilder::finish`]).
-pub type TokensBytes<'b> = AVec<'b, u8>;
 
 /// One token as the writer hands it over.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -211,9 +207,9 @@ impl<'b> TokensBuilder<'b> {
         Ok(())
     }
 
-    /// The record's bytes in the arena's [`Alloc`](blaze_own::Alloc) handle: equal tokens, contexts and groups
-    /// pushed in the same order give equal bytes (rule 25).
-    pub fn finish(mut self, arena: Arena<'b>) -> Result<TokensBytes<'b>, BuildError> {
+    /// The record's bytes, in the arena for `'b`: equal tokens, contexts and groups pushed in
+    /// the same order give equal bytes (rule 25). Mutable, so a test can break one field.
+    pub fn finish(mut self, arena: Arena<'b>) -> Result<&'b mut [u8], BuildError> {
         let tokens = self.len();
         for (row, group) in self.groups.iter().enumerate() {
             if crate::form::at(group.end) > tokens {
@@ -224,9 +220,9 @@ impl<'b> TokensBuilder<'b> {
         for _ in 0..PAD {
             self.words.push(&arena, parser::Tokens::EOF_WORD);
         }
-        // `Writer` is not yet arena-lived: it takes the arena's `Alloc` handle (the contract's
-        // `arena.alloc()` for code not converted).
-        let mut out = Writer::new(WriterOpts { schema: TOKENS_SCHEMA, alloc: Own(arena.alloc()), capacity: None });
+        // `Writer` grows its buffer across calls, so it holds an allocator (unmanaged-conversion
+        // step 9): the arena's `Bump` handle, whose buffer `into_bump_slice` hands back for `'b`.
+        let mut out = Writer::new(WriterOpts { schema: TOKENS_SCHEMA, alloc: Own(arena.bump()), capacity: None });
         let words = Placed::push(&mut out, &self.words);
         let lexeme_of = Placed::push(&mut out, &self.lexeme_of);
         let ctxs = Placed::push(&mut out, &self.ctxs);
@@ -253,7 +249,7 @@ impl<'b> TokensBuilder<'b> {
         };
         let written = out.push(&root);
         debug_assert_eq!(written, at);
-        Ok(out.finish(at))
+        Ok(out.finish(at).into_bump_slice())
     }
 
     /// The number of lexeme `text`: the one it was given when first seen, else the next.

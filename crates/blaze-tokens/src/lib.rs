@@ -34,6 +34,6 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use crate::build::{BuildError, NewToken, TokensBuilder, TokensBytes};
+pub use crate::build::{BuildError, NewToken, TokensBuilder};
 pub use crate::form::{Ctx, CtxNode, FORM, Lexeme, Mark, MarkOf, Origin, TOKENS_SCHEMA, TokenRange};
 pub use crate::view::{Column, DIGEST_DOMAIN, OpenError, Tokens};

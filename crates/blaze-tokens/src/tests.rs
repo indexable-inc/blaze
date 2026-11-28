@@ -13,7 +13,7 @@ use parser::SyntaxKind;
 use crate::form::TokensRoot;
 use crate::{
     Column, Ctx, CtxNode, Mark, MarkOf, NewToken, OpenError, Origin, TOKENS_SCHEMA, TokenRange,
-    Tokens, TokensBuilder, TokensBytes,
+    Tokens, TokensBuilder,
 };
 
 const ED: parser::Edition = parser::Edition::Edition2021;
@@ -85,7 +85,7 @@ const GROUPS: [TokenRange; 3] =
     [TokenRange::new(2, 10), TokenRange::new(2, 5), TokenRange::new(20, 75)];
 
 /// The round trip's record, and its three contexts in [`Want::ctx`] order.
-fn round_trip_record(arena: Arena<'_>) -> (TokensBytes<'_>, [Ctx; 3]) {
+fn round_trip_record(arena: Arena<'_>) -> (&mut [u8], [Ctx; 3]) {
     let (b, ctxs) = round_trip_builder(arena);
     (b.finish(arena).unwrap(), ctxs)
 }
@@ -126,8 +126,8 @@ fn round_trip_builder(arena: Arena<'_>) -> (TokensBuilder<'_>, [Ctx; 3]) {
 
 /// The builder's columns and lexeme table grow in the arena and never call it back: no
 /// deallocate, grow or shrink while every token, context and group goes in, counted by
-/// `testing::CountingBump` (the record's bytes, written by `Writer` in the arena's `Alloc`
-/// handle, are not yet arena-lived and are left out of the count). Prints
+/// `testing::CountingBump` (the record's bytes, written by `Writer`, whose buffer grows through
+/// the arena's `Bump` handle, are left out of the count). Prints
 /// `test tests::the_builder_never_frees_in_its_arena ... ok`.
 #[test]
 fn the_builder_never_frees_in_its_arena() {
@@ -220,7 +220,7 @@ fn offset_in<T>(bytes: &[u8], column: &[T], row: usize) -> usize {
     column[row..].as_ptr().addr() - bytes.as_ptr().addr()
 }
 
-fn two_idents(arena: Arena<'_>) -> TokensBytes<'_> {
+fn two_idents(arena: Arena<'_>) -> &mut [u8] {
     let mut b = TokensBuilder::new();
     for (text, at) in [("a", 0), ("b", 1)] {
         b.push(
@@ -256,12 +256,12 @@ fn open_refuses_a_short_payload() {
 /// table's size. Prints `test tests::open_refuses_a_lexeme_out_of_range ... ok`.
 #[test]
 fn open_refuses_a_lexeme_out_of_range() {
-    let mut bytes = two_idents(testing::arena());
+    let bytes = two_idents(testing::arena());
     let at = {
-        let root = open_as::<TokensRoot>(&bytes, TOKENS_SCHEMA).unwrap();
-        offset_in(&bytes, root.lexeme_of.follow(&bytes).unwrap(), 1)
+        let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+        offset_in(bytes, root.lexeme_of.follow(bytes).unwrap(), 1)
     };
-    bytes.as_mut_slice()[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+    bytes[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
     assert_eq!(
         Tokens::open(&bytes).unwrap_err(),
         OpenError::LexemeOutOfRange { token: 1, index: 5, lexemes: 2 }
@@ -272,12 +272,12 @@ fn open_refuses_a_lexeme_out_of_range() {
 /// Prints `test tests::open_refuses_a_range_past_the_end ... ok`.
 #[test]
 fn open_refuses_a_range_past_the_end() {
-    let mut bytes = two_idents(testing::arena());
+    let bytes = two_idents(testing::arena());
     let at = {
-        let root = open_as::<TokensRoot>(&bytes, TOKENS_SCHEMA).unwrap();
-        offset_in(&bytes, root.groups.follow(&bytes).unwrap(), 0) + 4
+        let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+        offset_in(bytes, root.groups.follow(bytes).unwrap(), 0) + 4
     };
-    bytes.as_mut_slice()[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+    bytes[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(
         Tokens::open(&bytes).unwrap_err(),
         OpenError::RangePastEnd { column: Column::Groups, row: 0, end: 9, tokens: 2 }
@@ -285,7 +285,7 @@ fn open_refuses_a_range_past_the_end() {
 }
 
 /// A record of identifiers `(text, joined)`, each in one context of `transparency`.
-fn idents<'a>(arena: Arena<'a>, tokens: &[(&str, bool)], transparency: Transparency) -> TokensBytes<'a> {
+fn idents<'a>(arena: Arena<'a>, tokens: &[(&str, bool)], transparency: Transparency) -> &'a mut [u8] {
     let mut b = TokensBuilder::new();
     let root = Ctx::root(Edition::E2021);
     let ctx = b.context(arena, node(root, MarkOf::This, transparency, Edition::E2021, false)).unwrap();
