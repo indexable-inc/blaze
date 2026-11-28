@@ -30,6 +30,22 @@ use bstd::cx::Cx;
 use crate::CliError;
 use crate::store::Store;
 
+/// Why engine_body_record.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A store error of persisting a dep/toolchain typed record after the first: the first is
+    /// kept ([`StoreTyped::persist_error`]) and fails the command (engine_export.rs `keep_roots`).
+    AfterTheFirst,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterTheFirst => "after-the-first: the first persist error of the pass is kept and returned (engine_export.rs `keep_roots`), so the command fails by it",
+        }
+    }
+}
+
 /// The form of a kept body's key: raised with `blaze_body::KEPT_VERSION` or the body's
 /// `blaze_body::VERSION`, so a record of another form is never found under a new key.
 const KEPT_FORM: &str = "blaze-cli engine kept body key 1";
@@ -522,6 +538,8 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
             Err(why) => {
                 if self.persist_error.is_none() {
                     self.persist_error = Some(why);
+                } else {
+                    bstd::error::ignored(why, Ignore::AfterTheFirst);
                 }
                 return;
             }
@@ -542,6 +560,8 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
             Err(why) => {
                 if self.persist_error.is_none() {
                     self.persist_error = Some(why);
+                } else {
+                    bstd::error::ignored(why, Ignore::AfterTheFirst);
                 }
             }
         }
