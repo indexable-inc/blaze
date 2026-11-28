@@ -889,8 +889,11 @@ fn write_output_file(
                 Ok(f) => f,
                 Err(_) => dir.create(cx, &leaf)?,
             };
-            file.append(cx, bytes, Durable::No)?;
-            file.close(cx, Durable::No)?;
+            // The file (linear) is closed before a failed append is returned, never dropped open.
+            let appended = file.append(cx, bytes, Durable::No);
+            let closed = file.close(cx, Durable::No);
+            appended?;
+            closed?;
         } else {
             dir.publish(cx, &leaf, Content::bytes(bytes), Durable::No)?;
         }
@@ -905,8 +908,11 @@ fn write_output_file(
             Ok(f) => f,
             Err(_) => checkout.create(cx, &rel)?,
         };
-        file.append(cx, bytes, Durable::No)?;
-        file.close(cx, Durable::No)?;
+        // As above: closed before a failed append is returned.
+        let appended = file.append(cx, bytes, Durable::No);
+        let closed = file.close(cx, Durable::No);
+        appended?;
+        closed?;
     } else {
         checkout.publish(cx, &rel, Content::bytes(bytes), Durable::No)?;
     }
