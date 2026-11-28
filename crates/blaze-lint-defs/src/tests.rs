@@ -185,7 +185,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
             "blaze::cold_error",
         ]
     );
-    assert_eq!(store.check("hot", Some(BLAZE_TOOL)), Checked::Tool(&hot.lints, None));
+    assert_eq!(store.check("hot", Some(BLAZE_TOOL)), Checked::Tool(hot.lints, None));
     let hot_dyn = super::lint("blaze::hot_dyn").expect("blaze-lints' lint");
     assert_eq!(store.check("hot_dyn", Some(BLAZE_TOOL)), Checked::Tool(hot_dyn.id().alone(), None));
     assert_eq!(store.group_of(hot_dyn), None);
@@ -219,7 +219,7 @@ fn the_proc_macro_lints_are_a_group_of_the_edition_lints() {
         assert!(edition.lints.iter().any(|m| std::ptr::eq(*m, *it)), "{}", it.name);
         assert!(it.is_externally_loaded, "{}: blaze-lints gives it", it.name);
     }
-    assert_eq!(store.check("proc_macro", Some(BLAZE_TOOL)), Checked::Tool(&macros.lints, None));
+    assert_eq!(store.check("proc_macro", Some(BLAZE_TOOL)), Checked::Tool(macros.lints, None));
     let level = |name: &str| lint(name).expect("blaze's lint").default_level;
     assert_eq!(level("blaze::proc_macro_fn_like"), Level::Warn);
     assert_eq!(level("blaze::proc_macro_derive"), level("blaze::proc_macro_attribute"));
@@ -354,21 +354,21 @@ fn future_incompatible() {
     assert_eq!(it.reason, Reason::FutureReleaseError(114095));
     assert!(it.report_in_deps);
     assert_eq!(
-        it.reason.reference(),
+        it.reason.reference().to_string(),
         "issue #114095 <https://github.com/rust-lang/rust/issues/114095>"
     );
     assert_eq!(
-        it.reason.explanation(Edition::Edition2021),
+        it.reason.explanation(Edition::Edition2021).to_string(),
         "this was previously accepted by the compiler but is being phased out; it will become a hard error in a future release!"
     );
     let it = lint("bare_trait_objects").unwrap().future_incompatible.unwrap();
     assert_eq!(it.reason.edition(), Some(Edition::Edition2021));
     assert_eq!(
-        it.reason.reference(),
+        it.reason.reference().to_string(),
         "<https://doc.rust-lang.org/edition-guide/rust-2021/warnings-promoted-to-error.html>"
     );
     assert_eq!(
-        it.reason.explanation(Edition::Edition2018),
+        it.reason.explanation(Edition::Edition2018).to_string(),
         "this is accepted in the current edition (Rust 2018) but is a hard error in Rust 2021!"
     );
     assert!(!lint("static_mut_refs").unwrap().future_incompatible.unwrap().explain_reason);
@@ -410,7 +410,7 @@ fn check_lint_name() {
     assert_eq!(store.check("needless_return", Some("clippy")), Checked::MissingTool);
     assert_eq!(store.check("anything", Some("rustdoc")), Checked::MissingTool);
     assert_eq!(store.check("internal", Some("rustc")), Checked::MissingTool);
-    let store = Store { internal: true, registered_tools: Vec::new() };
+    let store = Store { internal: true, registered_tools: &[] };
     assert!(
         matches!(store.check("internal", Some("rustc")), Checked::Tool(lints, None) if lints.len() == 15)
     );
@@ -511,17 +511,17 @@ mod by_scan {
         }
     }
 
-    pub(super) fn by_name(store: &Store, name: &str) -> Option<&'static Lint> {
+    pub(super) fn by_name(store: &Store<'_>, name: &str) -> Option<&'static Lint> {
         lint(name).or_else(|| {
             store.internal.then(|| internal_lints().iter().find(|it| it.name == name)).flatten()
         })
     }
 
-    pub(super) fn store_group(store: &Store, name: &str) -> Option<&'static Group> {
+    pub(super) fn store_group(store: &Store<'_>, name: &str) -> Option<&'static Group> {
         group(name).or_else(|| (store.internal && name == "rustc::internal").then(internal_group))
     }
 
-    pub(super) fn find_lints(store: &Store, name: &str) -> Option<Vec<&'static Lint>> {
+    pub(super) fn find_lints(store: &Store<'_>, name: &str) -> Option<Vec<&'static Lint>> {
         if let Some(lint) = by_name(store, name) {
             return Some(vec![lint]);
         }
@@ -531,10 +531,10 @@ mod by_scan {
             Some(Name::Ignored) => return Some(Vec::new()),
             None => {}
         }
-        store_group(store, name).map(|it| it.lints.clone())
+        store_group(store, name).map(|it| it.lints.to_vec())
     }
 
-    pub(super) fn has_lints_of(store: &Store, tool: &str) -> bool {
+    pub(super) fn has_lints_of(store: &Store<'_>, tool: &str) -> bool {
         let of = |table: &[Lint]| {
             table.iter().any(|it| it.name.split_once("::").is_some_and(|(it, _)| it == tool))
         };
@@ -557,26 +557,26 @@ mod by_scan {
         lints.iter().map(|it| it.name).collect()
     }
 
-    pub(super) fn plain(checked: Checked) -> Plain {
+    pub(super) fn plain(checked: Checked<'_>) -> Plain {
         match checked {
             Checked::Ok(lints) => Plain::Ok(names_of(lints)),
             Checked::NoLint { suggest } => Plain::NoLint(suggest),
             Checked::NoTool => Plain::NoTool,
             Checked::Renamed(it) => Plain::Renamed(it),
             Checked::Removed(it) => Plain::Removed(it),
-            Checked::Tool(lints, new) => Plain::Tool(names_of(lints), new),
+            Checked::Tool(lints, new) => Plain::Tool(names_of(lints), new.map(|it| it.to_string())),
             Checked::MissingTool => Plain::MissingTool,
         }
     }
 
     /// `Store::check` as it was, with a `String` for the complete name.
-    pub(super) fn check(store: &Store, name: &str, tool: Option<&str>) -> Plain {
+    pub(super) fn check(store: &Store<'_>, name: &str, tool: Option<&str>) -> Plain {
         if let Some(tool) = tool
             && tool != "rustc"
             && tool != "rustdoc"
             && tool != BLAZE_TOOL
             && !PREDEFINED_TOOLS.contains(&tool)
-            && !store.registered_tools.iter().any(|it| it == tool)
+            && !store.registered_tools.iter().any(|it| *it == tool)
         {
             return Plain::NoTool;
         }
@@ -714,7 +714,7 @@ fn every_name_is_found_as_by_a_scan() {
             "{name:?}"
         );
         for internal in [false, true] {
-            let store = Store { internal, registered_tools: vec!["tool".to_owned()] };
+            let store = Store { internal, registered_tools: &["tool"] };
             assert_eq!(
                 store.by_name(name.as_bytes()).map(|it| it.name),
                 by_scan::by_name(&store, name).map(|it| it.name),
@@ -758,7 +758,7 @@ fn check_is_as_by_a_scan() {
         Some("nope"),
     ];
     for internal in [false, true] {
-        let store = Store { internal, registered_tools: vec!["tool".to_owned()] };
+        let store = Store { internal, registered_tools: &["tool"] };
         for name in &names {
             // The checks of a name's tool part: `tool::name` written as rustc's attribute
             // parser splits it, and as given.
@@ -803,7 +803,7 @@ fn groups_are_as_built_by_name() {
 
 #[test]
 fn group_of_an_internal_lint() {
-    let store = Store { internal: true, registered_tools: Vec::new() };
+    let store = Store { internal: true, registered_tools: &[] };
     for lint in internal_lints() {
         let first = internal_group()
             .lints
@@ -826,7 +826,7 @@ fn tools_are_as_by_a_scan() {
         every_name().into_iter().filter_map(|it| it.split_once("::").map(|(tool, _)| tool)),
     );
     for internal in [false, true] {
-        let store = Store { internal, registered_tools: Vec::new() };
+        let store = Store { internal, registered_tools: &[] };
         for tool in &tools {
             assert_eq!(
                 store.has_lints_of(tool),
@@ -835,7 +835,7 @@ fn tools_are_as_by_a_scan() {
             );
         }
     }
-    assert!(Store { internal: true, registered_tools: Vec::new() }.has_lints_of("rustc"));
+    assert!(Store { internal: true, registered_tools: &[] }.has_lints_of("rustc"));
     assert!(!Store::default().has_lints_of("rustc"));
     assert!(Store::default().has_lints_of(BLAZE_TOOL));
     for tool in
@@ -942,18 +942,23 @@ fn lint_options_are_rustcs_flags_in_order() {
     );
     assert_eq!(options.cap, Some(Level::Warn));
     assert_eq!(LintOptions::parse(&args(&[])).unwrap(), LintOptions::default());
-    assert_eq!(LintOptions::parse(&args(&["-D"])).unwrap_err(), "Argument to option 'D' missing");
     assert_eq!(
-        LintOptions::parse(&args(&["--cap-lints", "allow", "--cap-lints=deny"])).unwrap_err(),
+        LintOptions::parse(&args(&["-D"])).unwrap_err().to_string(),
+        "Argument to option 'D' missing"
+    );
+    assert_eq!(
+        LintOptions::parse(&args(&["--cap-lints", "allow", "--cap-lints=deny"]))
+            .unwrap_err()
+            .to_string(),
         "Option 'cap-lints' given more than once"
     );
     assert_eq!(
-        LintOptions::parse(&args(&["--cap-lints", "expect"])).unwrap_err(),
+        LintOptions::parse(&args(&["--cap-lints", "expect"])).unwrap_err().to_string(),
         "unknown lint level: `expect`"
     );
     assert_eq!(
         LintOptions::parse(&args(&["--cfg", "x"])).unwrap_err(),
-        "`--cfg` is not a lint flag"
+        OptionsError::NotALintFlag { arg: "--cfg" }
     );
     assert!(LintOptions::parse(&args(&["-W", "help"])).is_err());
 }
