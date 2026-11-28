@@ -33,7 +33,15 @@
 //!   `marked_generic` (accepted): their own test, red until blaze-lower keeps a generic
 //!   parameter's attributes (`#[blaze::linear] T`); today a marked value moved into any call is
 //!   taken as consumed.
-//! - `Copy`: `copy_marked` (`CopyMarked`) / `moved_marked` (accepted).
+//! - `Copy` (its own fixture, `COPY_SOURCE`): `uses_copy_marked` (the `Copy` impl refused at
+//!   its head) / `uses_moved_marked` (accepted).
+//! - library callees that may drop an argument: `swallowed_by_get_or_insert`, `ok_or_eager`,
+//!   `inserted_over` (`Discarded`) / `kept_in_option`, `ok_or_lazy`, `replaced_over`
+//!   (accepted); a value stored through `&mut`: `stored_through_mut_dropped` (refused) /
+//!   `stored_through_mut_returned` (accepted).
+//! - a constructed error: `made_up_front` (refused) / `made_where_used` (accepted).
+//! - an awaited result: `awaited_then_returned`, `awaited_as_tail`, `linear_awaited_consumed`
+//!   (accepted) / `awaited_then_dropped` (refused).
 //! - fall-through arms: `fall_through_narrowed` (accepted) / `fall_through_holds` (`linear`),
 //!   `fall_through_error` (`must_handle`).
 //! - a copy out from behind a reference: `copied_from_behind_ref`, `copied_owned` (accepted) /
@@ -416,26 +424,6 @@ fn error_written_behind_ref(slot: &mut Option<E>) {
     *slot = Some(E::NotFound);
 }
 
-#[blaze::must_handle]
-pub enum CopyErr {
-    A,
-}
-
-impl Clone for CopyErr {
-    fn clone(&self) -> CopyErr {
-        *self
-    }
-}
-
-impl Copy for CopyErr {}
-
-fn copy_marked() -> Result<(), CopyErr> {
-    return Err(CopyErr::A);
-}
-
-fn moved_marked() -> Result<(), E> {
-    return Err(E::NotFound);
-}
 
 #[blaze::linear]
 pub struct Claim {
@@ -519,6 +507,113 @@ fn copied_from_behind_ref_dropped(r: &Rk<'_>) -> usize {
     r.n()
 }
 
+fn swallowed_by_get_or_insert(a: Result<u8, E>, b: Result<u8, E>) -> Result<(), E> {
+    let mut first: Option<E> = None;
+    if let Err(e) = a {
+        first.get_or_insert(e);
+    }
+    if let Err(e) = b {
+        first.get_or_insert(e);
+    }
+    match first {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn kept_in_option(a: Result<u8, E>) -> Result<(), E> {
+    let mut first: Option<E> = None;
+    if let Err(e) = a {
+        first = Some(e);
+    }
+    match first {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn ok_or_eager(o: Option<u8>) -> Result<u8, E> {
+    o.ok_or(E::Other(1))
+}
+
+fn ok_or_lazy(o: Option<u8>) -> Result<u8, E> {
+    o.ok_or_else(|| E::NotFound)
+}
+
+fn inserted_over(slot: &mut Option<E>) {
+    slot.insert(E::NotFound);
+}
+
+fn replaced_over(slot: &mut Option<E>) -> Option<E> {
+    slot.replace(E::NotFound)
+}
+
+fn put(slot: &mut Option<E>, e: E) -> u8 {
+    let _ = slot;
+    let _ = e;
+    0
+}
+
+fn stored_through_mut_dropped(a: Result<u8, E>) {
+    let mut slot: Option<E> = None;
+    if let Err(e) = a {
+        put(&mut slot, e);
+    }
+}
+
+fn stored_through_mut_returned(a: Result<u8, E>) -> Option<E> {
+    let mut slot: Option<E> = None;
+    if let Err(e) = a {
+        put(&mut slot, e);
+    }
+    slot
+}
+
+pub fn read_op() -> Result<u8, u8> {
+    Ok(1)
+}
+
+fn made_up_front() -> Result<u8, E> {
+    let fail = E::Other(3);
+    match read_op() {
+        Ok(v) => return Ok(v),
+        Err(_) => return Err(fail),
+    }
+}
+
+fn made_where_used() -> Result<u8, E> {
+    match read_op() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(E::Other(3)),
+    }
+}
+
+async fn fetch() -> Result<u8, E> {
+    f()
+}
+
+async fn awaited_then_returned() -> Result<u8, E> {
+    let result = fetch().await;
+    result
+}
+
+async fn awaited_as_tail() -> Result<u8, E> {
+    fetch().await
+}
+
+async fn awaited_then_dropped() {
+    let _ = fetch().await;
+}
+
+async fn open_later() -> Txn {
+    Txn::open()
+}
+
+async fn linear_awaited_consumed() {
+    let t = open_later().await;
+    t.commit();
+}
+
 fn main() {}
 "#;
 
@@ -526,12 +621,51 @@ fn main() {}
 type Verdict = (Vec<&'static str>, Option<BorrowRefused>, Vec<&'static str>);
 
 fn verdicts(names_wanted: &[&str]) -> Vec<(String, Verdict)> {
+    verdicts_in(SOURCE, names_wanted, true).into_iter().map(|(n, v, _)| (n, v)).collect()
+}
+
+/// A marked type with a `Copy` impl (linear.md rule 9): refused at the impl's head (heads.rs
+/// `impl_`). `uses_copy_marked` names it; CONTROL `uses_moved_marked` names the same shape of
+/// type without the impl, in the same crate (the refusal is the impl's, not the crate's).
+const COPY_SOURCE: &str = r#"
+#[blaze::must_handle]
+pub enum CopyErr {
+    A,
+}
+
+impl Clone for CopyErr {
+    fn clone(&self) -> CopyErr {
+        *self
+    }
+}
+
+impl Copy for CopyErr {}
+
+#[blaze::must_handle]
+pub enum MovedErr {
+    A,
+}
+
+fn uses_copy_marked() -> Result<(), CopyErr> {
+    return Err(CopyErr::A);
+}
+
+fn uses_moved_marked() -> Result<(), MovedErr> {
+    return Err(MovedErr::A);
+}
+
+fn main() {}
+"#;
+
+/// Each named body of `source` checked: its verdict, and everything said of it (its types'
+/// outcome, its findings, its refusal) as one text. `clean_types`: assert the types are clean.
+fn verdicts_in(source: &'static str, names_wanted: &[&str], clean_types: bool) -> Vec<(String, Verdict, String)> {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
     let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
     let root = "/linear/src/main.rs";
-    let files = [(root.to_owned(), SOURCE.to_owned())];
+    let files = [(root.to_owned(), source.to_owned())];
     let user = UserCrate {
         name: "linear",
         dir: "/linear/",
@@ -543,18 +677,33 @@ fn verdicts(names_wanted: &[&str]) -> Vec<(String, Verdict)> {
     let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("fixture names");
-    let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+    let sources = [SourceFile { path: "src/main.rs", text: source }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
     let mut out = Vec::new();
+    let mut world = match ProjectWorld::new(&names, &frame, &sources, alloc) {
+        Ok(w) => w,
+        // A head refused while the world is made (a case that is not `clean_types`): said for
+        // each body asked.
+        Err(e) if !clean_types => {
+            for &name in names_wanted {
+                out.push((name.to_owned(), (Vec::new(), None, Vec::new()), std::format!("{e:?}")));
+            }
+            return out;
+        }
+        Err(e) => panic!("body checker: {e:?}"),
+    };
     for &name in names_wanted {
         let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect("fixture body");
         let (types, borrows) = world.check_borrows(BodyRef::Free(key), alloc);
-        assert!(types.is_clean(), "{name}'s types: {types:?}");
+        if clean_types {
+            assert!(types.is_clean(), "{name}'s types: {types:?}");
+        }
         let codes: Vec<&'static str> = borrows.findings.iter().map(|d| d.code).collect();
-        std::println!("{name}: codes {codes:?}, refused {:?}", borrows.refused.as_ref().map(|r| std::format!("{r}")));
+        let refused_said = borrows.refused.as_ref().map(|r| std::format!("{r}"));
+        std::println!("{name}: codes {codes:?}, refused {refused_said:?}");
         let texts: Vec<&'static str> = borrows.findings.iter().map(|d| d.text).collect();
-        out.push((name.to_owned(), (codes, borrows.refused, texts)));
+        let said = std::format!("{types:?} {codes:?} {texts:?} {refused_said:?}");
+        out.push((name.to_owned(), (codes, borrows.refused, texts), said));
     }
     out
 }
@@ -735,15 +884,24 @@ fn an_ungathered_adt_is_named_by_path() {
     assert_eq!(row.range(), None);
 }
 
-/// D1: a marked type that is `Copy` is its own finding (`CopyMarked`), at its first expression:
-/// `Err(CopyErr::A)` copies, so the moved-from temporary is a second error. Control:
-/// `moved_marked` (the same with the non-`Copy` `E`: the value moves into the `Err`, accepted).
-/// Removing `impl Copy for CopyErr {}` makes `copy_marked` accepted.
+/// D1, at the definition (linear.md rule 9): `impl Copy for CopyErr {}` of a must-handle type
+/// is refused at the impl's head (heads.rs `impl_`), so `uses_copy_marked`, whose check asks
+/// whether `CopyErr` is `Copy`, says that refusal. CONTROL `uses_moved_marked`: the same shape
+/// with `MovedErr`, no `Copy` impl, in the same crate: accepted, and nothing of the refusal said
+/// (it is the impl's, not the crate's). Removing `impl Copy for CopyErr {}` makes
+/// `uses_copy_marked` accepted too. The body check's `CopyMarked` (linear.rs `check_prepared`)
+/// is the backstop for a marked type whose head was not made before its `Copy` impl's.
 #[test]
-fn a_copy_marked_type_is_refused() {
-    let rows = verdicts(&["copy_marked", "moved_marked"]);
-    found_saying(&rows, "copy_marked", "type is `Copy`");
-    accepted(&rows, "moved_marked");
+fn a_copy_impl_of_a_marked_type_is_refused_at_its_head() {
+    let rows = verdicts_in(COPY_SOURCE, &["uses_copy_marked", "uses_moved_marked"], false);
+    let said = |n: &str| rows.iter().find(|r| r.0 == n).expect("checked above").2.clone();
+    let refusal = "`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type";
+    let copy = said("uses_copy_marked");
+    assert!(copy.contains(refusal), "`uses_copy_marked`: the head's refusal said: {copy}");
+    let moved = said("uses_moved_marked");
+    assert!(!moved.contains(refusal), "`uses_moved_marked`: nothing of the refusal: {moved}");
+    let (codes, refused, _) = &rows.iter().find(|r| r.0 == "uses_moved_marked").expect("checked above").1;
+    assert!(!codes.contains(&"must_handle") && refused.is_none(), "`uses_moved_marked` accepted: {moved}");
 }
 
 /// D2: a failed arm `V(.., p, ..)` with one refutable field proves, under `V`, that the field is
@@ -752,6 +910,69 @@ fn a_copy_marked_type_is_refused() {
 /// arm, the rest hold nothing) accepted / CONTROLS `fall_through_holds` (`Mine` reaches `_`: a
 /// `linear` finding) and `fall_through_error` (a must-handle error reaching `_` is still
 /// dropped there: `_` proves no variant of an error handled, only that it is not the ones above).
+/// M1 (linear.md rule 4, "Library callees"): a library method that may drop a by-value marked
+/// argument by a state the check does not follow is `Discarded`:
+/// - `swallowed_by_get_or_insert` (the second error dropped when `first` is `Some`) / CONTROL
+///   `kept_in_option` (`first = Some(e)`, then matched: accepted);
+/// - `ok_or_eager` (`ok_or(E::Other(1))` drops the error when `Some`) / CONTROL `ok_or_lazy`
+///   (`ok_or_else(|| ..)`: made only when needed, accepted);
+/// - `inserted_over` (`Option::insert` drops the old value behind the `&mut`) / CONTROL
+///   `replaced_over` (`replace` returns it: accepted).
+///
+/// And a marked value given to a call lent `&mut q` makes `q` hold what its type can:
+/// `stored_through_mut_dropped` (`put(&mut slot, e)`, `slot` dropped at its scope's end: a
+/// `must_handle` finding) / CONTROL `stored_through_mut_returned` (`slot` returned: accepted).
+/// Removing the `lends` refill in linear.rs `Pass::step` makes the first accepted (the miss).
+#[test]
+fn a_library_method_that_may_drop_its_argument_is_a_discard() {
+    let rows = verdicts(&[
+        "swallowed_by_get_or_insert",
+        "kept_in_option",
+        "ok_or_eager",
+        "ok_or_lazy",
+        "inserted_over",
+        "replaced_over",
+        "stored_through_mut_dropped",
+        "stored_through_mut_returned",
+    ]);
+    for n in ["swallowed_by_get_or_insert", "ok_or_eager", "inserted_over"] {
+        found_saying(&rows, n, "may drop it without returning it");
+        refused_by(&rows, n, "must_handle");
+    }
+    refused_by(&rows, "stored_through_mut_dropped", "must_handle");
+    for n in ["kept_in_option", "ok_or_lazy", "replaced_over", "stored_through_mut_returned"] {
+        accepted(&rows, n);
+    }
+}
+
+/// M3: a must-handle value is live from its construction: `made_up_front` (`let fail =
+/// E::Other(3);` before the `match`, dropped on the `Ok` exit) is a `must_handle` finding /
+/// CONTROL `made_where_used` (the error made in the `Err` arm: accepted).
+#[test]
+fn a_constructed_error_is_live_from_its_construction() {
+    let rows = verdicts(&["made_up_front", "made_where_used"]);
+    refused_by(&rows, "made_up_front", "must_handle");
+    accepted(&rows, "made_where_used");
+}
+
+/// F1/F2 (linear.md rule 5): an `.await`'s own result is made at the resumption, so it is not
+/// live across its suspension (linear.rs `EdgeFact::Pending`: `Poll::Pending` holds nothing):
+/// `awaited_then_returned` (`let result = fetch().await; result`), `awaited_as_tail`
+/// (`fetch().await` as the tail) and `linear_awaited_consumed` (a linear value awaited, then
+/// consumed) are accepted. CONTROLS: `awaited_then_dropped` (`let _ = fetch().await;`: the
+/// result is tracked after the resumption, a `must_handle` finding); `async_across_await` (a
+/// linear value made before an `.await` and consumed after it: `linear`) and
+/// `async_consumed_first` (consumed before it: accepted), in `async_bodies_are_checked_as_flows`.
+/// Removing the `Pending` facts makes the three accepted cases `Dropped` at their `.await`.
+#[test]
+fn an_awaited_result_is_made_at_the_resumption() {
+    let rows = verdicts(&["awaited_then_returned", "awaited_as_tail", "linear_awaited_consumed", "awaited_then_dropped"]);
+    for n in ["awaited_then_returned", "awaited_as_tail", "linear_awaited_consumed"] {
+        accepted(&rows, n);
+    }
+    refused_by(&rows, "awaited_then_dropped", "must_handle");
+}
+
 #[test]
 fn a_fall_through_arm_holds_only_what_is_left() {
     let rows = verdicts(&["fall_through_narrowed", "fall_through_holds", "fall_through_error"]);

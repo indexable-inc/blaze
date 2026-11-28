@@ -25,7 +25,9 @@
 //!
 //! **Async.** An `async fn`'s root block is lowered as the borrow check lowers it (coroutine.rs
 //! `lower_async_linear`) and checked like any body, with rule 5 at each `Suspend`: a linear
-//! value live there is a finding ([`LinearKind::InCoroutine`]); the cancel edge (the future
+//! value live there is a finding ([`LinearKind::InCoroutine`]); an `.await`'s own result is
+//! made at the resumption (its poll's `Pending` edge holds nothing, `EdgeFact::Pending`), so
+//! only a value made before the `.await` and ended after it is live there; the cancel edge (the future
 //! dropped there) is followed holding nothing, as unwinding is not walked (rule 3; a must-handle
 //! error dropped by a cancellation is not the body's drop, errors-must-be-handled.md phase 2).
 //!
@@ -138,6 +140,17 @@ pub enum Callee {
     /// checked (the error is its parameter), so the call hands the error on; anything else there
     /// (a path, a local) is taken as [`Callee::DiscardsError`].
     ErrorToClosure,
+    /// A library method that may drop a by-value argument without returning it, depending on
+    /// a state the check does not follow (`Option::get_or_insert(v)` drops `v` when the option
+    /// is `Some`; `ok_or(e)`, `unwrap_or(d)`, `map_or(d, f)`, `or(o)`, `and(o)`, `xor(o)`,
+    /// `zip(o)`, `get_or_insert_with(f)` likewise): each by-value argument, the receiver
+    /// included, that holds a marked value is [`LinearKind::Discarded`] (linear.md rule 4,
+    /// "Library callees").
+    MayDropArgs,
+    /// A library method that drops what its `&mut` receiver holds (`Option::insert`'s old value,
+    /// `truncate`, `clear`): when the receiver's pointee type holds a marked value, that is
+    /// [`LinearKind::Discarded`].
+    DropsHeld,
 }
 
 /// The check's questions (front2 borrow_linear.rs answers them from the head records). `None`:
@@ -789,6 +802,10 @@ enum EdgeFact {
     Is { at: Place, pat: PatId, unguarded: bool },
     /// The row is not variant `v`.
     Not { at: Place, v: u32 },
+    /// The row is an `.await`'s poll result on its `Pending` edge: `Poll::Pending` holds
+    /// nothing (core/src/task/poll.rs), so the row is empty there (rule 5, "the awaited call's
+    /// own result is made at the resumption").
+    Pending { at: Place },
 }
 
 struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
@@ -811,6 +828,10 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     aggs: Vec<(Stmt, Option<u32>, Vec<u32, A>), A>,
     /// Per call range: what its callee does.
     calls: Vec<(u32, u32, Callee), A>,
+    /// Per `&mut` borrow into a whole local (`l = &mut q`, two-phase included): `(l, q)`,
+    /// sorted. A call given `l` may store into `q` anything `q`'s type holds
+    /// (`first.get_or_insert(e)`, `v.push(e)` through an autoref), so `q` is filled after it.
+    lends: Vec<(u32, Place), A>,
     alloc: A,
 }
 
@@ -839,6 +860,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             edges: Vec::new_in(alloc),
             aggs: Vec::new_in(alloc),
             calls: Vec::new_in(alloc),
+            lends: Vec::new_in(alloc),
             alloc,
         };
         for _ in 0..flow.locals {
@@ -905,6 +927,29 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             let (Some(on), Some(&Pat::Or { alts })) = (p.switch_on(s), lower.body.pats.get(pat.ix())) else { continue };
             for (i, &a) in lower.body.pat_lists.get(alts.range()).unwrap_or(&[]).iter().enumerate() {
                 p.edges.push((s, i as u32, EdgeFact::Is { at: on, pat: a, unguarded: false }));
+            }
+        }
+        // Each `&mut` borrow into a whole local ([`Pass::lends`]).
+        for row in flow.stmts.iter() {
+            if let StmtKind::Assign { dest, value: Value::Borrow { kind: blaze_flow::BorrowKind::Mut | blaze_flow::BorrowKind::TwoPhase, place, .. } } = row.kind
+                && flow.places[dest.index()].parent.is_none()
+            {
+                p.lends.push((flow.places[dest.index()].local.index() as u32, place));
+            }
+        }
+        p.lends.sort_unstable_by_key(|&(l, q)| (l, q.index()));
+        // Each `.await`'s poll switch (coroutine.rs `await_done`: `Switch r -> [Ready, Pending]`,
+        // `r` the temporary of role `Result`): on the `Pending` edge `r` holds nothing, so its
+        // `StorageDead` there before the `Suspend` drops nothing.
+        for (i, row) in flow.stmts.iter().enumerate() {
+            let StmtKind::Switch { on, .. } = row.kind else { continue };
+            let pr = flow.places[on.index()];
+            if pr.parent.is_some() {
+                continue;
+            }
+            let Some(&crate::identity::Identity::Temp(e, crate::identity::Role::Result)) = lower.identity.get(pr.local.index()) else { continue };
+            if matches!(lower.body.exprs.get(e.ix()), Some(Expr::Await(_))) {
+                p.edges.push((Stmt(i as u32), 1, EdgeFact::Pending { at: on }));
             }
         }
         p.edges.sort_unstable_by_key(|&(s, k, _)| (s, k));
@@ -1400,6 +1445,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
+    /// What the type behind reference row `p` holds (0 when `p` is no reference).
+    fn pointee_holds(&mut self, p: Place) -> u8 {
+        let Some(t) = self.ty.get(p.index()).copied().flatten() else { return 0 };
+        match self.types.tys.node(t) {
+            Ok(PNode::Ref(_, inner)) => self.types.holds(inner),
+            _ => 0,
+        }
+    }
+
     /// The moved place's rows cleared, and every row above it no longer whole.
     fn moved(&self, st: &mut [u8], p: Place) {
         self.zero(st, p);
@@ -1472,6 +1526,17 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             }
             StmtKind::Call { args, dest } => {
                 let kind = self.calls.iter().find(|&&(lo, hi, _)| lo == row.span.lo && hi == row.span.hi).map(|&(_, _, c)| c);
+                if kind == Some(Callee::DropsHeld)
+                    && let Some(&(Operand::Move(p) | Operand::Copy(p))) = self.flow.ops(args).first()
+                {
+                    let h = self.pointee_holds(p);
+                    if h != 0
+                        && let Some(out) = out.as_deref_mut()
+                    {
+                        Self::found(out, row.span, LinearKind::Discarded, h);
+                    }
+                }
+                let mut given = 0u8;
                 for (j, &o) in self.flow.ops(args).iter().enumerate() {
                     let Operand::Move(p) = o else { continue };
                     let c = self.content(st, p);
@@ -1486,9 +1551,39 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                                 Self::found(out, row.span, LinearKind::Discarded, M);
                             }
                         }
+                        // The other argument of `unwrap_or(d)`, `map_or(d, f)`, `or(o)`, `and(o)`:
+                        // dropped by the `Result`'s variant, as the `Err` is.
+                        Some(Callee::MayDropArgs) | Some(Callee::DiscardsError) if c != 0 && (j > 0 || kind == Some(Callee::MayDropArgs)) => {
+                            if let Some(out) = out.as_deref_mut() {
+                                Self::found(out, row.span, LinearKind::Discarded, c);
+                            }
+                        }
                         _ => {}
                     }
+                    given |= c;
                     self.moved(st, p);
+                }
+                // A marked value given by value to a call that is also lent `&mut q` may now be
+                // held by `q` (`first.get_or_insert(e)`, `v.push(e)`): `q` holds what its type
+                // can, so its drop is the finding (linear.md rule 4, "Library callees"). A call
+                // given no marked value (`take`, `drain`) stores none.
+                if given != 0 && !matches!(kind, Some(Callee::Forgets | Callee::DropsHeld)) {
+                    for &o in self.flow.ops(args).iter() {
+                        let (Operand::Move(a) | Operand::Copy(a)) = o else { continue };
+                        let ar = self.flow.places[a.index()];
+                        if ar.parent.is_some() {
+                            continue;
+                        }
+                        let l = ar.local.index() as u32;
+                        let lo = self.lends.partition_point(|&(x, _)| x < l);
+                        let hi = self.lends.partition_point(|&(x, _)| x <= l);
+                        for i in lo..hi {
+                            let q = self.lends[i].1;
+                            if !self.untracked(q) {
+                                self.fill(st, q);
+                            }
+                        }
+                    }
                 }
                 self.write_dest(st, dest, s, out.as_deref_mut());
                 if !self.untracked(dest) {
@@ -1670,6 +1765,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     fn apply_fact(&mut self, st: &mut [u8], fact: EdgeFact) {
         match fact {
             EdgeFact::Is { at, pat, unguarded } => self.narrow(st, at, pat, unguarded, 0),
+            EdgeFact::Pending { at } => {
+                if !self.untracked(at) {
+                    self.zero(st, at);
+                }
+            }
             EdgeFact::Not { at, v } => {
                 if self.untracked(at) {
                     return;

@@ -14,7 +14,9 @@
 //! - `error_adapters_hand_the_error_on` (the 2,099 blaze-cli rows of check-15): `map_err_wrap`,
 //!   `map_err_fields`, `map_err_path`, `unwrap_or_else_panics`, `param_by_variant`,
 //!   `ok_or_else_unmarked` accepted / CONTROLS `map_err_wild` (`|_|`: the `_` moves nothing, as
-//!   `let _ =`), `map_err_logged` (read by reference, then `Outer::Other`), `unwrap_or_else_default`
+//!   `let _ =`), `map_err_logged` (read by reference, then `Outer::Other`), `map_err_formatted`
+//!   (`Said::Text(format!("{e}"))`: formatting reads by reference; CONTROL of it
+//!   `map_err_formatted_kept`, formatted then moved into `Outer::Store`), `unwrap_or_else_default`
 //!   (`|_| 0`), `param_variant_wild` (an `_` arm), `unwrap_or_else_path` (a fn path where the
 //!   closure was: a discard at the call, linear.rs `closure_arg`).
 //! - `captures_are_consumed_where_they_live`: `by_ref_capture` (the closure borrows, the owner
@@ -128,6 +130,30 @@ fn map_err_logged() -> Result<u8, Outer> {
     f().map_err(|e| {
         let _seen = &e;
         Outer::Other
+    })
+}
+
+impl core::fmt::Display for E {
+    fn fmt(&self, w: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            E::NotFound => w.write_str("not found"),
+            E::Other(n) => write!(w, "other {n}"),
+        }
+    }
+}
+
+pub enum Said {
+    Text(String),
+}
+
+fn map_err_formatted() -> Result<u8, Said> {
+    f().map_err(|e| Said::Text(format!("{e}")))
+}
+
+fn map_err_formatted_kept() -> Result<u8, Outer> {
+    f().map_err(|e| {
+        let _said = format!("{e}");
+        Outer::Store(e)
     })
 }
 
@@ -358,11 +384,15 @@ fn error_adapters_hand_the_error_on() {
         "param_by_variant",
         "param_variant_wild",
         "ok_or_else_unmarked",
+        "map_err_formatted",
+        "map_err_formatted_kept",
     ]);
-    for n in ["map_err_wrap", "map_err_fields", "map_err_path", "unwrap_or_else_panics", "param_by_variant", "ok_or_else_unmarked"] {
+    for n in ["map_err_wrap", "map_err_fields", "map_err_path", "unwrap_or_else_panics", "param_by_variant", "ok_or_else_unmarked", "map_err_formatted_kept"] {
         clean(&rows, n);
     }
-    for n in ["map_err_wild", "map_err_logged", "unwrap_or_else_default", "param_variant_wild"] {
+    // M2: `format!("{e}")` reads `e` by reference (a consume it is not), so the closure that
+    // only formats it drops it: `Dropped` inside the closure.
+    for n in ["map_err_wild", "map_err_logged", "unwrap_or_else_default", "param_variant_wild", "map_err_formatted"] {
         found_saying(&rows, n, "must_handle", "a must-handle error is dropped here");
     }
     found_saying(&rows, "unwrap_or_else_path", "must_handle", "discards the `Err`");

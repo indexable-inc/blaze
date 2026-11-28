@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 and 8 (closure bodies as their own flows) on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, nested async blocks and async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
+summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 (an awaited result made at the resumption), 8 (closure bodies as their own flows) and 9 (`Copy` refused at the impl's head), rule 4's interim library-callee list (`Option::get_or_insert` and the like are discards), on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, nested async blocks and async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
 date: 2026-11-02
 ---
 # Lane linear: `#[blaze::linear]`
@@ -167,6 +167,14 @@ read list. The fixture `crates/blaze-real/extensions/a_linear.rs` expects a refu
    consume it. The cancel edge (the future dropped there) is not the body's drop of a
    must-handle error: it is followed holding nothing, as an unwind is.
 
+   Precisely: a linear value is refused at a suspension only when a local or temporary holds it
+   ACROSS that suspension, made before the `.await` and ended after it. The awaited call's own
+   result is made at the resumption: the poll's result is `Poll::Pending` on the edge that
+   suspends, which holds nothing, so `let r = op().await; r` and `op().await` as an `async
+   fn`'s tail hold nothing at the suspension (blaze-flow-lower linear.rs `EdgeFact::Pending`,
+   on the `Pending` edge of each `.await`'s poll switch, coroutine.rs `await_done`). After the
+   resumption the result is tracked as any call's: `let _ = op().await;` drops it.
+
 6. **An error exit abandons.** In a body that returns a `Result` or an `Option`, the exit
    that returns the failure abandons the live values that have an abandonment path: they are
    dropped there as a panic drops them, and that is no error. The exit is recognised on built
@@ -261,11 +269,12 @@ read list. The fixture `crates/blaze-real/extensions/a_linear.rs` expects a refu
    second value made where nothing moves (`return Err(E::A)` leaves the temporary it copied
    from), so "ended exactly once" has no meaning for it. The type is refused, not its copies
    tracked: tracking would make every read of the value a new obligation, which is no rule a
-   reader can follow. Built (2026-11-28, uncompiled) per body: the first expression or pattern
-   of such a type in a checked body is a `CopyMarked` finding, and the derived `clone`'s body
-   is one of them. The end design refuses it once at the definition (heads.rs, where the marks
-   are read; not built); no marked type in blaze's tree is `Copy` today (blaze-cas `ImageError`
-   lost its `Copy` on 2026-11-28).
+   reader can follow. Built (2026-11-28, uncompiled) at the definition: a positive `Copy` impl
+   (written or derived) whose self type is a marked ADT is refused at the impl's head (front2
+   heads.rs `impl_`, `Why::Program`), once. The body check's `CopyMarked` (the first
+   expression or pattern of such a type in a checked body) stays as the backstop for an impl
+   whose self type's head was not made before it. No marked type in blaze's tree is `Copy`
+   today (blaze-cas `ImageError` lost its `Copy` on 2026-11-28).
 
 ## Design choice and prior art
 
@@ -352,8 +361,35 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   rows a pass saw are dumped per statement through the borrow check's `check_borrows_shown`
   sink (linear.rs `Pass::show_rows`; test `front2_closure_linear.rs`
   `the_rows_dump_shows_each_statement`).
-- **Not built, lenient (the one hole).** Rule 4: a marked value moved into any call is taken as
-  consumed, a generic callee included (`Vec::push`, `keep<T>`): blaze-lower drops attributes on
+- **Library callees (rule 4's interim list; 2026-11-28, uncompiled).** A callee's body is not
+  followed, so what it does with a marked value given by value comes from one list
+  (borrow_linear.rs `callee_kind`):
+  - `Forgets` (`Forgotten`): `core::mem::forget`, `core::mem::drop`, `ManuallyDrop::new`,
+    `Box::leak`.
+  - `DiscardsError` (`Discarded`): `Result`'s `ok`, `unwrap_or`, `unwrap_or_default`, `map_or`,
+    `or`, `and`, and `unwrap_or_else`/`map_or_else` given no closure expression: the receiver's
+    `Err`, and any other by-value argument holding a marked value (`unwrap_or(d)` drops `d`
+    when `Ok`).
+  - `MayDropArgs` (`Discarded`): `Option`'s `get_or_insert`, `get_or_insert_with`, `ok_or`,
+    `unwrap_or`, `map_or`, `or`, `and`, `xor`, `zip`: each by-value argument, the receiver
+    included, that holds a marked value (each may drop it by the option's state).
+  - `DropsHeld` (`Discarded`): `Option::insert` (the old value), and any inherent `truncate` or
+    `clear`: when the `&mut` receiver's pointee type holds a marked value.
+  - Everything else (an unknown library callee, a trait method, a callee of this crate) is
+    `Plain`: what it is given by value is consumed. `replace`, `take`, `push`, `pop` are fine
+    under it (they return or keep the value). This is the hole.
+
+  A container: a marked value given by value to a call that is also lent `&mut q` (an autoref
+  `q.push(e)`, `put(&mut q, e)`) makes `q` hold what its type can, so `q`'s drop is the finding
+  (linear.rs `Pass::lends`). A container made by a call (`Vec::new()`) already holds what its
+  type can; one made by `None` holds nothing until such a call. Not followed: a `&mut` held in a
+  local (`let r = &mut q; r.push(e)` lends through a `Deref`, untracked). A marked value passed
+  as a constant operand (a unit variant `E::A` written as the argument) gives no content to the
+  call, so a `MayDropArgs` call of one is not found (follow-up). The end design is the pinned
+  library's own marks (rule 4's per-impl admission): `get_or_insert` is then in no marked impl
+  and refused for a marked payload, and the list goes.
+- **Not built, lenient (the one hole).** Rule 4: a marked value moved into any other call is
+  taken as consumed, a generic callee included (`keep<T>`): blaze-lower drops attributes on
   generic parameters, so `#[blaze::linear] T` cannot be read. Associated-type fields hold
   nothing. A coarse flow (`Lowered::coarse`) turns a body with a linearity finding into a
   `Stricter` refusal (never a pass).

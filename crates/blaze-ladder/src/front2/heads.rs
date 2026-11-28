@@ -1169,6 +1169,14 @@ pub(crate) fn valid_range_of(path: &str, args: &str, kind: tc::AdtKind, out: &mu
     Ok(())
 }
 
+/// Whether `key` is the lang item `lang` of its crate (question 15, [`NamesSource::each_lang`]).
+fn is_lang_item<'n, S: NamesSource<'n>>(names: S, key: LibKey, lang: &str) -> bool {
+    let Some(krate) = names.crate_of(key) else { return false };
+    let mut found = false;
+    names.each_lang(krate, &mut |n, k| found |= n == lang && k == key);
+    found
+}
+
 /// Whether an attribute's path, as written, is `blaze::<name>` (spaces around `::` allowed).
 fn is_blaze_attr(path: &str, name: &str) -> bool {
     path.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == name)
@@ -6372,6 +6380,22 @@ impl<'n> Store<'n> {
             }
             None => (None, tc::ArgsAfterSelf::NONE, None),
         };
+        // linear.md rule 9: a `Copy` impl (written or derived) of a `#[blaze::linear]` or
+        // `#[blaze::must_handle]` type is refused at its definition: each read of a `Copy` value
+        // makes a second one, so nothing holds it to being ended once. The body check's
+        // `LinearKind::CopyMarked` stays as the backstop for a self type whose head is not made
+        // before this impl's.
+        if let Some(&(tk, _)) = written.as_ref()
+            && matches!(polarity, tc::ImplPolarity::Positive)
+            && let Ok(PNode::Adt(sk, _)) = self.tys.view().node(self_ty)
+            && self.adts.get(&sk).is_some_and(|row| row.linear.linear() || row.linear.must_handle())
+            && is_lang_item(names, tk, "copy")
+        {
+            return Err(Why::Program(
+                Box::from("`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type: each read of it makes a second value, so no check can hold it to being ended once; remove `Copy` (and a derived `Clone`, if nothing needs it) from the type (linear.md \"Copy\")"),
+                whole,
+            ));
+        }
         // The where clauses' and the members' `Self::X` read the impl's trait (types.rs
         // `SelfTy::Ty`); an inherent impl's (`written` `None`) names none (types.rs: "names no
         // associated type of the impl").

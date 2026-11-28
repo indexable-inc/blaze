@@ -63,6 +63,16 @@ const RESULT_DISCARDS: [&str; 6] = ["ok", "unwrap_or", "unwrap_or_default", "map
 /// (`Callee::ErrorToClosure`): a closure there has its body checked (linear.md rule 8), so the
 /// error is its to handle; anything else there is taken as a discard.
 const RESULT_TO_CLOSURE: [&str; 2] = ["unwrap_or_else", "map_or_else"];
+/// The methods of core's inherent `Option` impls that may drop a by-value argument (the
+/// receiver included) without returning it, by a state the check does not follow
+/// (`Callee::MayDropArgs`; linear.md rule 4, "Library callees"): `get_or_insert(v)` and
+/// `get_or_insert_with(f)` drop `v`/`f` when the option is `Some`, `ok_or(e)`, `unwrap_or(d)`,
+/// `map_or(d, f)` and `or(o)` drop the argument when it is `Some`, `and(o)` drops the payload
+/// or `o`, `xor(o)` and `zip(o)` drop both when both are `Some` (or one when the other is not).
+const OPTION_MAY_DROP: [&str; 9] = ["get_or_insert", "get_or_insert_with", "ok_or", "unwrap_or", "map_or", "or", "and", "xor", "zip"];
+/// The inherent methods, of any type, that drop what their `&mut` receiver holds
+/// (`Callee::DropsHeld`): `truncate` and `clear` of every collection.
+const DROPS_HELD: [&str; 2] = ["truncate", "clear"];
 
 struct Node {
     key: tc::ItemKey,
@@ -284,11 +294,12 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     file_reads(&g.s, reads);
     g.s.consumes = r.store.fns.get(&body.owner).is_some_and(|f| f.qualifiers.consumes());
     let ok_variant = r.index.lang("Ok").map(checker_of);
+    let some_variant = r.index.lang("Some").map(checker_of);
     for &k in done.callees.column::<1>().iter() {
         if g.s.callees.iter().any(|&(x, _)| x == k) {
             continue;
         }
-        let c = callee_kind(r, langs, ok_variant, k)?;
+        let c = callee_kind(r, langs, ok_variant, some_variant, k)?;
         if c != Callee::Plain {
             g.s.callees.push((k, c));
         }
@@ -516,24 +527,35 @@ fn unmarked() -> LinearAdt {
     LinearAdt { mark: Mark::None, holds: Holds::default(), is_enum: false, variants: 0, boxed: false, holder: false }
 }
 
-/// What callee `k` does to a marked value it is given by value. A member's impl head is made
-/// when the store lacks it; one that cannot be made is no answer (`Err`), never `Plain`.
-fn callee_kind<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, langs: BorrowLangs, ok_variant: Option<tc::ItemKey>, k: tc::ItemKey) -> Result<Callee, FactUnread> {
+/// What callee `k` does to a marked value it is given by value (linear.md rule 4, "Library
+/// callees"): `Forgets`, `DiscardsError`/`ErrorToClosure` (a `Result` method), `MayDropArgs`
+/// (an `Option` method of [`OPTION_MAY_DROP`]), `DropsHeld` (`Option::insert`, and any
+/// inherent method of [`DROPS_HELD`]); every other callee is `Plain`: what it is given by
+/// value is taken as consumed. A member's impl head is made when the store lacks it; one that
+/// cannot be made is no answer (`Err`), never `Plain`.
+fn callee_kind<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    langs: BorrowLangs,
+    ok_variant: Option<tc::ItemKey>,
+    some_variant: Option<tc::ItemKey>,
+    k: tc::ItemKey,
+) -> Result<Callee, FactUnread> {
     let member = match r.keys.origin(k) {
         Some(Origin::Member { container, name, .. }) => {
             let name: &str = name;
             let to_closure = RESULT_TO_CLOSURE.contains(&name);
-            Some((*container, name == "leak", name == "new", RESULT_DISCARDS.contains(&name) || to_closure, to_closure))
+            let on_option = OPTION_MAY_DROP.contains(&name) || name == "insert";
+            Some((*container, name == "leak", name == "new", RESULT_DISCARDS.contains(&name) || to_closure, to_closure, on_option, DROPS_HELD.contains(&name), name == "insert"))
         }
         _ => None,
     };
-    let Some((container, leak, new, discards, to_closure)) = member else {
+    let Some((container, leak, new, discards, to_closure, on_option, drops_held, insert)) = member else {
         return Ok(match ItemShown::of(r.names, &*r.keys, k).path() {
             Some("core::mem::forget" | "core::mem::drop") => Callee::Forgets,
             _ => Callee::Plain,
         });
     };
-    if !(leak || new || discards) {
+    if !(leak || new || discards || on_option || drops_held) {
         return Ok(Callee::Plain);
     }
     if !r.store.impls.contains_key(&container) {
@@ -559,7 +581,11 @@ fn callee_kind<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, langs: Borrow
     if (leak && langs.owned_box == Some(self_adt)) || (new && langs.manually_drop == Some(self_adt)) {
         return Ok(Callee::Forgets);
     }
-    if !discards {
+    // `truncate`/`clear` drop the receiver's elements whatever the collection.
+    if drops_held {
+        return Ok(Callee::DropsHeld);
+    }
+    if !(discards || on_option) {
         return Ok(Callee::Plain);
     }
     if !r.store.adts.contains_key(&self_adt) {
@@ -568,8 +594,11 @@ fn callee_kind<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, langs: Borrow
         };
         super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
     }
-    let is_result = ok_variant.is_some_and(|ok| r.store.adts.get(&self_adt).is_some_and(|row| row.variants.iter().any(|v| v.key == ok)));
-    Ok(match (is_result, to_closure) {
+    let has = |v: Option<tc::ItemKey>| v.is_some_and(|key| r.store.adts.get(&self_adt).is_some_and(|row| row.variants.iter().any(|x| x.key == key)));
+    if has(some_variant) && on_option {
+        return Ok(if insert { Callee::DropsHeld } else { Callee::MayDropArgs });
+    }
+    Ok(match (has(ok_variant) && discards, to_closure) {
         (true, true) => Callee::ErrorToClosure,
         (true, false) => Callee::DiscardsError,
         (false, _) => Callee::Plain,
@@ -592,7 +621,7 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
             "a linear or must-handle value is given to `mem::forget`, `mem::drop`, `ManuallyDrop::new` or `Box::leak`, which drop or leak it on purpose; consume it"
         }
         (LinearKind::Discarded, _) => {
-            "a must-handle error is dropped by a `Result` method that discards the `Err` (`ok`, `unwrap_or`, `unwrap_or_default`, `map_or`, `or`, `and`, or `unwrap_or_else`/`map_or_else` given no closure expression); propagate it or match it by variant"
+            "a linear or must-handle value is given to a library method that may drop it without returning it: a `Result` method that discards the `Err` or its other argument (`ok`, `unwrap_or`, `unwrap_or_default`, `map_or`, `or`, `and`, or `unwrap_or_else`/`map_or_else` given no closure expression), an `Option` method that drops its argument by the option's state (`get_or_insert`, `get_or_insert_with`, `ok_or`, `unwrap_or`, `map_or`, `or`, `and`, `xor`, `zip`), or one that drops what its receiver holds (`Option::insert`'s old value, `truncate`, `clear`); test the state first (`if first.is_none()`, `ok_or_else`, `replace`), or drain and consume what the receiver holds (linear.md rule 4)"
         }
         (LinearKind::CopyMarked, _) => {
             "a linear or must-handle type is `Copy`: each read of it makes a second value, where nothing is moved, so no check can hold it to being ended once (`return Err(E::A)` leaves a copy behind); remove `Copy` (and a derived `Clone`, if nothing needs it) from the type's definition (linear.md \"Copy\")"
