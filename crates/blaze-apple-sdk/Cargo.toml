@@ -5,7 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -16,6 +16,10 @@ doctest = false
 # Nothing: `core` only. The edge (blaze-cli's main, blaze-link's machine) reads the environment,
 # runs xcrun and reads the settings file; this crate decides from what they read.
 [dependencies]
+
+[dev-dependencies]
+# `FixedString`: the tests read what a refusal prints in a buffer on the stack.
+blaze-own.workspace = true
 
 [lints]
 workspace = true

@@ -34,10 +34,6 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// The tests' `format!` and `println!`: `core` has neither.
-#[cfg(test)]
-extern crate std;
-
 #[cfg(test)]
 mod tests;
 
