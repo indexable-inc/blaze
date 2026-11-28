@@ -121,6 +121,11 @@ pub enum EngineCheckError {
     /// A start read the answer its check had just stored, and the store holds no pointer at its
     /// root name (`Some`: one it could not read). The check's bug, never a second check.
     StartNoAnswer { why: Option<crate::engine_answer::Unreadable> },
+    /// The stored answer the live root `root` names has a HOLE: `why` names the record or root
+    /// the store does not hold ([`crate::engine_answer::Unreadable::is_hole`]). Impossible by
+    /// construction (one commit per save; blaze-cas fate groups, core.rs `fate_head`), so a
+    /// store or save bug, never answered in full in its place (rule 3; [`hole_is_an_error`]).
+    AnswerHole { root: blaze_own::FixedString<96>, why: crate::engine_answer::Unreadable },
     /// A file's path in the checkout (its slot) is not UTF-8: `valid` of its `len` bytes are,
     /// `name` is the file's outline when the site knows it, `at` the site ([`slot_str`]).
     PathNotUtf8 { name: Option<Name>, valid: usize, len: usize, at: &'static str },
@@ -314,6 +319,17 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::PhaseMem(error) => write!(f, "{error}"),
             EngineCheckError::StartNoAnswer { why: None } => write!(f, "the check stored no answer at the checkout's root name for the start to read (engine_check.rs `check_for_start`)"),
             EngineCheckError::StartNoAnswer { why: Some(why) } => write!(f, "the answer the check stored could not be read for the start: {why} (engine_check.rs `check_for_start`)"),
+            EngineCheckError::AnswerHole { root, why } => {
+                match root.text() {
+                    Ok(root) => write!(f, "the stored answer the root `{root}` names has a hole: ")?,
+                    Err(long) => write!(f, "the stored answer a root names has a hole (its name did not fit: {long}): ")?,
+                }
+                why.reason(f)?;
+                write!(
+                    f,
+                    ". A save puts every record in the commit that names it and the store evicts and expires an answer's roots as one group (blaze-cas core.rs `fate_head`), so this is a store or save bug, not a miss (engine_check.rs `hole_is_an_error`); `blaze clean .` discards the answer"
+                )
+            }
             EngineCheckError::PathNotUtf8 { name, valid, len, at } => {
                 f.write_str("a file's path in the checkout is not UTF-8")?;
                 if let Some(name) = name {
@@ -3206,10 +3222,30 @@ pub(crate) fn check<'f>(
     check_live(cx, fs, host, rng, args, net, root, opts, shown, phases, out, err, None, None, None, crate::store::StoreTeardown::Drop)
 }
 
+/// The stored answer the live root `root` names, found unreadable at its OPEN (`why`): a hole
+/// ([`crate::engine_answer::Unreadable::is_hole`]) is an error naming the root and the record,
+/// never a quiet rebuild (rule 3); anything else (an older pointer form, a torn write, a record
+/// that does not decode) is handed back for the caller to report and answer in full. At the
+/// open the answer's group is whole or gone: its roots are set in one commit and evicted and
+/// expired together (blaze-cas core.rs `fate_head`, budget_tests
+/// `an_evicted_group_goes_whole_and_its_head_never_dangles`).
+fn hole_is_an_error(root: &str, why: crate::engine_answer::Unreadable) -> Result<crate::engine_answer::Unreadable, CliError> {
+    if !why.is_hole() {
+        return Ok(why);
+    }
+    let mut name = blaze_own::FixedString::<96>::new();
+    // A refusal is kept in `name` (sticky) and printed by the error as its length.
+    let _ = name.try_push_str(root);
+    Err(EngineCheckError::AnswerHole { root: name, why }.into())
+}
+
 /// Extracts an [`crate::engine_answer::Unreadable`] reason when reading a lazy page or standing
-/// outline record of a prior stored answer fails because that record is no longer in the store
-/// (e.g. a shared workspace base whose writer moved on and compacted old pages, or an interrupted
-/// older run). Matches the stated contract in `engine_answer.rs` (`Unreadable::Pages` /
+/// outline record of a prior stored answer fails MID-COMMAND because that record is no longer in
+/// the store. A legitimate miss, unlike a hole at the open ([`hole_is_an_error`]): the answer was
+/// whole when this command opened it, and another process replaced it since (a shared workspace
+/// base whose writer moved on and unrooted its slot, a second command on this checkout saving
+/// over it) and its cleanup swept the old records; no lease of this command keeps roots it only
+/// reads. Matches the stated contract in `engine_answer.rs` (`Unreadable::Pages` /
 /// `Unreadable::Missing`): report the unreadable prior answer visibly and answer in full once,
 /// overwriting the checkout's stored answer with a complete one.
 fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unreadable> {
@@ -3794,10 +3830,27 @@ fn checking<'f, 's: 'f>(
                         // else fall back to another worktree's workspace base or `tool-base`.
                         None => {
                             let mut loaded_own_whole = false;
-                            if !check_scope.is_whole()
-                                && let Some(Ok(whole_ptr)) = crate::engine_answer::load_pointer(cx, &mut store, &whole_root)?
-                                && let Ok(lines) = crate::engine_answer::load_lines_in(cx, &mut store, whole_ptr.lines, frame, heap.shared())?
-                            {
+                            // The checkout's whole answer, when it is readable; a hole in it is an
+                            // error ([`hole_is_an_error`]), any other refusal leaves it unused.
+                            let whole = if check_scope.is_whole() {
+                                None
+                            } else {
+                                match crate::engine_answer::load_pointer(cx, &mut store, &whole_root)? {
+                                    Some(Ok(whole_ptr)) => match crate::engine_answer::load_lines_in(cx, &mut store, whole_ptr.lines, frame, heap.shared())? {
+                                        Ok(lines) => Some((whole_ptr, lines)),
+                                        Err(why) => {
+                                            let _not_a_hole = hole_is_an_error(whole_root.as_str(), why)?;
+                                            None
+                                        }
+                                    },
+                                    Some(Err(why)) => {
+                                        let _not_a_hole = hole_is_an_error(whole_root.as_str(), why)?;
+                                        None
+                                    }
+                                    None => None,
+                                }
+                            };
+                            if let Some((whole_ptr, lines)) = whole {
                                 pointer = Some(whole_ptr);
                                 last_lines = Some(lines);
                                 own_whole = true;
@@ -3818,10 +3871,12 @@ fn checking<'f, 's: 'f>(
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
                             phases.mark_cx(cx, "stored answer's lines read", frame);
                         }
-                        // Unreadable own pointer (e.g. older binary format `BEL7`, torn, missing):
-                        // automatically fall back to this checkout's whole answer or another
-                        // worktree's compatible workspace base instead of rebuilding from `no answer`.
+                        // Unreadable own pointer (an older form, torn): fall back to this
+                        // checkout's whole answer or another worktree's compatible workspace base
+                        // instead of rebuilding from `no answer`. A pointer the live root names
+                        // that the store does not hold is a hole: an error ([`hole_is_an_error`]).
                         Some(Err(why)) => {
+                            let why = hole_is_an_error(answer_root.as_str(), why)?;
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
                             if allow_stale_fallback
                                 && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
@@ -3873,6 +3928,7 @@ fn checking<'f, 's: 'f>(
                                         base_line.from = BaseFrom::Own;
                                     }
                                     Err(why) => {
+                                        let why = hole_is_an_error(answer_root.as_str(), why)?;
                                         if allow_stale_fallback
                                             && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, &tools, Some(own_ptr.key), false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                                         {
@@ -4208,16 +4264,15 @@ fn checking<'f, 's: 'f>(
         };
         match opened_root {
             Ok(root_dir) => Some(root_dir),
-            Err(crate::engine_answer::Unreadable::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }))
-                if driver == Some(crate::engine_ready_edit::Driver::Ready) =>
-            {
-                return Err(crate::engine_answer::page_error(missing));
-            }
             Err(why) => {
-                // Own answer's root directory or CAS reach roots are unreadable (e.g. bumped
-                // directory format, missing root record, or partially evicted reach shard): fall
-                // back to another worktree's compatible intact base and re-sweep its leaves
-                // instead of rebuilding every task from `no answer`.
+                // A page, a page's index, the root record or a `.answer`/`.reach*` root the live
+                // pointer names that the store does not hold: a hole, an error naming both
+                // ([`hole_is_an_error`]; the answer's roots are one fate group, blaze-cas core.rs
+                // `fate_head`). Any other refusal of its root directory (a bumped directory
+                // format, a record that does not decode): fall back to another worktree's
+                // compatible intact base and re-sweep its leaves instead of rebuilding every
+                // task from `no answer`.
+                let why = if other_checkout { why } else { hole_is_an_error(current_root_name, why)? };
                 let include_tool_base = !matches!(
                     why,
                     crate::engine_answer::Unreadable::Pages(blaze_engine::pages::PagesError::Missing { .. })

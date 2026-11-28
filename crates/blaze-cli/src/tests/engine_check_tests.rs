@@ -2502,16 +2502,17 @@ fn engine_check_scoped_skips_unrelated_sibling_and_preserves_whole_answer() {
     assert!(after_ids.is_empty(), "scoped check stays clean after whole-workspace check: {after_ids:?}");
 }
 
-/// A stored answer whose pointer, lines, and root directory exist in the store while one or more
-/// lazy task pages were pruned (reproducing the live `tempo` missing-page wedge) must NOT wedge
-/// the checkout with `rc=125`:
-/// - under `--driver=ready` (explicit ready-only mode) it still fails closed with an actionable
-///   `blaze clean` hint;
-/// - under the default driver (`Phases` / `Auto`) it reports the missing page visibly via
-///   `Unreadable::Pages(PagesError::Missing { .. })`, rebuilds cleanly in full once, overwrites
-///   the checkout's stored answer, and the very next check hits the certificate.
+/// A stored answer whose pointer, lines, and root directory exist in the store while its
+/// `.reach` root is gone and a page it kept was swept (a SPLIT fate group: what blaze-cas's
+/// per-root eviction did before 2026-11-28, `blaze test` after `blaze check` in a home over its
+/// budget) is a HOLE, impossible by construction now (blaze-cas core.rs `fate_head`):
+/// - under `--driver=ready` and the default driver alike the check stops with
+///   `EngineCheckError::AnswerHole` naming the root, the record and `blaze clean`, never a
+///   quiet full answer (rule 3);
+/// - with the group gone whole (`blaze clean .`, or the store's eviction) there is no stored
+///   answer: a full answer with no note, and the next check hits the certificate.
 #[test]
-fn missing_stored_answer_page_rebuilds_visibly_and_unwedges_checkout() {
+fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer() {
     use blaze_cas::plain::{LEASE_NS, ROOT_LIFE_NS, Settings};
 
     let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
@@ -2558,62 +2559,60 @@ fn missing_stored_answer_page_rebuilds_visibly_and_unwedges_checkout() {
     // Edit a body so the certificate does not short-circuit and `checking` reads a lazy page.
     write(&io, "a/src/m.rs", "pub fn k() -> u8 {\n    let _ = 9u8;\n    2\n}\n");
 
-    // 1. Explicit `--driver=ready` must still fail closed with an actionable `blaze clean` hint.
+    // 1 and 2. Under `--driver=ready` and under the default driver alike, the open finds the
+    // hole (the live pointer's `.reach` gone, a page it kept swept) and stops with an error
+    // naming the root and the record, never a quiet full answer (rule 3; engine_check.rs
+    // `hole_is_an_error`): blaze-cas evicts and expires an answer's roots as one fate group, so
+    // a hole is a store or save bug.
     let cx2 = io.cx(BUDGET, TASK_FRAME).expect("fresh context after clock advance");
     let frame2 = cx2.frame();
-    let mut ready_opts = opts(&io, 2, false);
-    ready_opts.driver = Some(crate::engine_ready_edit::Driver::Ready);
-    let ready_err = {
-        let root = fs.open_dir(&cx2, &Path::new("ws").expect("path")).expect("open");
-        let out = io.need_out().expect("out");
-        let err = io.need_err().expect("err");
-        let mut phases = boxed(|| Phases::new(io.need_clock().expect("clock")));
-        let mut shown = print::Shown::new(blaze_report::frame::Caps::LINES, View::Person, "/ws", frame2);
-        let args = io.args();
-        let net = io.net();
-        engine_check::check(&cx2, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, ready_opts, &mut shown, &mut phases, &out, &err)
-            .err()
-            .expect("explicit --driver=ready must fail closed when a stored page is missing")
-    };
-    let ready_msg = ready_err.to_string();
-    assert!(ready_msg.contains("is not in the store"), "expected missing-page error, got: {ready_msg}");
-    assert!(ready_msg.contains("blaze clean"), "expected actionable `blaze clean` hint, got: {ready_msg}");
-    match ready_err {
-        crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
-            error: blaze_engine::last::LastError::Pages(blaze_engine::pages::PagesError::Missing { .. }),
-        })) => {}
-        other => panic!("expected the engine's missing-page refusal, got: {other}"),
+    for driver in [Some(crate::engine_ready_edit::Driver::Ready), None] {
+        let mut hole_opts = opts(&io, 2, false);
+        hole_opts.driver = driver;
+        let hole_err = {
+            let root = fs.open_dir(&cx2, &Path::new("ws").expect("path")).expect("open");
+            let out = io.need_out().expect("out");
+            let err = io.need_err().expect("err");
+            let mut phases = boxed(|| Phases::new(io.need_clock().expect("clock")));
+            let mut shown = print::Shown::new(blaze_report::frame::Caps::LINES, View::Person, "/ws", frame2);
+            let args = io.args();
+            let net = io.net();
+            engine_check::check(&cx2, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, hole_opts, &mut shown, &mut phases, &out, &err)
+                .err()
+                .unwrap_or_else(|| panic!("a hole in the stored answer must stop the check (driver {driver:?})"))
+        };
+        let hole_msg = hole_err.to_string();
+        assert!(hole_msg.contains(answer_root.as_str()), "the error names the root: {hole_msg}");
+        assert!(hole_msg.contains("has a hole") && hole_msg.contains("blaze clean"), "the error says what and what to do: {hole_msg}");
+        match hole_err {
+            crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::AnswerHole { why, .. }) => {
+                assert!(why.is_hole(), "the error carries the hole: {why:?}");
+            }
+            other => panic!("expected AnswerHole under driver {driver:?}, got: {other}"),
+        }
     }
 
-    // 2. No `--driver` (the default: chosen up front) hits `PagesError::Missing` on the lazy page read,
-    //    recovers cleanly once with a visible `Unreadable::Pages(Missing)` note, and overwrites the
-    //    checkout's stored answer with a complete one.
-    let before = stdout(&io).len();
-    let mut auto_opts = opts(&io, 2, false);
-    auto_opts.driver = None;
-    let (recovered_ids, recovered) = engine_opts(&io, auto_opts);
-    let printed = stdout(&io).split_off(before);
-    assert!(!recovered.from_last, "recovery pass must answer in full");
-    assert!(
-        matches!(recovered.unreadable, Some(crate::engine_answer::Unreadable::Pages(blaze_engine::pages::PagesError::Missing { .. }))),
-        "expected Unreadable::Pages(Missing), got {:?}",
-        recovered.unreadable
-    );
-    assert!(printed.contains("the stored engine answer is not read"), "visible note must be printed:\n{printed}");
-    assert!(printed.contains("is not in the store"), "note must name missing page:\n{printed}");
-    assert!(printed.contains("answering in full and writing it anew"), "note must explain full rebuild:\n{printed}");
-    assert_eq!(recovered_ids, first_ids, "recovered check must produce identical findings");
-    // The recovery is counted where the request's profile says what its base was (rule 78).
-    let recovered_profile = profile(&io);
-    assert!(
-        recovered_profile.contains("time(s) after a record of the base went missing, first: a page or its root is missing or unreadable"),
-        "the profile counts the recovery and what it found missing:\n{recovered_profile}"
-    );
+    // 3. The answer's group gone WHOLE (what `blaze clean .` does, and what the store's
+    // eviction does): no stored answer, a full answer with no note, the same findings.
+    {
+        let facts = crate::store::Facts { boot: Some(1), nonce: 39 };
+        let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("reopen for clean");
+        let prefix = bstd::mem::format_in!(frame, "{}.", answer_root.as_str());
+        for (name, _) in lent.roots() {
+            if name.as_str() == answer_root.as_str() || name.starts_with(prefix.as_str()) {
+                lent.unroot(name.as_str());
+            }
+        }
+        lent.commit().expect("commit clean of the answer's group");
+    }
+    let (rebuilt_ids, rebuilt) = engine_from(&io, 2, false);
+    assert!(rebuilt.unreadable.is_none(), "a group gone whole is no answer, not an unreadable one: {:?}", rebuilt.unreadable);
+    assert_eq!(rebuilt_ids, first_ids, "the full answer has the same findings");
 
-    // 3. Subsequent check hits the freshly written certificate with no unreadable note.
+    // 4. Subsequent check hits the freshly written certificate with no unreadable note.
     let (_, after) = engine_from(&io, 2, false);
-    assert!(after.certified, "checkout must be unwedged and hit certificate on next check");
-    assert!(after.unreadable.is_none(), "no unreadable note after unwedging: {:?}", after.unreadable);
+    assert!(after.certified, "checkout must hit the certificate on the next check");
+    assert!(after.unreadable.is_none(), "no unreadable note: {:?}", after.unreadable);
 }
 
 /// Whole-workspace `blaze check` followed by scoped `blaze test <pkg>`:

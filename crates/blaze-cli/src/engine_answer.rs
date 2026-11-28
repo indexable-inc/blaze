@@ -30,7 +30,7 @@
 //! the root name   engine.<16 hex of H(checkout)>
 //! it names        the sealed pointer's key; `<it>.pages` reaches the root, lines and page
 //!                 indexes, with their payloads
-//! sealed pointer  seal.rs form: last = "BEL8" | answer root key [32] | lines key [32] |
+//! sealed pointer  seal.rs form: last = "BEL9" | answer root key [32] | lines key [32] |
 //!                 files u32 | printed u8 (bit 0 names checked, 1 bodies whole, 2 every
 //!                 printed line is in the lines record) | findings u32 | owed u32 (the
 //!                 certificate's facts) | tools digest [32] | headers u8 (0 current, 1
@@ -93,7 +93,11 @@ impl bstd::error::Why for Ignore {
 /// The pointer's form inside its seal.
 /// BEL8: a file's lint row is ONE (engine_lints.rs, sparse rows: its units' keys in its record,
 /// no row a unit); a BEL7 answer's unit rows are an old home's, reported and rebuilt.
-pub(crate) const POINTER_MAGIC: &[u8; 4] = b"BEL8";
+/// BEL9 (2026-11-28): written under blaze-cas's fate groups (core.rs `fate_head`), so an
+/// answer's roots are evicted and expire together and a hole is an error
+/// ([`Unreadable::is_hole`]); a BEL8 answer may already have lost a `.reach*` root to the
+/// per-root eviction before it, so it is an old home's answer, rebuilt (rule 26).
+pub(crate) const POINTER_MAGIC: &[u8; 4] = b"BEL9";
 /// The magic, the answer's root, the lines record's key, then the [`Facts`]: files u32, printed
 /// u8, findings u32, owed u32; then the tools' digest ([`tools_digest`]). The header index's
 /// state ([`Headers`]) follows: its tag, its `since`, then every shard's key; then the
@@ -723,9 +727,17 @@ pub(crate) enum Unreadable {
 impl fmt::Display for Unreadable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Unreadable::Older = self {
-            return write!(f, "the stored engine answer is an old home's answer (its pointer is of an older form than `BEL8`), rebuilt (rule 26)");
+            return write!(f, "the stored engine answer is an old home's answer (its pointer is of an older form than `BEL9`), rebuilt (rule 26)");
         }
         write!(f, "the stored engine answer is not read (engine_answer.rs `load`): ")?;
+        self.reason(f)?;
+        write!(f, "; answering in full and writing it anew")
+    }
+}
+
+impl Unreadable {
+    /// What is wrong with the stored answer, with no word of what is done about it.
+    pub(crate) fn reason(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Unreadable::Names { bytes } => write!(f, "its root names {bytes} bytes, not its pointer's one key")?,
             Unreadable::Missing { key } => write!(f, "{key:?}, which its root names, is not in the store")?,
@@ -736,7 +748,7 @@ impl fmt::Display for Unreadable {
             Unreadable::Pages(why) => write!(f, "{why}")?,
             Unreadable::MissingReach { what } => write!(f, "{what}")?,
         }
-        write!(f, "; answering in full and writing it anew")
+        Ok(())
     }
 }
 
@@ -755,6 +767,19 @@ pub(crate) enum UnreadableKind {
 }
 
 impl Unreadable {
+    /// A HOLE: a record or root the stored answer's live root names is not in the store (its
+    /// pointer, its lines, a page or a page's `beside_key` index, its `.answer` or a `.reach*`
+    /// root). Impossible by construction: a save puts every record in the one commit that sets
+    /// the roots naming them ([`save`]), and blaze-cas evicts and expires an answer's roots as
+    /// ONE fate group (`<root>`, `<root>.answer`, `<root>.reach*`, `<root>.s.*`: blaze-cas
+    /// core.rs `fate_head`). So a hole is a store or save bug, reported as
+    /// [`crate::engine_check::EngineCheckError::AnswerHole`] naming the root and the record,
+    /// never answered in full in its place (rule 3). Not holes: an older pointer form, a torn
+    /// pointer, a record that does not decode.
+    pub(crate) const fn is_hole(&self) -> bool {
+        matches!(self, Unreadable::Missing { .. } | Unreadable::MissingReach { .. } | Unreadable::Pages(PagesError::Missing { .. }))
+    }
+
     pub(crate) const fn kind(&self) -> UnreadableKind {
         match self {
             Unreadable::Names { .. } => UnreadableKind::Names,

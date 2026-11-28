@@ -213,6 +213,73 @@ fn tool_base_prefix(name: &str) -> Option<&str> {
     Some(prefix)
 }
 
+/// THE FATE GROUPS: the head of `name`'s group among the live roots (`live` says whether a
+/// name is one): the SHORTEST proper dot-prefix of `name` that is a live root, else `name`
+/// itself. A caller spreads one value over several roots by naming them `<head>` and
+/// `<head>.<part>` (blaze-cli's answer: the pointer `engine.<checkout>`, then
+/// `engine.<checkout>.answer`, `.reach`, `.reach.00`.., `.journal`, `.members`, its scoped
+/// answers `engine.<checkout>.s.<scope>`; the bases `engine.bases`, `engine.bases.kept`,
+/// `engine.bases.slot.*`; a toolchain base `tool-base.<..>` with its `.reach` and `.answer`).
+/// The roots of one group share one fate: root-LRU eviction takes a group whole or not at all,
+/// ranked by its newest member, and a flip gives every member the group's latest expiry
+/// ([`share_fate_expiry`]). Without it, an unchanged member renewed in place (no flip within
+/// [`TOUCH_NS`]) ranks older than its head rewritten by every save, is evicted first, and the
+/// head names records no root keeps (2026-11-28: `blaze test` after `blaze check` in a home
+/// over its budget found the stored answer's pages, and a row's record, gone).
+fn fate_head<'n>(name: &'n str, live: impl Fn(&str) -> bool) -> &'n str {
+    for (at, byte) in name.bytes().enumerate() {
+        if byte != b'.' {
+            continue;
+        }
+        // `at` is a `.`: a char boundary.
+        if let Some(prefix) = name.get(..at)
+            && !prefix.is_empty()
+            && live(prefix)
+        {
+            return prefix;
+        }
+    }
+    name
+}
+
+/// Whether a root named `name` (not itself in an eviction plan) belongs to a group the plan
+/// evicts: some proper dot-prefix of it is planned ([`fate_head`]: a plan holds a group whole,
+/// head included, so a member of a planned group has its head among the plan's names).
+fn joins_planned(name: &str, planned: impl Fn(&str) -> bool) -> bool {
+    name.bytes().enumerate().any(|(at, byte)| byte == b'.' && name.get(..at).is_some_and(|prefix| !prefix.is_empty() && planned(prefix)))
+}
+
+/// Gives every root of one fate group ([`fate_head`]) the group's latest expiry, so no member
+/// expires while another lives: a member renewed in place keeps its first expiry (no flip
+/// within [`TOUCH_NS`]), up to a day before the head's. Monotone: only lengthens.
+fn share_fate_expiry<A: Allocator>(roots: &mut [Root], alloc: &A) {
+    let mut names: blaze_own::Vec<(&str, usize), &A> = blaze_own::Vec::with_capacity_in(roots.len(), alloc);
+    for (at, root) in roots.iter().enumerate() {
+        names.push((root.name.as_str(), at));
+    }
+    names.sort_unstable();
+    let mut heads: blaze_own::Vec<(usize, usize), &A> = blaze_own::Vec::with_capacity_in(names.len(), alloc);
+    for &(name, at) in names.iter() {
+        let head = fate_head(name, |prefix| names.binary_search_by(|(it, _)| (*it).cmp(prefix)).is_ok());
+        let head_at = names.binary_search_by(|(it, _)| (*it).cmp(head)).ok().and_then(|found| names.get(found)).map_or(at, |&(_, it)| it);
+        heads.push((head_at, at));
+    }
+    drop(names);
+    heads.sort_unstable();
+    let mut from = 0usize;
+    while from < heads.len() {
+        let head = heads.get(from).map_or(0, |it| it.0);
+        let to = heads.get(from..).map_or(heads.len(), |rest| from + rest.iter().take_while(|it| it.0 == head).count());
+        let latest = heads.get(from..to).map_or(0, |run| run.iter().filter_map(|&(_, at)| roots.get(at)).map(|root| root.expires_ns).max().unwrap_or(0));
+        for &(_, at) in heads.get(from..to).unwrap_or(&[]) {
+            if let Some(root) = roots.get_mut(at) {
+                root.expires_ns = root.expires_ns.max(latest);
+            }
+        }
+        from = to.max(from + 1);
+    }
+}
+
 /// Minimum sensible non-zero store byte budget enforced at the CLI/env edge (1 GiB).
 pub const MIN_MAX_STORE_BYTES: u64 = 1 << 30;
 
@@ -1217,6 +1284,12 @@ pub(crate) enum Plant {
     /// Root-LRU eviction treats the active toolchain root as a regular root instead of
     /// preserving it last (DST control).
     LruEvictsToolchainFirst,
+    /// Root-LRU eviction and expiry take each root alone, as before 2026-11-28: a group's
+    /// unchanged members (an answer's reach shards, renewed in place and so keeping the
+    /// generation of their first set) rank older than its rewritten head (the answer's
+    /// pointer) and are evicted while the head stays, which then names records no root keeps
+    /// ([`fate_head`]; budget_tests `an_evicted_group_goes_whole_and_its_head_never_dangles`).
+    FateSplit,
     /// Skips CRC verification on mapped `bloom` records so corrupt/torn filters can cause
     /// false negatives (bloom_tests DST control).
     TrustsCorruptBloom,
@@ -1694,6 +1767,9 @@ struct ReachCache<A: Allocator + Clone> {
     /// Unexpired roots sorted from highest keep priority to lowest:
     /// `(manifest_root_idx, keep_tier, marginal_bytes)`.
     order: blaze_own::Vec<(usize, u8, u64), A>,
+    /// Row for row with `order`: the manifest index of the row's fate group's head
+    /// ([`fate_head`]). A group's rows are contiguous in `order`, all at the group's tier.
+    fates: blaze_own::Vec<usize, A>,
     total_live: u64,
     /// Maps every reachable key to its first claiming index in `order` (OR'd with [`SIZED_BIT`]
     /// once sized). Shared zero-copy via `Arc` with [`Keep`] during streamed compaction copies.
@@ -5897,21 +5973,7 @@ impl<A: Allocator + Clone> Plain<A> {
             order.push((idx, tier, 0));
         }
         let reverse_lru = self.plant() == Plant::LruEvictsNewest;
-        order.sort_unstable_by(|a, b| {
-            let ra = self.manifest.roots.get(a.0);
-            let rb = self.manifest.roots.get(b.0);
-            a.1.cmp(&b.1).then_with(|| match (ra, rb) {
-                (Some(ra), Some(rb)) if reverse_lru => {
-                    (ra.expires_ns, ra.generation, ra.name.as_str()).cmp(&(rb.expires_ns, rb.generation, rb.name.as_str()))
-                }
-                (Some(ra), Some(rb)) => (core::cmp::Reverse(ra.expires_ns), core::cmp::Reverse(ra.generation), ra.name.as_str()).cmp(&(
-                    core::cmp::Reverse(rb.expires_ns),
-                    core::cmp::Reverse(rb.generation),
-                    rb.name.as_str(),
-                )),
-                _ => a.0.cmp(&b.0),
-            })
-        });
+        let fates = self.fate_order(&mut order, reverse_lru);
         let entry_overhead = ENTRY.widen_to::<u64>();
         let mut owner: Map<[u8; 32], u32, BuildKeyHasher, Kept> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: None });
         let mut followed: Map<[u8; 32], (), BuildKeyHasher, &A> = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
@@ -6057,9 +6119,80 @@ impl<A: Allocator + Clone> Plain<A> {
             valid_until_ns,
             sized: need_sizes,
             order,
+            fates,
             total_live,
             owner,
         })
+    }
+
+    /// Orders `order` (one row per unexpired root, at its own tier) by FATE GROUP
+    /// ([`fate_head`]): each group's rows together, the group at its tier (protected when any
+    /// member is; a superseded toolchain base's group pruned with its head; else the most kept
+    /// member's tier), ranked newest first by its newest member's `(expires_ns, generation)`,
+    /// then by the head's name, then by the member's. Returns each row's head (its manifest
+    /// index), row for row: eviction from the back stops only between groups
+    /// ([`Plain::evict_from_reach`]). Under [`Plant::FateSplit`] each root is its own group.
+    fn fate_order(&self, order: &mut blaze_own::Vec<(usize, u8, u64), A>, reverse_lru: bool) -> blaze_own::Vec<usize, A> {
+        struct FateRow {
+            head: usize,
+            idx: usize,
+            tier: u8,
+            expires_ns: u64,
+            generation: u64,
+        }
+        let roots = &self.manifest.roots;
+        let split = self.plant() == Plant::FateSplit;
+        let mut live: blaze_own::Vec<(&str, usize), &A> = blaze_own::Vec::with_capacity_in(order.len(), &self.alloc);
+        for &(idx, _, _) in order.iter() {
+            if let Some(root) = roots.get(idx) {
+                live.push((root.name.as_str(), idx));
+            }
+        }
+        live.sort_unstable();
+        let find = |name: &str| live.binary_search_by(|(it, _)| (*it).cmp(name)).ok().and_then(|at| live.get(at)).map(|&(_, idx)| idx);
+        let mut rows: blaze_own::Vec<FateRow, &A> = blaze_own::Vec::with_capacity_in(order.len(), &self.alloc);
+        for &(idx, tier, _) in order.iter() {
+            let Some(root) = roots.get(idx) else { continue };
+            let head = if split { idx } else { find(fate_head(root.name.as_str(), |prefix| find(prefix).is_some())).unwrap_or(idx) };
+            rows.push(FateRow { head, idx, tier, expires_ns: root.expires_ns, generation: root.generation });
+        }
+        // Each group's tier and newest member, given to every row of it.
+        rows.sort_unstable_by_key(|row| row.head);
+        let mut from = 0usize;
+        while from < rows.len() {
+            let head = rows.get(from).map_or(0, |row| row.head);
+            let to = rows.get(from..).map_or(rows.len(), |rest| from + rest.iter().take_while(|row| row.head == head).count());
+            let run = rows.get(from..to).unwrap_or(&[]);
+            let tier = if run.iter().any(|row| row.tier == KEEP_TIER_PROTECTED) {
+                KEEP_TIER_PROTECTED
+            } else if run.iter().any(|row| row.tier == KEEP_TIER_SUPERSEDED_TOOL_BASE) {
+                KEEP_TIER_SUPERSEDED_TOOL_BASE
+            } else {
+                run.iter().map(|row| row.tier).min().unwrap_or(KEEP_TIER_REGULAR)
+            };
+            let newest = run.iter().map(|row| (row.expires_ns, row.generation)).max().unwrap_or((0, 0));
+            for row in rows.get_mut(from..to).unwrap_or(&mut []) {
+                row.tier = tier;
+                (row.expires_ns, row.generation) = newest;
+            }
+            from = to.max(from + 1);
+        }
+        let name = |idx: usize| roots.get(idx).map_or("", |root| root.name.as_str());
+        rows.sort_unstable_by(|a, b| {
+            let recency = if reverse_lru {
+                (a.expires_ns, a.generation).cmp(&(b.expires_ns, b.generation))
+            } else {
+                (b.expires_ns, b.generation).cmp(&(a.expires_ns, a.generation))
+            };
+            a.tier.cmp(&b.tier).then(recency).then_with(|| name(a.head).cmp(name(b.head))).then_with(|| name(a.idx).cmp(name(b.idx)))
+        });
+        order.clear();
+        let mut fates = self.own_vec();
+        for row in rows.iter() {
+            order.push((row.idx, row.tier, 0));
+            fates.push(row.head);
+        }
+        fates
     }
 
     /// Ensures `self.reach_cache` is valid for the current `(manifest.roots, manifest.leases,
@@ -6128,12 +6261,19 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut remaining = total_live;
         let mut plan = EvictPlan::new(blaze_own::String::new_in(self.alloc.clone()), self.own_vec());
         let mut evicted = 0u32;
-        for &(idx, tier, marginal) in cache.order.iter().rev() {
-            if tier == KEEP_TIER_PROTECTED {
-                break;
-            }
-            if tier != KEEP_TIER_SUPERSEDED_TOOL_BASE && (!over_high || remaining <= target) {
-                break;
+        // THE FATE GROUPS ([`fate_head`]): a group's rows are contiguous at one tier, and
+        // eviction stops only between groups, so a group goes whole or stays whole.
+        let mut evicting: Option<usize> = None;
+        for (pos, &(idx, tier, marginal)) in cache.order.iter().enumerate().rev() {
+            let fate = cache.fates.get(pos).copied().unwrap_or(idx);
+            if evicting != Some(fate) {
+                if tier == KEEP_TIER_PROTECTED {
+                    break;
+                }
+                if tier != KEEP_TIER_SUPERSEDED_TOOL_BASE && (!over_high || remaining <= target) {
+                    break;
+                }
+                evicting = Some(fate);
             }
             let Some(root) = self.manifest.roots.get(idx) else { continue };
             plan.push(&root.name, root.generation, root.expires_ns);
@@ -7364,6 +7504,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let own_nonce = self.cfg.nonce;
         let lease_never_expires = self.plant() == Plant::LeaseNeverExpires;
         let ignore_dead_pid = self.plant() == Plant::IgnoreDeadPid;
+        let split_fates = self.plant() == Plant::FateSplit;
         let reclaimed = &self.reclaimed_leases;
         let is_lease_live = |it: &Lease| -> bool {
             if lease_never_expires {
@@ -7396,6 +7537,9 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                     m.roots.iter().any(|it| it.name == name && (it.generation != exp_gen || it.expires_ns != exp_ns))
                 })
+                    // A root set since the plan that joins a group it evicts ([`fate_head`]):
+                    // evicting the rest would leave it naming what the group's head held.
+                    || (!split_fates && m.roots.iter().any(|it| !plan.contains(&it.name) && joins_planned(&it.name, |prefix| plan.contains(prefix))))
             });
             if evict_conflict || candidates.iter().any(|id| !m.segments.iter().any(|it| it.id == *id && it.local && Some((it.generation, it.touched)) == planned(id))) {
                 if copy.is_some_and(|id| m.segments.iter().any(|it| it.id == id)) {
@@ -7656,7 +7800,11 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         // What expired by the clock this flip passes in, or whose owning PID on this boot was
-        // proven dead by [`Plain::reclaim_dead_leases`], goes now.
+        // proven dead by [`Plain::reclaim_dead_leases`], goes now: a fate group's members
+        // together, at the group's latest expiry ([`share_fate_expiry`]).
+        if self.plant() != Plant::FateSplit {
+            share_fate_expiry(&mut m.roots, &self.alloc);
+        }
         m.roots.retain(|it| it.expires_ns > now_ns);
         if self.plant() != Plant::LeaseNeverExpires {
             let reclaimed = &self.reclaimed_leases;
