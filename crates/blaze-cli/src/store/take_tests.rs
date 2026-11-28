@@ -33,6 +33,21 @@ use super::super::roots::RootName;
 use super::super::{CommandLent, FolderOrigin};
 use super::{FRESH_NS, How, SegmentWhy, TakeError, TakePlant, Taken, take_from};
 
+/// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum TestIgnore {
+    /// A take a planted stop or failed sync may end either way, before the crash.
+    CrashNext,
+}
+
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::CrashNext => "crash-next: the take is stopped by the plant or a failed sync and the world crashes next; the oracle reads the store's root, not the take's answer",
+        }
+    }
+}
+
 /// Payload bytes a segment of the test's set holds at most: the records' 80 to 600 bytes make
 /// about ten segments of the 24.
 pub(super) const SMALL_SEGMENTS: u64 = 1024;
@@ -191,11 +206,10 @@ fn a_set_signed_by_a_key_blaze_does_not_carry_is_refused_with_no_key_named() {
     let world = world(67);
     let cx = world.cx();
     let (_b, lent) = developer_home(&world.io, &cx, "/b", 6);
-    let refused = world.take_trusting(&cx, &lent, &[], TakePlant::NONE);
-    assert!(
-        matches!(refused, Err(TakeError::Read(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. })))),
-        "a set of an unknown signer: {refused:?}"
-    );
+    match world.take_trusting(&cx, &lent, &[], TakePlant::NONE) {
+        Err(TakeError::Read(Unfetched::Refused(Refused::Signature { why: SignatureWhy::UnknownSigner, .. }))) => {}
+        refused => panic!("a set of an unknown signer: {refused:?}"),
+    }
     assert!(!rooted(&lent), "a refused set was rooted");
     assert!(world.records.public.iter().all(|(key, _)| lent.get(&CasKey(*key)).expect("a get").is_none()), "a refused set's record was put");
 }
@@ -309,8 +323,12 @@ fn interrupted(tape: &Tape, root_each_segment: bool) -> Result<(), Broke> {
             let name = home.dir().name().name().expect("the home is named").clone();
             world.io.with_sim(|sim| sim.fail_syncs(name));
         }
-        // A failed sync stops the take where it is, as the crash does.
-        let _stopped = world.take(&cx, &lent, TakePlant { root_each_segment, stop_after: Some(stop), ..TakePlant::NONE });
+        // A failed sync stops the take where it is, as the crash does: either outcome is this
+        // case's, and the oracle below reads the store, not the answer.
+        match world.take(&cx, &lent, TakePlant { root_each_segment, stop_after: Some(stop), ..TakePlant::NONE }) {
+            Ok(_) => {}
+            Err(stopped) => bstd::error::ignored(stopped, TestIgnore::CrashNext),
+        }
         // Before the crash, as a reader of this boot sees the store: what the next boot's open
         // drops (blaze-cas D200: a root reaching a record the power cut took) cannot hide a half
         // root here, where nothing was lost.
