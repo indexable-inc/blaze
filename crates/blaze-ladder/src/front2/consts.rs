@@ -175,7 +175,10 @@ pub enum ConstFail {
     /// Constants whose values need each other (blaze-consteval's `Refusal::Cycle`), in the
     /// order met, the first needed again last; `shown`: each by its path (rule 19). rustc's
     /// E0391, "cycle detected when const-evaluating": no value, the program is refused.
-    Cycle { chain: Vec<ItemKey, Alloc<'static>>, shown: Box<str> },
+    /// `chain` stays on `Global` until the error values take a `SharedAlloc<'static>`: a
+    /// `ConstFail` rides in `BodyError`, which must be `Send + 'static` (body.rs `worker_error`),
+    /// and `Alloc` is not `Send`.
+    Cycle { chain: Vec<ItemKey, Global>, shown: Box<str> },
 }
 
 impl ConstFail {
@@ -267,8 +270,8 @@ fn cycle_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, chain: &[ItemKey]) -
             _ => shown.push_str(&format!(", which needs {name}")),
         }
     }
-    // Carried in the refusal, which outlives the body: the store's own allocator.
-    let mut kept = Vec::with_capacity_in(chain.len(), r.store.tys.alloc());
+    // Carried in the refusal, which crosses tasks (`Send`): see `ConstFail::Cycle`.
+    let mut kept = Vec::with_capacity_in(chain.len(), Global);
     kept.extend_from_slice(chain);
     ConstFail::Cycle { chain: kept, shown: shown.into_boxed_str() }
 }
