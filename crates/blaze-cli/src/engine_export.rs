@@ -57,6 +57,22 @@ use crate::phases::Phases;
 use crate::run_ids::NotRunnable;
 use crate::{CliError, program, run_names, run_package};
 
+/// Why engine_export.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The error is written into the words of the failure that is returned or sent (the LTO
+    /// cache's `io_error`, an `ExportCliError::Pgo`, an export worker's `Fatal`): those carry words.
+    SaidInRefusal,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the failure that is returned or sent; nothing goes on as if it had not failed",
+        }
+    }
+}
+
 /// Virtual reservation for the export scratch frame (walk tables, materialized records, data
 /// words, native image layout, and the emitted executable bytes). Untouched pages cost zero RSS.
 const EXPORT_FRAME_RESERVE: usize = 4 << 30;
@@ -1547,6 +1563,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
                     self.frame,
                     self.heap.alloc(),
                 ));
+                bstd::error::ignored(why, Ignore::SaidInRefusal);
                 None
             }
         }
@@ -1577,6 +1594,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
                     self.frame,
                     self.heap.alloc(),
                 ));
+                bstd::error::ignored(why, Ignore::SaidInRefusal);
                 Some(false)
             }
         }
@@ -1599,6 +1617,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
                 self.frame,
                 self.heap.alloc(),
             ));
+            bstd::error::ignored(why, Ignore::SaidInRefusal);
             return;
         }
         match self.lent.put(
@@ -1616,6 +1635,7 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
                     self.frame,
                     self.heap.alloc(),
                 ));
+                bstd::error::ignored(why, Ignore::SaidInRefusal);
             }
         }
     }
@@ -3266,10 +3286,9 @@ fn build_jit_program<'f>(
         }
         Ok(None) => false,
         Err(why) => {
-            return Err(box_err(
-                ExportCliError::Pgo { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            ));
+            let shown = owned_fmt(format_args!("{why}"), frame, heap.alloc());
+            bstd::error::ignored(why, Ignore::SaidInRefusal);
+            return Err(box_err(ExportCliError::Pgo { shown }, heap));
         }
     };
     // Root JIT boot tables (`ids_table`, `native.key`, `pgo`) under `JIT_BUILD_SHAPE`, and renew
@@ -3605,10 +3624,9 @@ fn export_program<'f>(
         }
         Ok(None) => None,
         Err(why) => {
-            return Err(box_err(
-                ExportCliError::Pgo { shown: owned_fmt(format_args!("{why}"), frame, heap.alloc()) },
-                heap,
-            ));
+            let shown = owned_fmt(format_args!("{why}"), frame, heap.alloc());
+            bstd::error::ignored(why, Ignore::SaidInRefusal);
+            return Err(box_err(ExportCliError::Pgo { shown }, heap));
         }
     };
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, alloc);
