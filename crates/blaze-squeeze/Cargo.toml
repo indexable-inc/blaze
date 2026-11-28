@@ -18,6 +18,9 @@ doctest = false
 zstd.workspace = true
 # A dictionary's name: the BLAKE3 content id of its bytes in a domain of its own.
 blaze-ids.workspace = true
+# `Vec`: a dictionary's bytes and every output, in the caller's allocator; `planted`: the seam
+# the oracles' controls plant their bugs through.
+blaze-own.workspace = true
 
 [dev-dependencies]
 # Round trips, corrupt and truncated input, planted bugs: blaze's own property engine.
