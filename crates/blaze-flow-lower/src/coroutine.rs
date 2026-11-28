@@ -210,10 +210,10 @@ pub(crate) fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::one_call
 pub(crate) fn lower_async_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     body: &'b BodyView<'b>,
     ck: &'c Checked<'c>,
+    block: ExprId,
     facts: &'b F,
     alloc: A,
 ) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::one_call::Production>, A>, Flow<A>), Refusal> {
-    let block = body.root;
     let range = range_of(body, block);
     let Some(&Expr::AsyncBlock { body: inner, .. }) = body.exprs.get(block.ix()) else {
         return Err(Refusal { form: Form::Malformed, range });
