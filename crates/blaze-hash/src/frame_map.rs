@@ -6,13 +6,15 @@
 //! **One path.** The table is [`raw`](crate::raw)'s SwissTable: groups of [`SLOTS`] slots,
 //! each group's tags in one control word, probed by `blaze_swiss`'s [`find`],
 //! [`find_or_vacant`] and [`vacant`], laid out and allocated by `raw`'s `layout` and `allocate`
-//! and walked by its [`Live`]; the same removal rule (a slot is left [`EMPTY`] only if its
-//! group has an empty slot, else [`DEAD`]) and the same growth rule (the same size again when
-//! at most half the limit is live, else at least twice). What differs is only where the memory
-//! goes: growth is a fresh table from the arena and a rehash into it, the old table left to the
-//! arena, never freed (`Arena`'s point 1); dropping the map drops its entries and frees
-//! nothing. `RawTable` itself stores its allocator and frees on resize, so it is not reused as
-//! a value: extracting an allocator-free core both share is the follow-up (the report's).
+//! and walked by its [`Live`]. Placing an entry, the removal rule (a slot is left [`EMPTY`]
+//! only if its group has an empty slot, else [`DEAD`]), the growth plan (the same size again
+//! when at most half the limit is live, else at least twice) and the move into a grown table
+//! are `raw`'s allocator-free core (`fill`, `removal`, `growth_plan`, `rehash`), the functions
+//! `RawTable` calls too. What differs is only where the memory goes: growth is a fresh table
+//! from the arena and a rehash into it, the old table left to the arena, never freed (`Arena`'s
+//! point 1); dropping the map drops its entries and frees nothing. `RawTable` is not reused as
+//! a value: it stores its allocator and frees what it replaces, and its `usize` counts and
+//! slots pointer would make the map 40 bytes, not 24.
 //!
 //! **Size.** 24 bytes with a zero-sized hasher (`FixedState`, `BuildKeyHasher`): the control
 //! words' pointer and three `u32`s (groups, entries, room left); the slots follow the control
@@ -30,7 +32,7 @@ use core::{
     iter::FusedIterator,
     marker::PhantomData,
     mem,
-    ptr::{self, NonNull},
+    ptr::NonNull,
 };
 
 use blaze_own::{AllocFailure, Arena, Refused};
@@ -143,6 +145,12 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         Self::slots_of(self.ctrl, self.groups as usize)
     }
 
+    /// The bare parts, for `raw`'s core.
+    #[inline]
+    fn parts(&self) -> raw::Parts<(K, V)> {
+        raw::Parts { ctrl: self.ctrl, slots: self.slots(), groups: self.groups as usize }
+    }
+
     /// Slot `index`'s address.
     #[inline]
     fn slot_ptr(&self, index: usize) -> *mut (K, V) {
@@ -186,16 +194,14 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         let planted = plant::on(plant::FrameMapPlant::RemoveLeavesEmpty);
         #[cfg(not(test))]
         let planted = false;
-        let left = if word.empty().any() {
+        let (mut left, room) = raw::removal(word);
+        if room {
             self.growth_left += 1;
-            EMPTY
         } else if planted {
             // The planted bug leaves the room count alone, so the table keeps an empty slot
             // per group and a probe still ends: the bug shows as a lookup that stops short.
-            EMPTY
-        } else {
-            DEAD
-        };
+            left = EMPTY;
+        }
         self.set_word(group, word.with(slot, left));
         self.items -= 1;
         // SAFETY: the slot was live and its tag no longer is, so the entry is read once.
@@ -280,15 +286,10 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     /// Room for `additional` more entries without making the table again; a refusal leaves
     /// the map as it was.
     pub fn try_reserve(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), AllocFailure> {
-        if additional <= self.growth_left as usize {
-            return Ok(());
+        match raw::growth_plan(self.len(), self.growth_left as usize, self.groups as usize, additional)? {
+            None => Ok(()),
+            Some(capacity) => self.try_resize(arena, capacity),
         }
-        let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: self.len(), additional };
-        let wanted = self.len().checked_add(additional).ok_or(overflow)?;
-        let full = limit(self.groups as usize);
-        // `raw`'s rule: mostly dead slots, the same size again; else twice at least.
-        let capacity = if wanted <= full / 2 { full } else { wanted.max(full + 1) };
-        self.try_resize(arena, capacity)
     }
 
     /// [`FrameMap::try_reserve`], panicking with the refusal, naming the arena.
@@ -313,20 +314,13 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         };
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&arena.bump(), groups)?;
         debug_assert_eq!(slots, Self::slots_of(ctrl, groups), "the slots' offset is `raw::layout`'s");
-        let mut live = self.live();
-        while let Some(index) = live.next_in(self.ctrl, self.groups as usize) {
-            let entry = self.slot_ptr(index);
-            let hash = self.hash_of(&self.entry(index).0);
-            let at = vacant(hash, groups, |group| {
-                // SAFETY: `group < groups`: a word of the fresh block, all written.
-                Ctrl::<SLOTS>(unsafe { *ctrl.as_ptr().add(group) })
-            });
-            // SAFETY: `at` is an empty slot of the fresh block; the entry is copied, and its
-            // old slot is never read again once the fresh table is taken below.
-            unsafe { ptr::copy_nonoverlapping(entry, slots.as_ptr().add(at.index()), 1) };
-            // SAFETY: as above, `at.group < groups`.
-            unsafe { *ctrl.as_ptr().add(at.group) = at.tagged(live_tag(hash)).0 };
-        }
+        // SAFETY: `self.parts()` is the map's table with `self.len()` live; the fresh block was
+        // just made by `allocate` for `groups` groups (words empty, `limit(groups) >= capacity
+        // > len`), apart from the map's; the map takes it below only once every entry moved.
+        let moved = unsafe {
+            raw::rehash(self.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| self.hash_of(&entry.0))
+        };
+        debug_assert_eq!(moved, self.len());
         self.ctrl = ctrl;
         self.groups = groups32;
         self.growth_left = room - self.items;
@@ -338,9 +332,9 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     fn put(&mut self, at: blaze_swiss::At<SLOTS>, hash: u64, entry: (K, V)) -> usize {
         debug_assert!(self.growth_left > 0 && self.word(at.group).tag_at(at.slot) == EMPTY);
         let index = at.index();
-        // SAFETY: slot `index` is in the block and EMPTY, holding no entry to overwrite.
-        unsafe { self.slot_ptr(index).write(entry) };
-        self.set_word(at.group, at.tagged(live_tag(hash)));
+        // SAFETY: slot `index` is in the block (a probe of this table with no change since)
+        // and EMPTY, holding no entry to overwrite.
+        unsafe { raw::fill(self.parts(), at, hash, entry) };
         self.items += 1;
         self.growth_left -= 1;
         index
