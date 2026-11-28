@@ -717,6 +717,24 @@ fn telemetry_level(args: &bstd::args::Args) -> bstd::telemetry::Level {
     }
 }
 
+/// Why main.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A command's error, written on stderr as its answer.
+    SaidOnStderr,
+    /// A failed stderr write, met while saying an error that is returned instead.
+    ErrorReturned,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidOnStderr => "said-on-stderr: the error is written whole on stderr (`error: ` and its words) and the command exits `program::NOT_RUN`, its answer",
+            Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
+        }
+    }
+}
+
 /// The status: 0 for a check that passed; `blaze run`'s, the status its program's `main` ended with.
 fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     let heap = heap.root();
@@ -748,8 +766,20 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         // never 1, which a program's `main` returning `Err` also exits with (std's
         // `process.rs`, `Termination for Result`). The line's form is bstd's exit path's.
         Err(error) if starts_a_program || matches!(error, CliError::Ran { .. }) => {
-            err.line(cx, format_args!("error: {error}")).map_err(|e| Error::from(CliError::Out(e)))?;
-            Ok(Status(program::NOT_RUN))
+            let said = err.line(cx, format_args!("error: {error}"));
+            match said {
+                // Said on stderr in bstd's form: the status is this error's answer.
+                Ok(()) => {
+                    bstd::error::ignored(error, Ignore::SaidOnStderr);
+                    Ok(Status(program::NOT_RUN))
+                }
+                // Stderr refused the line: the command's own error is returned whole, to the
+                // exit path, which names it (status 1) rather than the write that failed.
+                Err(unsaid) => {
+                    bstd::error::ignored(unsaid, Ignore::ErrorReturned);
+                    Err(Error::from(error))
+                }
+            }
         }
         other => other.map_err(Error::from),
     }
@@ -1271,7 +1301,10 @@ mod tests {
         let net = io.net();
         let mut ask = |mut shown| engine_check::check(&cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, opts(), &mut shown, &mut phases, &out, &err).map(|checked| (checked, shown));
         let (checked, shown) = match fix {
-            None => ask(shown).unwrap_or_else(|error| panic!("the check answers: {error:?}")),
+            None => match ask(shown) {
+                Ok(answered) => answered,
+                Err(error) => panic!("the check answers: {error:?}"),
+            },
             Some(selectors) => match fix_then_check::<W, engine_check::Checked>(&cx, &root, selectors, (blaze_report::frame::Caps::LINES, view, at.shown), frame, &out, &mut ask) {
                 Ok(Fixed::Checked(checked, shown)) => (checked, shown),
                 // As `serve` answers a refusal: status 1, nothing written, no second check.
@@ -1892,12 +1925,15 @@ mod tests {
         assert_eq!(parsed.program, ["--open"]);
 
         let open_check = args_of(&["blaze", "check", "--open"]);
-        assert!(
-            matches!(flags(&open_check), Err(CliError::Usage(_) | CliError::UsageText(_))),
-            "check refuses --open directly via BLAZE_APP"
-        );
+        match flags(&open_check) {
+            Err(CliError::Usage(_) | CliError::UsageText(_)) => {}
+            other => panic!("check refuses --open directly via BLAZE_APP, not {:?}", other.map(|flags| flags.open)),
+        }
         let manual_open = Flags { open: OpenExplore::Open, ..Flags::empty() };
-        assert!(matches!(check_command::refuse_not_taken(&manual_open), Err(CliError::Usage(_))));
+        match check_command::refuse_not_taken(&manual_open) {
+            Err(CliError::Usage(_)) => {}
+            other => panic!("a manual --open is refused as usage, not {other:?}"),
+        }
     }
 
     /// `blaze-cli-spec::blaze_app::BLAZE_APP` is the single source of truth for help, `export -> build`
@@ -1933,10 +1969,10 @@ mod tests {
         assert_eq!(parsed.names_oracle, engine_names::NamesOracle::Blocks);
 
         let export = args_of(&["blaze", "export"]);
-        assert!(
-            matches!(flags(&export), Err(CliError::NoSuchCommand { command: "export", instead }) if instead.contains("blaze build")),
-            "export maps to NoSuchCommand pointing to blaze build"
-        );
+        match flags(&export) {
+            Err(CliError::NoSuchCommand { command: "export", instead }) if instead.contains("blaze build") => {}
+            other => panic!("export maps to NoSuchCommand pointing to blaze build, not {:?}", other.map(|flags| flags.dir)),
+        }
 
         let io = Io::simulated(SimWorld::new(2, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
