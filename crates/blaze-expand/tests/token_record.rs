@@ -67,7 +67,8 @@ fn site() -> CallSite {
 /// `m!(input)` of `def`, expanded, and its token record, its origins counted in record tokens
 /// of the call's input and the definition's body.
 fn expanded(def: &MacroDefinition<'static>, input: &str) -> (Expansion<'static>, Aligned) {
-    let alloc = blaze_own::testing::heap().alloc();
+    // The test arena: the token record is arena-lived.
+    let alloc = blaze_own::testing::arena().alloc();
     let input = tokens(input);
     let call = Call::fn_like(&input, site());
     let expansion = match expand(def, &call, &Cx, alloc).expect("the call expands") {
@@ -102,7 +103,7 @@ fn rendered(stream: &TokenStream<'_>) -> String {
 fn relexed(text: &str) -> Aligned {
     let stream = tokens(text);
     let origins = vec![TokenOrigin::Made(Transparency::Transparent); stream.len()];
-    let record = token_record(&stream, &origins, &OriginMaps::NONE, blaze_own::testing::heap().alloc())
+    let record = token_record(&stream, &origins, &OriginMaps::NONE, blaze_own::testing::arena().alloc())
         .expect("a lexed text makes a token record");
     Aligned::copy_from(&record)
 }

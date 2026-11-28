@@ -99,7 +99,7 @@ fn entries() -> Vec<(CallKey, Vec<u8>)> {
                 asked.push("unix", None, true).expect("fits");
                 asked.push("feature", Some("std"), false).expect("fits");
             }
-            let entry = write_entry(&asked, &fn_like(&def, input, &CX), &same_maps(), blaze_own::testing::heap().alloc()).expect("an entry");
+            let entry = write_entry(&asked, &fn_like(&def, input, &CX), &same_maps(), blaze_own::testing::arena().alloc()).expect("an entry");
             (key(input), entry.to_vec())
         })
         .collect()
@@ -118,7 +118,7 @@ fn reads_back(set: &KeptSet<'_>, made: &[(CallKey, Vec<u8>)]) -> bool {
         let want = put.expansion(blaze_own::testing::heap().alloc()).expect("a made entry reads");
         let Ok(Some(entry)) = set.find(key) else { return false };
         let Ok(got) = entry.expansion(blaze_own::testing::heap().alloc()) else { return false };
-        let record = |e: &Expansion<'_>| e.write_record(&same_maps(), blaze_own::testing::heap().alloc()).expect("its tokens make a token record");
+        let record = |e: &Expansion<'_>| e.write_record(&same_maps(), blaze_own::testing::arena().alloc()).expect("its tokens make a token record");
         got == want
             && record(&got)[..] == record(&want)[..]
             && Iterator::eq(entry.asked(), put.asked())
@@ -247,7 +247,7 @@ fn derive_like(n: usize) -> Vec<(CallKey, Vec<u8>)> {
     (0..n)
         .map(|i| {
             let name = format!("Name{i}");
-            let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &fn_like(&def, &name, &CX), &same_maps(), blaze_own::testing::heap().alloc()).expect("an entry");
+            let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &fn_like(&def, &name, &CX), &same_maps(), blaze_own::testing::arena().alloc()).expect("an entry");
             (derive_key(&name), entry.to_vec())
         })
         .collect()
@@ -349,7 +349,7 @@ fn a_set_of_derive_like_expansions_is_a_fraction_of_the_old_form() {
     for (_, bytes) in &made {
         let expansion = KeptEntry::open(bytes).expect("opens").expansion(blaze_own::testing::heap().alloc()).expect("reads");
         // The old form held the record's columns: the record less its token record.
-        let alloc = blaze_own::testing::heap().alloc();
+        let alloc = blaze_own::testing::arena().alloc();
         let record = expansion.write_record(&same_maps(), alloc).expect("its tokens make a token record");
         let tokens = expansion.token_record(&same_maps(), alloc).expect("its tokens make a token record");
         end = end.next_multiple_of(16) + 16 + record.len() - tokens.len();
@@ -406,7 +406,7 @@ fn ask(
         if let Some(entry) = opened.find(&key).expect("the entry opens") {
             let sources = SourceIndexes::of(def, &call, blaze_own::testing::heap().alloc());
             let expansion = entry.expansion(blaze_own::testing::heap().alloc()).expect("the kept expansion reads");
-            return expansion.write_record(&sources.maps(), blaze_own::testing::heap().alloc()).expect("its tokens make a token record").to_vec();
+            return expansion.write_record(&sources.maps(), blaze_own::testing::arena().alloc()).expect("its tokens make a token record").to_vec();
         }
     }
     *runs += 1;
@@ -415,9 +415,9 @@ fn ask(
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
     let sources = SourceIndexes::of(def, &call, blaze_own::testing::heap().alloc());
-    let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps(), blaze_own::testing::heap().alloc()).expect("an entry");
+    let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps(), blaze_own::testing::arena().alloc()).expect("an entry");
     kept.push((key, entry.to_vec()));
-    expansion.write_record(&sources.maps(), blaze_own::testing::heap().alloc()).expect("its tokens make a token record").to_vec()
+    expansion.write_record(&sources.maps(), blaze_own::testing::arena().alloc()).expect("its tokens make a token record").to_vec()
 }
 
 /// Each source token `n` as record token `n`: the maps of sources with no lifetime and no
@@ -479,11 +479,11 @@ fn a_kept_entry_carries_its_token_record() {
         Expanded::NeedsExpanded(_) => panic!("the call is not eager"),
     };
     let sources = SourceIndexes::of(&def, &call, blaze_own::testing::heap().alloc());
-    let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps(), blaze_own::testing::heap().alloc()).expect("an entry");
+    let entry = write_entry(&Asked::new_in(blaze_own::testing::heap().alloc()), &expansion, &sources.maps(), blaze_own::testing::arena().alloc()).expect("an entry");
     let aligned = Aligned::copy_from(&entry);
     let opened = KeptEntry::open(&aligned).expect("the entry opens");
     let tokens = opened.tokens().expect("the token record opens in place");
-    let want = expansion.token_record(&sources.maps(), blaze_own::testing::heap().alloc()).expect("its tokens make a token record");
+    let want = expansion.token_record(&sources.maps(), blaze_own::testing::arena().alloc()).expect("its tokens make a token record");
     let want_view = blaze_tokens::Tokens::open(&Aligned::copy_from(&want)).map(|v| (v.len(), v.digest(v.all()))).expect("the record opens");
     assert_eq!((tokens.len(), tokens.digest(tokens.all())), want_view, "the entry's token record is not the expansion's");
     assert_eq!(opened.expansion(blaze_own::testing::heap().alloc()).expect("the expansion reads"), expansion);

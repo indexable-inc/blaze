@@ -265,24 +265,32 @@ pub fn write_tokens(stream: &TokenStream<'_>, out: &mut AString<'_>) {
     }
 }
 
-/// Writes the source text of `token`, one of `stream`'s, to `out`: what lexes back to it.
+/// Writes the source text of `token`, one of `stream`'s, to `out`: what lexes back to it
+/// ([`spell_token`]'s pieces, in order).
 pub fn write_token(stream: &TokenStream<'_>, token: &Token, out: &mut AString<'_>) {
+    spell_token(stream, token, &mut |piece| out.push_str(piece));
+}
+
+/// The source text of `token`, one of `stream`'s, handed to `put` piece by piece: what lexes
+/// back to it. The one home of a token's spelling; [`write_token`] puts the pieces in an
+/// [`AString`], blaze-expand's token record in an arena's `FrameString`.
+pub fn spell_token(stream: &TokenStream<'_>, token: &Token, put: &mut impl FnMut(&str)) {
     let text = stream.text_of(token);
     match token.kind {
         TokenKind::Ident { raw, .. } => {
             if raw == Raw::Yes {
-                out.push_str("r#");
+                put("r#");
             }
-            out.push_str(text);
+            put(text);
         }
-        TokenKind::Punct { char, .. } => out.push(char),
-        TokenKind::Open(delim) => out.push_str(match delim {
+        TokenKind::Punct { char, .. } => put(char.encode_utf8(&mut [0; 4])),
+        TokenKind::Open(delim) => put(match delim {
             Delim::Paren => "(",
             Delim::Brace => "{",
             Delim::Bracket => "[",
             Delim::Invisible => "",
         }),
-        TokenKind::Close(delim) => out.push_str(match delim {
+        TokenKind::Close(delim) => put(match delim {
             Delim::Paren => ")",
             Delim::Brace => "}",
             Delim::Bracket => "]",
@@ -291,26 +299,26 @@ pub fn write_token(stream: &TokenStream<'_>, token: &Token, out: &mut AString<'_
         TokenKind::Literal { kind, suffix_len, .. } => {
             let (prefix, quote, hashes) = match kind {
                 LitKind::Integer | LitKind::Float | LitKind::Err => {
-                    out.push_str(text);
+                    put(text);
                     return;
                 }
-                LitKind::Byte => ("b", '\'', 0),
-                LitKind::Char => ("", '\'', 0),
-                LitKind::Str => ("", '"', 0),
-                LitKind::StrRaw(n) => ("r", '"', n),
-                LitKind::ByteStr => ("b", '"', 0),
-                LitKind::ByteStrRaw(n) => ("br", '"', n),
-                LitKind::CStr => ("c", '"', 0),
-                LitKind::CStrRaw(n) => ("cr", '"', n),
+                LitKind::Byte => ("b", "'", 0),
+                LitKind::Char => ("", "'", 0),
+                LitKind::Str => ("", "\"", 0),
+                LitKind::StrRaw(n) => ("r", "\"", n),
+                LitKind::ByteStr => ("b", "\"", 0),
+                LitKind::ByteStrRaw(n) => ("br", "\"", n),
+                LitKind::CStr => ("c", "\"", 0),
+                LitKind::CStrRaw(n) => ("cr", "\"", n),
             };
             let (body, suffix) = text.split_at(text.len() - suffix_len as usize);
-            out.push_str(prefix);
-            (0..hashes).for_each(|_| out.push('#'));
-            out.push(quote);
-            out.push_str(body);
-            out.push(quote);
-            (0..hashes).for_each(|_| out.push('#'));
-            out.push_str(suffix);
+            put(prefix);
+            (0..hashes).for_each(|_| put("#"));
+            put(quote);
+            put(body);
+            put(quote);
+            (0..hashes).for_each(|_| put("#"));
+            put(suffix);
         }
     }
 }

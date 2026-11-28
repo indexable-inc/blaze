@@ -15,7 +15,7 @@
 //!   [`TokensBuilder::group`] over the record tokens between them;
 //! - every other stream token is one record token; its lexeme, for a kind with no fixed text
 //!   (an identifier, a lifetime, a literal, an error), is the token's own spelling as
-//!   [`crate::write_token`] writes that one token (an identifier with its `r#`, a literal with
+//!   [`crate::spell_token`] spells that one token (an identifier with its `r#`, a literal with
 //!   its prefix, quotes and suffix; `$crate` as `$crate`, never a crate's name), never a slice
 //!   of a rendered text;
 //! - `joined` is the stream's spacing of the record token's last stream token being `Joint`:
@@ -38,11 +38,11 @@
 
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Arena, FrameString, FrameVec};
 use blaze_tokens::{BuildError, NewToken, Origin, TokenRange, TokensBuilder, TokensBytes};
 
 use crate::{
-    body::{parser_words, write_token},
+    body::{parser_words, spell_token},
     call::Call,
     def::MacroDefinition,
     expansion::{Expansion, TokenOrigin},
@@ -171,7 +171,8 @@ impl Expansion<'_> {
     }
 }
 
-/// `stream`, whose token `i` came from `origins[i]`, as a blaze-tokens record in `alloc`.
+/// `stream`, whose token `i` came from `origins[i]`, as a blaze-tokens record in `alloc`, which
+/// must be a bump arena ([`Alloc::expect_arena`]: a heap panics, naming it).
 pub fn token_record<'b>(
     stream: &TokenStream<'_>,
     origins: &[TokenOrigin],
@@ -182,43 +183,46 @@ pub fn token_record<'b>(
     let words = &parser.words[..parser.words.len() - parser::Tokens::PAD];
     let tokens = stream.tokens();
     assert_eq!(tokens.len(), origins.len(), "an expansion holds one origin per token");
-    let mut out = TokensBuilder::new_in(alloc);
+    // The builder's columns, its lexeme table, this function's scratch and the record's bytes
+    // live in the caller's arena (the counted bridge: a heap here panics naming it).
+    let arena = alloc.expect_arena();
+    let mut out = TokensBuilder::new();
     // The stream's context table in its order: each parent is a root or an earlier node, so
     // node `k` of the stream is node `k` of the record.
-    let mut ctxs: AVec<'b, blaze_tokens::Ctx> = Vec::with_capacity_in(stream.contexts().len(), alloc);
+    let mut ctxs: FrameVec<'b, blaze_tokens::Ctx> = FrameVec::with_capacity_in(stream.contexts().len(), &arena);
     for node in stream.contexts() {
         let parent = record_ctx(node.parent, &ctxs);
-        ctxs.push(out.context(blaze_tokens::CtxNode { parent, mark: record_mark(node.mark) })?);
+        ctxs.push(out.context(arena, blaze_tokens::CtxNode { parent, mark: record_mark(node.mark) })?, &arena);
     }
     let made = Made { words, origins, maps, ctxs: &ctxs };
-    let mut spelled = AString::new_in(alloc);
+    let mut spelled = FrameString::new();
     // The record token each open invisible group starts at, the innermost last.
-    let mut open: AVec<'b, u32> = Vec::new_in(alloc);
-    let mut groups: AVec<'b, TokenRange> = Vec::new_in(alloc);
+    let mut open: FrameVec<'b, u32> = FrameVec::new();
+    let mut groups: FrameVec<'b, TokenRange> = FrameVec::new();
     // A `'` waiting for its name: `words_of` makes the next token, whatever it is, its name.
     let mut quote: Option<usize> = None;
     for (at, token) in tokens.iter().enumerate() {
         if let Some(first) = quote.take() {
             spelled.clear();
-            spelled.push('\'');
-            write_token(stream, token, &mut spelled);
-            made.push(&mut out, first, token, &spelled)?;
+            spelled.push(&arena, '\'');
+            spell_token(stream, token, &mut |piece| spelled.push_str(&arena, piece));
+            made.push(arena, &mut out, first, token, &spelled)?;
             continue;
         }
         match token.kind {
             TokenKind::Punct { char: '\'', .. } => quote = Some(at),
-            TokenKind::Open(Delim::Invisible) => open.push(index(out.len())),
+            TokenKind::Open(Delim::Invisible) => open.push(index(out.len()), &arena),
             TokenKind::Close(Delim::Invisible) => {
                 let start = open.pop().ok_or(TokenRecordError::Group {
                     token: index(at),
                     what: "an invisible group closed that no open delimiter began",
                 })?;
-                groups.push(TokenRange::new(start, index(out.len())));
+                groups.push(TokenRange::new(start, index(out.len())), &arena);
             }
             _ => {
                 spelled.clear();
-                write_token(stream, token, &mut spelled);
-                made.push(&mut out, at, token, &spelled)?;
+                spell_token(stream, token, &mut |piece| spelled.push_str(&arena, piece));
+                made.push(arena, &mut out, at, token, &spelled)?;
             }
         }
     }
@@ -237,9 +241,9 @@ pub fn token_record<'b>(
     // Closed innermost first; the record takes them by start, an outer group first.
     groups.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     for group in groups.iter() {
-        out.group(*group)?;
+        out.group(arena, *group)?;
     }
-    Ok(out.finish()?)
+    Ok(out.finish(arena)?)
 }
 
 /// What every record token is made with: the stream's parser words, its origins, the sources'
@@ -254,9 +258,10 @@ struct Made<'w> {
 impl Made<'_> {
     /// The next record token: stream tokens `first..=last`'s, `last` being `token` (a
     /// lifetime's name, else `first` itself), spelled `spelled`.
-    fn push(
+    fn push<'b>(
         &self,
-        out: &mut TokensBuilder<'_>,
+        arena: Arena<'b>,
+        out: &mut TokensBuilder<'b>,
         first: usize,
         token: &Token,
         spelled: &str,
@@ -271,7 +276,7 @@ impl Made<'_> {
             Some(_) => None,
         };
         let origin = record_origin(self.origins[first], self.maps, index(k))?;
-        out.push(NewToken {
+        out.push(arena, NewToken {
             word,
             lexeme,
             joined: token.kind.spacing() == Spacing::Joint,

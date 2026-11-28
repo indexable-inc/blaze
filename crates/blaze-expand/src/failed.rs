@@ -189,8 +189,8 @@ mod tests {
     /// restore equals the made value). Expected line: none printed.
     #[test]
     fn a_failure_round_trips_through_its_record() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
+        // The test arena: the record's (empty) token record is arena-lived.
+        let alloc = blaze_own::testing::arena().alloc();
         let inline = blaze_own::Inline::<4096>::new();
         let erased = blaze_own::Erased::new(&inline);
         let bump = erased.bump();
