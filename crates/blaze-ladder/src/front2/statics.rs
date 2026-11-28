@@ -83,9 +83,10 @@ impl Statics {
 /// it is a place at that symbol (code_records.rs `InstanceNames::c_statics`). secp256k1-sys's
 /// `extern "C" { pub static secp256k1_context_no_precomp: *const Context; }` was evaluated
 /// as a Rust static and refused for its missing initializer (tempo t1855d).
-pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bodies: impl Iterator<Item = &'c Checked<'static>>) -> (Statics, Vec<(ItemKey, Box<str>), Global>) {
-    // The work list and the done set live across `ensure_want`, which may check bodies and so
-    // reset the per-body scratch (`work_alloc`): they take the store's own allocator.
+pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bodies: impl Iterator<Item = &'c Checked<'static>>) -> (Statics, Vec<(ItemKey, Box<str>), Alloc<'static>>) {
+    // The work list, the done set and the refusals live across `ensure_want`, which may check
+    // bodies and so reset the per-body scratch (`work_alloc`), and the refusals are returned:
+    // they take the store's own allocator.
     let lists = r.store.tys.alloc();
     let mut todo: Vec<ItemKey, Alloc<'static>> = Vec::new_in(lists);
     for c in bodies {
@@ -100,7 +101,7 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bod
     let mut done: Vec<ItemKey, Alloc<'static>> = Vec::new_in(lists);
     let mut values: Vec<(ItemKey, DataRecord<Global>), Global> = Vec::new_in(Global);
     let mut kinds: Vec<(ItemKey, StaticItem), Global> = Vec::new_in(Global);
-    let mut refused: Vec<(ItemKey, Box<str>), Global> = Vec::new_in(Global);
+    let mut refused: Vec<(ItemKey, Box<str>), Alloc<'static>> = Vec::new_in(lists);
     let mut foreign: Vec<(ItemKey, Box<str>), Global> = Vec::new_in(Global);
     while let Some(k) = todo.pop() {
         let Err(at) = done.binary_search(&k) else { continue };
