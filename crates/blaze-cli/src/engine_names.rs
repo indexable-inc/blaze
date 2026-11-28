@@ -2211,6 +2211,16 @@ impl<'a> WorkerAnswer<'a> {
     }
 }
 
+/// A names worker's error returns from its thread, and it holds the whole [`EngineCheckError`]:
+/// both must be `Send`. Said here, at the types, so a variant that holds frame memory (a
+/// `CliError`, a box in an `Alloc`) is refused where it is written, not at the distant spawn.
+const _: () = {
+    const fn crosses_a_thread<T: Send>() {}
+    crosses_a_thread::<WorkerError>();
+    crosses_a_thread::<crate::engine_check::EngineCheckError>();
+    crosses_a_thread::<crate::names::NamesError>();
+};
+
 enum WorkerError {
     Engine(EngineCheckError),
     Finding(&'static str),
