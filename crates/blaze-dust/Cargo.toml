@@ -2,7 +2,7 @@
 name = "blaze-dust"
 description = "Pure no_std, zero-unsafe, sans-IO progressive directory-size (dust/du) state machine with hardlink deduplication and bounded traversal on blaze-own explicit allocators"
 version = "0.0.0"
-edition = "2024"
+edition = "blaze-2026.11"
 publish = false
 license = "MIT OR Apache-2.0"
 authors = ["blaze contributors"]

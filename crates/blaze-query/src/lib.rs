@@ -58,6 +58,7 @@
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
+#![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;
