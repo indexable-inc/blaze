@@ -101,7 +101,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Ignore::WordsCarried => "words-carried: the error's words go whole into the LinesError that is returned, which fails the read",
+            Ignore::WordsCarried => "words-carried: `place_pieces` refuses with `CliError::Text` alone, whose words are all it holds; they go whole into the LinesError that is returned, which fails the read",
         }
     }
 }

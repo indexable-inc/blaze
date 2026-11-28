@@ -134,7 +134,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the refusal that is returned or filed; nothing goes on as if it had not failed",
+            Ignore::SaidInRefusal => "said-in-refusal: the scope's cause is written into the head task's refusal, a notes record of words by design (`refuse`, `pre_refused`: the task's stored refusal text); the task is refused, never run as if it had read",
             Ignore::CountedAfterFirst => "counted-after-first: the refusal says the first member's cause and counts every other member whose scope was not read",
             Ignore::SaidByItsOwnTasks => "said-by-its-own-tasks: the member's own head tasks and bodies are refused with this cause by name; here it only lists no file",        }
     }

@@ -100,7 +100,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the member's refusal (its bodies' notes) or of the error returned; nothing goes on as if it had not failed",
+            Ignore::SaidInRefusal => "said-in-refusal: the scope's cause is written into the member's refusal, a notes record of words by design (`refuse_all`: each body's stored refusal text); the member is refused, never checked as if it had read",
         }
     }
 }
