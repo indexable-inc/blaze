@@ -745,7 +745,15 @@ impl<'a> Bump<'a> {
     #[inline]
     #[track_caller]
     pub fn alloc_val<T>(self, value: T) -> &'a mut T {
-        Arena::of(self).put(value)
+        // Any `T`, as before the arena family: a value that needs drop is placed and its
+        // destructor never runs. So this is the placing path itself, not `Arena::put`, which
+        // refuses such a `T` at compile time (its callers move to `put` or a `FrameBox` one
+        // by one: the switches row for `alloc_val`).
+        let arena = Arena::of(self);
+        match arena.try_place(value) {
+            Ok(placed) => placed,
+            Err(refused) => arena.fail(refused.why),
+        }
     }
 
     /// Copies `values` into this bump arena, returning a slice reclaimed when the arena drops:
