@@ -7,6 +7,13 @@ hardware-floor execution on 128-core servers and Apple Silicon Macs via one code
 
 - **Tradeoff order:** incremental + lints > memory > cold compile > non-blocking GC > disk. The
   remote cache is supported, not ranked.
+- **Writers are models:** Models write and change nearly all code here, so weigh EVERY design
+  tradeoff by a model's costs, never a person's. Writing text is free. What costs is state a reader
+  must hold that the code does not show, a mistake no type or check catches, and text every later
+  session must reload to make a change. So choose the explicit, typed, locally checkable form
+  (states, edges, allocators, effects and errors in signatures; one small unit per concern) over the
+  shorter implicit one, even at several times the length, and make each unit usable from its
+  signature alone. "Less to type" and "easier to write" are never reasons.
 - **Architecture ([bottom.md](docs/v2/plan/design/bottom.md)):** item-grained content-addressed
   records written once and read in place (page cache only); stateless commands with optional expiry
   helper; forward wake without an in-memory dep graph; JIT-on-call + persisted PGO (`build`
