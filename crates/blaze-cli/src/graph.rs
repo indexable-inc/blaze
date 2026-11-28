@@ -582,7 +582,7 @@ impl Records<'static> for Mapped<'_, '_> {
             }
             // The first unmapped record is kept; a later one ends by name.
             Err(error) => {
-                match self.error {
+                match *self.error {
                     None => *self.error = Some(error),
                     Some(_) => bstd::error::ignored(error, Ignore::AfterFirstUnmapped),
                 }
