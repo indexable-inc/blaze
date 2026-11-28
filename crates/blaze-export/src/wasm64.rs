@@ -702,8 +702,9 @@ impl<'a> Reader<'a> {
 }
 
 /// Whether `bytes` imports the function `module`.`field`: what a builder asks of a module it
-/// just emitted when a call must reach the host (the wasm64 proc-macro reactor's `getenv` must
-/// import `blaze_proc_macro_64.env_var`, or every `std::env::var` answers unset unrecorded).
+/// just emitted when a call must reach the host (the wasm64 proc-macro reactor's environment
+/// reader imports `blaze_proc_macro_64.env_var`). Presence is not reachability: an import of a
+/// function nothing calls still shows.
 /// Walks only the import section; call it on bytes [`check_wasm64`] accepted.
 pub fn imports_func(bytes: &[u8], module: &str, field: &str) -> Result<bool, Wasm64Error> {
     let mut r = Reader::new(bytes);
@@ -763,6 +764,39 @@ pub fn imports_func(bytes: &[u8], module: &str, field: &str) -> Result<bool, Was
             }
         }
         // One import section per module (sections are ordered and unique).
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+/// Whether `bytes` exports a function named `field`. Walks only the export section; call it on
+/// bytes [`check_wasm64`] accepted.
+pub fn exports_func(bytes: &[u8], field: &str) -> Result<bool, Wasm64Error> {
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != WASM_MAGIC {
+        return Err(Wasm64Error::BadMagic);
+    }
+    if r.take(4)? != WASM_VERSION {
+        return Err(Wasm64Error::BadVersion);
+    }
+    while r.at < bytes.len() {
+        let sec_id = r.byte()?;
+        let sec_len = r.u32_leb()? as usize;
+        let payload = r.take(sec_len)?;
+        if sec_id != SEC_EXPORT {
+            continue;
+        }
+        let mut sr = Reader::new(payload);
+        let count = sr.u32_leb()?;
+        for _ in 0..count {
+            let name = sr.name()?;
+            let kind = sr.byte()?;
+            let _index = sr.u32_leb()?;
+            if kind == 0x00 && name == field {
+                return Ok(true);
+            }
+        }
+        // One export section per module (sections are ordered and unique).
         return Ok(false);
     }
     Ok(false)

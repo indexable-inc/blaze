@@ -312,13 +312,16 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
 }
 
-/// Current proc-macro module identity header (`blaze proc-macro module wasm64 11`): target-bearing
+/// Current proc-macro module identity header (`blaze proc-macro module wasm64 12`): target-bearing
 /// so on-demand `wasm64-blaze-wasip1` self-compiled modules never share a write-once key with
 /// `wasm32-wasip1` bootstrap records (`blaze proc-macro module wasm32 7`) or older records.
 /// Form 10 enables target-level `getrandom_backend="custom"` for `wasm64-blaze-wasip1` (Rule 21).
 /// Form 11 links the shim's `getenv` (the host's keyed `env_var`) in place of `wasi_rt`'s: a
-/// form-10 module answered every `std::env::var` unset and recorded no read.
-pub const MODULE_HEADER: &str = "blaze proc-macro module wasm64 11";
+/// form-10 module answered every `std::env::var` unset and recorded no read. It did not hold: std's
+/// call stayed bound to `wasi_rt`'s `getenv`, so form-11 modules answer the same.
+/// Form 12 names the shim's `host_getenv` as `wasi_rt`'s environment reader at `_initialize`
+/// (library/wasi_rt/src/rt/env.rs `__blaze_reactor_environment`): std's `env::var` asks the host.
+pub const MODULE_HEADER: &str = "blaze proc-macro module wasm64 12";
 
 /// Folds the resolved `wasm64-blaze-wasip1` dependency closure's unified feature sets (bound to
 /// each package's source pin — registry checksum/source, git commit+URL, or path files digest)
@@ -492,6 +495,9 @@ pub fn identity(id: &CrateId<'_>) -> String {
         // `getenv` (blaze-cli wasm64_compile.rs `emit_wasm64_from_records`), so `std::env::var`
         // reaches the host's `env_var` and its read is recorded; form-10 modules linked
         // `wasi_rt`'s `getenv` over an empty `environ` (every read unset, none recorded).
+        // Form 12 (2026-11-28): form 11's exported shim `getenv` was never called (std's
+        // declaration is bound to `wasi_rt`'s definition in the front end); the shim now names
+        // `host_getenv` as `wasi_rt`'s reader at `_initialize`, and form-11 records miss.
         "{MODULE_HEADER}\nname {}\nversion {}\n{source}\ndeps {}\nfeatures {}\ntoolchain {}\ntarget {}\nshim {}\nprofile debug-assertions std-release ub-checks-off\nbuilder bootstrap\n",
         id.name,
         id.version,
@@ -661,7 +667,7 @@ mod header_tests {
     use super::*;
 
     #[test]
-    fn proc_macro_module_identity_uses_form_11_and_misses_stale_form_10_through_4_store_entries() {
+    fn proc_macro_module_identity_uses_form_12_and_misses_stale_form_11_through_4_store_entries() {
         let id = CrateId {
             name: "demo_derive",
             version: "0.1.0",
@@ -670,7 +676,10 @@ mod header_tests {
             features: &["default"],
         };
         let cur_identity = identity(&id);
-        assert_eq!(MODULE_HEADER, "blaze proc-macro module wasm64 11");
+        assert_eq!(MODULE_HEADER, "blaze proc-macro module wasm64 12");
+        let v11_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 11", 1);
+        let v11_w64_key = sha256_hex(v11_w64_identity.as_bytes());
+        assert_ne!(v11_w64_key, module_key(&id), "wasm64 form 12 key must differ from stale form 11 (uncalled shim getenv) key");
         assert_eq!(cur_identity.lines().next(), Some(MODULE_HEADER));
         let v10_w64_identity = cur_identity.replacen(MODULE_HEADER, "blaze proc-macro module wasm64 10", 1);
         let v10_w64_key = sha256_hex(v10_w64_identity.as_bytes());
@@ -720,6 +729,7 @@ mod header_tests {
             (&v8_w64_key, &v8_w64_identity, "89abcdef\n"),
             (&v9_w64_key, &v9_w64_identity, "fedcba98\n"),
             (&v10_w64_key, &v10_w64_identity, "0badf00d\n"),
+            (&v11_w64_key, &v11_w64_identity, "0ddba11e\n"),
         ] {
             write_entry(&store.join("proc-macro/modules").join(stale_key), stale_identity, stale_digest, "");
         }

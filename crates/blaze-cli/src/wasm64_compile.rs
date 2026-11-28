@@ -172,10 +172,12 @@ pub(crate) struct CompileInputs<'a> {
 
 /// Wasm64 proc-macro reactor shim compiled as crate 0 alongside the proc-macro crate (crate 1).
 /// Mirrors `crates/blaze-proc-macro/guest/shim.rs` for `wasm64-blaze-wasip1` (`blaze_proc_macro_64`)
-/// and replaces `wasi_rt::getenv`: its `getenv` is a root and the module's export `getenv`
-/// (`emit_wasm64_from_records`), which the linker resolves a C call to before any other
-/// `#[no_mangle]` definition, so every `std::env::var` is one keyed host read through
-/// `blaze_pm_env_var` (the emit refuses a module that imports no `env_var`).
+/// and names the reactor's environment: `_initialize` hands `wasi_rt` the reader `host_getenv`
+/// (`__blaze_reactor_environment`, library/wasi_rt/src/rt/env.rs), so std's `env::var` ->
+/// `libc::getenv` -> `wasi_rt`'s `getenv` (the one definition the front end binds the
+/// declaration to) -> `host_getenv` is one keyed host read through `blaze_pm_env_var`. The shim
+/// defines no `getenv` of its own: the export binding never sees this crate (it is outside the
+/// link closure of the program's lang crates), so a second definition was never called.
 const WASM64_PROC_MACRO_SHIM: &str = r#"#![allow(unsafe_code)]
 
 use std::{ffi::CStr, mem::ManuallyDrop, panic};
@@ -215,8 +217,13 @@ fn enter_working_directory() -> Result<(), u32> {
         .map_err(|error| error.raw_os_error().map_or(0, |errno| errno as u32 & 0xFF_FFFF))
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+unsafe extern "C" {
+    fn __blaze_reactor_environment(
+        read: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char,
+    );
+}
+
+unsafe extern "C" fn host_getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     if name.is_null() {
         return std::ptr::null_mut();
     }
@@ -320,7 +327,9 @@ fn hook(info: &panic::PanicHookInfo<'_>) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _initialize() {}
+pub extern "C" fn _initialize() {
+    unsafe { __blaze_reactor_environment(host_getenv) };
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn blaze_proc_macro_alloc(len: usize) -> *mut u8 {
@@ -2429,7 +2438,8 @@ fn compile_unit_in<'a>(
     // - BuildScript mode: crate 0 = root_unit, crates 1..unit_order.len() = deps, then tc_units.
     // - ProcMacro mode: crate 0 = root_unit (so `BucketIndex` links crate 0 even with `proc_macro=true`!),
     //   crates 1..unit_order.len() = deps, crate `shim_idx = unit_order.len()` = WASM64_PROC_MACRO_SHIM,
-    //   then tc_units. (The shim's `getenv` wins by being the module's export, not by its index.)
+    //   then tc_units. (The shim is outside the lang crates' link closure: it defines no C
+    //   symbol std calls, and names its environment reader to `wasi_rt` at `_initialize`.)
     let unit_base: usize = 0;
     let shim_idx: Option<usize> = (mode == CompileMode::ProcMacro).then_some(unit_order.len());
     let tc_base: usize = unit_order.len() + usize::from(mode == CompileMode::ProcMacro);
@@ -2598,8 +2608,8 @@ fn compile_unit_in<'a>(
         }
     }
 
-    // Synthesized wasm64 proc-macro reactor shim (its `getenv` replaces `wasi_rt::getenv` as the
-    // module's export `getenv`: `emit_wasm64_from_records`).
+    // Synthesized wasm64 proc-macro reactor shim (its `_initialize` names `host_getenv` as
+    // `wasi_rt`'s environment reader: library/wasi_rt/src/rt/env.rs).
     if mode == CompileMode::ProcMacro {
         let shim_root = "/virtual/shim/src/lib.rs";
         let shim_key = CrateItemKey(ContentId::of(
@@ -3010,15 +3020,12 @@ fn emit_wasm64_from_records<'n>(
             let (_, init_item) = find_fn("_initialize")?;
             let (_, alloc_item) = find_fn("blaze_proc_macro_alloc")?;
             let (expand_lib, expand_item) = find_fn("blaze_proc_macro_expand")?;
-            // The shim's `getenv` is a root AND the module's export `getenv`: the linker
-            // resolves a C call by the module's own exports before any collected
-            // `#[no_mangle]` definition (blaze-ladder run/wasm64.rs `Callee::C`), so every
-            // `libc::getenv` (std's `env::var`) reaches the host's keyed `env_var` and never
-            // `wasi_rt`'s `getenv`, whose `environ` a reactor never fills. Crate-index
-            // precedence in `collect_rust_c_exports` did not hold: the stored
-            // `harness-native-flecs-derive` module imported no `env_var`, so its
-            // `CARGO_PKG_NAME` read answered unset with no read recorded.
-            let (_, getenv_item) = find_fn("getenv")?;
+            // The environment: `_initialize` names the shim's `host_getenv` as `wasi_rt`'s
+            // reader (`__blaze_reactor_environment`), and std's `libc::getenv` is bound by the
+            // front end to `wasi_rt`'s `getenv`, the one strong definition in the link closure
+            // of the lang crates (blaze-ladder front2/export_shim.rs `bound_in`; the shim crate
+            // is outside that closure). A shim `getenv` exported and rooted here (form 11) was
+            // compiled and never called: std's call was already a direct call to `wasi_rt`'s.
             let pm_key = pm_crate_key.ok_or_else(|| std::string::String::from("missing proc-macro crate key"))?;
             let decls_lib_key = proc_macro_decls_key(pm_key);
             let decls_item = checker_of(decls_lib_key);
@@ -3029,8 +3036,6 @@ fn emit_wasm64_from_records<'n>(
                 .map_err(|e| std::format!("symbol for blaze_proc_macro_alloc: {e}"))?;
             let expand_sym = fn_symbol_of_item(expand_item, alloc)
                 .map_err(|e| std::format!("symbol for blaze_proc_macro_expand: {e}"))?;
-            let getenv_sym = fn_symbol_of_item(getenv_item, alloc)
-                .map_err(|e| std::format!("symbol for the shim's getenv: {e}"))?;
             let decls_sym = static_symbol(decls_item);
 
             let mut maker = Maker::<SelfCompileGrant, SecondCheck>::of_start(
@@ -3046,7 +3051,6 @@ fn emit_wasm64_from_records<'n>(
                 (init_sym, "_initialize"),
                 (alloc_sym, "blaze_proc_macro_alloc"),
                 (expand_sym, "blaze_proc_macro_expand"),
-                (getenv_sym, "getenv"),
             ];
             let export_globals = [(PROC_MACRO_DECLS_GLOBAL, decls_sym)];
             let opts = Wasm64BuildOpts {
@@ -3058,7 +3062,7 @@ fn emit_wasm64_from_records<'n>(
                 opts: Wasm64Opts::USER_PROGRAM,
             };
             compile_items_to_wasm64(
-                &[init_item, alloc_item, expand_item, getenv_item],
+                &[init_item, alloc_item, expand_item],
                 &[decls_item],
                 |_| Some(SelfCompileGrant),
                 &mut maker,
@@ -3074,14 +3078,18 @@ fn emit_wasm64_from_records<'n>(
     // Verify the emitted wasm64 module before publishing.
     check_wasm64(wasm_out.as_slice())
         .map_err(|e| std::format!("emitted wasm64 failed validation: {e}"))?;
-    // A proc-macro module whose `getenv` does not call the host answers every environment
-    // read unset and records none (rule 21): refused here, once, by name.
+    // A proc-macro module that never names the host's reader answers no environment read:
+    // `wasi_rt`'s `getenv` stops by name. The import is emitted only when `_initialize`'s
+    // registration of `host_getenv` was linked (a function reached from a root); it does NOT
+    // prove std's `getenv` asks it (form 11's module imported `env_var` through an export
+    // nothing called): the behavioural proof is
+    // `derive_reading_cargo_pkg_name_sees_each_callers_own_name`.
     if mode == CompileMode::ProcMacro {
         let reaches_host = imports_func(wasm_out.as_slice(), "blaze_proc_macro_64", "env_var")
             .map_err(|e| std::format!("emitted wasm64 import section of `{module_name}`: {e}"))?;
         if !reaches_host {
             return Err(SelfCompileError::Failed(std::format!(
-                "proc-macro module `{module_name}`: its `getenv` imports no `blaze_proc_macro_64.env_var`, so its environment reads would answer unset unrecorded"
+                "proc-macro module `{module_name}`: it imports no `blaze_proc_macro_64.env_var`, so `_initialize` names no environment reader (`__blaze_reactor_environment`) and every `std::env::var` would stop"
             )));
         }
     }
@@ -3719,6 +3727,7 @@ mod wasm64_probe_table_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_export::wasm64::exports_func;
     use blaze_unit_graph::{Resolver, Text, UnitDep};
 
     fn make_unit<'a>(
@@ -4087,7 +4096,8 @@ mod tests {
     }
 
     /// The derive the CARGO_PKG_NAME tests compile: real `std`, read through `std::env::var`
-    /// (std -> `libc::getenv` -> the shim's `getenv` -> the host's `env_var`), as
+    /// (std -> `libc::getenv` -> `wasi_rt`'s `getenv` -> the reader the shim's `_initialize`
+    /// named, `host_getenv` -> the host's `env_var`), as
     /// `harness-native-flecs-derive`'s `golden.rs` reads it.
     const PKG_NAME_DERIVE: &str = r#"
 use proc_macro::TokenStream;
@@ -4156,8 +4166,14 @@ pub fn pkg_name(_input: TokenStream) -> TokenStream {
     /// own caller, the read is recorded with its digest, an unset name reads not-set and is
     /// recorded absent, and the module imports `blaze_proc_macro_64.env_var`. The planted
     /// control hands the call the MACRO crate's own name (the bug class: a package other than
-    /// the caller's) and `sees_caller` must refuse it. Before the fix this failed at the import
-    /// assertion (the module linked `wasi_rt`'s `getenv`: every read `<unset>`, none recorded).
+    /// the caller's) and `sees_caller` must refuse it.
+    ///
+    /// The import assertion is NOT the proof: form 11 (898df3bae9) exported and rooted a shim
+    /// `getenv`, so the module imported `env_var` while std's call went straight to `wasi_rt`'s
+    /// `getenv` (the front end binds the declaration to the one definition in the lang crates'
+    /// link closure) and every read was `<unset>`, none recorded. That cause fails here at
+    /// `sees_caller` for `alpha` (`expected "alpha" in the expansion`), and so does any later
+    /// route around the reader. The module also must not export a `getenv` of its own.
     /// Prints `pkg-name derive: alpha sees "alpha", beta sees "beta", planted control refused`.
     #[test]
     #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
@@ -4195,7 +4211,11 @@ pub fn pkg_name(_input: TokenStream) -> TokenStream {
             .expect("the derive self-compiles to wasm64");
         assert!(
             imports_func(&compiled.wasm, "blaze_proc_macro_64", "env_var").expect("import section reads"),
-            "the module's getenv must import blaze_proc_macro_64.env_var"
+            "the module's environment reader must import blaze_proc_macro_64.env_var"
+        );
+        assert!(
+            !exports_func(&compiled.wasm, "getenv").expect("export section reads"),
+            "no shim `getenv` export: a second definition std's call never reaches (form 11's cause)"
         );
         assert!(
             !imports_func(&compiled.wasm, "wasi_snapshot_preview1_64", "environ_get").expect("import section reads"),
