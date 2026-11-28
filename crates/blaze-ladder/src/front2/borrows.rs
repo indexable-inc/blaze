@@ -342,13 +342,13 @@ impl core::fmt::Display for BorrowRefused {
                 };
                 write!(f, "[{} -> {}] ", endpoint(*from), endpoint(*into))?;
             }
-            // A closure's or an inline const block's refusal by its condition, first: the class
-            // the refusals are counted by (each condition a different fix).
-            Self::Lower(r) => match r.form {
-                blaze_flow_lower::Form::Closure { why } => write!(f, "[Closure/{why:?}] ")?,
-                blaze_flow_lower::Form::ConstBlockUnchecked { holds } => write!(f, "[ConstBlockUnchecked/{holds:?}] ")?,
-                _ => {}
-            },
+            // A closure's refusal by its condition, first: the class the refusals are counted
+            // by (each condition a different fix).
+            Self::Lower(r) => {
+                if let blaze_flow_lower::Form::Closure { why } = r.form {
+                    write!(f, "[Closure/{why:?}] ")?;
+                }
+            }
             _ => {}
         }
         write!(f, "{}: {self:?}", self.text())
@@ -4000,7 +4000,8 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
                 FlowOf::AsyncBlock(block) => {
                     blaze_flow_lower::lower_async(&view, done, block, &nested, alloc).map(|la| (la.flow, AVec::new_in(alloc), la.externals, la.coarse))
                 }
-                FlowOf::Owner => continue,
+                // Not listed by `nested_inner_first`: checked below, with the owner's.
+                FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
             }
         };
         let (flow, params, mut externals, flow_coarse) = match lowered {
@@ -4033,7 +4034,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         }
         let made = match of {
             FlowOf::Closure(e) | FlowOf::AsyncBlock(e) => e,
-            FlowOf::Owner => continue,
+            FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
         };
         for &n in needs.iter() {
             requirements.add(made, n);
@@ -4043,7 +4044,9 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     let mut next = if verdict.refused.is_some() { None } else { Some(FlowOf::Owner) };
     while let Some(of) = next {
         // Checked above, innermost first: closures and every async block but an `async fn`'s
-        // root (whose placeholders are the signature's: its results are the fn's own).
+        // root (whose placeholders are the signature's: its results are the fn's own). Here:
+        // the owner's flow, then each inline const block's (borrows_nested.rs
+        // `FlowOf::ConstBlock`: its results its own, after every closure in it was checked).
         if of.is_nested(&view) {
             next = next_nested(&view, of);
             continue;
