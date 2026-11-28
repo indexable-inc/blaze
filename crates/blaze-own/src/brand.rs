@@ -178,7 +178,10 @@ impl<'id, A> BrandedBump<'id, A> {
 /// `&BrandedAlloc<'id, A>`, `&GpuDevice<'dev>`, or `&mut Slab<'s>`) without storing it inside the
 /// value. Under blaze's linear-type checker (`docs/v2/plan/design/drop-with.md`), a
 /// `#[blaze::linear]` value implementing `DropWith<C>` is torn down automatically whenever exactly
-/// one live, unborrowed binding of type `C` is in scope.
+/// one live, unborrowed binding of type `C` is in scope. That elaboration is not built yet: the
+/// linearity check refuses a linear value left at its scope's end, so call `drop_with` (or the
+/// type's own `free`) explicitly.
+#[blaze::drop_with]
 pub trait DropWith<C>: Sized {
     #[blaze::consumes]
     fn drop_with(self, cx: C);
