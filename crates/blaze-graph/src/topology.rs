@@ -405,75 +405,48 @@ fn at(path: &Path, why: &io::Error) -> io::Error {
     io::Error::new(why.kind(), format!("{}: {why}", path.display()))
 }
 
-/// The affinity calls: the kernel reads or writes a CPU mask through a pointer this passes,
-/// which only `libc`'s raw functions reach.
+/// The affinity calls, through blaze-sys's (`sched_getaffinity` / `sched_setaffinity` over a
+/// [`CpuSet`] of [`CPU_SETSIZE`] CPUs). A machine with more possible CPUs than that is refused
+/// by the kernel with `EINVAL`, named, never read in part.
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 pub(crate) mod linux {
-    use core::mem::size_of;
     use std::{collections::BTreeSet, io};
 
-    const BITS: usize = 8 * size_of::<core::ffi::c_ulong>();
+    use blaze_sys::linux::host::{CPU_SETSIZE, CpuSet, sched_getaffinity, sched_setaffinity};
 
     /// The CPUs the process may run on.
     pub(crate) fn affinity() -> io::Result<BTreeSet<u32>> {
-        let mut words = 1024 / BITS;
-        loop {
-            // alloc: the affinity mask, once per pool
-        let mut mask: Vec<core::ffi::c_ulong> = vec![0; words];
-            // SAFETY: the kernel writes at most `words * size_of::<c_ulong>()` bytes of the mask,
-            // which is what `mask` holds; a `cpu_set_t` is such words.
-            let got = unsafe {
-                libc::sched_getaffinity(
-                    0,
-                    words * size_of::<core::ffi::c_ulong>(),
-                    mask.as_mut_ptr().cast::<libc::cpu_set_t>(),
-                )
-            };
-            if got == 0 {
-                let mut cpus = BTreeSet::new();
-                for (at, word) in mask.iter().enumerate() {
-                    for bit in 0..BITS {
-                        if word & (1 << bit) != 0 {
-                            // `words` is at most 2^16, so the CPU number fits.
-                            cpus.insert((at * BITS + bit) as u32);
-                        }
-                    }
-                }
-                return Ok(cpus);
-            }
-            let why = io::Error::last_os_error();
-            // EINVAL: the mask is smaller than the kernel's.
-            if why.raw_os_error() == Some(blaze_sys::Errno::Inval.raw() as i32) && words < 1 << 16 {
-                words *= 2;
-                continue;
-            }
+        let mask = sched_getaffinity(0).map_err(|errno| {
             // alloc: the error's message
-            return Err(io::Error::new(why.kind(), format!("sched_getaffinity: {why}")));
-        }
+            io::Error::new(
+                io::Error::from_raw_os_error(i32::from(errno.raw())).kind(),
+                format!("sched_getaffinity over {CPU_SETSIZE} CPUs: {errno}"),
+            )
+        })?;
+        // alloc: the allowed set, once per pool
+        let mut cpus = BTreeSet::new();
+        // `CPU_SETSIZE` is 1024, so the CPU number fits.
+        cpus.extend((0..CPU_SETSIZE).filter(|&cpu| mask.contains(cpu)).map(|cpu| cpu as u32));
+        Ok(cpus)
     }
 
     /// Binds the calling thread to `cpu`.
     pub(crate) fn bind(cpu: u32) -> io::Result<()> {
-        let cpu = cpu as usize;
-        // alloc: the affinity mask, once per worker start
-        let mut mask: Vec<core::ffi::c_ulong> = vec![0; (cpu / BITS + 1).max(1024 / BITS)];
-        mask[cpu / BITS] |= 1 << (cpu % BITS);
-        // SAFETY: the kernel reads `mask.len() * size_of::<c_ulong>()` bytes, which `mask` holds.
-        let set = unsafe {
-            libc::sched_setaffinity(
-                0,
-                mask.len() * size_of::<core::ffi::c_ulong>(),
-                mask.as_ptr().cast::<libc::cpu_set_t>(),
-            )
-        };
-        if set == 0 {
-            Ok(())
-        } else {
-            let why = io::Error::last_os_error();
-            // alloc: the error's message
-            Err(io::Error::new(why.kind(), format!("binding a worker to CPU {cpu}: {why}")))
+        let mut mask = CpuSet::EMPTY;
+        if !mask.insert(cpu as usize) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                // alloc: the error's message
+                format!("binding a worker to CPU {cpu}: past the {CPU_SETSIZE} CPUs a set holds"),
+            ));
         }
+        sched_setaffinity(0, &mask).map_err(|errno| {
+            // alloc: the error's message
+            io::Error::new(
+                io::Error::from_raw_os_error(i32::from(errno.raw())).kind(),
+                format!("binding a worker to CPU {cpu}: {errno}"),
+            )
+        })
     }
 }
 
