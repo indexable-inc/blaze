@@ -86,7 +86,11 @@ pub fn member<'n, S: NamesSource<'n>>(
             let lf::Bound::Trait { ty: bt, mods, .. } = lf::Bound::decode(b)? else { continue };
             let lf::TypeRef::Path(p) = v.ty(bt)? else { continue };
             let (abs, texts, _, r) = path_texts(v, p)?;
-            let found = resolver.path(module, abs, &texts, Ns::Type).map_err(|e| Why::Resolve(e, r))?;
+            // Where the bound's first token's mark says (item_site.rs, drive.md "A token keeps
+            // its mark"): a macro writes `where Self: $crate::__macro_helpers::Sized` in another
+            // crate (objc2's `extern_protocol!`), spelled `crate` in the member's text, so read
+            // at `module` alone it names the protocol's crate, not objc2.
+            let found = super::item_site::resolve_written(resolver, marks, module, v, p, abs, &texts, Ns::Type, r)?;
             if !mods.maybe && Some(found.key) == sized && found.consumed as usize == texts.len() {
                 f.where_self_sized = true;
                 break 'clauses;

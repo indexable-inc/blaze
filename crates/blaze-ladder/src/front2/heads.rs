@@ -5386,7 +5386,15 @@ impl<'n> Store<'n> {
                     ItemDetail::Const { .. } => DynMember::Const,
                     d => return Err(Why::Unsupported(crate::front_words::detail_name(d), whole)),
                 };
-                let shape = super::dyn_ty::member(&b.resolver, module, self.sized, &self.pointers, b.marks, self.work_alloc(), kind, mv)?;
+                // The member's own marks, as `trait_members` reads its head by: a member is a
+                // slice of the text that wrote it (`written_by`'s expansion, or the trait's),
+                // never of the trait's text alone. objc2's `extern_protocol!` writes each
+                // method `where Self: $crate::__macro_helpers::Sized + $crate::Message` in the
+                // protocol's crate (objc2-metal's `MTLDevice`, objc2-foundation's
+                // `NSCopying`); read unmarked, `crate::__macro_helpers` was that crate's, named
+                // nothing, and the trait's head was refused (check-11, 2026-11-28).
+                let m_marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
+                let shape = super::dyn_ty::member(&b.resolver, module, self.sized, &self.pointers, m_marks, self.work_alloc(), kind, mv)?;
                 members.push(tc::dyn_compat::MemberFacts { name: Name::of(m.name), shape });
                 Ok(())
             })
