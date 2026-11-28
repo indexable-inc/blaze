@@ -2003,13 +2003,17 @@ impl ExportLirBuilder for CliExportLirBuilder<'_, '_, '_, '_, '_, '_, '_> {
                                         }
                                         // A rewritten body is verified by `prepare_built_lir_in_place`
                                         // itself (`Ok(true)`); an unchanged one is verified here.
-                                        let verified = match blaze_ladder::run::make_one::export_lto::prepare_built_lir_in_place(
+                                        // Both steps fail with the same `VerifyError`. The
+                                        // `Verified` proof borrows `built.func` and `BuiltLir`
+                                        // holds a plain `Func`, so the proof cannot travel with
+                                        // `built` yet (it did not before either).
+                                        let verified: Result<(), blaze_lir::VerifyError> = match blaze_ladder::run::make_one::export_lto::prepare_built_lir_in_place(
                                             &mut built,
                                             machine,
                                             sc_alloc,
                                         ) {
                                             Ok(true) => Ok(()),
-                                            Ok(false) => blaze_lir::verify(built.func.view()),
+                                            Ok(false) => blaze_lir::verify(built.func.view()).map(|_proof| ()),
                                             Err(error) => Err(error),
                                         };
                                         match verified {

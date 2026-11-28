@@ -62,14 +62,12 @@ pub const SOURCES: &str = ".blaze/v2/sources";
 /// layer's second tree (`Fs::home`). No home is a typed stop, never a folder chosen instead.
 /// Sweeps any stale `.part-<tag>` reservation scratch files left behind by crashed processes
 /// (preserving scratch files whose encoded PID is still alive).
-pub(crate) fn sources_dir(cx: &Cx, env: &FetchEnv<'_>) -> Result<Dir<ReadWrite>, CliError> {
+pub(crate) fn sources_dir(cx: &Cx, env: &FetchEnv<'_>) -> Result<Dir<ReadWrite>, SourcesDirError> {
     let Some(home) = env.home else {
-        return Err(CliError::Text { what: "HOME is not set: the sources store (fetch.rs `SOURCES`) is beneath it" });
+        return Err(SourcesDirError::NoHome);
     };
-    let dir = env.fs.home(cx, home, &Path::new(SOURCES)?).map_err(|error| match error.why {
-        bstd::fs::HomeWhy::Fs(error) => CliError::Fs(error),
-        _ => CliError::Text { what: "HOME could not be opened for the sources store (fetch.rs `SOURCES`): not absolute, with `.` or `..`, or no second tree" },
-    })?;
+    let folder = Path::new(SOURCES).map_err(SourcesDirError::Path)?;
+    let dir = env.fs.home(cx, home, &folder).map_err(SourcesDirError::Home)?;
     let simulated = cx.is_simulated();
     dir.sweep_parts(cx, |_name, tag| {
         let pid = u32::try_from(tag >> 32).unwrap_or(0);
@@ -78,8 +76,47 @@ pub(crate) fn sources_dir(cx: &Cx, env: &FetchEnv<'_>) -> Result<Dir<ReadWrite>,
         } else {
             pid > 0 && crate::gc::PidProbe::probe(&crate::gc::OsPidProbe, pid) == crate::gc::PidState::Dead
         }
-    })?;
+    })
+    .map_err(SourcesDirError::Sweep)?;
     Ok(dir)
+}
+
+/// Why [`sources_dir`] could not open the sources store. Plain data (`Send`, no frame or heap
+/// handle), so an error that crosses a worker thread (names.rs `NamesError::SourcesDir`) can hold
+/// it; it becomes a [`CliError`] on the command thread.
+#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+pub(crate) enum SourcesDirError {
+    /// `HOME` is not set: the sources store is beneath it.
+    NoHome,
+    /// [`SOURCES`] was refused as a path.
+    Path(bstd::path::PathError),
+    /// The home could not be opened as the second tree, or the folder in it.
+    Home(bstd::fs::HomeError),
+    /// Sweeping stale `.part-<tag>` reservations in the store failed.
+    Sweep(FsError),
+}
+
+impl core::fmt::Display for SourcesDirError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            SourcesDirError::NoHome => f.write_str("HOME is not set: the sources store (fetch.rs `SOURCES`) is beneath it"),
+            SourcesDirError::Path(error) => write!(f, "the sources store's folder `{SOURCES}`: {error}"),
+            SourcesDirError::Home(error) => write!(f, "the sources store (fetch.rs `SOURCES`) under the home: {error}"),
+            SourcesDirError::Sweep(error) => write!(f, "sweeping stale reservations in the sources store (fetch.rs `SOURCES`): {error}"),
+        }
+    }
+}
+
+impl From<SourcesDirError> for CliError {
+    fn from(error: SourcesDirError) -> CliError {
+        match error {
+            SourcesDirError::NoHome => CliError::Text { what: "HOME is not set: the sources store (fetch.rs `SOURCES`) is beneath it" },
+            SourcesDirError::Path(error) => CliError::Path(error),
+            SourcesDirError::Home(bstd::fs::HomeError { why: bstd::fs::HomeWhy::Fs(error), .. }) => CliError::Fs(error),
+            SourcesDirError::Home(_) => CliError::Text { what: "HOME could not be opened for the sources store (fetch.rs `SOURCES`): not absolute, with `.` or `..`, or no second tree" },
+            SourcesDirError::Sweep(error) => CliError::Fs(error),
+        }
+    }
 }
 
 /// The sources store's folder as the machine names it, `<home>/.blaze/v2/sources`, in `frame`:
