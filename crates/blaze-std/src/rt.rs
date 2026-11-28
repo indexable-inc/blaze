@@ -718,28 +718,23 @@ mod machine {
         /// cores when the performance cores are busy.
         pub(crate) const QOS_UTILITY: u32 = 0x11;
 
-        /// `sysctlbyname(3)`, and `pthread_set_qos_class_self_np` (`<pthread/qos.h>`):
-        /// Darwin's own call, not POSIX (rule 45): it is how a thread says what kind of work
-        /// it does, which is what places it on a performance or an efficiency core; there is
-        /// no affinity call on macOS. Both are found at their first call through blaze-sys's
-        /// table (`blaze_sys::macos::cold`), not bound at load: a program that starts no
-        /// worker pays for neither. Their symbols are tested to exist there and in rt's tests.
-        pub(crate) use blaze_sys::macos::cold::{pthread_set_qos_class_self_np, sysctlbyname};
+        /// `pthread_set_qos_class_self_np` (`<pthread/qos.h>`): Darwin's own call, not POSIX
+        /// (rule 45): it is how a thread says what kind of work it does, which is what places
+        /// it on a performance or an efficiency core; there is no affinity call on macOS. It is
+        /// found at its first call through blaze-sys's table (`blaze_sys::macos::cold`), not
+        /// bound at load: a program that starts no worker pays for it not at all. (The sysctls
+        /// are `blaze_sys::macos::sysctl_u32`, through the same table.)
+        pub(crate) use blaze_sys::macos::cold::pthread_set_qos_class_self_np;
     }
 
     /// A sysctl's 32-bit value, by name.
     #[cfg(target_os = "macos")]
     fn sysctl(name: &'static core::ffi::CStr) -> Result<u32, TopologyError> {
-        let mut value: u32 = 0;
-        let mut len = size_of::<u32>();
-        // SAFETY: `name` is NUL-terminated; `value` is `len` writable bytes; nothing is set.
-        let said = unsafe {
-            darwin::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &raw mut len, core::ptr::null_mut(), 0)
-        };
-        if said != 0 || len != size_of::<u32>() {
-            return Err(failed("sysctlbyname", format!("{name:?}: {}", std::io::Error::last_os_error())));
+        match blaze_sys::macos::sysctl_u32(name) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(failed("sysctlbyname", format!("{name:?}: no such name on this macOS"))),
+            Err(errno) => Err(failed("sysctlbyname", format!("{name:?}: {errno}"))),
         }
-        Ok(value)
     }
 
     /// The machine's cores: a group per L2 cluster of each performance level.
