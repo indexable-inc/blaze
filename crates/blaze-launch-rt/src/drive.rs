@@ -254,7 +254,16 @@ pub struct Driver {
 impl Driver {
     /// Maps the words, the stubs and the code area, and writes the stubs' head. No slot is
     /// declared: every word is zero, and nothing may call through one until it is.
+    ///
+    /// The old form, kept until its callers outside this crate (blaze-launcher main.rs,
+    /// blaze-ladder place.rs) hand an allocator: [`Driver::new_in`] over the process heap.
     pub fn new(config: Config) -> Result<Driver, Error> {
+        Driver::new_in(config, blaze_own::SharedAlloc::global())
+    }
+
+    /// [`Driver::new`], the threads' queue (`table::Shared`) made in `alloc`: one that crosses
+    /// threads and lives for the process, as the queue does (the stubs keep a count of it).
+    pub fn new_in(config: Config, alloc: blaze_own::SharedAlloc<'static>) -> Result<Driver, Error> {
         let page = sys::page()?;
         let core = Launch::new(
             blaze_launch::Config {
@@ -288,6 +297,7 @@ impl Driver {
             base + thunks,
             base + area..base + whole as usize,
             Waiters::reserve(stub_wait::MOST_WAITERS)?,
+            alloc,
         ));
         // The stubs hand this pointer to `table::resolve` for as long as the process runs
         // code: one count of the `Arc` is leaked for it, so it never dangles, whatever

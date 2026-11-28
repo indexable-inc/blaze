@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use blaze_launch::{Frame, FrameKind, Slot, Thread};
+use blaze_own::SharedAlloc;
 use blaze_queue::SegQueue;
 
 use blaze_core::wait::{Clock, Deadline, Monotonic};
@@ -77,7 +78,9 @@ pub struct Shared {
     /// channel: a program thread says things here at any point of its life, its end included
     /// (`sys::Handoff` says why that rules a channel out). A stub's need is not here: it is a
     /// row of `waiters`, which allocates nothing.
-    queue: SegQueue<Event, std::alloc::Global>,
+    /// Its segments are made in the allocator [`Shared::new`] was handed: one that crosses
+    /// threads and lives for the process, as the `Shared` does.
+    queue: SegQueue<Event, SharedAlloc<'static>>,
     /// The control thread's bell: a counter each [`Shared::ring`] adds one to and wakes
     /// (`blaze_core::wait::wake_shared`), which the control thread sleeps on in
     /// [`Shared::wait`]. One word for the queue and the waiters' ring alike, so a stub (which
@@ -105,7 +108,8 @@ impl Shared {
     /// `table` is the address of `slots` words, `stubs` that of the stub region's head and
     /// `thunks` that of slot 0's entry thunk, all in a `sys::Code` mapping (which is never
     /// unmapped); `area` is the code area's addresses.
-    /// `waiters` are the rows a stub waits in (`Waiters::reserve`).
+    /// `waiters` are the rows a stub waits in (`Waiters::reserve`); `alloc` is what the queue's
+    /// segments are made in.
     pub(crate) fn new(
         slots: u32,
         table: usize,
@@ -113,6 +117,7 @@ impl Shared {
         thunks: usize,
         area: Range<usize>,
         waiters: Waiters,
+        alloc: SharedAlloc<'static>,
     ) -> Shared {
         Shared {
             table,
@@ -123,10 +128,10 @@ impl Shared {
             area,
             stubs,
             thunks,
-            queue: SegQueue::new(),
+            queue: SegQueue::new_in(alloc),
             bell: AtomicU64::new(0),
             waiters,
-            pid: std::process::id(),
+            pid: blaze_sys::posix::thread::getpid().cast_unsigned(),
             native_inits_base: AtomicU64::new(0),
             native_inits_at: AtomicU64::new(0),
             native_inits_count: AtomicU32::new(0),
@@ -402,7 +407,9 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // threads: no control thread would ever answer. It stops and says so, where it would
     // otherwise wait for ever (a `fork` without an `exec` that reaches a function the parent
     // never called; binding in the child is not built).
-    if std::process::id() != shared.pid {
+    // `getpid` is one system call (Linux) or a cold-table call already bound when `Shared::new`
+    // read it (macOS; a fork keeps the table): no lock, no allocation.
+    if blaze_sys::posix::thread::getpid().cast_unsigned() != shared.pid {
         const WHY: &[u8] = b"blaze: a function was first called in a forked child of the program, \
             which has no control thread to ask the daemon for its code (the launcher does not \
             serve a fork yet): the child stops\n";
@@ -483,10 +490,13 @@ fn stop(slot: usize, why: &str) -> ! {
 /// The control thread's kernel wait failed: no stub could be answered any more, so the
 /// process stops, naming the wait (rule 18). The control thread is no signal handler.
 fn stop_control(why: &blaze_core::wait::WaitError) -> ! {
-    use std::io::Write;
+    use core::fmt::Write as _;
 
-    let mut to = std::io::stderr().lock();
-    // The process ends below whether or not its last words could be written.
-    drop(writeln!(to, "blaze: the launcher's control thread could not wait for its next event: {why}"));
-    std::process::exit(101)
+    let mut line = stub_wait::Line::new();
+    line.text("blaze: the launcher's control thread could not wait for its next event: ");
+    // `Line`'s `write_str` never fails; text past its end is cut.
+    drop(write!(line, "{why}"));
+    line.text("\n");
+    // The process ends whether or not its last words could be written.
+    line.stop()
 }

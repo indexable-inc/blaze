@@ -1854,7 +1854,14 @@ fn map_data() -> Result<u64, RunModeError> {
 }
 
 impl<'a, B: Bind> NativeMemory<'a, B> {
-    fn new(bind: B, alloc: Alloc<'a>, unwind: crate::unwind_reg::Writer<'static>) -> Result<NativeMemory<'a, B>, RunModeError> {
+    /// `queue` is the allocator of the control thread's queue (`table::Shared`), which crosses
+    /// threads and lives for the process; `alloc` holds this thread's own tables.
+    fn new(
+        bind: B,
+        alloc: Alloc<'a>,
+        queue: blaze_own::SharedAlloc<'static>,
+        unwind: crate::unwind_reg::Writer<'static>,
+    ) -> Result<NativeMemory<'a, B>, RunModeError> {
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
         let layout = Layout::of(page)?;
         let mut code = crate::sys::Code::map(layout.whole).map_err(RunModeError::Sys)?;
@@ -1866,6 +1873,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             base + layout.thunks,
             base + layout.area..base + layout.whole,
             crate::stub_wait::Waiters::reserve(crate::stub_wait::MOST_WAITERS).map_err(RunModeError::Sys)?,
+            queue,
         ));
         // The stubs hand this pointer to `table::resolve` for as long as the process runs
         // code: one count of the `Arc` is leaked for it (as `Driver::new` does).
@@ -2673,8 +2681,9 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         Ok(unwind) => unwind,
         Err(why) => return ready.put(Err(why)),
     };
+    let queue = alloc;
     let alloc = alloc.local();
-    let mut memory = match NativeMemory::new(bind, alloc, unwind) {
+    let mut memory = match NativeMemory::new(bind, alloc, queue, unwind) {
         Ok(memory) => memory,
         Err(why) => return ready.put(Err(why)),
     };
@@ -2984,7 +2993,7 @@ mod position_tests {
 
     #[test]
     fn coalesced_positioned_publications_follow_their_placements() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut code = CodeRecord::new_in(alloc);
         code.code.extend_from_slice(&0xd65f03c0u32.to_le_bytes());
         code.relro.extend_from_slice(&[0; 4]);
@@ -3254,7 +3263,7 @@ mod weak_outside_tests {
     use blaze_code::place::Words;
     use blaze_code::record::{CodeRecord, CodeView, Space, Symbol as CodeSymbol, Target};
     use blaze_launch::wire::RecordId;
-    use blaze_own::{Alloc, SharedAlloc, Vec};
+    use blaze_own::Vec;
 
     use super::bind::{Bind, BindError};
     use super::{Binder, Memory, Names, NativeMemory, RunMode, RunModeError};
@@ -3279,15 +3288,16 @@ mod weak_outside_tests {
     /// - strong reference to a symbol previously cached as 0 via weak MUST still be refused!
     #[test]
     fn native_memory_and_binder_handle_weak_and_strong_outside() {
-        let alloc = Alloc::global();
-        let Ok(reg) = crate::unwind_reg::Registry::new_in(16, SharedAlloc::global()) else {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let Ok(reg) = crate::unwind_reg::Registry::new_in(16, heap.shared()) else {
             panic!("unwind registry allocates");
         };
         let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
         let Ok(unwind) = reg.writer() else {
             panic!("unwind registry writer");
         };
-        let Ok(mut memory) = NativeMemory::new(FakeBind, alloc, unwind) else {
+        let Ok(mut memory) = NativeMemory::new(FakeBind, alloc, heap.shared(), unwind) else {
             panic!("NativeMemory::new must allocate code reservation");
         };
         let record = RecordId([0xAB; 32]);
