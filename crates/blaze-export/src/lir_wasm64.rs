@@ -7706,7 +7706,7 @@ impl<'a, 'm, 'c, 'v> FuncEmitter<'a, 'm, 'c, 'v> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
+    use blaze_own::testing::TestHeap;
 
     use blaze_lir::{
         Flags, FloatCond, IntCond, Op, Ty,
@@ -7722,13 +7722,13 @@ mod tests {
     };
     use crate::wasm64::{HOST_MODULE, ValType, Wasm64Error, Wasm64Opts, check_wasm64};
 
-    fn new_builder(params: &[Ty], rets: &[Ty]) -> Builder<Global, Full> {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
-        let mut p = Vec::with_capacity_in(params.len(), Alloc::global());
+    fn new_builder(params: &[Ty], rets: &[Ty]) -> Builder<TestHeap, Full> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let mut p = Vec::with_capacity_in(params.len(), blaze_own::testing::heap().alloc());
         for &t in params {
             p.push(Param::of(t));
         }
-        let mut r = Vec::with_capacity_in(rets.len(), Alloc::global());
+        let mut r = Vec::with_capacity_in(rets.len(), blaze_own::testing::heap().alloc());
         for &t in rets {
             r.push(Param::of(t));
         }
@@ -7740,10 +7740,10 @@ mod tests {
     }
 
     fn compile_and_check_deterministic(module: &LirWasm64Module<'_>) -> (Vec<u8, Alloc<'static>>, crate::wasm64::Wasm64Check) {
-        let mut out1 = Vec::new_in(Alloc::global());
-        let mut out2 = Vec::new_in(Alloc::global());
-        let m1 = compile_lir_wasm64(module, &mut out1, Alloc::global()).expect("compile 1");
-        let m2 = compile_lir_wasm64(module, &mut out2, Alloc::global()).expect("compile 2");
+        let mut out1 = Vec::new_in(blaze_own::testing::heap().alloc());
+        let mut out2 = Vec::new_in(blaze_own::testing::heap().alloc());
+        let m1 = compile_lir_wasm64(module, &mut out1, blaze_own::testing::heap().alloc()).expect("compile 1");
+        let m2 = compile_lir_wasm64(module, &mut out2, blaze_own::testing::heap().alloc()).expect("compile 2");
         assert_eq!(out1.as_slice(), out2.as_slice(), "lir_wasm64 must be byte-deterministic");
         assert_eq!(m1.identity, m2.identity);
         let checked = check_wasm64(out1.as_slice()).expect("check_wasm64 accepts compiled module");
@@ -7771,7 +7771,7 @@ mod tests {
         let cmp = b.icmp(IntCond::Sgt, shifted, x);
         let res = b.select(Flags::NONE, cmp, sum, y);
         b.ret(&[res]);
-        let func: Func<Global> = b.finish_checked().unwrap();
+        let func: Func<TestHeap> = b.finish_checked().unwrap();
 
         let funcs = [LirWasm64Func {
             name: "_start",
@@ -7822,7 +7822,7 @@ mod tests {
         let sum_to = b.finish_checked().unwrap();
 
         // recursive fact(n: i64) -> i64
-        let mut b2 = Builder::<Global, Full>::new_in(64, Global);
+        let mut b2 = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let fact_sig = b2.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b2.set_signature(fact_sig);
         let self_ref = b2.reference(RefKind::Func, 1);
@@ -7844,7 +7844,7 @@ mod tests {
         let fact = b2.finish_checked().unwrap();
 
         // _start() -> i32 calling both
-        let mut bs = Builder::<Global, Full>::new_in(64, Global);
+        let mut bs = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let start_sig = bs.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
         let i64_sig = bs.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         bs.set_signature(start_sig);
@@ -7929,7 +7929,7 @@ mod tests {
 
         // _start() -> i32 exercising Switch, FuncAddr + CallIndirect, DataAddr (own + static),
         // UaddOverflow + Project, F64 ops, and host_log import!
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let start_sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
         let helper_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         let log_sig = b.sig(
@@ -8027,7 +8027,7 @@ mod tests {
         bh.ret(&[v]);
         let callee = bh.finish_checked().unwrap();
 
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let start_sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
         b.set_signature(start_sig);
         let callee_ref = b.reference(RefKind::Func, 1);
@@ -8092,9 +8092,9 @@ mod tests {
             opts: Wasm64Opts::DEFAULT,
             profile_digest: None,
         };
-        let mut out = Vec::new_in(Alloc::global());
+        let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
         assert_eq!(
-            compile_lir_wasm64(&m1, &mut out, Alloc::global()),
+            compile_lir_wasm64(&m1, &mut out, blaze_own::testing::heap().alloc()),
             Err(LirWasm64Error::Export(Wasm64Error::NoStartExport))
         );
 
@@ -8122,7 +8122,7 @@ mod tests {
             profile_digest: None,
         };
         assert_eq!(
-            compile_lir_wasm64(&m2, &mut out, Alloc::global()),
+            compile_lir_wasm64(&m2, &mut out, blaze_own::testing::heap().alloc()),
             Err(LirWasm64Error::UnsupportedImport { place: 9 })
         );
 
@@ -8144,7 +8144,7 @@ mod tests {
             profile_digest: None,
         };
         assert_eq!(
-            compile_lir_wasm64(&m3, &mut out, Alloc::global()),
+            compile_lir_wasm64(&m3, &mut out, blaze_own::testing::heap().alloc()),
             Err(LirWasm64Error::UnsupportedImport { place: 10 })
         );
     }
@@ -8161,7 +8161,7 @@ mod tests {
 
         // Reactor entry `_initialize() -> i32` calling custom `wasi_snapshot_preview1_64::fd_write`
         // and defined `helper` (verifying func indices are offset by `import_count == 1`).
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let init_sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
         let fd_write_sig = b.sig(
             Conv::C,
@@ -8227,7 +8227,7 @@ mod tests {
 
     #[test]
     fn wasm64_memory_intrinsics_emit_inline_with_zero_imports() {
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let fn_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         let nullary_i64 = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
         b.set_signature(fn_sig);
@@ -8305,7 +8305,7 @@ mod tests {
         let callee = bc.finish_checked().unwrap();
 
         // blaze_proc_macro_expand() -> i64: loads function ptr from static 20 + 8 and calls indirectly.
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let decls_ref = b.reference(RefKind::Static, 20);
@@ -8406,9 +8406,9 @@ mod tests {
             LirWasm64Static { place: 20, align: 8, bytes: &[0u8; 16], relocs: &oob_relocs },
         ];
         let bad_module = LirWasm64Module { statics: &bad_statics, ..module };
-        let mut out = Vec::new_in(Alloc::global());
+        let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
         assert_eq!(
-            compile_lir_wasm64(&bad_module, &mut out, Alloc::global()),
+            compile_lir_wasm64(&bad_module, &mut out, blaze_own::testing::heap().alloc()),
             Err(LirWasm64Error::InvalidDataReloc { func: u32::MAX, data_id: 20, offset: 12 })
         );
     }
@@ -8419,7 +8419,7 @@ mod tests {
 
         // Helper: build `(a: T, b: T) -> (T, i1)` using `op`, verify with `blaze_lir::eval` on
         // edge cases, and compile to deterministic Wasm64.
-        let build_ovf = |ty: Ty, op: Op| -> Func<Global> {
+        let build_ovf = |ty: Ty, op: Op| -> Func<TestHeap> {
             let mut b = new_builder(&[ty, ty], &[ty, Ty::I1]);
             let a = b.param(ty);
             let y = b.param(ty);
@@ -8430,7 +8430,7 @@ mod tests {
             b.finish_checked().unwrap()
         };
 
-        let mut built: Vec<Func<Global>, Alloc<'static>> = Vec::new_in(Alloc::global());
+        let mut built: Vec<Func<TestHeap>, Alloc<'static>> = Vec::new_in(blaze_own::testing::heap().alloc());
         for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
             for op in [
                 Op::UaddOverflow,
@@ -8447,8 +8447,8 @@ mod tests {
         // Verify key edge cases in `blaze_lir::eval`:
         // Indices: 0..6 i8, 6..12 i16, 12..18 i32, 18..24 i64, 24..30 i128
         // Within each 6: 0=uadd, 1=sadd, 2=usub, 3=ssub, 4=umul, 5=smul
-        let eval_ovf = |f: &Func<Global>, a: u128, b: u128| -> (u128, bool) {
-            match run_in(f.view(), &[Val::Int(a), Val::Int(b)], 100_000, Global).unwrap() {
+        let eval_ovf = |f: &Func<TestHeap>, a: u128, b: u128| -> (u128, bool) {
+            match run_in(f.view(), &[Val::Int(a), Val::Int(b)], 100_000, TestHeap).unwrap() {
                 Outcome::Returned(vals) => {
                     let [Val::Int(r), Val::Int(o)] = vals.as_slice() else { panic!() };
                     (*r, *o != 0)
@@ -8481,7 +8481,7 @@ mod tests {
         start_b.ret(&[]);
         let start = start_b.finish_checked().unwrap();
 
-        let mut funcs = Vec::with_capacity_in(built.len() + 1, Alloc::global());
+        let mut funcs = Vec::with_capacity_in(built.len() + 1, blaze_own::testing::heap().alloc());
         funcs.push(LirWasm64Func {
             name: "_start",
             export_name: Some("_start"),
@@ -8604,7 +8604,7 @@ mod tests {
         let vec_callee = bh.finish_checked().unwrap();
 
         // Main exercising every vector shape & op.
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let start_sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
         let vec_sig = b.sig(Conv::C, Variadic::No, &[Param::of(v4i32)], &[Param::of(v4i32)]);
         b.set_signature(start_sig);
@@ -8719,7 +8719,7 @@ mod tests {
     fn semantic_oracle_module_all_new_ops_and_vectors() {
         use blaze_lir::Scalar;
 
-        let make_ovf_128 = |op: Op| -> Func<Global> {
+        let make_ovf_128 = |op: Op| -> Func<TestHeap> {
             let mut b = new_builder(&[Ty::I128, Ty::I128], &[Ty::I128, Ty::I1]);
             let a = b.param(Ty::I128);
             let y = b.param(Ty::I128);
@@ -8729,7 +8729,7 @@ mod tests {
             b.ret(&[r, o]);
             b.finish_checked().unwrap()
         };
-        let make_ovf_64 = |op: Op| -> Func<Global> {
+        let make_ovf_64 = |op: Op| -> Func<TestHeap> {
             let mut b = new_builder(&[Ty::I64, Ty::I64], &[Ty::I64, Ty::I1]);
             let a = b.param(Ty::I64);
             let y = b.param(Ty::I64);
@@ -8739,7 +8739,7 @@ mod tests {
             b.ret(&[r, o]);
             b.finish_checked().unwrap()
         };
-        let make_bin_128 = |op: Op| -> Func<Global> {
+        let make_bin_128 = |op: Op| -> Func<TestHeap> {
             let mut b = new_builder(&[Ty::I128, Ty::I128], &[Ty::I128]);
             let a = b.param(Ty::I128);
             let y = b.param(Ty::I128);
@@ -8747,21 +8747,21 @@ mod tests {
             b.ret(&[r]);
             b.finish_checked().unwrap()
         };
-        let make_un_128 = |op: Op| -> Func<Global> {
+        let make_un_128 = |op: Op| -> Func<TestHeap> {
             let mut b = new_builder(&[Ty::I128], &[Ty::I128]);
             let a = b.param(Ty::I128);
             let r = b.unary(op, Flags::NONE, a);
             b.ret(&[r]);
             b.finish_checked().unwrap()
         };
-        let make_cvt = |op: Op, from: Ty, to: Ty| -> Func<Global> {
+        let make_cvt = |op: Op, from: Ty, to: Ty| -> Func<TestHeap> {
             let mut b = new_builder(&[from], &[to]);
             let a = b.param(from);
             let r = b.convert(op, Flags::NONE, to, a);
             b.ret(&[r]);
             b.finish_checked().unwrap()
         };
-        let make_frem = |ty: Ty| -> Func<Global> {
+        let make_frem = |ty: Ty| -> Func<TestHeap> {
             let mut b = new_builder(&[ty, ty], &[ty]);
             let a = b.param(ty);
             let y = b.param(ty);

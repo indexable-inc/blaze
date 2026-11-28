@@ -44,7 +44,7 @@ fn sym(name: &str) -> Symbol {
 }
 
 fn rec(code: &[u32], sites: &[(u32, SiteKind, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> AVec<'static, u8> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut r = CodeRecord::new_in(alloc);
     for &inst in code {
         r.code.extend_from_slice(&inst.to_le_bytes());
@@ -168,8 +168,8 @@ fn eh_out_exported_program_lands_and_exits_42() {
         exports: &[],
         symbol_names: &[],
     };
-    let mut file = Vec::new_in(Alloc::global());
-    export(&program, Platform::MacosArm64, &mut file, Alloc::global()).unwrap();
+    let mut file = Vec::new_in(blaze_own::testing::heap().alloc());
+    export(&program, Platform::MacosArm64, &mut file, blaze_own::testing::heap().alloc()).unwrap();
     let code = run_exported(&file[..], "eh-out-run");
     assert_eq!(code, Some(42), "the exported program ended with {code:?}, not by main's landing");
     println!("eh_out: the exported program unwound from thrower into main's landing and exited 42");
