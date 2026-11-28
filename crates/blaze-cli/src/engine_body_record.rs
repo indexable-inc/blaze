@@ -178,6 +178,9 @@ pub(crate) enum TypedReadError {
     Snapshot { body: Name, key: Key, why: blaze_cas::plain::SnapshotError },
     /// The body's run facts record, which names the typed record, did not read: what refused it.
     Facts { body: Name, what: &'static str },
+    /// The stored answer's page that holds the body's row, and so the key of its run facts
+    /// record, was refused: `why` (engine_run_answer.rs `Records::record`).
+    FactsPage { body: Name, why: blaze_engine::pages::PagesError },
     /// The facts name a typed record the store does not hold: a record lost, never a cue to
     /// check the body again (rule 3).
     Missing { body: Name, key: Key },
@@ -191,6 +194,7 @@ impl fmt::Display for TypedReadError {
             TypedReadError::Store { body, key, why } => write!(f, "{body:?}: its record {key:?} could not be read: {why} (rule: engine_body_record.rs)"),
             TypedReadError::Snapshot { body, key, why } => write!(f, "{body:?}: its record {key:?} could not be read from the store snapshot: {why} (rule: engine_body_record.rs)"),
             TypedReadError::Facts { body, what } => write!(f, "{body:?}: its run facts record, which names its typed record, could not be read: {what} (engine_body_facts.rs, engine_body_record.rs)"),
+            TypedReadError::FactsPage { body, why } => write!(f, "{body:?}: the stored answer's page holding its run facts record's key was refused: {why} (engine_run_answer.rs `Records::record`, engine_body_record.rs)"),
             TypedReadError::Missing { body, key } => write!(f, "{body:?}: its run facts name the typed record {key:?}, which the store does not hold (rule 3: engine_body_record.rs)"),
             TypedReadError::Decompress { body, key, why } => write!(f, "{body:?}: its typed record {key:?} failed BZR1 decompression: {why} (rule 21: engine_body_record.rs)"),
         }
@@ -466,7 +470,7 @@ fn decode_body_source<'s>(
     }
     let facts_refused = |check: Name, what: &'static str| read(TypedReadError::Facts { body: check, what });
     let Some(check) = ids.check_of(key) else { return Err(TypedGap::NoRecord { key }) };
-    let Some(facts_at) = records.record(check).map_err(|what| facts_refused(check, what))? else { return Err(TypedGap::NoRecord { key }) };
+    let Some(facts_at) = records.record(check).map_err(|why| read(TypedReadError::FactsPage { body: check, why }))? else { return Err(TypedGap::NoRecord { key }) };
     let _cx = cx.span("engine: a body's typed record read");
     // The facts record: a plain drive record whose payload is the run facts (engine_check.rs,
     // the Bodies put), which name the typed record by its key.
@@ -779,7 +783,7 @@ mod tests {
     struct EmptyRecords;
 
     impl crate::engine_run_answer::Records for EmptyRecords {
-        fn record(&self, _name: Name) -> Result<Option<blaze_drive::Key>, &'static str> {
+        fn record(&self, _name: Name) -> Result<Option<blaze_drive::Key>, blaze_engine::pages::PagesError> {
             Ok(None)
         }
         fn skipped(&self, _file: Name) -> bool {

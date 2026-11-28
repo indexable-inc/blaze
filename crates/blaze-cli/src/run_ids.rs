@@ -1841,8 +1841,9 @@ pub(crate) enum RunIdsError<'n> {
     /// The engine's answer holds no row, or an unreadable one, for the `BodyCheck` `check`:
     /// `what` says which.
     EngineBody { check: Name, what: &'static str },
-    /// The engine's stored answer could not be read for `name`: `what`.
-    EngineAnswer { name: Name, what: &'static str },
+    /// The engine's stored answer could not be read for `name`: `why`, its own refusal (a page
+    /// that did not read or verify, a row that does not decode; engine_run_answer.rs).
+    EngineAnswer { name: Name, why: blaze_engine::last::LastError },
     /// The table record's bytes are not a table of this form.
     Table(TableError),
     /// Two digests of one fact today: a row carried from the last answer's table read a fact
@@ -1896,7 +1897,7 @@ impl fmt::Display for RunIdsError<'_> {
             RunIdsError::NotABodyCheck { item, name } => write!(f, "the body {:#034x} is named by {name}, which is no `BodyCheck` and no head task's `Signature` {rule}", item.0),
             RunIdsError::TodayUnsorted { at } => write!(f, "today's facts are not sorted by name, one each, at row {at} {rule}"),
             RunIdsError::EngineBody { check, what } => write!(f, "the engine's answer, for the body check {check}: {what} (blaze-cli engine_run_answer.rs `EngineAnswer::body`)"),
-            RunIdsError::EngineAnswer { name, what } => write!(f, "the engine's stored answer, reading {name}: {what} (blaze-cli engine_run_answer.rs)"),
+            RunIdsError::EngineAnswer { name, why } => write!(f, "the engine's stored answer, reading {name}: {why} (blaze-cli engine_run_answer.rs)"),
             RunIdsError::Table(error) => write!(f, "the body id table: {error}"),
             RunIdsError::TwoDigests { fact } => write!(
                 f,

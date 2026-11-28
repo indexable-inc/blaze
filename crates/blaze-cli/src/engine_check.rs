@@ -128,7 +128,9 @@ pub enum EngineCheckError {
     /// refused): no program's crates can be found, so nothing starts.
     StartNoGraph,
     /// A row a start reads (`name`) is on a page of the stored answer that was refused.
-    StartPage { name: Name, why: &'static str },
+    /// `why` is the stored answer's own refusal: the page of its record (`LastError::Pages`, from
+    /// engine_run_answer.rs `Records::record`) or its row (`row_facts`).
+    StartPage { name: Name, why: blaze_engine::last::LastError },
     /// The ready driver cannot serve this request (engine_ready_edit.rs `choose_driver`,
     /// `decide_ready`, `admit`): under `--driver=ready` any refusal, under no override a refusal
     /// that is a failure (`ReadyRefused::not_ready_edit` `None`); refused by name, never run on
@@ -314,7 +316,7 @@ impl fmt::Display for EngineCheckError {
                 write!(f, ": its first {valid} of {len} bytes are (engine_check.rs `{at}`)")
             }
             EngineCheckError::StartNoGraph => write!(f, "the checkout's answer has no dependency graph (no `Cargo.lock`, or its layout was refused): no program can start (engine_check.rs `check_for_start`)"),
-            EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: {why}, so the start cannot read its row (engine_run_answer.rs `Records`)"),
+            EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: a page of the stored answer is refused ({why}), so the start cannot read its row (engine_run_answer.rs `Records`)"),
             EngineCheckError::ReadyRefused(refused) => write!(f, "{refused}"),
             EngineCheckError::WakeWithout { fact } => write!(f, "the ready driver was chosen (engine_ready_edit.rs `choose_driver`) but the ready setup has no {fact} (engine_check.rs `checking`)"),
             EngineCheckError::Ready(error) => write!(f, "the ready driver: {error}"),
@@ -2365,21 +2367,21 @@ pub(crate) fn open_pinned_standing<R>(
     let headers = blaze_engine::pages::Headers::Absent { since: blaze_engine::Gen(0) };
     let stored = crate::engine_answer::Stored::new(&stood_root, &snapshot, &headers, blaze_engine::pages::Check::Store, alloc);
     let rows = stored.answer();
-    let refused: core::cell::Cell<Option<(Name, &'static str)>> = core::cell::Cell::new(None);
+    let refused: core::cell::Cell<Option<(Name, blaze_engine::last::LastError)>> = core::cell::Cell::new(None);
     let input = |name: Name| -> Option<blaze_drive::Input> {
         let records: &dyn crate::engine_run_answer::Records = &stored;
         let at = match records.record(name) {
             Ok(at) => at?,
             Err(why) => {
-                refused.set(Some((name, why)));
+                refused.set(Some((name, blaze_engine::last::LastError::Pages(why))));
                 return None;
             }
         };
         match rows.row_facts(name) {
             Ok(Some(row)) if !row.failed => Some(blaze_drive::Input { name, at, out: row.out }),
             Ok(_) => None,
-            Err(_) => {
-                refused.set(Some((name, "a page of the pinned JIT answer is refused")));
+            Err(why) => {
+                refused.set(Some((name, why)));
                 None
             }
         }
@@ -2837,22 +2839,22 @@ fn check_and_open<R>(
         // A row's input: its record (the page header's) and its out (the row's), `None` for a
         // row that failed or has no record. A refused page is kept and stops the command after
         // the start (rule 3), never read as "no row".
-        let refused: core::cell::Cell<Option<(Name, &'static str)>> = core::cell::Cell::new(None);
+        let refused: core::cell::Cell<Option<(Name, blaze_engine::last::LastError)>> = core::cell::Cell::new(None);
         let input = |name: Name| -> Option<blaze_drive::Input> {
             let records: &dyn crate::engine_run_answer::Records = stored.as_ref()?;
             let rows_ref = rows.as_ref()?;
             let at = match records.record(name) {
                 Ok(at) => at?,
                 Err(why) => {
-                    refused.set(Some((name, why)));
+                    refused.set(Some((name, blaze_engine::last::LastError::Pages(why))));
                     return None;
                 }
             };
             match rows_ref.row_facts(name) {
                 Ok(Some(row)) if !row.failed => Some(blaze_drive::Input { name, at, out: row.out }),
                 Ok(_) => None,
-                Err(_) => {
-                    refused.set(Some((name, "a page of the stored answer is refused")));
+                Err(why) => {
+                    refused.set(Some((name, why)));
                     None
                 }
             }
