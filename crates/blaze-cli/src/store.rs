@@ -2159,7 +2159,16 @@ impl HttpOrigin<'_> {
                     Ok(Finished::Answered(response)) => Ok(response),
                     // `NO_REDIRECTS` makes a redirect an error; a hop is never begun.
                     Ok(Finished::Redirected(next)) => {
-                        let _ = next.finish(&cx, &mut body);
+                        // The hop is finished only to close it, each further hop too (the
+                        // `Exchange` is linear); bounded as `Http::request` is, by the wire's
+                        // `Follow`, which refuses the hop past its most.
+                        let mut hop = next;
+                        loop {
+                            match hop.finish(&cx, &mut body) {
+                                Ok(Finished::Redirected(again)) => hop = again,
+                                Ok(Finished::Answered(_)) | Err(_) => break,
+                            }
+                        }
                         return Err(OriginError::Unreadable);
                     }
                     Err(error) => Err(error),
