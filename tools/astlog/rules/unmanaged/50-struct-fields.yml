@@ -1,0 +1,31 @@
+# unmanaged conversion, pass 50: a converted struct (one whose allocator field the
+# classification made ARENA) loses that field; its collection fields become Frame types (pass
+# 30, run over the struct's range); each method that read the field gains `arena: Arena<'a>`
+# first after `self` (the driver adds it, and lists the methods' callers).
+#
+# Run ONLY through the driver: `__F__` is the field's name, `__S__` the struct's.
+id: unmanaged-field-decl
+language: rust
+rule:
+  kind: field_declaration
+  has: {field: name, regex: '^(__F__)$'}
+  inside: {kind: struct_item, has: {field: name, regex: '^(__S__)$'}, stopBy: end}
+fix:
+  template: ''
+  expandEnd: {regex: ','}
+---
+id: unmanaged-field-init
+language: rust
+rule:
+  any:
+    - kind: field_initializer
+      has: {field: field, regex: '^(__F__)$'}
+    - kind: shorthand_field_initializer
+      regex: '^(__F__)$'
+  inside:
+    kind: struct_expression
+    has: {field: name, regex: '^((\w+::)*)(__S__|Self)$'}
+    stopBy: end
+fix:
+  template: ''
+  expandEnd: {regex: ','}

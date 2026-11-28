@@ -1,0 +1,67 @@
+# unmanaged conversion, pass 20: calls that may grow a converted collection take the arena
+# first; calls with no arena form go.
+#
+# Run ONLY through the driver: it replaces `__V__` with the receivers that hold a Frame
+# collection inside each converting function (locals bound by a pass-10 constructor, parameters
+# whose type pass 30 turned into a Frame type, and `self.<field>` of a converted struct) and
+# adds the function's `inside:` range. A receiver it cannot name (an element of a Vec of Vecs, a
+# field of a local struct) is left alone; the compiler names it (E0061: wrong argument count).
+id: unmanaged-grow
+language: rust
+rule:
+  pattern: $V.$M($$$A)
+constraints:
+  V: {regex: '^(__V__)$'}
+  M: {regex: '^(push|push_str|push_back|push_front|insert|extend|extend_from_slice|extend_from_within|reserve|reserve_exact|resize|resize_with|append|split_off|replace_range|sorted_insert|sorted_insert_by_key|try_push|try_push_str|try_insert|try_extend|try_extend_from_slice|try_reserve|try_reserve_exact|try_resize|try_resize_with|try_append|try_split_off|try_sorted_insert)$'}
+fix: $V.$M(&arena, $$$A)
+---
+id: unmanaged-clone
+language: rust
+rule:
+  pattern: $V.clone_in($P)
+constraints:
+  V: {regex: '^(__V__)$'}
+fix: $V.clone_in(&arena)
+---
+# `FrameMap::entry(&arena, key)` (41dd851635) reserves room before handing out the entry, so
+# `or_insert`, `or_insert_with`, `or_default` and `and_modify` keep their spelling.
+id: unmanaged-entry
+language: rust
+rule:
+  pattern: $V.entry($K)
+constraints:
+  V: {regex: '^(__V__)$'}
+fix: $V.entry(&arena, $K)
+---
+id: unmanaged-try-entry
+language: rust
+rule:
+  pattern: $V.try_entry($K)
+constraints:
+  V: {regex: '^(__V__)$'}
+fix: $V.try_entry(&arena, $K)
+---
+# `shrink_to_fit`/`shrink_to` have no arena form (contract 6.12): the statement goes.
+id: unmanaged-shrink
+language: rust
+rule:
+  kind: expression_statement
+  any:
+    - pattern: $V.shrink_to_fit();
+    - pattern: $V.shrink_to($N);
+constraints:
+  V: {regex: '^(__V__)$'}
+fix: ''
+---
+# `into_slice` needs `T: Copy` (contract 6.4); for a `T` with drop the writer uses
+# `FrameVec::into_boxed_slice` (a `FrameBox<[T]>` that drops the elements), which keeps the
+# spelling of `into_boxed_slice` and so is not rewritten here.
+id: unmanaged-into-slice
+language: rust
+rule:
+  any:
+    - pattern: $V.leak()
+    - pattern: $V.into_bump_slice()
+constraints:
+  V: {regex: '^(__V__)$'}
+fix: $V.into_slice()
