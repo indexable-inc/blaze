@@ -12,19 +12,19 @@
 //! its status; the file's path is said by the caller, who chose it. Left on std, each for a piece bstd lacks (listed in
 //! the lane's report): the channel from the encoder's own threads (`std::sync::mpsc`: bstd's `Chan::send` takes a `Cx`,
 //! which a VideoToolbox callback thread has none of, and carries only `Flat` values, which a retained CMSampleBuffer is
-//! not), the waits on it and on the writer (`Instant`, `recv_timeout`, `thread::sleep`: no clock capability is handed this
-//! far), the old file's removal (`std::fs`, a host path from the command line), and the callback's boxed `Sender`, the
-//! pending samples' `VecDeque` and the soundtrack's `Vec` (harness-native-blaze's `soundtrack` gives a std `Vec`; the
-//! encoder takes no allocator yet: the next step is `EncoderOpts { alloc, .. }` from `main`'s heap).
+//! not) and the bounded waits on it (`recv_timeout`), the callback's boxed `Sender`, the pending samples' `VecDeque` and
+//! the soundtrack's `Vec` (harness-native-blaze's `soundtrack` gives a std `Vec`; the encoder takes no allocator yet: the
+//! next step is `EncoderOpts { alloc, .. }` from `main`'s heap). The writer's stall is timed and waited out on `main`'s
+//! `Clock` grant; the old file is removed by `main` through its `Fs` grant before the writer is made.
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::Instant;
 
 use blaze_text::{Put, PutDisplay, Show, Writes};
+use bstd::Cx;
+use bstd::clock::{Clock, SleepError};
 
 use block2::RcBlock;
 use harness_native_render::gpu::{Dev, Tex};
@@ -139,8 +139,8 @@ pub enum EncodeError {
     NoHardwareEncoder { w: u32, h: u32, status: i32 },
     NoTextureCache { cv: i32 },
     NoPool,
-    /// The old file at the path could not be removed.
-    RemoveOld(std::io::Error),
+    /// The wait for the writer's readiness was cut short (the task's deadline or cancellation, or the clock's driver).
+    Sleep(SleepError),
     NoMp4Type,
     Writer(Retained<NSError>),
     NoPixelBuffer { frame: u32, cv: i32 },
@@ -238,7 +238,7 @@ impl Show for EncodeError {
             }
             EncodeError::NoTextureCache { cv } => _ = out.str("CoreVideo made no Metal texture cache (CVReturn ").int(*cv).byte(b')'),
             EncodeError::NoPool => _ = out.str("the VideoToolbox session has no pixel buffer pool"),
-            EncodeError::RemoveOld(e) => _ = out.str("the old file could not be removed: ").put_display(e),
+            EncodeError::Sleep(e) => _ = out.str("waiting for the writer: ").put_display(e),
             EncodeError::NoMp4Type => _ = out.str("AVFoundation has no AVFileTypeMPEG4"),
             EncodeError::Writer(e) => _ = out.str("AVAssetWriter: ").put_display(&*e.localizedDescription()),
             EncodeError::NoPixelBuffer { frame, cv } => {
@@ -369,6 +369,8 @@ pub struct Encoder {
     video_end: f64,
     /// Every frame is sent and the encoder completed them all.
     done: bool,
+    /// `main`'s clock: the writer's stalls are timed and waited out on it.
+    clock: Clock,
 }
 
 fn status(call: Call, r: i32) -> Result<(), EncodeError> {
@@ -396,9 +398,17 @@ fn mastering_display() -> [u8; 24] {
 }
 
 impl Encoder {
-    /// A hardware HEVC Main 10 session for `w x h` frames at `fps`, writing `path` (replaced if it exists), with `sound`
-    /// (interleaved stereo at its rate) as the ALAC track, or no audio track.
-    pub fn new(dev: &Dev, path: &Path, (w, h): (u32, u32), fps: f32, sound: Option<(u32, Vec<[f32; 2]>)>) -> Result<Self, EncodeError> {
+    /// A hardware HEVC Main 10 session for `w x h` frames at `fps`, writing the host path `path` (nothing may be there:
+    /// the caller removes an old file), with `sound` (interleaved stereo at its rate) as the ALAC track, or no audio
+    /// track. `clock` times and waits out the writer's stalls.
+    pub fn new(
+        dev: &Dev,
+        path: &str,
+        (w, h): (u32, u32),
+        fps: f32,
+        sound: Option<(u32, Vec<[f32; 2]>)>,
+        clock: Clock,
+    ) -> Result<Self, EncodeError> {
         // SAFETY: CoreVideo and VideoToolbox string constants, alive for the process.
         let session = unsafe {
             let spec = CFDictionary::<CFString, CFType>::from_slices(
@@ -472,10 +482,7 @@ impl Encoder {
             status(Call::PrepareToEncode, unsafe { session.prepare_to_encode_frames() })?;
             // SAFETY: the session is live; the pool it gives is retained (Get rule, the binding retains).
             let pool = unsafe { session.pixel_buffer_pool() }.ok_or(EncodeError::NoPool)?;
-            if path.exists() {
-                std::fs::remove_file(path).map_err(EncodeError::RemoveOld)?;
-            }
-            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
             // SAFETY: AVFoundation's constant for the mp4 file type (present on every macOS it supports), and its
             // documented constructor with a file URL.
             let writer = unsafe {
@@ -513,6 +520,7 @@ impl Encoder {
                     received: 0,
                     video_end: 0.0,
                     done: false,
+                    clock,
                 })
             }
             Err(e) => {
@@ -627,7 +635,7 @@ impl Encoder {
     }
 
     /// Hand frame `i` (its planes written, the GPU done with them) to the encoder, and append what has come back.
-    pub fn encode(&mut self, target: Target, i: u32) -> Result<(), EncodeError> {
+    pub fn encode(&mut self, cx: &Cx, target: Target, i: u32) -> Result<(), EncodeError> {
         let Target { buf, luma, chroma, _cv } = target;
         // The Metal views go first: only the pixel buffer travels on.
         drop((luma, chroma, _cv));
@@ -648,7 +656,7 @@ impl Encoder {
                 Err(RecvTimeoutError::Disconnected) => return Err(EncodeError::ChannelClosed),
             }
         }
-        self.pump(false)
+        self.pump(cx, false)
     }
 
     fn take(&mut self, m: Encoded) -> Result<(), EncodeError> {
@@ -712,8 +720,8 @@ impl Encoder {
 
     /// Append what can be: compressed frames as they come, audio up to [`AUDIO_LEAD`] past them (all of it once the
     /// video is done). With `wait`, until everything is appended, each stall bounded by [`WAIT`].
-    fn pump(&mut self, wait: bool) -> Result<(), EncodeError> {
-        let mut stalled = Instant::now();
+    fn pump(&mut self, cx: &Cx, wait: bool) -> Result<(), EncodeError> {
+        let mut stalled = self.clock.now();
         loop {
             while let Ok(m) = self.rx.try_recv() {
                 self.take(m)?;
@@ -771,20 +779,20 @@ impl Encoder {
                 return Ok(());
             }
             if moved {
-                stalled = Instant::now();
-            } else if stalled.elapsed() > WAIT {
+                stalled = self.clock.now();
+            } else if self.clock.elapsed(stalled).is_some_and(|d| d > WAIT) {
                 // SAFETY: AVAssetWriter's error getter.
                 let why = unsafe { self.writer.error() };
                 return Err(EncodeError::WriterStalled { pending: self.pending.len(), audio_left, why });
             } else {
                 // The writer flips readiness from its own queue: look again shortly.
-                std::thread::sleep(Duration::from_millis(1));
+                self.clock.sleep(cx, Duration::from_millis(1)).map_err(EncodeError::Sleep)?;
             }
         }
     }
 
     /// Complete every frame, append the rest, and finish the file.
-    pub fn finish(mut self) -> Result<(), EncodeError> {
+    pub fn finish(mut self, cx: &Cx) -> Result<(), EncodeError> {
         // SAFETY: a live session; kCMTimeInvalid (a constant) completes every pending frame before returning.
         status(Call::CompleteFrames, unsafe { self.session.complete_frames(kCMTimeInvalid) })?;
         while let Ok(m) = self.rx.try_recv() {
@@ -794,7 +802,7 @@ impl Encoder {
             return Err(EncodeError::CountMismatch { sent: self.sent, received: self.received });
         }
         self.done = true;
-        self.pump(true)?;
+        self.pump(cx, true)?;
         let video = self.video.as_ref().ok_or(EncodeError::NoVideoInput)?;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let handler = RcBlock::new(move || {

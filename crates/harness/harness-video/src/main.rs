@@ -19,9 +19,10 @@
 //!
 //! A driver over Metal, VideoToolbox and AVFoundation, entered through bstd (`run_with_heap`: its arguments, its standard
 //! error and the process heap are grants `main` hands down; every collection here is in that heap). PNGs are bstd's
-//! (`bstd::image::encode`). Left on std, for pieces bstd lacks (the lane's report lists them): the files it writes and
-//! the scene's directory are host paths from the command line (`std::path`, `std::fs`), which bstd's `Fs` (relative
-//! paths under a granted root) cannot name yet.
+//! (`bstd::image::encode`). The files it writes (the wav, the pngs, the old mp4's removal) go through `main`'s `Fs` grant
+//! ([`place`]: an absolute path's directory as a second tree, `Fs::home`; a relative one beneath where the command
+//! started), and the encoder's waits through its `Clock` grant. Left on std: the scene's directory, a `std::path` the
+//! painter takes (`Painter::media`, harness-native-render's), and the mp4's path, which AVAssetWriter takes as a URL.
 //!
 //! macOS only (Metal, VideoToolbox): every item is gated on it, and off macOS the binary is the stub `main` below, so
 //! blaze's workspace check and tests on Linux pass over it.
@@ -38,7 +39,13 @@ use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 #[cfg(target_os = "macos")]
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
 #[cfg(target_os = "macos")]
+use bstd::clock::Clock as HostClock;
+#[cfg(target_os = "macos")]
 use bstd::entry::{Exit, Os, Status};
+#[cfg(target_os = "macos")]
+use bstd::fs::{Content, Dir, Fs, FsError, HomeError, ReadWrite, Unsynced};
+#[cfg(target_os = "macos")]
+use bstd::path::PathError;
 #[cfg(target_os = "macos")]
 use bstd::image::{Color, Depth, Image, ImageError};
 #[cfg(target_os = "macos")]
@@ -122,8 +129,8 @@ enum VideoError<'a> {
     /// The glyph atlas overflowed: the frame would miss glyphs.
     AtlasOverflow { frame: u32, time: f32 },
     NoSoundtrack { scene: &'a str },
-    /// A file (the wav, a png) or the sheet's directory could not be written.
-    Write { path: Text, io: std::io::Error },
+    /// A file (the wav, a png, the old mp4's removal) could not be written at `path`.
+    Write { path: Text, why: WriteWhy },
     Png { path: Text, why: ImageError },
     NoMetal,
     /// The renderer could not be made on the device: a shader, a brand mark or a Metal object.
@@ -179,7 +186,7 @@ impl Show for VideoError<'_> {
                 out.str(" s): the glyph atlas overflowed; the frame would miss glyphs");
             }
             VideoError::NoSoundtrack { scene } => _ = out.str(scene).str(": no BlazeMark and no Sound, so no soundtrack"),
-            VideoError::Write { path, io } => _ = out.show(path).str(": ").put_display(io),
+            VideoError::Write { path, why } => _ = out.show(path).str(": ").show(why),
             VideoError::Png { path, why } => _ = out.show(path).str(": ").put_display(why),
             VideoError::NoMetal => _ = out.str("no Metal device"),
             VideoError::Renderer(e) => _ = out.show(e),
@@ -412,9 +419,86 @@ fn opaque(px: &mut [u8]) {
     }
 }
 
+/// Why a file named on the command line could not be written ([`place`], then the write).
+#[cfg(target_os = "macos")]
+enum WriteWhy {
+    /// The path is empty or ends in `/`: it names no file.
+    NoName,
+    /// A file directly in `/`: bstd's `Fs` opens no second tree at the root itself.
+    AtRoot,
+    /// A part of the path bstd's `Path` refuses (`.`, `..`, an empty part).
+    Path(PathError),
+    /// The absolute directory could not be opened as a second tree.
+    Home(HomeError),
+    Fs(FsError),
+}
+
+#[cfg(target_os = "macos")]
+impl Show for WriteWhy {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            WriteWhy::NoName => _ = out.str("names no file"),
+            WriteWhy::AtRoot => _ = out.str("a file directly in / cannot be written (bstd's Fs opens no tree at the root)"),
+            WriteWhy::Path(e) => _ = out.put_display(e),
+            WriteWhy::Home(e) => _ = out.put_display(e),
+            WriteWhy::Fs(e) => _ = out.put_display(e),
+        }
+    }
+}
+
+/// Where a file named on the command line is: its directory through `main`'s `Fs` grant, and its name in it. An
+/// absolute path's directory is a second tree (`Fs::home` over its parent); a relative one is beneath the directory the
+/// command started in (`Fs::root`). A directory not there yet is made by the first file written in it.
+#[cfg(target_os = "macos")]
+struct Place {
+    dir: Dir<ReadWrite>,
+    leaf: bstd::path::Path,
+}
+
+#[cfg(target_os = "macos")]
+fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
+    let (folder, name) = raw.rsplit_once('/').unwrap_or(("", raw));
+    if name.is_empty() {
+        return Err(WriteWhy::NoName);
+    }
+    let leaf = bstd::path::Path::new(name).map_err(WriteWhy::Path)?;
+    let dir = if raw.starts_with('/') {
+        // `/a/b/out.png`: the tree over `/a`, folder `b`; `/a/out.png`: the tree over `/`, folder `a`.
+        let (parent, base) = folder.rsplit_once('/').ok_or(WriteWhy::AtRoot)?;
+        if base.is_empty() {
+            return Err(WriteWhy::AtRoot);
+        }
+        let parent = if parent.is_empty() { "/" } else { parent };
+        fs.home(cx, parent, &bstd::path::Path::new(base).map_err(WriteWhy::Path)?).map_err(WriteWhy::Home)?
+    } else if folder.is_empty() {
+        fs.root()
+    } else {
+        fs.open_dir(cx, &bstd::path::Path::new(folder).map_err(WriteWhy::Path)?).map_err(WriteWhy::Fs)?
+    };
+    Ok(Place { dir, leaf })
+}
+
+/// `bytes` as the whole file at `raw` (a path from the command line), unsynced, as a derived output: a crash may leave
+/// the old file or a prefix, and the command is run again.
+#[cfg(target_os = "macos")]
+fn write_file(cx: &Cx, fs: &Fs, raw: &str, bytes: &[u8], alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+    let fail = |why| VideoError::Write { path: OwnString::from_str_in(raw, alloc), why };
+    let Place { dir, leaf } = place(cx, fs, raw).map_err(fail)?;
+    dir.publish_unsynced(cx, &leaf, Content::bytes(bytes), Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))?;
+    Ok(())
+}
+
+/// The file at `raw` gone, when it is there (AVAssetWriter refuses to write over one).
+#[cfg(target_os = "macos")]
+fn remove_file(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+    let fail = |why| VideoError::Write { path: OwnString::from_str_in(raw, alloc), why };
+    let Place { dir, leaf } = place(cx, fs, raw).map_err(fail)?;
+    dir.remove_unsynced(cx, &leaf, Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))
+}
+
 /// `px` (RGBA8, `w x h`) as a PNG at `path`, encoded by bstd in `alloc`.
 #[cfg(target_os = "macos")]
-fn write_png(path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
+fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
     let mut pixels = OwnVec::with_capacity_in(px.len(), alloc);
     pixels.extend_from_slice(px);
     let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, pixels).and_then(|image| bstd::image::encode(&image, alloc));
@@ -422,10 +506,7 @@ fn write_png(path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -
         Ok(bytes) => bytes,
         Err(why) => return Err(VideoError::Png { path, why }),
     };
-    match std::fs::write(path.as_str(), bytes.as_slice()) {
-        Ok(()) => Ok(()),
-        Err(io) => Err(VideoError::Write { path, io }),
-    }
+    write_file(cx, fs, path.as_str(), bytes.as_slice(), alloc)
 }
 
 /// What stops the command before or after its own work: a capability its entry did not grant, or standard error refusing
@@ -459,12 +540,14 @@ fn main() -> Exit {
     bstd::entry::run_with_heap(Os::process(), run)
 }
 
-/// The grants out of `io` (the arguments and standard error) and the heap, then the command; its failure said on
-/// standard error, `harness-video: ` first.
+/// The grants out of `io` (the arguments, standard error, the file tree and the clock) and the heap, then the command;
+/// its failure said on standard error, `harness-video: ` first.
 #[cfg(target_os = "macos")]
 fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
     let args = io.need_args().map_err(Entry::Missing)?;
     let err = io.need_err().map_err(Entry::Missing)?;
+    let fs = io.need_fs().map_err(Entry::Missing)?;
+    let clock = io.need_clock().map_err(Entry::Missing)?;
     // Nothing below holds the whole world.
     drop(io);
     let alloc = heap.alloc();
@@ -472,7 +555,7 @@ fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
     for word in args.each().skip(1) {
         words.push(word);
     }
-    match video(cx, &words, &err, alloc) {
+    match video(cx, &words, Grants { err: &err, fs: &fs, clock }, alloc) {
         Ok(()) => Ok(Status::OK),
         Err(e) => {
             err.line(cx, show_with(|o| _ = o.str("harness-video: ").show(&e))).map_err(Entry::Said)?;
@@ -481,9 +564,21 @@ fn run(cx: &Cx, io: Io, heap: Heap) -> Result<Status, Entry> {
     }
 }
 
+/// What [`video`] is granted by `main` beside its heap.
+#[cfg(target_os = "macos")]
+struct Grants<'g> {
+    /// Progress and the closing line.
+    err: &'g Out,
+    /// The files it writes.
+    fs: &'g Fs,
+    /// The encoder's bounded waits.
+    clock: HostClock,
+}
+
 /// The command: what `args` asks for, made from the scene; progress and the closing line on `err`.
 #[cfg(target_os = "macos")]
-fn video<'a>(cx: &Cx, args: &[&'a str], err: &Out, alloc: Alloc<'static>) -> Result<(), VideoError<'a>> {
+fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static>) -> Result<(), VideoError<'a>> {
+    let Grants { err, fs, clock } = grants;
     let say = |line: &dyn Fn(&mut dyn Put)| err.line(cx, show_with(line)).map_err(VideoError::Said);
     let (scene, want) = parse(args)?;
     let mut stage = Stage::load(scene, alloc)?;
@@ -491,9 +586,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], err: &Out, alloc: Alloc<'static>) -> Res
     const SR: u32 = 48_000;
     if let Want::Audio(path) = want {
         let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
-        if let Err(io) = std::fs::write(path, harness_native_blaze::sound::wav_in(alloc, SR, &sound).as_slice()) {
-            return Err(VideoError::Write { path: OwnString::from_str_in(path, alloc), io });
-        }
+        write_file(cx, fs, path, harness_native_blaze::sound::wav_in(alloc, SR, &sound).as_slice(), alloc)?;
         say(&|o| _ = o.str("harness-video: wrote ").str(path).str(" (").float(v.seconds).str(" s at ").int(SR).str(" Hz)"))?;
         return Ok(());
     }
@@ -525,15 +618,12 @@ fn video<'a>(cx: &Cx, args: &[&'a str], err: &Out, alloc: Alloc<'static>) -> Res
     let mut encoder = match want {
         Want::Video(out) => {
             let sound = stage.sound(SR)?.map(|s| (SR, s));
-            Some(encode::Encoder::new(renderer.device(), Path::new(out), (pw, ph), v.fps, sound).map_err(|error| VideoError::Encode { out, error })?)
+            remove_file(cx, fs, out, alloc)?;
+            Some(encode::Encoder::new(renderer.device(), out, (pw, ph), v.fps, sound, clock).map_err(|error| VideoError::Encode { out, error })?)
         }
         _ => None,
     };
-    if let Want::Sheet(dir, _) = want
-        && let Err(io) = std::fs::create_dir_all(dir)
-    {
-        return Err(VideoError::Write { path: OwnString::from_str_in(dir, alloc), io });
-    }
+    // A sheet's directory is made by its first png (`place`).
     let hdr = match want {
         Want::Video(_) => Some(hdr::P010::new(renderer.device(), pw, ph).map_err(VideoError::Hdr)?),
         _ => None,
@@ -551,7 +641,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], err: &Out, alloc: Alloc<'static>) -> Res
             let encoding = |error| VideoError::Encode { out, error };
             let target = enc.target().map_err(encoding)?;
             hdr.as_ref().ok_or(VideoError::NoFrames)?.convert(&tex, &target.luma, &target.chroma).map_err(VideoError::Hdr)?;
-            enc.encode(target, i).map_err(encoding)?;
+            enc.encode(cx, target, i).map_err(encoding)?;
             if i % 60 == 0 {
                 say(&|o| _ = o.str("harness-video: frame ").int(i).byte(b'/').int(total))?;
             }
@@ -561,18 +651,18 @@ fn video<'a>(cx: &Cx, args: &[&'a str], err: &Out, alloc: Alloc<'static>) -> Res
         opaque(&mut px);
         match want {
             Want::Video(_) => unreachable!("encoded above"),
-            Want::Still(path, _) => write_png(OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
+            Want::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
             Want::Sheet(dir, _) => {
                 let ms = (i as f32 / v.fps * 1000.0).round() as u32;
                 let sep = if dir.ends_with('/') { "" } else { "/" };
                 let path = blaze_text::text_in(alloc, |o| o.str(dir).str(sep).int_zeros(ms, 5).str(".png"));
-                write_png(path, &px, (pw, ph), alloc)?;
+                write_png(cx, fs, path, &px, (pw, ph), alloc)?;
             }
             Want::Audio(_) => unreachable!("written above"),
         }
     }
     if let (Some(enc), Want::Video(out)) = (encoder, want) {
-        enc.finish().map_err(|error| VideoError::Encode { out, error })?;
+        enc.finish(cx).map_err(|error| VideoError::Encode { out, error })?;
     }
     let peak = hdr.as_ref().map_or(0.0, hdr::P010::peak_nits);
     say(&|o| {
