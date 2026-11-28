@@ -701,6 +701,73 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Whether `bytes` imports the function `module`.`field`: what a builder asks of a module it
+/// just emitted when a call must reach the host (the wasm64 proc-macro reactor's `getenv` must
+/// import `blaze_proc_macro_64.env_var`, or every `std::env::var` answers unset unrecorded).
+/// Walks only the import section; call it on bytes [`check_wasm64`] accepted.
+pub fn imports_func(bytes: &[u8], module: &str, field: &str) -> Result<bool, Wasm64Error> {
+    let mut r = Reader::new(bytes);
+    if r.take(4)? != WASM_MAGIC {
+        return Err(Wasm64Error::BadMagic);
+    }
+    if r.take(4)? != WASM_VERSION {
+        return Err(Wasm64Error::BadVersion);
+    }
+    while r.at < bytes.len() {
+        let sec_id = r.byte()?;
+        let sec_len = r.u32_leb()? as usize;
+        let payload = r.take(sec_len)?;
+        if sec_id != SEC_IMPORT {
+            continue;
+        }
+        let mut sr = Reader::new(payload);
+        let count = sr.u32_leb()?;
+        for _ in 0..count {
+            let m = sr.name()?;
+            let f = sr.name()?;
+            let kind = sr.byte()?;
+            match kind {
+                0x00 => {
+                    let _ty = sr.u32_leb()?;
+                    if m == module && f == field {
+                        return Ok(true);
+                    }
+                }
+                0x01 => {
+                    let _reftype = sr.byte()?;
+                    let flags = sr.byte()?;
+                    let _min = sr.u32_leb()?;
+                    if (flags & 0x01) != 0 {
+                        let _max = sr.u32_leb()?;
+                    }
+                }
+                0x02 => {
+                    let flags = sr.byte()?;
+                    if (flags & MEM64_MIN_ONLY) != 0 {
+                        let _min = sr.u64_leb()?;
+                        if (flags & 0x01) != 0 {
+                            let _max = sr.u64_leb()?;
+                        }
+                    } else {
+                        let _min = sr.u32_leb()?;
+                        if (flags & 0x01) != 0 {
+                            let _max = sr.u32_leb()?;
+                        }
+                    }
+                }
+                0x03 => {
+                    let _val_type = sr.byte()?;
+                    let _mutability = sr.byte()?;
+                }
+                _ => return Err(Wasm64Error::Truncated),
+            }
+        }
+        // One import section per module (sections are ordered and unique).
+        return Ok(false);
+    }
+    Ok(false)
+}
+
 /// Validates a written Wasmtime 64 (`.wasm`) binary against the WebAssembly `memory64` spec
 /// for both `blaze_host_v1` modules and `omit_blaze_host_v1` (WASI-64 / reactor) modules.
 pub fn check_wasm64(bytes: &[u8]) -> Result<Wasm64Check, Wasm64Error> {

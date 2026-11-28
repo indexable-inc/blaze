@@ -19,7 +19,7 @@ use blaze_build_script::key::CMode;
 use blaze_build_script::outputs::OutputsRef;
 use blaze_build_script::toolchain::Mode;
 use blaze_emit::{Isa, Os};
-use blaze_export::wasm64::{Wasm64Opts, check_wasm64};
+use blaze_export::wasm64::{Wasm64Opts, check_wasm64, imports_func};
 use blaze_fetch::{FileBytes, PackView};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
@@ -172,8 +172,10 @@ pub(crate) struct CompileInputs<'a> {
 
 /// Wasm64 proc-macro reactor shim compiled as crate 0 alongside the proc-macro crate (crate 1).
 /// Mirrors `crates/blaze-proc-macro/guest/shim.rs` for `wasm64-blaze-wasip1` (`blaze_proc_macro_64`)
-/// and overrides `wasi_rt::getenv` (via crate-0 export precedence in `collect_rust_c_exports`) so
-/// every `std::env::var` call tracks individual env reads through `blaze_pm_env_var`.
+/// and replaces `wasi_rt::getenv`: its `getenv` is a root and the module's export `getenv`
+/// (`emit_wasm64_from_records`), which the linker resolves a C call to before any other
+/// `#[no_mangle]` definition, so every `std::env::var` is one keyed host read through
+/// `blaze_pm_env_var` (the emit refuses a module that imports no `env_var`).
 const WASM64_PROC_MACRO_SHIM: &str = r#"#![allow(unsafe_code)]
 
 use std::{ffi::CStr, mem::ManuallyDrop, panic};
@@ -411,7 +413,10 @@ impl Par for CompilePar {
 
 enum CrateOrigin<'a> {
     Virtual { root: &'a str, text: &'a str },
-    Checkout { pkg_dir: PathBuf, prefix: &'a str },
+    /// A workspace member: read from `pkg_dir` (`workspace` joined with `dir`), and shown to a
+    /// macro called in it as `/workspace/<dir>` (`Files::Member`, the root its `CrateEnv`'s
+    /// `CARGO_MANIFEST_DIR` names).
+    Checkout { pkg_dir: PathBuf, prefix: &'a str, workspace: PathBuf, dir: &'a str },
     Pack { view: PackView<'a>, prefix: &'a str, dir: &'a str },
     Toolchain { view: PackView<'a>, prefix: &'a str },
 }
@@ -426,6 +431,22 @@ struct Wasm64Sources<'a, 'p> {
     /// The first file the table form (`read`, `read_data`) met unread: checked after the
     /// resolve and after the emit ([`FirstUnread::check`]).
     unread: FirstUnread<'a>,
+    /// The first macro call refused because its caller's package could not be made
+    /// ([`Wasm64Sources::caller_package`]), its words: checked after the resolve.
+    refused_call: RefCell<Option<std::string::String>>,
+}
+
+/// Why the package a proc macro called in a crate of the wasm64 closure is shown could not be
+/// made ([`Wasm64Sources::caller_package`]): each a refusal of the call, never an emptied
+/// environment.
+#[derive(Debug)]
+enum CallerPackageError {
+    /// The crate has no environment (no crate of the closure, or one made without it).
+    NoEnv { krate: usize },
+    /// A member's dir no sandbox can mount (D96), its `MemberDirError` shown.
+    MemberDir { why: std::string::String },
+    /// The crate's environment, or where its files are served (proc_env.rs `unit_package`).
+    Unit(crate::proc_env::UnitPackageError),
 }
 
 impl<'a> Wasm64Sources<'a, '_> {
@@ -438,7 +459,7 @@ impl<'a> Wasm64Sources<'a, '_> {
         };
         match origin {
             CrateOrigin::Virtual { root, text } => Found::of_table((path == *root).then_some(text.as_bytes())),
-            CrateOrigin::Checkout { pkg_dir, prefix } => {
+            CrateOrigin::Checkout { pkg_dir, prefix, .. } => {
                 let Some(rel) = path.strip_prefix(*prefix) else { return Found::Absent };
                 found_file(self.arena, &pkg_dir.join(rel))
             }
@@ -458,40 +479,31 @@ impl<'a> Wasm64Sources<'a, '_> {
         }
     }
 
-    /// The package a proc macro called in crate `krate` is shown: its files and its
-    /// environment, a variable cargo sets whose value this build does not know given as
-    /// unknown (the macro's read of it is refused by name, never answered unset).
-    fn caller_package(&self, krate: usize) -> Result<Arc<blaze_proc_macro::sandbox::Package>, blaze_proc_macro::package_env::PackageEnvError> {
+    /// The package a proc macro called in crate `krate` is shown: its files and the crate's
+    /// whole environment from its ONE home, the `CrateEnv` `env!` reads (proc_env.rs
+    /// `unit_package`, as `check`'s runner makes it): every variable cargo sets, a name this
+    /// build does not know given as unknown (a read of it refused by name), every other name
+    /// unset. The hand list of nine names this replaced missed the meta family,
+    /// `CARGO_PRIMARY_PACKAGE`, `CARGO_BIN_NAME`, `CARGO_MANIFEST_PATH` and the script's
+    /// `rustc-env` pairs (answered unset), showed a member at `/package` while its
+    /// `CARGO_MANIFEST_DIR` named `/workspace/<dir>`, and gave a crate with no environment an
+    /// empty one (every read unset): each now the package or a typed refusal.
+    fn caller_package(&self, krate: usize) -> Result<Arc<blaze_proc_macro::sandbox::Package>, CallerPackageError> {
+        let Some(Some(env)) = self.envs.get(krate) else {
+            return Err(CallerPackageError::NoEnv { krate });
+        };
         let files = match self.origins.get(krate) {
-            Some(CrateOrigin::Checkout { pkg_dir, .. }) => {
-                blaze_proc_macro::sandbox::Files::Folder(pkg_dir.clone())
-            }
+            Some(CrateOrigin::Checkout { workspace, dir, .. }) => blaze_proc_macro::sandbox::Files::Member {
+                workspace: workspace.clone(),
+                root: blaze_proc_macro::script_sandbox::ScriptRoot::member(dir)
+                    .map_err(|why| CallerPackageError::MemberDir { why: std::format!("{why}") })?,
+            },
+            // A fetched or toolchain package: served at `/package`, its files not listed to
+            // the macro yet (the hole the report names), never a host folder.
             _ => blaze_proc_macro::sandbox::Files::Listed(Arc::from([])),
         };
-        let mut pairs: std::vec::Vec<(std::string::String, std::string::String)> =
-            std::vec::Vec::new();
-        let mut unknown: std::vec::Vec<std::string::String> = std::vec::Vec::new();
-        if let Some(Some(env)) = self.envs.get(krate) {
-            for key in [
-                "CARGO_PKG_NAME",
-                "CARGO_PKG_VERSION",
-                "CARGO_PKG_VERSION_MAJOR",
-                "CARGO_PKG_VERSION_MINOR",
-                "CARGO_PKG_VERSION_PATCH",
-                "CARGO_PKG_VERSION_PRE",
-                "CARGO_CRATE_NAME",
-                "CARGO_MANIFEST_DIR",
-                "OUT_DIR",
-            ] {
-                match env.get(key) {
-                    Ok(Some(val)) => pairs.push((key.to_owned(), val.to_owned())),
-                    Ok(None) => {}
-                    Err(blaze_scope::crate_env::EnvUnknown) => unknown.push(key.to_owned()),
-                }
-            }
-        }
-        let env = blaze_proc_macro::package_env::PackageEnv::new(pairs, unknown, std::vec::Vec::new())?;
-        Ok(Arc::new(blaze_proc_macro::sandbox::Package { files, env }))
+        let package = crate::proc_env::unit_package(env, files).map_err(CallerPackageError::Unit)?;
+        Ok(Arc::new(package))
     }
 }
 
@@ -541,8 +553,15 @@ impl<'a> SourceTexts<'a> for Wasm64Sources<'a, '_> {
         let Some(&edition) = self.editions.get(krate) else {
             return Err(blaze_expand::HostError { ask: blaze_expand::HostAsk::ProcMacro, why: blaze_expand::HostWhy::Refused });
         };
-        let Ok(package) = self.caller_package(krate) else {
-            return Err(blaze_expand::HostError { ask: blaze_expand::HostAsk::ProcMacro, why: blaze_expand::HostWhy::Failed });
+        let package = match self.caller_package(krate) {
+            Ok(package) => package,
+            Err(why) => {
+                let mut first = self.refused_call.borrow_mut();
+                if first.is_none() {
+                    *first = Some(std::format!("crate {krate}: {why:?}"));
+                }
+                return Err(blaze_expand::HostError { ask: blaze_expand::HostAsk::ProcMacro, why: blaze_expand::HostWhy::Failed });
+            }
         };
         procs.run(def, &call, edition, &package, alloc)
     }
@@ -2409,8 +2428,8 @@ fn compile_unit_in<'a>(
     // Layout of `CrateInput`s:
     // - BuildScript mode: crate 0 = root_unit, crates 1..unit_order.len() = deps, then tc_units.
     // - ProcMacro mode: crate 0 = root_unit (so `BucketIndex` links crate 0 even with `proc_macro=true`!),
-    //   crates 1..unit_order.len() = deps, crate `shim_idx = unit_order.len()` = WASM64_PROC_MACRO_SHIM
-    //   (strictly before `tc_base` so shim's `getenv` overrides `wasi_rt::getenv`), then tc_units.
+    //   crates 1..unit_order.len() = deps, crate `shim_idx = unit_order.len()` = WASM64_PROC_MACRO_SHIM,
+    //   then tc_units. (The shim's `getenv` wins by being the module's export, not by its index.)
     let unit_base: usize = 0;
     let shim_idx: Option<usize> = (mode == CompileMode::ProcMacro).then_some(unit_order.len());
     let tc_base: usize = unit_order.len() + usize::from(mode == CompileMode::ProcMacro);
@@ -2456,7 +2475,9 @@ fn compile_unit_in<'a>(
                 } else {
                     checkout.path().join(dir)
                 };
-                (CrateOrigin::Checkout { pkg_dir, prefix: pfx }, pfx, seen)
+                let member_dir: &'a str = bump.alloc_str(dir);
+                let origin = CrateOrigin::Checkout { pkg_dir, prefix: pfx, workspace: checkout.path().to_path_buf(), dir: member_dir };
+                (origin, pfx, seen)
             } else {
                 let (view, dir) = store_sources.files(u.package).map_err(|e| {
                     std::format!("fetched sources missing for {} {}: {e}", u.name.as_str(), u.version.as_str())
@@ -2577,8 +2598,8 @@ fn compile_unit_in<'a>(
         }
     }
 
-    // Synthesized wasm64 proc-macro reactor shim (strictly before `tc_base` so its `#[no_mangle]`
-    // `getenv` overrides `wasi_rt::getenv` by crate-index precedence).
+    // Synthesized wasm64 proc-macro reactor shim (its `getenv` replaces `wasi_rt::getenv` as the
+    // module's export `getenv`: `emit_wasm64_from_records`).
     if mode == CompileMode::ProcMacro {
         let shim_root = "/virtual/shim/src/lib.rs";
         let shim_key = CrateItemKey(ContentId::of(
@@ -2684,6 +2705,7 @@ fn compile_unit_in<'a>(
             procs: pm_hook,
             arena,
             unread: FirstUnread::new(),
+            refused_call: RefCell::new(None),
         },
         frame,
     ));
@@ -2707,6 +2729,11 @@ fn compile_unit_in<'a>(
     // may be that read's `None`, so the unread file is the cause named.
     let root_name = graph.units[root_unit.index()].name.as_str();
     sources.unread.check(root_name)?;
+    // A macro call whose caller's package could not be made: the expansion's own error says
+    // only `Failed`, so this is the cause named.
+    if let Some(why) = sources.refused_call.borrow_mut().take() {
+        return Err(SelfCompileError::Failed(std::format!("`{root_name}`: a proc-macro call's package was refused: {why}")));
+    }
     let (solved, _) = resolved.map_err(|(at, e)| {
         let name = crates.get(at).map_or("<unknown>", |c| c.name);
         classify_scope_resolve_error(name, &e)
@@ -2983,6 +3010,15 @@ fn emit_wasm64_from_records<'n>(
             let (_, init_item) = find_fn("_initialize")?;
             let (_, alloc_item) = find_fn("blaze_proc_macro_alloc")?;
             let (expand_lib, expand_item) = find_fn("blaze_proc_macro_expand")?;
+            // The shim's `getenv` is a root AND the module's export `getenv`: the linker
+            // resolves a C call by the module's own exports before any collected
+            // `#[no_mangle]` definition (blaze-ladder run/wasm64.rs `Callee::C`), so every
+            // `libc::getenv` (std's `env::var`) reaches the host's keyed `env_var` and never
+            // `wasi_rt`'s `getenv`, whose `environ` a reactor never fills. Crate-index
+            // precedence in `collect_rust_c_exports` did not hold: the stored
+            // `harness-native-flecs-derive` module imported no `env_var`, so its
+            // `CARGO_PKG_NAME` read answered unset with no read recorded.
+            let (_, getenv_item) = find_fn("getenv")?;
             let pm_key = pm_crate_key.ok_or_else(|| std::string::String::from("missing proc-macro crate key"))?;
             let decls_lib_key = proc_macro_decls_key(pm_key);
             let decls_item = checker_of(decls_lib_key);
@@ -2993,6 +3029,8 @@ fn emit_wasm64_from_records<'n>(
                 .map_err(|e| std::format!("symbol for blaze_proc_macro_alloc: {e}"))?;
             let expand_sym = fn_symbol_of_item(expand_item, alloc)
                 .map_err(|e| std::format!("symbol for blaze_proc_macro_expand: {e}"))?;
+            let getenv_sym = fn_symbol_of_item(getenv_item, alloc)
+                .map_err(|e| std::format!("symbol for the shim's getenv: {e}"))?;
             let decls_sym = static_symbol(decls_item);
 
             let mut maker = Maker::<SelfCompileGrant, SecondCheck>::of_start(
@@ -3008,6 +3046,7 @@ fn emit_wasm64_from_records<'n>(
                 (init_sym, "_initialize"),
                 (alloc_sym, "blaze_proc_macro_alloc"),
                 (expand_sym, "blaze_proc_macro_expand"),
+                (getenv_sym, "getenv"),
             ];
             let export_globals = [(PROC_MACRO_DECLS_GLOBAL, decls_sym)];
             let opts = Wasm64BuildOpts {
@@ -3019,7 +3058,7 @@ fn emit_wasm64_from_records<'n>(
                 opts: Wasm64Opts::USER_PROGRAM,
             };
             compile_items_to_wasm64(
-                &[init_item, alloc_item, expand_item],
+                &[init_item, alloc_item, expand_item, getenv_item],
                 &[decls_item],
                 |_| Some(SelfCompileGrant),
                 &mut maker,
@@ -3035,6 +3074,17 @@ fn emit_wasm64_from_records<'n>(
     // Verify the emitted wasm64 module before publishing.
     check_wasm64(wasm_out.as_slice())
         .map_err(|e| std::format!("emitted wasm64 failed validation: {e}"))?;
+    // A proc-macro module whose `getenv` does not call the host answers every environment
+    // read unset and records none (rule 21): refused here, once, by name.
+    if mode == CompileMode::ProcMacro {
+        let reaches_host = imports_func(wasm_out.as_slice(), "blaze_proc_macro_64", "env_var")
+            .map_err(|e| std::format!("emitted wasm64 import section of `{module_name}`: {e}"))?;
+        if !reaches_host {
+            return Err(SelfCompileError::Failed(std::format!(
+                "proc-macro module `{module_name}`: its `getenv` imports no `blaze_proc_macro_64.env_var`, so its environment reads would answer unset unrecorded"
+            )));
+        }
+    }
 
     Ok(wasm_out.as_slice().to_vec())
 }
@@ -4033,6 +4083,163 @@ mod tests {
             "expected minimal Rust sysroot cache (~15 crates, zero bstd/sonic-rs), got {cached_count}"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The derive the CARGO_PKG_NAME tests compile: real `std`, read through `std::env::var`
+    /// (std -> `libc::getenv` -> the shim's `getenv` -> the host's `env_var`), as
+    /// `harness-native-flecs-derive`'s `golden.rs` reads it.
+    const PKG_NAME_DERIVE: &str = r#"
+use proc_macro::TokenStream;
+
+#[proc_macro_derive(PkgName)]
+pub fn pkg_name(_input: TokenStream) -> TokenStream {
+    let name = match std::env::var("CARGO_PKG_NAME") {
+        Ok(name) => name,
+        Err(_) => "<unset>".to_owned(),
+    };
+    let never = std::env::var("BLAZE_TEST_NEVER_SET").is_err();
+    format!("const PKG: &str = {name:?}; const NEVER_UNSET: bool = {never};").parse().unwrap()
+}
+"#;
+
+    /// `Ok` when `produced` is `const PKG: &str = "<caller>"; const NEVER_UNSET: bool = true;`
+    /// and its reads hold `env:CARGO_PKG_NAME` (a digest) and `env:BLAZE_TEST_NEVER_SET`
+    /// (absent): the caller's own name, both reads keyed.
+    fn sees_caller(produced: &blaze_expand::Produced<'_>, caller: &str) -> Result<(), std::string::String> {
+        let texts: std::vec::Vec<&str> = produced.tokens.tokens().iter().map(|t| produced.tokens.text_of(t)).collect();
+        let quoted = std::format!("{caller:?}");
+        if !texts.iter().any(|t| *t == quoted) {
+            return Err(std::format!("expected {quoted} in the expansion, got {texts:?}"));
+        }
+        let never_at = texts.iter().position(|t| *t == "NEVER_UNSET").ok_or_else(|| std::format!("no NEVER_UNSET in {texts:?}"))?;
+        if texts.get(never_at + 5) != Some(&"true") {
+            return Err(std::format!("expected NEVER_UNSET = true (an unset name reads not-set), got {texts:?}"));
+        }
+        let read = |name: &str| produced.reads.list().iter().find(|r| produced.reads.subject(r) == name).map(|r| r.answer);
+        match read("env:CARGO_PKG_NAME") {
+            Some(blaze_expand::ReadAnswer::Digest(_)) => {}
+            other => return Err(std::format!("env:CARGO_PKG_NAME must be read with its digest, got {other:?}")),
+        }
+        match read("env:BLAZE_TEST_NEVER_SET") {
+            Some(blaze_expand::ReadAnswer::Absent) => {}
+            other => return Err(std::format!("env:BLAZE_TEST_NEVER_SET must be read absent, got {other:?}")),
+        }
+        Ok(())
+    }
+
+    /// The package a derive called in crate `name` (a fetched package, served at `/package`)
+    /// is shown, made as both runners make it: `CrateEnv::of` (the one home `env!` reads)
+    /// through `proc_env::unit_package`.
+    fn caller_of(name: &'static str, a: Alloc<'_>) -> Arc<blaze_proc_macro::sandbox::Package> {
+        let env = CrateEnv::of(
+            EnvFacts {
+                crate_name: name,
+                package: Some((name, "0.1.0")),
+                bin: None,
+                seen: SeenRoot::Package,
+                read_folder: "/pack/1/",
+                build_script: false,
+                script: None,
+                test_or_bench: false,
+                bin_exes: BinNames::NONE,
+                meta: None,
+            },
+            a,
+        )
+        .unwrap_or_else(|why| panic!("the caller's CrateEnv: {why}"));
+        Arc::new(crate::proc_env::unit_package(&env, blaze_proc_macro::sandbox::Files::Listed(Arc::from([]))).expect("the caller's package"))
+    }
+
+    /// A derive reading `CARGO_PKG_NAME`, self-compiled to wasm64 with the reactor shim and
+    /// run in the host runtime, called from crates `alpha` and `beta`: each expansion names its
+    /// own caller, the read is recorded with its digest, an unset name reads not-set and is
+    /// recorded absent, and the module imports `blaze_proc_macro_64.env_var`. The planted
+    /// control hands the call the MACRO crate's own name (the bug class: a package other than
+    /// the caller's) and `sees_caller` must refuse it. Before the fix this failed at the import
+    /// assertion (the module linked `wasi_rt`'s `getenv`: every read `<unset>`, none recorded).
+    /// Prints `pkg-name derive: alpha sees "alpha", beta sees "beta", planted control refused`.
+    #[test]
+    #[ignore = "needs installed pinned toolchain under $HOME/.blaze/v2/toolchain"]
+    fn derive_reading_cargo_pkg_name_sees_each_callers_own_name() {
+        let home = std::env::var("HOME").expect("HOME must be set for installed toolchain test");
+        let real_shelf = PathBuf::from(home).join(".blaze/v2/toolchain");
+        let tmp = std::env::temp_dir().join(std::format!("blaze-wasm64-pkg-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let checkout_dir = tmp.join("checkout");
+        let store_dir = tmp.join("store");
+        std::fs::create_dir_all(checkout_dir.join("src")).expect("checkout dir");
+        std::fs::create_dir_all(&store_dir).expect("store dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_shelf, store_dir.join("toolchain")).expect("symlink toolchain");
+        std::fs::write(
+            checkout_dir.join("Cargo.toml"),
+            "[package]\nname = \"pkg_name_derive\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(checkout_dir.join("src/lib.rs"), PKG_NAME_DERIVE).expect("write src/lib.rs");
+
+        let frame = Frame::with_reserve(16 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let a = erased.handle();
+        let lock_text = "version = 4\n\n[[package]]\nname = \"pkg_name_derive\"\nversion = \"0.1.0\"\n";
+        let lock = Lock::read(lock_text.as_bytes(), a).expect("parse lock");
+        let mut unit = make_unit(0, "pkg_name_derive", "pkg_name_derive", UnitKind::ProcMacro, "2024", &[], a);
+        unit.root = Text::from_str_in("src/lib.rs", a);
+        let graph = make_graph(std::vec![unit], a);
+        let checkout = blaze_proc_macro::script_sandbox::RealRoot::of_start(&checkout_dir, blaze_own::planted::NoPlant).expect("open checkout");
+        let members = [(LockId(0), "", blaze_world::PathKind::Member)];
+        let producers = Producers::for_tests(b"wasm64-pkg-name-test");
+        let heap = blaze_own::testing::heap();
+        let compiled = compile_unit_to_wasm64(&store_dir, &graph, None, &lock, &checkout, &members, &producers, heap, UnitId(0), CompileMode::ProcMacro, 0)
+            .expect("the derive self-compiles to wasm64");
+        assert!(
+            imports_func(&compiled.wasm, "blaze_proc_macro_64", "env_var").expect("import section reads"),
+            "the module's getenv must import blaze_proc_macro_64.env_var"
+        );
+        assert!(
+            !imports_func(&compiled.wasm, "wasi_snapshot_preview1_64", "environ_get").expect("import section reads"),
+            "no environ list: the host answers each name"
+        );
+
+        let module_dir = tmp.join("module");
+        std::fs::create_dir_all(&module_dir).expect("module dir");
+        std::fs::write(module_dir.join("module.wasm"), &compiled.wasm).expect("write module.wasm");
+        let digest = blaze_proc_macro::module::sha256_hex(&compiled.wasm);
+        let record = blaze_proc_macro::module::ModuleRecord {
+            key: digest.clone(),
+            name: "pkg_name_derive".to_owned(),
+            version: "0.1.0".to_owned(),
+            wasm_sha256: digest,
+            macros: compiled.macros.clone(),
+            decls: PROC_MACRO_DECLS_GLOBAL.to_owned(),
+            dir: module_dir.clone(),
+            compiled: module_dir.join("compiled"),
+        };
+        let at = record.macros.iter().position(|m| m.name == "PkgName").expect("PkgName exported");
+        let rt = blaze_proc_macro::host::Runtime::new(heap).expect("Runtime");
+        let loaded = rt.load(&record).expect("Runtime loads the module");
+        let input = blaze_expand::lex("struct S;", Edition::E2024, a).expect("lex");
+        let call = blaze_expand::ProcCall {
+            kind: blaze_expand::ProcKind::Derive,
+            input: &input,
+            attr_args: None,
+            file: Ok("src/lib.rs"),
+            call_path: blaze_expand::CallPath::Written,
+        };
+        let expand = |package| {
+            rt.expand(&loaded, &record.macros[at], &call, Edition::E2024, package, blaze_proc_macro::host::Limits::STANDARD, a)
+                .unwrap_or_else(|e| panic!("the derive expands: {e:?}"))
+                .produced
+        };
+        for caller in ["alpha", "beta"] {
+            let produced = expand(caller_of(caller, a));
+            sees_caller(&produced, caller).unwrap_or_else(|why| panic!("caller {caller}: {why}"));
+        }
+        // Planted control: the macro crate's own package for a call made in `alpha`.
+        let planted = expand(caller_of("pkg_name_derive", a));
+        assert!(sees_caller(&planted, "alpha").is_err(), "the planted control (macro crate's own name for caller alpha) must be refused");
+        eprintln!("pkg-name derive: alpha sees \"alpha\", beta sees \"beta\", planted control refused");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
