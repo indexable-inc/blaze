@@ -131,6 +131,9 @@ pub enum EngineCheckError {
     /// `why` is the stored answer's own refusal: the page of its record (`LastError::Pages`, from
     /// engine_run_answer.rs `Records::record`) or its row (`row_facts`).
     StartPage { name: Name, why: blaze_engine::last::LastError },
+    /// A standing crate's impl tables could not be read on the ready path (engine_shelf_pages.rs
+    /// `StoredShelf::fault`): the request's first such fault, after its drive.
+    StoredShelf(crate::engine_shelf_pages::ShelfFault),
     /// The ready driver cannot serve this request (engine_ready_edit.rs `choose_driver`,
     /// `decide_ready`, `admit`): under `--driver=ready` any refusal, under no override a refusal
     /// that is a failure (`ReadyRefused::not_ready_edit` `None`); refused by name, never run on
@@ -316,6 +319,7 @@ impl fmt::Display for EngineCheckError {
                 write!(f, ": its first {valid} of {len} bytes are (engine_check.rs `{at}`)")
             }
             EngineCheckError::StartNoGraph => write!(f, "the checkout's answer has no dependency graph (no `Cargo.lock`, or its layout was refused): no program can start (engine_check.rs `check_for_start`)"),
+            EngineCheckError::StoredShelf(fault) => write!(f, "{fault}"),
             EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: a page of the stored answer is refused ({why}), so the start cannot read its row (engine_run_answer.rs `Records`)"),
             EngineCheckError::ReadyRefused(refused) => write!(f, "{refused}"),
             EngineCheckError::WakeWithout { fact } => write!(f, "the ready driver was chosen (engine_ready_edit.rs `choose_driver`) but the ready setup has no {fact} (engine_check.rs `checking`)"),
@@ -7112,7 +7116,7 @@ impl<'p, 'a: 'p, 's> StoredShelfOverlay<'p, 'a, 's> {
         }
     }
 
-    fn fault(&self) -> Option<&'static str> {
+    fn fault(&self) -> Option<crate::engine_shelf_pages::ShelfFault> {
         self.stored.fault()
     }
 
@@ -7300,8 +7304,11 @@ fn bodies_phase<'r, 'm, 'p>(
         if let Some(error) = StoredPages::refusal(stored) {
             return Err(crate::engine_answer::page_error(error));
         }
-        if let Some(what) = request_heads.as_ref().and_then(|table| table.fault()).or_else(|| stored_shelf.as_ref().and_then(|shelf| shelf.fault())) {
+        if let Some(what) = request_heads.as_ref().and_then(|table| table.fault()) {
             return Err(CliError::Text { what });
+        }
+        if let Some(fault) = stored_shelf.as_ref().and_then(|shelf| shelf.fault()) {
+            return Err(EngineCheckError::StoredShelf(fault).into());
         }
         if let Some(shelf) = stored_shelf.as_ref() {
             rq.heads.read_back += shelf.read();
@@ -8359,8 +8366,11 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     if let Some(&name) = names_missing.get() {
         return Err(EngineCheckError::MissingRecord { name }.into());
     }
-    if let Some(what) = request_heads.as_ref().and_then(|table| table.fault()).or_else(|| stored_shelf.fault()) {
+    if let Some(what) = request_heads.as_ref().and_then(|table| table.fault()) {
         return Err(CliError::Text { what });
+    }
+    if let Some(fault) = stored_shelf.fault() {
+        return Err(EngineCheckError::StoredShelf(fault).into());
     }
     // 6. The lint units kept, and THE ONE JOIN of the bodies' runs.
     sunk.keep_lints(&mut *rq.lints);
