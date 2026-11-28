@@ -53,6 +53,22 @@ use bstd::path::Path;
 use crate::CliError;
 use crate::checkout::Checkout;
 
+/// Why run_package.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The layout's refusal, when the pick fails with another error instead: the root above that
+    /// claims the package (named as the cause), or the failed look for it.
+    Superseded,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::Superseded => "superseded: the pick fails with another error, which is returned: the root above named as the layout refusal's cause, or the failed look for that root",
+        }
+    }
+}
+
 /// The passes the layout may take (units.rs `MOST_PASSES`; rule 18).
 const MOST_PASSES: usize = 64;
 
@@ -516,13 +532,25 @@ pub(crate) fn locate<'f>(cx: &Cx, fs: &Fs, checkout: &Checkout, frame: &'f Frame
         // when nothing beneath the start folder names a root, the root above that claims the
         // package is the cause, and is named; else the layout's words stand.
         Err(refused) => {
-            if !checked_above_none
-                && !root_beneath(&cx, &here, package, frame)?
-                && let Some(manifest) = above(&cx, fs, package, Want::Workspace, frame)?
-            {
-                return Err(picked(PickError::RootAboveStart { manifest, package: owned(shown_dir(package)) }));
-            }
-            return Err(refused);
+            let cause = match checked_above_none {
+                true => Ok(None),
+                false => match root_beneath(&cx, &here, package, frame) {
+                    Ok(true) => Ok(None),
+                    Ok(false) => above(&cx, fs, package, Want::Workspace, frame),
+                    Err(probe) => Err(probe),
+                },
+            };
+            return Err(match cause {
+                Ok(None) => refused,
+                Ok(Some(manifest)) => {
+                    bstd::error::ignored(refused, Ignore::Superseded);
+                    picked(PickError::RootAboveStart { manifest, package: owned(shown_dir(package)) })
+                }
+                Err(probe) => {
+                    bstd::error::ignored(refused, Ignore::Superseded);
+                    probe
+                }
+            });
         }
     };
     let member = match package.strip_prefix(root) {
