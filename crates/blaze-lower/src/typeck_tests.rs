@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! Bodies blaze-lower makes from real text, converted by [`to_typeck`] and checked by
 //! blaze-typeck's `InferCtx` against a world written by hand (`blaze_typeck::fixture`): the
 //! hand-off check of the ladder's rung 7c, whose `main` is the owner's hello world.

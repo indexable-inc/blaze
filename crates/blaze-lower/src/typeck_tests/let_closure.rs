@@ -1,3 +1,5 @@
+// Test code (under typeck_tests.rs), said here so the file alone reads as such.
+#![cfg(test)]
 //! What `to_typeck` hands [`Types::let_closure_regions`] for each closure a `let`'s initializer
 //! holds (typeck.rs `Conv::record_let_fn_ptr_regions`): the written type the closure meets and
 //! the layers between them the written type does not spell ([`LetPeel`]). The regions and

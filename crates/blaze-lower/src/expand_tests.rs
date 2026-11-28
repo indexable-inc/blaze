@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! Macro calls in bodies, expanded through [`crate::by_name::ByName`] and lowered in place:
 //! each position's fragment, the hygiene of locals, nested calls, eager builtins, and the
 //! refusals by name.

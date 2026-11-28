@@ -67,7 +67,10 @@
 //! links and the hygiene of names made by desugarings.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+// Shipped code names no `std::`/`alloc::` path; tests take Rust's std below.
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 #[cfg(test)]

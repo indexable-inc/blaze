@@ -1,3 +1,5 @@
+// Test code (under typeck_tests.rs), said here so the file alone reads as such.
+#![cfg(test)]
 //! Structural record literals (`#![blaze::records]`; docs/v2/plan/design/records.md) and the
 //! schema `to_typeck` files for each (`TypeckBody::record_expr_schemas`). blaze-typeck builds
 //! no schema of its own: a literal it types from its own fields (rules/adt.rs `expr_record`,

@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! [`lower_type_text`]'s tests: a type from its text equals, node for node, the same text's
 //! type in a fixture signature; trailing tokens and an empty text are refused by name.
 

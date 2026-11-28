@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! Body macro calls resolved through the names library ([`crate::scoped::Scoped`]) over two
 //! crates, `user` depending on `dep`, resolved by blaze-scope's `resolve_crates`.
 //!

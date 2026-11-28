@@ -1,3 +1,5 @@
+// Test code (lib.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
 //! Lane B12, item 6: a place row's reasons a move out of it is refused are two facts, never
 //! one bit read two ways (flow.rs `PlaceRow::of_drop_type`, `PlaceRow::of_slice`). Each mark
 //! sets its own fact and only it; an unmarked projection sets neither; a place is interned by

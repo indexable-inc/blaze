@@ -1,3 +1,6 @@
+// Test code (loans.rs declares it under `cfg(test)`), said here so the file alone reads as such.
+#![cfg(test)]
+
 use blaze_own::Inline;
 
 use crate::flow::{BorrowKind, Bound, Flow, FlowBuilder, Loan, Local, Operand, Place, Point, Span, Stmt};
