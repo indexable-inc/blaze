@@ -594,4 +594,29 @@ mod tests {
         assert!(view.get_str(OsStr::from_text("RAW")).is_err());
         assert_eq!(view.get(OsStr::from_text("RAW")).map(OsStr::as_bytes), Some(&b"\xff"[..]));
     }
+
+    /// Reduction 1 of [`env_view_answers_from_its_pairs`]'s signal 11 under blaze (run 19; bstd's
+    /// `env::tests::pairs_hand_down_exactly_what_the_env_allows` reads `None` through the same
+    /// `EnvView::get`): the derived `PartialEq` of an unsized struct, `OsStr { bytes: [u8] }`,
+    /// alone, no slice scan. Passing while the view's test crashes puts the fault in the scan.
+    #[test]
+    fn the_derived_eq_of_an_unsized_os_str_compares_its_bytes() {
+        let name = OsStr::from_text("HOME");
+        assert!(name == OsStr::from_bytes(b"HOME"));
+        assert!(name != OsStr::from_text("HOMe"), "same length, one byte differs");
+        assert!(name != OsStr::from_text("HOM"), "a prefix: the lengths differ");
+        assert!(OsStr::from_text("") == OsStr::from_bytes(b""));
+    }
+
+    /// Reduction 2: the view's scan (`iter().find` over pairs of fat references, the closure
+    /// destructuring `&(&OsStr, &OsStr)`) with the comparison done on `&[u8]`, not by the derived
+    /// eq. Passing while reduction 1 fails puts the fault in the derived eq of a DST.
+    #[test]
+    fn a_scan_of_fat_reference_pairs_finds_by_bytes() {
+        let vars = [(OsStr::from_text("A"), OsStr::from_text("1")), (OsStr::from_text("HOME"), OsStr::from_text("/home/b"))];
+        let hit = vars.iter().find(|(each, _)| each.as_bytes() == b"HOME").map(|(_, value)| value.as_bytes());
+        assert_eq!(hit, Some(&b"/home/b"[..]));
+        let by_eq = vars.iter().find(|(each, _)| *each == OsStr::from_text("HOME")).map(|(_, value)| value.as_bytes());
+        assert_eq!(by_eq, Some(&b"/home/b"[..]), "the same scan by the derived eq");
+    }
 }
