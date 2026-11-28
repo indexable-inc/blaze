@@ -214,13 +214,14 @@ pub mod table_gen;
 mod tier;
 pub use blaze_tier::Machine;
 pub use sota::{
-    CallMode, CompiledModuleFn, EmitProfile, InternalFastRole, MidendPass, ModuleFn, RecordFault, ReferenceRoute,
-    ScratchOrder, Selector, SelectorChoice, Sota, SotaModuleOpts, SotaModuleOut, SotaRecordAbiOpts,
+    CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleFn, NotCovered, RecordFault,
+    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, Sota, SotaModuleOpts, SotaModuleOut,
+    SotaRecordAbiOpts, SotaRecordMade,
     choose_a64_route,
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     can_use_internal_fast_a64, compile_module_a64, emit_sota_record_for_machine,
-    emit_sota_record_for_machine_with_abi, emit_sota_record_measured,
-    emit_sota_record_with_profile,
+    emit_sota_record_for_machine_with_abi, emit_sota_record_measured, emit_sota_record_measured_routed,
+    emit_sota_record_routed, emit_sota_record_with_profile,
 };
 pub use tier::Reference;
 pub use asm::AsmToken;
@@ -575,9 +576,9 @@ pub enum EmitError {
     /// The optimizing tier's mid-end pass `pass` made a function that is not LIR, breaking
     /// `why`: a miscompile of the pass, never replaced by the function before it.
     PassBrokeVerify { pass: MidendPass, why: blaze_lir::VerifyError },
-    /// The selector chosen for the function (sota/mod.rs `choose_a64_selector`) refused it:
-    /// `error` is the selector's own, at instruction `inst` (`op`) where known. No other
-    /// selector, and no other tier, was run.
+    /// The selector chosen for the function (sota/mod.rs `a64_covers`) refused it: `error` is
+    /// the selector's own, at instruction `inst` (`op`) where known. After its subset check
+    /// covered the function, a bug of that check; no other selector, and no other tier, was run.
     Selector { selector: Selector, inst: Option<u32>, op: Option<Op>, error: blaze_tier::TierError },
     /// The machine code `selector` made does not convert into a code record: `why` names the
     /// part (a bug of the selector's output).

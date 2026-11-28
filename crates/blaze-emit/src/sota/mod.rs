@@ -26,8 +26,11 @@
 //!    it unchanged (its own stats say so), or fails; a failure, and an output that does not
 //!    verify, stop the emit with [`crate::EmitError::Pass`] / [`crate::EmitError::PassBrokeVerify`]
 //!    naming the pass. Which selector makes the machine code ([`Selector`]) is chosen once, before
-//!    selection, from what the function contains ([`choose_a64_selector`]); the chosen selector's
-//!    refusal is [`crate::EmitError::Selector`], never a second selector or the Reference tier.
+//!    selection, from what the function contains ([`a64_covers`], a total predicate: [`Covers`]);
+//!    a function neither selector covers goes to the Reference record form as a stated route
+//!    ([`ReferenceRoute::NotCovered`], reported in [`RecordTier`]), decided before any selector
+//!    runs. The chosen selector's refusal is [`crate::EmitError::Selector`] (a bug of its subset
+//!    check), never a second selector or the Reference tier.
 
 pub mod abi;
 pub mod bolt;
@@ -1167,8 +1170,9 @@ fn collect_misel_fast_calls<'a>(
 }
 
 /// Why the record path hands a function to the Reference record form instead of the SOTA
-/// pipeline: a fact of the function as handed in, decided before the mid-end by
-/// [`choose_a64_route`], never after a selector failed.
+/// pipeline: a stated fact of the function, decided before any selector runs ([`choose_a64_route`]
+/// from the function as handed in, [`a64_covers`] from the function the selector would be
+/// given), never after a selector failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReferenceRoute {
     /// The function is `#[naked]`: the Reference record form emits its body as written.
@@ -1178,6 +1182,64 @@ pub enum ReferenceRoute {
     /// function's ABI is `InternalFast` or it calls an `InternalFast` callee (only `misel` speaks
     /// that convention): there `misel`'s refusal is the error.
     Asm { inst: u32 },
+    /// Neither selector's subset covers the function ([`Covers::No`]): the Reference record form
+    /// makes it, with the reason. Never chosen under `InternalFast` (as for [`ReferenceRoute::Asm`]).
+    NotCovered(NotCovered),
+}
+
+impl ReferenceRoute {
+    /// The reason as a short stable name, for a count per reason (`--stats`, the profile):
+    /// `naked`, `asm`, or the refusal's own name (`isel`'s `what`, e.g. `fcopysign`).
+    pub const fn reason(self) -> &'static str {
+        match self {
+            ReferenceRoute::Naked => "naked",
+            ReferenceRoute::Asm { .. } => "asm",
+            ReferenceRoute::NotCovered(not) => not.what,
+        }
+    }
+}
+
+/// Why neither SOTA selector covers a function: `isel`'s subset refusal (the wider subset), at
+/// instruction `inst` of the function checked (`op` there) when the refusal names one, and
+/// `misel`'s, which came first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotCovered {
+    pub inst: Option<u32>,
+    pub op: Option<Op>,
+    pub what: &'static str,
+    pub misel_refused: TierError,
+}
+
+/// The SOTA tier's coverage of one function: the one predicate the record path's tier choice
+/// asks before any selector runs ([`a64_covers`]). Total: every function gets one of the two.
+/// After `Yes`, the chosen selector's refusal is a bug of its subset check
+/// ([`EmitError::Selector`]), never a reason to try anything else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Covers {
+    /// This selector covers it, for the stated reason.
+    Yes(SelectorChoice),
+    /// Neither covers it, for this reason: the Reference record form makes it.
+    No(NotCovered),
+}
+
+/// Which tier made a function's AArch64 record, and the stated fact that chose it: what a build
+/// counts per function (`--stats`, the profile) from [`SotaRecordMade::tier`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordTier {
+    /// The SOTA pipeline, through this selector.
+    Sota(SelectorChoice),
+    /// The Reference record form, for this reason.
+    Reference(ReferenceRoute),
+}
+
+/// One function's AArch64 record from [`emit_sota_record_routed`]: the record, its instruction
+/// count, the soft-float routines it calls, its clobbers, and which tier made it and why.
+pub struct SotaRecordMade<'a> {
+    pub record: CodeRecord<'a>,
+    pub insts: u32,
+    pub called: Called,
+    pub clobbers: CallClobbers,
+    pub tier: RecordTier,
 }
 
 /// The route from the function as handed in, before the mid-end: `Some` for the Reference
@@ -1196,9 +1258,9 @@ pub fn choose_a64_route(view: View<'_>, must_use_misel: bool) -> Option<Referenc
 }
 
 /// Which SOTA selector makes a function's AArch64 code, and the stated fact that chose it:
-/// decided once, after the mid-end and before any selector runs, by [`choose_a64_selector`];
-/// never switched after (rule 78). The chosen selector's refusal is [`EmitError::Selector`]
-/// naming it: no second selector and no Reference tier runs.
+/// decided once, after the mid-end and before any selector runs, by [`a64_covers`]; never
+/// switched after (rule 78). The chosen selector's refusal is [`EmitError::Selector`] naming
+/// it: no second selector and no Reference tier runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SelectorChoice {
     /// `misel`'s subset check (`misel::check_misel_subset`, the check its entry runs first)
@@ -1219,21 +1281,26 @@ impl SelectorChoice {
     }
 }
 
-/// The selector for `view` (the function the mid-end made), chosen by the selectors' subset
-/// checks under the exact options each will run with: `misel` when its check
-/// (`misel::check_misel_subset`) covers the function, else `isel` when its check
-/// (`isel::check_subset`, on `opts.machine`'s features and system) does, except when
-/// `must_use_misel` (`InternalFast` is the function's ABI or a callee's), where `misel`'s refusal
-/// is the answer. A function neither selector covers fails here, before either runs, with
-/// `isel`'s refusal and the op it names (both checks index `view`).
-pub(crate) fn choose_a64_selector(
+/// The SOTA tier's coverage of `view` (the function the mid-end made, exactly what a selector
+/// would be given), from the selectors' subset checks under the exact options each will run
+/// with: `misel` when its check (`misel::check_misel_subset`) covers the function, else `isel`
+/// when its check (`isel::check_subset`, on `opts.machine`'s features and system) does, else
+/// [`Covers::No`] with `isel`'s refusal and the op it names (both checks index `view`). Asked
+/// once per function, before either selector runs; the record path hands a `No` to the
+/// Reference record form as a stated route ([`ReferenceRoute::NotCovered`]), never after a
+/// selector failed.
+///
+/// `Err`, not `No`, when no tier can make the function: `must_use_misel` (`InternalFast` is the
+/// function's ABI or a callee's; only `misel` speaks it) and `misel` refuses; a name the caller
+/// lacks; and an `isel` check failure other than a subset refusal.
+pub(crate) fn a64_covers(
     view: View<'_>,
     names: &dyn Names,
     opts: misel::MIseOpts<'_>,
     must_use_misel: bool,
-) -> Result<SelectorChoice, RecordEmitError> {
+) -> Result<Covers, RecordEmitError> {
     let misel_refused = match misel::check_misel_subset(&view, names, opts) {
-        Ok(()) => return Ok(SelectorChoice::Misel),
+        Ok(()) => return Ok(Covers::Yes(SelectorChoice::Misel)),
         // A name the caller lacks is the caller's, whichever selector would run.
         Err(TierError::NoName { of, .. }) => return Err(RecordEmitError::NoSymbol { of }),
         Err(refused) if must_use_misel => return Err(selector_refused(Selector::Misel, Some(view), refused)),
@@ -1247,8 +1314,12 @@ pub(crate) fn choose_a64_selector(
     let has_lse = machine.features & Machine::LSE != 0;
     let has_crc32 = machine.features & Machine::CRC32 != 0;
     match isel::check_subset(&view, has_lse, has_crc32, os) {
-        Ok(()) => Ok(SelectorChoice::Isel { misel_refused }),
-        Err(isel_refused) => Err(selector_refused(Selector::Isel, Some(view), isel_refused)),
+        Ok(()) => Ok(Covers::Yes(SelectorChoice::Isel { misel_refused })),
+        Err(TierError::Refused { inst, what, .. }) => {
+            let op = inst.and_then(|inst| usize::try_from(inst).ok().filter(|&i| i < view.len()).map(|i| view.op(i)));
+            Ok(Covers::No(NotCovered { inst, op, what, misel_refused }))
+        }
+        Err(isel_failed) => Err(selector_refused(Selector::Isel, Some(view), isel_failed)),
     }
 }
 
@@ -1318,9 +1389,17 @@ fn needs_pre_sota_legalize(view: &blaze_lir::View<'_>) -> bool {
         || view.sig_params.iter().any(|p| is_non_native(p.ty))
 }
 
-/// Runs the AArch64 SOTA mid-end + the one selector [`choose_a64_selector`] picks over `func`,
-/// returning `(record, insts, clobbers)`. A pass's failure, an output that does not verify and
-/// the chosen selector's refusal are each the error, naming the pass or the selector.
+/// What [`try_emit_sota_a64_core`] made: the record by the selector [`a64_covers`] chose, or,
+/// when neither selector covers the function, that answer (no selector ran).
+enum CoreOut<'a> {
+    Made { record: CodeRecord<'a>, insts: u32, clobbers: CallClobbers, choice: SelectorChoice },
+    NotCovered(NotCovered),
+}
+
+/// Runs the AArch64 SOTA mid-end, asks [`a64_covers`] once, and runs the one selector it picks
+/// over `func`. A pass's failure, an output that does not verify and the chosen selector's
+/// refusal are each the error, naming the pass or the selector; a function neither covers is
+/// [`CoreOut::NotCovered`], decided before either selector runs.
 fn try_emit_sota_a64_core<'a>(
     func: Verified<'_>,
     names: &dyn Names,
@@ -1328,7 +1407,7 @@ fn try_emit_sota_a64_core<'a>(
     traps: &[TrapSource],
     plant: Plant,
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, CallClobbers), RecordEmitError> {
+) -> Result<CoreOut<'a>, RecordEmitError> {
     let machine = opts.machine;
 
     // Mega-function mid-end bound (rule 18, matching `value_info::MAX_BLOCKS` and
@@ -1396,8 +1475,12 @@ fn try_emit_sota_a64_core<'a>(
         internal_fast_calls: misel_fast_calls.as_slice(),
         fast_mode,
     };
-    // The one selector, chosen before any runs (rule 78).
-    let choice = choose_a64_selector(full_view, names, misel_opts, must_use_misel)?;
+    // The one selector, chosen before any runs (rule 78); none covering the function is the
+    // record path's stated route to the Reference record form, not a failure caught.
+    let choice = match a64_covers(full_view, names, misel_opts, must_use_misel)? {
+        Covers::Yes(choice) => choice,
+        Covers::No(not) => return Ok(CoreOut::NotCovered(not)),
+    };
     let selector = choice.selector();
     if plant == Plant::SelectorFails(selector) {
         return Err(selector_refused(selector, None, PLANTED_SELECTOR));
@@ -1406,7 +1489,7 @@ fn try_emit_sota_a64_core<'a>(
         SelectorChoice::Misel => misel::emit_mfunc_ssa_a64(emit_v, names, misel_opts, alloc)
             .map(|(emitted, clobbers, _stats)| (emitted, clobbers))
             .map_err(|error| selector_refused(Selector::Misel, Some(full_view), error))?,
-        // `isel`'s subset refusals were met by `choose_a64_selector`, op named. A refusal past
+        // `isel`'s subset refusals were met by `a64_covers`, op named. A refusal past
         // its subset check comes after it reorders blocks into RPO, so its instruction number
         // does not index `full_view`: no op is named for it.
         SelectorChoice::Isel { misel_refused: _ } => isel::emit_sota_a64_with_abi_profile(
@@ -1442,7 +1525,7 @@ fn try_emit_sota_a64_core<'a>(
             }
         }
     }
-    Ok((rec, insts, clobbers))
+    Ok(CoreOut::Made { record: rec, insts, clobbers, choice })
 }
 
 /// - Under [`EmitProfile::Sota`] (`opts.is_hot` below the mega-function bound): runs the full
@@ -1458,10 +1541,24 @@ pub fn emit_sota_record_for_machine_with_abi<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
+    let made = emit_sota_record_routed(func, names, routines, opts, traps, alloc)?;
+    Ok((made.record, made.insts, made.called, made.clobbers))
+}
+
+/// [`emit_sota_record_for_machine_with_abi`] with which tier made the record and why
+/// ([`SotaRecordMade::tier`]): the form a build that counts its tiers per reason calls.
+pub fn emit_sota_record_routed<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: SotaRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<SotaRecordMade<'a>, RecordEmitError> {
     emit_sota_record_planted(func, names, routines, opts, traps, Plant::None, alloc)
 }
 
-/// [`emit_sota_record_for_machine_with_abi`] with a test's `plant` ([`Plant`]).
+/// [`emit_sota_record_routed`] with a test's `plant` ([`Plant`]).
 pub(crate) fn emit_sota_record_planted<'a>(
     func: Verified<'_>,
     names: &dyn Names,
@@ -1470,7 +1567,7 @@ pub(crate) fn emit_sota_record_planted<'a>(
     traps: &[TrapSource],
     plant: Plant,
     alloc: Alloc<'a>,
-) -> Result<(CodeRecord<'a>, u32, Called, CallClobbers), RecordEmitError> {
+) -> Result<SotaRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
     let isa = Isa {
         lse: (machine.features & Machine::LSE) != 0,
@@ -1485,14 +1582,14 @@ pub(crate) fn emit_sota_record_planted<'a>(
     // 0. The route, from the function as handed in (rule 78): a `#[naked]` function, or one
     //    holding inline `asm` that need not speak `InternalFast`, is the Reference record
     //    form's from the start; everything else is the SOTA pipeline's, start to end.
+    // The Reference record form for `route`, from the function as handed in (it legalizes on its
+    // own copy: record.rs `emit_record_sourced`).
+    let reference = |route: ReferenceRoute| -> Result<SotaRecordMade<'a>, RecordEmitError> {
+        let (record, insts, called) = emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
+        Ok(SotaRecordMade { record, insts, called, clobbers: CallClobbers::C_ABI_ARM64, tier: RecordTier::Reference(route) })
+    };
     if let Some(route) = choose_a64_route(func.view(), has_fast_abi_req) {
-        match route {
-            ReferenceRoute::Naked | ReferenceRoute::Asm { inst: _ } => {
-                let (rec, insts, called) =
-                    emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)?;
-                return Ok((rec, insts, called, CallClobbers::C_ABI_ARM64));
-            }
-        }
+        return reference(route);
     }
 
     // 1. If `func` contains non-native vector widths (e.g. `<64 x i8>`, `<32 x i8>`, `<8 x i8>`
@@ -1524,8 +1621,15 @@ pub(crate) fn emit_sota_record_planted<'a>(
         None => None,
     };
     let work_v = legal.as_ref().map_or(pruned.verified(), VerifiedFunc::verified);
-    let (rec, insts, clobbers) = try_emit_sota_a64_core(work_v, names, opts, traps, plant, alloc)?;
-    Ok((rec, insts, called, clobbers))
+    match try_emit_sota_a64_core(work_v, names, opts, traps, plant, alloc)? {
+        CoreOut::Made { record, insts, clobbers, choice } => {
+            Ok(SotaRecordMade { record, insts, called, clobbers, tier: RecordTier::Sota(choice) })
+        }
+        // Neither selector covers it (`a64_covers`, asked once before either ran): the stated
+        // route. The legalized copy and its `called` are the SOTA pipeline's and are not used;
+        // the Reference record form reports its own.
+        CoreOut::NotCovered(not) => reference(ReferenceRoute::NotCovered(not)),
+    }
 }
 
 /// Explicit-`Machine` + explicit-[`EmitProfile`] AArch64 code record emitter.
@@ -1578,6 +1682,20 @@ pub fn emit_sota_record_measured<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(CodeRecord<'a>, u32, Called), RecordEmitError> {
+    let made = emit_sota_record_measured_routed(func, names, routines, isa, traps, alloc)?;
+    Ok((made.record, made.insts, made.called))
+}
+
+/// [`emit_sota_record_measured`] with which tier made the record and why
+/// ([`SotaRecordMade::tier`]): what `blaze run` / `build` / `test` count per reason.
+pub fn emit_sota_record_measured_routed<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    isa: Isa,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<SotaRecordMade<'a>, RecordEmitError> {
     let features = (if isa.lse { Machine::LSE } else { 0 })
         | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
     let os = match isa.os {
@@ -1585,5 +1703,5 @@ pub fn emit_sota_record_measured<'a>(
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
     let machine = Machine { arch: Arch::Arm64, os, features };
-    emit_sota_record_with_profile(func, names, routines, machine, EmitProfile::Fast, traps, alloc)
+    emit_sota_record_routed(func, names, routines, SotaRecordAbiOpts::for_machine_fast(machine), traps, alloc)
 }
