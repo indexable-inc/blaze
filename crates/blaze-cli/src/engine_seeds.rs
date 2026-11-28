@@ -1346,7 +1346,7 @@ enum Placed {
     Member { id: CellId, slot: Name },
     /// A member crate's head that no head task holds, and why (engine_heads.rs
     /// `HeadAt::Unlisted`): its reader is refused by these words.
-    Unlisted(&'static str),
+    Unlisted(crate::engine_heads::ListingError),
     /// A dependency's head (a crate with no head tasks), or one of no crate the names hold.
     Dependency,
     /// An item declared in a body: its body's own store makes its head (front2 tables/seeds.rs
