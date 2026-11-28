@@ -34,6 +34,31 @@ use crate::clean::{SweepPlant, remove_other};
 use crate::store::plain_place::{Facts, PlaceError, STORE_DIR, STORE_ROOT, StoreAlloc, forms};
 use crate::store::{Home, StoreFailure, TRUSTED_BUILDER, nonce};
 
+/// Why gc.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A background gc not started, warned on stderr; the command's own work goes on.
+    BackgroundGcWarned,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::BackgroundGcWarned => "background-gc-warned: the background gc is not started and that is warned on stderr with its cause; the command's own answer does not depend on it, and a refused warning line has nowhere else to go",
+        }
+    }
+}
+
+/// `error`, warned on stderr (`said`: that line's write), handed to [`bstd::error::ignored`]
+/// with the write's own refusal: the background gc is skipped, by name.
+#[track_caller]
+fn warned<E>(error: E, said: Result<(), bstd::out::OutError>) {
+    bstd::error::ignored(error, Ignore::BackgroundGcWarned);
+    if let Err(unsaid) = said {
+        bstd::error::ignored(unsaid, Ignore::BackgroundGcWarned);
+    }
+}
+
 /// Environment variable configuring the store byte budget directly in bytes (`0` = unlimited).
 pub(crate) const ENV_MAX_BYTES: &str = "BLAZE_STORE_MAX_BYTES";
 
@@ -243,7 +268,8 @@ impl BgGc {
                     Ok(true) => {}
                     Ok(false) => return false,
                     Err(error) => {
-                        let _ = err.line(cx, format_args!("blaze: warning: failed to probe background gc lock: {error}"));
+                        let said = err.line(cx, format_args!("blaze: warning: failed to probe background gc lock: {error}"));
+                        warned(error, said);
                         return false;
                     }
                 }
@@ -257,7 +283,8 @@ impl BgGc {
                 };
                 let spec = bstd::procs::DetachedSpec { program: exe.as_str(), args: &BG_GC_ARGS, env, dir: home.as_str() };
                 if let Err(error) = spawner.start_detached(cx, &spec) {
-                    let _ = err.line(cx, format_args!("blaze: warning: failed to start detached background gc: {error}"));
+                    let said = err.line(cx, format_args!("blaze: warning: failed to start detached background gc: {error}"));
+                    warned(error, said);
                     return false;
                 }
                 true

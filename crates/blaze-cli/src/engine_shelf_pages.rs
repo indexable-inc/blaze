@@ -27,6 +27,21 @@ use blaze_own::SharedAlloc;
 
 use crate::engine_answer::Stored;
 
+/// Why engine_shelf_pages.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A snapshot refusal made the request's named fault.
+    Faulted,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::Faulted => "faulted: the request fails after its drive by `StoredShelf::fault`, which names the record read that the snapshot refused; the crate gets no tables, never a guess",
+        }
+    }
+}
+
 /// What the first ask of a crate found. It holds the record's KEY, not its bytes: the shared
 /// map's values are `'static` (blaze-hash shared.rs), and the bytes borrow the snapshot; a later
 /// ask reads the same record in place again by this key ([`Stored::record_bytes`]: a lookup in
@@ -82,8 +97,9 @@ impl<'p, 'a: 'p> StoredShelf<'p, 'a> {
                 let _none = self.faulted("a crate's impl tables record the answer names is not in the store's snapshot (engine_shelf_pages.rs `StoredShelf::payload`)");
                 return None;
             }
-            Err(_) => {
+            Err(refused) => {
                 let _none = self.faulted("the store's snapshot could not read a crate's impl tables record (engine_shelf_pages.rs `StoredShelf::payload`)");
+                bstd::error::ignored(refused, Ignore::Faulted);
                 return None;
             }
         };

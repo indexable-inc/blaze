@@ -1408,7 +1408,10 @@ mod tests {
     }
 
     fn image(f: &Fixture, store: &mut Model, crates: &[CrateIn<'_>]) -> Image {
-        try_image(f, store, crates).unwrap_or_else(|e| panic!("the image: {e}"))
+        match try_image(f, store, crates) {
+            Ok(image) => image,
+            Err(e) => panic!("the image: {e}"),
+        }
     }
 
     fn contains(bytes: &[u8], needle: &[u8]) -> bool {
