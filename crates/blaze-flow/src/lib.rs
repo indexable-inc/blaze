@@ -21,6 +21,12 @@
 #[cfg(test)]
 extern crate std;
 
+/// The tests' allocator: the test heap's handle (`blaze_own::testing`), never `Global`.
+#[cfg(test)]
+pub(crate) fn test_alloc() -> blaze_own::Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
 pub mod bits;
 pub mod flow;
 pub mod loans;

@@ -1,5 +1,3 @@
-use std::alloc::Global;
-
 use blaze_own::Inline;
 
 use crate::flow::{BorrowKind, Bound, Flow, FlowBuilder, Loan, Local, Operand, Place, Point, Span, Stmt};
@@ -14,8 +12,8 @@ const BODY: &str = "generated::log_tempo_event";
 /// N locals (including the return place and the argument), N origins and N loans.
 /// Each expansion does `tmp = &arg; arg = value; log(tmp)`. The write conflicts
 /// with exactly the loan just issued. It also kills that loan on the outgoing edge.
-fn logging_body(n: u32) -> Flow<Global> {
-    let mut builder = FlowBuilder::new_in(n, 1, Global);
+fn logging_body(n: u32) -> Flow<blaze_own::Alloc<'static>> {
+    let mut builder = FlowBuilder::new_in(n, 1, crate::test_alloc());
     let block = builder.block();
     builder.start(block);
     for i in 0..n {
@@ -53,11 +51,11 @@ fn dense_steps(n: u32) -> u64 {
 fn generated_logging_bodies_stay_within_quadratic_steps() {
     for n in [16, 64, 256, 1024] {
         let flow = logging_body(n);
-        let facts = facts(&flow, Global).expect("liveness and activation converge");
-        assert_eq!(tier_one(&flow, &facts, Plant::None, Global), Ok(TierOne::Refused));
+        let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
+        assert_eq!(tier_one(&flow, &facts, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
         let bound = step_bound(n);
         let mut meter = Meter::new(bound.min(LIMIT));
-        let found = solve(BODY, &flow, &facts, Plant::None, Global, &mut meter)
+        let found = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter)
             .expect("short consecutive loans fit the quadratic work bound");
         assert_eq!(found.len(), usize::try_from(n).expect("u32 fits in usize"));
         for (i, item) in found.iter().enumerate() {
@@ -86,12 +84,12 @@ fn single_bit_control_exceeds_the_same_quadratic_bound() {
     // visits at this size, small enough to run even with debug assertions.
     let n = 16;
     let flow = logging_body(n);
-    let facts = facts(&flow, Global).expect("liveness and activation converge");
+    let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
     let mut cells = 0;
-    let dense = tier_two_oracle_counted(&flow, &facts, Plant::None, Global, &mut cells)
+    let dense = tier_two_oracle_counted(&flow, &facts, Plant::None, crate::test_alloc(), &mut cells)
         .expect("the dense oracle converges");
     let mut meter = Meter::new(step_bound(n));
-    let sparse = solve(BODY, &flow, &facts, Plant::None, Global, &mut meter)
+    let sparse = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter)
         .expect("the sparse solver meets the bound");
     assert_eq!(dense.as_slice(), sparse.as_slice());
     assert_eq!(cells, dense_steps(n));
@@ -101,19 +99,19 @@ fn single_bit_control_exceeds_the_same_quadratic_bound() {
 #[test]
 fn exhausted_budget_names_function_and_dimensions() {
     let flow = logging_body(16);
-    let facts = facts(&flow, Global).expect("liveness and activation converge");
+    let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
     let mut meter = Meter::new(step_bound(16));
-    let full = solve(BODY, &flow, &facts, Plant::None, Global, &mut meter)
+    let full = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter)
         .expect("the completed check supplies its exact work");
     let exact = meter.used();
-    let at_limit = solve(BODY, &flow, &facts, Plant::None, Global, &mut Meter::new(exact))
+    let at_limit = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(exact))
         .expect("the last allowed step succeeds");
     assert_eq!(at_limit.as_slice(), full.as_slice());
     let budget = exact.checked_sub(1).expect("the solver processed a loan");
-    let refusal = solve(BODY, &flow, &facts, Plant::None, Global, &mut Meter::new(budget))
+    let refusal = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(budget))
         .expect_err("one fewer step refuses the body");
     assert_eq!(refusal, Bound::TierTwo { function: BODY, points: 98, origins: 16, loans: 16, budget });
-    let anonymous = solve((), &flow, &facts, Plant::None, Global, &mut Meter::new(budget))
+    let anonymous = solve((), &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(budget))
         .expect_err("the driver's anonymous flow carries the same dimensions");
     assert_eq!(refusal, anonymous.in_function(BODY));
     assert_eq!(
@@ -128,7 +126,7 @@ fn subset_survives_a_dead_bridge_and_cycles_are_point_local() {
     // assignment has 'a <-> bridge -> local. Even though bridge is dead on
     // the next edge, the induced relation 'a -> local crosses with the two
     // live endpoints. The reverse 'b -> 'a only starts at the return.
-    let mut builder = FlowBuilder::new_in(2, 1, Global);
+    let mut builder = FlowBuilder::new_in(2, 1, crate::test_alloc());
     let a = builder.origin(true);
     let b = builder.origin(true);
     let bridge = builder.origin(false);
@@ -145,10 +143,10 @@ fn subset_survives_a_dead_bridge_and_cycles_are_point_local() {
     let reverse = builder.ret(SPAN);
     builder.subset(b, a);
     let flow = builder.finish().expect("one terminated block");
-    let facts = facts(&flow, Global).expect("liveness and activation converge");
-    let found = solve("outlives", &flow, &facts, Plant::None, Global, &mut Meter::new(u64::MAX))
+    let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
+    let found = solve("outlives", &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(u64::MAX))
         .expect("the two relations converge");
-    let oracle = tier_two_oracle(&flow, &facts, Plant::None, Global).expect("two placeholder relations");
+    let oracle = tier_two_oracle(&flow, &facts, Plant::None, crate::test_alloc()).expect("two placeholder relations");
     assert_eq!(found.as_slice(), oracle.as_slice());
     assert_eq!(found.as_slice(), &[
         BorrowFinding::UnprovenOutlives { at: Point::mid(forward), from: a, into: b, span: SPAN },
@@ -161,7 +159,7 @@ fn later_return_marks_invalidated_loans_on_both_sides_of_word_boundary() {
     // Each shared loan survives the exclusive borrow (an invalidation, not
     // an assignment to the referent). Its origin flows into the return
     // origin only afterwards. Every earlier finding must say "returned".
-    let mut builder = FlowBuilder::new_in(4, 1, Global);
+    let mut builder = FlowBuilder::new_in(4, 1, crate::test_alloc());
     let shared = builder.origin(true);
     let exclusive = builder.origin(false);
     let returned = builder.origin(false);
@@ -177,10 +175,10 @@ fn later_return_marks_invalidated_loans_on_both_sides_of_word_boundary() {
     builder.subset(shared, returned);
     builder.ret(SPAN);
     let flow = builder.finish().expect("one terminated block");
-    let facts = facts(&flow, Global).expect("liveness and activation converge");
-    let found = solve("returned", &flow, &facts, Plant::None, Global, &mut Meter::new(u64::MAX))
+    let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
+    let found = solve("returned", &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(u64::MAX))
         .expect("all loans reach the return origin");
-    let oracle = tier_two_oracle(&flow, &facts, Plant::None, Global).expect("65 loans reach the return origin");
+    let oracle = tier_two_oracle(&flow, &facts, Plant::None, crate::test_alloc()).expect("65 loans reach the return origin");
     assert_eq!(found.as_slice(), oracle.as_slice());
     assert_eq!(found.len(), 65);
     for (l, item) in found.iter().enumerate() {
@@ -242,7 +240,7 @@ fn huge_multi_placeholder_hot_local_body_stays_far_below_tier_two_budget() {
     const N_BORROWS: u32 = (N_BLOCKS * BORROWS_PER_BLOCK) as u32;
     const N_LOCALS: u32 = 4 + N_BORROWS + 28;
 
-    let mut b = FlowBuilder::new_in(N_LOCALS, 2, Global);
+    let mut b = FlowBuilder::new_in(N_LOCALS, 2, crate::test_alloc());
     let ph_a = b.origin(true);
     let ph_b = b.origin(true);
     b.known(ph_a, ph_b);
@@ -301,12 +299,12 @@ fn huge_multi_placeholder_hot_local_body_stays_far_below_tier_two_budget() {
     let flow = b.finish().expect("huge body builds");
     assert!(flow.stmts.len() >= 19_000);
     assert_eq!(flow.loans.len(), N_BLOCKS * BORROWS_PER_BLOCK + 1);
-    let f = facts(&flow, Global).expect("facts converge");
-    assert_eq!(tier_one(&flow, &f, Plant::None, Global), Ok(TierOne::Refused));
+    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
 
     // Must complete in well under 2,000,000 steps (< 6% of `LIMIT = 33,554,432`).
     let mut meter = Meter::new(2_000_000);
-    let found = solve("blaze::engine_bodies_sim", &flow, &f, Plant::None, Global, &mut meter)
+    let found = solve("blaze::engine_bodies_sim", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
         .expect("huge body stays far below Tier Two budget");
     assert_eq!(
         found.as_slice(),
