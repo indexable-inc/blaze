@@ -753,7 +753,7 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
     refuse: &mut dyn Refuse,
     cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
     entered_sink: &RefCell<AVec<'a, (SuiteId, crate::test_cache::EnteredFn<'a>)>>,
-    on_run: &mut dyn FnMut(u32, &mut crate::test_cache::TestCache<'a, 'm, D>),
+    on_run: &mut dyn FnMut(u32, &mut crate::test_cache::TestCache<'a, 'm, D>) -> Result<(), DriveError>,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
     alloc: Alloc<'a>,
 ) -> Result<Status, DriveError> {
@@ -786,7 +786,7 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
                             machine.step(Event::CannotRun { test: *test, why: CannotRun::EntryRefused }, runner.zygotes().now(), &mut out)?;
                         }
                         None => {
-                            on_run(*row, cache);
+                            on_run(*row, cache)?;
                             runner.effect(&effect)?;
                         }
                     }
@@ -5399,6 +5399,34 @@ fn pooled<'h>(
     Ok(status)
 }
 
+/// Before the first run of a suite's test (row `flat`), loads that suite's verified pairs into
+/// its suite cache, once per suite (`loaded`), on a host with a sandbox. A row or suite outside
+/// the selection and a refused or malformed verified record are returned, never read as nothing
+/// verified (rule 3); a suite with no suite cache (`None`: none was built for it) loads nothing.
+fn load_suite_verified_once<D: blaze_core::Driver>(
+    flat: u32,
+    active_cache: &mut crate::test_cache::TestCache<'_, '_, D>,
+    locations: &[Location],
+    loaded: &mut [bool],
+    suite_caches: &[Option<RefCell<suite_cache::SuiteCache<'_>>>],
+) -> Result<(), DriveError> {
+    if !TestHost::THIS.has_sandbox() {
+        return Ok(());
+    }
+    let loc = usize::try_from(flat).ok().and_then(|i| locations.get(i)).ok_or(DriveError::One(OneError::NoRow { row: flat }))?;
+    let suite_idx = usize::try_from(loc.suite.0).map_err(|_| DriveError::NoSuite { suite: loc.suite })?;
+    let done = loaded.get_mut(suite_idx).ok_or(DriveError::NoSuite { suite: loc.suite })?;
+    if *done {
+        return Ok(());
+    }
+    *done = true;
+    let Some(sc) = suite_caches.get(suite_idx).ok_or(DriveError::NoSuite { suite: loc.suite })? else { return Ok(()) };
+    let mut sc = sc.borrow_mut();
+    let (closed_set, ws_set) = sc.verified_sets_mut();
+    active_cache.load_verified(loc.suite, closed_set, ws_set)?;
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty test loop, records, and specific runtime capabilities")]
 fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     cx: &Cx,
@@ -5561,22 +5589,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     let mut verified_loaded: AVec<'_, bool> = Vec::with_capacity_in(suites.len(), alloc);
     verified_loaded.resize(suites.len(), false);
     let mut on_run = |flat: u32, active_cache: &mut crate::test_cache::TestCache<'a, 'm, D>| {
-        if !TestHost::THIS.has_sandbox() {
-            return;
-        }
-        if let Ok(flat_idx) = usize::try_from(flat)
-            && let Some(loc) = locations.get(flat_idx)
-            && let Ok(suite_idx) = usize::try_from(loc.suite.0)
-            && let Some(loaded) = verified_loaded.get_mut(suite_idx)
-            && !*loaded
-        {
-            *loaded = true;
-            if let Some(Some(sc)) = suite_caches.get(suite_idx) {
-                let mut sc = sc.borrow_mut();
-                let (closed_set, ws_set) = sc.verified_sets_mut();
-                let _ = active_cache.load_verified(loc.suite, closed_set, ws_set);
-            }
-        }
+        load_suite_verified_once(flat, active_cache, locations, verified_loaded.as_mut_slice(), suite_caches.as_slice())
     };
     let status = drive_pending(
         machine,
@@ -6149,7 +6162,7 @@ mod zero_spawn_tests {
         proofs: &'a StandingProofs,
         asked: &'a IdsAsked,
         bump: blaze_own::Bump<'a>,
-    ) -> Option<RunIds<'a>> {
+    ) -> RunIds<'a> {
         let file0 = Name::file(b"a/src/lib.rs");
         let file1 = Name::file(b"b/src/lib.rs");
         let bodies = [
@@ -6157,8 +6170,8 @@ mod zero_spawn_tests {
             WorkspaceBody { item: item_of(S1, 1), check: chk1, text: key1, file: file1 },
         ];
         let mut ans = CleanBody { chk0, key0, chk1, key1 };
-        let ids = RunIds::new(cx, ToolchainId(blaze_toolchain::PINNED.0), &TwoCrates, tools, &bodies, &[], &mut ans, None, Most::USUAL, bump).ok()?;
-        Some(bstd::test::expect_ok(ids.reading::<ByNeed>(ReadsFrom::new(proofs, asked, Most::USUAL))))
+        let ids = bstd::test::expect_ok(RunIds::new(cx, ToolchainId(blaze_toolchain::PINNED.0), &TwoCrates, tools, &bodies, &[], &mut ans, None, Most::USUAL, bump));
+        bstd::test::expect_ok(ids.reading::<ByNeed>(ReadsFrom::new(proofs, asked, Most::USUAL)))
     }
 
     struct NoRefusal;
@@ -6282,7 +6295,7 @@ mod zero_spawn_tests {
 
         let proofs = StandingProofs;
         let asked1 = IdsAsked::default();
-        let Some(ids1) = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked1, blaze_own::testing::bump()) else { panic!("ids1") };
+        let ids1 = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked1, blaze_own::testing::bump());
         let specs1 = make_specs(&ids1);
         let name0 = instance_name_bytes(item0);
         let name1 = instance_name_bytes(item1);
@@ -6327,7 +6340,7 @@ mod zero_spawn_tests {
                 let Ok(pool) = OneEach::new(&mock_runs, &signals, &clock, dirty1.alloc, heap) else { panic!("OneEach") };
                 let mut runner = Runner::new(pool, &cfg1.plan, TestHost::Macos, dirty1.alloc);
                 let mut refuse = NoRefusal;
-                let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| {};
+                let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
                 let cold_status = drive_pending(
                     &mut dirty1.machine,
                     dirty1.pending_runs,
@@ -6374,7 +6387,7 @@ mod zero_spawn_tests {
 
         // 3. Partial edit: only suite 0's body key moves (`0x11` -> `0x99`); suite 1 stays identical.
         let asked2 = IdsAsked::default();
-        let Some(ids2) = build_ids(&cx, &tools, chk0, ContentId([0x99; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked2, blaze_own::testing::bump()) else { panic!("ids2") };
+        let ids2 = build_ids(&cx, &tools, chk0, ContentId([0x99; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked2, blaze_own::testing::bump());
         let specs2 = make_specs(&ids2);
         let cert2 = crate::start_list::Certificate::for_tests([0xbb; 32]);
         let mut partial_out = String::new_in(heap);
@@ -6460,9 +6473,7 @@ mod zero_spawn_tests {
         let asked_ids = IdsAsked::default();
         let chk0 = Name::new(Kind::BodyCheck, ContentId([0x61; 32]));
         let chk1 = Name::new(Kind::BodyCheck, ContentId([0x62; 32]));
-        let Some(ids) = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked_ids, blaze_own::testing::bump()) else {
-            panic!("ids");
-        };
+        let ids = build_ids(&cx, &tools, chk0, ContentId([0x11; 32]), chk1, ContentId([0x22; 32]), &proofs, &asked_ids, blaze_own::testing::bump());
         let cert = crate::start_list::Certificate::for_tests([0xaa; 32]);
         let Some(lent) = open_sim_lent(Sim::new(77, Faults::default()), 1, heap) else { panic!("open sim lent") };
         let (mut cache, _, _, _) = crate::test_cache::TestCache::open(&lent, &[], &ids, &cert, [0; 32], heap).expect("an empty suite list opens over a fresh store");
@@ -6511,7 +6522,7 @@ mod zero_spawn_tests {
 
         let entered_sink: RefCell<AVec<'static, (SuiteId, crate::test_cache::EnteredFn<'static>)>> = RefCell::new(Vec::new_in(heap));
         let mut refuse = NoRefusal;
-        let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| {};
+        let mut on_run = |_row: u32, _cache: &mut crate::test_cache::TestCache<'_, '_, Sim>| Ok::<(), DriveError>(());
         let mut printed = String::new_in(heap);
         let mut print = |bytes: &[u8]| -> Result<(), DriveError> {
             if let Ok(s) = core::str::from_utf8(bytes) {

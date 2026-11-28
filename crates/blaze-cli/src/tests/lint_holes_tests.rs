@@ -352,7 +352,7 @@ fn lint_with(cx: &bstd::cx::Cx, text: &str, (items, units, whole): &(std::vec::V
     let mut counts = LintCounts::default();
     let made = bstd::test::expect_ok(crate::engine_lints::lint_text(cx, text, PATH, items, *whole, units, prior, &under, rules, &mut counts));
     let record = &made.record;
-    let payload = record.payload_bytes().ok().expect("a lint record's payload is its own").to_vec();
+    let payload = record.payload_bytes().expect("a lint record's payload is its own").to_vec();
     let bytes = (record.out, record.findings.iter().copied().collect(), record.messages.iter().copied().collect(), payload);
     let relinted = made.relinted.len();
     (bytes, relinted, counts, made)

@@ -358,10 +358,25 @@ impl Rig for FileRig {
         let FileRig { block, .. } = self;
         match block {
             Some(block) => {
-                // A failed close leaves only a scratch file; the run's verdict is the programme's.
-                let _closed = block.into_device().close(cx);
+                if let Err(why) = block.into_device().close(cx) {
+                    crate::error::ignored(why, RigIgnore::ScratchClose);
+                }
             }
             None => {}
+        }
+    }
+}
+
+/// The errors the rigs drop on purpose ([`crate::error::ignored`]).
+#[derive(Clone, Copy)]
+enum RigIgnore {
+    ScratchClose,
+}
+
+impl crate::error::Why for RigIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            RigIgnore::ScratchClose => "scratch-close: the rig's device is a scratch file closed after the run; a failed close loses nothing the oracle judged",
         }
     }
 }

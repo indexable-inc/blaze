@@ -643,21 +643,8 @@ impl VerifiedCache {
         cert: [u8; 32],
         closed_crates_digest: [u8; 32],
     ) -> Result<(usize, usize), CacheError> {
-        let ptr_key = verified_ptr_key(id);
-        let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(CacheError::Store)? else {
-            return Ok((0, 0));
-        };
-        let Some(lend) = lent.get(&state_key).map_err(CacheError::Store)? else {
-            return Err(CacheError::Corrupt("verified cache pointer names a missing record"));
-        };
-        if lend.tag != TestIndex::TAG {
-            return Err(CacheError::Corrupt("verified cache record has unexpected store tag"));
-        }
-        match decode_verified_status(lend.bytes, cert, closed_crates_digest, &mut self.closed, &mut self.workspace) {
-            VerifiedDecode::Loaded(closed, ws) => Ok((closed, ws)),
-            VerifiedDecode::StaleCertificate => Ok((0, 0)),
-            VerifiedDecode::Corrupt => Err(CacheError::Corrupt("malformed BZTV verified cache payload")),
-        }
+        let read = read_verified(lent, id, cert, closed_crates_digest, &mut self.closed, &mut self.workspace)?;
+        Ok(read.map_or((0, 0), |r| r.loaded))
     }
 
     /// Persists and pins `closed` + `workspace` under `(id, cert, closed_crates_digest)` when
@@ -796,23 +783,47 @@ pub(crate) fn load_verified_by_id<D: Driver>(
     into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
     into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
 ) -> Result<(usize, usize), DriveError> {
-    let store_err = |e: LentError| DriveError::CacheStore { what: "reading binary stub verified cache", why: CacheError::Store(e) };
-    let corrupt = |what: &'static str| DriveError::CacheStore { what: "reading binary stub verified cache", why: CacheError::Corrupt(what) };
+    let cert = *certificate.bytes();
+    let read = read_verified(lent, id, cert, cert, into_closed, into_workspace)
+        .map_err(|why| DriveError::CacheStore { what: "reading binary stub verified cache", why })?;
+    Ok(read.map_or((0, 0), |r| r.loaded))
+}
+
+/// One verified-pairs record read from the store ([`read_verified`]).
+struct VerifiedRead {
+    /// The pointer's key and the record's.
+    ptr_key: CasKey,
+    state_key: CasKey,
+    /// `(closed_loaded, workspace_loaded)`.
+    loaded: (usize, usize),
+}
+
+/// The one reader of a verified-pairs (`BZTV`) record for the identity `id`: `Ok(None)` for a
+/// genuine miss (no pointer, or the record was written under another `closed_crates_digest`);
+/// a store refusal, a pointer naming a missing record, a record of another tag and a payload
+/// that does not decode are typed errors (rule 3), never read as a miss.
+fn read_verified<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    id: ContentId,
+    cert: [u8; 32],
+    closed_crates_digest: [u8; 32],
+    into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
+    into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
+) -> Result<Option<VerifiedRead>, CacheError> {
     let ptr_key = verified_ptr_key(id);
-    let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(store_err)? else {
-        return Ok((0, 0));
+    let Some(state_key) = lent.pointed(TestIndex::TAG, &ptr_key).map_err(CacheError::Store)? else {
+        return Ok(None);
     };
-    let Some(lend) = lent.get(&state_key).map_err(store_err)? else {
-        return Err(corrupt("verified cache pointer names a missing record"));
+    let Some(lend) = lent.get(&state_key).map_err(CacheError::Store)? else {
+        return Err(CacheError::Corrupt("verified cache pointer names a missing record"));
     };
     if lend.tag != TestIndex::TAG {
-        return Err(corrupt("verified cache record has unexpected store tag"));
+        return Err(CacheError::Corrupt("verified cache record has unexpected store tag"));
     }
-    let cert = *certificate.bytes();
-    match decode_verified_status(lend.bytes, cert, cert, into_closed, into_workspace) {
-        VerifiedDecode::Loaded(closed, ws) => Ok((closed, ws)),
-        VerifiedDecode::StaleCertificate => Ok((0, 0)),
-        VerifiedDecode::Corrupt => Err(corrupt("malformed BZTV verified cache payload")),
+    match decode_verified_status(lend.bytes, cert, closed_crates_digest, into_closed, into_workspace) {
+        VerifiedDecode::Loaded(closed, ws) => Ok(Some(VerifiedRead { ptr_key, state_key, loaded: (closed, ws) })),
+        VerifiedDecode::StaleCertificate => Ok(None),
+        VerifiedDecode::Corrupt => Err(CacheError::Corrupt("malformed BZTV verified cache payload")),
     }
 }
 
@@ -1633,30 +1644,19 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     /// - Closed/toolchain entries load whenever `closed_crates_digest` stands (surviving workspace
     ///   edits so `std`/`core`/`alloc`/dep callees skip `verify_instance` in O(1)).
     /// - Workspace entries load only when the suite's full `suite_cert` also stands.
-    /// Returns `(closed_loaded, workspace_loaded)`.
+    /// Returns `(closed_loaded, workspace_loaded)`; `(0, 0)` only for a genuine miss
+    /// ([`read_verified`]). A suite outside the cache, a store refusal and a malformed record are
+    /// typed errors, never read as nothing verified.
     pub(crate) fn load_verified(
         &mut self,
         suite: SuiteId,
         into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
         into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-    ) -> (usize, usize) {
-        let Ok(idx) = usize::try_from(suite.0) else { return (0, 0) };
-        let Some(slot) = self.suites.get_mut(idx) else { return (0, 0) };
-        let ptr_key = verified_ptr_key(slot.id);
-        let Ok(Some(state_key)) = self.lent.pointed(TestIndex::TAG, &ptr_key) else { return (0, 0) };
-        let Ok(Some(lend)) = self.lent.get(&state_key) else { return (0, 0) };
-        if lend.tag != TestIndex::TAG {
-            return (0, 0);
-        }
-        let Some(loaded) = decode_verified(
-            lend.bytes,
-            slot.suite_cert,
-            slot.closed_crates_digest,
-            into_closed,
-            into_workspace,
-        ) else {
-            return (0, 0);
-        };
+    ) -> Result<(usize, usize), DriveError> {
+        let slot = usize::try_from(suite.0).ok().and_then(|idx| self.suites.get_mut(idx)).ok_or(DriveError::NoSuite { suite })?;
+        let read = read_verified(self.lent, slot.id, slot.suite_cert, slot.closed_crates_digest, into_closed, into_workspace)
+            .map_err(|why| DriveError::CacheStore { what: "reading a suite's verified cache", why })?;
+        let Some(VerifiedRead { ptr_key, state_key, loaded }) = read else { return Ok((0, 0)) };
         slot.loaded_verified_keys = Some((ptr_key, state_key));
         slot.loaded_verified_code_keys.clear();
         slot.loaded_verified_code_keys.reserve((into_closed.len() + into_workspace.len()) * 2);
@@ -1664,7 +1664,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             slot.loaded_verified_code_keys.push(CasKey(ContentId(ik)));
             slot.loaded_verified_code_keys.push(CasKey(ContentId(ck)));
         }
-        loaded
+        Ok(loaded)
     }
 
     /// Records CAS keys reached or written via `HomeCodeStore` for `suite` (program-class keys
@@ -2476,19 +2476,6 @@ pub(crate) fn decode_verified_status(
     VerifiedDecode::Loaded(loaded_closed, loaded_workspace)
 }
 
-fn decode_verified(
-    bytes: &[u8],
-    suite_cert: [u8; 32],
-    closed_crates_digest: [u8; 32],
-    into_closed: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-    into_workspace: &mut Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>>,
-) -> Option<(usize, usize)> {
-    match decode_verified_status(bytes, suite_cert, closed_crates_digest, into_closed, into_workspace) {
-        VerifiedDecode::Loaded(closed, ws) => Some((closed, ws)),
-        VerifiedDecode::StaleCertificate | VerifiedDecode::Corrupt => None,
-    }
-}
-
 /// The suite's persisted state, or `Ok(None)` for a miss: no pointer, a pointer whose target was
 /// let go (`LentError::TargetGone`, compaction over the cap), an absent record, a record of
 /// another tag, or a payload that does not decode. Any other refusal of the store is returned
@@ -2764,7 +2751,7 @@ mod tests {
         // 1. Exact match: both closed and workspace verified pairs load.
         let mut loaded_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut loaded_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
-        assert_eq!(decode_verified(bytes.as_slice(), suite_a, closed_a, &mut loaded_closed, &mut loaded_ws), Some((2, 1)));
+        assert_eq!(decode_verified_status(bytes.as_slice(), suite_a, closed_a, &mut loaded_closed, &mut loaded_ws), VerifiedDecode::Loaded(2, 1));
         assert!(loaded_closed.contains(&([1u8; 32], [2u8; 32])));
         assert!(loaded_closed.contains(&([3u8; 32], [4u8; 32])));
         assert!(loaded_ws.contains(&([5u8; 32], [6u8; 32])));
@@ -2774,8 +2761,8 @@ mod tests {
         let mut after_ws_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut after_ws_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         assert_eq!(
-            decode_verified(bytes.as_slice(), suite_edited, closed_a, &mut after_ws_closed, &mut after_ws_ws),
-            Some((2, 0)),
+            decode_verified_status(bytes.as_slice(), suite_edited, closed_a, &mut after_ws_closed, &mut after_ws_ws),
+            VerifiedDecode::Loaded(2, 0),
         );
         assert!(after_ws_closed.contains(&([1u8; 32], [2u8; 32])));
         assert!(after_ws_closed.contains(&([3u8; 32], [4u8; 32])));
@@ -2785,8 +2772,8 @@ mod tests {
         let mut stale_closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut stale_ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         assert_eq!(
-            decode_verified(bytes.as_slice(), suite_a, closed_moved, &mut stale_closed, &mut stale_ws),
-            None,
+            decode_verified_status(bytes.as_slice(), suite_a, closed_moved, &mut stale_closed, &mut stale_ws),
+            VerifiedDecode::StaleCertificate,
         );
         assert!(stale_closed.is_empty());
         assert!(stale_ws.is_empty());
@@ -2802,10 +2789,56 @@ mod tests {
         raw.extend_from_slice(&0u32.to_le_bytes());
         let mut closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
-        assert!(
-            decode_verified(raw.as_slice(), [0xaa; 32], [0xcc; 32], &mut closed, &mut ws).is_none(),
-            "v1 BZTV must be rejected so v2 rebuilds cleanly",
+        assert_eq!(
+            decode_verified_status(raw.as_slice(), [0xaa; 32], [0xcc; 32], &mut closed, &mut ws),
+            VerifiedDecode::Corrupt,
+            "v1 BZTV must be refused, never loaded as v2 pairs",
         );
+    }
+
+    /// RULE 3 at the one verified-pairs reader (`read_verified`, behind `TestCache::load_verified`,
+    /// `load_verified_by_id` and `VerifiedCache::load_split`): a pointer at a record that does
+    /// not decode is refused (`CacheError::Corrupt`), never read as nothing verified. CONTROLS:
+    /// no pointer is the one miss (`Ok(None)`), and the same pointer moved to a well-formed
+    /// record loads its pair. THE PLANT: the `VerifiedDecode::Corrupt` arm read as `Ok(None)`
+    /// (what `TestCache::load_verified` did before) fails the second assertion.
+    #[test]
+    fn a_verified_record_that_does_not_decode_is_refused_not_a_miss() {
+        use blaze_cas::plain::Settings as StoreSettings;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(FileName::new("store").expect("a store name"), &StoreSettings::default(), Facts { boot: Some(1), nonce: 1 }, alloc);
+        let lent = bstd::test::expect_ok(open(Sim::new(41, Faults::default()), cfg, alloc));
+        let id = ContentId([0x5a; 32]);
+        let cert = [0xa1; 32];
+        let mut closed = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
+        let mut ws = Set::new(blaze_hash::SetOpts { hasher: FixedState, alloc, capacity: None });
+
+        assert!(matches!(read_verified(&lent, id, cert, cert, &mut closed, &mut ws), Ok(None)), "no pointer is a miss");
+
+        let junk: &[u8] = b"not a BZTV record";
+        let junk_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, junk));
+        let _put = bstd::test::expect_ok(lent.put(&junk_key, Namespace::LOCAL, TestIndex::TAG, junk));
+        let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &junk_key));
+        assert!(
+            matches!(read_verified(&lent, id, cert, cert, &mut closed, &mut ws), Err(CacheError::Corrupt(_))),
+            "a record that does not decode must be refused, not read as nothing verified",
+        );
+
+        let mut good = Vec::new_in(alloc);
+        encode_verified(cert, cert, &[([1; 32], [2; 32])], &[], &mut good);
+        let good_key = CasKey(ContentId::of(VERIFIED_STATE_DOMAIN, good.as_slice()));
+        let _put = bstd::test::expect_ok(lent.put(&good_key, Namespace::LOCAL, TestIndex::TAG, good.as_slice()));
+        let _pointed = bstd::test::expect_ok(lent.point(TestIndex::TAG, &verified_ptr_key(id), &good_key));
+        match read_verified(&lent, id, cert, cert, &mut closed, &mut ws) {
+            Ok(Some(VerifiedRead { loaded: (1, 0), .. })) => {}
+            Ok(Some(VerifiedRead { loaded, .. })) => panic!("a well-formed record loaded {loaded:?}, not its one closed pair"),
+            Ok(None) => panic!("a well-formed record under today's certificate read as a miss"),
+            Err(why) => panic!("a well-formed record refused: {why}"),
+        }
     }
 
     #[test]
