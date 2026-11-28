@@ -28,7 +28,7 @@
 //! # Collections
 //!
 //! blaze-own's, every one made in the allocator the caller passed; `alloc` is not linked and
-//! `Global` is named only in the tests.
+//! no allocator is ambient, tests included (they take `blaze_own::testing::heap()`).
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes, variant_count)]
