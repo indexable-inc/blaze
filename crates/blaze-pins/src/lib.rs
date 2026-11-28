@@ -30,6 +30,9 @@
 //! written through [`put`], which cannot index out of range.
 
 #![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 /// `pins/toolchain`: the nightly's name and a line feed, what rustup and the shell read.
 pub const TOOLCHAIN_PATH: &str = "pins/toolchain";

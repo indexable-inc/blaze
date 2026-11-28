@@ -2,7 +2,7 @@
 name = "blaze-shell-config"
 description = "Pure no_std, zero-unsafe, sans-IO user configuration parser (~/.config/blaze-shell/config.toml) using blaze-own explicit allocators and blaze-toml"
 version = "0.0.0"
-edition = "2024"
+edition = "blaze-2026.11"
 publish = false
 license = "MIT OR Apache-2.0"
 authors = ["blaze contributors"]

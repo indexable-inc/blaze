@@ -118,11 +118,12 @@
 //! 113 methods of the four traits (39 + 10 + 10 + 54; several are one question at different
 //! arguments; 18 are no question: FrontEnd's 16 of the driver, `facts` and `planted`).
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
+#![deny(blaze::std_use)]
 
 mod answer;
 mod digest;
