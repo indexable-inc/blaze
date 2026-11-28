@@ -244,12 +244,18 @@ impl<'e> CTasks<'e> {
 enum Ignore {
     /// An error whose words the returned refusal holds.
     SaidInWords,
+    /// The store's error whose words the built record's refusal holds.
+    BuiltInWords,
+    /// A later store failure of one C run, met after the first was kept.
+    AfterFirstStore,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidInWords => "said-in-words: the C tasks' refusal (`CTaskWhy::Tasks`) is returned holding this error's words, and the store's failure with them when there was one: `TasksError` borrows the run's inputs, which end here, so words are the form that outlives it",
+            Ignore::BuiltInWords => "built-in-words: the built record's refusal (`CTaskWhy::Built`) is returned holding the store's error's words: every `CTaskWhy` is words by design, said by package as engine_native.rs `NativeError::CTasks`",
+            Ignore::AfterFirstStore => "after-first-store: the C run's first store failure is kept (`OnCStore::failed`) and returned with the run's refusal; a later one comes after the run already fails",
         }
     }
 }
@@ -313,7 +319,7 @@ impl CStore for OnCStore<'_, '_> {
             }
             Ok(None) => Ok(false),
             Err(error) => {
-                self.failed.get_or_insert(error);
+                self.keep_failed(error);
                 Err(StoreFailed)
             }
         }
@@ -321,9 +327,20 @@ impl CStore for OnCStore<'_, '_> {
 
     fn put(&mut self, key: ContentId, bytes: &[u8]) -> Result<(), StoreFailed> {
         self.store.put(self.cx, Key(key), bytes).map_err(|error| {
-            self.failed.get_or_insert(error);
+            self.keep_failed(error);
             StoreFailed
         })
+    }
+}
+
+impl OnCStore<'_, '_> {
+    /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
+    /// later one ignored by name ([`Ignore::AfterFirstStore`]), never written over the first.
+    fn keep_failed(&mut self, error: CliError) {
+        match self.failed {
+            None => self.failed = Some(error),
+            Some(_) => bstd::error::ignored(error, Ignore::AfterFirstStore),
+        }
     }
 }
 
@@ -432,7 +449,11 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let key = c_tasks_built::built_key(script.out, &toolchain, pinned, &demand_text, &dep_keys, tree_digest);
 
     // One get: the built record, read in place.
-    let held = store.get(&cx, Key(key)).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("the store: {e}")) })?;
+    let held = store.get(&cx, Key(key)).map_err(|e| {
+        let words = kept(scratch, format_args!("the store: {e}"));
+        bstd::error::ignored(e, Ignore::BuiltInWords);
+        CTaskWhy::Built { words }
+    })?;
     if let Some(held) = held {
         let Some(payload) = c_tasks_built::open_built(held.bytes) else {
             return Err(CTaskWhy::Built { words: kept(scratch, format_args!("the record at {key:?} is no built record (c_tasks_built.rs `BUILT_MAGIC`)")) });
@@ -518,7 +539,11 @@ pub(crate) fn built_for<'s, 'm: 's>(
     body.extend_from_slice(&encoded);
     let mut bytes = Vec::new_in(alloc);
     c_tasks_built::encode_built(&body, &mut bytes);
-    on.store.put(&cx, Key(key), &bytes).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("the store: {e}")) })?;
+    on.store.put(&cx, Key(key), &bytes).map_err(|e| {
+        let words = kept(scratch, format_args!("the store: {e}"));
+        bstd::error::ignored(e, Ignore::BuiltInWords);
+        CTaskWhy::Built { words }
+    })?;
     let payload: &'s [u8] = scratch.alloc_slice_copy(&body);
     Ok((ScriptIn { name: script.name, out: key, payload }, Some(run.report)))
 }
