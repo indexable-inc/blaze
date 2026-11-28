@@ -21,14 +21,15 @@ use crate::Intrinsic;
 /// The hash of `u8`, `u32` and `(u8, u32)` from a table of their own: the one function's value,
 /// independent of the table (and so of the world) the type is interned in.
 fn expected() -> [u128; 3] {
-    let mut t = PortableTys::new_in(Alloc::global());
+    let heap: Alloc<'static> = blaze_own::testing::heap().alloc();
+    let mut t = PortableTys::new_in(heap);
     let filler = t.intern(PNode::Bool).unwrap();
     let u32_ = t.intern(PNode::Uint(UintTy::U32)).unwrap();
     let u8_ = t.intern(PNode::Uint(UintTy::U8)).unwrap();
     let l = t.intern_list(&[u8_, u32_]).unwrap();
     let pair = t.intern(PNode::Tuple(l)).unwrap();
     assert_ne!(filler, u8_);
-    let h = |x| blaze_build::instance::type_id_hash(x, t.view(), Alloc::global()).unwrap();
+    let h = |x| blaze_build::instance::type_id_hash(x, t.view(), heap).unwrap();
     [h(u8_), h(u32_), h(pair)]
 }
 
