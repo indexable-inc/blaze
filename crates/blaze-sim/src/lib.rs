@@ -8,7 +8,8 @@
 //! - [`search`](mod@search): the sans-IO engine. It proposes the cases of a run (a given tape, a
 //!   given seed, or seeds `first..first + cases`), and on the first failure shrinks it and runs
 //!   the least tape once more, to a [`Verdict`]. [`Broke`] is what a case says broke it: an
-//!   oracle's finding or the harness's own fault.
+//!   oracle's finding or the harness's own fault, written from parts by [`broke!`] (no
+//!   `format!`: `broke!(oracle: "len ", a, " against ", b)`).
 //! - [`shrink`]: the shrinker's passes over a failing tape, and the order "simpler" means.
 //! - [`check`](mod@check): the driver, the one place that reads the environment, catches a panic and
 //!   prints; a test is `blaze_sim::check(Config::cases(200), |tape| ..)`.

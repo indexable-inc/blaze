@@ -24,6 +24,9 @@ edge-first = []
 blaze-own = { workspace = true, features = ["testing"] }
 # `SplitMix64`: a seeded tape is its stream.
 blaze-rng.workspace = true
+# `Put` and `Show`: `broke!`'s parts and `Broke`'s person's form, with no `core::fmt`. A cycle
+# only through blaze-text's dev-dependency on this crate, as blaze-own's is.
+blaze-text.workspace = true
 
 [lints]
 workspace = true

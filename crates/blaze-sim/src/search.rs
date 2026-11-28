@@ -273,13 +273,72 @@ pub enum Broke {
     Harness(String),
 }
 
+/// The person's form of a broken case: `the oracle: <why>` or `the harness: <why>`.
+impl blaze_text::Show for Broke {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        let (by, why) = match self {
+            Broke::Oracle(why) => ("the oracle: ", why),
+            Broke::Harness(why) => ("the harness: ", why),
+        };
+        out.put_str(by);
+        out.put_str(why);
+    }
+}
+
+/// The bridge for `{}` and `core::error::Error`: the text is [`blaze_text::Show`]'s.
 impl core::fmt::Display for Broke {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Broke::Oracle(why) => write!(f, "the oracle: {why}"),
-            Broke::Harness(why) => write!(f, "the harness: {why}"),
+        core::fmt::Display::fmt(&blaze_text::Shown(self), f)
+    }
+}
+
+/// One part of a [`broke!`](crate::broke) message, written on demand: the closure the macro
+/// builds over each argument.
+#[doc(hidden)]
+pub type SaidPart<'a> = &'a dyn Fn(&mut dyn blaze_text::Put);
+
+#[doc(hidden)]
+pub use blaze_text::{Put as __Put, Show as __Show};
+
+/// The text of a [`broke!`](crate::broke): every part in order, through blaze-text, into the
+/// failure's own `String` (the one copy the old `Broke::Oracle(format!(..))` made too, with no
+/// `core::fmt` in between).
+#[doc(hidden)]
+pub fn said(parts: &[SaidPart<'_>]) -> String {
+    /// The failure's `String` as a [`blaze_text::Put`] for the length of one message.
+    struct Into<'s>(&'s mut String);
+    impl blaze_text::Put for Into<'_> {
+        fn put_str(&mut self, text: &str) {
+            self.0.push_str(text);
         }
     }
+    let mut text = String::new();
+    let mut sink = Into(&mut text);
+    for part in parts {
+        part(&mut sink);
+    }
+    text
+}
+
+/// A [`Broke`] from parts, each a [`blaze_text::Show`], written one after another with no
+/// format string: `broke!(oracle: "len ", table.len(), " against ", model.len())` is
+/// `Broke::Oracle(format!("len {} against {}", table.len(), model.len()))`, and
+/// `broke!(harness: ..)` is `Broke::Harness(..)`. `{:?}` of a part is `blaze_text::Dbg(&x)`;
+/// a type with only `Display` is `blaze_text::Shown`'s other side, `bstd::test::Disp(&x)`.
+/// The parts are evaluated in order, once, when the macro runs (a `Broke` is built only on a
+/// failure, so this is the failure's cost alone).
+#[macro_export]
+macro_rules! broke {
+    (oracle: $($part:expr),+ $(,)?) => {
+        $crate::Broke::Oracle($crate::search::said(&[
+            $(&|o: &mut dyn $crate::search::__Put| $crate::search::__Show::show(&$part, o)),+
+        ]))
+    };
+    (harness: $($part:expr),+ $(,)?) => {
+        $crate::Broke::Harness($crate::search::said(&[
+            $(&|o: &mut dyn $crate::search::__Put| $crate::search::__Show::show(&$part, o)),+
+        ]))
+    };
 }
 
 impl Broke {
