@@ -171,15 +171,36 @@ pub(crate) fn surface_of<A: core::alloc::Allocator + Copy>(record: &Record<A>) -
 /// The raw-bytes digest of a Rust outline record (`FileItemsView::file`, equal to
 /// `data_include::data_out`), or `None` for a non-Rust record (such as a pure `DATA_FILE`, whose
 /// [`WHOLE`] cell already holds `data_out` or `absent_out`). A record whose payload was already
-/// released is the caller's error ([`work::PayloadReleased`], plain and `Send`, so a pool worker
-/// carries it to the command thread): read as `None`, its reader would key the wrong cell.
-pub(crate) fn data_digest_of<A: core::alloc::Allocator + Copy>(record: &Record<A>) -> Result<Option<ContentId>, work::PayloadReleased> {
+/// released, or a Rust outline whose payload is no `FileItems` outline, is the caller's error
+/// ([`DataDigestError`], plain and `Send`, so a pool worker carries it to the command thread):
+/// read as `None`, its reader would key the wrong cell.
+pub(crate) fn data_digest_of<A: core::alloc::Allocator + Copy>(record: &Record<A>) -> Result<Option<ContentId>, DataDigestError> {
     if surface_of(record).is_none() {
         return Ok(None);
     }
-    let payload = record.payload_bytes()?;
-    let Some(view) = blaze_surface::FileItemsView::read(payload).ok() else { return Ok(None) };
+    let payload = record.payload_bytes().map_err(DataDigestError::Released)?;
+    let view = blaze_surface::FileItemsView::read(payload).map_err(|why| DataDigestError::Outline { name: record.name, why })?;
     Ok(Some(view.file()))
+}
+
+/// Why [`data_digest_of`] could not read a Rust outline record's raw-bytes digest: plain data
+/// (a record's name, a length, a format error), so it is `Send`; it becomes [`crate::CliError`]
+/// where it is reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DataDigestError {
+    /// The record's payload was already released ([`work::Record::release_handed`]).
+    Released(work::PayloadReleased),
+    /// The record lists a surface but its payload is not a `FileItems` outline.
+    Outline { name: Name, why: bstd::record::FormatError },
+}
+
+impl From<DataDigestError> for crate::CliError {
+    fn from(error: DataDigestError) -> crate::CliError {
+        match error {
+            DataDigestError::Released(released) => released.into(),
+            DataDigestError::Outline { name, why } => crate::CliError::Input { name, why: work::InputWhy::Outline(why) },
+        }
+    }
 }
 
 const EDITION_DOMAIN: &str = "blaze-cli engine source with edition 1";

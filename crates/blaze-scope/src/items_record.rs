@@ -276,9 +276,45 @@ pub enum ItemsRecordError {
     /// read as one whose generics' lifetimes can be counted (D155): its row's count cannot be
     /// written, so the record is not written.
     Generics { item: ItemKey, why: blaze_file_items::GenericsError },
-    FileItemsUnavailable { file: u32, what: &'static str },
+    /// The loader could not serve file `file`'s `FileItems`: `what` says where, `why` what
+    /// refused it ([`OpenRefusal`]: the loader's own finding, or its store's read).
+    FileItemsUnavailable { file: u32, what: &'static str, why: OpenRefusal },
     FileItemsBuild { file: u32, why: blaze_surface::BuildError },
     FileItemsRead { file: u32, why: blaze_format::FormatError },
+}
+
+/// Why a loader ([`LoadItems::file_items`]) could not serve a file's `FileItems`, as plain
+/// data: blaze-scope names no store, so the loader converts its store's refusal into
+/// [`StoreRefusal`] by naming each of its variants, and the reason reaches the message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenRefusal {
+    /// The loader's own finding, said by the error's `what` (no planned outline, another
+    /// edition, a record with no surface, a shape where a record was asked, bounds that do not
+    /// hold): nothing more to carry.
+    Found,
+    /// The record's payload was freed once it was put (`bytes` long): read it from the store.
+    Released { bytes: usize },
+    /// The store's committed snapshot refused the read at `key`.
+    StoreRead { key: ContentId, why: StoreRefusal },
+}
+
+/// A store snapshot's refusal of a read, mirrored variant for variant from the store's own
+/// error (blaze-cas `SnapshotError`) by the loader.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoreRefusal {
+    /// The store's owner refused while `doing`; `lent` names its refusal (blaze-cas
+    /// `LentError`'s variant).
+    Lent { doing: &'static str, lent: &'static str },
+    /// The store is not whole (a segment not mapped) at this generation.
+    NotWhole { generation: u64 },
+    /// The generation names more mapped segments than a snapshot holds.
+    TooManySegments { generation: u64, segments: usize, most: usize },
+    /// The allocator refused the list of this many segments.
+    Alloc { segments: usize },
+    /// A pointer met where a record was asked.
+    PointerTag,
+    /// A record whose index was published before its bytes (never, by construction).
+    Unpublished,
 }
 
 /// Header field [`F_STD`]: 0 for Rust's `std`, 1 + the edition's discriminant for bstd under a

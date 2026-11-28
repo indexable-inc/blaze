@@ -3125,10 +3125,12 @@ impl CachedDepFile {
                 Ok(None) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                     file: index,
                     what: "cached dependency FileItems record disappeared from committed snapshot (engine_bodies.rs)",
+                    why: blaze_scope::items_record::OpenRefusal::Found,
                 }),
-                Err(_) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
+                Err(error) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                     file: index,
                     what: "reading cached dependency FileItems record from committed snapshot failed (engine_bodies.rs)",
+                    why: crate::front_load::store_refusal(self.key, error),
                 }),
             },
             CachedDepData::Owned { .. } => {
@@ -3136,6 +3138,7 @@ impl CachedDepFile {
                     return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                         file: index,
                         what: "cached dependency FileItems slice bounds invalid (engine_bodies.rs)",
+                        why: blaze_scope::items_record::OpenRefusal::Found,
                     });
                 };
                 let view = blaze_surface::FileItemsView::read(bytes)
@@ -3323,10 +3326,11 @@ impl DependencyFiles {
                 return Ok(blaze_scope::items_record::CurrentFile { view, text, surface });
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(error) => {
                 return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                     file: index,
                     what: "reading cached dependency FileItems record from committed snapshot failed (engine_bodies.rs)",
+                    why: crate::front_load::store_refusal(cas_key, error),
                 });
             }
         }
@@ -3360,12 +3364,14 @@ impl DependencyFiles {
             return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                 file: index,
                 what: "cached dependency FileItems entry was unavailable after insert (engine_bodies.rs)",
+                why: blaze_scope::items_record::OpenRefusal::Found,
             });
         };
         let Some(raw) = entry.file_items_bytes() else {
             return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
                 file: index,
                 what: "cached dependency FileItems bytes missing after build (engine_bodies.rs)",
+                why: blaze_scope::items_record::OpenRefusal::Found,
             });
         };
         let view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(raw, bump))

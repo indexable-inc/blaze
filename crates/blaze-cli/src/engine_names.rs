@@ -2128,10 +2128,11 @@ enum WorkerError {
     /// request stops on it, as the walk's plan does on a file it reaches (engine_check.rs `plan`).
     Unread(crate::work::Unread),
     /// An outlined record's payload could not be read where a data-include reader's cell is
-    /// chosen (engine_tasks.rs `data_digest_of`: it was already released). The plain error, not
-    /// a `CliError` (which holds frame-allocated parts and is not `Send`): it crosses from the
-    /// worker and becomes a `CliError` on the command thread (`From<WorkerError> for CliError`).
-    Payload(crate::work::PayloadReleased),
+    /// chosen (engine_tasks.rs `data_digest_of`: it was already released, or is no outline).
+    /// The plain error, not a `CliError` (which holds frame-allocated parts and is not `Send`):
+    /// it crosses from the worker and becomes a `CliError` on the command thread
+    /// (`From<WorkerError> for CliError`).
+    Payload(crate::engine_tasks::DataDigestError),
 }
 
 impl From<EngineCheckError> for WorkerError {

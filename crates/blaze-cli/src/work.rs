@@ -501,6 +501,9 @@ pub enum InputWhy {
     /// Its record's payload was freed once it was put ([`Record::release_handed`]): it is read
     /// from the store now, never from the record (rule 51).
     Released { bytes: usize },
+    /// A Rust outline record's payload is not a `FileItems` outline
+    /// (engine_tasks.rs `data_digest_of`).
+    Outline(bstd::record::FormatError),
 }
 
 impl core::fmt::Display for InputWhy {
@@ -512,6 +515,7 @@ impl core::fmt::Display for InputWhy {
             InputWhy::Graph(error) => write!(f, "{error}"),
             InputWhy::Store(failure) => write!(f, "{failure}"),
             InputWhy::Released { bytes } => write!(f, "its record's payload ({bytes} bytes) was freed once put; read it from the store (work.rs `Record::release_handed`)"),
+            InputWhy::Outline(error) => write!(f, "its Rust outline payload is not a FileItems outline: {error} (engine_tasks.rs `data_digest_of`)"),
         }
     }
 }
