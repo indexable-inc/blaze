@@ -31,7 +31,12 @@ use blaze_check::{hint, thread};
 #[cfg(not(blaze_check))]
 use core::hint;
 
-#[cfg(all(not(blaze_check), not(unix)))]
+/// WebAssembly without threads (`wasm32-unknown-unknown`): one thread, nothing to give the CPU
+/// to, so a yield is nothing (std's `yield_now` there is the same no-op).
+#[cfg(all(not(blaze_check), target_family = "wasm"))]
+fn yield_thread() {}
+
+#[cfg(all(not(blaze_check), not(unix), not(target_family = "wasm")))]
 compile_error!(
     "blaze-spin: no thread yield on this target: blaze-sys has `sched_yield` for unix only (a Windows `SwitchToThread` is not built)"
 );
