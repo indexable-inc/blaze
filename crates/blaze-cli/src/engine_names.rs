@@ -2504,7 +2504,7 @@ impl Job<'_, '_> {
             // allocator refused (names/scope.rs `resolve_metered`).
             Resolution::Panicked { used, words } => {
                 return Ok(WorkerAnswer {
-                    done: crate::engine_tasks::failed_with(task, failure_reads(self.deps, snap_ref, script_input.map(|s| (s, false)), alloc), alloc),
+                    done: crate::engine_tasks::failed_with(task, failure_reads(self.deps, snap_ref, script_input.map(|s| (s, false)), self.macro_module, alloc), alloc),
                     result: Err((TaskFailure { name, why: Why::Panicked { used, limit: crate::names::SCOPE_FRAME as u64 } }, Some(blaze_own::String::from_str_in(&words, alloc)))),
                     scope_bytes,
                 });

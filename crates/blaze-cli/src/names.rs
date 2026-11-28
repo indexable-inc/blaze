@@ -2059,7 +2059,7 @@ fn make_world<'f>(
         script_units(world.crates.iter().map(|krate| krate.origin), |unit| graph.units[unit.index()].build_script),
         graph.units.len(),
         &script_scratch,
-        |script_id| {
+        |script_id| -> Result<ComputedScript, NamesError> {
             let ran_as = crate::scripts::placement(Some(home), graph, script_id, heap);
             let script = &graph.units[script_id.index()];
             let features: &'static [&'static str] = {
