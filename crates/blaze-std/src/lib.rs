@@ -622,6 +622,31 @@ pub mod set {
     pub use blaze_hash::FrameSet;
 }
 
+/// The arena collections under one path: data that lives in an arena borrow and holds no
+/// allocator (blaze-own's `UNMANAGED-RULES`). A method that may grow takes the arena first
+/// (`v.push(&arena, x)`, `m.insert(&arena, k, v)`); nothing frees, grows or shrinks a block
+/// through the arena, and a container grown alone at the arena's newest block grows in place.
+/// `Arena` here is blaze-own's one-word handle; [`crate::mem::Arena`] is a named arena with a
+/// limit whose handle it is (`as_arena`), re-exported there as `FrameArena`.
+///
+/// | form | in place of | size |
+/// |---|---|---|
+/// | [`arena::FrameVec`] | `Vec<T>` being built | 16 B |
+/// | [`arena::FrameString`], [`arena::text_in_arena`] | `String` being built, `format!` | 16 B, a `&'a str` |
+/// | [`arena::FrameDeque`] | `VecDeque<T>` | 24 B |
+/// | [`arena::FrameBox`] | `Box<T>`, `Box<[T]>`, `Box<dyn Trait>` of a `T` that needs drop (`Arena::put` for one that does not) | 8 B, 16 B |
+/// | [`arena::FrameMap`], [`arena::FrameSet`] | `HashMap`, `HashSet` | 24 B |
+/// | [`arena::FrameSortedMap`], [`arena::FrameSortedSet`] | a small or read-mostly `BTreeMap`, `BTreeSet`, `SortedMap` | 16 B |
+pub mod arena {
+    pub use blaze_hash::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};
+    pub use blaze_own::{
+        Arena, FrameBox, FrameDeque, FrameDrain, FrameIntoIter, FrameSink, FrameSortedEntry, FrameSortedMap, FrameSortedSet,
+        FrameString, FrameVec, OccupiedFrameSortedEntry, VacantFrameSortedEntry,
+    };
+    /// One chain of writers to arena text (blaze-text put.rs).
+    pub use blaze_text::{frame_text_in, text_exact_in_arena, text_in_arena};
+}
+
 /// The hashers behind [`map`] and [`set`]: the fixed seed, the identity hasher for keys that are
 /// hashes already, SipHash under a key for keys an attacker picks, and a value's `Hash` fed to
 /// BLAKE3 for what is persisted (blaze-hash). A `SipKey` comes from [`crate::io::Io::sip_key`].
@@ -922,6 +947,11 @@ pub mod test {
     /// The test arena the containers live in: never freed, the test process's (test_kit.rs).
     #[cfg(any(test, feature = "testing"))]
     pub use blaze_own::testing::arena;
+    /// A test's own arena, reset between cases and freed when it ends: `with_arena(|arena| ..)`
+    /// for one body, `TestArena::new(TestArenaOpts { .. })` with `reset` for a loop of cases
+    /// (blaze-own testing.rs). For code under test that takes an `Arena<'a>`.
+    #[cfg(any(test, feature = "testing"))]
+    pub use blaze_own::testing::{TestArena, TestArenaOpts, with_arena};
     /// The parts a `say!`/`text!` takes beyond plain values.
     #[cfg(any(test, feature = "testing"))]
     pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};

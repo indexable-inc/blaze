@@ -10,6 +10,7 @@
 //! | [`text!`](crate::test::text), [`Text`], [`owned`] | text in the test arena: derefs to `str`, compares with `str` both ways |
 //! | [`List`], [`list!`](crate::test::list), [`collect`] | a vector in the test arena: `Vec`'s surface, no allocator at a call |
 //! | [`Map`], [`map!`](crate::test::map), [`Set`], [`set!`](crate::test::set) | a map and a set in the test arena, kept in key order (`K: Ord`) |
+//! | `with_arena`, `TestArena`, `TestArenaOpts` | an arena of the test's own for code that takes an `Arena<'a>`: one body (`with_arena(\|arena\| ..)`) or a loop of cases over one arena `reset` between them; freed when it ends (blaze-own testing.rs) |
 //! | [`Disp`] | a part that has only `Display` (an error not yet moved to `Show`), through `fmt`, named |
 //! | [`fixture!`](crate::test::fixture), [`fixture_bytes!`](crate::test::fixture_bytes) | a file under the crate's own directory, read as the crate compiles (no IO) |
 //! | `blaze_sim::broke!` | a property's failure from parts (blaze-sim) |

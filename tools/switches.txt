@@ -48,6 +48,7 @@ crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	type
 # crates/blaze-h1/src/out.rs: impl Out for alloc::vec::Vec<u8> -> impl Out for blaze_own::Vec<u8, B>
 # crates/blaze-ids/src/fuse.rs: Fuse8::of, decode, encode -> of_in, decode_in, encode_into
 # crates/blaze-launch/src/sink.rs: impls for alloc's Vec -> impls for blaze_own::Vec
+# crates/blaze-mem/src/frame.rs (and arena.rs's ArenaLocal): Frame::alloc_slice_copy -> frame.arena().put_slice; Frame::alloc_str -> put_str (a `&str`: 0 callers write through the `&mut str`, so no put_str_mut); alloc_slice_fill_with, alloc_slice_from_iter -> put_iter (no-drop) or FrameBox::from_iter_in (crates/blaze-own/src/brand.rs, frame_box.rs)
 # crates/blaze-own/src/alloc_ref.rs: Bump::alloc_val -> Arena::put; Bump::alloc_slice_copy -> Arena::put_slice; Bump::alloc_str -> Arena::put_str (a `&str`; a caller that writes through the `&mut str` takes put_slice of the bytes) (crates/blaze-own/src/brand.rs)
 # crates/blaze-sim/src/tape.rs: RecordIn::values_into -> values_in
 # crates/blaze-sim/src/text.rs: parse -> parse_in; print -> write_tape
