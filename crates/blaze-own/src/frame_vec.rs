@@ -1862,7 +1862,7 @@ mod tests {
     use crate::{
         BumpAlloc, Erased, Inline,
         brand::{Arena, BrandedAlloc, DropWith, with_brand},
-        testing::{Counting, CountingBump, TestHeap, every_failure},
+        testing::{Counting, TestHeap, every_failure},
     };
 
     /// Bump allocator wrapper that panics if `deallocate` is ever called.
