@@ -620,7 +620,7 @@ impl ByteMap {
 
 #[cfg(test)]
 mod tests {
-    use std::panic::Location;
+    use core::panic::Location;
 
     use super::Bytes;
     use crate::{

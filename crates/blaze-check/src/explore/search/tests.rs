@@ -3,7 +3,8 @@
 //! search (S6, test.md "End state: the search itself"). Each test's doc holds the lines it
 //! prints; counts marked "to verify" were reasoned, not run.
 
-use std::{cell::Cell as StdCell, rc::Rc as StdRc};
+use core::cell::Cell as StdCell;
+use std::rc::Rc as StdRc;
 
 use super::{Refused, Runs, Searched, Strategy, priority_runs};
 use crate::{
