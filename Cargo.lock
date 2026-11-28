@@ -1476,6 +1476,7 @@ dependencies = [
  "blaze-data",
  "blaze-own",
  "blaze-sim",
+ "blaze-text",
 ]
 
 [[package]]
