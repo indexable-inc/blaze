@@ -29,17 +29,34 @@
 //! dropped there) is followed holding nothing, as unwinding is not walked (rule 3; a must-handle
 //! error dropped by a cancellation is not the body's drop, errors-must-be-handled.md phase 2).
 //!
+//! **Closures** (linear.md rule 8). Each closure of the body that names a marked value (an
+//! expression or pattern of a holding type inside its range) is its own flow, as it is for the
+//! borrow check (closure.rs `lower_closure_linear`): its arguments (the captures the body owns,
+//! then its parameters) are live on entry and must be consumed on every exit, exactly as a fn's
+//! parameters are; its return place hands what it holds to the caller. In the owner, a closure
+//! type of this body holds what its by-value captures hold ([`Types::holds`]), so the closure
+//! value made at the expression (an aggregate of its captures) carries them: calling an `FnOnce`
+//! closure moves it (consumed), giving it to a call moves it (consumed, the rule 4 hole), and
+//! dropping it uncalled is the finding. A by-value capture of an `Fn`/`FnMut` closure is reached
+//! through `&self` in the body, so nothing can consume it: a finding at the closure,
+//! [`LinearKind::HeldByFnClosure`].
+//!
 //! **Not built** (each named in linear.md "Status"): generic admission (rule 4: a type
 //! parameter's `#[blaze::linear]` mark is not in the heads, so a parameter is linear nowhere
 //! and a move into any call consumes); the error-exit abandonment of rule 6 (the stricter
 //! reading: a `?` with a live linear value is a finding); `DropWith` elaboration (a finding
-//! like any other); closure bodies and async blocks nested in a body (a marked value in one is
-//! a finding, [`LinearKind::InClosure`], [`LinearKind::InAsyncBlock`]).
+//! like any other); async blocks nested in a body and `async` closures (a marked value named
+//! anywhere inside one is a finding, [`LinearKind::InAsyncBlock`]).
+//!
+//! **Rows shown.** With a `show` sink ([`check_linear`]), each flow checked writes its place
+//! rows (local, parent, projection, the bits its type gives) and, per statement of the last
+//! pass, the rows whose bits are set after it ([`Pass::show_rows`]): what the pass saw.
 
 use blaze_flow::{Block, Flow, Local, Operand, Place, Proj, Stmt, StmtKind, Value};
 use blaze_own::Vec;
-use blaze_typeck::{BodyView, Checked, Def, Expr, ExprId, ItemKey, PNode, PTy, PTys, Pat, PatId};
+use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Def, Expr, ExprId, ItemKey, PNode, PTy, PTys, Pat, PatId};
 use core::alloc::Allocator;
+use core::fmt::Write as _;
 
 use crate::{Facts, Form, Refusal};
 
@@ -116,6 +133,11 @@ pub enum Callee {
     /// A method of core's unmarked `Result` impls that drops the `Err` (`ok`, `unwrap_or`, ..;
     /// errors-must-be-handled.md phase 1's list).
     DiscardsError,
+    /// `Result::unwrap_or_else`, `Result::map_or_else`: the `Err` is handed to the callable in
+    /// argument 1 (after the receiver). A closure expression of this body there has its body
+    /// checked (the error is its parameter), so the call hands the error on; anything else there
+    /// (a path, a local) is taken as [`Callee::DiscardsError`].
+    ErrorToClosure,
 }
 
 /// The check's questions (front2 borrow_linear.rs answers them from the head records). `None`:
@@ -142,12 +164,14 @@ pub enum LinearKind {
     Forgotten,
     /// A must-handle error given to a `Result` method that drops it.
     Discarded,
-    /// Named in a closure body: closure bodies are not checked yet.
-    InClosure,
+    /// Captured by value into an `Fn` or `FnMut` closure (rule 8): its body reaches the value
+    /// through `&self` and cannot move it, so the closure value's drop is the only end it has.
+    HeldByFnClosure,
     /// A linear value live at a suspension of an `async` body (rule 5): the future may be
     /// dropped there, where no code of the body runs.
     InCoroutine,
-    /// Named in an async block nested in the body: those bodies are not checked yet.
+    /// Named inside an async block nested in the body or an `async` closure: those bodies are
+    /// not checked yet.
     InAsyncBlock,
     /// Read from a `const` or `static` (a copy of a marked value).
     FromConst,
@@ -270,6 +294,13 @@ struct Types<'t, 'l, A: Allocator + Copy> {
     /// Where the check is now (what an unread ADT is met at).
     here: MetAt,
     bound: bool,
+    /// The body's owner: a closure type of it (`PNode::Closure { owner, .. }`) holds what its
+    /// by-value captures hold.
+    owner: ItemKey,
+    /// Per closure of the body, by ordinal (`Checked::closures` row), each by-value capture's
+    /// type: `(ordinal, type)`, sorted. A closure of another item (reached through a call's
+    /// result) holds nothing here, as before (its captures are not this body's facts).
+    caps: Vec<(u32, PTy), A>,
 }
 
 impl<A: Allocator + Copy> Types<'_, '_, A> {
@@ -338,6 +369,21 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
                 b
             }
             Ok(PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _)) => self.holds_at(e, depth + 1),
+            // A closure of this body: what its by-value captures hold (rule 1, "captures of a
+            // closure"), must-handle errors included (a closure is not a struct the error is
+            // moved into: it hands the error to its body, which must handle it).
+            Ok(PNode::Closure { owner, ordinal, .. }) if owner == self.owner => {
+                let mut b = 0;
+                let mut i = self.caps.partition_point(|&(o, _)| o < ordinal);
+                while let Some(&(o, ct)) = self.caps.get(i) {
+                    if o != ordinal {
+                        break;
+                    }
+                    b |= self.holds_at(ct, depth + 1);
+                    i += 1;
+                }
+                b
+            }
             _ => 0,
         };
         self.memo.push((t, bits));
@@ -378,33 +424,63 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
     }
 }
 
-/// The check of one body (the owner's flow, or an `async fn`'s root block's; closures and
-/// nested async blocks are refused by kind).
+/// The check of one body: the owner's flow (or an `async fn`'s root block's), then the flow of
+/// each closure that names a marked value (rule 8, the module doc); a marked value named inside
+/// a nested async block or an `async` closure is refused by kind. `show`: each flow checked
+/// writes its rows there, and its bits after each statement ([`Pass::show_rows`]).
 pub fn check_linear<A: Allocator + Copy, F: Facts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     facts: &F,
     lin: &dyn LinearFacts,
+    mut show: Option<&mut dyn core::fmt::Write>,
     alloc: A,
 ) -> Result<LinearOutcome<A>, NotChecked> {
+    // Each closure's by-value captures, by ordinal: what its type holds in the owner.
+    let closures = ck.closures.column::<0>();
+    let mut caps: Vec<(u32, PTy), A> = Vec::new_in(alloc);
+    for (ordinal, &ce) in closures.iter().enumerate() {
+        for f in ck.env_fields_by::<blaze_typeck::Places>(ce) {
+            if f.how != CaptureKind::ByValue {
+                continue;
+            }
+            let Some(t) = f.place_ty(ck) else {
+                return Err(NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, ce) }));
+            };
+            caps.push((ordinal as u32, t));
+        }
+    }
     // The checked types' table, as the lowering reads it (`Lower::new`).
-    let mut types = Types { tys: ck.types.view(), lin, memo: Vec::new_in(alloc), unread: None, here: MetAt::Range { lo: 0, hi: 0 }, bound: false };
+    let mut types = Types {
+        tys: ck.types.view(),
+        lin,
+        memo: Vec::new_in(alloc),
+        unread: None,
+        here: MetAt::Range { lo: 0, hi: 0 },
+        bound: false,
+        owner: body.owner,
+        caps,
+    };
     // The gate, and the kinds the flow does not follow.
     let mut out: Vec<LinearFinding, A> = Vec::new_in(alloc);
     let mut any = false;
-    // The bodies no flow here walks: each closure's, and each async block's but an `async fn`'s
-    // root block (its flow is the one checked below).
-    let mut closures: Vec<(u32, u32, LinearKind), A> = Vec::new_in(alloc);
+    // The nested bodies, by their expression's range: each closure (`false`: its own flow,
+    // below; `true`: an `async` closure, refused by kind) and each async block but an `async
+    // fn`'s root block (its flow is the owner's, below; any other is refused by kind).
+    let mut nested: Vec<(u32, u32, ExprId, bool), A> = Vec::new_in(alloc);
     for (i, x) in body.exprs.iter().enumerate() {
-        let (cb, kind) = match *x {
-            Expr::Closure { body: cb, .. } => (cb, LinearKind::InClosure),
-            Expr::AsyncBlock { body: cb, .. } if !(body.coroutine.is_some() && ExprId(i as u32) == body.root) => (cb, LinearKind::InAsyncBlock),
+        let is_async = match *x {
+            Expr::Closure { is_async, .. } => is_async,
+            Expr::AsyncBlock { .. } if !(body.coroutine.is_some() && ExprId(i as u32) == body.root) => true,
             _ => continue,
         };
-        if let Some(r) = body.expr_ranges.get(cb.ix()) {
-            closures.push((r.start, r.end, kind));
+        if let Some(r) = body.expr_ranges.get(i) {
+            nested.push((r.start, r.end, ExprId(i as u32), is_async));
         }
     }
+    // Per nested body: a marked value is named inside it (a closure's flow is checked).
+    let mut wanted: Vec<bool, A> = Vec::new_in(alloc);
+    wanted.resize(nested.len(), false);
     for (i, &t) in ck.expr_ty.iter().enumerate() {
         if let Some(r) = body.expr_ranges.get(i) {
             types.here = MetAt::Range { lo: r.start, hi: r.end };
@@ -418,9 +494,17 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
         let Some(r) = body.expr_ranges.get(i) else { continue };
         let must_handle = bits & L == 0;
         let at = |kind| LinearFinding { lo: r.start, hi: r.end, kind, must_handle };
-        // The innermost such body names the kind.
-        if let Some(&(_, _, kind)) = closures.iter().filter(|&&(lo, hi, _)| lo <= r.start && r.end <= hi).min_by_key(|&&(lo, hi, _)| hi - lo) {
-            out.push(at(kind));
+        // Inside any async body (not only the innermost): a closure in an async block is checked
+        // as a flow, but the block that made its captures is not.
+        let mut in_async = false;
+        for (j, &(lo, hi, _, is_async)) in nested.iter().enumerate() {
+            if lo <= r.start && r.end <= hi {
+                in_async |= is_async;
+                wanted[j] = true;
+            }
+        }
+        if in_async {
+            out.push(at(LinearKind::InAsyncBlock));
         }
         if let Some(Expr::Path(..)) = body.exprs.get(i)
             && let Some(row) = crate::first_row(ck.expr_defs.column::<0>(), e)
@@ -430,10 +514,21 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
         }
     }
     for (i, &t) in ck.pat_ty.iter().enumerate() {
-        if let Some(r) = body.pat_ranges.get(i) {
-            types.here = MetAt::Range { lo: r.start, hi: r.end };
+        let Some(r) = body.pat_ranges.get(i) else {
+            any |= types.holds(t) != 0;
+            continue;
+        };
+        types.here = MetAt::Range { lo: r.start, hi: r.end };
+        if types.holds(t) == 0 {
+            continue;
         }
-        any |= types.holds(t) != 0;
+        any = true;
+        // A closure parameter of a marked type (`|e| ..`, `|_| ..`) names one in its closure.
+        for (j, &(lo, hi, _, _)) in nested.iter().enumerate() {
+            if lo <= r.start && r.end <= hi {
+                wanted[j] = true;
+            }
+        }
     }
     if let Some(why) = types.unread_refusal() {
         return Err(why);
@@ -462,9 +557,43 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
     let Some(hooks) = l.lin.take() else {
         return Err(NotChecked::Bound { what: "the lowering's linearity tables (not kept)", limit: 0 });
     };
-    {
-        let mut pass = Pass::new(&flow, &hooks, &*l, &mut types, alloc)?;
-        pass.run(&mut out)?;
+    // A `#[blaze::consumes]` owner's parameters are not linear in it.
+    let args_live = !lin.owner_consumes();
+    check_flow(&flow, &hooks, &*l, &mut types, args_live, &mut out, show.as_deref_mut(), None, alloc)?;
+    // Each closure that names a marked value, as its own flow (rule 8). Its arguments (the
+    // captures it owns, then its parameters) are live on entry, whatever the owner is.
+    for j in 0..nested.len() {
+        let (lo, hi, ce, is_async) = nested[j];
+        if is_async || !wanted[j] {
+            continue;
+        }
+        // Inside an async body: what it names there is that body's refusal by kind already.
+        if nested.iter().any(|&(a, b, _, asy)| asy && a <= lo && hi <= b) {
+            continue;
+        }
+        let malformed = NotChecked::Lowering(Refusal { form: Form::Malformed, range: crate::range_of(body, ce) });
+        let Some(row) = closures.iter().position(|&c| c == ce) else { return Err(malformed) };
+        let Some(&kind) = ck.closures.column::<1>().get(row) else { return Err(malformed) };
+        // An `Fn`/`FnMut` closure's by-value capture: its body reaches it through `&self` and
+        // cannot move it out (E0507), so only the closure value's drop ends it.
+        if kind != ClosureKind::FnOnce {
+            for f in ck.env_fields_by::<blaze_typeck::Places>(ce) {
+                if f.how != CaptureKind::ByValue {
+                    continue;
+                }
+                let Some(t) = f.place_ty(ck) else { return Err(malformed) };
+                types.here = MetAt::Range { lo, hi };
+                let bits = types.holds(t);
+                if bits != 0 {
+                    out.push(LinearFinding { lo, hi, kind: LinearKind::HeldByFnClosure, must_handle: bits & L == 0 });
+                }
+            }
+        }
+        let (mut cl, cflow) = crate::closure::lower_closure_linear(body, ck, ce, facts, alloc).map_err(NotChecked::Lowering)?;
+        let Some(ch) = cl.lin.take() else {
+            return Err(NotChecked::Bound { what: "the closure lowering's linearity tables (not kept)", limit: 0 });
+        };
+        check_flow(&cflow, &ch, &*cl, &mut types, true, &mut out, show.as_deref_mut(), Some(ce), alloc)?;
     }
     if let Some(why) = types.unread_refusal() {
         return Err(why);
@@ -475,6 +604,64 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
     out.sort_unstable();
     out.dedup();
     Ok(LinearOutcome::Checked(out))
+}
+
+/// One flow of the body checked to its end, its findings into `out`: `of` names it in `show`
+/// (`None`: the owner's; `Some(e)`: closure `e`'s); `args_live`: its arguments hold what their
+/// types hold on entry.
+#[expect(clippy::too_many_arguments, reason = "the flow, its lowering and tables, the types, the entry rule, the two outputs, the flow's name and the allocator")]
+fn check_flow<A: Allocator + Copy, F: Facts>(
+    flow: &Flow<A>,
+    hooks: &Hooks<A>,
+    lower: &crate::Lower<'_, '_, F, A, crate::one_call::Production>,
+    types: &mut Types<'_, '_, A>,
+    args_live: bool,
+    out: &mut Vec<LinearFinding, A>,
+    show: Option<&mut dyn core::fmt::Write>,
+    of: Option<ExprId>,
+    alloc: A,
+) -> Result<(), NotChecked> {
+    let mut pass = Pass::new(flow, hooks, lower, types, alloc)?;
+    pass.run(args_live, out, show, of)
+}
+
+/// The kinds `b` (two bits, `L` and `M`) as the rows dump writes them.
+fn kinds(b: u8) -> &'static str {
+    match b & OWN {
+        0 => "-",
+        L => "L",
+        M => "M",
+        _ => "LM",
+    }
+}
+
+/// A statement's kind, one word, for the rows dump.
+fn stmt_word(k: &StmtKind) -> &'static str {
+    match k {
+        StmtKind::Assign { .. } => "assign",
+        StmtKind::Call { .. } => "call",
+        StmtKind::StorageLive(_) => "live",
+        StmtKind::StorageDead(_) => "dead",
+        StmtKind::Drop(_) => "drop",
+        StmtKind::Suspend { .. } => "suspend",
+        StmtKind::Return => "return",
+        StmtKind::Switch { .. } => "switch",
+        StmtKind::Goto(_) => "goto",
+        StmtKind::Activate(_) => "activate",
+        StmtKind::Mention(_) => "mention",
+        StmtKind::Unreachable => "unreachable",
+    }
+}
+
+/// Whether argument `n` (the receiver is 0) of call `x` is a closure expression of the body (not
+/// `async`): its body is checked as a flow ([`check_linear`]).
+fn closure_arg(body: &BodyView<'_>, x: &Expr, n: usize) -> bool {
+    let arg = match *x {
+        Expr::MethodCall { args, .. } => n.checked_sub(1).and_then(|j| body.expr_lists.get(args.range())?.get(j).copied()),
+        Expr::Call { args, .. } => body.expr_lists.get(args.range()).and_then(|l| l.get(n).copied()),
+        _ => None,
+    };
+    arg.is_some_and(|a| matches!(body.exprs.get(a.ix()), Some(Expr::Closure { is_async: false, .. })))
 }
 
 /// What one switch edge proves of its scrutinee row.
@@ -610,7 +797,12 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 continue;
             }
             let Some((k, _)) = lower.callee_of(ExprId(i as u32)) else { continue };
-            let c = p.types.lin.callee(k);
+            let c = match p.types.lin.callee(k) {
+                // The error goes to a closure whose body is checked: handed on, not dropped.
+                Callee::ErrorToClosure if closure_arg(body, x, 1) => Callee::Plain,
+                Callee::ErrorToClosure => Callee::DiscardsError,
+                c => c,
+            };
             if c != Callee::Plain
                 && let Some(r) = body.expr_ranges.get(i)
             {
@@ -725,6 +917,8 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 (0, rest)
             }
             Ok(PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _)) => (0, self.types.holds(e)),
+            // A closure value: its captures are parts no row covers (`Types::holds`).
+            Ok(PNode::Closure { .. }) => (0, self.types.holds(t)),
             _ => (0, 0),
         }
     }
@@ -1509,8 +1703,47 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    fn run(&mut self, out: &mut Vec<LinearFinding, A>) -> Result<(), NotChecked> {
+    /// The rows of the flow named `of` (`None`: the owner's, `Some(e)`: closure `e`'s): each
+    /// row's local, parent and projection, and the bits its type gives it (own / rest).
+    fn show_layout(&self, w: &mut dyn core::fmt::Write, of: Option<ExprId>) -> core::fmt::Result {
+        let (locals, args, rows) = (self.flow.locals, self.flow.args, self.flow.places.len());
+        match of {
+            None => writeln!(w, "linear flow of the owner: {locals} locals, {args} args, {rows} rows")?,
+            Some(e) => writeln!(w, "linear flow of closure e{}: {locals} locals, {args} args, {rows} rows", e.ix())?,
+        }
+        for q in 0..rows {
+            let row = self.flow.places[q];
+            write!(w, "  p{q}: l{}", row.local.index())?;
+            if let (Some(up), Some(proj)) = (row.parent, row.proj) {
+                write!(w, " = p{}.{proj:?}", up.index())?;
+            }
+            let behind = if self.deref[q] { " (behind a reference: untracked)" } else { "" };
+            let mask = self.mmask[q];
+            writeln!(w, " type own {} rest {} may {}/{}{behind}", kinds(self.own[q]), kinds(self.rest[q]), kinds(mask), kinds(mask >> REST_SHIFT))?;
+        }
+        Ok(())
+    }
+
+    /// After statement `s` of the last pass: each row with a bit set in `st`, as
+    /// `p<row>=<own>/<rest>` (`L` linear, `M` must-handle, `-` none).
+    fn show_rows(&self, w: &mut dyn core::fmt::Write, s: u32, st: &[u8]) -> core::fmt::Result {
+        let row = self.flow.stmt(Stmt(s));
+        write!(w, "  s{s} {} {}..{}:", stmt_word(&row.kind), row.span.lo, row.span.hi)?;
+        for (q, &b) in st.iter().enumerate() {
+            if b != 0 {
+                write!(w, " p{q}={}/{}", kinds(b), kinds(b >> REST_SHIFT))?;
+            }
+        }
+        writeln!(w)
+    }
+
+    fn run(&mut self, args_live: bool, out: &mut Vec<LinearFinding, A>, mut show: Option<&mut dyn core::fmt::Write>, of: Option<ExprId>) -> Result<(), NotChecked> {
         let (nb, m) = (self.flow.blocks.len(), self.flow.places.len());
+        // The dump is a test's and a debugging lane's view (`show`); a failed write to it loses
+        // only the view, never a finding, so its `fmt::Result` is not the check's.
+        if let Some(w) = show.as_deref_mut() {
+            let _ = self.show_layout(w, of);
+        }
         if nb == 0 || self.flow.stmts.is_empty() {
             return Ok(());
         }
@@ -1519,7 +1752,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         let mut reached: Vec<bool, A> = Vec::new_in(self.alloc);
         reached.resize(nb, false);
         let start = self.flow.stmt_block[self.flow.entry().index()];
-        if !self.types.lin.owner_consumes() {
+        if args_live {
             for l in 1..=self.flow.args {
                 for q in self.collect(self.flow.local_place(Local(l))) {
                     entry[start.index() * m + q] = self.own[q] | (self.rest[q] << REST_SHIFT);
@@ -1575,9 +1808,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 continue;
             }
             cur.copy_from_slice(&entry[b * m..(b + 1) * m]);
+            if let Some(w) = show.as_deref_mut() {
+                let _ = writeln!(w, " b{b}:");
+            }
             let range = self.flow.blocks[b];
             for s in range.start..range.end {
                 self.step(Stmt(s), &mut cur, Some(&mut *out));
+                if let Some(w) = show.as_deref_mut() {
+                    let _ = self.show_rows(w, s, &cur);
+                }
             }
         }
         Ok(())

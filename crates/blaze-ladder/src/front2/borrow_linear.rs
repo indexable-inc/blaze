@@ -15,8 +15,11 @@
 //! the summary's digest (rule 21).
 //!
 //! **Callees.** A callee is `Forgets` when it is `core::mem::forget`, `core::mem::drop`,
-//! `ManuallyDrop::new` or `Box::leak`, and `DiscardsError` when it is one of the methods of core's
-//! inherent `Result` impls that drop the `Err` (errors-must-be-handled.md phase 1's list).
+//! `ManuallyDrop::new` or `Box::leak`, `DiscardsError` when it is one of the methods of core's
+//! inherent `Result` impls that drop the `Err` (errors-must-be-handled.md phase 1's list), and
+//! `ErrorToClosure` for `unwrap_or_else` and `map_or_else`, which hand the `Err` to a callable
+//! (a closure expression there has its body checked, linear.md rule 8; anything else is a
+//! discard).
 //!
 //! **Not read.** An ADT whose head could not be made is no answer: the body is not checked
 //! (`FactUnread`), except in a body none of whose made ADTs carries a mark, where it is taken as
@@ -50,7 +53,11 @@ const MOST_ROUNDS: usize = 512;
 
 /// The methods of core's unmarked inherent `Result` impls that drop the `Err` when called on a
 /// `Result` by value (errors-must-be-handled.md phase 1, linear.md rule 4's list).
-const RESULT_DISCARDS: [&str; 8] = ["ok", "unwrap_or", "unwrap_or_default", "unwrap_or_else", "map_or", "map_or_else", "or", "and"];
+const RESULT_DISCARDS: [&str; 6] = ["ok", "unwrap_or", "unwrap_or_default", "map_or", "or", "and"];
+/// The methods of core's inherent `Result` impls that hand the `Err` to the callable in argument 1
+/// (`Callee::ErrorToClosure`): a closure there has its body checked (linear.md rule 8), so the
+/// error is its to handle; anything else there is taken as a discard.
+const RESULT_TO_CLOSURE: [&str; 2] = ["unwrap_or_else", "map_or_else"];
 
 struct Node {
     key: tc::ItemKey,
@@ -401,11 +408,12 @@ fn callee_kind<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, langs: Borrow
     let member = match r.keys.origin(k) {
         Some(Origin::Member { container, name, .. }) => {
             let name: &str = name;
-            Some((*container, name == "leak", name == "new", RESULT_DISCARDS.contains(&name)))
+            let to_closure = RESULT_TO_CLOSURE.contains(&name);
+            Some((*container, name == "leak", name == "new", RESULT_DISCARDS.contains(&name) || to_closure, to_closure))
         }
         _ => None,
     };
-    let Some((container, leak, new, discards)) = member else {
+    let Some((container, leak, new, discards, to_closure)) = member else {
         return Ok(match ItemShown::of(r.names, &*r.keys, k).path() {
             Some("core::mem::forget" | "core::mem::drop") => Callee::Forgets,
             _ => Callee::Plain,
@@ -447,7 +455,11 @@ fn callee_kind<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, langs: Borrow
         super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
     }
     let is_result = ok_variant.is_some_and(|ok| r.store.adts.get(&self_adt).is_some_and(|row| row.variants.iter().any(|v| v.key == ok)));
-    Ok(if is_result { Callee::DiscardsError } else { Callee::Plain })
+    Ok(match (is_result, to_closure) {
+        (true, true) => Callee::ErrorToClosure,
+        (true, false) => Callee::DiscardsError,
+        (false, _) => Callee::Plain,
+    })
 }
 
 fn words(kind: LinearKind, must_handle: bool) -> &'static str {
@@ -466,24 +478,28 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
             "a linear or must-handle value is given to `mem::forget`, `mem::drop`, `ManuallyDrop::new` or `Box::leak`, which drop or leak it on purpose; consume it"
         }
         (LinearKind::Discarded, _) => {
-            "a must-handle error is dropped by a `Result` method that discards the `Err` (`ok`, `unwrap_or`, `unwrap_or_default`, `unwrap_or_else`, `map_or`, `map_or_else`, `or`, `and`); propagate it or match it by variant"
+            "a must-handle error is dropped by a `Result` method that discards the `Err` (`ok`, `unwrap_or`, `unwrap_or_default`, `map_or`, `or`, `and`, or `unwrap_or_else`/`map_or_else` given no closure expression); propagate it or match it by variant"
         }
-        (LinearKind::InClosure, _) => "a linear or must-handle value is named in a closure body: closure bodies are not checked for linearity yet, so this is refused",
+        (LinearKind::HeldByFnClosure, _) => {
+            "a linear or must-handle value is captured by value into an `Fn`/`FnMut` closure: its body reaches the value through `&self` and cannot consume it, so the closure's drop drops it; move it in an `FnOnce` closure that consumes it, or capture it by reference (linear.md rule 8)"
+        }
         (LinearKind::InCoroutine, _) => {
             "a linear value is live at this `.await`: the future may be dropped here, where no code of the body runs to consume it (linear.md rule 5); consume it before the `.await`"
         }
         (LinearKind::InAsyncBlock, _) => {
-            "a linear or must-handle value is named in an `async` block nested in the body: those blocks are not checked for linearity yet, so this is refused"
+            "a linear or must-handle value is named in an `async` block nested in the body or an `async` closure: those bodies are not checked for linearity yet, so this is refused"
         }
         (LinearKind::FromConst, _) => "a linear or must-handle value is read from a `const` or `static`: each read is a new value no code consumes",
     }
 }
 
-/// The linearity check of the body's own flow, filed into `verdict`: its findings as `linear`
-/// and `must_handle`, or the one reason it did not run to its end as the refusal. Nothing when
-/// the gathered facts already refuse the body (the caller files that refusal next) or the body
-/// names no marked type.
-#[expect(clippy::too_many_arguments, reason = "the records, the body and its types, the gathered facts and lang items, the two outputs and the allocator")]
+/// The linearity check of the body's own flow and of each closure naming a marked value, filed
+/// into `verdict`: its findings as `linear` and `must_handle`, or the one reason it did not run
+/// to its end as the refusal. Nothing when the gathered facts already refuse the body (the
+/// caller files that refusal next) or the body names no marked type. `show` (the borrow
+/// check's `check_borrows_shown`): each flow's rows and their bits per statement, as the pass
+/// saw them (linear.rs `Pass::show_rows`).
+#[expect(clippy::too_many_arguments, reason = "the records, the body and its types, the gathered facts and lang items, the three outputs and the allocator")]
 pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'n>,
@@ -492,6 +508,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
     langs: BorrowLangs,
     reads: &mut AVec<'a, Read>,
     verdict: &mut BorrowVerdict<'a>,
+    show: Option<&mut dyn core::fmt::Write>,
     alloc: Alloc<'a>,
 ) {
     if !facts.unknown().is_empty() || facts.unread().is_some() {
@@ -508,11 +525,11 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let reader = r.store.regions.reader(alloc);
-    // The owner's flow again, each closure's and nested async block's body the caller's: the
-    // pass flags a marked value named inside one itself (`LinearKind::InClosure`,
-    // `InAsyncBlock`) and `borrows_of` checks each one's borrows in this same verdict, so the
-    // lowering lays their values instead of refusing the body (`Form::Closure { why:
-    // BodiesUnchecked }`: 1,031 bodies of check-13, and the one `Form::AsyncBlock`).
+    // The owner's flow again, then each closure naming a marked value as its own flow (linear.rs
+    // rule 8); a nested async block's body is flagged by kind (`LinearKind::InAsyncBlock`).
+    // `borrows_of` checks each nested body's borrows in this same verdict, so the lowering lays
+    // their values instead of refusing the body (`Form::Closure { why: BodiesUnchecked }`: 1,031
+    // bodies of check-13, and the one `Form::AsyncBlock`).
     let lowering = super::super::borrows_nested::NestedFacts::new(facts.read_by(&reader, r.store.tys.view()));
     let tys = match body.tys.view(&r.store.tys) {
         Ok(t) => t,
@@ -524,7 +541,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let view = body.typeck.view(tys);
-    let refused = match check_linear(&view, done, &lowering, &s, alloc) {
+    let refused = match check_linear(&view, done, &lowering, &s, show, alloc) {
         Ok(LinearOutcome::NoLinear) => None,
         Ok(LinearOutcome::Checked(found)) => {
             for &LinearFinding { lo, hi, kind, must_handle } in found.iter() {

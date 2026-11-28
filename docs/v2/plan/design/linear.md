@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27, uncompiled): rules 1-3 and 5 on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, closure bodies (refused). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
+summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 and 8 (closure bodies as their own flows) on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, nested async blocks and async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
 date: 2026-11-02
 ---
 # Lane linear: `#[blaze::linear]`
@@ -221,6 +221,42 @@ read list. The fixture `crates/blaze-real/extensions/a_linear.rs` expects a refu
    (for `Acyclic`, the field path: [ownership](ownership.md)). The impls with no mark
    (`new`, `Clone`) keep refusing a linear type, naming the parameter.
 
+8. **Closures.** A closure body is its own flow, as it is for the borrow check (Rust's rules
+   for moves are the spec: the Reference, "Closure types", "Capture modes", "Call traits and
+   coercions"). Each part is decided in one body, with no whole-program analysis:
+   - **Parameters.** A closure's parameters of a holding type are live on entry and must be
+     consumed on every exit of its body, exactly as a fn's: moved into the return value
+     (`|e| CliError::Store(e)`, `|why| Wrap { why }`), into a consuming call, matched by
+     variant, or `?`-propagated. `|_| Other` drops the error at the closure's exit (a `_`
+     pattern moves nothing, as `let _ =`), and `|e| { log(&e); Other }` drops it there: each is
+     a finding at the closure. A body that diverges after reading the value by reference
+     (`|e| panic!("{e}")`) never exits: the panic unwinds (rule 3). A path given where a closure
+     is expected (`.map_err(CliError::Peer)`, a tuple-struct constructor or a fn item) is no
+     closure: the owner moves the value into the call, and the fn's own body is checked.
+   - **Captures by reference** (`&`/`&mut` uses only) change nothing: the closure holds a
+     reference, which holds no linear value, and the body reaches the place through it.
+   - **Captures by value into an `FnOnce` closure.** The owner's place is moved into the closure
+     value where the closure expression is (the aggregate of its captures), so in the owner the
+     closure value holds what its by-value captures hold (rule 1, "captures of a closure"): a
+     closure type of the body holds them. Calling it moves it (consumed); giving it to a call
+     moves it (consumed; the rule 4 hole: `Option::map` may never call it); dropping it
+     uncalled, or storing it and letting its scope end, is the finding of rule 2. In the
+     closure's flow the capture is an owned argument, live on entry, and must be consumed on
+     every exit.
+   - **Captures by value into an `Fn` or `FnMut` closure.** The body reaches the capture through
+     `&self` / `&mut self` and cannot move it (E0507), so the closure value's drop is the only
+     way it ends: a finding at the closure (`HeldByFnClosure`), whatever the owner does with the
+     value.
+   - **Returns.** A closure returning a holding type hands it to its caller: a call of a
+     closure value (or of any `Fn*` callee) is a call, and its result holds what its type holds
+     in the caller (rule 2).
+   - `Result::unwrap_or_else` and `Result::map_or_else` hand the `Err` to argument 1: given a
+     closure expression, whose body is checked, they hand the error on; given anything else
+     (a path, a local), they are refused as discards (errors-must-be-handled.md).
+   - **Async.** A marked value named anywhere inside an `async` block nested in the body, or in
+     an `async` closure, is refused by kind (`InAsyncBlock`), a closure inside one included:
+     the block's own flow, which made the closure's captures, is not checked.
+
 ## Design choice and prior art
 
 Admission is opt-in per parameter (`<#[blaze::linear] T>`), the `?Drop` / `~Copyable` shape. Every
@@ -286,8 +322,18 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   `#[blaze::holds]` types hold every argument.
 - **Not built, stricter.** Rule 6 abandonment: `?` with a live value is an error (bstd `Task`,
   `ReadWrite`, and every guarded type alike). Rule 7: a linear type's own non-consuming methods
-  that move out of `self` are checked like any body. Closure bodies and `async` blocks nested in a body
-  naming a marked value are refused by kind. A bound past its limit refuses the body by name.
+  that move out of `self` are checked like any body. `async` blocks nested in a body and `async`
+  closures naming a marked value are refused by kind (`InAsyncBlock`). A bound past its limit
+  refuses the body by name.
+- **Closures (rule 8; 2026-11-28, uncompiled).** Each closure whose range names a marked value
+  (an expression or a parameter pattern of a holding type) is lowered again as its own flow
+  (blaze-flow-lower closure.rs `lower_closure_linear`, its settled kind) and checked with its
+  arguments live on entry; a closure type of the body holds its by-value captures in the owner;
+  an `Fn`/`FnMut` closure's by-value marked capture is `HeldByFnClosure` at the closure. A
+  closure lowering that refuses refuses the body (`NotChecked::Lowering`), never a pass. The
+  rows a pass saw are dumped per statement through the borrow check's `check_borrows_shown`
+  sink (linear.rs `Pass::show_rows`; test `front2_closure_linear.rs`
+  `the_rows_dump_shows_each_statement`).
 - **Not built, lenient (the one hole).** Rule 4: a marked value moved into any call is taken as
   consumed, a generic callee included (`Vec::push`, `keep<T>`): blaze-lower drops attributes on
   generic parameters, so `#[blaze::linear] T` cannot be read. Associated-type fields hold
