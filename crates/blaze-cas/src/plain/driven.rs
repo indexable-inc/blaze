@@ -2,15 +2,15 @@
 //! one, or the simulation in tests), reads into a caller's buffer by `pread`, the fetch-on-miss
 //! seam (blaze-keyed's [`Source`] and [`Verifier`]: one home, rule 30).
 
-use std::alloc::Allocator;
+use core::{alloc::Allocator, ops::Range, time::Duration};
+// Rust std's, each a bstd gap of the native driver (the report of 2026-11-27's wave): the
+// effect queues' process heap (blaze-core's `Driver`), the pread files, the paths, the pid.
 use std::{
     alloc::Global,
     collections::BTreeMap,
     io::Error as IoError,
-    ops::Range,
     path::{Path, PathBuf},
     process,
-    time::Duration,
 };
 
 use blaze_core::{Completion, Driver, Done, Effect, FileName, LockMode, Native, Tag as EffectTag, wait::Deadline};
@@ -1071,7 +1071,15 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// put into a shared namespace is scanned for ([`super::PlainConfig::machine`]).
     pub fn machine(&mut self, paths: &[&Path]) {
         for path in paths {
-            self.core.machine(path.as_os_str().as_encoded_bytes());
+            self.machine_spelled(&[path.as_os_str().as_encoded_bytes()]);
+        }
+    }
+
+    /// [`Driven::machine`] of paths as their bytes, in each spelling the caller knows: no
+    /// `Path` (Rust std's) is named.
+    pub fn machine_spelled(&mut self, spellings: &[&[u8]]) {
+        for spelled in spellings {
+            self.core.machine(spelled);
         }
     }
 
@@ -1312,7 +1320,7 @@ fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
     #[cfg(target_vendor = "apple")]
     {
         use std::os::unix::ffi::OsStrExt;
-        const NAME: &std::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
+        const NAME: &core::ffi::CStr =c"com.apple.metadata:com_apple_backup_excludeItem";
         const VALUE: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
         // A path the system gave holds no NUL; one that does is refused as the kernel would.
         let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os { call: "setxattr", what: "the plain store's directory (a path with a NUL)", errno: libc::EINVAL })?;
@@ -1345,7 +1353,7 @@ fn boot() -> Result<Option<u64>, StoreError> {
         let mut buf = [0u8; 64];
         let mut len = buf.len();
         // SAFETY: the name is NUL-terminated, `buf` is `len` bytes to write, no new value is set.
-        let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+        let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, core::ptr::null_mut(), 0) };
         if rc == 0 {
             let mut out = Vec::with_capacity_in(len, Global);
             out.extend_from_slice(&buf[..len]);

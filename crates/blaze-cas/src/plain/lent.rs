@@ -1420,6 +1420,13 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.machine(paths);
     }
 
+    /// [`Lent::machine`] of paths as their bytes (each spelling the caller knows): the form
+    /// that names no Rust std `Path`; `machine` goes once its caller (blaze-cli
+    /// `store/plain_place.rs`) is ported.
+    pub fn machine_spelled(&self, spellings: &[&[u8]]) {
+        self.inner.borrow_mut().store.machine_spelled(spellings);
+    }
+
     /// `(segments mapped, segments named)`: `--stats` "segments mapped N of M named".
     pub fn mapped_of_named(&self) -> (u32, u32) {
         self.inner.borrow().store.core().mapped_of_named()
