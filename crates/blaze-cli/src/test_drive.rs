@@ -117,6 +117,30 @@ const OUTPUT_DOMAIN: &str = "blaze test output 1";
 /// Beneath `<HOME>`: the parent of each command's suite and row folders (layout.rs's row).
 pub(crate) const TEMPS: &str = ".blaze/v2/test/tmp";
 
+/// Why test_drive.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A refusal met after the run had already stopped with its own error ([`stopped`]).
+    AfterStop,
+    /// A second cause of the pool's stop, met after the first was kept (`OneEach::keep_stop`).
+    SecondStop,
+    /// A spilled stderr file not removed after the test's run had already failed (`Launched::run`).
+    CaptureAfterFailure,
+    /// A child's stop refused after its test had already failed in blaze ([`stop_after`]).
+    StopAfterFailure,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterStop => "after-stop: the run already stopped and its own error is the one returned; saying the stop, its summary or saving verified binary pairs failed after it",
+            Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",
+            Ignore::CaptureAfterFailure => "capture-after-failure: the test's run already failed and that error is returned; its spilled stderr file is in the command's own temp folder, removed whole at the command's end (`MineCleanup`)",
+            Ignore::StopAfterFailure => "stop-after-failure: the test already failed in blaze and that error is returned; a child whose explicit stop was refused is still killed and reaped when its run is dropped",
+        }
+    }
+}
+
 /// Why the driver stopped the command: each names the step and the thing (rule 19).
 #[derive(Debug)]
 pub(crate) enum DriveError {
@@ -125,8 +149,8 @@ pub(crate) enum DriveError {
     /// A test's run failed in blaze (not in the test), or the run's setup did.
     One(OneError),
     /// A test's own process could not be run, in blaze: the line above names the test and the
-    /// cause ([`run_suites`] prints it).
-    OneStopped,
+    /// cause ([`run_suites`] prints it). `run` is the runner's own stop that came of it.
+    OneStopped { run: RunError },
     /// A capability the command needs is not in its `Io`.
     Missing(Missing),
     /// The loop asked for a head's answers, but every suite is opened without a head.
@@ -164,7 +188,7 @@ impl fmt::Display for DriveError {
             DriveError::Loop(error) => write!(f, "blaze test: {error}"),
             DriveError::Run(error) => write!(f, "blaze test: {error}"),
             DriveError::One(error) => write!(f, "blaze test: {error}"),
-            DriveError::OneStopped => f.write_str("blaze test: the suite stopped: blaze could not go on serving the tests' processes (the `could not be run` line above the summary names the test and why; a failure that is one test's is its NOT RUN instead)"),
+            DriveError::OneStopped { run } => write!(f, "blaze test: the suite stopped: blaze could not go on serving the tests' processes (the `could not be run` line above the summary names the test and why; a failure that is one test's is its NOT RUN instead): {run}"),
             DriveError::Missing(missing) => write!(f, "blaze test: {missing}"),
             DriveError::NoHead { effect } => write!(f, "blaze test: the loop asked {effect}, but no suite has a head yet (test_drive.rs opens every suite without one)"),
             DriveError::NoSuite { suite } => write!(f, "blaze test: suite {} is outside the selected inventory", suite.0),
@@ -1140,8 +1164,41 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
             *item = Item::NotServed { row, test, why };
             return Ok(());
         }
-        self.failed = Some((row, OneError::BinServe(why)));
+        self.keep_stop(Some(row), OneError::BinServe(why));
         Err(RunError::Seam { call: "serving a workspace binary to a test whose outcome was already given", errno: 0, suite: Some(self.suite) })
+    }
+
+    /// The binary pump failed with `error` ([`RunOne::pump_bins`]): kept as the stop's cause, the
+    /// row of the test that spawned the binary its row when it names one of this run.
+    fn pump_failed(&mut self, error: OneError) {
+        let owner_row = match &error {
+            OneError::BinServe(err) => err.owner.and_then(|(suite, row)| self.runs.flat_of(suite, row)),
+            _ => None,
+        };
+        self.keep_stop(owner_row, error);
+    }
+
+    /// Keeps `error`, of the runner's row `row` (`None`: no row's), as the cause the pool stopped
+    /// on ([`OneEach::failed`], [`OneEach::failed_unowned`]): the first one kept, as it is the one
+    /// [`run_dirty`] says. A later one (the pool asked on after it stopped) is ignored by name
+    /// ([`Ignore::SecondStop`]), never written over the first.
+    fn keep_stop(&mut self, row: Option<u32>, error: OneError) {
+        let later = match row {
+            Some(row) => match core::mem::replace(&mut self.failed, Some((row, error))) {
+                None => None,
+                Some(first) => match core::mem::replace(&mut self.failed, Some(first)) {
+                    Some((_, later)) => Some(later),
+                    None => None,
+                },
+            },
+            None => match core::mem::replace(&mut self.failed_unowned, Some(error)) {
+                None => None,
+                Some(first) => core::mem::replace(&mut self.failed_unowned, Some(first)),
+            },
+        };
+        if let Some(later) = later {
+            bstd::error::ignored(later, Ignore::SecondStop);
+        }
     }
 
     fn sweep(&mut self, context: &mut Context<'_>) -> Result<(), RunError> {
@@ -1223,7 +1280,7 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
                 Err(OneError::CannotBuild(why)) => Item::CannotBuild { row, test, why },
                 Err(OneError::BinServe(why)) if why.is_tests() => Item::NotServed { row, test, why },
                 Err(error) => {
-                    self.failed = Some((row, error));
+                    self.keep_stop(Some(row), error);
                     return Err(RunError::Seam { call: "serving a test process", errno: 0, suite: Some(self.suite) });
                 }
             };
@@ -1303,21 +1360,20 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
             let alloc = *self.not_served.allocator();
             let mut refused = core::mem::replace(&mut self.not_served, Vec::new_in(alloc));
             for (row, why) in refused.drain(..) {
-                self.bin_not_run(row, why)?;
+                if let Err(stop) = self.bin_not_run(row, why) {
+                    // The pump's own failure, when it failed too, is kept after the first cause
+                    // (a `?` here dropped it).
+                    if let Err(error) = pumped {
+                        self.pump_failed(error);
+                    }
+                    return Err(stop);
+                }
             }
             self.not_served = refused;
             let bin_progress = match pumped {
                 Ok(prog) => prog,
                 Err(error) => {
-                    let owner_row = match &error {
-                        OneError::BinServe(err) => err.owner.and_then(|(suite, row)| self.runs.flat_of(suite, row)),
-                        _ => None,
-                    };
-                    if let Some(row) = owner_row {
-                        self.failed = Some((row, error));
-                    } else {
-                        self.failed_unowned = Some(error);
-                    }
+                    self.pump_failed(error);
                     return Err(RunError::Seam {
                         call: "serving workspace binary stub",
                         errno: 0,
@@ -3422,12 +3478,22 @@ impl RunOne for Launched<'_, '_, '_> {
         // replace the evidence. Quiet tests create no file.
         let mut stderr = StderrCapture { dir: suite_dir, path, prefix: Vec::new_in(&frame), spilled: false, bytes: 0 };
         let result = self.run_captured(row, budget, output, signals, suite_dir, &mut stderr, &unwound_path, &frame).await;
-        if stderr.spilled {
-            stderr.dir.remove(self.cx, &stderr.path, Durable::No).map_err(OneError::Capture)?;
-        }
+        let removed = if stderr.spilled { stderr.dir.remove(self.cx, &stderr.path, Durable::No) } else { Ok(()) };
         // Best-effort cleanup of the unwind marker on any early-return or non-101 path.
         let _ = suite_dir.remove(self.cx, &unwound_path, Durable::No);
-        result
+        // The run's own error first: a `?` on the removal before it dropped `result`.
+        match result {
+            Ok(outcome) => {
+                removed.map_err(OneError::Capture)?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                if let Err(why) = removed {
+                    bstd::error::ignored(why, Ignore::CaptureAfterFailure);
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -3580,6 +3646,16 @@ fn stop_child<C: RunChild>(run: C) -> Result<Stopped<C::Left>, ProcError> {
         Waited::Running(running) => running,
     };
     classify_kill(running.kill())
+}
+
+/// Stops `run` after its test failed in blaze with `error`, and gives `error` back to be
+/// returned: a refused stop is ignored by name ([`Ignore::StopAfterFailure`]), never returned
+/// in the failure's place (`stop_child(run)?; return Err(error)` dropped `error`).
+fn stop_after<C: RunChild, E>(run: C, error: E) -> E {
+    if let Err(why) = stop_child(run) {
+        bstd::error::ignored(why, Ignore::StopAfterFailure);
+    }
+    error
 }
 
 impl<'c> Launched<'c, '_, '_> {
@@ -3967,8 +4043,7 @@ impl<'c> Launched<'c, '_, '_> {
                                     RetryDecision::Submit(job) => {
                                         if let Err(error) = code.ask(child, None, job) {
                                             self.suite_cache.borrow_mut().release_in_flight(park.row, park.epoch, true);
-                                            stop_child(run).map_err(child_error)?;
-                                            return Err(error);
+                                            return Err(stop_after(run, error));
                                         }
                                         let repark_at = run.now();
                                         let elapsed = repark_at.saturating_sub(answering);
@@ -3989,16 +4064,14 @@ impl<'c> Launched<'c, '_, '_> {
                             }
                             Came::Failed(cause) => {
                                 let error = test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause);
-                                stop_child(run).map_err(child_error)?;
-                                return Err(error);
+                                return Err(stop_after(run, error));
                             }
                             Came::Late { waited } => {
                                 let mut sc = self.suite_cache.borrow_mut();
                                 sc.release_in_flight(park.row, park.epoch, park.private_retry);
                                 let error = OneError::CodeLate { instance: sc.name_of(park.symbol), symbol: park.symbol, waited };
                                 drop(sc);
-                                stop_child(run).map_err(child_error)?;
-                                return Err(error);
+                                return Err(stop_after(run, error));
                             }
                         }
                     }
@@ -4049,8 +4122,7 @@ impl<'c> Launched<'c, '_, '_> {
                         Stopped::ZombieRace => break (How::TimedOut { after: budget }, None),
                     },
                     Err(error) => {
-                        stop_child(run).map_err(child_error)?;
-                        return Err(error);
+                        return Err(stop_after(run, error));
                     }
                 }
             }
@@ -4071,8 +4143,7 @@ impl<'c> Launched<'c, '_, '_> {
                             Stopped::ZombieRace => break (How::TimedOut { after: budget }, None),
                         },
                         Err(error) => {
-                            stop_child(run).map_err(child_error)?;
-                            return Err(error);
+                            return Err(stop_after(run, error));
                         }
                     }
                 }
@@ -4130,8 +4201,8 @@ impl<'c> Launched<'c, '_, '_> {
                         Ok(taken) => taken,
                         Err(cause) => {
                             signals.add_host_nanos(run.now().saturating_sub(serving));
-                            stop_child(run).map_err(child_error)?;
-                            return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+                            let error = test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause);
+                            return Err(stop_after(run, error));
                         }
                     };
                     let requested = resolver.requested.take();
@@ -4159,8 +4230,8 @@ impl<'c> Launched<'c, '_, '_> {
                                 // warm suite functions (which may include foreign callers from earlier tests).
                                 if let Err(cause) = needs.flush_pending_native(&mut reply) {
                                     signals.add_host_nanos(run.now().saturating_sub(serving));
-                                    stop_child(run).map_err(child_error)?;
-                                    return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+                                    let error = test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause);
+                                    return Err(stop_after(run, error));
                                 }
                                 if let Err(cause) = self.suite_cache.borrow().prepublish_warm(
                                     test_entry,
@@ -4172,8 +4243,8 @@ impl<'c> Launched<'c, '_, '_> {
                                     alloc,
                                 ) {
                                     signals.add_host_nanos(run.now().saturating_sub(serving));
-                                    stop_child(run).map_err(child_error)?;
-                                    return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+                                    let error = test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause);
+                                    return Err(stop_after(run, error));
                                 }
                             }
                             let elapsed = run.now().saturating_sub(serving);
@@ -4199,8 +4270,7 @@ impl<'c> Launched<'c, '_, '_> {
                                     signals.add_host_nanos(elapsed);
                                     if let Err(error) = asked {
                                         self.suite_cache.borrow_mut().release_in_flight(ask.row, ask.epoch, false);
-                                        stop_child(run).map_err(child_error)?;
-                                        return Err(error);
+                                        return Err(stop_after(run, error));
                                     }
                                     parked_guard.parked = Some(Parked {
                                         since: park_at,
@@ -4254,8 +4324,7 @@ impl<'c> Launched<'c, '_, '_> {
                                 Stopped::ZombieRace => break (How::TimedOut { after: budget }, None),
                             },
                             Err(error) => {
-                                stop_child(run).map_err(child_error)?;
-                                return Err(error);
+                                return Err(stop_after(run, error));
                             }
                         }
                     }
@@ -5431,6 +5500,76 @@ fn load_suite_verified_once<D: blaze_core::Driver>(
     Ok(())
 }
 
+/// The lines a stopped run says of its cause, before its summary ([`run_dirty`]): the test whose
+/// process blaze could not serve (`failed`), the binary server's own failure (`unowned`), or
+/// the turn that held the command thread past a silence (`longest`). `Ok(true)` when a test's
+/// or the server's failure was said: the command's error is then [`DriveError::OneStopped`].
+#[expect(clippy::too_many_arguments, reason = "the stop's three causes and what names a row are each the run's own")]
+fn say_stopped(
+    cx: &Cx,
+    err: &bstd::out::Out,
+    status: &Result<Status, DriveError>,
+    failed: Option<&(u32, OneError)>,
+    unowned: Option<&OneError>,
+    longest: Option<Turn>,
+    locations: &[Location],
+    suites: &[Option<Suite<'_, '_>>],
+) -> Result<bool, DriveError> {
+    let one = DriveError::One;
+    if let (Err(DriveError::Run(_)), Some((row, failed))) = (status, failed) {
+        let row_idx = usize::try_from(*row).map_err(|_| one(OneError::NoRow { row: *row }))?;
+        let location = locations.get(row_idx).ok_or(one(OneError::NoRow { row: *row }))?;
+        let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
+        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
+        let tests = unit.tests;
+        let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
+        let path = record_row(tests, loc_row)?.path;
+        err.line(cx, format_args!("blaze test: the test `{}/{}/{path}` could not be run: {failed}", unit.package, unit.target)).map_err(|_| DriveError::Print)?;
+        return Ok(true);
+    }
+    if let (Err(DriveError::Run(_)), Some(failed)) = (status, unowned) {
+        err.line(cx, format_args!("blaze test: workspace binary server failed: {failed}")).map_err(|_| DriveError::Print)?;
+        return Ok(true);
+    }
+    if let (Err(DriveError::Run(RunError::ZygoteSilent { .. })), Some(turn)) = (status, longest) {
+        let row_idx = usize::try_from(turn.row).map_err(|_| one(OneError::NoRow { row: turn.row }))?;
+        let location = locations.get(row_idx).ok_or(one(OneError::NoRow { row: turn.row }))?;
+        let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
+        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
+        let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
+        let path = record_row(unit.tests, loc_row)?.path;
+        err.line(cx, format_args!(
+            "blaze test: the command thread, which serves every test's process, was held {}.{} s in one turn of `{}/{}/{path}` (row {}): {}; while a turn runs no test is answered (test_drive.rs `OneEach`)",
+            turn.nanos / 1_000_000_000, turn.nanos % 1_000_000_000 / 100_000_000, unit.package, unit.target, turn.row, turn.doing,
+        )).map_err(|_| DriveError::Print)?;
+    }
+    Ok(false)
+}
+
+/// The command's error when its run stopped with `stop` ([`run_dirty`]): `stop` itself, or
+/// [`DriveError::OneStopped`] holding it when [`say_stopped`] named the test. What failed after
+/// the stop (saying it, its summary, saving the verified binary pairs) is ignored by name
+/// ([`Ignore::AfterStop`]), never returned in the stop's place.
+fn stopped(stop: DriveError, said: Result<bool, DriveError>, summed: Result<(), DriveError>, bin_saved: Result<(), DriveError>) -> DriveError {
+    let one_stopped = match said {
+        Ok(one_stopped) => one_stopped,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::AfterStop);
+            false
+        }
+    };
+    if let Err(why) = summed {
+        bstd::error::ignored(why, Ignore::AfterStop);
+    }
+    if let Err(why) = bin_saved {
+        bstd::error::ignored(why, Ignore::AfterStop);
+    }
+    match stop {
+        DriveError::Run(run) if one_stopped => DriveError::OneStopped { run },
+        stop => stop,
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty test loop, records, and specific runtime capabilities")]
 fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     cx: &Cx,
@@ -5609,44 +5748,25 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
         alloc,
     );
     watch.see(blaze_screen::Step::Says);
-    let mut one_stopped = false;
-    if let (Err(DriveError::Run(_)), Some((row, failed))) = (&status, runner.zygotes().failed.as_ref()) {
-        let row_idx = usize::try_from(*row).map_err(|_| one(OneError::NoRow { row: *row }))?;
-        let location = locations.get(row_idx).ok_or(one(OneError::NoRow { row: *row }))?;
-        let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
-        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
-        let tests = unit.tests;
-        let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
-        let path = record_row(tests, loc_row)?.path;
-        err.line(cx, format_args!("blaze test: the test `{}/{}/{path}` could not be run: {failed}", unit.package, unit.target)).map_err(|_| DriveError::Print)?;
-        one_stopped = true;
-    } else if let (Err(DriveError::Run(_)), Some(failed)) = (&status, runner.zygotes().failed_unowned.as_ref()) {
-        err.line(cx, format_args!("blaze test: workspace binary server failed: {failed}")).map_err(|_| DriveError::Print)?;
-        one_stopped = true;
-    } else if let (Err(DriveError::Run(RunError::ZygoteSilent { .. })), Some(turn)) = (&status, runner.zygotes().longest) {
-        let row_idx = usize::try_from(turn.row).map_err(|_| one(OneError::NoRow { row: turn.row }))?;
-        let location = locations.get(row_idx).ok_or(one(OneError::NoRow { row: turn.row }))?;
-        let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
-        let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
-        let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
-        let path = record_row(unit.tests, loc_row)?.path;
-        err.line(cx, format_args!(
-            "blaze test: the command thread, which serves every test's process, was held {}.{} s in one turn of `{}/{}/{path}` (row {}): {}; while a turn runs no test is answered (test_drive.rs `OneEach`)",
-            turn.nanos / 1_000_000_000, turn.nanos % 1_000_000_000 / 100_000_000, unit.package, unit.target, turn.row, turn.doing,
-        )).map_err(|_| DriveError::Print)?;
-    }
+    // What a stop says is said before anything returns, and a refusal to say it is kept, never
+    // returned in the run's place (a `?` here dropped `status`, the run's own error).
+    let pool = runner.zygotes();
+    let said = say_stopped(cx, err, &status, pool.failed.as_ref(), pool.failed_unowned.as_ref(), pool.longest, locations, suites);
     // A stop still ends in a summary: the outcomes so far, counted and grouped, just above
-    // the command's own error line.
-    if status.is_err() {
-        // The stop's own error stays the command's; a summary that cannot be written is said.
-        match machine.stopped_summary() {
-            Ok(text) => print(text.as_slice())?,
-            Err(why) => err.line(cx, format_args!("blaze test: the summary of the outcomes so far could not be written: {why}")).map_err(|_| DriveError::Print)?,
-        }
-    }
+    // the command's own error line; a summary that cannot be written is said.
+    let summed = match &status {
+        Ok(_) => Ok(()),
+        Err(_) => match machine.stopped_summary() {
+            Ok(text) => print(text.as_slice()),
+            Err(why) => err.line(cx, format_args!("blaze test: the summary of the outcomes so far could not be written: {why}")).map_err(|_| DriveError::Print),
+        },
+    };
     // Persist verified binary stub pairs (`BZTV`) before dropping `bin_server` so even a failed
     // first run warms subsequent spawns of the same workspace binary under today's certificate.
-    let bin_saved = bin_server.as_ref().map(|server| server.borrow().save_verified(lent, &certificate));
+    let bin_saved = match bin_server.as_ref() {
+        Some(server) => server.borrow().save_verified(lent, &certificate),
+        None => Ok(()),
+    };
     // Close the binary stub listener and drop any remaining connections before `_mine_cleanup`
     // removes `<mine>` (`v2/test/tmp/<pid>-<ns>`).
     drop(runner);
@@ -5654,13 +5774,15 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     drop(launches);
     drop(bin_server);
     drop(_mine_cleanup);
-    if let Some(Err(err)) = bin_saved {
-        return Err(err);
-    }
-    if one_stopped {
-        return Err(DriveError::OneStopped);
-    }
-    let status = status?;
+    let status = match status {
+        Ok(status) => {
+            said?;
+            summed?;
+            bin_saved?;
+            status
+        }
+        Err(stop) => return Err(stopped(stop, said, summed, bin_saved)),
+    };
     for (index, sc) in suite_caches.iter().enumerate() {
         let Some(sc) = sc.as_ref() else { continue };
         let sc = sc.borrow();
@@ -5761,17 +5883,24 @@ mod native_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let plain = || blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc).unwrap_or_else(|why| panic!("{why}"));
         let bare = plain();
-        let kept = with_native(plain(), "/h/.blaze/v2/records", None).unwrap_or_else(|why| panic!("{why}"));
+        let kept = bstd::test::expect_ok(with_native(plain(), "/h/.blaze/v2/records", None));
         assert_eq!(kept.as_str(), bare.as_str(), "no image: the test profile unchanged");
 
-        let granted = with_native(plain(), "/h/.blaze/v2/records", Some(send(HEX))).unwrap_or_else(|why| panic!("{why}"));
+        let granted = bstd::test::expect_ok(with_native(plain(), "/h/.blaze/v2/records", Some(send(HEX))));
         let line = "(allow file-map-executable (literal \"/h/.blaze/v2/records/00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"))\n";
         assert_eq!(granted.as_str().strip_prefix(bare.as_str()), Some(line), "the test profile, then the one grant");
         assert_eq!(granted.as_str().matches("file-map-executable").count(), 1, "one file, nothing wider");
 
         // PLANTED: a store path with a quote would end the profile's string early.
-        assert!(matches!(with_native(plain(), "/h/\"/records", Some(send(HEX))), Err(OneError::Profile { .. })));
-        assert!(matches!(with_native(plain(), "/h/records", Some(send("../x"))), Err(OneError::Profile { .. })));
+        // Matched by variant with the rest bound: `matches!` left a must-handle `OneError` unread.
+        match with_native(plain(), "/h/\"/records", Some(send(HEX))) {
+            Err(OneError::Profile { .. }) => {}
+            other => panic!("a quote in the store path is refused by name: {:?}", other.map(|profile| profile.len())),
+        }
+        match with_native(plain(), "/h/records", Some(send("../x"))) {
+            Err(OneError::Profile { .. }) => {}
+            other => panic!("a library name that is not hex is refused by name: {:?}", other.map(|profile| profile.len())),
+        }
     }
 
     #[test]
@@ -5886,9 +6015,7 @@ mod should_panic_tests {
             tick.set(next);
             Nanos(next)
         };
-        let Ok(pool) = OneEach::new(&scripted, &signals, clock, g, g) else {
-            return Err(RunError::NothingOwed);
-        };
+        let pool = bstd::test::expect_ok(OneEach::new(&scripted, &signals, clock, g, g));
         let mut runner = Runner::new(pool, &config.plan, TestHost::Macos, g);
         let mut machine = TestLoop::new(config, g)?;
         let mut out: AVec<'static, Effect<'static>> = Vec::new_in(g);
@@ -6358,15 +6485,13 @@ mod zero_spawn_tests {
                     &mut cold_print,
                     dirty1.alloc,
                 );
-                assert!(cold_status.is_ok(), "cold drive failed: {cold_status:?}");
-                if let Ok(status) = cold_status {
-                    assert_eq!((status.passed, status.failed), (2, 0), "{cold_out}");
-                }
+                let status = bstd::test::expect_ok(cold_status);
+                assert_eq!((status.passed, status.failed), (2, 0), "{cold_out}");
                 assert_eq!(mock_runs.spawns.get(), 2, "cold run executes both tests");
             }
-            assert!(dirty1.cache.commit(&ids1).is_ok(), "cache commit");
+            bstd::test::expect_ok(dirty1.cache.commit(&ids1));
         }
-        assert!(after_answer(&cx, &lent1, 0).is_ok(), "commit lent1");
+        bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
 
         // 2. Repeat run after restart: all tests hit `TestCache` -> `PreparedSuites::Done` with
         // ZERO spawns, ZERO suite materialization, exact output line & exit status.
@@ -6547,10 +6672,11 @@ mod zero_spawn_tests {
             &mut print,
             heap,
         );
-        assert!(
-            matches!(result, Err(DriveError::Interrupted { stopped: WIDTH })),
-            "expected DriveError::Interrupted {{ stopped: {WIDTH} }}, got {result:?}"
-        );
+        // Matched by variant with the rest bound: `matches!` left a must-handle `DriveError` unread.
+        match result {
+            Err(DriveError::Interrupted { stopped: WIDTH }) => {}
+            other => panic!("expected DriveError::Interrupted {{ stopped: {WIDTH} }}, got {other:?}"),
+        }
         assert_eq!(runs.started.get(), WIDTH, "remaining queued tests must never start after termination signal");
         assert_eq!(runs.dropped.get(), WIDTH, "all running children must be stopped/dropped on abort");
         assert!(printed.is_empty(), "interrupted tests must not spam failure/signal reports: {printed}");
