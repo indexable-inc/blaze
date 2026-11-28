@@ -34,6 +34,9 @@ pub(crate) enum Plant {
     FrameRemoveSwaps,
     /// `FrameString::truncate` cuts nothing.
     FrameStringTruncateKeepsLen,
+    /// `FrameString::extend` takes the size hint's lower bound as the count: the pieces past it
+    /// are never written.
+    FrameStringExtendTrustsHint,
     /// `FrameDeque`'s growth copies a full ring as it lies in the block, as if it never wrapped.
     FrameDequeGrowKeepsWrap,
     /// `FrameVec::replace_range` leaves the new items at the end, never moved to the range.

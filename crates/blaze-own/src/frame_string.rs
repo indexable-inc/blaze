@@ -148,6 +148,52 @@ impl<'a> FrameString<'a> {
         }
     }
 
+    /// Every piece of `items` at the end, in order: `char`s, `&char`s or `&str`s (the stored
+    /// `String`'s three `Extend`s). Room is reserved once first for the fewest bytes the size
+    /// hint promises (a `char` is at least one byte, a `&str` may be empty), each piece then
+    /// copied as [`FrameString::try_push_str`] does, growing in place while the string is the
+    /// arena's newest block. A refusal is returned with the string holding what it held and
+    /// every piece before the one that did not fit (that piece written not at all, the rest of
+    /// the iterator dropped).
+    pub fn try_extend<P: FramePiece>(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = P>) -> Result<(), AllocFailure> {
+        let items = items.into_iter();
+        let promised = items.size_hint().0;
+        self.try_reserve(arena, P::least_bytes(promised))?;
+        // The plant trusts the size hint as the count: only the pieces it promised are written.
+        #[cfg(test)]
+        let items =
+            items.take(if crate::plant::on(crate::plant::Plant::FrameStringExtendTrustsHint) { promised } else { usize::MAX });
+        for piece in items {
+            piece.try_push_onto(self, arena)?;
+        }
+        Ok(())
+    }
+
+    /// [`FrameString::try_extend`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn extend<P: FramePiece>(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = P>) {
+        if let Err(failure) = self.try_extend(arena, items) {
+            fail_in(failure, arena.inner());
+        }
+    }
+
+    /// A copy of the text in `arena` (any arena: the copy's lifetime is that arena's), with room
+    /// for its length (`reserve_exact`'s).
+    #[inline]
+    pub fn try_clone_in<'b>(&self, arena: &Arena<'b>) -> Result<FrameString<'b>, AllocFailure> {
+        // The bytes are UTF-8, so the copy's are (the field's invariant).
+        Ok(FrameString { bytes: self.bytes.try_clone_in(arena)? })
+    }
+
+    /// [`FrameString::try_clone_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn clone_in<'b>(&self, arena: &Arena<'b>) -> FrameString<'b> {
+        match self.try_clone_in(arena) {
+            Ok(copy) => copy,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
     /// Takes the last character off.
     pub fn pop(&mut self) -> Option<char> {
         let ch = self.as_str().chars().next_back()?;
@@ -200,6 +246,62 @@ impl<'a> FrameString<'a> {
     #[inline]
     pub fn sink<'s>(&'s mut self, arena: &Arena<'a>) -> FrameSink<'s, 'a> {
         FrameSink { string: self, arena: *arena }
+    }
+}
+
+mod private {
+    pub trait Sealed {}
+}
+
+/// A piece [`FrameString::extend`] takes: `char`, `&char` or `&str`. Sealed: the three are
+/// the stored `String`'s `Extend` items, and no other is meant.
+pub trait FramePiece: private::Sealed {
+    /// The fewest bytes `count` such pieces take, reserved before the first is written.
+    #[doc(hidden)]
+    fn least_bytes(count: usize) -> usize;
+
+    /// The piece at the end of `string`, all of it or, refused, none.
+    #[doc(hidden)]
+    fn try_push_onto<'a>(self, string: &mut FrameString<'a>, arena: &Arena<'a>) -> Result<(), AllocFailure>;
+}
+
+impl private::Sealed for char {}
+impl private::Sealed for &char {}
+impl private::Sealed for &str {}
+
+impl FramePiece for char {
+    #[inline]
+    fn least_bytes(count: usize) -> usize {
+        count
+    }
+
+    #[inline]
+    fn try_push_onto<'a>(self, string: &mut FrameString<'a>, arena: &Arena<'a>) -> Result<(), AllocFailure> {
+        string.try_push(arena, self)
+    }
+}
+
+impl FramePiece for &char {
+    #[inline]
+    fn least_bytes(count: usize) -> usize {
+        count
+    }
+
+    #[inline]
+    fn try_push_onto<'a>(self, string: &mut FrameString<'a>, arena: &Arena<'a>) -> Result<(), AllocFailure> {
+        string.try_push(arena, *self)
+    }
+}
+
+impl FramePiece for &str {
+    #[inline]
+    fn least_bytes(_count: usize) -> usize {
+        0
+    }
+
+    #[inline]
+    fn try_push_onto<'a>(self, string: &mut FrameString<'a>, arena: &Arena<'a>) -> Result<(), AllocFailure> {
+        string.try_push_str(arena, self)
     }
 }
 

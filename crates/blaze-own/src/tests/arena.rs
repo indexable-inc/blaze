@@ -10,6 +10,7 @@
 //! | `FrameVec` | `Plant::FrameRemoveSwaps` | frame_vec.rs, `FrameVec::remove`: `return self.raw.swap_remove(index);` |
 //! | `FrameVec` | `Plant::FrameReplaceRangeAppends` | frame_vec.rs, `try_replace_range`'s guard: `return;` under the plant |
 //! | `FrameString` | `Plant::FrameStringTruncateKeepsLen` | frame_string.rs, `FrameString::truncate`: `return;` under the plant |
+//! | `FrameString` | `Plant::FrameStringExtendTrustsHint` | frame_string.rs, `FrameString::try_extend`: the `items.take(..)` under the plant |
 //! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant, and `grow_in_place`'s early return |
 //! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
 //! | `FrameSortedMap` | `Plant::FrameSortedInsertAppends` | frame_sorted.rs, `FrameSortedMap::put`: the `at` the search gave (the plant puts a new key at the end) |
@@ -788,10 +789,36 @@ fn frame_string_case(tape: &Tape) -> Result<(), Broke> {
         let mut model = StdString::new();
         for _ in 0..tape.index(40, "steps") {
             let piece = *tape.pick(&PIECES, "piece").unwrap_or(&"");
-            match tape.below(7, "op") {
+            match tape.below(11, "op") {
                 0 | 1 => {
                     ours.push_str(&arena, piece);
                     model.push_str(piece);
+                }
+                6 => {
+                    // `chars()` promises a quarter of its bytes, so most of these chars are past
+                    // the size hint.
+                    let text = piece.repeat(tape.index(4, "times"));
+                    ours.extend(&arena, text.chars());
+                    model.extend(text.chars());
+                }
+                7 => {
+                    let chars: StdVec<char> = piece.repeat(tape.index(4, "times")).chars().collect();
+                    ours.try_extend(&arena, chars.iter())
+                        .map_err(|failure| Broke::Oracle(format!("try_extend of {chars:?} refused: {failure:?}")))?;
+                    model.extend(chars.iter());
+                }
+                8 => {
+                    // A filter promises nothing: every piece is past the size hint.
+                    let longest = tape.index(5, "longest");
+                    ours.extend(&arena, PIECES.iter().copied().filter(|p| p.len() <= longest));
+                    model.extend(PIECES.iter().copied().filter(|p| p.len() <= longest));
+                }
+                9 => {
+                    let elsewhere = testing::with_arena(|other| StdString::from(ours.clone_in(&other).as_str()));
+                    same("clone_in another arena", elsewhere.chars(), model.chars())?;
+                    let copy = ours.try_clone_in(&arena).map_err(|failure| Broke::Oracle(format!("try_clone_in refused: {failure:?}")))?;
+                    // The steps after go on with the copy.
+                    ours = copy;
                 }
                 2 => {
                     let ch = piece.chars().next().unwrap_or('z');
@@ -824,7 +851,8 @@ fn frame_string_case(tape: &Tape) -> Result<(), Broke> {
 }
 
 /// The refinement: `FrameString` matches std's `String` (multibyte text, cuts at boundaries, a
-/// `sink`'s writes) and never calls the arena back.
+/// `sink`'s writes, `extend` of chars, `&char`s and `&str`s past their size hints, a clone into
+/// this arena and another) and never calls the arena back.
 #[test]
 fn frame_string_matches_std() {
     blaze_sim::check(cases(300), frame_string_case);
@@ -835,6 +863,13 @@ fn frame_string_matches_std() {
 fn the_oracle_catches_a_truncate_that_cuts_nothing() {
     let run = |tape: &Tape, p: Plant| plant::with(p, || frame_string_case(tape));
     blaze_sim::control(cases(300), Plant::Clean, Plant::FrameStringTruncateKeepsLen, "differs from the model", run);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_string_matches_std`")]
+fn the_oracle_catches_a_string_extend_that_trusts_the_hint() {
+    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_string_case(tape));
+    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameStringExtendTrustsHint, "differs from the model", run);
 }
 
 #[test]
