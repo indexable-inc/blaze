@@ -117,6 +117,34 @@ use crate::names::expansion_texts::ExpansionTexts;
 use crate::run_names::Crate;
 use crate::work;
 
+/// Why engine_heads.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The error is written into the words of the refusal returned or filed for its tasks (head
+    /// notes and `CliError::Text` carry words).
+    SaidInRefusal,
+    /// One of several members' unread scopes: the first cause is said in the refusal, the rest
+    /// counted in it (`unread_count`).
+    CountedAfterFirst,
+    /// A member's own records unread while listing another crate's files: the member's own head
+    /// tasks and bodies are refused with this cause by name (the same `records_of`).
+    SaidByItsOwnTasks,
+    /// A listing record the store failed to read: the listing is made again from its records
+    /// (a pure function of them), counted `damaged`, and never put over.
+    ListingMadeAgain,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the refusal that is returned or filed; nothing goes on as if it had not failed",
+            Ignore::CountedAfterFirst => "counted-after-first: the refusal says the first member's cause and counts every other member whose scope was not read",
+            Ignore::SaidByItsOwnTasks => "said-by-its-own-tasks: the member's own head tasks and bodies are refused with this cause by name; here it only lists no file",
+            Ignore::ListingMadeAgain => "listing-made-again: a listing is a pure function of its crate's records, so one made again is the one the store held; counted damaged in the head-listings line and never put over",
+        }
+    }
+}
+
 /// A task's frame: its scope's records opened, its filing's scratch (blocks taken as used).
 const HEADS_FRAME: usize = 1 << 30;
 
@@ -281,9 +309,11 @@ impl<'r> HeadsScopeCache<'r> {
                 Ok(Ok(unopened))
             }
             Ok(Err(error)) => Ok(Err(crate::engine_bodies::CutWhy::Unreadable(error))),
-            Err(error) => Err(CliError::Text {
-                what: crate::engine_head_notes::leak(g, format_args!("`{}`: its check scope's crate `{name}` does not read from the store's snapshot: {error:?} (front_load.rs `present`)", list.root(at))),
-            }),
+            Err(error) => {
+                let what = crate::engine_head_notes::leak(g, format_args!("`{}`: its check scope's crate `{name}` does not read from the store's snapshot: {error:?} (front_load.rs `present`)", list.root(at)));
+                bstd::error::ignored(error, Ignore::SaidInRefusal);
+                Err(CliError::Text { what })
+            }
         }
     }
 }
@@ -906,7 +936,9 @@ impl HeadsStage {
                     }
                     Err(cause) => {
                         let cells = scope_cells(graph.name, &list, at, None, at_phase);
-                        pre_refused.push((idx, crate::engine_head_notes::leak(g, format_args!("its crate's check scope was not read: {cause}")), cells));
+                        let why = crate::engine_head_notes::leak(g, format_args!("its crate's check scope was not read: {cause}"));
+                        bstd::error::ignored(cause, Ignore::SaidInRefusal);
+                        pre_refused.push((idx, why, cells));
                     }
                 }
             }
@@ -1017,7 +1049,11 @@ impl HeadsStage {
                 }
                 // `scope_by_need_heads` reads the crate's own names record (ABSENT when its task failed)
                 // and the check scope the graph makes: both cells. Its cause printed, typed.
-                Err(cause) => refuse(task, crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}")), &scope_cells(graph.name, &list, at, None, at_phase), buffer),
+                Err(cause) => {
+                    let why = crate::engine_head_notes::leak(heap.alloc(), format_args!("its crate's check scope was not read: {cause}"));
+                    bstd::error::ignored(cause, Ignore::SaidInRefusal);
+                    refuse(task, why, &scope_cells(graph.name, &list, at, None, at_phase), buffer);
+                }
             }
         }
         // Source text belongs to its outline under either names-read strategy; only member crates
@@ -2811,7 +2847,10 @@ impl Listings {
                 Err(_) => Found::Fault,
             },
             Ok(None) => Found::Absent,
-            Err(_) => Found::Fault,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::ListingMadeAgain);
+                Found::Fault
+            }
         }
     }
 
@@ -3560,7 +3599,13 @@ fn member_subjects<'r, 'p, 'h>(
         // A member whose own records cannot be read lists no file here (its heads placed as a
         // dependency's, coarser, never missed); its typed cause is printed by the refusal of
         // that member's own head tasks and bodies.
-        let Ok((_, own_records)) = cache.records_of(read, cx, store, names, list, member, g) else { continue };
+        let own_records = match cache.records_of(read, cx, store, names, list, member, g) {
+            Ok((_, own_records)) => own_records,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::SaidByItsOwnTasks);
+                continue;
+            }
+        };
         let items = ItemsRecord::from_verified(own_records.items_proof, fa);
         let prefix = list.key(member).prefix();
         let root = list.root(member);
@@ -4037,7 +4082,10 @@ impl HeadsStage {
                 Err(cause) => {
                     every_member_read = false;
                     unread_count = unread_count.saturating_add(1);
-                    unread.get_or_insert_with(|| crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                    if unread.is_none() {
+                        unread = Some(crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                    }
+                    bstd::error::ignored(cause, Ignore::CountedAfterFirst);
                     continue;
                 }
             };
@@ -4074,7 +4122,10 @@ impl HeadsStage {
                     Err(cause) => {
                         every_member_read = false;
                         unread_count = unread_count.saturating_add(1);
-                        unread.get_or_insert_with(|| crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                        if unread.is_none() {
+                            unread = Some(crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                        }
+                        bstd::error::ignored(cause, Ignore::CountedAfterFirst);
                         continue;
                     }
                 };
@@ -4099,7 +4150,10 @@ impl HeadsStage {
                     Err(cause) => {
                         every_member_read = false;
                         unread_count = unread_count.saturating_add(1);
-                        unread.get_or_insert_with(|| crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                        if unread.is_none() {
+                            unread = Some(crate::engine_head_notes::leak(g, format_args!("its check scope was not read: {cause}")));
+                        }
+                        bstd::error::ignored(cause, Ignore::CountedAfterFirst);
                         continue;
                     }
                 };
@@ -4299,7 +4353,15 @@ impl HeadsStage {
             if !dep_members.is_empty() {
                 let mut pending_deps: Vec<([u8; 8], u32, usize), &Frame> = Vec::new_in(frame);
                 for member in dep_members.iter().copied() {
-                    let Ok((_, own_records)) = cache.records_of(read, cx, store, names, &list, member, g) else { continue };
+                    // As in `member_subjects`: a member whose own records cannot be read lists no
+                    // file here; its own head tasks and bodies are refused with the cause by name.
+                    let own_records = match cache.records_of(read, cx, store, names, &list, member, g) {
+                        Ok((_, own_records)) => own_records,
+                        Err(why) => {
+                            bstd::error::ignored(why, Ignore::SaidByItsOwnTasks);
+                            continue;
+                        }
+                    };
                     let items = ItemsRecord::from_verified(own_records.items_proof, fa);
                     let prefix = list.key(member).prefix();
                     let root = list.root(member);
