@@ -5,7 +5,9 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+# bstd's edition: `std` names bstd (crates/blaze-std); the crate stays `#![no_std]` on core and
+# blaze-own, its tests too.
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -14,6 +16,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# bstd, the `std` of the blaze edition.
+blaze-std.workspace = true
 # The allocator as a value and the owning types the record is made in.
 blaze-own.workspace = true
 # The pack form each crate's files are in, read in place; BLAKE3; a `.crate`'s record.

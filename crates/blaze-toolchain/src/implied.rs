@@ -1129,9 +1129,10 @@ mod tests {
     }
 
     /// A crate of `files` (pack path, text), its root the first.
-    fn files_of<'t>(files: &[(&str, &'t str)], cfg: Cfg<'_>) -> Result<RootFacts, std::string::String> {
+    fn files_of<'t>(files: &[(&str, &'t str)], cfg: Cfg<'_>) -> Result<RootFacts, blaze_own::AString<'static>> {
         let read = |p: &str| files.iter().find(|(path, _)| *path == p).map(|(_, text)| *text);
-        crate_facts(files[0].0, read, cfg, blaze_own::testing::heap().alloc()).map_err(|e| std::format!("{e}"))
+        let heap = blaze_own::testing::heap().alloc();
+        crate_facts(files[0].0, read, cfg, heap).map_err(|e| blaze_own::format_in!(heap, "{e}"))
     }
 
     /// The Reference, "Extern crate declarations": the item asks for its crate wherever it is
@@ -1139,8 +1140,7 @@ mod tests {
     /// `extern crate std;`): the row gets `std`. Under a `#[cfg]` that does not hold on the
     /// `mod` (or a `#![cfg]` in the file) it does not; the same file through an inline module,
     /// a `#[path]`, a `name/mod.rs`, a nested `name.rs` beside a non-root file, a block, and
-    /// `extern crate std as s` gets it; one in a `macro_rules!` body is no item. Prints
-    /// `crate facts: nested std=true, cfg'd off std=false`.
+    /// `extern crate std as s` gets it; one in a `macro_rules!` body is no item.
     #[test]
     fn an_extern_crate_in_any_module_file_is_an_edge() {
         let root = "#![no_std]\nextern crate alloc;\nmod rt;\n";
@@ -1181,12 +1181,11 @@ mod tests {
         assert!(missing.contains("`mod gone;`"), "{missing}");
         let two = files_of(&[("src/lib.rs", "mod x;\n"), ("src/x.rs", ""), ("src/x/mod.rs", "")], MAC).expect_err("two files");
         assert!(two.contains("E0761"), "{two}");
-        std::println!("crate facts: nested std={}, cfg'd off std={}", nested.extern_std, off.extern_std);
     }
 
     /// The Reference, "The `no_std` attribute" and "The `no_core` attribute": the root's inner
     /// attribute decides; comments, doc comments and other attributes around it do not.
-    /// CONTROL: a root with neither is `std`. Prints `implied: std core none core core`.
+    /// CONTROL: a root with neither is `std`.
     #[test]
     fn the_cutter_reads_no_std_and_no_core() {
         let plain = of("//! A crate.\npub struct Bits<S = Vec<u64>>(S);");
@@ -1202,15 +1201,13 @@ mod tests {
         // An inner attribute after the first item is not the root's: Rust refuses it there,
         // and it is not read as one.
         assert_eq!(of("pub fn f() {}\n#![no_std]").sysroot, ImplicitSysroot::Std);
-        std::println!("implied: {} {} {} {} {}", plain.sysroot.name(), no_std.sysroot.name(), no_core.sysroot.name(), shebang.sysroot.name(), raw.sysroot.name());
     }
 
     /// `cfg_attr(not(test), no_std)` (bstd's form, crates/blaze-std/src/lib.rs:101): `test` is
     /// not among a library unit's atoms, so it is `no_std`; libc's pair (vendor/libc
     /// lib.rs:219-220) under `rustc-dep-of-std` is `no_core`, without it `no_std`. A
     /// `cfg_attr` holding no sysroot attribute is not evaluated, so `debug_assertions` there
-    /// is no refusal; where it decides the sysroot, it is refused by name. Prints
-    /// `implied cfg_attr: bstd core, libc std-dep none, libc core, feature-gated std`.
+    /// is no refusal; where it decides the sysroot, it is refused by name.
     #[test]
     fn the_cutter_evaluates_cfg_attr_under_the_units_cfg() {
         assert_eq!(of("#![cfg_attr(not(test), no_std)]").sysroot, ImplicitSysroot::Core);
@@ -1227,15 +1224,13 @@ mod tests {
         assert_eq!(of("#![cfg_attr(debug_assertions, allow(dead_code))]").sysroot, ImplicitSysroot::Std);
         assert!(matches!(root_facts("#![cfg_attr(debug_assertions, no_std)]", MAC), Err(ImpliedRefused::ProfileAtom { name: "debug_assertions", line: 1 })));
         assert!(matches!(root_facts("#![cfg_attr(version(\"1.0\"), no_std)]", MAC), Err(ImpliedRefused::UnknownPredicate { name: "version", .. })));
-        std::println!("implied cfg_attr: bstd core, libc std-dep none, libc core, feature-gated std");
     }
 
     /// The Reference, "Extern crate declarations": `extern crate std;` in the root names
     /// `std` from the sysroot; under a false `#[cfg]` it is not there. blaze-own's form
     /// (lib.rs:98-100) under no feature names nothing; with `std` it names `std`.
     /// `extern crate self as std` and `extern "C"` are not sysroot crates; one in a nested
-    /// module asks for its crate too (`an_extern_crate_in_any_module_file_is_an_edge`). Prints
-    /// `implied externs: own std=false, own+std std=true`.
+    /// module asks for its crate too (`an_extern_crate_in_any_module_file_is_an_edge`).
     #[test]
     fn the_cutter_reads_the_roots_extern_crates() {
         let own = "#![no_std]\n#[cfg(any(test, feature = \"std\"))]\nextern crate std;\nextern crate alloc;\nextern \"C\" { fn f(); }\nmod m { extern crate core; }\nextern crate self as me;";
@@ -1246,7 +1241,6 @@ mod tests {
         assert!(with_std.extern_std, "CONTROL: under `std` it is live");
         let stacked = of("#![no_std]\n#[cfg(test)]\n#[macro_use]\nextern crate std;\nfn g<'a>(x: &'a u8) -> char { let _ = *x; '}' }\nextern crate core;");
         assert!(!stacked.extern_std && stacked.extern_core, "the `#[cfg(test)]` holds to its item only; a `'}}'` closes nothing");
-        std::println!("implied externs: own std={}, own+std std={}", plain.extern_std, with_std.extern_std);
     }
 
     /// The edges: a `std` row names core and std, a `no_std` one core (and alloc when it
@@ -1270,17 +1264,16 @@ mod tests {
         assert_eq!(first_in_cycle(&dag, blaze_own::testing::heap().alloc()).expect("memory"), None);
     }
 
-    fn manifest(sysroot: ImplicitSysroot) -> std::vec::Vec<u8> {
+    fn manifest(sysroot: ImplicitSysroot) -> AVec<'static, u8> {
         let crates = [CrateIn { name: "core", version: "0.0.0", edition: "2024", lib: "core", root: "src/lib.rs", dir: "core", role: Role::Core, pack_kind: 3, pack_len: 0, pack: [0; 32] }];
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot }];
         let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &units, cfg: &[] }];
-        record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record").to_vec()
+        record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record")
     }
 
     /// The unit row carries its sysroot; a manifest of the form before it (`BLZTCH02`, cut
     /// before the sysroot edge) is a typed refusal naming that form, never read as if its
-    /// zero byte meant something. CONTROL: the same bytes under this form open. Prints
-    /// `implied record: core; old form refused: BLZTCH02`.
+    /// zero byte meant something. CONTROL: the same bytes under this form open.
     #[test]
     fn the_row_holds_the_sysroot_and_an_old_manifest_is_refused() {
         let bytes = manifest(ImplicitSysroot::Core);
@@ -1294,6 +1287,5 @@ mod tests {
         old[body..].copy_from_slice(&digest);
         let refused = ToolchainView::open(&old, ToolchainView::id_of_bytes(&old)).err();
         assert_eq!(refused, Some(RecordRefused::OldForm { found: *b"BLZTCH02" }));
-        std::println!("implied record: {}; old form refused: BLZTCH02", row.sysroot.name());
     }
 }
