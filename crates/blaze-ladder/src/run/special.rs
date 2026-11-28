@@ -424,7 +424,7 @@ impl<'a> RootTable<'a> {
     /// The roots of a Rust start: `lang_start::<T>` (row 0) and `main` (row 1), `T` from
     /// `main`'s head, lowered in `store`; the shim's symbol.
     fn rust<'n, S: NamesSource<'n>>(&mut self, names: S, lang_start: blaze_id::ItemKey, main: blaze_id::ItemKey, store: &mut Store<'n>) -> Result<Symbol, RootsError> {
-        let mut keys = Keys::new();
+        let mut keys = Keys::new_in(store.tys.alloc());
         let start = rust_start(names, lang_start, main, store, &mut keys).map_err(RootsError::Start)?;
         let args = store.tys.intern_list(&[start.returns]).map_err(RootsError::Types)?;
         let lang_start = self.push("`lang_start::<T>`", checker_of(start.lang_start), args, store.tys.view())?;

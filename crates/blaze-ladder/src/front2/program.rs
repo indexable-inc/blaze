@@ -877,7 +877,7 @@ impl<'n> Front2Program<'n> {
             Starts::Tests(keys) | Starts::Within { roots: keys, .. } => super::linked::Linked::of_keys(names, keys, alloc),
         }
         .map_err(|e| Front2Refusal::Front(super::FrontError::Roots(e)))?;
-        let mut front = Front2::for_program(names, frame, user, &linked).map_err(Front2Refusal::Front)?;
+        let mut front = Front2::for_program_in(names, frame, user, &linked, alloc).map_err(Front2Refusal::Front)?;
         let mut roots: Vec<LibKey, Global> = Vec::new_in(Global);
         // Made before the roots: a Rust program's start reads `main`'s head (start.rs).
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
