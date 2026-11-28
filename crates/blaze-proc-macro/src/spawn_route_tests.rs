@@ -379,7 +379,7 @@ impl Files for NoFiles {
 /// Rule 77: the second spawn of one request is the record's, the executor asked once.
 #[test]
 fn recorded_answers_a_second_time_without_the_inner_executor() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let store = std::env::temp_dir().join(format!("blaze-spawn-records-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&store);
     std::fs::create_dir_all(&store).expect("a temporary folder");

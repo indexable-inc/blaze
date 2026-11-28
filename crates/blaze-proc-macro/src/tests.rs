@@ -325,7 +325,7 @@ fn run<'a>(setup: &Setup, index: u32, package: Arc<Package>, limits: Limits, all
 fn limited(body: &[u8], limits: Limits) -> CallError {
     let setup = setup(body, 1);
     let root = folder("limit");
-    match run(&setup, 0, package(&root, &[]), limits, Alloc::global()) {
+    match run(&setup, 0, package(&root, &[]), limits, blaze_own::testing::heap().alloc()) {
         Ok(_) => panic!("the module ran to its end"),
         Err(error) => error,
     }
@@ -334,7 +334,7 @@ fn limited(body: &[u8], limits: Limits) -> CallError {
 #[test]
 fn an_empty_module_runs_and_gives_the_empty_stream() {
     let setup = setup(&[], 1);
-    let produced = run(&setup, 0, package(&folder("empty"), &[]), Limits::STANDARD, Alloc::global()).expect("it runs");
+    let produced = run(&setup, 0, package(&folder("empty"), &[]), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
     assert!(produced.tokens.is_empty());
     assert!(produced.reads.list().is_empty());
 }
@@ -396,7 +396,7 @@ fn each_call_runs_in_a_fresh_instance() {
     let setup = setup(&body, 1);
     let root = folder("fresh");
     for call in 0..3 {
-        let ran = run(&setup, 0, package(&root, &[]), Limits::STANDARD, Alloc::global());
+        let ran = run(&setup, 0, package(&root, &[]), Limits::STANDARD, blaze_own::testing::heap().alloc());
         assert!(ran.is_ok(), "call {call}: {:?}", ran.err());
     }
 }
@@ -432,16 +432,16 @@ fn invalidation(setup: &Setup, tape: &Tape, plant: Plant) -> Result<(), Broke> {
     };
     write(&values)?;
     let before = package_of(&values);
-    let input = lex("struct A;", EDITION, Alloc::global()).map_err(|e| harness(&e))?;
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).map_err(|e| harness(&e))?;
     let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     for index in 0..4u32 {
-        let mut produced = run(setup, index, before.clone(), Limits::STANDARD, Alloc::global()).map_err(|e| harness(&e))?;
+        let mut produced = run(setup, index, before.clone(), Limits::STANDARD, blaze_own::testing::heap().alloc()).map_err(|e| harness(&e))?;
         let read: Vec<&str> = produced.reads.list().iter().map(|it| produced.reads.subject(it)).collect();
         if read != [SUBJECTS[index as usize]] {
             return Err(Broke::Oracle(format!("macro {index} recorded {read:?}, not [{:?}]", SUBJECTS[index as usize])));
         }
         if plant == Plant::UnrecordedRead {
-            produced.reads = Reads::new_in(Alloc::global());
+            produced.reads = Reads::new_in(blaze_own::testing::heap().alloc());
         }
         let base = base_key(&setup.module.wasm_sha256, &setup.module.macros[index as usize], EDITION, &call);
         keep(&store, base, &before, &produced).map_err(|e| harness(&e))?;
@@ -457,7 +457,7 @@ fn invalidation(setup: &Setup, tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let after = package_of(&values);
     for (index, changed) in changed.into_iter().enumerate() {
         let base = base_key(&setup.module.wasm_sha256, &setup.module.macros[index], EDITION, &call);
-        let found = find(&store, &base, &after, EDITION, Alloc::global()).map_err(|e| harness(&e))?;
+        let found = find(&store, &base, &after, EDITION, blaze_own::testing::heap().alloc()).map_err(|e| harness(&e))?;
         match (found.is_some(), changed) {
             (true, true) => return Err(Broke::Oracle(format!("stale: macro {index}'s record was found after {} changed", SUBJECTS[index]))),
             (false, false) => return Err(Broke::Oracle(format!("macro {index}'s record was lost, though {} did not change", SUBJECTS[index]))),
@@ -491,7 +491,7 @@ fn reader_outputs(setup: &Setup) -> Vec<Vec<u8>> {
     let pkg = package(&root, &[("FOO", "1")]);
     (0..4)
         .map(|index| {
-            let produced = run(setup, index, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs");
+            let produced = run(setup, index, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
             crate::record::table::row_bytes(&produced).expect("keepable")
         })
         .collect()
@@ -730,9 +730,9 @@ fn expand_importing(name: &str, body: &[u8], extra: &[&str]) -> Result<(), Strin
     let runtime = Runtime::new(blaze_own::testing::heap()).expect("the runtime");
     let module = module_in(&folder(name), wasm_importing(body, extra), 1);
     let loaded = runtime.load(&module).map_err(|e| format!("load: {e}"))?;
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
     let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
-    runtime.expand(&loaded, &module.macros[0], &call, EDITION, package(&folder(&format!("{name}-pkg")), &[]), Limits::STANDARD, Alloc::global()).map(drop).map_err(|e| format!("call: {e}"))
+    runtime.expand(&loaded, &module.macros[0], &call, EDITION, package(&folder(&format!("{name}-pkg")), &[]), Limits::STANDARD, blaze_own::testing::heap().alloc()).map(drop).map_err(|e| format!("call: {e}"))
 }
 
 /// Calls the first extra import as `path_unlink_file(3, "package/a.txt")` and traps unless it
@@ -815,11 +815,11 @@ fn a_module_importing_build_script_process_loads_and_refuses_spawn() {
 #[test]
 fn a_module_that_traps_fails_its_call_with_a_typed_error() {
     let setup = setup(&[op::UNREACHABLE], 1);
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
     let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let error = setup
         .runtime
-        .expand(&setup.loaded, &setup.module.macros[0], &call, EDITION, package(&folder("trap"), &[]), Limits::STANDARD, Alloc::global())
+        .expand(&setup.loaded, &setup.module.macros[0], &call, EDITION, package(&folder("trap"), &[]), Limits::STANDARD, blaze_own::testing::heap().alloc())
         .err()
         .expect("a trap is no expansion");
     assert!(matches!(error.error, CallError::Failed(_)), "{error:?}");
@@ -831,7 +831,7 @@ fn a_module_that_traps_fails_its_call_with_a_typed_error() {
     let mut procs = hook(&setup.runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
     procs.add_crate(key, "test-macros", "0.0.0", Ok(module(wasm(&[op::UNREACHABLE]), 1)));
     let def = proc_def(key, "m0");
-    let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), Alloc::global()).err().expect("refused");
+    let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), blaze_own::testing::heap().alloc()).err().expect("refused");
     assert_eq!(host.why, blaze_expand::HostWhy::Failed);
     let findings = procs.take_findings();
     let base = base_key(&setup.module.wasm_sha256, &setup.module.macros[0], EDITION, &call);
@@ -845,12 +845,12 @@ fn a_module_that_traps_fails_its_call_with_a_typed_error() {
 /// control is that encoding: it must differ, or the equality proves nothing.
 #[test]
 fn an_attribute_without_arguments_gets_an_empty_stream() {
-    let item = lex("fn f() {}", EDITION, Alloc::global()).expect("the item lexes");
-    let empty = blaze_expand::TokenStream::new_in(Alloc::global());
+    let item = lex("fn f() {}", EDITION, blaze_own::testing::heap().alloc()).expect("the item lexes");
+    let empty = blaze_expand::TokenStream::new_in(blaze_own::testing::heap().alloc());
     let served = |kind, attr_args| {
         let mut run_input = Vec::new();
         let call = ProcCall { kind, input: &item, attr_args, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
-        crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).expect("served");
+        crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, blaze_own::testing::heap().alloc(), &mut run_input).expect("served");
         run_input
     };
     let bare = served(ProcKind::Attr, None);
@@ -859,7 +859,7 @@ fn an_attribute_without_arguments_gets_an_empty_stream() {
     // Arguments on a call that takes none are refused, not dropped.
     let mut run_input = Vec::new();
     let call = ProcCall { kind: ProcKind::Derive, input: &item, attr_args: Some(&empty), file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
-    let refused = crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).err();
+    let refused = crate::server::Server::new(EDITION, crate::server::ServerLimits::STANDARD, &call, blaze_own::testing::heap().alloc(), &mut run_input).err();
     assert!(matches!(refused, Some(crate::server::ServerError::ArgumentsOnNonAttribute { kind: ProcKind::Derive })), "{refused:?}");
 }
 
@@ -870,19 +870,19 @@ fn an_answer_of_a_previous_host_version_is_not_read() {
     let setup = setup(&[], 1);
     let root = folder("host-version");
     let pkg = package(&root, &[]);
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
     let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
-    let produced = run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs");
+    let produced = run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
     let export = &setup.module.macros[0];
     let old = crate::record::base_key_under(crate::record::HOST_VERSION - 1, &setup.module.wasm_sha256, export, EDITION, &call);
     let now = base_key(&setup.module.wasm_sha256, export, EDITION, &call);
     assert_ne!(old, now);
     let old_store = records_at(&folder("host-version-old"));
     keep(&old_store, old, &pkg, &produced).expect("kept under the old version");
-    assert!(find(&old_store, &now, &pkg, EDITION, Alloc::global()).expect("read").is_none(), "the old host's answer was read");
+    assert!(find(&old_store, &now, &pkg, EDITION, blaze_own::testing::heap().alloc()).expect("read").is_none(), "the old host's answer was read");
     let store = records_at(&folder("host-version-now"));
     keep(&store, now, &pkg, &produced).expect("kept under this version");
-    assert!(find(&store, &now, &pkg, EDITION, Alloc::global()).expect("read").is_some(), "control: this version's answer is found");
+    assert!(find(&store, &now, &pkg, EDITION, blaze_own::testing::heap().alloc()).expect("read").is_some(), "control: this version's answer is found");
 }
 
 /// `Span::file`'s read (sandbox.rs `CALL_FILE`) is the call's, not the package's: an answer
@@ -900,32 +900,32 @@ fn a_kept_answer_that_read_the_calls_file_is_found_only_in_that_file() {
 
     let setup = setup(&[], 1);
     let pkg = package(&folder("call-file"), &[]);
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
     let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok("crates/a/src/lib.rs"), call_path: CallPath::Written };
     let base = base_key(&setup.module.wasm_sha256, &setup.module.macros[0], EDITION, &call);
-    let mut reads = Reads::new_in(Alloc::global());
+    let mut reads = Reads::new_in(blaze_own::testing::heap().alloc());
     reads.push(ReadKind::ProcMacro, CALL_FILE, ReadAnswer::Digest(call_file_digest("crates/a/src/lib.rs"))).expect("the read fits");
-    let read_file = Produced { reads, ..run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs") };
+    let read_file = Produced { reads, ..run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs") };
     let store = records_at(&folder("call-file-store"));
     keep(&store, base, &pkg, &read_file).expect("kept");
 
     let results = table::open(&store, table::crate_name(&pkg), blaze_own::testing::heap().shared()).expect("the table opens");
     let verdicts = table::Verdicts::of(&results);
-    let found = |file: Option<&str>| results.find(&store, &base, &pkg, &verdicts, file, EDITION, Alloc::global()).expect("read").is_some();
+    let found = |file: Option<&str>| results.find(&store, &base, &pkg, &verdicts, file, EDITION, blaze_own::testing::heap().alloc()).expect("read").is_some();
     assert!(found(Some("crates/a/src/lib.rs")), "the real case: a call in the file the answer read");
     assert!(!found(Some("crates/b/src/lib.rs")), "the twin: the call moved to another file runs again");
     assert!(found(Some("crates/a/src/lib.rs")), "a's verdict again: b's was not kept as the package's");
     assert!(!found(None), "a host that answers no file finds nothing that read it");
 
     // Control: the answer read nothing of the call; found wherever the call is.
-    let plain = run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs");
+    let plain = run(&setup, 0, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
     assert!(plain.reads.list().iter().all(|read| plain.reads.subject(read) != CALL_FILE), "the module asks no file");
     let plain_store = records_at(&folder("call-file-plain"));
     keep(&plain_store, base, &pkg, &plain).expect("kept");
     let results = table::open(&plain_store, table::crate_name(&pkg), blaze_own::testing::heap().shared()).expect("the table opens");
     let verdicts = table::Verdicts::of(&results);
     for file in [Some("crates/a/src/lib.rs"), Some("crates/b/src/lib.rs")] {
-        assert!(results.find(&plain_store, &base, &pkg, &verdicts, file, EDITION, Alloc::global()).expect("read").is_some(), "{file:?}");
+        assert!(results.find(&plain_store, &base, &pkg, &verdicts, file, EDITION, blaze_own::testing::heap().alloc()).expect("read").is_some(), "{file:?}");
     }
 }
 
@@ -947,7 +947,7 @@ fn where_a_call_and_its_tokens_were_written_is_in_the_base_key() {
     // Both streams pushed alike, so their text and kinds are the same bytes and only the
     // contexts differ.
     let item = |made: bool| {
-        let mut stream = blaze_expand::TokenStream::new_in(Alloc::global());
+        let mut stream = blaze_expand::TokenStream::new_in(blaze_own::testing::heap().alloc());
         let ctx = if made {
             let site = DefSite { krate: crate::hook::crate_key("m"), module: None };
             let mark = Mark { of: MarkOf::This, transparency: Transparency::SemiOpaque, edition: EDITION, site, local_inner: false };
@@ -969,7 +969,7 @@ fn where_a_call_and_its_tokens_were_written_is_in_the_base_key() {
 /// `0..=1` reaches a macro as rustc gives it: `0`, then `.` `.` joint and `=` alone, then `1`.
 #[test]
 fn a_range_in_an_attribute_lexes_as_rustc_lexes_it() {
-    let stream = lex("num_args(0..=1)", EDITION, Alloc::global()).expect("lexes");
+    let stream = lex("num_args(0..=1)", EDITION, blaze_own::testing::heap().alloc()).expect("lexes");
     let shown: Vec<String> = (0..stream.len()).map(|i| format!("{:?} {:?}", stream.tokens()[i].kind, stream.text_at(i))).collect();
     let text: Vec<&str> = (0..stream.len()).map(|i| stream.text_at(i)).collect();
     assert!(text.contains(&"0") && text.contains(&"1"), "{shown:#?}");
@@ -991,7 +991,7 @@ fn proc_def(krate: blaze_id::CrateItemKey, name: &str) -> blaze_expand::MacroDef
         local_inner: blaze_expand::LocalInner::No,
         transparency: None,
     };
-    blaze_expand::MacroDefinition::proc_macro(krate, ProcKind::FnLike, name, &[], at, Alloc::global()).expect("a definition")
+    blaze_expand::MacroDefinition::proc_macro(krate, ProcKind::FnLike, name, &[], at, blaze_own::testing::heap().alloc()).expect("a definition")
 }
 
 /// A crate with no module is one finding naming it and its version, however many calls meet it.
@@ -1004,11 +1004,11 @@ fn a_missing_module_is_one_finding_per_crate() {
     let mut procs = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
     let missing = crate::module::ModuleError::Missing { name: "gone-macros".to_owned(), version: "1.2.3".to_owned(), key: "absent".to_owned() };
     procs.add_crate(key, "gone-macros", "1.2.3", Err(missing));
-    let input = lex("x", EDITION, Alloc::global()).expect("the input lexes");
+    let input = lex("x", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
     let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let def = proc_def(key, "m0");
     for _ in 0..5 {
-        let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), Alloc::global()).err().expect("refused");
+        let host = procs.run(&def, &call, EDITION, &package(&store_dir, &[]), blaze_own::testing::heap().alloc()).err().expect("refused");
         assert_eq!(host.why, blaze_expand::HostWhy::Refused);
     }
     let findings = procs.take_findings();
@@ -1125,7 +1125,7 @@ fn comptime_patch_expands_serde_without_module_and_counts_declined() {
         "Serialize",
         &["serde"],
         at,
-        Alloc::global(),
+        blaze_own::testing::heap().alloc(),
     )
     .expect("Serialize def");
     let de_def = blaze_expand::MacroDefinition::proc_macro(
@@ -1134,7 +1134,7 @@ fn comptime_patch_expands_serde_without_module_and_counts_declined() {
         "Deserialize",
         &["serde"],
         at,
-        Alloc::global(),
+        blaze_own::testing::heap().alloc(),
     )
     .expect("Deserialize def");
 
@@ -1144,24 +1144,24 @@ fn comptime_patch_expands_serde_without_module_and_counts_declined() {
     let input = lex(
         "#[serde(rename_all = \"camelCase\")] pub struct Config { pub max_retries: u32, pub endpoint: String }",
         EDITION,
-        Alloc::global(),
+        blaze_own::testing::heap().alloc(),
     )
     .expect("input lexes");
     let call = ProcCall { kind: ProcKind::Derive, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let pkg = package(&store_dir, &[]);
 
-    let ser_out = procs.run(&ser_def, &call, EDITION, &pkg, Alloc::global()).expect("Serialize expands at comptime");
+    let ser_out = procs.run(&ser_def, &call, EDITION, &pkg, blaze_own::testing::heap().alloc()).expect("Serialize expands at comptime");
     assert!(!ser_out.tokens.is_empty());
-    let de_out = procs.run(&de_def, &call, EDITION, &pkg, Alloc::global()).expect("Deserialize expands at comptime");
+    let de_out = procs.run(&de_def, &call, EDITION, &pkg, blaze_own::testing::heap().alloc()).expect("Deserialize expands at comptime");
     assert!(!de_out.tokens.is_empty());
     assert_eq!(procs.comptime_patch_stats().hits, 2);
     assert_eq!(procs.comptime_patch_stats().declined, 0);
 
     // Exotic `#[serde(tag = "type")]` is declined by the predicate: the real macro's call,
     // which has no module here, so it is refused as a missing module (not a patch bug).
-    let exotic = lex("#[serde(tag = \"type\")] pub enum Msg { A { x: u32 } }", EDITION, Alloc::global()).unwrap();
+    let exotic = lex("#[serde(tag = \"type\")] pub enum Msg { A { x: u32 } }", EDITION, blaze_own::testing::heap().alloc()).unwrap();
     let exotic_call = ProcCall { kind: ProcKind::Derive, input: &exotic, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
-    assert!(procs.run(&ser_def, &exotic_call, EDITION, &pkg, Alloc::global()).is_err());
+    assert!(procs.run(&ser_def, &exotic_call, EDITION, &pkg, blaze_own::testing::heap().alloc()).is_err());
     assert_eq!(procs.comptime_patch_stats().declined, 1);
     assert_eq!(procs.comptime_patch_stats().bugs, 0);
     assert!(
@@ -1174,7 +1174,7 @@ fn comptime_patch_expands_serde_without_module_and_counts_declined() {
     let mut off = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::Off);
     off.add_crate(key, "serde_derive", "1.0.219", Err(missing()));
     assert!(matches!(off.refusal_of(&ser_def), Some(crate::hook::Finding::MissingModule { .. })));
-    assert!(off.run(&ser_def, &call, EDITION, &pkg, Alloc::global()).is_err());
+    assert!(off.run(&ser_def, &call, EDITION, &pkg, blaze_own::testing::heap().alloc()).is_err());
     assert_eq!(off.comptime_patch_stats().hits + off.comptime_patch_stats().declined, 0);
 }
 
@@ -1199,12 +1199,12 @@ fn hook_command(setup: &Setup, store_dir: &Path, packages: &[Arc<Package>; 2], o
     let key = crate::hook::crate_key(&setup.module.key);
     let mut procs = hook(&setup.runtime, &records, limits, crate::hook::ComptimePatch::On);
     procs.add_crate(key, "test-macros", "0.0.0", Ok(reader_in(&setup.module.dir)));
-    let input = lex("struct A;", EDITION, Alloc::global()).expect("the input lexes");
+    let input = lex("struct A;", EDITION, blaze_own::testing::heap().alloc()).expect("the input lexes");
     let call = ProcCall { kind: ProcKind::FnLike, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     let mut rows = vec![None; 8];
     for (package, index) in order {
         let def = proc_def(key, &format!("m{index}"));
-        let produced = procs.run(&def, &call, EDITION, &packages[*package], Alloc::global());
+        let produced = procs.run(&def, &call, EDITION, &packages[*package], blaze_own::testing::heap().alloc());
         rows[package * 4 + *index as usize] = produced.ok().map(|it| table::row_bytes(&it).expect("keepable"));
     }
     (rows, procs.keep_all().unwrap_or_else(|error| panic!("the tables are kept: {error}")))
@@ -1287,7 +1287,7 @@ fn the_same_call_on_two_workers_gives_equal_bytes() {
     std::fs::write(root.join("a.txt"), "alpha").expect("a file");
     let pkg = package(&root, &[("FOO", "1")]);
     let bytes = |index: u32| {
-        let produced = run(&setup, index, Arc::clone(&pkg), Limits::STANDARD, Alloc::global()).expect("it runs");
+        let produced = run(&setup, index, Arc::clone(&pkg), Limits::STANDARD, blaze_own::testing::heap().alloc()).expect("it runs");
         crate::record::table::row_bytes(&produced).expect("keepable")
     };
     for index in 0..3 {
@@ -1317,7 +1317,7 @@ impl blaze_expand::ExpandCx for Forged {
         Ok(blaze_expand::Place::Number(1))
     }
     fn run_proc_macro<'a>(&self, _: &blaze_expand::MacroDefinition<'_>, _: ProcCall<'_>, _: Alloc<'a>) -> Result<Produced<'a>, blaze_expand::HostError> {
-        Ok((self.0)(Alloc::global()))
+        Ok((self.0)(blaze_own::testing::heap().alloc()))
     }
 }
 
@@ -1362,15 +1362,15 @@ fn forged_proc_macro_output_is_refused_by_the_expander() {
     ];
     let key = crate::hook::crate_key("forged");
     let def = proc_def(key, "m");
-    let input = lex("a b", EDITION, Alloc::global()).expect("lexes");
+    let input = lex("a b", EDITION, blaze_own::testing::heap().alloc()).expect("lexes");
     let site = blaze_expand::CallSite { edition: EDITION, panic_edition: EDITION, ctx: blaze_expand::Ctx::root(EDITION) };
     let call = blaze_expand::Call { kind: blaze_expand::CallKind::FnLike { args: &input }, site, eager: blaze_expand::Eager::plain() };
     for (what, make) in cases {
-        let result = blaze_expand::expand(&def, &call, &Forged(make), Alloc::global());
+        let result = blaze_expand::expand(&def, &call, &Forged(make), blaze_own::testing::heap().alloc());
         assert!(result.is_err(), "{what}: accepted");
     }
     // The control: a well-formed output of the same shapes is taken.
-    let fine = blaze_expand::expand(&def, &call, &Forged(|a| forged("x", &[O::Input(1)], b"", &[], a)), Alloc::global());
+    let fine = blaze_expand::expand(&def, &call, &Forged(|a| forged("x", &[O::Input(1)], b"", &[], a)), blaze_own::testing::heap().alloc());
     assert!(fine.is_ok(), "{:?}", fine.err());
 }
 
