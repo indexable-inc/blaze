@@ -50,7 +50,6 @@
 //!
 //! A new stage: no existing producer's output changes, no key domain is bumped.
 
-use std::alloc::Global;
 use std::boxed::Box;
 use std::vec::Vec;
 
@@ -651,7 +650,7 @@ fn walk_top<'n, S: NamesSource<'n>>(names: S, key: LibKey, alloc: Alloc<'n>) -> 
 /// under its own local item key and shown by its whole path, pushed onto `found` beside the
 /// module-level candidates. One needed as the entry whose key the text does not give is
 /// refused by name ([`Unkeyed`]).
-pub(super) fn nested_entries<'n, S: NamesSource<'n>>(names: S, alloc: Alloc<'n>, found: &mut Vec<(u8, LibKey, Box<str>), Global>) -> Result<(), Front2Refusal> {
+pub(super) fn nested_entries<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(names: S, alloc: Alloc<'n>, found: &mut Vec<(u8, LibKey, Box<str>), A>) -> Result<(), Front2Refusal> {
     for key in tops(names, alloc)? {
         let Some((walked, top)) = walk_top(names, key, alloc)? else { continue };
         for e in walked.exports.iter() {
