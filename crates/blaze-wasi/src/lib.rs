@@ -23,8 +23,8 @@
 //!   its system to each call, and keeps the [`Stop`] a call ended with.
 //! - **The calls.** [`link`] defines [`FUNCTIONS`], the WASI p1 calls every guest may import:
 //!   the reads, stdio, clocks and exits a sandboxed macro or build script is served, nothing
-//!   that writes the file system. (The seed's own ABI, module `blaze_seed`, went with the seed
-//!   runner that was its one embedder.)
+//!   that writes the file system. The `blaze_seed` ABI's names are in [`seed`]; its one embedder
+//!   is the proc-macro host (blaze-proc-macro `host.rs`), which defines the calls itself.
 //! - **Descriptors.** Every embedder preopens one directory, `/` ([`ROOT`]), at [`ROOT_FD`];
 //!   0, 1 and 2 are stdio.
 //!
@@ -44,6 +44,7 @@ extern crate alloc;
 use alloc::{string::String, string::ToString};
 mod calls;
 mod layout;
+pub mod seed;
 
 use core::fmt;
 
