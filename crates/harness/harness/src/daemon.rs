@@ -12,7 +12,7 @@ use harness_proto::frame::{T_CBOR, T_DATA};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1047,7 +1047,7 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     let watch = {
         let late = late.clone();
         std::thread::Builder::new().name(format!("aside-wait-{}", s.id)).spawn(move || {
-            if over.recv_timeout(std::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            if over.recv_timeout(core::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 late.store(true, Ordering::Relaxed);
                 let _ = chat::PidKiller(pid).kill();
             }
@@ -1110,7 +1110,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     {
         let d = d.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+            let mut tick = tokio::time::interval(core::time::Duration::from_millis(250));
             let mut n = 0u64;
             loop {
                 tick.tick().await;
@@ -1164,7 +1164,7 @@ fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     let frame = harness_proto::frame::frame(T_CBOR, &message, a);
     let sent = s
         .set_nonblocking(false)
-        .and_then(|()| s.set_write_timeout(Some(std::time::Duration::from_secs(1))))
+        .and_then(|()| s.set_write_timeout(Some(core::time::Duration::from_secs(1))))
         .and_then(|()| s.write_all(&frame))
         .and_then(|()| s.flush());
     if let Err(e) = sent {
@@ -1173,7 +1173,7 @@ fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
 }
 
 /// What a panic said.
-fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+fn panic_text(p: &(dyn core::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_owned())
 }
 
@@ -1309,7 +1309,7 @@ async fn watch(mut r: tokio::net::unix::OwnedReadHalf, mut w: tokio::net::unix::
                 }
                 let generation = *rx.borrow_and_update();
                 send(&mut w, &Down::Changed { generation }, a).await?;
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(core::time::Duration::from_millis(50)).await;
             }
             _ = frame_io::read(&mut r, a) => return Ok(()),
         }

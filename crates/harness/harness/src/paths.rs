@@ -26,8 +26,8 @@ pub enum KernelMissing {
     NoExe(std::io::Error),
 }
 
-impl std::fmt::Display for KernelMissing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for KernelMissing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         const HOW: &str = "set HARNESS_ROOT to the directory holding src/mcp.ts (crates/harness/mcp in a blaze checkout)";
         match self {
             Self::Env(p) => write!(f, "harness's kernel: HARNESS_ROOT is {}, which has no {KERNEL}; {HOW}", p.display()),
@@ -41,7 +41,7 @@ impl std::fmt::Display for KernelMissing {
     }
 }
 
-impl std::error::Error for KernelMissing {}
+impl core::error::Error for KernelMissing {}
 
 /// Find the kernel's directory: $HARNESS_ROOT, else the `mcp` directory beside (or, from the repository root,
 /// `crates/harness/mcp` under) the nearest ancestor of the running binary that has one (`target*/<profile>/harness` at

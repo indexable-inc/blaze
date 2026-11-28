@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
 use std::io::Write;
-use std::time::Duration;
+use core::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -89,8 +89,8 @@ pub struct NoHello {
     pub sock: std::path::PathBuf,
 }
 
-impl std::fmt::Display for NoHello {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NoHello {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let pid = self.pid.map_or("unknown".to_owned(), |p| p.to_string());
         write!(
             f,
@@ -102,7 +102,7 @@ impl std::fmt::Display for NoHello {
     }
 }
 
-impl std::error::Error for NoHello {}
+impl core::error::Error for NoHello {}
 
 /// Open a connection: this client's hello, and the daemon's (an error naming both schemas when they differ), within
 /// [`HELLO_WAIT`] ([`NoHello`] past it). The messages are held in `a`.

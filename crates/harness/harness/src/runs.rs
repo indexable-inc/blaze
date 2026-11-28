@@ -22,7 +22,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -217,7 +217,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                             }
                         } else {
                             push_stage(&mut stages, text)?;
-                            out.push((op, std::mem::take(&mut stages)));
+                            out.push((op, core::mem::take(&mut stages)));
                             op = k;
                         }
                     }
@@ -800,7 +800,7 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         let done = !store().live.lock().contains_key(id);
         let (mut data, total) = read_concat(&files, offset, max)?;
         // Don't split a UTF-8 character across reads.
-        let keep = match std::str::from_utf8(&data) {
+        let keep = match core::str::from_utf8(&data) {
             Ok(_) => data.len(),
             Err(e) if e.error_len().is_none() && !(done && offset + data.len() as u64 >= total) => e.valid_up_to(),
             Err(_) => data.len(),

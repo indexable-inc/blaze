@@ -281,7 +281,7 @@ fn fetch(url: &str, a: H) -> PageMeta {
 /// Icon `src` saved under `$HARNESS_HOME/peek/` as a PNG or JPEG, by a hash of its URL (pages of one site share it), its
 /// path; None when it could not be fetched or is no picture the app draws. A failure is kept [`FAILED_TTL`] seconds.
 fn save_icon(src: &str) -> Option<String> {
-    use std::hash::{Hash, Hasher};
+    use core::hash::{Hash, Hasher};
     static FAILED: Mutex<BTreeMap<String, f64>> = Mutex::new(BTreeMap::new());
     if FAILED.lock().get(src).is_some_and(|at| now() - at < FAILED_TTL) {
         return None;
@@ -340,7 +340,7 @@ fn sips_png(_: &[u8], _: &std::path::Path) -> Option<()> {
 
 /// `src` saved under `$HARNESS_HOME/peek/` by a hash of its URL, its path; None when it could not be fetched.
 fn save_image(src: &str) -> Option<String> {
-    use std::hash::{Hash, Hasher};
+    use core::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut h);
     let dir = crate::paths::home().join("peek");

@@ -55,7 +55,7 @@ fn conn() -> MutexGuard<'static, Connection> {
         let c = Connection::open(path()).expect("open harness.db");
         c.pragma_update(None, "journal_mode", "wal").expect("wal");
         c.pragma_update(None, "synchronous", "normal").ok();
-        c.busy_timeout(std::time::Duration::from_secs(5)).ok();
+        c.busy_timeout(core::time::Duration::from_secs(5)).ok();
         c.execute_batch(SCHEMA).expect("harness.db schema");
         Mutex::new(c)
     })
