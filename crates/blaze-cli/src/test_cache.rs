@@ -1782,7 +1782,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         match self.lent.get(&key) {
             Ok(Some(lend)) if lend.tag == TestRun::TAG => Ok(matches!(result::open(lend.bytes), Ok(Verdict::Pass(_)))),
             Ok(_) => Ok(false),
-            Err(_) => Ok(false),
+            // A store that fails to read is the store's error by name, never "no pass here".
+            Err(why) => Err(DriveError::CacheStore { what: "reading a test's pass record", why: CacheError::Store(why) }),
         }
     }
 
