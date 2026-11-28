@@ -325,7 +325,7 @@ fn acquire_spin(held: &AtomicBool, class: usize, tag: Tag) -> SpinGuard<'_> {
             if yields > YIELDS {
                 stuck(class, tag);
             }
-            std::thread::yield_now();
+            blaze_own::spin::Yield::yield_now(&crate::sync::OsYield);
         }
     }
 }

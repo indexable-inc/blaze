@@ -13,8 +13,8 @@ use blaze_own::spin::{OnceCell, OnceCellError, OnceCellOpts, SPIN_ROUNDS, Stuck,
 
 /// How a spinning wait of this crate gives its thread up: blaze-sys's `sched_yield` on Unix
 /// (rule 75: the system call is blaze-sys's, named here once), the model checker's schedule
-/// point under `cfg(blaze_check)`, and a spin hint where there is no scheduler to ask (Windows
-/// until blaze-sys has `SwitchToThread`, wasm's one thread).
+/// point under `cfg(blaze_check)`, and nothing where there is no scheduler to ask (Windows until
+/// blaze-sys has `SwitchToThread`, wasm's one thread).
 #[derive(Clone, Copy)]
 pub(crate) struct OsYield;
 
@@ -27,8 +27,7 @@ impl Yield for OsYield {
         // its bound still ends it.
         #[cfg(all(not(blaze_check), any(target_os = "linux", target_os = "macos")))]
         let _ = blaze_sys::posix::proc::sched_yield();
-        #[cfg(all(not(blaze_check), not(any(target_os = "linux", target_os = "macos"))))]
-        core::hint::spin_loop();
+        // Elsewhere nothing to ask: the wait's own spins are the whole back-off.
     }
 }
 
@@ -52,6 +51,35 @@ pub(crate) fn once_value<T, E>(got: Result<T, OnceCellError<E>>) -> Result<T, E>
         Ok(value) => Ok(value),
         Err(OnceCellError::Failed(error)) => Err(error),
         Err(OnceCellError::Stuck(stuck)) => stuck_once(stuck),
+    }
+}
+
+/// Ends the process now, no destructor run: for the few states no job's failure can contain (a
+/// count past its bound, which is wrong for every owner; a free list that would hand one range to
+/// two owners). blaze-sys's `abort` on Unix; Windows' `TerminateProcess` of this process; a trap
+/// on wasm.
+#[cold]
+#[inline(never)]
+pub(crate) fn abort() -> ! {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        blaze_sys::posix::signal::abort()
+    }
+    #[cfg(windows)]
+    {
+        use blaze_sys::windows::threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: ends this process (the pseudo-handle `GetCurrentProcess` names it); nothing
+        // runs after.
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 3) };
+        unreachable!("TerminateProcess of the calling process returned")
+    }
+    #[cfg(all(not(any(target_os = "linux", target_os = "macos", windows)), target_arch = "wasm64"))]
+    {
+        core::arch::wasm64::unreachable()
+    }
+    #[cfg(all(not(any(target_os = "linux", target_os = "macos", windows)), target_arch = "wasm32"))]
+    {
+        core::arch::wasm32::unreachable()
     }
 }
 
