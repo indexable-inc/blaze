@@ -476,10 +476,18 @@ impl<'r, T> IntoIterator for &'r FrameDeque<'_, T> {
 }
 
 /// The values of a [`FrameDeque`] front to back ([`FrameDeque::iter`]).
-#[derive(Clone)]
 pub struct Iter<'r, T> {
     first: core::slice::Iter<'r, T>,
     rest: core::slice::Iter<'r, T>,
+}
+
+// Not derived: a derive would ask `T: Clone`, and the iterator copies only two slice
+// iterators (the `Debug` impl clones it for any `T: Debug`).
+impl<T> Clone for Iter<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Iter { first: self.first.clone(), rest: self.rest.clone() }
+    }
 }
 
 impl<'r, T> Iterator for Iter<'r, T> {

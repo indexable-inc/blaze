@@ -108,7 +108,9 @@ fn put_clones_and_collects_into_the_arena() -> Result<(), Broke> {
     in_arena(|arena| {
         let cloned = arena.put_slice_clone(&[Plain(1), Plain(2)]);
         cloned[0].0 = 9;
-        let collected = arena.put_iter((0..3).map(Plain));
+        // An array's iterator: `put_iter` needs an exact length, which `Range<u64>` does not
+        // promise (std implements `ExactSizeIterator` for ranges of at most 32-bit integers).
+        let collected = arena.put_iter([0, 1, 2].into_iter().map(Plain));
         let none = arena.put_iter(core::iter::empty::<Plain>());
         let units = arena.put_iter([(), (), ()]);
         same("put_slice_clone", cloned.iter().cloned(), [Plain(9), Plain(2)].into_iter())?;
@@ -400,7 +402,8 @@ fn a_frame_box_drops_what_it_owns_once() -> Result<(), Broke> {
         drop(cloned);
         tokens::check(0)?;
 
-        let collected = FrameBox::from_iter_in(&arena, (0..3).map(Token::new));
+        // An array's iterator: an exact length, which `Range<u64>` does not promise.
+        let collected = FrameBox::from_iter_in(&arena, [0, 1, 2].into_iter().map(Token::new));
         let none = FrameBox::from_iter_in(&arena, core::iter::empty::<Token>());
         same("a collected box", collected.iter().map(|t| t.value), 0..3)?;
         same("an empty box", [none.len()].into_iter(), [0].into_iter())?;
@@ -1102,13 +1105,13 @@ fn frame_flat_case(tape: &Tape) -> Result<(), Broke> {
                     let v = tape.below(1000, "v");
                     let row: StdVec<u64> = (0..n as u64).map(|i| v + i).collect();
                     if lists.push_row(&arena, row.iter().map(|&x| Token::new(x))) != model_lists.len() {
-                        return Err(Broke::Oracle(String::from("push_row: the index differs from the model")));
+                        return Err(Broke::Oracle(StdString::from("push_row: the index differs from the model")));
                     }
                     model_lists.push(row);
                 }
                 2 | 3 => {
                     if texts.pop() != model_texts.pop().is_some() || lists.pop_row() != model_lists.pop().is_some() {
-                        return Err(Broke::Oracle(String::from("pop: differs from the model")));
+                        return Err(Broke::Oracle(StdString::from("pop: differs from the model")));
                     }
                 }
                 4 => {

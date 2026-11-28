@@ -390,7 +390,10 @@ impl<'a> Alloc<'a> {
 #[cfg(any(test, feature = "std"))]
 #[allow(blaze::std_use, reason = "the `std` feature's bridge to Rust's heap alone (above)")]
 mod global {
-    use std::alloc::Global;
+    // The bridge's own `std` (the root names it for tests alone).
+    extern crate std;
+
+    use self::std::alloc::Global;
 
     use super::{Alloc, Erased, SharedAlloc};
     use crate::Vec;

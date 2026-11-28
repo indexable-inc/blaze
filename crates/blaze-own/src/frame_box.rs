@@ -49,7 +49,9 @@ unsafe impl<T: ?Sized + Sync> Sync for FrameBox<'_, T> {}
 
 impl<'a, T: ?Sized + Unsize<U>, U: ?Sized> CoerceUnsized<FrameBox<'a, U>> for FrameBox<'a, T> {}
 
-impl<'a, T> FrameBox<'a, T> {
+// `T: 'a`: the arena lends `&'a mut T` (`Arena::try_place`), which is well-formed only when
+// the value outlives the borrow; the struct itself does not require it.
+impl<'a, T: 'a> FrameBox<'a, T> {
     /// `value` moved into the arena, owned; a refusing arena panics naming it.
     #[inline]
     #[track_caller]
@@ -78,7 +80,7 @@ impl<'a, T> FrameBox<'a, T> {
     }
 }
 
-impl<'a, T> FrameBox<'a, [T]> {
+impl<'a, T: 'a> FrameBox<'a, [T]> {
     /// Clones of `items` in the arena, owned; a clone that panics drops the clones made before
     /// it, and a refusing arena panics naming it.
     #[inline]
@@ -163,7 +165,10 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     /// the arena, and the box's drop drops the elements. The form of [`FrameVec::into_slice`]
     /// for a `T` that needs drop. The spare capacity stays the arena's (16 bytes, not 24).
     #[inline]
-    pub fn into_boxed_slice(self) -> FrameBox<'id, [T]> {
+    pub fn into_boxed_slice(self) -> FrameBox<'id, [T]>
+    where
+        T: 'id,
+    {
         let mut this = ManuallyDrop::new(self);
         let (ptr, len) = (this.as_mut_ptr(), this.len());
         // SAFETY: slots `0..len` hold initialized values in the arena's block for `'id` (the

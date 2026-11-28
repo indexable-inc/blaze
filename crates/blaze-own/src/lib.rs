@@ -115,12 +115,11 @@
 #[cfg(test)]
 extern crate std;
 
-// The crate itself sees `std` only for the bridge of the `std` feature: `Heap` and
-// `Alloc::global()` (`alloc_ref::global`) and `AsRef<OsStr>`/`AsRef<Path>` for `String`
-// (`text`). It goes when its callers take a named allocator and blaze-mem's path views.
-#[cfg(all(not(test), feature = "std"))]
-#[allow(blaze::std_use, reason = "the `std` feature's bridge alone: `alloc_ref::global` and two impls in `text`")]
-extern crate std;
+// Shipped code sees `std` only in the bridge of the `std` feature, and only inside the two
+// modules that are it, each with its own `extern crate std` under its named allow (as
+// blaze-data's `std_types`): `alloc_ref::global` (`Heap`, `Alloc::global()`) and
+// `text::std_paths` (`AsRef<OsStr>`/`AsRef<Path>` for `String`). They go when their callers
+// take a named allocator and blaze-mem's path views. The root names `std` for tests alone.
 
 // `macro_use`: the crate's own code names `vec_in!` and `soa!` by textual scope; a path
 // (`crate::vec_in!`) to an exported macro is refused in a crate whose root carries a tool
