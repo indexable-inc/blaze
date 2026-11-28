@@ -230,7 +230,7 @@ impl<'n> ProjectWorld<'n> {
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         store.prepared = Some(prepared);
-        Ok(ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None })
+        Ok(ProjectWorld { front, store, buckets: None, consts: Consts::new_in(alloc), prepared, alloc, by_chain: None })
     }
 }
 
@@ -246,7 +246,7 @@ impl<'n> ProjectWorld<'n, &'n source::Records<'n>> {
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         store.prepared = Some(prepared);
-        Ok(ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None })
+        Ok(ProjectWorld { front, store, buckets: None, consts: Consts::new_in(alloc), prepared, alloc, by_chain: None })
     }
 }
 
@@ -292,7 +292,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
         };
         store.prepared = Some(prepared);
-        ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None }
+        ProjectWorld { front, store, buckets: None, consts: Consts::new_in(alloc), prepared, alloc, by_chain: None }
     }
 
     /// As [`ProjectWorld::over_with_pointers`], reusing an already-populated stretch [`Store`]
@@ -312,7 +312,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
         };
         store.prepared = Some(prepared);
-        ProjectWorld { front, store, buckets: None, consts: Consts::default(), prepared, alloc, by_chain: None }
+        ProjectWorld { front, store, buckets: None, consts: Consts::new_in(alloc), prepared, alloc, by_chain: None }
     }
 
     /// Consumes this per-body world, dropping its per-body `Buckets` and `Consts` and returning

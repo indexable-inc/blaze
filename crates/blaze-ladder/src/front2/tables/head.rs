@@ -299,7 +299,7 @@ pub struct StoreConsts<'r, 'n, S> {
 
 impl<'n, S: NamesSource<'n>> ConstValues<'n> for StoreConsts<'_, 'n, S> {
     fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(store.tys.alloc());
         // Back transient `Buckets` in a per-eval `FreezeScratch` so repeated `StoreConsts::eval`
         // calls inside a single head task release their `ImplRow` tables immediately instead of
         // accumulating in the outer bump-only `FreezeScratch` (`heads_of`).

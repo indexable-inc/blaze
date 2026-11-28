@@ -1296,9 +1296,9 @@ pub const MADE: u32 = {
     let lowered = crate::front2::body::lower_member(names, &prepared, &mut seeded_keys, &mut seeded, dk1)
         .unwrap_or_else(|e| panic!("lower imported field default body: {e:?}"));
     assert_eq!(lowered.owner, dk1);
-    let index = crate::front2::index::Index::from_source(names, &[APP_AT, CORE_AT]).unwrap_or_else(|_| panic!("fixture index"));
+    let index = crate::front2::index::Index::from_source_in(names, &[APP_AT, CORE_AT], a()).unwrap_or_else(|_| panic!("fixture index"));
     let mut buckets = None;
-    let mut consts = crate::front2::consts::Consts::default();
+    let mut consts = crate::front2::consts::Consts::new_in(a());
     let mut records = crate::front2::check::Records {
         names,
         keys: &mut seeded_keys,

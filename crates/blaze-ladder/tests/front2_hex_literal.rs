@@ -473,7 +473,7 @@ fn check<'n, S: BodySource<'n>>(world: &mut ProjectWorld<'n, S>, provider: Provi
         }
     }
     if case != Case::Valid { return; }
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let prepared = Prepares::new_in(arena);
     let mut store = Store::new(world.front.index.lang("sized"), world.front.frame, blaze_own::testing::heap().alloc());
     store.pointers = blaze_ladder::front2::receiver::Pointers::find(&world.front.index, world.front.resolver);

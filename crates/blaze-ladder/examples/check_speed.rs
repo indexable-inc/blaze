@@ -90,7 +90,7 @@ struct St<'n> {
 }
 
 impl<'n> St<'n> {
-    fn new(sized: Option<blaze_id::ItemKey>, frame: &'n blaze_mem::Frame, tables: blaze_own::Alloc<'static>) -> St<'n> { St { store: Store::new(sized, frame, tables), buckets: None, consts: Consts::default(), containers: BTreeSet::new(), failed_containers: BTreeSet::new() } }
+    fn new(sized: Option<blaze_id::ItemKey>, frame: &'n blaze_mem::Frame, tables: blaze_own::Alloc<'static>) -> St<'n> { St { store: Store::new(sized, frame, tables), buckets: None, consts: Consts::new_in(tables), containers: BTreeSet::new(), failed_containers: BTreeSet::new() } }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

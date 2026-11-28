@@ -249,7 +249,7 @@ fn the_solver_s_cost_per_real_body() {
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), frame, g);
     let mut buckets: Option<Buckets> = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut total = Tally::default();
     let mut lines = String::new();
     let (mut clean, mut ground_sum, mut ground_per_body) = (0usize, 0usize, 0usize);

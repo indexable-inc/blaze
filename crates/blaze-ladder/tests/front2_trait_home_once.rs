@@ -78,7 +78,7 @@ fn check_add_orders(mut front: Front2<'_>) {
 
     let mut digests = Vec::new();
     for head_first in [false, true] {
-        let (mut store, mut buckets, mut consts) = (Store::new(sized, front.frame, blaze_own::Alloc::global()), None, Consts::default());
+        let (mut store, mut buckets, mut consts) = (Store::new(sized, front.frame, blaze_own::Alloc::global()), None, Consts::new_in(blaze_own::testing::heap().alloc()));
         if head_first {
             store.ensure(names, &mut front.keys, Want::Head(add)).unwrap_or_else(|e| panic!("`Add`'s head: {e:?}"));
         }
@@ -122,7 +122,7 @@ fn main() {}
         let spell = Spelling::of(&view).expect("spell propagate");
         let scope = body.scope(&spell);
         let mut buckets = None;
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         let mut records = Records {
             names: front.names, keys: &mut front.keys, index: &front.index, store: &mut store,
             buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)),

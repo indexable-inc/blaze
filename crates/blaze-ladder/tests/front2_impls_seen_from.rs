@@ -146,7 +146,7 @@ fn a_body_sees_its_crates_impls_whichever_is_checked_first() {
                 b.plant_whole_program_sight();
             }
         }
-        let mut consts = Consts::default();
+        let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         store.ensure(&names, &mut front.keys, Want::Impl(imp)).unwrap_or_else(|e| panic!("the impl's head: {e:?}"));
         let k = front.keys.filed_member(checker_of(imp), MemberKind::Fn, "from_prim").expect("`from_prim` filed as a member of `impl ErrorKind`");
         let eq = checker_of(front.index.lang("eq").expect("core's `eq` lang item (`PartialEq`)"));

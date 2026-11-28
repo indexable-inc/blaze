@@ -257,7 +257,7 @@ fn a_real_check_s_questions_answer_alike_over_the_impl_tables() {
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store: Store<'static> = Store::new(front.index.lang("sized"), frame, g);
     let mut buckets: Option<Buckets> = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut clean = 0usize;
     for key in fns.iter() {
         let body = match lower_fn(records, prepared, &mut front.keys, &mut store, *key) {

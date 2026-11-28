@@ -98,7 +98,7 @@ fn a_needed_head_names_its_item_and_the_header_that_needed_it() {
     let mut front = Front2::new(&names, &frame, &sources, blaze_own::Alloc::global()).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, blaze_own::Alloc::global());
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
     let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &["local"] }, alloc.clone())
         .unwrap_or_else(|e| panic!("`local`: {e}"));
     let k = found.whole(1).unwrap_or_else(|| panic!("`local` not named")).key;

@@ -376,8 +376,8 @@ pub enum BodyRoot {
 
 /// The constants' state of one build: the bodies checked and the records made.
 pub struct Consts<'n> {
-    bodies: Vec<ConstBody<'n>, Global>,
-    records: Vec<Evaluated>,
+    bodies: Vec<ConstBody<'n>, Alloc<'static>>,
+    records: Vec<Evaluated, Alloc<'static>>,
     unit: Option<(PortableTys<'static>, Layouts<Alloc<'static>>, Codes<Alloc<'static>>)>,
     /// Separate 32-bit layout table for crates whose `target_pointer_width` is `"32"` (e.g.
     /// `Side::Macro` on `wasm32-wasip1`) so `size_of::<usize>()` evaluates to `4` without
@@ -401,9 +401,20 @@ struct Evaluated {
     inputs: Option<super::heads::ConstInputs>,
 }
 
+impl Consts<'_> {
+    /// An evaluator with nothing checked or recorded: its bodies and records in `alloc`, which
+    /// outlives the evaluator (a store's `tys.alloc()`, or the program's allocator; never a
+    /// body's resettable scratch, as an evaluator is kept across bodies).
+    pub fn new_in(alloc: Alloc<'static>) -> Self {
+        Consts { bodies: Vec::new_in(alloc), records: Vec::new_in(alloc), unit: None, layout_32: None, closures: None, definers: None }
+    }
+}
+
+/// The old form, over the ambient process heap: kept only for the callers outside this crate
+/// (blaze-real examples/tempo_front.rs); they move to [`Consts::new_in`], then this goes.
 impl Default for Consts<'_> {
     fn default() -> Self {
-        Consts { bodies: Vec::new_in(Global), records: Vec::new_in(Global), unit: None, layout_32: None, closures: None, definers: None }
+        Consts::new_in(Alloc::global())
     }
 }
 

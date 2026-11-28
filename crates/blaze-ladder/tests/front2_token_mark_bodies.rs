@@ -438,7 +438,7 @@ fn width_diagnostics<'n, S: NamesSource<'n>>(front: &mut Front2<'n, S>, item: It
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, Alloc::global());
     let mut buckets = None;
-    let mut consts = Consts::default();
+    let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let mut records = Check { names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
     // At most one fresh request per width plus the final lowering.
     for _ in 0..3 {

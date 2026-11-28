@@ -272,6 +272,9 @@ struct LazyConsts<'n, S> {
     cached_bits: RefCell<blaze_hash::HashMap<blaze_id::ItemKey, u128, Alloc<'static>>>,
     /// Optional shared front-end cache attached to the owning [`LazyProgram`].
     shared: &'n SharedFrontSlot,
+    /// The program's allocator (`LazyProgram::over`'s): the lazily built `index` and the kept
+    /// `bucket_index` outlive one evaluation, so they live here, never in a store's scratch.
+    alloc: Alloc<'static>,
 }
 
 struct SharedLazyConsts<'n, S>(&'n RefCell<Option<LazyConsts<'n, S>>>);
@@ -307,7 +310,7 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             return Ok(());
         }
         if consts.index.borrow().is_none() {
-            let built = crate::front2::index::Index::from_source(consts.names, consts.scope.as_slice()).map_err(|_| {
+            let built = crate::front2::index::Index::from_source_in(consts.names, consts.scope.as_slice(), consts.alloc).map_err(|_| {
                 let item = checker_of(c);
                 crate::front2::consts::ConstFail::Body { item, error: BodyError::NoBody(item) }
             })?;
@@ -321,9 +324,9 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
         let reused = consts.bucket_index.borrow_mut().take();
         let mut buckets = Some(match reused {
             Some(ix) => Buckets::from_index(ix),
-            None => Buckets::for_source(consts.names, consts_index),
+            None => Buckets::for_source_in(consts.names, consts_index, consts.alloc),
         });
-        let mut evaluator = Consts::default();
+        let mut evaluator = Consts::new_in(store.tys.alloc());
         let mut r = crate::front2::check::Records {
             names: consts.names,
             keys,
@@ -889,6 +892,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 bucket_index: RefCell::new(None),
                 cached_bits: RefCell::new(blaze_hash::HashMap::new_in(alloc)),
                 shared: shared_slot,
+                alloc,
             })));
             let seed: &'n LazySeed<'n, S> = front.frame.alloc(LazySeed {
                 names: front.names,
@@ -903,7 +907,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             });
             store.seeds = Some(seed);
             store.seed_on_ensure = false;
-            (Some(seed), Some(Buckets::for_source(front.names, &front.index)))
+            (Some(seed), Some(Buckets::for_source_in(front.names, &front.index, alloc)))
         } else {
             (None, None)
         };
@@ -924,7 +928,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             front,
             store,
             buckets,
-            consts: Consts::default(),
+            consts: Consts::new_in(alloc),
             prepared,
             lowerings: fill::Lowerings::default(),
             rows: Rows::new_in(alloc),
