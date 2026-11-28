@@ -3,11 +3,9 @@
 
 #![blaze::sans_io]
 
-use core::{
-    alloc::Allocator,
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::alloc::Allocator;
+use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_ids::ContentId;
 use blaze_own::Vec as OwnVec;
