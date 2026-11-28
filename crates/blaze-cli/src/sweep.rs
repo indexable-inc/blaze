@@ -2113,7 +2113,8 @@ mod tests {
             // empty SDK digest and falsely accepting stale no-SDK probe records.
             let failing_sdk = || Err(CliError::Text { what: "simulated SDK resolution I/O failure" });
             // Matched by variant: the closure's error comes back through `?` unchanged.
-            match Follow { stamps: &model, plant: Plant::None }.follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), frame) {
+            let follow = Follow { stamps: &model, plant: Plant::None };
+            match follow.follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), frame) {
                 Err(CliError::Text { what: "simulated SDK resolution I/O failure" }) => {}
                 Err(other) => panic!("unexpected SDK sweep error: {other}"),
                 Ok(_) => panic!("SDK resolution failure must propagate during c-probe sweep"),
