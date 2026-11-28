@@ -3,6 +3,11 @@
 //! and then shows. The app (harness-native/src/app/browser.rs) draws the node as the view's live surface, keyed by the
 //! view, so a chat card and the pane showing one view share one ring of frames. [`BrowserFocus`] marks the node that has
 //! the keyboard and the pointer's presses: the pane, or a card clicked into. At most one holds it.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
 use harness_native_flecs::prelude::*;
 
 /// Which harness browser view a node shows: `view` (the host's id, 0 for none yet) or the page `src` to open.

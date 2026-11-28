@@ -1,5 +1,10 @@
 //! One-of UI state as relations. `(On, Set)` on a Toggle means on, absence off; `(Selected, Set)` and `(Open, Set)` likewise.
 //! Each relationship is Exclusive, so a node holds one target; closed enums add `OneOf` where they arrive.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
 use harness_native_flecs::prelude::*;
 
 /// `(On, Set)`: a Toggle is on.

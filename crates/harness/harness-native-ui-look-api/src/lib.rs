@@ -1,6 +1,14 @@
 //! Appearance components shared by native views and UI modules. Component names stay stable across the host and module images.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
+use blaze_math::{cosf, sin_cosf, sinf};
 use harness_native_flecs::prelude::*;
-use std::math::{cosf, sin_cosf, sinf};
 
 /// `x` cubed: the product `powi(3)` is (LLVM's `powi` is the same multiplications).
 fn cube(x: f32) -> f32 {

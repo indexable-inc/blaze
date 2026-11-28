@@ -1,4 +1,9 @@
 //! Pointer affordances and input relationships shared by native UI modules. Component names stay stable across the host and module images.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
 use harness_native_flecs::prelude::*;
 
 /// Responds to the pointer: hit-tested topmost first, the `(Hovered, e)` target while under it.

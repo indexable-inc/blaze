@@ -1,4 +1,12 @@
 //! What a leaf primitive shows: words, a glyph, a picture. The host's typesetter measures and shapes them.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
 use blaze_own::{AString, Alloc};
 use blaze_text::{Put, Show, Writes};
 use harness_native_flecs::prelude::*;

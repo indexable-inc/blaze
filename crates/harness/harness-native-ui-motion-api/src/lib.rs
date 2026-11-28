@@ -1,4 +1,12 @@
 //! Visibility and transition components shared by native views and motion systems. Component names stay stable across the host and module images.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+#[cfg(test)]
+extern crate std;
+
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{Padding, Size};
 use harness_native_ui_look_api::Fill;

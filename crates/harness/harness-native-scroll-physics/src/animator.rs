@@ -33,7 +33,7 @@
 
 #![allow(clippy::float_cmp)]
 
-use std::math::{ceil, floor, sqrt};
+use blaze_math::{ceil, floor, sqrt};
 
 // ---------------------------------------------------------------------------------------------
 // Constants

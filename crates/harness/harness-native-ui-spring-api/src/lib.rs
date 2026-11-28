@@ -1,7 +1,14 @@
 //! Springs: one clock, closed-form integration, velocity kept when the target changes (interruptible).
-//! The elementary functions are bstd's (`std::math`, fdlibm as musl writes it), the same bits on every machine.
+//! The elementary functions are blaze-math's (bstd's `math`, fdlibm as musl writes it), the same bits on every machine.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
-use std::math::{expf, sin_cosf, sqrtf};
+#[cfg(test)]
+extern crate std;
+
+use blaze_math::{expf, sin_cosf, sqrtf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, harness_native_flecs::Layout)]
 pub struct Spring {

@@ -11,4 +11,5 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-math.workspace = true
 blaze-std.workspace = true

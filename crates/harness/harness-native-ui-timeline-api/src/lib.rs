@@ -3,8 +3,13 @@
 //! components, named by path (`"Pose.fade"`, `"Size.w.value"`, `"Fill.dark.a"`), from `from` to `to` on an [`Ease`].
 //! Any numeric member of any reflected component can be cued, so layout, looks and motion need nothing new to be animated:
 //! a cued `Size` relays out its neighbours, a cued `Pose` moves only the node. `harness-native-ui-timeline` applies them.
+#![no_std]
+#![feature(register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
+
+use blaze_math::{expf, powf};
 use harness_native_flecs::prelude::*;
-use std::math::{expf, powf};
 
 /// `x` cubed: the product `powi(3)` is (LLVM's `powi` is the same multiplications).
 fn cube(x: f32) -> f32 {

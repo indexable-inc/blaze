@@ -25,11 +25,11 @@
 //! at 0x1870cb8fc; confirmed by reading `_tolerance` after init, cates_probe.m
 //! "INFO" line). Rounding, when enabled, rounds to whole points.
 //!
-//! The elementary functions are bstd's (`std::math`, fdlibm as musl writes it): `sqrt`, the
+//! The elementary functions are blaze-math's (bstd's `math`, fdlibm as musl writes it): `sqrt`, the
 //! roundings and `mul_add` are exact as AppKit's are; `exp`, `pow` and `hypot` are within musl's
 //! stated bound of Apple's libm and the same bits on every machine.
 
-use std::math::{ceil, exp, floor, hypot, mul_add, pow, round, sqrt};
+use blaze_math::{ceil, exp, floor, hypot, mul_add, pow, round, sqrt};
 
 // ---------------------------------------------------------------------------
 // Constants. AppKit reads the first five through `_NSGetCGFloatAppConfig`
