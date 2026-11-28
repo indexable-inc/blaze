@@ -17,6 +17,8 @@ blaze-bytes.workspace = true
 blaze-hash.workspace = true
 blaze-ids.workspace = true
 blaze-mem.workspace = true
+# `SmolStr`'s shared text: blaze-own's `Arc<str, Kept>` (small_str.rs).
+blaze-own.workspace = true
 blaze-phf.workspace = true
 rustc_lexer.workspace = true
 syntax-tree.workspace = true
