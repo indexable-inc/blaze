@@ -164,7 +164,10 @@ fn published(board: &Board<Alloc<'static>>, observer: TaskId, n: &Need) -> Optio
             claim.publish(Given::Failed(ASK_REFUSED).word()).for_each(|_| {});
             None
         }
-        _ => None,
+        // Each variant named: a `_` here read a refused claim as "not published" (and, to the
+        // linearity check, could hold the `Mine` claim the arm above took).
+        Ok(Claimed::Running { .. } | Claimed::Abandoned { .. }) => None,
+        Err(why) => panic!("the observer's claim of {n:?} was refused: {why}"),
     }
 }
 
