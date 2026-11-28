@@ -4993,7 +4993,7 @@ fn is_sandbox_exec_program(inner: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec as StdVec;
+    use alloc::vec::Vec as StdVec;
 
     use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
 

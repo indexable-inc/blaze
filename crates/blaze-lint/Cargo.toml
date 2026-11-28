@@ -5,7 +5,9 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+# bstd's edition: `std` names bstd (crates/blaze-std); the library stays `#![no_std]` on core and
+# blaze-own, and its tests take Rust's `alloc` for their own collections.
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -14,6 +16,9 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# bstd, the `std` of the blaze edition. The examples are bstd programs: output, clock,
+# arguments, folder and heap are grants; `run` times its files on the pool with `par::reduce`.
+blaze-std.workspace = true
 # `tokenize`: an item's own bytes to rustc_lexer's tokens, the one lex every rule shares.
 blaze-lex.workspace = true
 # `AVec` and `Alloc`: the findings' columns and the pass's scratch, in the caller's allocator.
@@ -38,9 +43,6 @@ blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # `outline`: a file's items, whose own bytes the tests and the examples lint one by one.
 blaze-file-items.workspace = true
-# The examples are bstd programs: output, clock, arguments, folder and heap are grants; `run`
-# times its files on the pool with `par::reduce`.
-blaze-std.workspace = true
 
 [lints]
 workspace = true

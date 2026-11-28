@@ -1,11 +1,11 @@
 //! The rules on written cases and their look-alikes, the fix round trip, the item-alone
 //! property over generated files, and planted bugs those checks must catch.
 
-use std::collections::BTreeSet;
-use std::format;
-use std::string::{String as StdString, ToString};
-use std::vec;
-use std::vec::Vec as StdVec;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String as StdString, ToString};
+use alloc::vec;
+use alloc::vec::Vec as StdVec;
 
 use blaze_file_items::outline;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};

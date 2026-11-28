@@ -371,7 +371,7 @@ pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
 /// Helpers for a module rule's tests.
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::vec::Vec as StdVec;
+    use alloc::vec::Vec as StdVec;
 
     use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
 

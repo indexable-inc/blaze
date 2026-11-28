@@ -314,7 +314,7 @@ mod tests {
     #[test]
     fn the_trait_mark_reaches_its_fns_through_the_scope() {
         use crate::{Findings, RuleSet, Span, Unit, lint};
-        let children = |text: &str| -> std::vec::Vec<bool> {
+        let children = |text: &str| -> alloc::vec::Vec<bool> {
             let alloc = blaze_own::testing::heap().alloc();
             let mut out = Findings::new_in(alloc);
             let first = text.find("fn a").map_or(0, |at| at as u32);

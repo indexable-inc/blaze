@@ -46,6 +46,10 @@
 // `#![blaze::spelling_table = ".."]` on rules/path_by_spelling.rs: the module rules' file marks.
 #![register_tool(blaze)]
 
+// The tests' own collections and `format!` are Rust's `alloc` (the blaze edition's `std` is bstd,
+// which has no `format!`, `ToString` or `BTreeSet`); `std` stays for the test harness.
+#[cfg(test)]
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 

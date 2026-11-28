@@ -152,7 +152,7 @@ fn check(v: &View<'_>, sink: &mut Sink<'_, '_>) {
 
 #[cfg(test)]
 mod tests {
-    use std::vec::Vec as StdVec;
+    use alloc::vec::Vec as StdVec;
 
     use super::super::tests::{FILE, found, kinds, none};
     use crate::{Rule, Scope, Template, TestBits};
