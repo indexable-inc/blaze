@@ -57,6 +57,22 @@ use crate::run_loop::{self, LoopError};
 use crate::run_parent::{self, Front, Lazy, Needs, ParentError, RECORDS, RecordsDir};
 use crate::start_list;
 
+/// Why own_process.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A record for the next run (the verified cache, the PGO profile, the start list, the
+    /// program's or the toolchain's root) not kept after the program ended, said on stderr.
+    KeptAfterRun,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::KeptAfterRun => "kept-after-run: the program has ended and its status is the answer; the failure is said on stderr by name, and the next run builds or verifies what was not kept (the module doc: the list is a hint)",
+        }
+    }
+}
+
 /// Sans-IO decision for whether a finished `blaze run` should unlink its `.telem` and `.meta`
 /// files immediately on child exit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -505,7 +521,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     if let Some(verified) = verified
         && let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc)
     {
-        err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}")).map_err(OwnError::Out)?;
+        let told = err.line(cx, format_args!("blaze run: verified cache was not kept: {why:?}"));
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
+        told.map_err(OwnError::Out)?;
     }
     let ran = ran.map_err(|error| match error {
         LoopError::Start(error) => OwnError::NotStarted {
@@ -536,7 +554,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
             Ok(None) => {}
             Err(why) => {
-                err.line(cx, format_args!("blaze run: the program ended with {}, and its PGO profile was not kept: {why}", ran.status)).map_err(OwnError::Out)?;
+                let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its PGO profile was not kept: {why}", ran.status));
+                bstd::error::ignored(why, Ignore::KeptAfterRun);
+                told.map_err(OwnError::Out)?;
             }
         }
     }
@@ -550,7 +570,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let list = match wrote {
         Ok(_) => Some(bytes.as_slice()),
         Err(why) => {
-            err.line(cx, format_args!("blaze run: the program ended with {}, and its start list was not kept: {why}", ran.status)).map_err(OwnError::Out)?;
+            let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its start list was not kept: {why}", ran.status));
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            told.map_err(OwnError::Out)?;
             None
         }
     };
@@ -563,13 +585,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         }
         Ok(_) => {}
         Err(why) => {
-            err.line(cx, format_args!("blaze run: the program ended with {}, and its code was not kept for the next run: {why}", ran.status)).map_err(OwnError::Out)?;
+            let told = err.line(cx, format_args!("blaze run: the program ended with {}, and its code was not kept for the next run: {why}", ran.status));
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            told.map_err(OwnError::Out)?;
         }
     }
     // The toolchain's code this run made, and the toolchain's root renewed: std's compiled code
     // outlives this program's root, for every project on this toolchain.
     if let Err(why) = crate::store::roots::keep_toolchain(lent, toolchain, &toolchain_made, &[]) {
-        err.line(cx, format_args!("blaze run: the program ended with {}, and the toolchain's code was not kept: {why}", ran.status)).map_err(OwnError::Out)?;
+        let told = err.line(cx, format_args!("blaze run: the program ended with {}, and the toolchain's code was not kept: {why}", ran.status));
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
+        told.map_err(OwnError::Out)?;
     }
     Ok(ran.status)
 }
@@ -677,7 +703,11 @@ mod tests {
     fn the_launcher_is_beside_and_grants_go_to_a_hosted_entry_alone() {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("a frame");
         assert_eq!(launcher_beside("/opt/blaze/bin/blaze", &frame).expect("a folder").as_str(), "/opt/blaze/bin/blaze-launcher");
-        assert!(matches!(launcher_beside("blaze", &frame), Err(OwnError::NoLauncherFolder { .. })));
+        match launcher_beside("blaze", &frame) {
+            Err(OwnError::NoLauncherFolder { .. }) => {}
+            Err(other) => panic!("a bare binary name: {other:?}"),
+            Ok(_) => panic!("a bare binary name found a launcher folder"),
+        }
         let command = [("PATH", "/bin"), ("BLAZE_LAUNCH_ENTRY", "theirs")];
         let var = |vars: &[(&str, &str)], name: &str| vars.iter().filter(|(n, _)| *n == name).map(|(_, v)| std::string::String::from(*v)).collect::<std::vec::Vec<_>>();
 
@@ -700,8 +730,11 @@ mod tests {
         assert!(var(&vars, grants::VAR).is_empty(), "a c-main program was given a grants variable");
         let mut granted = [0u8; MOST_BYTES];
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
-        let refused = start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &given, &mut granted, &frame, &mut vars);
-        assert!(matches!(refused, Err(OwnError::GrantsNotHosted { count: 1, form: EntryForm::CMain })), "a grant for a c-main program was not refused");
+        match start_env(command.iter().copied(), "/h/records", "c-main:00", EntryForm::CMain, &given, &mut granted, &frame, &mut vars) {
+            Err(OwnError::GrantsNotHosted { count: 1, form: EntryForm::CMain }) => {}
+            Err(other) => panic!("a grant for a c-main program was refused otherwise: {other:?}"),
+            Ok(_) => panic!("a grant for a c-main program was not refused"),
+        }
         println!("own process: the launcher beside the binary; grants for a hosted entry alone");
     }
 
