@@ -12,8 +12,9 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-# bstd: the `Args` capability the command line is lent from, and its `Vec`.
-blaze-std.workspace = true
+# The arguments' table (`Vec` in a named allocator). bstd itself (`std` here, the edition's:
+# its `args::Args`) comes with the toolchain and is not named (toolchain.md section 4).
+blaze-own.workspace = true
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`, the tests' root allocator.

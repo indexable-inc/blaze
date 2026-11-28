@@ -51,8 +51,7 @@ impl<E: core::error::Error + 'static> fmt::Display for Failed<E> {
 mod tests {
     use core::fmt;
 
-    use bstd::boxed::Box;
-    use bstd::mem::Alloc;
+    use blaze_own::{Alloc, Box, FixedString};
 
     use super::{Chain, Failed};
 
@@ -80,8 +79,8 @@ mod tests {
     }
 
     /// What `shown` writes, in a fixed buffer.
-    fn written(shown: impl fmt::Display) -> bstd::text::FixedString<64> {
-        let mut out = bstd::text::FixedString::<64>::new();
+    fn written(shown: impl fmt::Display) -> FixedString<64> {
+        let mut out = FixedString::<64>::new();
         fmt::Write::write_fmt(&mut out, format_args!("{shown}")).expect("fits in 64 bytes");
         out
     }

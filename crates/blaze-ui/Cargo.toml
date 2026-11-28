@@ -16,8 +16,6 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# bstd, the `std` of the blaze edition.
-blaze-std.workspace = true
 # Relational ECS core (`World`, `Entity`, `ChildOf`, `IsA`, `Relation`, typed queries).
 blaze-ecs.workspace = true
 # Explicit integer conversions (zero `as` casts).

@@ -2,7 +2,8 @@
 //! `--name=value` flags, switches, positionals and a first word naming a subcommand. An argument
 //! no reader took is an [`ArgError`] naming it; everything after `--` is positional.
 //!
-//! The arguments are lent, never copied: from bstd's [`bstd::args::Args`] capability
+//! The arguments are lent, never copied: from bstd's `Args` capability (`std::args::Args`
+//! under the blaze edition)
 //! ([`Args::from_args`], the program's name skipped), or from any `&str`s ([`Args::new`]). The
 //! one table of them is in the allocator the caller names.
 //!
@@ -18,7 +19,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use bstd::vec::Vec;
+use blaze_own::Vec;
 
 /// The arguments after the program name, each taken once by the command's parser.
 pub struct Args<'a, A: Allocator> {
@@ -30,7 +31,7 @@ pub struct Args<'a, A: Allocator> {
 
 impl<'a, A: Allocator> Args<'a, A> {
     /// The program's arguments after its name, from bstd's command-line capability.
-    pub fn from_args(args: &'a bstd::args::Args, alloc: A) -> Self {
+    pub fn from_args(args: &'a std::args::Args, alloc: A) -> Self {
         Self::new(args.each().skip(1), alloc)
     }
 
@@ -181,7 +182,7 @@ impl core::error::Error for ArgError<'_> {}
 
 #[cfg(test)]
 mod tests {
-    use bstd::mem::Alloc;
+    use blaze_own::Alloc;
 
     use super::{ArgError, Args};
 
