@@ -25,6 +25,9 @@
 //!   `tuple_wild` (a tuple of results), `let_else_nested` / `let_else_wild`.
 //! - async: `async_handled` / `async_dropped` (`let _ = f();`), `async_consumed_first` /
 //!   `async_across_await` (`t.commit();` below the `.await`), `in_async_block` (refused by kind).
+//! - a split temporary: `split_question` (`let (a, n, b) = pair()?;`), `split_match` (the same
+//!   through `match pair() { Ok(v) => v, .. }`), both accepted / `split_one_left` (refused):
+//!   `b.commit();` removed.
 //! - `plain`: a program with no mark, unchanged (no finding, not refused).
 //! - Generic instantiation (rule 4): `unmarked_generic` (refused by the spec) /
 //!   `marked_generic` (accepted): their own test, red until blaze-lower keeps a generic
@@ -304,6 +307,33 @@ fn plain(xs: &[u8], s: String) -> usize {
     t.0.len() + t.1
 }
 
+pub fn pair() -> Result<(Txn, u16, Txn), E> {
+    Ok((Txn::open(), 7, Txn::open()))
+}
+
+fn split_question() -> Result<u16, E> {
+    let (a, n, b) = pair()?;
+    a.commit();
+    b.commit();
+    Ok(n)
+}
+
+fn split_match() -> Result<u16, E> {
+    let (a, n, b) = match pair() {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    a.commit();
+    b.commit();
+    Ok(n)
+}
+
+fn split_one_left() -> Result<u16, E> {
+    let (a, n, _b) = pair()?;
+    a.commit();
+    Ok(n)
+}
+
 fn keep<T>(t: T) -> u8 {
     let _held = t;
     0
@@ -450,6 +480,22 @@ fn async_bodies_are_checked_as_flows() {
     refused_by(&rows, "async_dropped", "must_handle");
     refused_by(&rows, "async_across_await", "linear");
     refused_by(&rows, "in_async_block", "must_handle");
+}
+
+/// A value moved out of a row with no rows under it (`r?`'s `Continue` field, a `match` arm's
+/// binding) into a temporary a tuple pattern splits: each part the pattern covers is that
+/// part's row to carry, so once every linear part is consumed the temporary holds nothing
+/// (linear.rs `Pass::write_from`; blaze-cli peer.rs `run`'s `let (listener, tcp_port,
+/// first_conn) = open_listener(..)?` and `let (udp, joined) = match open_udp(..) { .. }`,
+/// check-13). `split_question` and `split_match` are accepted; CONTROL `split_one_left`
+/// (rule 23: `b.commit();` removed) is refused, the second `Txn` dropped at its scope's end.
+#[test]
+fn a_split_temporary_holds_only_what_its_rows_do() {
+    let rows = verdicts(&["split_question", "split_match", "split_one_left"]);
+    for n in ["split_question", "split_match"] {
+        accepted(&rows, n);
+    }
+    refused_by(&rows, "split_one_left", "linear");
 }
 
 #[test]

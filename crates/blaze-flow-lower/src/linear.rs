@@ -969,12 +969,28 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
 
     /// `dest` (already zeroed) written from the snapshot `src` (rows of the source with their
     /// bits, as paths from it).
+    ///
+    /// A row with a counterpart keeps its `OWN` bits, and of its `REST` bits only those its own
+    /// uncovered parts can hold (its `rest` column): the source's `REST` speaks of the parts no
+    /// SOURCE row covers, and a part a `dest` row covers is that row's to carry (the `else`
+    /// arm below gives it what its type holds). Copied whole, a `REST` bit of a part `dest`
+    /// covers stays on the parent after each covering row is moved out: `let (l, n, c) = r?;`,
+    /// where `r?`'s value is a move from the `Continue` field (no rows under it) into a
+    /// temporary the pattern splits into `.0`, `.1`, `.2` (blaze-cli peer.rs `run`, check-13).
+    /// A source row with no counterpart under `dest` puts its bits into the deepest one (the
+    /// second loop), so nothing the source may hold is lost.
     fn write_from(&self, st: &mut [u8], dest: Place, src: Place, snap: &[(usize, u8)]) {
         for q in self.collect(dest) {
             let Some((path, n)) = self.path(dest, Place(q as u32)) else { continue };
             let (r, whole) = self.descend(src, &path[..n]);
             let bits = snap.iter().find(|(x, _)| *x == r.index()).map_or(0, |&(_, b)| b);
-            st[q] = if whole { bits } else if bits >> REST_SHIFT != 0 { self.own[q] | (self.rest[q] << REST_SHIFT) } else { 0 };
+            st[q] = if whole {
+                (bits & OWN) | (bits & (self.rest[q] << REST_SHIFT))
+            } else if bits >> REST_SHIFT != 0 {
+                self.own[q] | (self.rest[q] << REST_SHIFT)
+            } else {
+                0
+            };
         }
         // A source row with no counterpart under `dest`: its bits go into the deepest one.
         for &(r, bits) in snap {
