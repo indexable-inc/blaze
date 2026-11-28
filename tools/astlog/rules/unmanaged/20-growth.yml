@@ -41,7 +41,7 @@ constraints:
   V: {regex: '^(__V__)$'}
 fix: $V.try_entry(&arena, $K)
 ---
-# `shrink_to_fit`/`shrink_to` have no arena form (contract 6.12): the statement goes.
+# `shrink_to_fit`/`shrink_to` have no arena form (UNMANAGED-RULES-v3 section 2): the statement goes.
 id: unmanaged-shrink
 language: rust
 rule:
@@ -53,9 +53,9 @@ constraints:
   V: {regex: '^(__V__)$'}
 fix: ''
 ---
-# `into_slice` needs `T: Copy` (contract 6.4); for a `T` with drop the writer uses
-# `FrameVec::into_boxed_slice` (a `FrameBox<[T]>` that drops the elements), which keeps the
-# spelling of `into_boxed_slice` and so is not rewritten here.
+# `into_slice` refuses, at compile time, a `T` that needs drop (an inline-const assert); such a
+# vector becomes `into_boxed_slice()` (a `FrameBox<'a, [T]>` that drops the elements), which
+# keeps its spelling and so is not rewritten here.
 id: unmanaged-into-slice
 language: rust
 rule:
@@ -65,3 +65,29 @@ rule:
 constraints:
   V: {regex: '^(__V__)$'}
 fix: $V.into_slice()
+
+---
+# Formatting into a converted string goes through its sink (v3 section 2).
+id: unmanaged-write
+language: rust
+rule:
+  pattern: write!($V, $$$R)
+constraints:
+  V: {regex: '^(__V__)$'}
+fix: write!($V.sink(&arena), $$$R)
+---
+id: unmanaged-writeln
+language: rust
+rule:
+  pattern: writeln!($V, $$$R)
+constraints:
+  V: {regex: '^(__V__)$'}
+fix: writeln!($V.sink(&arena), $$$R)
+---
+id: unmanaged-format-into
+language: rust
+rule:
+  pattern: format_into!($V, $$$R)
+constraints:
+  V: {regex: '^(__V__)$'}
+fix: format_into!(&mut $V.sink(&arena), $$$R)

@@ -67,3 +67,36 @@ rule:
     - pattern: {context: "type X = ABox<$L, $T>;", selector: generic_type}
     - pattern: {context: "type X = BBox<$L, $T>;", selector: generic_type}
 fix: FrameBox<$L, $T>
+
+---
+id: unmanaged-type-sorted
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ASortedMap<$L, $K, $V>;", selector: generic_type}
+fix: FrameSortedMap<$L, $K, $V>
+---
+id: unmanaged-type-sorted-set
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ASortedSet<$L, $T>;", selector: generic_type}
+fix: FrameSortedSet<$L, $T>
+---
+id: unmanaged-type-texts
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ATexts<$L>;", selector: generic_type}
+fix: FrameTexts<$L>
+---
+id: unmanaged-type-lists
+language: rust
+rule:
+  kind: generic_type
+  any:
+    - pattern: {context: "type X = ALists<$L, $T>;", selector: generic_type}
+fix: FrameLists<$L, $T>

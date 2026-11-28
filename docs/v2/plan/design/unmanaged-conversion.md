@@ -8,8 +8,9 @@ date: 2026-11-27
 Owner decision, 2026-11-27 17:04: "delete bridge and just change all code to the form we want".
 `Alloc::arena()` and `Alloc::expect_arena()` (`crates/blaze-own/src/alloc_ref.rs`) go. A
 function that builds arena-lived collections RECEIVES `arena: Arena<'a>`. HEAP-lived data keeps
-`Vec<T, A>`. The forms and methods are the contract's (UNMANAGED-RULES section 2, corrected by
-its section 6); the tree-wide shape counts are in [drop-with.md](drop-with.md#converting-the-tree).
+`Vec<T, A>`. The forms and methods are the v3 contract's (the lane scratchpad's
+`UNMANAGED-RULES-v3.md`; its section 8 is the old-form to new-form table with M/J marks); the
+tree-wide shape counts are in [drop-with.md](drop-with.md#converting-the-tree).
 This doc says WHICH sites convert, how, in what order, and what can go wrong.
 
 Nothing here has been compiled. The numbers come from read-only analysis of `dedup-1127` on
@@ -60,7 +61,7 @@ Apply the steps in order to each allocator parameter or field. The first step th
 1. **Classify.** Look up the row in `alloc-flows.tsv`. Two allocator parameters of one function
    are classified separately: a scratch can convert while the output's allocator stays.
 2. **HEAP stays exactly.** HEAP, HEAP-BY-TYPE, UNFED, every `SharedAlloc`, and every error that
-   is `Send + 'static` (contract 6.11) keep their spelling.
+   is `Send + 'static` (v3 section 0) keep their spelling.
 3. **ARENA or ARENA\*** (`a: Alloc<'_>`, `alloc: Alloc<'a>`, `&Alloc`, `bump: Bump<'a>`, any
    name: `scratch`, `g`, `fn_alloc`): `arena: Arena<'a>`, first after `self`/`cx` (`'_` stays
    when no returned type names it); the body by rules 10, 20 and 30; what is left of the old name
@@ -85,9 +86,9 @@ Apply the steps in order to each allocator parameter or field. The first step th
    function returns or stores (`MemOptOutput<A>`) converts with that struct when every
    construction is ARENA, else both stay generic. JUDGEMENT: 350 parameters, 207 in blaze-lir.
 7. **A `frame: &'f Frame` parameter** used only to allocate becomes `arena: Arena<'f>` (the
-   caller writes `Arena::of_frame(frame)`); one that also resets, marks or makes children owns
-   the frame, keeps `&Frame` and takes `let arena = Arena::of_frame(frame);` once (typed, not the
-   bridge). JUDGEMENT: 699 non-test parameters.
+   caller writes `frame.arena()`; the driver does this at resolved call sites); one that also
+   resets, marks or makes children owns the frame, keeps `&Frame` and takes
+   `let arena = frame.arena();` once (typed, not the bridge). JUDGEMENT: 699 non-test parameters.
 8. **Traits.** A trait method converts only when its row and every impl's are ARENA; otherwise
    it keeps `Alloc<'a>` and arena callers downgrade. 113 trait methods in 69 traits (496 impl
    methods): 21 convert, 49 HEAP, 43 MIXED (`traits.tsv`). `ToValue::to_value` (110 impls),
@@ -98,16 +99,25 @@ Apply the steps in order to each allocator parameter or field. The first step th
    `&mut Vec<u8, A>` become `&mut impl blaze_format::cursor::Put` (202; it is already implemented
    for `Vec<u8, A>`; callers pass `&mut fv.sink(&arena)`). An encoder returning `Vec<u8, Alloc>`
    (`Outcome::encode`) becomes `fn encode(&self, out: &mut impl Put)`, which ends that MIXED.
-   `Writer` keeps `Own(alloc)` (grown across calls, a stored arena would break contract 3):
+   `Writer` keeps `Own(alloc)` (grown across calls, a stored arena would break v3 section 3.2):
    record bytes go in `arena.alloc()`. A collection returned across a crate boundary converts
    with its function (58, `returns-cross-crate.tsv`; `signatures.tsv` lists every caller).
-10. **Elements.** `Box::new_in(v, a)` / `ABox` becomes `FrameBox::new_in(&arena, v)` /
-    `FrameBox<'a, T>`, which drops its value (blaze-own's `frame_box.rs`, being added by
-    another lane); `Box::into_bump_ref(Box::new_in(v, a))` (never dropped before either) becomes
-    `arena.put(v)`. `leak()` / `into_bump_slice()` become `into_slice()` for `T: Copy`, and
-    `into_boxed_slice()` keeps its name (a `FrameBox<[T]>` that drops); a `BTreeMap` for order becomes a sorted `FrameVec`;
-    `Arc`/`Rc` within the arena's life becomes `&'a T`; a buffer that can pass `u32::MAX`
-    elements is a `LargeFrameVec`.
+10. **Elements.**
+    - Boxes: `Box::new_in(v, a)` / `ABox` becomes `FrameBox::new_in(&arena, v)` /
+      `FrameBox<'a, T>` (9887d4fcf7; `T`, `[T]` and `dyn`; it drops its value).
+      `Box::into_bump_ref(Box::new_in(v, a))`, which was never dropped before either, becomes
+      `arena.put(v)`.
+    - Freezing a vector: `leak()` / `into_bump_slice()` become `into_slice()`, which refuses at
+      compile time a `T` that needs drop. Such a `T` takes `into_boxed_slice()` instead, a
+      `FrameBox<'a, [T]>` whose drop runs the destructors.
+    - Sorted and flat forms: `ASortedMap` / `ASortedSet` become `FrameSortedMap` /
+      `FrameSortedSet`; `ATexts` / `ALists` become `FrameTexts` / `FrameLists`.
+    - These stay on their current types (JUDGEMENT, not converted in this batch):
+      - `ABTreeMap`, `ABTreeSet` and `BTreeMap::new_in`, unless the map stays under about 512
+        entries with no interleaved random inserts (then `FrameSortedMap`);
+      - `ARc` / `AArc` uses that rely on reference counts (`make_mut`, `into_inner`);
+      - `ASoa` (later a `FrameVec` per column) and `APaths` (later `FrameTexts`).
+    - A buffer that can pass `u32::MAX` elements is a `LargeFrameVec`.
 
 The procedure was tested on 30 real parameters from 10 crates, three each, picked across verdicts
 (`procedure-test.tsv`, before and after). It was ambiguous in six places, fixed above: `&A`
@@ -128,9 +138,9 @@ shape:
 
 | file | passes |
 |---|---|
-| `10-constructors.yml` | Vec, String, map, set and deque constructors; `collect_in`; `format_in!`; `text_in` to `frame_text_in`, `text_exact_in` to `text_exact_in_arena`; `Box::new_in` to `FrameBox::new_in` (or `arena.put` under `into_bump_ref`); `alloc_val` |
-| `20-growth.yml` | growing calls take `&arena` first; `entry(k)` / `try_entry(k)` take `&arena` (`FrameMap::entry`, 41dd851635); `shrink_to*` deleted; `leak`/`into_bump_slice` to `into_slice` |
-| `30-types.yml` | `AVec`, `Vec<T, Alloc>`, `AString`, `ADeque`, `HashMap`/`HashSet<.., Alloc>`, `ABox` to `FrameBox` |
+| `10-constructors.yml` | Vec, String, map, set, deque, sorted-map/set, texts and lists constructors; `vec_in!`; `collect_in`; `to_vec_in` to `from_slice_in`; `format_in!` to `frame_format!`; `text_in` to `frame_text_in`, `text_exact_in` to `text_exact_in_arena`; `Box::new_in` to `FrameBox::new_in` (or `arena.put` under `into_bump_ref`); `alloc_val` |
+| `20-growth.yml` | growing calls take `&arena` first; `entry(k)` / `try_entry(k)` take `&arena` (`FrameMap::entry`, 41dd851635); `shrink_to*` deleted; `leak`/`into_bump_slice` to `into_slice`; `write!`/`writeln!`/`format_into!` through `.sink(&arena)` |
+| `30-types.yml` | `AVec`, `Vec<T, Alloc>`, `AString`, `ADeque`, `HashMap`/`HashSet<.., Alloc>`, `ABox` to `FrameBox`, `ASortedMap`/`ASortedSet`, `ATexts`/`ALists` |
 | `40-parameters.yml` | the parameter becomes `arena: Arena<'a>`; the downgrade |
 | `50-struct-fields.yml` | the stored allocator field and its initializers |
 
@@ -149,7 +159,29 @@ nothing more.
 
 Dry-run hit counts over the tree (each rule's matches inside converting functions):
 
-The whole-tree dry run is in `conv/tree-dry.out`; its per-rule counts follow in the next commit.
+Whole-tree dry run (2026-11-27, against the v3 rules, after 688f595144): 329 files rewritten,
+in a copy, by ast-grep. Hits per rule:
+
+| pass | hits |
+|---|---|
+| parameters | `param-alloc` 774, `param-bump` 154, `param-first` 821, `param-added` (methods of converted structs) 445, `param-added-caller` 11, `lifetime-named` 8 |
+| struct fields | `field-decl` 106, `field-init` 128; constructors `ctor-no-arena` 18, `ctor-renamed` 5, `ctor-call` 53 |
+| constructors | `vec-new` 1,245, `vec-with-capacity` 575, `vec-from-elem` 41, `vec-from-slice` 39, `vec-from-iter` 15, `collect-in` 2, `string-new` 122, `string-from-str` 157, `string-with-capacity` 12, `format-in` 25, `text-in` 1, `map-new` 40, `map-with-capacity` 1, `set-new` 3, `deque-*` 6, `sorted-map-new` 1, `box-new` 5, `bump-put*` 111 |
+| types | `type-avec` 1,186, `type-vec-alloc` 404, `type-astring` 210, `type-map` 56, `type-adeque` 3, `type-set` 3, `type-sorted` 2 |
+| growth | `grow` 4,095, `write`/`writeln`/`format-into` 56, `into-slice` 52, `entry` 2, `clone` 2 |
+| calls | `call-order` (signatures.tsv sites reordered) 5,347, `call-gained` 767 |
+| what is left | `downgrade-alloc` 602, `downgrade-self-alloc` 231 (passed down as `arena.alloc()`), `imports` 313 |
+
+Notes, which the writer acts on:
+
+- 340 generic-`A` parameters were left alone (step 6).
+- 182 callers of a method that gained the arena have no arena of their own.
+- 9,325 name-matched call sites were skipped because their arity differs: another family with
+  the same name. These are not edits.
+- One file failed to parse a generated rule, `crates/blaze-proc-macro/src/probe_clang.rs`, so it
+  is converted by hand.
+
+A shadowed old name inside a closure body is downgraded too. The compiler names each such site.
 
 **Against the two human ports.** Dry runs on the pre-port files (`b294d4e818^` blaze-tokens
 `build.rs`; `c7f4e81552^` blaze-expand `token_record.rs`):
@@ -165,30 +197,39 @@ The whole-tree dry run is in `conv/tree-dry.out`; its per-rule counts follow in 
 
 ## D. The batch
 
-**First step, one writer, before the fan-out** (in crates another lane holds today; it waits for
-that lane):
+**First step, one writer, before the fan-out** (brief `CONVERT-lib.md`).
 
-Already landed and used as targets: in-place growth of the newest block (51725edf4d),
-`FrameMap::entry(&arena, k)` (41dd851635), `frame_text_in` / `text_in_arena` /
-`text_exact_in_arena` (1712aad0fc), `testing::with_arena`; `FrameBox` is in progress. Left:
+The rules target the family already on the branch:
 
-- blaze-own:
-  - `FrameVec::from_slice_in(&arena, s)`;
-  - `FrameVec<'a, u8>::sink(&mut self, &Arena)`, implementing `blaze_format::cursor::Put` and
-    `core::fmt::Write`;
-  - `frame_format!(arena, ..) -> FrameString<'a>` (1,202 `format_in!` sites tree-wide; one
-    expression each instead of drop-with's two statements);
-  - delete `Alloc::arena` and `Alloc::expect_arena` (`crates/blaze-own/src/alloc_ref.rs:422`, `:437`)
-    and their tests (`crates/blaze-own/src/tests/arena.rs:84`, `:104`).
-- blaze-hash: `FrameMap::with_capacity_in(&arena, n)` and `FrameSet::with_capacity_in`.
-- blaze-text: `Put for` the byte sink.
-- blaze-mem: `Frame` made `Headed` so `Arena::of_frame(&frame)` exists.
-- blaze-data: `ToValue` for `FrameVec`/`FrameString`.
-- The one production use of the bridge, `crates/blaze-expand/src/token_record.rs:188`, becomes a
-  received `arena`.
-- The `.arena()` calls on other types (`crates/blaze-hash/src/frame_map.rs:763`,
-  `crates/blaze-std/src/keys.rs:157`, `crates/blaze-std/src/io/fast.rs:415`,
-  `crates/blaze-ctx/src/bin/blaze-ctx.rs:267`) are `Erased`/`Frame` methods and stay.
+- in-place growth (51725edf4d);
+- `FrameMap::entry` (41dd851635) and `with_capacity_in` (39dcbf853e);
+- `frame_text_in` / `text_in_arena` / `text_exact_in_arena` (1712aad0fc);
+- `frame_format!` and `FrameVec::from_slice_in` (24cc59f02c);
+- `FrameBox` (9887d4fcf7);
+- `FrameSortedMap` / `FrameSortedSet` (688f595144);
+- `FrameTexts` / `FrameLists` (60e607fa30);
+- `bstd::arena` (7f660bf057);
+- `testing::with_arena`.
+
+What is left is v3 section 7:
+
+- `FrameVec<'a, u8>::sink` with its `blaze_format::cursor::Put` impl;
+- `ToValue` for the Frame types;
+- `Frame: Headed`;
+- deleting `Alloc::arena` / `expect_arena` (`crates/blaze-own/src/alloc_ref.rs:422`, `:437`).
+
+The bridge has 12 uses:
+
+- **The one production use**, `crates/blaze-expand/src/token_record.rs:188`: it takes
+  `arena: Arena<'b>` first and its two callers pass theirs. The driver writes this.
+- **Six test asserts in blaze-own**, `crates/blaze-own/src/tests/arena.rs:87`, `:91`, `:97`,
+  `:99`, `:103` and `:111` (the `expect_arena` panic test): they are deleted. That a bump
+  gives an `Arena` and a heap gives none is now a fact of the types.
+- **Five asserts in blaze-mem**, `crates/blaze-mem/src/frame.rs:2679`, `:2680`, `:2689`, `:2694`
+  and `:2696`: they are deleted. The `frame.arena()` / `shared.arena()` / `local.as_arena()`
+  lines above them stay.
+
+`.arena()` on `Erased`, `Frame`, `CountingBump` and `TestArena` is not the bridge.
 
 The 22 functions the classification lists in these crates are the allocator's own code (`Bump`'s
 `Allocator` impl, `crates/blaze-own/src/alloc_ref.rs:708`) and blaze-mem's generic `OsString` /
@@ -233,13 +274,12 @@ and error hand-out order, bottom of the dependency graph first:
     of non-converted structs). The compiler names each one with E0061.
   - 350 generic `A` parameters and 699 `&Frame` parameters;
   - 317 sink out-parameters;
-  - 60 `leak`/`into_bump_slice`/`into_boxed_slice` sites, which need a `Copy` check (else
-    `into_boxed_slice`);
-  - 18 `BTree*` constructors and 12 `clone_in` calls.
+  - 18 `BTree*` constructors, which stay unless under the threshold, and 12 `clone_in` calls.
 
-The 16 `Box::new_in` sites and the 21 `.entry(` calls are now mechanical (`FrameBox`,
-`FrameMap::entry`). By these counts the work inside converting functions is about 67%
-mechanical (8,438 sites) and 33% judgement (4,129).
+The 16 `Box::new_in` sites, the 21 `.entry(` calls and the 60 `leak` / `into_bump_slice` /
+`into_boxed_slice` sites are now mechanical: `FrameBox`, `FrameMap::entry`, and an
+`into_slice` that the compiler refuses for a `T` with drop. By these counts the work inside
+converting functions is about 67% mechanical (8,498 sites) and 33% judgement (4,069).
 
 ### Reconciling with drop-with.md
 
@@ -256,8 +296,9 @@ same: 67% / 33%. Where the two differ:
 | constructor sites | about 21,000 | 3,563 | only the ones inside converting functions |
 | `Global` / `Alloc::global()` roots | 978 (JUDGEMENT) | 0 | a `Global` feed makes the parameter HEAP; removing it is the rule-75 ratchet, not this batch |
 | `.entry(k)` | 502, JUDGEMENT ("no entry") | 21, MECHANICAL | `FrameMap::entry` landed (41dd851635) |
-| `Box::new_in` | 272, JUDGEMENT (`arena.put`, drop) | 16, MECHANICAL | `FrameBox` keeps the drop |
-| `format_in!` | two statements via `sink` | one `frame_format!` | the lib step adds the macro |
+| `Box::new_in` | 272, JUDGEMENT (`arena.put`, drop) | 16, MECHANICAL | `FrameBox` keeps the drop (drop-with.md's update, 1a963f71d4, agrees) |
+| `format_in!` | two statements via `sink` | one `frame_format!` | `frame_format!` landed (24cc59f02c) |
+| B-trees, refcounts, `ASoa`/`APaths` | JUDGEMENT | not converted in this batch | v3 section 5 |
 | sim-test heaps | a `Frame` per case | `testing::with_arena` per case | the same idea; `with_arena` landed (51725edf4d) |
 
 ## E. Risks
@@ -273,13 +314,15 @@ same: 67% / 33%. Where the two differ:
    - Size with `with_capacity_in` where a count is known (1,064 sites already do), and never turn
      a command-level heap into a frame to win a MIXED.
 2. **Drop.**
-   - `into_slice` requires `T: Copy`. 60 `into_bump_slice`/`into_boxed_slice`/`leak` sites are in
-     converting functions, e.g. `crates/blaze-cli/src/engine_export.rs:970` and
-     `crates/blaze-cli/src/engine_native.rs:1013`.
+   - `into_slice` refuses, at compile time, a `T` that needs drop
+     (`crates/blaze-own/src/frame_vec.rs:1661`). 60 `into_bump_slice`/`into_boxed_slice`/`leak`
+     sites are in converting functions, e.g. `crates/blaze-cli/src/engine_export.rs:970` and
+     `crates/blaze-cli/src/engine_native.rs:1013`. Each one with a drop type becomes
+     `into_boxed_slice()`, a `FrameBox<[T]>` that runs the destructors.
    - `arena.put(v)` never runs `v`'s drop; the driver writes it only where a box was already
      leaked (`Box::into_bump_ref`, e.g. `crates/blaze-cli/src/engine_native.rs:1006`, a
      `StoredFiles`, and `crates/blaze-cli/src/wasm64_compile.rs:2860`). Owned boxes become
-     `FrameBox`, which drops. Until `FrameBox` lands, those sites do not compile.
+     `FrameBox`, which drops.
    - A `FrameVec` does drop its elements (`crates/blaze-own/src/frame_vec.rs:767`).
 3. **Send/Sync.**
    - `Arena` is `!Send` and `!Sync`: it wraps `Alloc`, whose header is a `NonNull`

@@ -116,8 +116,8 @@ constraints:
   P: {regex: '^&?(__P__)$'}
 fix: blaze_text::frame_text_in(&arena, $W)
 ---
-# blaze-text has no exact form returning a `FrameString`; `text_exact_in_arena` returns the
-# finished `&'a str`, a type change the compiler names where the caller grows the text after.
+# `text_exact_in_arena` returns the finished `&'a str` (v3 section 2); a caller that grows the
+# text afterwards is a type error the compiler names.
 id: unmanaged-text-exact-in
 language: rust
 rule:
@@ -145,8 +145,7 @@ constraints:
   P: {regex: '^&?(__P__)$'}
 fix: FrameSet::new()
 ---
-# A sized map: `FrameMap::with_capacity_in` is first-step library work (today only
-# `try_with_capacity_and_hasher_in`, crates/blaze-hash/src/frame_map.rs).
+# A sized map: `FrameMap::with_capacity_in(&arena, n)` (39dcbf853e).
 id: unmanaged-map-with-capacity
 language: rust
 rule:
@@ -219,3 +218,77 @@ rule:
 constraints:
   P: {regex: '^(__P__)$'}
 fix: arena.put_str($X)
+
+---
+# `vec_in![a; v; n]` (the repeat form) before the list form.
+id: unmanaged-vec-in-elem
+language: rust
+rule:
+  pattern: vec_in![$P; $X; $N]
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_elem_in(&arena, $X, $N)
+---
+id: unmanaged-vec-in-list
+language: rust
+rule:
+  pattern: vec_in![$P; $$$R]
+  not: {pattern: "vec_in![$P; $X; $N]"}
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_iter_in(&arena, [$$$R])
+---
+id: unmanaged-to-vec-in
+language: rust
+rule:
+  pattern: $S.to_vec_in($P)
+constraints:
+  P: {regex: '^&?(__P__)$'}
+fix: FrameVec::from_slice_in(&arena, $S)
+---
+# Sorted maps convert always (v3 section 5); B-trees do NOT (JUDGEMENT: the ~512-entry threshold
+# and interleaved inserts), so no rule names `BTreeMap`/`BTreeSet`.
+id: unmanaged-sorted-map-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(SortedMap|ASortedMap)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameSortedMap::new()
+---
+id: unmanaged-sorted-set-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(SortedSet|ASortedSet)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameSortedSet::new()
+---
+id: unmanaged-sorted-map-with-capacity
+language: rust
+rule:
+  pattern: $T::with_capacity_in($N, $P)
+constraints:
+  T: {regex: '^((\w+::)*)(SortedMap|ASortedMap)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameSortedMap::with_capacity_in(&arena, $N)
+---
+id: unmanaged-texts-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(Texts|ATexts)$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameTexts::new()
+---
+id: unmanaged-lists-new
+language: rust
+rule:
+  pattern: $T::new_in($P)
+constraints:
+  T: {regex: '^((\w+::)*)(Lists|ALists)(::<.*>)?$'}
+  P: {regex: '^&?(__P__)$'}
+fix: FrameLists::new()

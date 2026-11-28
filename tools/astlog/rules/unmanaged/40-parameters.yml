@@ -56,6 +56,9 @@ rule:
     any:
       - inside: {kind: parameter}
       - inside: {kind: scoped_identifier}
+      - inside: {kind: lifetime}
+      - inside: {kind: let_declaration, field: pattern}
+      - inside: {kind: closure_parameters}
 fix: arena.alloc()
 ---
 id: unmanaged-downgrade-self-alloc
