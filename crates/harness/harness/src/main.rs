@@ -14,6 +14,8 @@ mod client;
 #[cfg(target_os = "macos")]
 mod db;
 #[cfg(target_os = "macos")]
+mod json;
+#[cfg(target_os = "macos")]
 mod messages;
 #[cfg(target_os = "macos")]
 mod object;

@@ -15,7 +15,8 @@ path = "src/main.rs"
 [dependencies]
 blaze-own.workspace = true
 blaze-text.workspace = true
-blaze-data.workspace = true
+# `std`: ToValue/FromValue for the std `String`/`Vec`/`PathBuf` fields the daemon still holds.
+blaze-data = { workspace = true, features = ["std"] }
 blaze-json.workspace = true
 # A pasted picture's bytes in a Claude message (chat/claude.rs).
 blaze-base64.workspace = true

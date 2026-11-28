@@ -586,8 +586,8 @@ impl Daemon {
         codex_choice: Option<(Option<String>, Option<String>)>,
     ) -> Result<u64> {
         let adapter: Box<dyn chat::Adapter> = match kind {
-            "claude" => Box::new(chat::claude::Claude::new(&launch)),
-            "codex" => Box::new(chat::codex::Codex::new(&cwd).with_choice(codex_choice.clone().unwrap_or_default())),
+            "claude" => Box::new(chat::claude::Claude::new(&launch, self.heap.shared())),
+            "codex" => Box::new(chat::codex::Codex::new(&cwd, self.heap.shared()).with_choice(codex_choice.clone().unwrap_or_default())),
             other => anyhow::bail!("{other} has no chat adapter (chat/mod.rs); spawn it with mode \"tui\""),
         };
         let oid = format!("s{id}");
@@ -712,9 +712,9 @@ impl Daemon {
         let Relaunch { launch, session, chosen, meta } = relaunch(s, false)?;
         // Claude's adapter says the effort its launch passed, so it is made after the launch.
         let adapter: Box<dyn chat::Adapter> = if s.kind == "claude" {
-            Box::new(chat::claude::Claude::new(&launch))
+            Box::new(chat::claude::Claude::new(&launch, self.heap.shared()))
         } else {
-            Box::new(chat::codex::Codex::resume(&s.cwd, &session).with_choice(chosen))
+            Box::new(chat::codex::Codex::resume(&s.cwd, &session, self.heap.shared()).with_choice(chosen))
         };
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
@@ -1026,9 +1026,9 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     anyhow::ensure!(!text.is_empty(), "an aside to chat {oid} asks nothing");
     let r = relaunch(s, true).with_context(|| format!("forking chat {oid} for an aside"))?;
     let mut adapter: Box<dyn chat::Adapter> = if s.kind == "claude" {
-        Box::new(chat::claude::Claude::new(&r.launch))
+        Box::new(chat::claude::Claude::new(&r.launch, s.heap.shared()))
     } else {
-        Box::new(chat::codex::Codex::fork(&s.cwd, &r.session).with_choice(r.chosen))
+        Box::new(chat::codex::Codex::fork(&s.cwd, &r.session, s.heap.shared()).with_choice(r.chosen))
     };
     let dir = db::object_dir(&oid);
     std::fs::create_dir_all(&dir).with_context(|| format!("{oid}: making {}", dir.display()))?;
