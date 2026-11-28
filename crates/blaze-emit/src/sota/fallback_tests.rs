@@ -3,7 +3,9 @@
 //! must never succeed some other way: by skipping the pass, by taking the function as it was
 //! before the pass, by running the other selector, or by dropping to the Reference tier. Each
 //! planted case is paired with a run on the same function that plants nothing, so each test
-//! shows that removing the planted cause removes the error.
+//! shows that removing the planted cause removes the error. The Reference record form makes a
+//! function only by a route stated before any selector runs (`choose_a64_route`, and
+//! `a64_covers` answering `Covers::No`), and the made record says which (`RecordTier`).
 
 use blaze_lir::{
     Flags, Op, Ty, VerifiedFunc,
@@ -14,8 +16,8 @@ use blaze_own::Alloc;
 use blaze_tier::{Arch, Machine, Names, Os, Outside, RoutinePlaces, TierError, TierName};
 
 use super::{
-    MidendPass, Plant, ReferenceRoute, Selector, SotaRecordAbiOpts, choose_a64_route, emit_sota_record_planted,
-    optimize_sota_midend,
+    MidendPass, NotCovered, Plant, RecordTier, ReferenceRoute, Selector, SelectorChoice, SotaRecordAbiOpts,
+    choose_a64_route, emit_sota_record_planted, optimize_sota_midend,
 };
 use crate::{EmitError, RecordEmitError};
 
@@ -99,6 +101,17 @@ fn emit(
     alloc: Alloc<'_>,
 ) -> Result<(), RecordEmitError> {
     emit_sota_record_planted(func.verified(), &NoNames, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|_| ())
+}
+
+/// Which tier made `func`'s record and why ([`RecordTier`]), with `names` naming its references.
+fn made(
+    func: &VerifiedFunc<Alloc<'_>>,
+    names: &dyn Names,
+    opts: SotaRecordAbiOpts<'_>,
+    plant: Plant,
+    alloc: Alloc<'_>,
+) -> Result<RecordTier, RecordEmitError> {
+    emit_sota_record_planted(func.verified(), names, &RoutinePlaces::NONE, opts, &[], plant, alloc).map(|m| m.tier)
 }
 
 /// A mid-end pass that fails stops the emit with `EmitError::Pass` naming that pass. It does
@@ -200,33 +213,125 @@ fn planted_pass_failure_on_the_tier_path_is_tier_error_pass() {
     );
 }
 
-/// A function neither selector covers fails in `choose_a64_selector`, BEFORE either selector
-/// runs, as `EmitError::Selector` naming `isel` and the op (`fcopysign`, instruction 2). It is
-/// refused before selection: a failure planted on the `isel` run, which fires after the choice
-/// and names no op, is never reached. Control: the plain add, with the same options, emits.
-/// Removing the `isel::check_subset` call from `choose_a64_selector` makes this fail (the
-/// planted failure is then the answer, with no op).
+/// A function neither selector covers is `Covers::No` in `a64_covers`, asked BEFORE either
+/// selector runs, and goes to the Reference record form as the stated route
+/// `ReferenceRoute::NotCovered` naming `isel`'s refusal (`fcopysign`, instruction 2): a decision,
+/// not a failure caught. A failure planted on the `isel` run is never reached (no selector ran),
+/// so the route is not a reaction to a selector failing. Control: the plain add, with the same
+/// options, is made by the SOTA pipeline through `misel`. Removing the `Covers::No` arm from
+/// `try_emit_sota_a64_core` (or the `isel::check_subset` call from `a64_covers`) makes this fail.
 #[test]
-fn neither_selector_covers_fails_before_selection_naming_the_op() {
+fn neither_selector_covers_routes_to_reference_naming_the_reason() {
     let heap = blaze_own::testing::heap();
     let opts = SotaRecordAbiOpts::for_machine_fast(MAC_ARM64);
-    emit(&add(heap.alloc()), opts, Plant::None, heap.alloc()).expect("control: the add emits");
+    let control = made(&add(heap.alloc()), &NoNames, opts, Plant::None, heap.alloc()).expect("control: the add emits");
+    assert_eq!(control, RecordTier::Sota(SelectorChoice::Misel), "control: misel covers the add");
     let func = copysign(heap.alloc());
     for plant in [Plant::None, Plant::SelectorFails(Selector::Isel)] {
-        let err = emit(&func, opts, plant, heap.alloc()).expect_err("no selector covers fcopysign");
+        let tier = made(&func, &NoNames, opts, plant, heap.alloc()).expect("fcopysign goes to the Reference record form");
+        let RecordTier::Reference(route @ ReferenceRoute::NotCovered(NotCovered { inst, op, what, misel_refused })) = tier else {
+            panic!("expected the NotCovered route ({plant:?}), got {tier:?}");
+        };
+        assert_eq!((inst, op, what), (Some(2), Some(Op::Fcopysign), "fcopysign"), "isel's refusal, op named ({plant:?})");
+        assert!(matches!(misel_refused, TierError::Refused { tier: TierName::Sota, .. }), "misel refused first: {misel_refused:?}");
+        assert_eq!(route.reason(), "fcopysign", "the reason a build counts per function");
+    }
+}
+
+/// `fn(buf: ptr, fmt: ptr) -> i32 { snprintf(buf, 16, fmt, 7i32, buf) }`: a direct call of a
+/// C-variadic callee with an integer and a pointer past the declared parameters.
+fn calls_variadic(alloc: Alloc<'_>) -> VerifiedFunc<Alloc<'_>> {
+    use blaze_lir::func::RefKind;
+    let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+    let own = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
+    b.set_signature(own);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let buf = b.param(Ty::PTR);
+    let fmt = b.param(Ty::PTR);
+    let declared = [Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)];
+    let snprintf_sig = b.sig(Conv::C, Variadic::Yes, &declared, &[Param::of(Ty::I32)]);
+    let snprintf = b.reference(RefKind::Func, 0);
+    let n = b.iconst(Ty::I64, 16);
+    let int = b.iconst(Ty::I32, 7);
+    let written = b.call(Flags::NONE, snprintf, snprintf_sig, &[buf, n, fmt, int, buf]);
+    b.ret(&[written]);
+    b.finish_verified().expect("the variadic call verifies")
+}
+
+/// Every reference is the C function `snprintf`.
+struct ByC;
+impl Names for ByC {
+    fn name(&self, _of: Outside) -> Option<blaze_tier::Named<'_>> {
+        Some(blaze_tier::Named::C("snprintf"))
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        RoutinePlaces::NONE
+    }
+}
+
+/// A C-variadic call is covered (`Covers::Yes`): `misel` refuses its signature, `isel` places
+/// its `...` values (pass/variadic.rs `place_of`), and the SOTA pipeline makes it through
+/// `isel`. Planted control: once covered, a failure of the chosen selector is the error
+/// (`EmitError::Selector` naming `isel`), never the Reference record form.
+#[test]
+fn variadic_call_is_covered_by_isel_and_its_refusal_after_yes_is_an_error() {
+    let heap = blaze_own::testing::heap();
+    let func = calls_variadic(heap.alloc());
+    for opts in [SotaRecordAbiOpts::for_machine_fast(MAC_ARM64), SotaRecordAbiOpts::for_machine(MAC_ARM64)] {
+        let tier = made(&func, &ByC, opts, Plant::None, heap.alloc()).expect("isel covers a C-variadic call");
         assert!(
-            matches!(
-                err,
-                RecordEmitError::Emit(EmitError::Selector {
-                    selector: Selector::Isel,
-                    inst: Some(2),
-                    op: Some(Op::Fcopysign),
-                    error: TierError::Refused { tier: TierName::Sota, inst: Some(2), what: "fcopysign" },
-                })
-            ),
-            "expected isel's up-front refusal naming fcopysign at instruction 2 ({plant:?}), got {err:?}"
+            matches!(tier, RecordTier::Sota(SelectorChoice::Isel { misel_refused: TierError::Refused { what: "variadic signature", .. } })),
+            "expected isel chosen after misel refused the variadic signature, got {tier:?}"
+        );
+        let err = made(&func, &ByC, opts, Plant::SelectorFails(Selector::Isel), heap.alloc())
+            .expect_err("a failing isel after Covers::Yes must fail the emit");
+        assert!(
+            matches!(err, RecordEmitError::Emit(EmitError::Selector { selector: Selector::Isel, .. })),
+            "expected EmitError::Selector naming isel, got {err:?}"
         );
     }
+}
+
+/// A C-variadic DEFINITION stays outside every emitter (its `va_list` is not built): `isel`
+/// refuses it by `pass::variadic::VARIADIC_DEFINITION`, so `a64_covers` answers `No` with that
+/// reason. Control: the same body with a non-variadic signature is covered.
+#[test]
+fn variadic_definition_is_not_covered_and_says_why() {
+    use super::{Covers, a64_covers, misel::MIseOpts};
+    let heap = blaze_own::testing::heap();
+    let body = |variadic: Variadic| {
+        let mut b: Builder<_, Full> = Builder::new_in(64, heap.alloc());
+        let sig = b.sig(Conv::C, variadic, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        b.ret(&[x]);
+        b.finish_verified().expect("the body verifies")
+    };
+    let opts = MIseOpts {
+        machine: MAC_ARM64,
+        call_mode: super::CallMode::GotSlot,
+        scratch_gpr_order: None,
+        preserve_all_cold: false,
+        call_clobbers: &[],
+        internal_fast: false,
+        internal_fast_calls: &[],
+        fast_mode: true,
+    };
+    let plain = body(Variadic::No);
+    assert!(
+        matches!(a64_covers(plain.verified().view(), &NoNames, opts, false), Ok(Covers::Yes(_))),
+        "control: the non-variadic body is covered"
+    );
+    let defined = body(Variadic::Yes);
+    let covers = a64_covers(defined.verified().view(), &NoNames, opts, false);
+    assert!(
+        matches!(covers, Ok(Covers::No(NotCovered { what, .. })) if what == crate::pass::variadic::VARIADIC_DEFINITION),
+        "a variadic definition is not covered, by name: {covers:?}"
+    );
 }
 
 /// A direct call whose callee has no summary is given `UNSUMMARISED_CALLEE_CLOBBERS` (the C

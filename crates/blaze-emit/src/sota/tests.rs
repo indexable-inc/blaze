@@ -3156,4 +3156,97 @@ block4 normal:
             assert_eq!(f_f(17, 99), f_s(17, 99), "large bench runtime mismatch on {label}");
         }
     }
+
+    /// Every reference is the C function `snprintf`.
+    struct SnprintfByC;
+    impl Names for SnprintfByC {
+        fn name(&self, _of: Outside) -> Option<blaze_tier::Named<'_>> {
+            Some(blaze_tier::Named::C("snprintf"))
+        }
+
+        fn routines(&self) -> RoutinePlaces {
+            RoutinePlaces::NONE
+        }
+    }
+
+    /// A C-variadic call made by `isel` places its arguments as the baseline emitter does: both
+    /// take each `...` value's place from `pass::variadic::place_of`, the one home of the rule
+    /// (Apple arm64: every variable argument in its own 8-byte stack slot from `sp + 0`, floats
+    /// too; the named ones in registers as usual). The call is
+    /// `snprintf(buf, 64, fmt, 1i32, 2i64, s, 4i32, d, 6i64, 7i32, s)`: three named arguments
+    /// and eight variable ones (eleven in all, past the eight argument registers), integers of
+    /// both widths, a pointer (`s`, printed by `%s`) and an `f64` (`d`, loaded from memory).
+    /// Each value is distinct, so any slot misplaced or misread prints a different string.
+    /// Both emitters' code runs against the C library's own `snprintf`; the strings and the
+    /// returns must be equal, and equal to C's answer ("1 2 ab 4 2.5 6 7 ab", 19 characters).
+    /// Removing the `2b.` block of isel.rs `Op::Call` lowering leaves the slots unwritten (and
+    /// the old `variadic signature` refusal in `check_sota_sig` makes the emit fail).
+    #[test]
+    fn sota_variadic_call_matches_the_baseline_placement_on_hardware() {
+        unsafe extern "C" {
+            fn snprintf(s: *mut u8, n: usize, format: *const u8, ...) -> i32;
+        }
+        let alloc = test_alloc();
+        let func = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let own = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+                &[Param::of(Ty::I32)],
+            );
+            b.set_signature(own);
+            let e = b.create_block(BlockKind::Normal);
+            b.begin(e);
+            let buf = b.param(Ty::PTR);
+            let fmt = b.param(Ty::PTR);
+            let at = b.param(Ty::PTR);
+            let s = b.param(Ty::PTR);
+            let declared = [Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)];
+            let snprintf_sig = b.sig(Conv::C, Variadic::Yes, &declared, &[Param::of(Ty::I32)]);
+            let callee = b.reference(RefKind::Func, 0);
+            let n = b.iconst(Ty::I64, 64);
+            let v1 = b.iconst(Ty::I32, 1);
+            let v2 = b.iconst(Ty::I64, 2);
+            let v4 = b.iconst(Ty::I32, 4);
+            let d = b.load(Ty::F64, Flags::NONE, at, 0, MemAttrs::aligned(3));
+            let v6 = b.iconst(Ty::I64, 6);
+            let v7 = b.iconst(Ty::I32, 7);
+            let written = b.call(Flags::NONE, callee, snprintf_sig, &[buf, n, fmt, v1, v2, s, v4, d, v6, v7, s]);
+            b.ret(&[written]);
+            b.finish_checked().expect("the variadic call verifies: values past the declared params")
+        };
+        let view = func.view();
+        let fmt = c"%d %ld %s %d %.1f %ld %d %s";
+        let s = c"ab";
+        let double = 2.5f64;
+        let want_text: &[u8] = b"1 2 ab 4 2.5 6 7 ab\0";
+
+        // The baseline emitter's code (pass/variadic.rs `place_varargs`).
+        let code = crate::tests::emitted_for(view, &[crate::Via::Address], crate::Isa { lse: true, os: crate::Os::MacOs })
+            .expect("the baseline emits the variadic call");
+        let base_exec = crate::tests::run::place_all(
+            &code,
+            |_| snprintf as *const () as usize as u64,
+            |to| panic!("no routine is called: {to:?}"),
+        );
+        let mut base_buf = [0xffu8; 64];
+        let base_ret = crate::tests::run::call(
+            &base_exec,
+            [base_buf.as_mut_ptr() as u64, fmt.as_ptr() as u64, &double as *const f64 as u64, s.as_ptr() as u64],
+        ) as u32 as i32;
+        assert_eq!((base_ret, &base_buf[..want_text.len()]), (19, want_text), "the baseline's answer is C's");
+
+        // `isel`'s code, without the mid-end and with it.
+        for (label, tier) in [("fast", Sota::fast()), ("standalone", Sota::standalone())] {
+            let em = tier.emit(verify(view).expect("the test's function is LIR"), &SnprintfByC, MAC_ARM64, alloc)
+                .unwrap_or_else(|why| panic!("{label}: isel must emit a C-variadic call: {why}"));
+            let (ex, ()) = load_exec_with_syms(em, &[(Symbol::of_name("snprintf"), snprintf as *const () as usize as u64)]);
+            let f: extern "C" fn(*mut u8, *const u8, *const f64, *const u8) -> i32 = unsafe { ex.as_fn() };
+            let mut buf = [0xffu8; 64];
+            let ret = f(buf.as_mut_ptr(), fmt.as_ptr().cast(), &double, s.as_ptr().cast());
+            assert_eq!(ret, base_ret, "{label}: isel's call returns what the baseline's does");
+            assert_eq!(buf, base_buf, "{label}: isel's call writes what the baseline's does");
+        }
+    }
 }
