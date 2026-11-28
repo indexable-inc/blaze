@@ -2578,6 +2578,12 @@ fn missing_stored_answer_page_rebuilds_visibly_and_unwedges_checkout() {
     let ready_msg = ready_err.to_string();
     assert!(ready_msg.contains("is not in the store"), "expected missing-page error, got: {ready_msg}");
     assert!(ready_msg.contains("blaze clean"), "expected actionable `blaze clean` hint, got: {ready_msg}");
+    match ready_err {
+        crate::CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
+            error: blaze_engine::last::LastError::Pages(blaze_engine::pages::PagesError::Missing { .. }),
+        })) => {}
+        other => panic!("expected the engine's missing-page refusal, got: {other}"),
+    }
 
     // 2. No `--driver` (the default: chosen up front) hits `PagesError::Missing` on the lazy page read,
     //    recovers cleanly once with a visible `Unreadable::Pages(Missing)` note, and overwrites the
