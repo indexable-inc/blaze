@@ -91,6 +91,21 @@ use bstd::out::Out;
 use crate::print::RenderOutput;
 use crate::{CliError, print, work};
 
+/// Why engine_lines.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A `CliError::Text` whose words are carried, whole, into the [`LinesError`] returned.
+    WordsCarried,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::WordsCarried => "words-carried: the error's words go whole into the LinesError that is returned, which fails the read",
+        }
+    }
+}
+
 /// The record's form.
 pub(crate) const LINES_MAGIC: &[u8; 4] = b"BEFB";
 /// The record's form with its placement digest (module docs).
@@ -2150,7 +2165,16 @@ fn next_entry_path<'m>(reader: &mut Reader<'m>) -> Result<Option<&'m str>, Lines
                         match crate::names::place_pieces(words) {
                             Ok((Some((path, _, _)), _)) => Ok(Some(path)),
                             Ok((None, _)) => Ok(None),
-                            Err(_) => Err(LinesError { at: reader.at, what: "a finding's place pieces are malformed" }),
+                            // place_pieces refuses with `CliError::Text` alone: its words become
+                            // this error's, and the error itself goes to `ignored`.
+                            Err(why) => {
+                                let what = match &why {
+                                    CliError::Text { what } => *what,
+                                    _ => "a finding's place pieces are malformed",
+                                };
+                                bstd::error::ignored(why, Ignore::WordsCarried);
+                                Err(LinesError { at: reader.at, what })
+                            }
                         }
                     } else {
                         Ok(None)
