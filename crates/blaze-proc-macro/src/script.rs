@@ -15,10 +15,9 @@
 //! The compiled-for-host module is `<store>/build-script/compiled/<key>/code`, verified by its
 //! sibling seal `<store>/build-script/compiled/<key>/code.seal` (mirroring `host.rs` Trust rules).
 
+use core::hash::{Hash as _, Hasher as _};
 use std::{
-    collections::{BTreeMap, VecDeque},
     fs::{self, File},
-    hash::{Hash as _, Hasher as _},
     io::{ErrorKind, Read as _},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
@@ -32,10 +31,10 @@ use blaze_build_script::{
     outputs::{FileError, FileLimits},
     probe::Table,
 };
-use blaze_core::lock::Lock;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_wasi::{Answer, Errno, Stop, W32, W64, Width};
+use bstd::sync::PublishOnce;
 use wasmtime::{
     Caller, Config, Engine, InstancePre, Linker, Memory, Module, OperatorCost, OptLevel,
     RegallocAlgorithm, ResourceLimiter, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails,
@@ -153,37 +152,61 @@ impl std::fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {}
 
 /// Upper bound on in-process cached `InstancePre` entries per [`ScriptRuntime`] (Rule 18).
-const MAX_LOADED_CACHE: usize = 256;
+const MAX_LOADED_CACHE: usize = 64;
 
 /// Upper bound on a `code.seal` file read from disk (Rule 18).
+const MAX_SEAL_LEN: usize = 4096;
+
+/// Same upper bound as `u64` for open-fd metadata comparisons without casts.
 const MAX_SEAL_BYTES: u64 = 4096;
 
-/// Bounded FIFO in-process cache of compiled/instantiated build-script modules keyed by wasm
-/// SHA-256, avoiding repeated disk deserialization and linker instantiation within one command.
-#[derive(Default)]
+/// Shared handle to a compiled and pre-instantiated build-script module.
+type SharedPre = Arc<InstancePre<ScriptHost>>;
+
+/// Lock-free, fixed-capacity in-process cache of compiled/instantiated build-script modules keyed
+/// by wasm SHA-256 (D179 published shape), avoiding repeated disk deserialization and linker
+/// instantiation within one command with zero locks and zero heap allocations.
 struct LoadedCache {
-    by_sha256: BTreeMap<[u8; 32], Arc<InstancePre<ScriptHost>>>,
-    order: VecDeque<[u8; 32]>,
+    slots: [PublishOnce<([u8; 32], SharedPre)>; MAX_LOADED_CACHE],
 }
 
 impl LoadedCache {
-    fn get(&self, sha256: &[u8; 32]) -> Option<Arc<InstancePre<ScriptHost>>> {
-        self.by_sha256.get(sha256).map(Arc::clone)
+    fn new() -> Self {
+        Self { slots: [const { PublishOnce::new() }; MAX_LOADED_CACHE] }
     }
 
-    fn insert(&mut self, sha256: [u8; 32], pre: Arc<InstancePre<ScriptHost>>) -> Arc<InstancePre<ScriptHost>> {
-        if let Some(existing) = self.by_sha256.get(&sha256) {
-            return Arc::clone(existing);
+    fn get(&self, sha256: &[u8; 32]) -> Option<SharedPre> {
+        for slot in &self.slots {
+            if let Some((key, pre)) = slot.get()
+                && key == sha256
+            {
+                return Some(SharedPre::clone(pre));
+            }
         }
-        while self.by_sha256.len() >= MAX_LOADED_CACHE {
-            let Some(oldest) = self.order.pop_front() else {
-                self.by_sha256.clear();
-                break;
-            };
-            self.by_sha256.remove(&oldest);
+        None
+    }
+
+    fn insert_or_get(&self, sha256: [u8; 32], pre: SharedPre) -> SharedPre {
+        let mut pending = (sha256, SharedPre::clone(&pre));
+        for slot in &self.slots {
+            if let Some((key, existing)) = slot.get() {
+                if *key == sha256 {
+                    return SharedPre::clone(existing);
+                }
+                continue;
+            }
+            match slot.set(pending) {
+                Ok(()) => return pre,
+                Err(returned) => {
+                    if let Some((key, existing)) = slot.get()
+                        && *key == sha256
+                    {
+                        return SharedPre::clone(existing);
+                    }
+                    pending = returned;
+                }
+            }
         }
-        self.by_sha256.insert(sha256, Arc::clone(&pre));
-        self.order.push_back(sha256);
         pre
     }
 }
@@ -194,12 +217,12 @@ pub struct ScriptRuntime {
     linker: Linker<ScriptHost>,
     code_id: String,
     store: PathBuf,
-    loaded: Lock<LoadedCache>,
+    loaded: LoadedCache,
 }
 
 /// A script's module compiled for this host.
 pub struct LoadedScript {
-    pre: Arc<InstancePre<ScriptHost>>,
+    pre: SharedPre,
     /// The SHA-256 of the module's bytes, which the run's key holds.
     pub sha256: [u8; 32],
     /// Whether this load compiled it.
@@ -428,20 +451,20 @@ fn imports<W: ScriptWidth>(l: &mut Linker<ScriptHost>) -> wasmtime::Result<()> {
     Ok(())
 }
 
-/// The bytes a `Hash` writes, in order.
+/// Streams `Hash` bytes directly into SHA-256 without heap allocation.
 #[derive(Default)]
-struct Bytes(Vec<u8>);
+struct Bytes(blaze_sha256::Sha256);
 
-impl std::hash::Hasher for Bytes {
+impl core::hash::Hasher for Bytes {
     fn finish(&self) -> u64 {
-        let digest = blaze_sha256::digest(&self.0);
+        let digest = self.0.finish();
         let mut word = [0; 8];
         word.copy_from_slice(&digest[..8]);
         u64::from_le_bytes(word)
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        self.0.update(bytes);
     }
 }
 
@@ -461,7 +484,7 @@ pub(crate) struct ScriptSettings {
     pub(crate) regalloc: RegallocAlgorithm,
     pub(crate) nan_canonicalization: bool,
     pub(crate) consume_fuel: bool,
-    pub(crate) fuel_cost: OperatorCost,
+    pub(crate) fuel_cost: fn() -> OperatorCost,
     pub(crate) max_wasm_stack: usize,
     pub(crate) async_stack_size: usize,
     pub(crate) wasm_backtrace_details: bool,
@@ -475,7 +498,7 @@ impl ScriptSettings {
             regalloc: RegallocAlgorithm::Backtracking,
             nan_canonicalization: true,
             consume_fuel: true,
-            fuel_cost: fuel_cost(),
+            fuel_cost,
             max_wasm_stack: MAX_WASM_STACK,
             async_stack_size: MAX_WASM_STACK,
             wasm_backtrace_details: false,
@@ -492,7 +515,7 @@ impl ScriptSettings {
             // the same output wherever it ran.
             .cranelift_nan_canonicalization(self.nan_canonicalization)
             .consume_fuel(self.consume_fuel)
-            .operator_cost(self.fuel_cost.clone())
+            .operator_cost((self.fuel_cost)())
             .max_wasm_stack(self.max_wasm_stack)
             .async_stack_size(self.async_stack_size)
             .wasm_backtrace_details(if self.wasm_backtrace_details {
@@ -520,28 +543,58 @@ impl ScriptSettings {
         bytes.write(regalloc_tag);
         self.nan_canonicalization.hash(bytes);
         self.consume_fuel.hash(bytes);
-        self.fuel_cost.hash(bytes);
-        (self.max_wasm_stack as u64).hash(bytes);
-        (self.async_stack_size as u64).hash(bytes);
+        (self.fuel_cost)().hash(bytes);
+        u64::try_from(self.max_wasm_stack).unwrap_or(u64::MAX).hash(bytes);
+        u64::try_from(self.async_stack_size).unwrap_or(u64::MAX).hash(bytes);
         self.wasm_backtrace_details.hash(bytes);
         self.wasm_memory64.hash(bytes);
     }
 
-    pub(crate) fn code_id_with(&self, engine: &Engine) -> String {
+    pub(crate) fn code_id_bytes_with(&self, engine: &Engine) -> [u8; 32] {
         let mut bytes = Bytes::default();
         bytes.write(b"blaze build-script host 5\n");
         self.hash_into(&mut bytes);
         engine.precompile_compatibility_hash().hash(&mut bytes);
         bytes.write(std::env::consts::ARCH.as_bytes());
         bytes.write(std::env::consts::OS.as_bytes());
-        sha256_hex(&bytes.0)
+        bytes.0.finish()
     }
 }
 
-/// The seal of a compiled build-script record: its byte size on the first line, then the key's
-/// parts. Written atomically only after `code` is atomically renamed into place (rule 74).
-fn script_seal(key: &str, wasm_sha256: &str, code_id: &str, len: u64) -> String {
-    format!("size {len}\ncode-key {key}\nwasm-sha256 {wasm_sha256}\ncode-id {code_id}\n")
+/// Fixed-capacity stack buffer for formatting a `code.seal` payload (~250 bytes max).
+struct SealBuf {
+    bytes: [u8; 512],
+    len: usize,
+}
+
+impl SealBuf {
+    fn new() -> Self {
+        Self { bytes: [0; 512], len: 0 }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl core::fmt::Write for SealBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let src = s.as_bytes();
+        let end = self.len.checked_add(src.len()).ok_or(core::fmt::Error)?;
+        if end > self.bytes.len() {
+            return Err(core::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(src);
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Formats the seal of a compiled build-script record into `out`: its byte size on the first line,
+/// then the key's parts. Written atomically only after `code` is atomically renamed into place
+/// (rule 74).
+fn write_script_seal(out: &mut impl core::fmt::Write, key: &str, wasm_sha256: &str, code_id: &str, len: u64) {
+    let _ = write!(out, "size {len}\ncode-key {key}\nwasm-sha256 {wasm_sha256}\ncode-id {code_id}\n");
 }
 
 /// Verifies that `dir` is not writable by group or others (`mode & 0o022 == 0`), returning its
@@ -565,7 +618,7 @@ impl ScriptRuntime {
     pub fn new(store: &Path) -> Result<ScriptRuntime, RuntimeError> {
         let settings = ScriptSettings::standard();
         let engine = Engine::new(&settings.config()).map_err(RuntimeError::Engine)?;
-        let code_id = settings.code_id_with(&engine);
+        let code_id = crate::module::hex(&settings.code_id_bytes_with(&engine));
         let mut linker = Linker::new(&engine);
         imports::<W32>(&mut linker).map_err(RuntimeError::Link)?;
         imports::<W64>(&mut linker).map_err(RuntimeError::Link)?;
@@ -576,7 +629,7 @@ impl ScriptRuntime {
             linker,
             code_id,
             store: store.to_owned(),
-            loaded: Lock::new("script_runtime.loaded", LoadedCache::default()),
+            loaded: LoadedCache::new(),
         })
     }
 
@@ -586,6 +639,7 @@ impl ScriptRuntime {
     }
 
     /// Compiled record directory key for `wasm` under this runtime's [`Self::code_id`].
+    #[cfg(test)]
     pub fn code_key(&self, wasm: &[u8]) -> String {
         sha256_hex(format!("{}\n{}\n", sha256_hex(wasm), self.code_id).as_bytes())
     }
@@ -632,14 +686,22 @@ impl ScriptRuntime {
                     .into_iter()
                     .all(|meta| meta.is_file() && meta.mode() & 0o022 == 0 && meta.uid() == owner);
                 if trust_ok && sealed.len() <= MAX_SEAL_BYTES {
-                    let mut held_bytes = Vec::new();
-                    let mut limited = (&mut seal_file).take(MAX_SEAL_BYTES + 1);
-                    limited.read_to_end(&mut held_bytes).map_err(|e| io(seal_path, e))?;
-                    if (held_bytes.len() as u64) <= MAX_SEAL_BYTES
-                        && let Ok(held) = std::str::from_utf8(&held_bytes)
-                        && held == script_seal(key, wasm_hex, &self.code_id, record.len())
-                    {
-                        return Ok(Some(code_file));
+                    let mut held_bytes = [0u8; MAX_SEAL_LEN + 1];
+                    let mut read_len = 0;
+                    while read_len < held_bytes.len() {
+                        match seal_file.read(&mut held_bytes[read_len..]) {
+                            Ok(0) => break,
+                            Ok(n) => read_len += n,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(io(seal_path, e)),
+                        }
+                    }
+                    if read_len <= MAX_SEAL_LEN {
+                        let mut expected = SealBuf::new();
+                        write_script_seal(&mut expected, key, wasm_hex, &self.code_id, record.len());
+                        if &held_bytes[..read_len] == expected.as_bytes() {
+                            return Ok(Some(code_file));
+                        }
                     }
                 }
                 false
@@ -662,7 +724,7 @@ impl ScriptRuntime {
     pub fn load(&self, package: &str, wasm: &[u8]) -> Result<LoadedScript, ScriptError> {
         let failed = |why: String| ScriptError { package: package.to_owned(), why: ScriptWhy::Load(why) };
         let sha256 = blaze_sha256::digest(wasm);
-        if let Some(pre) = self.loaded.lock().get(&sha256) {
+        if let Some(pre) = self.loaded.get(&sha256) {
             return Ok(LoadedScript { pre, sha256, compiled: false });
         }
         let wasm_hex = sha256_hex(wasm);
@@ -711,13 +773,14 @@ impl ScriptRuntime {
                 // two threads loading the same module side-by-side never collide on one temp name,
                 // and `code.seal` never names incomplete `code` bytes.
                 blaze_core::fs::write_unsynced(&path, &code).map_err(|e| io(&path, e))?;
-                let seal = script_seal(&key, &wasm_hex, &self.code_id, len);
+                let mut seal = SealBuf::new();
+                write_script_seal(&mut seal, &key, &wasm_hex, &self.code_id, len);
                 blaze_core::fs::write_unsynced(&seal_path, seal.as_bytes()).map_err(|e| io(&seal_path, e))?;
                 (compiled, true)
             }
         };
-        let pre = Arc::new(self.linker.instantiate_pre(&compiled).map_err(|e| failed(format!("{e:#}")))?);
-        let pre = self.loaded.lock().insert(sha256, pre);
+        let pre = SharedPre::new(self.linker.instantiate_pre(&compiled).map_err(|e| failed(format!("{e:#}")))?);
+        let pre = self.loaded.insert_or_get(sha256, pre);
         Ok(LoadedScript { pre, sha256, compiled: compiled_now })
     }
 

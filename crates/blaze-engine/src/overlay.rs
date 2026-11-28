@@ -1310,7 +1310,7 @@ mod cold_apply_tests {
     use blaze_sim::{Broke, Config, Tape, check, control};
     use crate::engine::by_cell;
     use crate::readers::{Mapped, Paired, ReaderIndex};
-    use crate::sim::oracle;
+    use crate::sim::{broke_harness, broke_oracle, oracle_msg};
 
     fn mk_name(kind: Kind, n: u32) -> Name {
         Name::new(kind, ContentId::of("overlay cold apply test name", &n.to_le_bytes()))
@@ -1514,23 +1514,24 @@ mod cold_apply_tests {
             apply_reference(work_ref, &mut ans_ref);
             work_cold.apply_to(&mut ans_cold);
 
-            let audit_ref = ans_ref.read_audit().map_err(|e| Broke::Harness(std::format!("ref audit failed: {e}")))?;
-            let audit_cold = ans_cold.read_audit().map_err(|e| Broke::Oracle(std::format!("cold audit failed: {e}")))?;
+            let audit_ref = ans_ref.read_audit().map_err(|e| broke_harness(format_args!("ref audit failed: {e}")))?;
+            let audit_cold = ans_cold.read_audit().map_err(|e| broke_oracle(format_args!("cold audit failed: {e}")))?;
 
-            oracle(audit_ref.heads == audit_cold.heads, || std::format!("heads mismatch: {} vs {}", audit_ref.heads, audit_cold.heads))?;
-            oracle(
-                audit_ref.signatures == audit_cold.signatures,
-                || std::format!("signatures mismatch: {} vs {}", audit_ref.signatures, audit_cold.signatures),
-            )?;
-            oracle(audit_ref.missing == audit_cold.missing, || std::string::String::from("missing set mismatch"))?;
-            oracle(audit_ref.examples == audit_cold.examples, || std::string::String::from("examples mismatch"))?;
-            oracle(ans_ref.rows == ans_cold.rows, || std::string::String::from("rows mismatch"))?;
-            oracle(ans_ref.cells == ans_cold.cells, || std::string::String::from("cells mismatch"))?;
-            oracle(ans_ref.cells.iter().eq(ans_cold.cells.iter()), || std::string::String::from("cells iter order mismatch"))?;
-            oracle(ans_ref.readers == ans_cold.readers, || std::string::String::from("readers mismatch"))?;
-            oracle(ans_ref.by_file == ans_cold.by_file, || std::string::String::from("by_file mismatch"))?;
-            oracle(ans_ref.with_findings == ans_cold.with_findings, || std::string::String::from("with_findings mismatch"))?;
-            oracle(ans_ref.serial == ans_cold.serial, || std::string::String::from("serial mismatch"))?;
+            if audit_ref.heads != audit_cold.heads {
+                return Err(broke_oracle(format_args!("heads mismatch: {} vs {}", audit_ref.heads, audit_cold.heads)));
+            }
+            if audit_ref.signatures != audit_cold.signatures {
+                return Err(broke_oracle(format_args!("signatures mismatch: {} vs {}", audit_ref.signatures, audit_cold.signatures)));
+            }
+            oracle_msg(audit_ref.missing == audit_cold.missing, "missing set mismatch")?;
+            oracle_msg(audit_ref.examples == audit_cold.examples, "examples mismatch")?;
+            oracle_msg(ans_ref.rows == ans_cold.rows, "rows mismatch")?;
+            oracle_msg(ans_ref.cells == ans_cold.cells, "cells mismatch")?;
+            oracle_msg(ans_ref.cells.iter().eq(ans_cold.cells.iter()), "cells iter order mismatch")?;
+            oracle_msg(ans_ref.readers == ans_cold.readers, "readers mismatch")?;
+            oracle_msg(ans_ref.by_file == ans_cold.by_file, "by_file mismatch")?;
+            oracle_msg(ans_ref.with_findings == ans_cold.with_findings, "with_findings mismatch")?;
+            oracle_msg(ans_ref.serial == ans_cold.serial, "serial mismatch")?;
             Ok(())
         });
     }
@@ -1551,11 +1552,13 @@ mod cold_apply_tests {
             } else {
                 audit_cold.advance_cold_impl::<false>(&work);
             }
-            oracle(
-                audit_ref.heads == audit_cold.heads
-                    && audit_ref.signatures == audit_cold.signatures
-                    && audit_ref.missing == audit_cold.missing,
-                || std::format!(
+            if audit_ref.heads == audit_cold.heads
+                && audit_ref.signatures == audit_cold.signatures
+                && audit_ref.missing == audit_cold.missing
+            {
+                Ok(())
+            } else {
+                Err(broke_oracle(format_args!(
                     "{MISMATCH}: ref=({}, {}, {}) cold=({}, {}, {})",
                     audit_ref.heads,
                     audit_ref.signatures,
@@ -1563,8 +1566,8 @@ mod cold_apply_tests {
                     audit_cold.heads,
                     audit_cold.signatures,
                     audit_cold.missing.len(),
-                ),
-            )
+                )))
+            }
         });
     }
 

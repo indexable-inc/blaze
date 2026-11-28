@@ -844,9 +844,8 @@ impl<'a> Paired<'a> {
         if self.tail.len() >= blaze_sort::LSD_FROM {
             self.allocations += 1;
         }
-        if let Err(failure) = blaze_sort::sort_in(Alloc::from(self.alloc), &mut self.tail) {
-            panic!("blaze_engine::readers::Paired::seal: {failure}");
-        }
+        let sorted = blaze_sort::sort_in(Alloc::from(self.alloc), &mut self.tail);
+        assert!(sorted.is_ok(), "blaze_engine::readers::Paired::seal: {sorted:?}");
         let unique = 1 + self
             .tail
             .windows(2)
@@ -1063,11 +1062,10 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         for i in 0..cells.len() {
             cell_order.push(u32::try_from(i).unwrap_or(u32::MAX));
         }
-        if let Err(failure) = blaze_sort::sort_by_key_in(Alloc::from(alloc), &mut cell_order, |&id| {
+        let sorted = blaze_sort::sort_by_key_in(Alloc::from(alloc), &mut cell_order, |&id| {
             cells.get(usize::try_from(id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of)
-        }) {
-            panic!("blaze_engine::readers::Paired::finish (cell_order): {failure}");
-        }
+        });
+        assert!(sorted.is_ok(), "blaze_engine::readers::Paired::finish (cell_order): {sorted:?}");
         let mut start = 0usize;
         while let Some(&first_id) = cell_order.get(start) {
             let group_of = cells.get(usize::try_from(first_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of);
@@ -1107,9 +1105,8 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         drop(name_rank);
         // LSD radix sort on 8-byte `u64` keys (`O(E)` vs `O(E log E)` comparison sort), skipping
         // unchanged upper bytes of `cell` and `reader_and_bit`.
-        if let Err(failure) = blaze_sort::sort_in(Alloc::from(alloc), &mut merged) {
-            panic!("blaze_engine::readers::Paired::finish (merged): {failure}");
-        }
+        let sorted = blaze_sort::sort_in(Alloc::from(alloc), &mut merged);
+        assert!(sorted.is_ok(), "blaze_engine::readers::Paired::finish (merged): {sorted:?}");
 
         ReaderEdits {
             repr: EditsRepr::Compact {
@@ -1518,7 +1515,7 @@ mod compact_reader_edits_tests {
     #[test]
     fn control_tail_radix_pack_bug_is_caught() {
         use blaze_sim::{Broke, Config as SimConfig, Tape, control};
-        use crate::sim::oracle;
+        use crate::sim::broke_oracle;
 
         let alloc = blaze_own::testing::heap().shared();
         const MISMATCH: &str = "tail radix order differs from reference";
@@ -1548,10 +1545,9 @@ mod compact_reader_edits_tests {
             for (&got, &want) in packed.iter().zip(raw.iter()) {
                 let got_pair_reads = (got.0, got.1 >> 1, (got.2 & 1) != 0);
                 let want_pair_reads = (want.0, want.1, want.3);
-                oracle(
-                    got_pair_reads == want_pair_reads && tail_unpack(got) == want,
-                    || std::format!("{MISMATCH}: got {:?}, want {:?}", tail_unpack(got), want),
-                )?;
+                if !(got_pair_reads == want_pair_reads && tail_unpack(got) == want) {
+                    return Err(broke_oracle(format_args!("{MISMATCH}: got {:?}, want {:?}", tail_unpack(got), want)));
+                }
             }
             Ok(())
         });

@@ -370,9 +370,13 @@ impl HeaderPages {
         };
         let mut jobs: SVec<'_, HeaderShardJob<'_, '_, '_>> = SVec::with_capacity_in(Self::COUNT, alloc);
         if let Some(work) = work {
-            let mut names: [SVec<'a, Name>; Self::COUNT] = core::array::from_fn(|_| Vec::new_in(alloc));
+            let mut names: [SVec<'a, Name>; Self::COUNT] = core::array::from_fn(|_| SVec::new_in(alloc));
             let mut select = |name: &Name| {
-                if let Some(index) = Self::slot(*name) { names[index].push(*name); }
+                if let Some(index) = Self::slot(*name)
+                    && let Some(bucket) = names.get_mut(index)
+                {
+                    bucket.push(*name);
+                }
             };
             work.rows.keys().for_each(&mut select);
             kept.causes.keys().for_each(&mut select);
@@ -406,7 +410,7 @@ impl HeaderPages {
             // every shard's `HeaderChange::Set` list already sorted and deduplicated with zero
             // `shard_names` vecs, zero sorts, and zero B-tree point lookups (`O(N + |records|)`
             // instead of `O(N log N)`).
-            let mut shard_changes: [SVec<'a, HeaderChange<'_>>; Self::COUNT] = core::array::from_fn(|_| Vec::new_in(alloc));
+            let mut shard_changes: [SVec<'a, HeaderChange<'_>>; Self::COUNT] = core::array::from_fn(|_| SVec::new_in(alloc));
             let mut rec_iter = kept.records.iter();
             let mut cur_rec = rec_iter.next();
             for (&name, row) in kept.answer.rows.iter() {
@@ -421,7 +425,9 @@ impl HeaderPages {
                     }
                     _ => None,
                 };
-                shard_changes[index].push(HeaderChange::Set { name, row, record });
+                if let Some(bucket) = shard_changes.get_mut(index) {
+                    bucket.push(HeaderChange::Set { name, row, record });
+                }
             }
             for (index, changes) in shard_changes.into_iter().enumerate() {
                 if changes.is_empty() { continue; }
@@ -616,7 +622,7 @@ mod cold_fast_path_tests {
         last: Option<&HeaderPages>,
         alloc: SharedAlloc<'a>,
     ) -> Result<(HeaderPages, SVec<'a, (Key, SVec<'a, u8>)>), PagesError> {
-        let mut names: [SVec<'a, Name>; HeaderPages::COUNT] = core::array::from_fn(|_| Vec::new_in(alloc));
+        let mut names: [SVec<'a, Name>; HeaderPages::COUNT] = core::array::from_fn(|_| SVec::new_in(alloc));
         for name in kept.answer.rows.keys() {
             if let Some(index) = HeaderPages::slot(*name) {
                 names[index].push(*name);
@@ -670,7 +676,7 @@ mod cold_fast_path_tests {
             let src = ContentId::of("hdr src", &i.to_le_bytes());
             let out = ContentId::of("hdr out", &i.to_le_bytes());
             let cell = Cell(*ContentId::of("hdr cell", &i.to_le_bytes()).0.first_chunk::<16>().unwrap_or(&[0; 16]));
-            let mut defines = Vec::new_in(alloc);
+            let mut defines = SVec::new_in(alloc);
             defines.push((cell, out));
             kept.answer.rows.insert(name, Row {
                 key: Key(src),
@@ -680,8 +686,8 @@ mod cold_fast_path_tests {
                 out,
                 serial: Gen(9),
                 defines,
-                reads: Vec::new_in(alloc),
-                by_cell: Vec::new_in(alloc),
+                reads: SVec::new_in(alloc),
+                by_cell: SVec::new_in(alloc),
                 findings: i % 4,
                 inline: i % 11 == 0,
                 failed: i % 13 == 0,

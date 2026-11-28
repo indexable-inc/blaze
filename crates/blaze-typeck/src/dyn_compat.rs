@@ -188,26 +188,43 @@ mod tests {
     }
 
     /// The cases: (members, `Sized` a supertrait, expected verdict).
-    fn cases() -> std::vec::Vec<(std::vec::Vec<MemberFacts>, bool, Result<(), (Option<Name>, MemberVerdict)>)> {
+    fn for_each_case(mut visit: impl FnMut(&[MemberFacts], bool, Result<(), (Option<Name>, MemberVerdict)>)) {
         let ok = |name: &str, x: FnFacts| m(name, MemberShape::Fn(x));
-        std::vec![
-            // Dispatchable receivers, and `Self::X` (a projection) in the return type.
-            (std::vec![ok("a", f(Receiver::Ref)), ok("b", f(Receiver::RefMut)), ok("c", f(Receiver::Box)), ok("d", f(Receiver::Rc)), ok("e", f(Receiver::Arc)), ok("p", f(Receiver::PinOfPointer)), m("Item", MemberShape::Type { generic: false })], false, Ok(())),
-            // "receiver type of `Self` (i.e. `self`) implies" `where Self: Sized`.
-            (std::vec![ok("into", f(Receiver::Value))], false, Ok(())),
-            // Explicitly non-dispatchable: generic, `Self` elsewhere, no receiver, async.
-            (std::vec![ok("g", FnFacts { own_non_lifetime_params: 1, where_self_sized: true, ..f(Receiver::Ref) }), ok("new", FnFacts { where_self_sized: true, ..f(Receiver::Absent) })], false, Ok(())),
-            (std::vec![], true, Err((None, MemberVerdict::Not(DynRule::SizedSupertrait)))),
-            (std::vec![m("N", MemberShape::Const)], false, Err((Some(Name::of("N")), MemberVerdict::Not(DynRule::AssocConst)))),
-            (std::vec![m("G", MemberShape::Type { generic: true })], false, Err((Some(Name::of("G")), MemberVerdict::Not(DynRule::GenericAssocType)))),
-            (std::vec![ok("new", f(Receiver::Absent))], false, Err((Some(Name::of("new")), MemberVerdict::Not(DynRule::NoReceiver)))),
-            (std::vec![ok("v", f(Receiver::Other))], false, Err((Some(Name::of("v")), MemberVerdict::Not(DynRule::Receiver)))),
-            (std::vec![ok("g", FnFacts { own_non_lifetime_params: 1, ..f(Receiver::Ref) })], false, Err((Some(Name::of("g")), MemberVerdict::Not(DynRule::TypeParams)))),
-            (std::vec![ok("eq", FnFacts { self_outside_receiver: true, ..f(Receiver::Ref) })], false, Err((Some(Name::of("eq")), MemberVerdict::Not(DynRule::SelfOutsideReceiver)))),
-            (std::vec![ok("run", FnFacts { is_async: true, ..f(Receiver::Ref) })], false, Err((Some(Name::of("run")), MemberVerdict::Not(DynRule::AsyncFn)))),
-            (std::vec![ok("it", FnFacts { opaque_return: true, ..f(Receiver::Ref) })], false, Err((Some(Name::of("it")), MemberVerdict::Not(DynRule::OpaqueReturn)))),
-            (std::vec![m("x", MemberShape::Unread(Unread::TypedReceiver))], false, Err((Some(Name::of("x")), MemberVerdict::Gap(Unread::TypedReceiver)))),
-        ]
+        // Dispatchable receivers, and `Self::X` (a projection) in the return type.
+        visit(
+            &[
+                ok("a", f(Receiver::Ref)),
+                ok("b", f(Receiver::RefMut)),
+                ok("c", f(Receiver::Box)),
+                ok("d", f(Receiver::Rc)),
+                ok("e", f(Receiver::Arc)),
+                ok("p", f(Receiver::PinOfPointer)),
+                m("Item", MemberShape::Type { generic: false }),
+            ],
+            false,
+            Ok(()),
+        );
+        // "receiver type of `Self` (i.e. `self`) implies" `where Self: Sized`.
+        visit(&[ok("into", f(Receiver::Value))], false, Ok(()));
+        // Explicitly non-dispatchable: generic, `Self` elsewhere, no receiver, async.
+        visit(
+            &[
+                ok("g", FnFacts { own_non_lifetime_params: 1, where_self_sized: true, ..f(Receiver::Ref) }),
+                ok("new", FnFacts { where_self_sized: true, ..f(Receiver::Absent) }),
+            ],
+            false,
+            Ok(()),
+        );
+        visit(&[], true, Err((None, MemberVerdict::Not(DynRule::SizedSupertrait))));
+        visit(&[m("N", MemberShape::Const)], false, Err((Some(Name::of("N")), MemberVerdict::Not(DynRule::AssocConst))));
+        visit(&[m("G", MemberShape::Type { generic: true })], false, Err((Some(Name::of("G")), MemberVerdict::Not(DynRule::GenericAssocType))));
+        visit(&[ok("new", f(Receiver::Absent))], false, Err((Some(Name::of("new")), MemberVerdict::Not(DynRule::NoReceiver))));
+        visit(&[ok("v", f(Receiver::Other))], false, Err((Some(Name::of("v")), MemberVerdict::Not(DynRule::Receiver))));
+        visit(&[ok("g", FnFacts { own_non_lifetime_params: 1, ..f(Receiver::Ref) })], false, Err((Some(Name::of("g")), MemberVerdict::Not(DynRule::TypeParams))));
+        visit(&[ok("eq", FnFacts { self_outside_receiver: true, ..f(Receiver::Ref) })], false, Err((Some(Name::of("eq")), MemberVerdict::Not(DynRule::SelfOutsideReceiver))));
+        visit(&[ok("run", FnFacts { is_async: true, ..f(Receiver::Ref) })], false, Err((Some(Name::of("run")), MemberVerdict::Not(DynRule::AsyncFn))));
+        visit(&[ok("it", FnFacts { opaque_return: true, ..f(Receiver::Ref) })], false, Err((Some(Name::of("it")), MemberVerdict::Not(DynRule::OpaqueReturn))));
+        visit(&[m("x", MemberShape::Unread(Unread::TypedReceiver))], false, Err((Some(Name::of("x")), MemberVerdict::Gap(Unread::TypedReceiver))));
     }
 
     /// The Reference, "Traits", "Dyn compatibility": "All supertraits must also be dyn
@@ -217,9 +234,9 @@ mod tests {
     /// dispatchable rule and the `where Self: Sized` exemption, one case each.
     #[test]
     fn dyn_compat_each_rule() {
-        for (members, sized, want) in cases() {
-            assert_eq!(own_verdict(sized, &members), want, "{members:?}");
-        }
+        for_each_case(|members, sized, want| {
+            assert_eq!(own_verdict(sized, members), want, "{members:?}");
+        });
     }
 
     /// Control: with the planted bug (every trait compatible, the state before this rule) the
@@ -227,7 +244,12 @@ mod tests {
     #[test]
     fn control_dyn_compat_all_compatible() {
         PLANT_ALL_COMPATIBLE.with(|p| p.set(true));
-        let missed = cases().into_iter().filter(|(ms, sized, want)| own_verdict(*sized, ms) != *want).count();
+        let mut missed = 0usize;
+        for_each_case(|ms, sized, want| {
+            if own_verdict(sized, ms) != want {
+                missed += 1;
+            }
+        });
         PLANT_ALL_COMPATIBLE.with(|p| p.set(false));
         assert_eq!(missed, 10, "the plant must break every refusing case");
     }

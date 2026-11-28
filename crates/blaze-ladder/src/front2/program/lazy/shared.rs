@@ -1126,11 +1126,11 @@ mod tests {
         );
 
         // Body-local DataTarget::Static relocation must be rejected by is_self_contained_data_record.
-        let mut bytes = std::vec::Vec::new_in(Global);
+        let mut bytes = std::vec::Vec::new_in(alloc);
         bytes.extend_from_slice(&[0u8; 8]);
-        let mut relocs = std::vec::Vec::new_in(Global);
+        let mut relocs = std::vec::Vec::new_in(alloc);
         relocs.push(DataReloc { offset: 0, target: DataTarget::Static(local_adt_ck) });
-        let mut allocs = std::vec::Vec::new_in(Global);
+        let mut allocs = std::vec::Vec::new_in(alloc);
         allocs.push(DataAlloc { bytes, align: 3, mutable: false, relocs });
         let local_static_rec = DataRecord { allocs };
         assert!(
@@ -1179,11 +1179,52 @@ mod tests {
         (key, bits, ty)
     }
 
-    fn run_const_bit_dst_schedule(seed: u64, cap: usize, universe: usize, steps: usize, planted: PlantedConstBitBug) -> Result<(), std::string::String> {
+    #[derive(Debug)]
+    enum ConstBitDstErr {
+        BeforeInsert { seed: u64, step: usize, idx: usize },
+        StepMismatch {
+            seed: u64,
+            step: usize,
+            idx: usize,
+            got_bits: u128,
+            got_ty: Option<blaze_typeck::PNode>,
+            bits: u128,
+            expected_ty: Option<blaze_typeck::PNode>,
+        },
+        CapExceeded { seed: u64, step: usize, len: usize, cap: usize },
+        SweepMismatch {
+            seed: u64,
+            idx: usize,
+            got_bits: u128,
+            got_ty: Option<blaze_typeck::PNode>,
+            bits: u128,
+            expected_ty: Option<blaze_typeck::PNode>,
+        },
+    }
+
+    impl core::fmt::Display for ConstBitDstErr {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::BeforeInsert { seed, step, idx } => write!(f, "seed {seed} step {step}: key {idx} returned before any insert"),
+                Self::StepMismatch { seed, step, idx, got_bits, got_ty, bits, expected_ty } => write!(
+                    f,
+                    "seed {seed} step {step}: key {idx} mismatch: got ({got_bits:#x}, {got_ty:?}), expected ({bits:#x}, {expected_ty:?})"
+                ),
+                Self::CapExceeded { seed, step, len, cap } => write!(f, "seed {seed} step {step}: len {len} exceeded cap {cap}"),
+                Self::SweepMismatch { seed, idx, got_bits, got_ty, bits, expected_ty } => write!(
+                    f,
+                    "seed {seed} sweep: key {idx} mismatch: got ({got_bits:#x}, {got_ty:?}), expected ({bits:#x}, {expected_ty:?})"
+                ),
+            }
+        }
+    }
+
+    fn run_const_bit_dst_schedule(seed: u64, cap: usize, universe: usize, steps: usize, planted: PlantedConstBitBug) -> Result<(), ConstBitDstErr> {
         let alloc = blaze_own::testing::heap().shared();
         let shared = SharedLazyFront::with_caps_in(alloc, 16, cap, 16, 16, 16);
         let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
-        let mut inserted_any = std::vec![false; universe];
+        let mut inserted_any = OwnVec::with_capacity_in(universe, alloc);
+        inserted_any.resize(universe, false);
 
         for step in 0..steps {
             let idx = (xorshift64(&mut rng) as usize) % universe;
@@ -1199,16 +1240,14 @@ mod tests {
                 inserted_any[idx] = true;
             } else if let Some((got_bits, got_ty)) = shared.get_const_bit(key) {
                 if !inserted_any[idx] {
-                    return Err(std::format!("seed {seed} step {step}: key {idx} returned before any insert"));
+                    return Err(ConstBitDstErr::BeforeInsert { seed, step, idx });
                 }
                 if got_bits != bits || got_ty != expected_ty {
-                    return Err(std::format!(
-                        "seed {seed} step {step}: key {idx} mismatch: got ({got_bits:#x}, {got_ty:?}), expected ({bits:#x}, {expected_ty:?})"
-                    ));
+                    return Err(ConstBitDstErr::StepMismatch { seed, step, idx, got_bits, got_ty, bits, expected_ty });
                 }
             }
             if shared.const_bits_len() > cap {
-                return Err(std::format!("seed {seed} step {step}: len {} exceeded cap {cap}", shared.const_bits_len()));
+                return Err(ConstBitDstErr::CapExceeded { seed, step, len: shared.const_bits_len(), cap });
             }
         }
         // Final full-universe sweep verifying every cached entry matches the oracle exactly.
@@ -1217,9 +1256,7 @@ mod tests {
             if let Some((got_bits, got_ty)) = shared.get_const_bit(key)
                 && (got_bits != bits || got_ty != expected_ty)
             {
-                return Err(std::format!(
-                    "seed {seed} sweep: key {idx} mismatch: got ({got_bits:#x}, {got_ty:?}), expected ({bits:#x}, {expected_ty:?})"
-                ));
+                return Err(ConstBitDstErr::SweepMismatch { seed, idx, got_bits, got_ty, bits, expected_ty });
             }
         }
         Ok(())

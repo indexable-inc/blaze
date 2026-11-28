@@ -37,6 +37,7 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::BorrowRefused;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
+use blaze_own::{AVec, Vec};
 
 const SOURCE: &str = r#"
 use std::cell::RefCell;
@@ -340,9 +341,9 @@ fn const_deref_mut_not_promoted() -> &'static mut [u8] {
 fn main() {}
 "#;
 
-type Verdict = (Vec<&'static str>, Option<BorrowRefused>);
+type Verdict = (AVec<'static, &'static str>, Option<BorrowRefused>);
 
-fn verdicts(names_wanted: &[&str]) -> Vec<(String, Verdict)> {
+fn verdicts(names_wanted: &[&'static str]) -> AVec<'static, (&'static str, Verdict)> {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
     let home = std::env::var("HOME").expect("HOME");
@@ -363,19 +364,19 @@ fn verdicts(names_wanted: &[&str]) -> Vec<(String, Verdict)> {
     let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
-    let mut out = Vec::new();
+    let mut out = Vec::new_in(alloc);
     for &name in names_wanted {
         let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key)).expect("fixture body");
         let (types, borrows) = world.check_borrows(BodyRef::Free(key), alloc);
         assert!(types.is_clean(), "{name}'s types: {types:?}");
-        let codes: Vec<&'static str> = borrows.findings.iter().map(|d| d.code).collect();
-        std::println!("{name}: codes {codes:?}, refused {:?}", borrows.refused.as_ref().map(|r| std::format!("{r}")));
-        out.push((name.to_owned(), (codes, borrows.refused)));
+        let mut codes: AVec<'static, &'static str> = Vec::with_capacity_in(borrows.findings.len(), alloc);
+        codes.extend(borrows.findings.iter().map(|d| d.code));
+        out.push((name, (codes, borrows.refused)));
     }
     out
 }
 
-fn of<'r>(rows: &'r [(String, Verdict)], n: &str) -> &'r Verdict {
+fn of<'r>(rows: &'r [(&'static str, Verdict)], n: &str) -> &'r Verdict {
     &rows.iter().find(|r| r.0 == n).expect("checked above").1
 }
 
@@ -419,7 +420,9 @@ fn temporaries_live_and_die_where_rust_says() {
         "const_drop_deref_not_promoted",
         "const_deref_mut_not_promoted",
     ];
-    let all: Vec<&str> = oracles.iter().chain(twins.iter()).copied().collect();
+    let mut all: AVec<'_, &'static str> = Vec::with_capacity_in(oracles.len() + twins.len(), blaze_own::testing::heap().alloc());
+    all.extend_from_slice(&oracles);
+    all.extend_from_slice(&twins);
     let rows = verdicts(&all);
     for n in oracles {
         let (codes, refused) = of(&rows, n);

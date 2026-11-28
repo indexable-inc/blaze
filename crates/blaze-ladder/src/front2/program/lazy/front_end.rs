@@ -256,7 +256,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// Returns `true` iff `record` contains any `DataTarget::Static(s)` relocation targeting a
     /// foreign (`extern`) static, which relies on per-worker `self.statics.foreign` entries and
     /// therefore must not be cached across workers in `SharedLazyFront::pure_consts`.
-    fn record_has_foreign_static<A: core::alloc::Allocator>(&self, record: &DataRecord<A>) -> bool {
+    pub(super) fn record_has_foreign_static<A: core::alloc::Allocator>(&self, record: &DataRecord<A>) -> bool {
         for a in record.allocs.iter() {
             for r in a.relocs.iter() {
                 if let blaze_build::data::DataTarget::Static(s) = r.target {
@@ -276,7 +276,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// Ensures every `DataTarget::Static(s)` target in a cached pure constant `DataRecord` is
     /// located in `self.front.keys` on this worker before returning the record to the caller.
-    fn locate_record_statics<A: core::alloc::Allocator>(&mut self, record: &DataRecord<A>) {
+    pub(super) fn locate_record_statics<A: core::alloc::Allocator>(&mut self, record: &DataRecord<A>) {
         for a in record.allocs.iter() {
             for r in a.relocs.iter() {
                 if let blaze_build::data::DataTarget::Static(s) = r.target {
@@ -984,6 +984,54 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         {
             self.locate_record_statics(&cached);
             return Ok(cached);
+        }
+        // When reusing a cached `PrecheckedBody` without re-running `check_body`, locate any
+        // constant or static referenced by `checked` whose `Origin` (e.g. inherent associated
+        // const `char::MAX_LEN_UTF8` whose `body_consts` hit `SharedLazyFront::pure_consts`, or
+        // a static whose `make_static_value` hit `pure_statics`) is not yet registered in this
+        // worker's `front.keys` / `store.statics`.
+        if let Some((owner, _, _)) = body_need
+            && let Some(checked_rows) = build.checked
+            && let Some(&row_u32) = self.rows.by_key.get(&owner)
+            && let Ok(row) = usize::try_from(row_u32)
+            && let Some(Some(checked)) = checked_rows.get(row)
+        {
+            for d in checked.expr_defs.column::<1>() {
+                match *d {
+                    tc::Def::Const(k) => {
+                        if self.front.keys.origin(k).is_none() && self.front.keys.library_in(self.front.names, k).is_none() {
+                            self.prepare_local(k, &[owner]);
+                            let _ = self.locate(k);
+                        }
+                    }
+                    tc::Def::Static(k, _) => {
+                        if !self.store.statics.contains_key(&k) {
+                            self.prepare_local(k, &[owner]);
+                            if self.locate(k).is_ok()
+                                && let Ok(want) = crate::front2::fill::want_of_key(self.front.names, &self.front.keys, k)
+                            {
+                                let _ = self.make_want(want, k, "const_at (prechecked static head)");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for d in checked.pat_defs.column::<1>() {
+                if let tc::Def::Const(k) = *d
+                    && self.front.keys.origin(k).is_none()
+                    && self.front.keys.library_in(self.front.names, k).is_none()
+                {
+                    self.prepare_local(k, &[owner]);
+                    let _ = self.locate(k);
+                }
+            }
+            for &k in checked.default_fields.column::<2>() {
+                if self.front.keys.origin(k).is_none() && self.front.keys.library_in(self.front.names, k).is_none() {
+                    self.prepare_local(k, &[owner]);
+                    let _ = self.locate(k);
+                }
+            }
         }
         let prepared = self.prepared;
         let alloc = self.store.tys.alloc();

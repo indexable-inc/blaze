@@ -1893,7 +1893,101 @@ const HEADER_PAR_MIN: usize = 2;
 /// ripgrep: main + 1 worker ran 1,073 + 975 = 2,048 pages). Binary splitting wakes all workers in
 /// `O(log W)` hops as each worker spawns its own subtrees, balances skewed page/shard sizes via
 /// bounded leaf chunks, and writes results directly into exact output indices (Rule 25).
-#[expect(clippy::too_many_arguments, reason = "recursive parallel job splitter: each argument one scheduling/slice handle")]
+/// Shared immutable dispatch parameters for bounded-depth binary-tree parallel job splitting.
+struct SplitCtx<'a, 's, I, L> {
+    cx: &'a Cx,
+    scope: &'a bstd::task::Scope<'s>,
+    workers: core::num::NonZeroU32,
+    span: &'static str,
+    grain: usize,
+    init: &'a I,
+    leaf: &'a L,
+}
+
+type SplitStep<J, R, S, E, I, L> = for<'a, 'b, 's, 'j, 'o, 'st> fn(
+    &'a SplitCtx<'b, 's, I, L>,
+    &'j [J],
+    &'o mut [Option<R>],
+    &'st mut S,
+) -> Result<(), E>;
+
+fn split_one_level<J, R, S, E, I, L>(
+    ctx: &SplitCtx<'_, '_, I, L>,
+    jobs: &[J],
+    out: &mut [Option<R>],
+    state: &mut S,
+    next: SplitStep<J, R, S, E, I, L>,
+) -> Result<(), E>
+where
+    J: Sync,
+    R: Send,
+    E: From<bstd::task::TaskError> + Send,
+    I: Fn() -> S + Sync,
+    L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync,
+{
+    if jobs.len() <= ctx.grain {
+        return (ctx.leaf)(jobs, out, state);
+    }
+    let cx = ctx.cx;
+    let scope = ctx.scope;
+    let workers = ctx.workers;
+    let span = ctx.span;
+    let grain = ctx.grain;
+    let init = ctx.init;
+    let leaf = ctx.leaf;
+    let mid = jobs.len() / 2;
+    let (jobs_l, jobs_r) = jobs.split_at(mid);
+    let (out_l, out_r) = out.split_at_mut(mid);
+    let task = scope.may_overlap(
+        span,
+        SAVE_TASK_FRAME,
+        move |wcx: &Cx| -> Result<Result<(), E>, core::convert::Infallible> {
+            let inner = wcx.scope();
+            inner.narrow_workers(workers, bstd::task::Class::Foreground);
+            let sub_ctx = SplitCtx { cx: wcx, scope: &inner, workers, span, grain, init, leaf };
+            let mut sub_state = init();
+            let res = next(&sub_ctx, jobs_l, out_l, &mut sub_state);
+            drop(sub_state);
+            let join_res = inner.join(wcx).map_err(E::from);
+            Ok(match (res, join_res) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Err(error)) => Err(error),
+                (Ok(()), Ok(())) => Ok(()),
+            })
+        },
+    );
+    let right_res = next(ctx, jobs_r, out_r, state);
+    let left_res = match task.join(cx) {
+        Ok(res) => res,
+        Err(error) => Err(E::from(error)),
+    };
+    left_res?;
+    right_res
+}
+
+fn split_d0<J, R, S, E, I, L>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E>
+where
+    J: Sync,
+    R: Send,
+    E: From<bstd::task::TaskError> + Send,
+    I: Fn() -> S + Sync,
+    L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync,
+{
+    (ctx.leaf)(jobs, out, state)
+}
+
+fn split_d1<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d0) }
+fn split_d2<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d1) }
+fn split_d3<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d2) }
+fn split_d4<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d3) }
+fn split_d5<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d4) }
+fn split_d6<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d5) }
+fn split_d7<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d6) }
+fn split_d8<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d7) }
+fn split_d9<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d8) }
+fn split_d10<J: Sync, R: Send, S, E: From<bstd::task::TaskError> + Send, I: Fn() -> S + Sync, L: Fn(&[J], &mut [Option<R>], &mut S) -> Result<(), E> + Sync>(ctx: &SplitCtx<'_, '_, I, L>, jobs: &[J], out: &mut [Option<R>], state: &mut S) -> Result<(), E> { split_one_level(ctx, jobs, out, state, split_d9) }
+
+#[expect(clippy::too_many_arguments, reason = "bounded-depth parallel job splitter: each argument one scheduling/slice handle")]
 fn split_jobs<J, R, F>(
     cx: &Cx,
     scope: &bstd::task::Scope<'_>,
@@ -1909,27 +2003,15 @@ where
     R: Send,
     F: Fn(&J) -> R + Sync,
 {
-    if jobs.len() <= grain {
+    let init = || ();
+    let leaf = |jobs: &[J], out: &mut [Option<R>], (): &mut ()| -> Result<(), bstd::task::TaskError> {
         for (job, slot) in jobs.iter().zip(out.iter_mut()) {
             *slot = Some(run(job));
         }
-        return Ok(());
-    }
-    let mid = jobs.len() / 2;
-    let (jobs_l, jobs_r) = jobs.split_at(mid);
-    let (out_l, out_r) = out.split_at_mut(mid);
-    let task = scope.may_overlap(span, SAVE_TASK_FRAME, move |wcx: &Cx| -> Result<(), bstd::task::TaskError> {
-        let inner = wcx.scope();
-        inner.narrow_workers(workers, bstd::task::Class::Foreground);
-        let res = split_jobs(wcx, &inner, workers, span, jobs_l, out_l, grain, run);
-        let join_res = inner.join(wcx);
-        res?;
-        join_res
-    });
-    let right_res = split_jobs(cx, scope, workers, span, jobs_r, out_r, grain, run);
-    let left_res = task.join(cx);
-    left_res?;
-    right_res
+        Ok(())
+    };
+    let ctx = SplitCtx { cx, scope, workers, span, grain, init: &init, leaf: &leaf };
+    split_d10(&ctx, jobs, out, &mut ())
 }
 
 /// Runs independent encoding jobs in parallel when `jobs.len() >= min_par` and more than one
@@ -1987,6 +2069,12 @@ enum FramedJobError {
     Mem(blaze_mem::MemError),
 }
 
+impl From<bstd::task::TaskError> for FramedJobError {
+    fn from(error: bstd::task::TaskError) -> Self {
+        FramedJobError::Pool(error)
+    }
+}
+
 impl From<FramedJobError> for CliError {
     fn from(error: FramedJobError) -> Self {
         match error {
@@ -1999,7 +2087,7 @@ impl From<FramedJobError> for CliError {
 /// Framed twin of [`split_jobs`]: lazily initializes one reusable [`Frame`] per subtree thread
 /// (backed by the thread-local shelf in `blaze-mem`, zero syscalls once warm) and resets/trims it
 /// between leaf jobs.
-#[expect(clippy::too_many_arguments, reason = "recursive framed job splitter: each argument one scheduling/memory handle")]
+#[expect(clippy::too_many_arguments, reason = "bounded-depth framed job splitter: each argument one scheduling/memory handle")]
 fn split_jobs_framed<J, R, F>(
     cx: &Cx,
     scope: &bstd::task::Scope<'_>,
@@ -2016,7 +2104,8 @@ where
     R: Send,
     F: Fn(&J, &Frame) -> R + Sync,
 {
-    if jobs.len() <= grain {
+    let init = || -> Option<Frame> { None };
+    let leaf = |jobs: &[J], out: &mut [Option<R>], scratch: &mut Option<Frame>| -> Result<(), FramedJobError> {
         let frame = match scratch {
             Some(frame) => frame,
             None => {
@@ -2032,35 +2121,10 @@ where
             }
             *slot = Some(run(job, frame));
         }
-        return Ok(());
-    }
-    let mid = jobs.len() / 2;
-    let (jobs_l, jobs_r) = jobs.split_at(mid);
-    let (out_l, out_r) = out.split_at_mut(mid);
-    let task = scope.may_overlap(
-        span,
-        SAVE_TASK_FRAME,
-        move |wcx: &Cx| -> Result<Result<(), FramedJobError>, core::convert::Infallible> {
-            let inner = wcx.scope();
-            inner.narrow_workers(workers, bstd::task::Class::Foreground);
-            let mut sub_scratch: Option<Frame> = None;
-            let res = split_jobs_framed(wcx, &inner, workers, span, jobs_l, out_l, grain, &mut sub_scratch, run);
-            drop(sub_scratch);
-            let join_res = inner.join(wcx).map_err(FramedJobError::Pool);
-            Ok(match (res, join_res) {
-                (Err(error), _) => Err(error),
-                (Ok(()), Err(error)) => Err(error),
-                (Ok(()), Ok(())) => Ok(()),
-            })
-        },
-    );
-    let right_res = split_jobs_framed(cx, scope, workers, span, jobs_r, out_r, grain, scratch, run);
-    let left_res = match task.join(cx) {
-        Ok(res) => res,
-        Err(error) => Err(FramedJobError::Pool(error)),
+        Ok(())
     };
-    left_res?;
-    right_res
+    let ctx = SplitCtx { cx, scope, workers, span, grain, init: &init, leaf: &leaf };
+    split_d10(&ctx, jobs, out, scratch)
 }
 
 /// [`run_jobs_par`] giving each worker subtree its own reusable bump [`Frame`] (reset between jobs

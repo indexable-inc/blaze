@@ -403,7 +403,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// attached so sibling workers and subsequent worker epochs never re-lower the same head.
     /// `asker` names the step of this file that asked (rule 19): a refusal says who asked which
     /// want for which item.
-    fn make_want(&mut self, want: Want, item: ItemKey, asker: &'static str) -> Result<(), LazyRefusal> {
+    pub(super) fn make_want(&mut self, want: Want, item: ItemKey, asker: &'static str) -> Result<(), LazyRefusal> {
         const MOST_ADT_LENS: u32 = 1024;
         let shared = self.shared();
         if let Some(ref shared) = shared
@@ -1066,6 +1066,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             if let Some(ref shared) = shared
                 && let Some(record) = shared.get_pure_const(k)
             {
+                self.locate_record_statics(&record);
                 if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
                     self.const_values.insert_shift(at, (k, record));
                 }
@@ -1096,7 +1097,9 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             };
             match made {
                 Ok(record) => {
-                    if let Some(ref shared) = shared {
+                    if let Some(ref shared) = shared
+                        && !self.record_has_foreign_static(&record)
+                    {
                         shared.put_pure_const(k, &record);
                     }
                     if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
@@ -1185,6 +1188,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             if let Some(ref shared) = shared
                 && let Some((record, kind)) = shared.get_pure_static(item)
             {
+                self.locate_record_statics(&record);
                 if let Err(at) = self.statics.values.binary_search_by_key(&item, |(x, _)| *x) {
                     self.statics.values.insert(at, (item, record));
                 }

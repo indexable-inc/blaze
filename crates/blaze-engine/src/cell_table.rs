@@ -231,10 +231,12 @@ impl<'a, V> CellTable<'a, Option<V>> {
             let new_row = rows.len();
             let t = tag(&id);
             let mut at = home(t, mask);
-            while slots[at].row != usize::MAX {
+            while slots.get(at).is_some_and(|slot| slot.row != usize::MAX) {
                 at = (at + 1) & mask;
             }
-            slots[at] = Slot { tag: t, row: new_row };
+            if let Some(slot) = slots.get_mut(at) {
+                *slot = Slot { tag: t, row: new_row };
+            }
             rows.push((id, value));
             if let Some(slot) = remap.get_mut(old_row) {
                 *slot = new_row;
@@ -277,7 +279,7 @@ mod into_present_tests {
     use blaze_id::ContentId;
     use blaze_sim::{Broke, Config, Tape, check};
     use crate::engine::Gen;
-    use crate::sim::oracle;
+    use crate::sim::{broke_oracle, oracle_msg};
 
     fn make_key(seed: u64, i: u64) -> CellId {
         let mut subject = [0u8; 32];
@@ -311,25 +313,23 @@ mod into_present_tests {
     }
 
     fn verify_same(dense: &CellTable<'_, (ContentId, Gen)>, reference: &CellTable<'_, (ContentId, Gen)>, probes: &[CellId]) -> Result<(), Broke> {
-        oracle(dense.len() == reference.len(), || std::format!("len mismatch: {} vs {}", dense.len(), reference.len()))?;
-        oracle(dense.is_empty() == reference.is_empty(), || std::string::String::from("is_empty mismatch"))?;
-        if !dense.is_empty() {
-            oracle(
-                dense.slots.len().is_power_of_two() && dense.len() <= dense.slots.len() / 2,
-                || std::format!("slot invariant broken: len={} slots={}", dense.len(), dense.slots.len()),
-            )?;
+        if dense.len() != reference.len() {
+            return Err(broke_oracle(format_args!("len mismatch: {} vs {}", dense.len(), reference.len())));
         }
-        oracle(dense == reference, || std::string::String::from("table equality failed"))?;
-        oracle(dense.keys().eq(reference.keys()), || std::string::String::from("ascending keys() order mismatch"))?;
-        oracle(dense.iter().eq(reference.iter()), || std::string::String::from("iter() mismatch"))?;
+        oracle_msg(dense.is_empty() == reference.is_empty(), "is_empty mismatch")?;
+        if !dense.is_empty() && !(dense.slots.len().is_power_of_two() && dense.len() <= dense.slots.len() / 2) {
+            return Err(broke_oracle(format_args!("slot invariant broken: len={} slots={}", dense.len(), dense.slots.len())));
+        }
+        oracle_msg(dense == reference, "table equality failed")?;
+        oracle_msg(dense.keys().eq(reference.keys()), "ascending keys() order mismatch")?;
+        oracle_msg(dense.iter().eq(reference.iter()), "iter() mismatch")?;
         for id in probes {
-            oracle(dense.get(id) == reference.get(id), || std::format!("get mismatch for {id:?}"))?;
+            if dense.get(id) != reference.get(id) {
+                return Err(broke_oracle(format_args!("get mismatch for {id:?}")));
+            }
             let mut other_kind = *id;
             other_kind.of.kind = Kind::Lint;
-            oracle(
-                dense.get(&other_kind) == reference.get(&other_kind),
-                || std::string::String::from("colliding-kind get mismatch"),
-            )?;
+            oracle_msg(dense.get(&other_kind) == reference.get(&other_kind), "colliding-kind get mismatch")?;
         }
         Ok(())
     }
@@ -363,14 +363,14 @@ mod into_present_tests {
 
                 let dense = src.into_present();
                 if size > 0 {
-                    oracle(
+                    oracle_msg(
                         dense.slots.as_ptr() == orig_slots_ptr && dense.slots.len() == orig_slots_len,
-                        || std::string::String::from("all-Some fast path must move slots verbatim without rehashing"),
+                        "all-Some fast path must move slots verbatim without rehashing",
                     )?;
                     if orig_order_len == size {
-                        oracle(
+                        oracle_msg(
                             dense.order.as_ptr() == orig_order_ptr && dense.order.len() == orig_order_len,
-                            || std::string::String::from("all-Some fast path must move order verbatim without re-sorting"),
+                            "all-Some fast path must move order verbatim without re-sorting",
                         )?;
                     }
                 }
@@ -414,18 +414,15 @@ mod into_present_tests {
             let had_order = src.order.len() == src.len();
             let mut dense = src.into_present();
             if had_order {
-                oracle(
+                oracle_msg(
                     dense.order.len() == dense.len(),
-                    || std::string::String::from("tombstone path should preserve order index without re-sort"),
+                    "tombstone path should preserve order index without re-sort",
                 )?;
             }
             verify_same(&dense, &reference, &probes)?;
             // Verify subsequent mutations work cleanly on the compacted slot array.
             for &id in probes.iter().step_by(5) {
-                oracle(
-                    dense.remove(&id) == reference.remove(&id),
-                    || std::string::String::from("post-compact remove mismatch"),
-                )?;
+                oracle_msg(dense.remove(&id) == reference.remove(&id), "post-compact remove mismatch")?;
             }
             verify_same(&dense, &reference, &probes)?;
             Ok(())

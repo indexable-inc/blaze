@@ -2921,14 +2921,12 @@ pub(crate) struct Listings {
     /// The tool every stored listing's key holds (rule 52).
     tool: blaze_drive::Tool,
     lists: blaze_core::SharedMap<ListingKey, &'static Listing, SharedAlloc<'static>>,
-    /// Each listing record this request read or made, by key, with its bytes on the heap.
-    held: blaze_core::SharedMap<Key, Held, SharedAlloc<'static>>,
+    /// Each listing record this request read or made (`HeldKey::Record`) and each crate's
+    /// `CrateScope` CAS key (`HeldKey::Scope`, avoiding O(bytes) BLAKE3 re-hashing of `over.items`
+    /// and `over.names` in `join_key`).
+    held: blaze_core::SharedMap<HeldKey, HeldVal, SharedAlloc<'static>>,
     /// The keys of `held` already put ([`HeadsStage::put_listings`]).
     put: blaze_core::SharedSet<Key, SharedAlloc<'static>>,
-    /// Each crate's `CrateScope` CAS record key (`Input::at`, which cryptographically covers
-    /// the whole `CrateScope` payload: `names`, `items`, and `expansions`), avoiding O(bytes)
-    /// BLAKE3 re-hashing of `over.items` and `over.names` in `join_key`.
-    scope_keys: blaze_core::SharedMap<blaze_id::CrateItemKey, Key, SharedAlloc<'static>>,
     /// Hot atomic counters isolated onto separate 128-byte cache lines ([`CachePadded`], rule 86)
     /// so 128 workers querying crate listings never false-share `asks` with adjacent fields.
     made: CachePadded<AtomicU32>,
@@ -2942,6 +2940,20 @@ pub(crate) struct Listings {
     unequal: CachePadded<AtomicU32>,
     asks: CachePadded<AtomicU32>,
     full: CachePadded<AtomicU32>,
+}
+
+/// Key inside [`Listings::held`]: either a listing record key or a crate scope CAS key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HeldKey {
+    Record(Key),
+    Scope(blaze_id::CrateItemKey),
+}
+
+/// Value inside [`Listings::held`].
+#[derive(Clone, Copy)]
+enum HeldVal {
+    Record(Held),
+    Scope(Key),
 }
 
 /// A listing record this request holds ([`Listings::held`]): read from the store (named by the
@@ -2974,9 +2986,8 @@ impl Listings {
             snapshot,
             tool,
             lists: blaze_core::SharedMap::new_in("engine.heads: each crate's listing once a request", heap.shared()),
-            held: blaze_core::SharedMap::new_in("engine.heads: each listing record read or made, by key", heap.shared()),
+            held: blaze_core::SharedMap::new_in("engine.heads: each listing record and crate scope key", heap.shared()),
             put: blaze_core::SharedSet::new_in("engine.heads: each listing record put", heap.shared()),
-            scope_keys: blaze_core::SharedMap::new_in("engine.heads: each crate scope's CAS key", heap.shared()),
             made: CachePadded::new(AtomicU32::new(0)),
             read: CachePadded::new(AtomicU32::new(0)),
             parts_made: CachePadded::new(AtomicU32::new(0)),
@@ -2994,7 +3005,7 @@ impl Listings {
     /// Records crate `key`'s `CrateScope` CAS key (`Input::at`) so [`Self::list_crate`] can
     /// derive `join_key` in O(1) without re-hashing raw `items` and `names` section bytes.
     pub(crate) fn record_scope_key(&self, key: blaze_id::CrateItemKey, at: Key) {
-        let _ = self.scope_keys.pin().try_insert(key, at);
+        let _ = self.held.pin().try_insert(HeldKey::Scope(key), HeldVal::Scope(at));
     }
 
     /// Returns crate `key`'s listing if already cached in this request's table, with zero disk
@@ -3010,7 +3021,7 @@ impl Listings {
     /// The record at `key`: one this request holds, else the store's (transparently decoding a
     /// `BZR1` envelope when compressed), copied/decoded onto the request heap.
     fn stored(&self, key: Key) -> Found {
-        if let Some(held) = self.held.pin().get(&key).copied() {
+        if let Some(HeldVal::Record(held)) = self.held.pin().get(&HeldKey::Record(key)).copied() {
             return Found::Bytes(held.bytes);
         }
         let Some(snapshot) = self.snapshot.as_ref() else { return Found::NoStore };
@@ -3036,9 +3047,9 @@ impl Listings {
     /// `bytes` held under `key` (read, or `made` now and put at the merge). Two makes of one key
     /// that are not equal are two values under one key (rule 21): refused by name.
     fn hold(&self, key: Key, bytes: &'static [u8], made: bool, join: bool) -> Result<(), &'static str> {
-        match self.held.pin().try_insert(key, Held { bytes, made, join }) {
+        match self.held.pin().try_insert(HeldKey::Record(key), HeldVal::Record(Held { bytes, made, join })) {
             Ok(_) => Ok(()),
-            Err(occupied) if occupied.current.bytes == bytes => Ok(()),
+            Err(occupied) if matches!(occupied.current, HeldVal::Record(held) if held.bytes == bytes) => Ok(()),
             Err(_) => {
                 self.unequal.fetch_add(1, Ordering::Relaxed);
                 Err(LISTINGS_UNEQUAL)
@@ -3111,9 +3122,9 @@ impl Listings {
                 // Prefer the already-hashed `CrateScope` CAS key (`Input::at`, covering every
                 // byte of `items`, `names`, and `expansions`) over re-hashing megabytes of raw
                 // `over.items` + `over.names` bytes on every command (rule 21 + rule 77).
-                let (items_id, names_id) = match self.scope_keys.pin().get(&key).copied() {
-                    Some(at) => (at.0, at.0),
-                    None => (listing_record::bytes_digest(over.items), listing_record::bytes_digest(over.names)),
+                let (items_id, names_id) = match self.held.pin().get(&HeldKey::Scope(key)).copied() {
+                    Some(HeldVal::Scope(at)) => (at.0, at.0),
+                    _ => (listing_record::bytes_digest(over.items), listing_record::bytes_digest(over.names)),
                 };
                 Some(listing_record::join_key(&listing_record::JoinKey {
                     krate,
@@ -3269,7 +3280,10 @@ impl Listings {
         let g = self.heap.alloc();
         let put = self.put.pin();
         let mut puts: Vec<(Key, &'static [u8]), Alloc<'static>> = Vec::new_in(g);
-        puts.extend(self.held.pin().iter().filter(|(key, held)| held.made && !put.contains(*key)).map(|(key, held)| (*key, held.bytes)));
+        puts.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
+            (HeldKey::Record(key), HeldVal::Record(held)) if held.made && !put.contains(key) => Some((*key, held.bytes)),
+            _ => None,
+        }));
         puts.sort_unstable_by_key(|(key, _)| *key);
         for (key, bytes) in puts.iter() {
             let encoded = crate::store::record_codec::encode_selective_in(
@@ -3291,7 +3305,10 @@ impl Listings {
     fn keys(&self, g: Alloc<'static>) -> Vec<Key, Alloc<'static>> {
         let put = self.put.pin();
         let mut keys: Vec<Key, Alloc<'static>> = Vec::with_capacity_in(self.held.len(), g);
-        keys.extend(self.held.pin().iter().filter(|(key, held)| !held.made || put.contains(*key)).map(|(key, _)| *key));
+        keys.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
+            (HeldKey::Record(key), HeldVal::Record(held)) if !held.made || put.contains(key) => Some(*key),
+            _ => None,
+        }));
         keys.sort_unstable();
         keys
     }
@@ -3309,7 +3326,10 @@ impl Listings {
             each.push(ContentId(*krate), ContentId(*subjects), *digest);
         }
         let mut joins: Vec<(Key, ContentId), Alloc<'static>> = Vec::new_in(g);
-        joins.extend(self.held.pin().iter().filter(|(_, held)| held.join).map(|(key, held)| (*key, listing_record::bytes_digest(held.bytes))));
+        joins.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
+            (HeldKey::Record(key), HeldVal::Record(held)) if held.join => Some((*key, listing_record::bytes_digest(held.bytes))),
+            _ => None,
+        }));
         joins.sort_unstable_by_key(|(key, _)| *key);
         let mut bytes = blaze_ids::Hasher::new(LISTINGS_BYTES_DOMAIN);
         for (key, digest) in joins.iter() {

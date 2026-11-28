@@ -427,29 +427,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Ok(false);
                     };
                     let inits = self.body.field_init_list(fields)?;
-                    if adt.kind == AdtKind::Union {
-                        if !self.freeze_without_drop(t, ctx)? {
-                            return Ok(false);
+                    match adt.kind {
+                        AdtKind::Union => {
+                            if !self.freeze_without_drop(t, ctx)? {
+                                return Ok(false);
+                            }
                         }
-                    } else {
-                        if self.adt_has_explicit_drop(drop_trait, manually_drop, k, ctx)?
-                            || self.adt_has_negative_freeze(freeze_tr, k, ctx)?
-                        {
-                            return Ok(false);
-                        }
-                        let variant = match adt.kind {
-                            AdtKind::Struct => 0u32,
-                            AdtKind::Enum => match ctx.def_of(x) {
-                                Some(Def::Ctor { adt: ak, variant, .. }) if ak == k => variant,
-                                _ => return Ok(false),
-                            },
-                            AdtKind::Union => unreachable!(),
-                        };
-                        let Some(v) = adt.variants.get(variant as usize) else {
-                            return Ok(false);
-                        };
-                        if inits.len() < v.fields.len as usize && !self.freeze_without_drop(t, ctx)? {
-                            return Ok(false);
+                        AdtKind::Struct | AdtKind::Enum => {
+                            if self.adt_has_explicit_drop(drop_trait, manually_drop, k, ctx)?
+                                || self.adt_has_negative_freeze(freeze_tr, k, ctx)?
+                            {
+                                return Ok(false);
+                            }
+                            let variant = if adt.kind == AdtKind::Struct {
+                                0u32
+                            } else {
+                                match ctx.def_of(x) {
+                                    Some(Def::Ctor { adt: ak, variant, .. }) if ak == k => variant,
+                                    _ => return Ok(false),
+                                }
+                            };
+                            let Some(v) = adt.variants.get(variant as usize) else {
+                                return Ok(false);
+                            };
+                            if inits.len() < v.fields.len as usize && !self.freeze_without_drop(t, ctx)? {
+                                return Ok(false);
+                            }
                         }
                     }
                     for f in inits {
@@ -506,7 +509,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some(Def::Ctor { adt, kind: CtorKind::Tuple, .. }) = ctx.def_of(c) {
             return Ok(PromotableCallee::TupleCtor(adt));
         }
-        let t = self.ty.resolve(self.expr_ty[c.ix()])?;
+        let Some(&c_ty) = self.expr_ty.get(c.ix()) else {
+            return Ok(PromotableCallee::No);
+        };
+        let t = self.ty.resolve(c_ty)?;
         let TyView::FnDef(item, _) = self.view(t) else { return Ok(PromotableCallee::No) };
         let attrs = self.reads.attrs(item)?;
         Ok(if attrs.0 & TypeAttrs::PROMOTABLE != 0 {

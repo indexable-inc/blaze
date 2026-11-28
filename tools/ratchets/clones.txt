@@ -13,7 +13,7 @@ blaze-bstd-convert	41
 blaze-build	14
 blaze-build-script	19
 blaze-c	2
-blaze-cas	81
+blaze-cas	86
 blaze-check	7
 blaze-cli	70
 blaze-columns	29

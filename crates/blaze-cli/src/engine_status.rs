@@ -192,6 +192,13 @@ pub(crate) enum Claim {
     Watcher = 2,
 }
 
+/// Stage-end memory and phase-arena recordings kept under one lock on [`Board`].
+#[derive(Clone, Copy)]
+struct StageStats {
+    at_end: [AtEnd; STAGES],
+    phase_mem: [crate::engine_phase_mem::StageMem; STAGES],
+}
+
 /// What the workers and the driver say as they go (the module's doc). Times are ns since the
 /// command's start, as [`Board::now`] reads them.
 pub(crate) struct Board<'r> {
@@ -201,10 +208,9 @@ pub(crate) struct Board<'r> {
     plant: Plant,
     began: Duration,
     counts: [Counts; STAGES],
-    at_end: Lock<[AtEnd; STAGES]>,
-    /// Each stage's phases' arenas and the heap kept past them, as of its last phase's end
-    /// (engine_phase_mem.rs).
-    phase_mem: Lock<[crate::engine_phase_mem::StageMem; STAGES]>,
+    /// Each stage's end-of-stage memory (`at_end`) and ended phases' arenas (`phase_mem`,
+    /// engine_phase_mem.rs).
+    stage_stats: Lock<StageStats>,
     /// What each checked body left past its task and what it took in its scratch, summed and
     /// at its most (engine_bodies.rs `BodyMemLive`, lane BD3): the `bodies memory:` line.
     pub(crate) bodies_mem: crate::engine_bodies::BodyMemLive,
@@ -325,8 +331,13 @@ impl<'r> Board<'r> {
             plant: asking.plant,
             began,
             counts: core::array::from_fn(|_| Counts::default()),
-            at_end: Lock::new("engine.status.at_end", [AtEnd::default(); STAGES]),
-            phase_mem: Lock::new("engine.status.phase_mem", [crate::engine_phase_mem::StageMem::default(); STAGES]),
+            stage_stats: Lock::new(
+                "engine.status.stage_stats",
+                StageStats {
+                    at_end: [AtEnd::default(); STAGES],
+                    phase_mem: [crate::engine_phase_mem::StageMem::default(); STAGES],
+                },
+            ),
             bodies_mem: crate::engine_bodies::BodyMemLive::new(),
             slots_active: CachePadded::new(AtomicBool::new(true)),
             slots: [const { Lock::new("engine.status.slot", None) }; SLOTS],
@@ -400,13 +411,13 @@ impl<'r> Board<'r> {
 
     /// A stage's memory at its end (engine_memory.rs `Memory::merged`'s row), for the status.
     pub(crate) fn merged(&self, stage: Stage, at: AtEnd) {
-        self.at_end.lock()[stage.index()] = at;
+        self.stage_stats.lock().at_end[stage.index()] = at;
     }
 
     /// A stage's phases' memory after one of its phases ended (engine_phase_mem.rs
     /// `PhaseLedger::add`), for the status.
     pub(crate) fn phase_mem(&self, stage: Stage, at: crate::engine_phase_mem::StageMem) {
-        self.phase_mem.lock()[stage.index()] = at;
+        self.stage_stats.lock().phase_mem[stage.index()] = at;
     }
 
     /// A task of `stage` starts now, its frame at `frame` bytes: the workers' scheduling
@@ -646,7 +657,8 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
             Secs(c.cpu_ns.load(Ordering::Acquire))
         )?;
     }
-    let at_end = *board.at_end.lock();
+    let stage_stats = *board.stage_stats.lock();
+    let at_end = stage_stats.at_end;
     for stage in Stage::ALL {
         if at_end[stage.index()].seen {
             crate::engine_memory::at_end_row(stage, &at_end[stage.index()], into)?;
@@ -655,7 +667,7 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
     }
     // A stage's phases' arenas and what the heap kept past them: one line a stage that ran a
     // phase (engine_phase_mem.rs `row`).
-    let phase_mem = *board.phase_mem.lock();
+    let phase_mem = stage_stats.phase_mem;
     for stage in Stage::ALL {
         if phase_mem[stage.index()].phases > 0 {
             crate::engine_phase_mem::row(stage, &phase_mem[stage.index()], into)?;
@@ -719,7 +731,7 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
     write!(into, " · frames {} GB · heap {} GB", Gb(s.get(blaze_mem::Tag::Frames).live), Gb(s.heap_outside.saturating_add(s.heap())))?;
     // The stage whose ended phases kept the most on the heap (engine_phase_mem.rs): the debt
     // named as it grows; the whole row a stage is the status's.
-    let phase_mem = *board.phase_mem.lock();
+    let phase_mem = board.stage_stats.lock().phase_mem;
     let most = Stage::ALL.into_iter().filter(|stage| phase_mem[stage.index()].phases > 0).max_by_key(|stage| phase_mem[stage.index()].kept_on_heap);
     if let Some(stage) = most {
         let kept = u64::try_from(phase_mem[stage.index()].kept_on_heap.max(0)).unwrap_or(0);

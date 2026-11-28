@@ -490,9 +490,9 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
             return Ok(0);
         }
         let tag = ReservedTag::Drive.tag();
-        let mut with_crc: Vec<(CasKey, Tag, &[u8], u32), StoreAlloc> = Vec::with_capacity_in(items.len(), *lent.alloc());
+        let mut with_crc: blaze_own::Vec<(CasKey, Tag, &[u8], u32), StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
         if items.len() >= 32 && par.workers() > 1 {
-            let mut crcs: Vec<u32, StoreAlloc> = Vec::with_capacity_in(items.len(), *lent.alloc());
+            let mut crcs: blaze_own::Vec<u32, StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
             crcs.resize(items.len(), 0);
             let grain = items.len().div_ceil(par.workers().saturating_mul(2)).max(8);
             par.for_each_mut_chunks(crcs.as_mut_slice(), grain, |start, chunk| {

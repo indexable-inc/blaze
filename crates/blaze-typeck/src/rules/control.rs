@@ -460,19 +460,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// `if_fallback_coercion`: an `if` without `else` is `()`; otherwise E0317.
     fn if_fallback(&mut self, e: ExprId, site: u32) -> Result<(), Stop> {
-        let cm = self.coerce_many[site as usize];
+        let Some(&cm) = self.coerce_many.get(site as usize) else {
+            return Ok(());
+        };
         let merged = cm.final_ty.unwrap_or(cm.expected);
         if self.is_err(merged) {
             return Ok(());
         }
         let unit = self.common.unit;
         if self.unify(merged, unit)? {
-            let entry = &mut self.coerce_many[site as usize];
-            entry.final_ty = Some(unit);
-            entry.pushed += 1;
+            if let Some(entry) = self.coerce_many.get_mut(site as usize) {
+                entry.final_ty = Some(unit);
+                entry.pushed += 1;
+            }
         } else {
             self.diag(DiagCode::IfWithoutElse, At::Expr(e), About::types(merged, unit));
-            self.coerce_many[site as usize].final_ty = Some(self.common.err);
+            if let Some(entry) = self.coerce_many.get_mut(site as usize) {
+                entry.final_ty = Some(self.common.err);
+            }
         }
         Ok(())
     }

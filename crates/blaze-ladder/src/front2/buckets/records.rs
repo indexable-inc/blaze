@@ -2163,7 +2163,6 @@ mod read_id_tests {
         assert_eq!(collected(id_b), [first.0, second.0]);
         assert_eq!(collected(id_a), [first.0]);
         assert_ne!(collected(id_a), [first.0, second.0]);
-        std::println!("two buckets sharing a mark keep two cells; reusing a dense ID loses the second");
     }
 
     #[test]
@@ -2189,6 +2188,5 @@ mod read_id_tests {
         assert!(facts.keep_fact(&missing));
         assert!(!facts.keep_fact(&missing));
         assert!(facts.keep_fact(&BucketRead { answer: 1, ..missing }));
-        std::println!("three expansion items retain 260 bucket reads; a second task retains its own 260");
     }
 }

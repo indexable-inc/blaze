@@ -13,7 +13,6 @@ use core::fmt::Write as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_build_script::key::CMode;
 use blaze_build_script::outputs::OutputsRef;
@@ -81,9 +80,6 @@ const COMPILE_FRAME_RESERVE: usize = 8 << 30;
 /// `core`) immediately return excess pages to the OS, and `solve_scratch` trims `call_frame` to 0
 /// once per crate.
 const COMPILE_CALL_SCRATCH_KEEP: usize = 2 << 20;
-
-/// Atomic counter for unique staging directory names during atomic module publication.
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Hash domain for the `<store>/wasm64-sysroot-v2/<dir>/` cache directory name (Rule 21, Rule 52):
 /// covers the pinned toolchain id and every producer row whose serialized record format or
@@ -214,11 +210,25 @@ impl Wasm64WaveCache {
     }
 }
 
-/// Active-wave `Weak` slot: zero cross-command persistence; isolates concurrent runs/tests by
-/// full input content key (toolchain, producers, extra cfgs, unit graph, wasm64 graph, lockfile,
-/// and checkout root).
-static ACTIVE_WAVE: BlazeLock<Option<(ContentId, OwnWeak<Wasm64WaveCache, SharedAlloc<'static>>)>> =
-    BlazeLock::new("wasm64.active_wave", None);
+struct ActiveWaveState {
+    active: Option<(ContentId, OwnWeak<Wasm64WaveCache, SharedAlloc<'static>>)>,
+    stage_seq: u64,
+}
+
+/// Active-wave `Weak` slot + monotonic staging directory sequence counter: zero cross-command
+/// persistence; isolates concurrent runs/tests by full input content key (toolchain, producers,
+/// extra cfgs, unit graph, wasm64 graph, lockfile, and checkout root).
+static ACTIVE_WAVE: BlazeLock<ActiveWaveState> = BlazeLock::new(
+    "wasm64.active_wave",
+    ActiveWaveState { active: None, stage_seq: 0 },
+);
+
+fn next_stage_seq() -> u64 {
+    let mut guard = ACTIVE_WAVE.lock();
+    let seq = guard.stage_seq;
+    guard.stage_seq = seq.wrapping_add(1);
+    seq
+}
 
 fn wave_cache_key(
     tc_id: ToolchainId,
@@ -256,7 +266,7 @@ fn acquire_wave_cache(
     heap: &'static blaze_own::Heap,
 ) -> OwnArc<Wasm64WaveCache, SharedAlloc<'static>> {
     let mut guard = ACTIVE_WAVE.lock();
-    if let Some((active_key, weak)) = guard.as_ref()
+    if let Some((active_key, weak)) = guard.active.as_ref()
         && *active_key == key
         && let Some(existing) = weak.upgrade()
     {
@@ -264,7 +274,7 @@ fn acquire_wave_cache(
     }
     let shared = heap.shared();
     let created = OwnArc::new_in(Wasm64WaveCache::new_in(shared), shared);
-    *guard = Some((key, OwnArc::downgrade(&created)));
+    guard.active = Some((key, OwnArc::downgrade(&created)));
     created
 }
 
@@ -3033,18 +3043,24 @@ fn compute_wasm64_unit_keys<'a>(
     let mut stack: AVec<'a, (usize, bool)> = OwnVec::with_capacity_in(n, alloc);
 
     for root_pos in 0..n {
-        if visited[root_pos] == 2 {
+        if visited.get(root_pos) == Some(&2) {
             continue;
         }
         stack.push((root_pos, false));
         while let Some((pos, expanded)) = stack.pop() {
             if expanded {
-                if keys[pos].is_some() {
-                    visited[pos] = 2;
+                if keys.get(pos).is_some_and(Option::is_some) {
+                    if let Some(slot) = visited.get_mut(pos) {
+                        *slot = 2;
+                    }
                     continue;
                 }
-                let uid = unit_order[pos];
-                let u = &graph.units[uid.index()];
+                let Some(&uid) = unit_order.get(pos) else {
+                    continue;
+                };
+                let Some(u) = graph.units.get(uid.index()) else {
+                    continue;
+                };
                 let mut key_buf: OwnVec<u8, Alloc<'_>> = OwnVec::new_in(alloc);
                 key_buf.extend_from_slice(u.name.as_str().as_bytes());
                 key_buf.push(0);
@@ -3086,7 +3102,7 @@ fn compute_wasm64_unit_keys<'a>(
                     OwnVec::with_capacity_in(u.deps.len(), alloc);
                 for dep in u.deps.iter() {
                     if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                        && let Some(dep_key) = keys[dep_pos]
+                        && let Some(dep_key) = keys.get(dep_pos).copied().flatten()
                     {
                         dep_entries.push((dep.name.as_str(), dep_key.0.0));
                     }
@@ -3098,20 +3114,28 @@ fn compute_wasm64_unit_keys<'a>(
                     key_buf.push(0);
                     key_buf.extend_from_slice(&dep_id);
                 }
-                keys[pos] = Some(CrateItemKey(ContentId::of("blaze wasm64 unit 3", key_buf.as_slice())));
-                visited[pos] = 2;
+                if let Some(slot) = keys.get_mut(pos) {
+                    *slot = Some(CrateItemKey(ContentId::of("blaze wasm64 unit 3", key_buf.as_slice())));
+                }
+                if let Some(slot) = visited.get_mut(pos) {
+                    *slot = 2;
+                }
                 continue;
             }
-            if visited[pos] != 0 {
+            if visited.get(pos).copied().unwrap_or(1) != 0 {
                 continue;
             }
-            visited[pos] = 1;
+            if let Some(slot) = visited.get_mut(pos) {
+                *slot = 1;
+            }
             stack.push((pos, true));
-            let uid = unit_order[pos];
+            let Some(&uid) = unit_order.get(pos) else {
+                continue;
+            };
             if let Some(u) = graph.units.get(uid.index()) {
                 for dep in u.deps.iter() {
                     if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                        && visited[dep_pos] == 0
+                        && visited.get(dep_pos) == Some(&0)
                     {
                         stack.push((dep_pos, false));
                     }
@@ -3135,11 +3159,11 @@ fn item_has_global_override_attr(item_text: &str) -> bool {
     while i < bytes.len() {
         // Skip whitespace and comments between outer attributes.
         while i < bytes.len() {
-            if bytes[i].is_ascii_whitespace() {
+            if bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
                 i += 1;
             } else if bytes.get(i..i + 2) == Some(b"//") {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while bytes.get(i).is_some_and(|&b| b != b'\n') {
                     i += 1;
                 }
             } else if bytes.get(i..i + 2) == Some(b"/*") {
@@ -3169,8 +3193,9 @@ fn item_has_global_override_attr(item_text: &str) -> bool {
         let mut depth = 1usize;
         let mut in_str = false;
         let mut escape = false;
-        while i < bytes.len() && depth > 0 {
-            let b = bytes[i];
+        while depth > 0
+            && let Some(&b) = bytes.get(i)
+        {
             if in_str {
                 if escape {
                     escape = false;
@@ -3915,7 +3940,7 @@ fn compile_unit_in<'a>(
                         ))
                     })?;
                     validate_expansions_v2(cached.expansions)
-                        .map_err(SelfCompileError::StoreError)?;
+                        .map_err(|msg| SelfCompileError::StoreError(msg.into()))?;
                     kept_names.push(cached.names);
                     kept_names_proofs.push(
                         blaze_scope::names_record::Verified::check_header(cached.names)
@@ -4339,7 +4364,7 @@ fn publish_staged_module(
     if final_dir.join("wasm-sha256").is_file() {
         return Ok(());
     }
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = next_stage_seq();
     let stage = stage_root.join(std::format!("{key}.{}.{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
     let stage = ensure_module_dir(stage)?;
@@ -4653,17 +4678,17 @@ fn encode_expansions_v2<'a>(
     out
 }
 
-fn validate_expansions_v2(bytes: &[u8]) -> Result<(), std::string::String> {
+fn validate_expansions_v2(bytes: &[u8]) -> Result<(), &'static str> {
     if bytes.len() < EXPANSIONS_V2_HEADER || bytes.get(..8) != Some(EXPANSIONS_V2_MAGIC.as_slice()) {
-        return Err(std::string::String::from("invalid or legacy wasm64 sysroot expansions.bin header"));
+        return Err("invalid or legacy wasm64 sysroot expansions.bin header");
     }
     let count = usize::try_from(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])).unwrap_or(usize::MAX);
     let table_end = count
         .checked_mul(EXPANSIONS_V2_ROW)
         .and_then(|n| n.checked_add(EXPANSIONS_V2_HEADER))
-        .ok_or_else(|| std::string::String::from("overflow in wasm64 sysroot expansions.bin index"))?;
+        .ok_or("overflow in wasm64 sysroot expansions.bin index")?;
     if table_end > bytes.len() {
-        return Err(std::string::String::from("truncated wasm64 sysroot expansions.bin index"));
+        return Err("truncated wasm64 sysroot expansions.bin index");
     }
     Ok(())
 }
@@ -4733,7 +4758,7 @@ fn publish_sysroot_crate(
     if final_dir.join("expansions.bin").is_file() {
         return Ok(());
     }
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = next_stage_seq();
     let stage = stage_root.join(std::format!("{key_hex}.{}.{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage)

@@ -3,19 +3,20 @@
 //! typed error naming the package. Invalidation is not tested here: the runner keeps nothing
 //! (its only cache is the command's `Script` task record, D115).
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    env,
+    fs::{self, Permissions},
+    os::unix::fs::{PermissionsExt as _, symlink},
+    path::{Path, PathBuf},
+    process,
+    sync::Arc,
 };
 
 use blaze_build_script::{
     Env,
     key::{CMode, RunLimits},
 };
-use blaze_own::Alloc;
 
 use crate::{
     script::{LoadedScript, ScriptError, ScriptLimit, ScriptRuntime, ScriptWhy},
@@ -24,7 +25,7 @@ use crate::{
 use blaze_build_script::git;
 
 /// The runtime over the folder `store` (its compiled modules).
-fn runtime_at(store: &std::path::Path) -> Result<ScriptRuntime, std::string::String> {
+fn runtime_at(store: &Path) -> Result<ScriptRuntime, String> {
     ScriptRuntime::new(store).map_err(|error| error.to_string())
 }
 
@@ -32,9 +33,9 @@ fn runtime_at(store: &std::path::Path) -> Result<ScriptRuntime, std::string::Str
 fn folder(name: &str) -> PathBuf {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("blaze-build-script-test-{}-{name}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    let dir = env::temp_dir().join(format!("blaze-build-script-test-{}-{name}-{n}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("a temporary folder");
     dir
 }
 
@@ -252,7 +253,7 @@ fn env_of(x: &str) -> Vec<(String, String)> {
 }
 
 fn as_env(vars: &[(String, String)]) -> Env<'static> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut out = blaze_own::Vec::new_in(alloc);
     for (name, value) in vars {
         out.push((blaze_own::String::from_str_in(name, alloc), blaze_own::String::from_str_in(value, alloc)));
@@ -306,10 +307,11 @@ fn load(runtime: &ScriptRuntime, name: &str, body: &[u8]) -> LoadedScript {
 
 /// The error of running `body` as the package `name`.
 fn stopped(name: &str, body: &[u8]) -> ScriptError {
+    let alloc = blaze_own::testing::heap().alloc();
     let runtime = runtime_at(&folder("store")).expect("the runtime");
     let loaded = load(&runtime, name, body);
     let vars = env_of("0");
-    match runtime.run(&loaded, script(name, tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global()) {
+    match runtime.run(&loaded, script(name, tree(0, 0), vars.clone()), &as_env(&vars), alloc) {
         Ok(_) => panic!("{name} ran to its end"),
         Err(error) => {
             assert_eq!(error.package, format!("{name} 0.0.0"), "the error names the package: {error}");
@@ -322,16 +324,17 @@ fn stopped(name: &str, body: &[u8]) -> ScriptError {
 /// bytes and equal reads; the runner keeps nothing between them.
 #[test]
 fn a_well_behaved_script_runs_and_two_runs_are_equal() {
+    let alloc = blaze_own::testing::heap().alloc();
     let runtime = runtime_at(&folder("store")).expect("the runtime");
     let mut body = open(A_TXT, 0, 2);
     body.extend(print_cfg());
     let loaded = load(&runtime, "good", &body);
     let vars = env_of("0");
-    let first = runtime.run(&loaded, script("good", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global()).unwrap_or_else(|e| panic!("{e}"));
+    let first = runtime.run(&loaded, script("good", tree(0, 0), vars.clone()), &as_env(&vars), alloc).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(first.outputs.cfgs.len(), 1);
     assert_eq!(first.reads.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), ["file:a.txt"]);
-    let second = runtime.run(&loaded, script("good", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global()).unwrap_or_else(|e| panic!("{e}"));
-    let (mut a, mut b) = (blaze_own::Vec::new_in(Alloc::global()), blaze_own::Vec::new_in(Alloc::global()));
+    let second = runtime.run(&loaded, script("good", tree(0, 0), vars.clone()), &as_env(&vars), alloc).unwrap_or_else(|e| panic!("{e}"));
+    let (mut a, mut b) = (blaze_own::Vec::new_in(alloc), blaze_own::Vec::new_in(alloc));
     first.outputs.encode(&mut a);
     second.outputs.encode(&mut b);
     assert_eq!(&a[..], &b[..], "two runs of one script gave other outputs");
@@ -404,8 +407,8 @@ fn checkout(name: &str, files: &[(&str, &str)]) -> (PathBuf, Tree) {
     let root = folder(name);
     for (path, text) in files {
         let path = root.join(path);
-        std::fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
-        std::fs::write(&path, text).expect("a fixture file");
+        fs::create_dir_all(path.parent().expect("a parent")).expect("a folder");
+        fs::write(&path, text).expect("a fixture file");
     }
     // The resolved root (on macOS the temporary folder is behind `/var -> private/var`): an
     // absolute gitdir a test writes names the tree as its reads see it.
@@ -415,8 +418,9 @@ fn checkout(name: &str, files: &[(&str, &str)]) -> (PathBuf, Tree) {
 
 /// `git <args>` asked in `folder` of `tree`: the answer's code and output, and the reads.
 fn ask(tree: &Tree, folder: &str, args: &[&str]) -> (Result<(i32, String), git::Refused>, Vec<Read>) {
+    let alloc = blaze_own::testing::heap().alloc();
     let mut reads = Vec::new();
-    let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, Alloc::global()), Alloc::global());
+    let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, alloc), alloc);
     (answered.map(|answer| (answer.code, answer.stdout.as_str().to_owned())), reads)
 }
 
@@ -427,24 +431,25 @@ fn ask(tree: &Tree, folder: &str, args: &[&str]) -> (Result<(i32, String), git::
 #[test]
 fn git_view_never_passes_through_a_linked_folder() {
     use blaze_build_script::git::GitFiles;
+    let alloc = blaze_own::testing::heap().alloc();
     let outside = folder("git-view-outside");
-    std::fs::write(outside.join("secret"), "outside").expect("a fixture file");
+    fs::write(outside.join("secret"), "outside").expect("a fixture file");
     let (root, tree) = checkout("git-view-link", &[("inner/f", "inside")]);
-    std::os::unix::fs::symlink(&outside, root.join("link")).expect("a link");
-    std::os::unix::fs::symlink(outside.join("secret"), root.join("inner/last")).expect("a link");
+    symlink(&outside, root.join("link")).expect("a link");
+    symlink(outside.join("secret"), root.join("inner/last")).expect("a link");
     let mut reads = Vec::new();
-    let mut view = GitView::new(&tree, &mut reads, Alloc::global());
+    let mut view = GitView::new(&tree, &mut reads, alloc);
     assert_eq!(view.stat("inner/f").map(|stat| (stat.kind, stat.size)), Some((git::FileKind::File, 6)));
     assert_eq!(view.stat("link").map(|stat| stat.kind), Some(git::FileKind::Symlink));
     assert_eq!(view.stat("inner/last").map(|stat| stat.kind), Some(git::FileKind::Symlink));
     assert!(view.stat("link/secret").is_none());
     assert!(view.stat("inner/../link/secret").is_none());
-    let mut names = blaze_own::Vec::new_in(Alloc::global());
-    view.list("link", Alloc::global(), &mut names);
+    let mut names = blaze_own::Vec::new_in(alloc);
+    view.list("link", alloc, &mut names);
     assert!(names.is_empty());
-    view.list("inner", Alloc::global(), &mut names);
+    view.list("inner", alloc, &mut names);
     assert_eq!(names.iter().map(|name| name.as_str()).collect::<Vec<_>>(), ["f", "last"]);
-    let mut bytes = blaze_own::Vec::new_in(Alloc::global());
+    let mut bytes = blaze_own::Vec::new_in(alloc);
     assert!(!view.read_range("link/secret", 0, 7, &mut bytes));
     assert!(!view.read_range("inner/last", 0, 7, &mut bytes));
     assert!(view.read_range("inner/f", 0, 6, &mut bytes));
@@ -472,7 +477,7 @@ fn git_answers_a_loose_ref_and_a_new_commit_changes_exactly_its_reads() {
     let loose = read_of(&reads, ".git/refs/heads/main").expect("the loose ref is a read").clone();
     let head_file = read_of(&reads, ".git/HEAD").expect("HEAD is a read").clone();
     // A new commit: the ref's read answers differently now, HEAD's the same.
-    std::fs::write(root.join(".git/refs/heads/main"), format!("{COMMIT_B}\n")).expect("the new commit");
+    fs::write(root.join(".git/refs/heads/main"), format!("{COMMIT_B}\n")).expect("the new commit");
     assert_ne!(answer_now(&tree, &loose.subject), Ok(loose.digest), "the commit reruns the script");
     assert_eq!(answer_now(&tree, &head_file.subject), Ok(head_file.digest));
     assert_eq!(ask(&tree, "crates/node", &["rev-parse", "HEAD"]).0, Ok((0, format!("{COMMIT_B}\n"))));
@@ -515,9 +520,9 @@ fn git_follows_a_linked_worktree_to_its_common_folder() {
     assert_eq!(ask(&tree, "wt", &["rev-parse", "--abbrev-ref", "HEAD"]).0, Ok((0, "feature\n".to_owned())));
     // git writes the gitdir absolute: it is followed while it stays inside the served tree.
     let absolute = format!("gitdir: {}/main/.git/worktrees/wt\n", root.display());
-    std::fs::write(root.join("wt/.git"), absolute).expect("the absolute gitdir");
+    fs::write(root.join("wt/.git"), absolute).expect("the absolute gitdir");
     assert_eq!(ask(&tree, "wt", &["rev-parse", "HEAD"]).0, Ok((0, format!("{COMMIT_B}\n"))));
-    std::fs::write(root.join("wt/.git"), "gitdir: /elsewhere/.git/worktrees/wt\n").expect("a gitdir outside");
+    fs::write(root.join("wt/.git"), "gitdir: /elsewhere/.git/worktrees/wt\n").expect("a gitdir outside");
     assert_eq!(ask(&tree, "wt", &["rev-parse", "HEAD"]).0, Err(git::Refused::Outside(git::GitFile::Gitdir)));
 }
 
@@ -532,9 +537,10 @@ fn git_follows_a_linked_worktree_to_its_common_folder() {
 /// `--version` needs no repository and is answered in both. Prints each answer.
 #[test]
 fn no_repository_is_gits_own_answer() {
+    let alloc = blaze_own::testing::heap().alloc();
     let full = |tree: &Tree, folder: &str, args: &[&str]| {
         let mut reads = Vec::new();
-        let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, Alloc::global()), Alloc::global());
+        let answered = git::answer(git::question(args), folder, tree.vcs(), &mut GitView::new(tree, &mut reads, alloc), alloc);
         let answer = answered.unwrap_or_else(|why| panic!("git {args:?} in {folder:?}: {why}"));
         (answer.code, answer.stdout.as_str().to_owned(), answer.stderr, reads)
     };
@@ -570,12 +576,13 @@ fn no_repository_is_gits_own_answer() {
     assert!(terminated(&["show", "-s", "--format=%ct", "HEAD"]));
     assert!(terminated(&["log", "-1", "--format=%H"]));
     assert!(!terminated(&["log", "-1", "--pretty=format:%H"]));
-    assert_eq!(git::relative_to("a/b", "a/c/.git", Alloc::global()).as_str(), "../c/.git");
-    assert_eq!(git::relative_to(".git", ".git", Alloc::global()).as_str(), ".");
+    assert_eq!(git::relative_to("a/b", "a/c/.git", alloc).as_str(), "../c/.git");
+    assert_eq!(git::relative_to(".git", ".git", alloc).as_str(), ".");
 }
 
 #[test]
 fn git_refuses_by_name_what_it_cannot_answer_exactly() {
+    let alloc = blaze_own::testing::heap().alloc();
     let (_, unborn) = checkout("git-refusals", &[(".git/HEAD", "ref: refs/heads/unborn\n")]);
     assert_eq!(ask(&unborn, "", &["rev-parse", "HEAD"]).0, Err(git::Refused::NoCommit));
     assert_eq!(ask(&unborn, "", &["rev-parse", "--short", "HEAD"]).0, Err(git::Refused::NoCommit));
@@ -591,7 +598,7 @@ fn git_refuses_by_name_what_it_cannot_answer_exactly() {
     // No `.git` served: git's own failure, an answer (no_repository_is_gits_own_answer).
     assert_eq!(ask(&tree(0, 0), "", &["rev-parse", "HEAD"]).0, Ok((128, String::new())));
     assert_eq!(ask(&tree(0, 0), "", &["status", "--porcelain"]).0, Ok((128, String::new())));
-    let words = |command: &str| git::shell_git(command, Alloc::global()).map(|words| words.iter().map(|w| w.as_str().to_owned()).collect::<Vec<_>>());
+    let words = |command: &str| git::shell_git(command, alloc).map(|words| words.iter().map(|w| w.as_str().to_owned()).collect::<Vec<_>>());
     assert_eq!(words("git rev-parse --abbrev-ref --symbolic-full-name HEAD").expect("plain"), ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "HEAD"]);
     // smolgen's quoted forms, read as `sh` reads them.
     assert_eq!(words("git log -1 --pretty=format:'%cI'").expect("quoted"), ["log", "-1", "--pretty=format:%cI"]);
@@ -639,14 +646,14 @@ fn a_git_fact_reruns_its_script_only_when_its_answer_changes() {
     assert!(first.is_some());
     // HEAD's file changes (the branch is left for a detached head on the same commit), the
     // fact does not: no rerun.
-    std::fs::write(root.join(".git/HEAD"), format!("{COMMIT_A}\n")).expect("detach");
+    fs::write(root.join(".git/HEAD"), format!("{COMMIT_A}\n")).expect("detach");
     assert_eq!(answer_now(&tree, subject), Ok(first));
     // The answer flips: rerun. And removing HEAD yields git's own failure answer (exit 128),
     // a distinct digest from both commits (`no_repository_is_gits_own_answer`).
-    std::fs::write(root.join(".git/HEAD"), format!("{COMMIT_B}\n")).expect("move");
+    fs::write(root.join(".git/HEAD"), format!("{COMMIT_B}\n")).expect("move");
     let moved = answer_now(&tree, subject).expect("moved git subject");
     assert_ne!(moved, first);
-    std::fs::remove_file(root.join(".git/HEAD")).expect("break");
+    fs::remove_file(root.join(".git/HEAD")).expect("break");
     let broken = answer_now(&tree, subject).expect("broken git subject");
     assert_ne!(broken, first);
     assert_ne!(broken, moved);
@@ -662,6 +669,7 @@ fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
     const F64_CONST: u8 = 0x44;
     const F64_ADD: u8 = 0xa0;
     const I32_SUB: u8 = 0x6b;
+    let alloc = blaze_own::testing::heap().alloc();
 
     // 1. Deterministic fuel accounting on a 100-iteration memory-counter loop + tight-fuel refusal.
     let counter_addr = 2080i64;
@@ -686,10 +694,10 @@ fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
     let loaded = load(&runtime, "fuel-check", &loop_body);
     let vars = env_of("0");
     let first = runtime
-        .run(&loaded, script("fuel-check", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .run(&loaded, script("fuel-check", tree(0, 0), vars.clone()), &as_env(&vars), alloc)
         .unwrap_or_else(|e| panic!("{e}"));
     let second = runtime
-        .run(&loaded, script("fuel-check", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .run(&loaded, script("fuel-check", tree(0, 0), vars.clone()), &as_env(&vars), alloc)
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(first.fuel > 0, "loop must consume non-zero fuel");
     assert_eq!(first.fuel, second.fuel, "fuel consumption must be deterministic across runs");
@@ -698,7 +706,7 @@ fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
     let mut tight = Script::clone(&script("fuel-check", tree(0, 0), vars.clone()));
     tight.limits.fuel = first.fuel.saturating_sub(1);
     let fuel_err = runtime
-        .run(&loaded, Arc::new(tight), &as_env(&vars), Alloc::global())
+        .run(&loaded, Arc::new(tight), &as_env(&vars), alloc)
         .err()
         .expect("fuel budget below exact cost must fail");
     assert!(matches!(fuel_err.why, ScriptWhy::Limit(ScriptLimit::Fuel, _)), "{fuel_err}");
@@ -711,7 +719,7 @@ fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
     let mut capped = Script::clone(&script("mem-ok", tree(0, 0), vars.clone()));
     capped.limits.memory = 3 << 16;
     let mem_ok = runtime
-        .run(&loaded_grow, Arc::new(capped), &as_env(&vars), Alloc::global())
+        .run(&loaded_grow, Arc::new(capped), &as_env(&vars), alloc)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(mem_ok.peak_memory, 3 << 16);
 
@@ -727,7 +735,7 @@ fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
     grow_trap.push(UNREACHABLE);
     let loaded_over = load(&runtime, "mem-over", &grow_trap);
     let mem_err = runtime
-        .run(&loaded_over, Arc::new(capped_small), &as_env(&vars), Alloc::global())
+        .run(&loaded_over, Arc::new(capped_small), &as_env(&vars), alloc)
         .err()
         .expect("memory growth past limit must fail");
     assert!(matches!(mem_err.why, ScriptWhy::Limit(ScriptLimit::Memory, _)), "{mem_err}");
@@ -768,7 +776,7 @@ fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
     let nan_wasm = wasm(&nan_body);
     let loaded_nan_a = runtime.load("nan-det 0.0.0", &nan_wasm).unwrap_or_else(|e| panic!("{e}"));
     let run_a = runtime
-        .run(&loaded_nan_a, script("nan-det", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .run(&loaded_nan_a, script("nan-det", tree(0, 0), vars.clone()), &as_env(&vars), alloc)
         .unwrap_or_else(|e| panic!("{e}"));
     let bytes_a = run_a.outputs.file("big").expect("OUT_DIR/big written");
     let mut canonical_pair = Vec::with_capacity(16);
@@ -781,7 +789,7 @@ fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
     let loaded_nan_b = runtime_b.load("nan-det 0.0.0", &nan_wasm).unwrap_or_else(|e| panic!("{e}"));
     assert!(!loaded_nan_b.compiled, "second runtime must hit sealed .cwasm");
     let run_b = runtime_b
-        .run(&loaded_nan_b, script("nan-det", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .run(&loaded_nan_b, script("nan-det", tree(0, 0), vars.clone()), &as_env(&vars), alloc)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(run_b.outputs.file("big"), Some(canonical_pair.as_slice()));
 }
@@ -795,8 +803,7 @@ fn fast_tier_preserves_fuel_accounting_memory_limits_and_nan_determinism() {
 /// - A group/world-writable compiled store directory fails closed with `ScriptWhy::OpenStore`.
 #[test]
 fn cwasm_seal_hit_in_process_dedup_corrupt_rejection_and_open_store_refusal() {
-    use std::os::unix::fs::PermissionsExt as _;
-
+    let alloc = blaze_own::testing::heap().alloc();
     let store = folder("cwasm-seal");
     let mut body = open(A_TXT, 0, 2);
     body.extend(print_cfg());
@@ -814,8 +821,8 @@ fn cwasm_seal_hit_in_process_dedup_corrupt_rejection_and_open_store_refusal() {
     assert!(first.compiled, "cold load must compile");
     assert!(code_path.is_file(), "compiled code record must exist");
     assert!(seal_path.is_file(), "code.seal must exist after compile");
-    let seal_text = std::fs::read_to_string(&seal_path).expect("read code.seal");
-    let code_len = std::fs::metadata(&code_path).expect("code metadata").len();
+    let seal_text = fs::read_to_string(&seal_path).expect("read code.seal");
+    let code_len = fs::metadata(&code_path).expect("code metadata").len();
     assert!(seal_text.contains(&format!("size {code_len}\n")), "seal missing size: {seal_text:?}");
     assert!(seal_text.contains(&format!("code-key {key}\n")), "seal missing key: {seal_text:?}");
     assert!(seal_text.contains(&format!("code-id {}\n", rt1.code_id())), "seal missing code-id: {seal_text:?}");
@@ -830,39 +837,39 @@ fn cwasm_seal_hit_in_process_dedup_corrupt_rejection_and_open_store_refusal() {
     let cached = rt2.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert!(!cached.compiled, "fresh runtime must hit sealed .cwasm on disk");
     let out_cached = rt2
-        .run(&cached, script("sealed", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .run(&cached, script("sealed", tree(0, 0), vars.clone()), &as_env(&vars), alloc)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(out_cached.outputs.cfgs.len(), 1);
 
     // 4. Missing `code.seal` (simulating crash between renames) -> rejected & recompiled cleanly.
-    std::fs::remove_file(&seal_path).expect("remove code.seal");
+    fs::remove_file(&seal_path).expect("remove code.seal");
     let rt3 = runtime_at(&store).expect("rt3");
     let unsealed = rt3.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert!(unsealed.compiled, "missing code.seal must reject unsealed code and recompile");
     assert!(seal_path.is_file(), "recompile must restore code.seal");
 
     // 5. Corrupt `code.seal` (invalid UTF-8 / garbage) -> rejected & recompiled cleanly.
-    std::fs::write(&seal_path, b"corrupt\xff\xfe").expect("write corrupt seal");
+    fs::write(&seal_path, b"corrupt\xff\xfe").expect("write corrupt seal");
     let rt4 = runtime_at(&store).expect("rt4");
     let corrupt_seal = rt4.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert!(corrupt_seal.compiled, "corrupt code.seal must trigger clean recompile");
 
     // 6. Mismatched `code-key` in `code.seal` -> rejected & recompiled cleanly.
-    std::fs::write(&seal_path, format!("size {code_len}\ncode-key wrong\nwasm-sha256 wrong\ncode-id wrong\n"))
+    fs::write(&seal_path, format!("size {code_len}\ncode-key wrong\nwasm-sha256 wrong\ncode-id wrong\n"))
         .expect("write mismatched seal");
     let rt5 = runtime_at(&store).expect("rt5");
     let wrong_key = rt5.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert!(wrong_key.compiled, "mismatched code.seal key must trigger clean recompile");
 
     // 7. Truncated `code` (size mismatch against valid seal) -> rejected & recompiled cleanly.
-    let bytes = std::fs::read(&code_path).expect("read code");
-    std::fs::write(&code_path, &bytes[..bytes.len() - 1]).expect("truncate code");
+    let bytes = fs::read(&code_path).expect("read code");
+    fs::write(&code_path, &bytes[..bytes.len() - 1]).expect("truncate code");
     let rt6 = runtime_at(&store).expect("rt6");
     let truncated = rt6.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert!(truncated.compiled, "truncated code must trigger clean recompile");
 
     // 7b. World-writable `code` file (`0o666`) -> rejected & cleanly recompiled.
-    std::fs::set_permissions(&code_path, std::fs::Permissions::from_mode(0o666)).expect("chmod 0666");
+    fs::set_permissions(&code_path, Permissions::from_mode(0o666)).expect("chmod 0666");
     let rt6b = runtime_at(&store).expect("rt6b");
     let writable_file = rt6b.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert!(writable_file.compiled, "group/world-writable code file must trigger clean recompile");
@@ -872,17 +879,17 @@ fn cwasm_seal_hit_in_process_dedup_corrupt_rejection_and_open_store_refusal() {
     let restored = rt7.load("sealed 0.0.0", &module_bytes).unwrap_or_else(|e| panic!("{e}"));
     assert!(!restored.compiled, "restored sealed record must be accepted");
     let out_restored = rt7
-        .run(&restored, script("sealed", tree(0, 0), vars.clone()), &as_env(&vars), Alloc::global())
+        .run(&restored, script("sealed", tree(0, 0), vars.clone()), &as_env(&vars), alloc)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(out_restored.outputs.cfgs.len(), 1);
 
     // 8. Group/world-writable compiled directory must fail closed with `ScriptWhy::OpenStore`.
     let compiled_root = store.join("build-script/compiled");
-    let orig_mode = std::fs::metadata(&compiled_root).expect("dir meta").permissions().mode();
-    std::fs::set_permissions(&compiled_root, std::fs::Permissions::from_mode(0o777)).expect("chmod 0777");
+    let orig_mode = fs::metadata(&compiled_root).expect("dir meta").permissions().mode();
+    fs::set_permissions(&compiled_root, Permissions::from_mode(0o777)).expect("chmod 0777");
     let rt8 = runtime_at(&store).expect("rt8");
     let open_err = rt8.load("sealed 0.0.0", &module_bytes).err().expect("world-writable dir must be refused");
-    std::fs::set_permissions(&compiled_root, std::fs::Permissions::from_mode(orig_mode)).expect("restore perms");
+    fs::set_permissions(&compiled_root, Permissions::from_mode(orig_mode)).expect("restore perms");
     assert!(
         matches!(open_err.why, ScriptWhy::OpenStore { ref dir, mode } if *dir == compiled_root && mode & 0o022 != 0),
         "expected OpenStore refusal, got: {open_err}"
@@ -903,16 +910,16 @@ fn script_settings_uses_opt_none_backtracking_and_keys_regalloc_into_code_id() {
     assert_eq!(std_cfg.regalloc, RegallocAlgorithm::Backtracking);
 
     let std_engine = Engine::new(&std_cfg.config()).expect("standard engine");
-    let std_id = std_cfg.code_id_with(&std_engine);
+    let std_id = crate::module::hex(&std_cfg.code_id_bytes_with(&std_engine));
 
     let sp_cfg = ScriptSettings { regalloc: RegallocAlgorithm::SinglePass, ..ScriptSettings::standard() };
     let sp_engine = Engine::new(&sp_cfg.config()).expect("single_pass engine");
-    let sp_id = sp_cfg.code_id_with(&sp_engine);
+    let sp_id = crate::module::hex(&sp_cfg.code_id_bytes_with(&sp_engine));
     assert_ne!(std_id, sp_id, "SinglePass vs Backtracking must produce distinct .cwasm code_ids");
 
     let speed_cfg = ScriptSettings { opt_level: OptLevel::Speed, ..ScriptSettings::standard() };
     let speed_engine = Engine::new(&speed_cfg.config()).expect("speed engine");
-    let speed_id = speed_cfg.code_id_with(&speed_engine);
+    let speed_id = crate::module::hex(&speed_cfg.code_id_bytes_with(&speed_engine));
     assert_ne!(std_id, speed_id, "OptLevel::None vs OptLevel::Speed must produce distinct .cwasm code_ids");
 
     let rt = runtime_at(&folder("code-id-check")).expect("runtime");

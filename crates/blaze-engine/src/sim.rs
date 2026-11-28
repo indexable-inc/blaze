@@ -35,6 +35,21 @@ pub(crate) fn oracle(holds: bool, why: impl FnOnce() -> String) -> Result<(), Br
     }
 }
 
+pub(crate) fn oracle_msg(holds: bool, why: &str) -> Result<(), Broke> {
+    match holds {
+        true => Ok(()),
+        false => Err(Broke::Oracle(why.into())),
+    }
+}
+
+pub(crate) fn broke_oracle(args: core::fmt::Arguments<'_>) -> Broke {
+    Broke::Oracle(format!("{args}"))
+}
+
+pub(crate) fn broke_harness(args: core::fmt::Arguments<'_>) -> Broke {
+    Broke::Harness(format!("{args}"))
+}
+
 fn d(what: &'static str, parts: &[u64]) -> ContentId {
     let mut bytes = StdVec::with_capacity(parts.len() * 8);
     for part in parts {

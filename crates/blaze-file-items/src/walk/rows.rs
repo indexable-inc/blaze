@@ -166,9 +166,9 @@ impl<'a> TokenColumns<'a> {
     /// No token yet, with room reserved for `cap` tokens in `alloc`.
     pub fn with_capacity_in(cap: usize, alloc: Alloc<'a>) -> TokenColumns<'a> {
         TokenColumns {
-            words: Vec::with_capacity_in(cap, alloc),
-            starts: Vec::with_capacity_in(cap, alloc),
-            ends: Vec::with_capacity_in(cap, alloc),
+            words: AVec::with_capacity_in(cap, alloc),
+            starts: AVec::with_capacity_in(cap, alloc),
+            ends: AVec::with_capacity_in(cap, alloc),
         }
     }
 

@@ -32,6 +32,14 @@
 
 mod rungs;
 
+use std::{
+    env, fs,
+    io::{Read, Write},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
 use blaze_ladder::run::{FrontChoice, run_with};
 use rungs::{ladder, x};
 
@@ -46,10 +54,8 @@ fn verdict_of(rung: &str) -> (&'static str, String) {
 
 /// Runs `rung` in a child (this binary, `FRONT2_RUNGS_ONE=rung`) with a deadline: the word and
 /// rest of its verdict, `HUNG` when killed at the deadline, `CRASHED` when it gave none.
-fn run_child(rung: &str, deadline: std::time::Duration) -> (String, String) {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let exe = std::env::current_exe().expect("this test binary's path");
+fn run_child(rung: &str, deadline: Duration) -> (String, String) {
+    let exe = env::current_exe().expect("this test binary's path");
     let mut child = Command::new(exe)
         .args(["every_x_rung_runs_right", "--exact", "--nocapture", "--test-threads=1"])
         .env("FRONT2_RUNGS_ONE", rung)
@@ -61,12 +67,12 @@ fn run_child(rung: &str, deadline: std::time::Duration) -> (String, String) {
         .expect("starting a rung's child");
     // Drained on its own thread so a child writing much can never block on a full pipe.
     let mut pipe = child.stdout.take().expect("the child's stdout");
-    let reader = std::thread::spawn(move || {
+    let reader = thread::spawn(move || {
         let mut text = String::new();
         let _ = pipe.read_to_string(&mut text);
         text
     });
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().expect("waiting for a rung's child") {
             break Some(status);
@@ -76,7 +82,7 @@ fn run_child(rung: &str, deadline: std::time::Duration) -> (String, String) {
             let _ = child.wait();
             break None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(50));
     };
     let text = reader.join().expect("the child's stdout reader");
     let Some(status) = status else {
@@ -93,9 +99,8 @@ fn run_child(rung: &str, deadline: std::time::Duration) -> (String, String) {
 
 /// Appends one line to `FRONT2_RUNGS_OUT` (when set) at once: a run cut short keeps it.
 fn append_out(line: &str) {
-    use std::io::Write;
-    if let Some(path) = std::env::var_os("FRONT2_RUNGS_OUT") {
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).expect("opening FRONT2_RUNGS_OUT");
+    if let Some(path) = env::var_os("FRONT2_RUNGS_OUT") {
+        let mut file = fs::OpenOptions::new().create(true).append(true).open(&path).expect("opening FRONT2_RUNGS_OUT");
         file.write_all(format!("{line}\n").as_bytes()).expect("writing FRONT2_RUNGS_OUT");
     }
 }
@@ -103,25 +108,25 @@ fn append_out(line: &str) {
 #[test]
 fn every_x_rung_runs_right() {
     // The child's side: one rung, in this process, one verdict line on stdout.
-    if let Ok(rung) = std::env::var("FRONT2_RUNGS_ONE") {
+    if let Ok(rung) = env::var("FRONT2_RUNGS_ONE") {
         let (word, rest) = verdict_of(&rung);
         println!("VERDICT {word} {rest}");
         return;
     }
     // Not run unless asked: every child here resolves the toolchain library itself, in a debug
     // build (two runs never printed a table); examples/front2_rungs.rs is the runner.
-    if std::env::var_os("FRONT2_RUNGS").is_none() {
+    if env::var_os("FRONT2_RUNGS").is_none() {
         eprintln!("front2_rungs: skipped (FRONT2_RUNGS is not set); the runner is the example: mixcheck.sh blaze-ladder run front2_rungs");
         return;
     }
-    let secs: u64 = std::env::var("FRONT2_RUNG_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
-    let deadline = std::time::Duration::from_secs(secs);
+    let secs: u64 = env::var("FRONT2_RUNG_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+    let deadline = Duration::from_secs(secs);
     let all = x::x_rungs(&ladder().join("front2"));
-    if let Some(path) = std::env::var_os("FRONT2_RUNGS_OUT") {
-        std::fs::write(&path, format!("FRONT2 X RUNGS: started, {} rungs, {secs} s each at most\n", all.len()))
+    if let Some(path) = env::var_os("FRONT2_RUNGS_OUT") {
+        fs::write(&path, format!("FRONT2 X RUNGS: started, {} rungs, {secs} s each at most\n", all.len()))
             .expect("starting FRONT2_RUNGS_OUT");
     }
-    let mut wrong = Vec::new();
+    let mut wrong = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
     let mut counts = x::Counts::default();
     for rung in &all {
         let (word, rest) = run_child(rung, deadline);

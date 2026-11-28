@@ -843,16 +843,17 @@ struct ExportSummary<'f> {
 /// How one walked row's entry bytes are held until assembly.
 enum RowOutcome<'a> {
     Keyed(CodeKey),
-    Unkeyed(AVec<'a, u8>),
-    /// Lightweight `BLZLRS01` LIR-only walk stub produced during `EmitMode::LirOnly` walks
-    /// (zero throwaway `TierName::Reference` machine code emitted). Replaced by `LtoCached` or
-    /// `Lto` during all-crate LTO before linking.
+    Unkeyed(Vec<u8, SharedAlloc<'static>>),
+    /// Unkeyed lightweight `BLZLRS01` LIR-only walk stub produced during `EmitMode::LirOnly` walks
+    /// (zero throwaway `TierName::Reference` machine code emitted). Stored in `SharedAlloc` so it
+    /// is freed immediately when replaced by `LtoCached` or `Lto` before linking (never exhausts
+    /// `export_frame`).
     LirStub {
-        content_key: Option<CodeKey>,
-        stub: AVec<'a, u8>,
+        stub: Vec<u8, SharedAlloc<'static>>,
     },
-    /// Cached `BLZLRS01` LIR-only walk stub hit in `HomeCodeStore` through its domain-separated
-    /// [`lir_stub_ptr_key`] pointer and borrowed zero-copy via `entry_of(&codes, key)` (Rule 51).
+    /// Cached or newly persisted `BLZLRS01` LIR-only walk stub stored in `HomeCodeStore` through
+    /// its domain-separated [`lir_stub_ptr_key`] pointer and borrowed zero-copy via
+    /// `entry_of(&codes, key)` (Rule 51).
     LirStubKeyed(CodeKey),
     /// Whole-program cross-function LTO-optimized `CodeRecord` emitted for the host CPU
     /// (`Machine::SME2 | Machine::CSSC | Machine::SHA3`), kept ephemeral in `export_bump` so
@@ -2202,7 +2203,6 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
     fn lir_key(&self, row: usize, machine: ExportLtoMachine) -> Option<[u8; 32]> {
         let content_key = match *self.outcomes.get(row)? {
             RowOutcome::Keyed(key) | RowOutcome::LirStubKeyed(key) => key,
-            RowOutcome::LirStub { content_key: Some(key), .. } => key,
             _ => return None,
         };
         let tabled = self.walk.tabled(row);
@@ -3207,9 +3207,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                             top.record_sizes(&sizes);
                         }
                         if is_stub {
-                            let mut copied: AVec<'_, u8> = Vec::with_capacity_in(made_bytes.len(), self.alloc);
-                            copied.extend_from_slice(made_bytes);
-                            self.outcomes.push(RowOutcome::LirStub { content_key: Some(key), stub: copied });
+                            self.outcomes.push(RowOutcome::LirStubKeyed(key));
                         } else {
                             self.outcomes.push(RowOutcome::Keyed(key));
                         }
@@ -3223,10 +3221,10 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                         }
                         let made_bytes = self.scratch.made();
                         let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                        let mut copied: AVec<'_, u8> = Vec::with_capacity_in(made_bytes.len(), self.alloc);
+                        let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), self.heap.shared());
                         copied.extend_from_slice(made_bytes);
                         if is_stub {
-                            self.outcomes.push(RowOutcome::LirStub { content_key: None, stub: copied });
+                            self.outcomes.push(RowOutcome::LirStub { stub: copied });
                         } else {
                             self.outcomes.push(RowOutcome::Unkeyed(copied));
                         }
@@ -3330,9 +3328,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                                 top.record_sizes(&sizes);
                             }
                             let outcome = if is_stub {
-                                let mut copied: AVec<'_, u8> = Vec::with_capacity_in(made_bytes.len(), self.alloc);
-                                copied.extend_from_slice(made_bytes);
-                                RowOutcome::LirStub { content_key: Some(key), stub: copied }
+                                RowOutcome::LirStubKeyed(key)
                             } else {
                                 RowOutcome::Keyed(key)
                             };
@@ -3347,10 +3343,10 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                             }
                             let made_bytes = self.scratch.made();
                             let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                            let mut copied: AVec<'_, u8> = Vec::with_capacity_in(made_bytes.len(), self.alloc);
+                            let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), self.heap.shared());
                             copied.extend_from_slice(made_bytes);
                             let outcome = if is_stub {
-                                RowOutcome::LirStub { content_key: None, stub: copied }
+                                RowOutcome::LirStub { stub: copied }
                             } else {
                                 RowOutcome::Unkeyed(copied)
                             };
@@ -3486,19 +3482,17 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                                 )?;
                             }
                             if is_stub {
-                                let mut copied: AVec<'_, u8> = Vec::with_capacity_in(entry_bytes.len(), self.alloc);
-                                copied.extend_from_slice(entry_bytes.as_slice());
-                                RowOutcome::LirStub { content_key: Some(key), stub: copied }
+                                RowOutcome::LirStubKeyed(key)
                             } else {
                                 RowOutcome::Keyed(key)
                             }
                         }
                         Stepped::Unkeyed(_) => {
                             *self.unkeyed += 1;
-                            let mut copied: AVec<'_, u8> = Vec::with_capacity_in(entry_bytes.len(), self.alloc);
+                            let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(entry_bytes.len(), self.heap.shared());
                             copied.extend_from_slice(entry_bytes.as_slice());
                             if is_stub {
-                                RowOutcome::LirStub { content_key: None, stub: copied }
+                                RowOutcome::LirStub { stub: copied }
                             } else {
                                 RowOutcome::Unkeyed(copied)
                             }
@@ -4419,9 +4413,7 @@ fn export_program<'f>(
                             top.record_sizes(&sizes);
                         }
                         if is_stub {
-                            let mut copied: AVec<'_, u8> = Vec::with_capacity_in(made_bytes.len(), alloc);
-                            copied.extend_from_slice(made_bytes);
-                            outcomes.push(RowOutcome::LirStub { content_key: Some(key), stub: copied });
+                            outcomes.push(RowOutcome::LirStubKeyed(key));
                         } else {
                             outcomes.push(RowOutcome::Keyed(key));
                         }
@@ -4435,10 +4427,10 @@ fn export_program<'f>(
                         }
                         let made_bytes = scratch.made();
                         let is_stub = made_bytes.starts_with(LIR_STUB_MAGIC);
-                        let mut copied: AVec<'_, u8> = Vec::with_capacity_in(made_bytes.len(), alloc);
+                        let mut copied: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(made_bytes.len(), heap.shared());
                         copied.extend_from_slice(made_bytes);
                         if is_stub {
-                            outcomes.push(RowOutcome::LirStub { content_key: None, stub: copied });
+                            outcomes.push(RowOutcome::LirStub { stub: copied });
                         } else {
                             outcomes.push(RowOutcome::Unkeyed(copied));
                         }

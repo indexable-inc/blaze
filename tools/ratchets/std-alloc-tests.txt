@@ -41,7 +41,7 @@ blaze-cbor	3	0	0	0	0	0	1	0	0	0
 blaze-cc	6	0	0	1	0	0	0	0	0	0
 blaze-cert	7	0	0	2	0	0	0	0	0	2
 blaze-check	7	0	0	31	0	0	48	0	0	0
-blaze-cli	1170	31	1	707	283	96	3	9	0	3
+blaze-cli	1177	31	1	713	283	96	3	9	0	3
 blaze-cli-spec	1	0	0	0	0	0	0	0	0	0
 blaze-code	1	0	0	1	0	0	0	0	0	0
 blaze-columns	27	0	0	35	0	0	0	0	0	0
@@ -88,7 +88,7 @@ blaze-int	4	0	0	1	0	0	0	0	0	0
 blaze-json	3	0	0	0	0	0	1	0	0	0
 blaze-keyed	6	0	1	124	0	0	0	0	0	0
 blaze-kit	2	0	0	0	0	0	0	0	0	0
-blaze-ladder	775	288	0	2382	62	55	12	262	0	98
+blaze-ladder	766	288	0	2378	60	55	12	262	0	97
 blaze-launch	19	0	0	158	0	0	0	0	0	1
 blaze-launch-rt	118	2	0	101	8	7	19	1	0	0
 blaze-launcher	20	1	0	17	8	0	0	1	0	0
@@ -96,7 +96,7 @@ blaze-lex	13	0	0	21	2	0	1	0	0	0
 blaze-lint	7	0	0	2	0	0	0	0	0	0
 blaze-lint-defs	12	0	0	34	0	0	0	0	0	1
 blaze-lir	22	0	3	105	0	0	0	0	0	0
-blaze-lower	175	2	0	163	0	0	4	0	0	0
+blaze-lower	172	2	0	163	0	0	4	0	0	0
 blaze-macro-run	2	0	0	3	0	0	0	0	0	0
 blaze-manifest	98	6	0	164	43	0	0	0	0	0
 blaze-math	1	0	0	0	0	0	0	0	0	0
@@ -111,7 +111,7 @@ blaze-pbr	1	0	0	0	0	0	0	0	0	0
 blaze-pg	9	0	2	140	0	0	0	0	0	0
 blaze-phf	5	0	0	9	0	0	0	0	0	1
 blaze-preview	3	0	0	2	0	0	0	0	0	0
-blaze-proc-macro	472	3	0	309	263	5	6	17	0	1
+blaze-proc-macro	460	3	0	316	252	5	6	17	0	1
 blaze-producers	8	0	0	0	0	0	0	0	0	0
 blaze-protocol	23	0	0	116	10	0	0	0	0	2
 blaze-queue	3	0	0	26	0	0	4	0	0	0
@@ -125,7 +125,7 @@ blaze-rng	3	1	0	8	0	0	0	0	0	0
 blaze-roots	6	0	0	9	0	0	0	0	0	0
 blaze-run	15	0	0	217	0	0	0	0	0	0
 blaze-rung-tiers	4	1	0	2	0	0	0	0	0	0
-blaze-scope	122	1	0	77	3	0	1	1	0	0
+blaze-scope	118	1	0	77	3	0	1	1	0	0
 blaze-screen	3	3	0	57	1	0	0	0	0	0
 blaze-script	17	0	0	39	12	7	0	0	0	0
 blaze-semver	2	0	0	0	0	0	0	0	0	0
@@ -158,7 +158,7 @@ blaze-toml	3	0	0	0	0	0	1	0	0	0
 blaze-toolchain	21	0	0	15	0	0	0	0	0	0
 blaze-trace	3	0	1	9	0	0	3	0	0	0
 blaze-ty	2	0	0	39	0	0	0	0	0	0
-blaze-typeck	492	0	0	1055	0	0	0	0	0	0
+blaze-typeck	479	0	0	1053	0	0	0	0	0	0
 blaze-unicode	3	0	0	9	0	0	0	0	0	0
 blaze-unit-graph	15	0	0	4	0	0	0	0	0	0
 blaze-units	2	0	0	0	0	0	0	0	0	0

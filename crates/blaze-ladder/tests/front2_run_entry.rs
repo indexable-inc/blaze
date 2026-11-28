@@ -17,13 +17,13 @@
 //!   test exported_wins ... ok
 //!   test blaze_edition_without_export_is_refused ... ok
 
+#![no_std]
 #![feature(allocator_api)]
 
 use blaze_ladder::crates::{Inputs, Toolchain};
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::program::run_entry::{EntryHow, EntryRefusal, RootStart, run_entry};
 use blaze_ladder::refusal::SourceFile;
-use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Edition, Namespace, PathKind};
 
@@ -56,8 +56,9 @@ fn main() {}
 
 /// `text`'s names, solved, given to `each` with the key of the root's `main` by path.
 fn with_names(text: &'static str, each: impl FnOnce(&blaze_scope::resolve::Names<'_>, blaze_id::ItemKey)) {
+    let alloc = blaze_own::testing::heap().alloc();
     let files = [SourceFile { path: "src/main.rs", text }];
-    let tc = Toolchain::none(blaze_own::Alloc::global());
+    let tc = Toolchain::none(alloc);
     let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
     let texts = blaze_ladder::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).unwrap_or_else(|e| panic!("the program's texts: {e}"));
     let user = texts.user();
@@ -65,7 +66,7 @@ fn with_names(text: &'static str, each: impl FnOnce(&blaze_scope::resolve::Names
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let written = Written { kind: PathKind::Plain, segments: &["main"] };
-    let found = names::path(&names, names.root(0), Namespace::Values, written, Alloc::global()).unwrap_or_else(|e| panic!("`main` by path: {e:?}"));
+    let found = names::path(&names, names.root(0), Namespace::Values, written, alloc).unwrap_or_else(|e| panic!("`main` by path: {e:?}"));
     let main = found.whole(1).unwrap_or_else(|| panic!("`main` resolves whole")).key;
     each(&names, main);
 }
@@ -73,7 +74,7 @@ fn with_names(text: &'static str, each: impl FnOnce(&blaze_scope::resolve::Names
 #[test]
 fn entry_key_is_the_roots_main() {
     // The root's own attributes, read from its text: `#![no_core]` starts at `main` directly.
-    let start = RootStart::of_root(blaze_unit_graph::StdIs::Rust, DIRECT, Edition::E2024, &[], Alloc::global());
+    let start = RootStart::of_root(blaze_unit_graph::StdIs::Rust, DIRECT, Edition::E2024, &[], blaze_own::testing::heap().alloc());
     assert_eq!(start, RootStart::Direct, "a `#![no_core]` root starts at its `main`");
     with_names(DIRECT, |names, main| {
         let entry = run_entry(names, start).unwrap_or_else(|e| panic!("{e}"));

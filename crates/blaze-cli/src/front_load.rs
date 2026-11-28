@@ -2355,51 +2355,64 @@ mod tests {
 
         let mut results: Vec<(ContentId, ContentId, usize, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
             Vec::with_capacity_in(THREADS, shared_alloc);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity_in(THREADS, shared_alloc);
-            for _ in 0..THREADS {
-                handles.push(scope.spawn(move || {
-                    arrived_ref.fetch_add(1, Ordering::AcqRel);
-                    bstd::sync::SpinWait::until("singleflight test start gate", || {
-                        arrived_ref.load(Ordering::Acquire) == THREADS
-                    });
-                    let frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
-                    let erased = blaze_own::Erased::new(&frame);
-                    let hit = shared_ref
-                        .get_or_outline_with_hook(
-                            snap_ref,
-                            3,
-                            7,
-                            expected_surface,
-                            ed,
-                            text,
-                            None,
-                            false,
-                            None,
-                            None,
-                            erased.bump(),
-                            &|| {
-                                outline_calls_ref.fetch_add(1, Ordering::SeqCst);
-                                // Give peers time to arrive and contend on `SLOT_IN_FLIGHT`.
-                                let mut spin = bstd::sync::SpinWait::new();
-                                while spin.spin() {}
-                            },
-                        )
-                        .expect("must return Some")
-                        .expect("singleflight outline must succeed");
-                    let bytes = hit
-                        .entry
-                        .and_then(CachedPackFileItems::owned_record)
-                        .and_then(|rec| rec.file_items_bytes())
-                        .expect("owned FileItems bytes must be present");
-                    let copied = Vec::from_slice_in(bytes, shared_alloc);
-                    (hit.current.surface, hit.current.view.file(), hit.current.view.len(), copied)
-                }));
-            }
-            for handle in handles {
-                results.push(handle.join().expect("worker thread must not panic"));
-            }
-        });
+        io.with_test_workers(
+            core::num::NonZeroU32::new(u32::try_from(THREADS + 1).expect("worker count fits u32")).expect("nonzero"),
+            |pool_cx| {
+                let scope = pool_cx.scope();
+                let mut handles = Vec::with_capacity_in(THREADS, shared_alloc);
+                for _ in 0..THREADS {
+                    handles.push(
+                        scope
+                            .must_overlap(
+                                "singleflight test worker",
+                                bstd::mem::TASK_FRAME,
+                                move |_wcx: &bstd::Cx| -> Result<_, core::convert::Infallible> {
+                                    arrived_ref.fetch_add(1, Ordering::AcqRel);
+                                    bstd::sync::SpinWait::until("singleflight test start gate", || {
+                                        arrived_ref.load(Ordering::Acquire) == THREADS
+                                    });
+                                    let frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+                                    let erased = blaze_own::Erased::new(&frame);
+                                    let hit = shared_ref
+                                        .get_or_outline_with_hook(
+                                            snap_ref,
+                                            3,
+                                            7,
+                                            expected_surface,
+                                            ed,
+                                            text,
+                                            None,
+                                            false,
+                                            None,
+                                            None,
+                                            erased.bump(),
+                                            &|| {
+                                                outline_calls_ref.fetch_add(1, Ordering::SeqCst);
+                                                // Give peers time to arrive and contend on `SLOT_IN_FLIGHT`.
+                                                let mut spin = bstd::sync::SpinWait::new();
+                                                while spin.spin() {}
+                                            },
+                                        )
+                                        .expect("must return Some")
+                                        .expect("singleflight outline must succeed");
+                                    let bytes = hit
+                                        .entry
+                                        .and_then(CachedPackFileItems::owned_record)
+                                        .and_then(|rec| rec.file_items_bytes())
+                                        .expect("owned FileItems bytes must be present");
+                                    let copied = Vec::from_slice_in(bytes, shared_alloc);
+                                    Ok((hit.current.surface, hit.current.view.file(), hit.current.view.len(), copied))
+                                },
+                            )
+                            .expect("8 workers must overlap in test pool"),
+                    );
+                }
+                for handle in handles {
+                    results.push(handle.join(pool_cx).expect("worker task must not panic"));
+                }
+                scope.join(pool_cx).expect("singleflight test scope must join");
+            },
+        );
 
         assert_eq!(
             outline_calls.load(Ordering::SeqCst),

@@ -1329,7 +1329,7 @@ impl<'n> Consts<'n> {
     /// constant body `item`, when known.
     pub fn body_prim_ty(&self, item: ItemKey) -> Option<tc::PNode> {
         let body = self.bodies.iter().find(|b| b.key == item)?;
-        let root = body.root.unwrap_or(body.typeck.root);
+        let root = body.typeck.root;
         let ty = *body.checked.expr_ty.get(usize::try_from(root.0).ok()?)?;
         let node = *body.checked.types.view().get(ty)?;
         matches!(node, tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(_) | tc::PNode::Uint(_)).then_some(node)

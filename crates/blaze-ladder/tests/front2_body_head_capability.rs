@@ -1,3 +1,5 @@
+#![no_std]
+
 use blaze_ladder::front2::source::NamesSource;
 use blaze_ladder::front2::tables::view::{BodyHeadFacts, Tables};
 

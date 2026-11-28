@@ -1,9 +1,7 @@
 //! The lowering's tests: each form's dump, the desugarings against rustc's expansions, the
 //! scopes, the record-equality property, the depth bound and the planted bug's control.
 
-use std::string::String;
-use std::vec::Vec as StdVec;
-use std::{format, vec};
+use std::{format, string::String, thread, vec, vec::Vec as StdVec};
 
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
@@ -28,14 +26,14 @@ impl Cfg for Unix {
 }
 
 fn body(text: &str) -> Lowered<'static, '_> {
-    match lower_body(text, Edition::E2024, &mut Unix, &mut crate::NoModule, Alloc::global()) {
+    match lower_body(text, Edition::E2024, &mut Unix, &mut crate::NoModule, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     }
 }
 
 fn signature(text: &str) -> Lowered<'static, '_> {
-    match lower_signature(text, Edition::E2024, &mut Unix, Alloc::global()) {
+    match lower_signature(text, Edition::E2024, &mut Unix, blaze_own::testing::heap().alloc()) {
         Ok(l) => l,
         Err(need) => panic!("{text}: needs {:?}", need.atoms),
     }
@@ -192,25 +190,28 @@ fn every_signature_form_dumps() {
 /// with every `cfg` true keeps all six.
 #[test]
 fn a_block_item_whose_cfg_is_false_is_no_row() {
-    let items = |text: &str| -> StdVec<String> {
+    let with_items = |text: &str, f: &dyn Fn(&[&str])| {
+        let alloc = blaze_own::testing::heap().alloc();
         let l = body(text);
         let v = l.view();
-        let mut out = StdVec::new();
+        let mut out = blaze_own::Vec::new_in(alloc);
         for s in 0..v.scopes.len() {
             let scope = v.scope(ScopeId(s as u32)).expect("a scope the lowering wrote");
             for i in scope.items.start..scope.items.start + scope.items.len {
                 let row = v.row(RowIdx(i)).expect("a local item's row");
                 let item = v.local_item(row).expect("a local item");
-                out.push(String::from(v.text_at(item.range).expect("its text")));
+                out.push(v.text_at(item.range).expect("its text"));
             }
         }
-        out
+        f(out.as_slice());
     };
     let text = "fn f() -> u32 {\n    #[cfg(windows)]\n    use libc::open64 as open;\n    #[cfg(unix)]\n    use libc::open;\n    #[allow(dead_code)] #[cfg(windows)] fn g() -> u32 { 9 }\n    #[cfg_attr(unix, cfg(windows))] struct S;\n    /// A doc comment.\n    #[cfg(windows)] const C: u32 = 1;\n    #[inline] fn g() -> u32 { 3 }\n    g()\n}";
-    let got = items(text);
-    assert_eq!(got, vec![String::from("#[cfg(unix)]\n    use libc::open;"), String::from("#[inline] fn g() -> u32 { 3 }")], "the kept items of {text}");
-    let all = items(&text.replace("windows", "unix"));
-    assert_eq!(all.len(), 6, "every item with a true cfg is a row: {all:?}");
+    with_items(text, &|got| {
+        assert_eq!(got, &["#[cfg(unix)]\n    use libc::open;", "#[inline] fn g() -> u32 { 3 }"], "the kept items of {text}");
+    });
+    with_items(&text.replace("windows", "unix"), &|all| {
+        assert_eq!(all.len(), 6, "every item with a true cfg is a row: {all:?}");
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -698,16 +699,16 @@ fn steps_of(text: &str) -> StdVec<parser::OutlineStep<'static>> {
 /// Lowers and dumps `text` on a thread of 256 KiB of stack, from steps parsed on a thread of
 /// enough (the parser recurses on nesting; the lowering and the dump do not).
 fn deep(text: &str) -> usize {
-    let steps = std::thread::scope(|s| {
-        std::thread::Builder::new()
+    let steps = thread::scope(|s| {
+        thread::Builder::new()
             .stack_size(1 << 30)
             .spawn_scoped(s, || steps_of(text))
             .expect("a thread for the parse")
             .join()
             .expect("the parse")
     });
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
+    thread::scope(|s| {
+        thread::Builder::new()
             .stack_size(256 << 10)
             .spawn_scoped(s, move || {
                 let pe = crate::parser_edition(Edition::E2024);

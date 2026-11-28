@@ -191,8 +191,6 @@ pub fn exec_lir_u64_1(view: View<'_>, arg0: u64) -> Result<DirectExecResult, Dir
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use super::*;
     use blaze_lir::{
         Flags, IntCond, Op, Ty,
@@ -206,7 +204,8 @@ mod tests {
         // Pure comptime kernel: sum(i * 8 + (n * 3)) for i in 0..n
         // Exercises SROA + Aegraph strength reduction (`* 8 -> shl 3`) + LICM (`n * 3` hoisted!)
         // + frameless AArch64 execution through `blaze_inproc::exec::Executable` (zero Wasm, zero libc!).
-        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
