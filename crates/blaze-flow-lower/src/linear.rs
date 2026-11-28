@@ -175,13 +175,25 @@ pub enum LinearOutcome<A: Allocator> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotChecked {
     Lowering(Refusal),
-    /// An ADT's summary was not read.
-    Fact(ItemKey),
+    /// ADT `adt`'s summary was not read where the check met it (`at`): the facts hold no
+    /// answer for it (front2 borrow_linear.rs gathers every ADT the body's types and the
+    /// gathered ADTs' fields reach in owned positions, so an ADT asked past those is a bug of
+    /// the asking or the gathering, named by both).
+    Fact { adt: ItemKey, at: MetAt },
     /// A table or a pass bound was reached (rule 18): which, and its limit.
     Bound { what: &'static str, limit: u64 },
     /// A place row the lowering made without naming its type (none should exist: every row
     /// comes from `set_local` or `project_mark`); refused, never taken as holding nothing.
     Untyped(Place),
+}
+
+/// Where the check met an ADT it asked about ([`NotChecked::Fact`], rule 19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetAt {
+    /// At an expression, a pattern or a statement: its item-relative range.
+    Range { lo: u32, hi: u32 },
+    /// Laying out the place rows of local `local` (before any statement is walked).
+    Row { local: u32 },
 }
 
 /// A place row's type as the lowering named it.
@@ -253,15 +265,29 @@ struct Types<'t, 'l, A: Allocator + Copy> {
     tys: PTys<'t>,
     lin: &'l dyn LinearFacts,
     memo: Vec<(PTy, u8), A>,
-    unread: Option<ItemKey>,
+    /// The first ADT asked and not answered, and where.
+    unread: Option<(ItemKey, MetAt)>,
+    /// Where the check is now (what an unread ADT is met at).
+    here: MetAt,
     bound: bool,
 }
 
 impl<A: Allocator + Copy> Types<'_, '_, A> {
+    fn note_unread(&mut self, k: ItemKey) {
+        if self.unread.is_none() {
+            self.unread = Some((k, self.here));
+        }
+    }
+
+    /// The refusal for the first unread ADT, if any.
+    fn unread_refusal(&self) -> Option<NotChecked> {
+        self.unread.map(|(adt, at)| NotChecked::Fact { adt, at })
+    }
+
     fn adt(&mut self, k: ItemKey) -> Option<LinearAdt> {
         let a = self.lin.adt(k);
-        if a.is_none() && self.unread.is_none() {
-            self.unread = Some(k);
+        if a.is_none() {
+            self.note_unread(k);
         }
         a
     }
@@ -335,9 +361,7 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
         match self.lin.field_count(k, v) {
             Some(n) => n,
             None => {
-                if self.unread.is_none() {
-                    self.unread = Some(k);
-                }
+                self.note_unread(k);
                 0
             }
         }
@@ -347,9 +371,7 @@ impl<A: Allocator + Copy> Types<'_, '_, A> {
         match self.lin.field(k, v, f) {
             Some(h) => self.apply(h, args, 0),
             None => {
-                if self.unread.is_none() {
-                    self.unread = Some(k);
-                }
+                self.note_unread(k);
                 0
             }
         }
@@ -366,7 +388,7 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
     alloc: A,
 ) -> Result<LinearOutcome<A>, NotChecked> {
     // The checked types' table, as the lowering reads it (`Lower::new`).
-    let mut types = Types { tys: ck.types.view(), lin, memo: Vec::new_in(alloc), unread: None, bound: false };
+    let mut types = Types { tys: ck.types.view(), lin, memo: Vec::new_in(alloc), unread: None, here: MetAt::Range { lo: 0, hi: 0 }, bound: false };
     // The gate, and the kinds the flow does not follow.
     let mut out: Vec<LinearFinding, A> = Vec::new_in(alloc);
     let mut any = false;
@@ -384,6 +406,9 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
         }
     }
     for (i, &t) in ck.expr_ty.iter().enumerate() {
+        if let Some(r) = body.expr_ranges.get(i) {
+            types.here = MetAt::Range { lo: r.start, hi: r.end };
+        }
         let bits = types.holds(t);
         if bits == 0 {
             continue;
@@ -404,11 +429,14 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
             out.push(at(LinearKind::FromConst));
         }
     }
-    for &t in ck.pat_ty.iter() {
+    for (i, &t) in ck.pat_ty.iter().enumerate() {
+        if let Some(r) = body.pat_ranges.get(i) {
+            types.here = MetAt::Range { lo: r.start, hi: r.end };
+        }
         any |= types.holds(t) != 0;
     }
-    if let Some(k) = types.unread {
-        return Err(NotChecked::Fact(k));
+    if let Some(why) = types.unread_refusal() {
+        return Err(why);
     }
     if types.bound {
         return Err(TY_BOUND);
@@ -438,8 +466,8 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
         let mut pass = Pass::new(&flow, &hooks, &*l, &mut types, alloc)?;
         pass.run(&mut out)?;
     }
-    if let Some(k) = types.unread {
-        return Err(NotChecked::Fact(k));
+    if let Some(why) = types.unread_refusal() {
+        return Err(why);
     }
     if types.bound {
         return Err(TY_BOUND);
@@ -530,6 +558,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         // Rows are made parent first, so a parent's mask is known before its children's.
         for q in 0..m {
             let row = flow.places[q];
+            p.types.here = MetAt::Row { local: row.local.index() as u32 };
             let mask = match row.parent {
                 None => u8::MAX,
                 Some(up) => {
@@ -541,18 +570,22 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             p.mmask.push(mask);
         }
         for q in 0..m {
+            p.types.here = MetAt::Row { local: flow.places[q].local.index() as u32 };
             let (o, r) = p.row_bits(Place(q as u32));
             let mask = p.mmask[q];
             p.own.push(o & mask);
             p.rest.push(r & (mask >> REST_SHIFT));
         }
         for &(s, e, fmt) in hooks.aggs.iter() {
+            p.at_stmt(s);
             p.agg_row(s, e, fmt);
         }
         for &(s, e) in hooks.arms.iter() {
+            p.at_stmt(s);
             p.arm_facts(s, e);
         }
         for &(s, pat) in hooks.lets.iter() {
+            p.at_stmt(s);
             if let Some(on) = p.switch_on(s) {
                 p.edges.push((s, 0, EdgeFact::Is { at: on, pat, unguarded: true }));
                 let mut nots: Vec<EdgeFact, A> = Vec::new_in(alloc);
@@ -587,9 +620,23 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         Ok(p)
     }
 
+    /// The check is at statement `s`: an ADT asked about now is met at its range ([`MetAt`]).
+    fn at_stmt(&mut self, s: Stmt) {
+        let span = self.flow.stmt(s).span;
+        self.types.here = MetAt::Range { lo: span.lo, hi: span.hi };
+    }
+
     /// Row `p`'s type is a struct (not an enum, not `Box`): what a move into its field puts there
-    /// is no must-handle value of it.
+    /// is no must-handle value of it. A row behind a reference (`*self`, `*key` of `key.0`) is
+    /// none: it and every row under it hold nothing the check follows ([`Pass::row_bits`],
+    /// [`Pass::untracked`]), so its mask is never read, and its ADT, reached only through a
+    /// reference, is not one the facts gather (owned positions only): asking it was the
+    /// `NotChecked::Fact` of every body naming a marked type that read a field through a
+    /// reference.
     fn is_struct(&mut self, p: Place) -> bool {
+        if self.deref[p.index()] {
+            return false;
+        }
         let Some(t) = self.ty.get(p.index()).copied().flatten() else { return false };
         match self.types.tys.node(t) {
             Ok(PNode::Adt(k, _)) => self.types.adt(k).is_some_and(|a| !a.is_enum && !a.boxed && !a.holder),
@@ -1063,6 +1110,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
 
     /// One statement on `st`; findings go to `out` when it is given (the last pass).
     fn step(&mut self, s: Stmt, st: &mut [u8], mut out: Option<&mut Vec<LinearFinding, A>>) {
+        self.at_stmt(s);
         let row = self.flow.stmt(s);
         match row.kind {
             StmtKind::Assign { dest, value } => {
@@ -1282,6 +1330,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             st.fill(0);
             return;
         }
+        self.at_stmt(s);
         let lo = self.edges.partition_point(|&(x, y, _)| (x, y) < (s, k));
         let hi = self.edges.partition_point(|&(x, y, _)| (x, y) <= (s, k));
         for i in lo..hi {

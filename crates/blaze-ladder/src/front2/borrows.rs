@@ -197,6 +197,13 @@ pub enum BorrowRefused {
     /// such ADT of the body by checker key, why its row was not made, and how many others of
     /// the body were not made either (borrows_unmade.rs).
     AdtNotMade { adt: tc::ItemKey, why: AdtUnmade, others: u32, start: u32, end: u32 },
+    /// The linearity check (blaze-flow-lower linear.rs) asked about ADT `adt` where it met it
+    /// (`at`: an expression's, pattern's or statement's range, or a local's place rows), and
+    /// the summaries borrow_linear.rs gathered for the body hold no answer for it: a bug of
+    /// the asking or the gathering (each gathered ADT is made or the body is refused before
+    /// the check runs), named by the ADT's path (`path`, rule 19: the key alone names nothing
+    /// to a reader and is elided from notes) and where. Never taken as unmarked.
+    LinearUngathered { adt: tc::ItemKey, path: Words, at: blaze_flow_lower::linear::MetAt },
     /// The lowering refused a call of `callee` (or the body of `callee` itself), with an
     /// argument or the result carrying a lifetime, at the item-relative `start..end`, because
     /// its head regions were not read from its head record (`Form::RegionsUnread`, D148): the
@@ -255,6 +262,7 @@ impl BorrowRefused {
                 "a closure or async block needs a lifetime relation its owner must prove that is no requirement on the closure value's regions"
             }
             BorrowRefused::AdtNotMade { .. } => "an ADT the body moves or drops could not be made from the records",
+            BorrowRefused::LinearUngathered { .. } => "the linearity check asked about an ADT its gathered summaries hold no answer for",
             BorrowRefused::RegionsUnread { .. } => "a callee's head regions were not read",
             BorrowRefused::CallUnrelated { .. } => "the call could not be related through the callee's signature",
         }
@@ -266,6 +274,7 @@ impl BorrowRefused {
             BorrowRefused::Lower(r) | BorrowRefused::Stricter(r) => Some((r.range.start, r.range.end)),
             BorrowRefused::NestedOutlives { start, end, .. } => Some((*start, *end)),
             BorrowRefused::AdtNotMade { start, end, .. } => Some((*start, *end)),
+            BorrowRefused::LinearUngathered { at: blaze_flow_lower::linear::MetAt::Range { lo, hi }, .. } => Some((*lo, *hi)),
             BorrowRefused::RegionsUnread { start, end, .. } => Some((*start, *end)),
             BorrowRefused::CallUnrelated { start, end, .. } => Some((*start, *end)),
             _ => None,
@@ -302,6 +311,15 @@ impl core::fmt::Display for BorrowRefused {
             Self::CallUnrelated { lacks, shape_why, .. } => write!(f, "[{}] ", call_relation_reason(*lacks, *shape_why))?,
             // The unread fact's class first: what the "refused by cause" line counts by.
             Self::FactUnread(u) => write!(f, "[{}] ", u.class())?,
+            // The class first, then the ADT by path and where it was met (rule 19).
+            Self::LinearUngathered { path, at, .. } => {
+                use blaze_flow_lower::linear::MetAt;
+                write!(f, "[LinearUngathered] `{}` ", path.as_str())?;
+                match at {
+                    MetAt::Range { lo, hi } => write!(f, "met at {lo}..{hi}; ")?,
+                    MetAt::Row { local } => write!(f, "met laying out the rows of local {local}; ")?,
+                }
+            }
             // The stricter step by form and reason, first: the class the refusals are counted by.
             Self::Stricter(r) => {
                 if let Some((form, why)) = stricter_reason(r.form) {

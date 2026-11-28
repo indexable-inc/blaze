@@ -33,7 +33,12 @@
 //!   `marked_generic` (accepted): their own test, red until blaze-lower keeps a generic
 //!   parameter's attributes (`#[blaze::linear] T`); today a marked value moved into any call is
 //!   taken as consumed.
-//! NOT YET RUN (written 2026-11-27 by a write-only lane).
+//! - ADTs behind references (not gathered, so not asked): `field_behind_ref`,
+//!   `tuple_field_behind_ref`, `field_behind_two_refs`, `library_adt_behind_ref`,
+//!   `write_behind_ref` (accepted) / `field_owned` (control, owned) /
+//!   `field_behind_ref_dropped`, `error_written_behind_ref` (findings, checked to the end);
+//!   and the refusal for one asked past the gathering, named by path (`LinearUngathered`).
+//! NOT YET RUN (written 2026-11-27 and 2026-11-28 by write-only lanes).
 
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::borrows::BorrowRefused;
@@ -352,6 +357,60 @@ fn marked_generic() {
     t.commit();
 }
 
+pub struct Store {
+    pub n: u32,
+}
+
+pub struct Id(pub u64);
+
+pub struct Holder<'a> {
+    pub store: &'a Store,
+}
+
+fn field_behind_ref(s: &Store) -> Result<u32, E> {
+    let v = f()?;
+    Ok(s.n + v as u32)
+}
+
+fn field_owned(s: Store) -> Result<u32, E> {
+    let v = f()?;
+    Ok(s.n + v as u32)
+}
+
+fn field_behind_ref_dropped(s: &Store) -> u32 {
+    let _ = f();
+    s.n
+}
+
+fn tuple_field_behind_ref(k: &Id) -> Result<u64, E> {
+    let v = f()?;
+    Ok(k.0 + v as u64)
+}
+
+fn field_behind_two_refs(h: &Holder<'_>) -> Result<u32, E> {
+    let v = f()?;
+    Ok(h.store.n + v as u32)
+}
+
+fn library_adt_behind_ref(o: &Option<u32>) -> Result<u32, E> {
+    let v = f()?;
+    let w = match o {
+        Some(x) => *x,
+        None => 0,
+    };
+    Ok(w + v as u32)
+}
+
+fn write_behind_ref(s: &mut Store) -> Result<(), E> {
+    let v = f()?;
+    s.n = v as u32;
+    Ok(())
+}
+
+fn error_written_behind_ref(slot: &mut Option<E>) {
+    *slot = Some(E::NotFound);
+}
+
 fn main() {}
 "#;
 
@@ -503,6 +562,58 @@ fn a_program_with_no_mark_is_unchanged() {
     let rows = verdicts(&["plain"]);
     let (codes, refused) = of(&rows, "plain");
     assert!(codes.is_empty() && refused.is_none(), "`plain`: no finding, not refused: {codes:?} {refused:?}");
+}
+
+/// An ADT reached only behind a reference (`*s` of `s.n` with `s: &Store`, `*k` of `k.0`, two
+/// derefs `h.store.n`, core's `Option` behind `&Option<u32>`) is not gathered by the summaries
+/// (owned positions only) and must not be asked: before linear.rs `Pass::is_struct` returned
+/// `false` for a row behind a reference, laying out the masks of `*s`'s field rows asked
+/// `Store`, and every such body naming a marked type was "borrows not checked:
+/// [Unmade/NoRow] .. an ADT the linearity check reads" (250 bodies of blaze's own tree,
+/// check-13). Removing the `if self.deref[p.index()]` guard turns the accepted ones into
+/// `LinearUngathered` refusals naming `linear::Store` / `linear::Id`. Controls:
+/// `field_owned` (the same body with `Store` owned: gathered, accepted before and after);
+/// `field_behind_ref_dropped` (the shape still checked to its end: its dropped error is a
+/// finding); `error_written_behind_ref` (a write behind a reference still asks its pointee,
+/// gathered from the written value's type: a `must_handle` finding, not a refusal).
+#[test]
+fn adts_behind_references_are_not_asked() {
+    let rows = verdicts(&[
+        "field_behind_ref",
+        "field_owned",
+        "field_behind_ref_dropped",
+        "tuple_field_behind_ref",
+        "field_behind_two_refs",
+        "library_adt_behind_ref",
+        "write_behind_ref",
+        "error_written_behind_ref",
+    ]);
+    for n in ["field_behind_ref", "field_owned", "tuple_field_behind_ref", "field_behind_two_refs", "library_adt_behind_ref", "write_behind_ref"] {
+        accepted(&rows, n);
+    }
+    for n in ["field_behind_ref_dropped", "error_written_behind_ref"] {
+        refused_by(&rows, n, "must_handle");
+        let (_, refused) = of(&rows, n);
+        assert!(refused.is_none(), "`{n}`: checked to its end, not refused: {refused:?}");
+    }
+}
+
+/// An ADT asked past the gathering is refused by its path and where it was met (rule 19; the
+/// notes elide `ItemKey(..)`, so the key alone named nothing).
+#[test]
+fn an_ungathered_adt_is_named_by_path() {
+    use core::fmt::Write;
+    use blaze_flow_lower::linear::MetAt;
+    use blaze_ladder::front2::borrows::Words;
+    let mut path = Words::EMPTY;
+    write!(path, "linear::Store (key 0102030405)").expect("fits");
+    let r = BorrowRefused::LinearUngathered { adt: blaze_typeck::ItemKey(7), path, at: MetAt::Range { lo: 3, hi: 9 } };
+    let said = format!("{r}");
+    assert!(said.starts_with("[LinearUngathered] `linear::Store (key 0102030405)` met at 3..9; "), "{said}");
+    assert_eq!(r.range(), Some((3, 9)));
+    let row = BorrowRefused::LinearUngathered { adt: blaze_typeck::ItemKey(7), path, at: MetAt::Row { local: 4 } };
+    assert!(format!("{row}").contains("met laying out the rows of local 4"), "{row}");
+    assert_eq!(row.range(), None);
 }
 
 #[test]

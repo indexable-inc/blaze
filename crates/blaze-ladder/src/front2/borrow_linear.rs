@@ -22,6 +22,11 @@
 //! (`FactUnread`), except in a body none of whose made ADTs carries a mark, where it is taken as
 //! unmarked (rule 4: a program with no mark builds as before; the hole is a mark hidden behind
 //! an ADT the store cannot make).
+//!
+//! **Asked past the gathering.** The check asks only about ADTs in owned positions of the
+//! body's types and of the gathered ADTs' fields (a row behind a reference, `*self` of
+//! `self.field`, is not asked: linear.rs `Pass::is_struct`). One it asks about that was not
+//! gathered is [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
 use blaze_flow_lower::linear::{Callee, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts, LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, check_linear};
 use blaze_own::{AVec, Alloc};
@@ -30,7 +35,7 @@ use blaze_typeck::StableHasher;
 
 use super::super::item_shown::ItemShown;
 use super::super::reads::{Fact, FactKind};
-use super::{AdtUnmade, Body, BorrowDiagnostic, BorrowFacts, BorrowLangs, BorrowRefused, BorrowVerdict, FactUnread, NamesSource, Origin, Read, Records, Want, checker_of};
+use super::{AdtUnmade, Body, BorrowDiagnostic, BorrowFacts, BorrowLangs, BorrowRefused, BorrowVerdict, FactUnread, NamesSource, Origin, Read, Records, Want, Words, checker_of};
 
 /// The `detail` of an ADT's linearity summary read.
 pub const LINEAR_DETAIL: u64 = 18;
@@ -524,7 +529,14 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
             None
         }
         Err(NotChecked::Lowering(refusal)) => Some(BorrowRefused::Lower(refusal)),
-        Err(NotChecked::Fact(k)) => Some(BorrowRefused::FactUnread(FactUnread::Unmade { item: k, why: AdtUnmade::NoRow, what: "an ADT the linearity check reads" })),
+        // Not a head the store failed to make (`summaries` refuses those before the check):
+        // an ADT asked past what was gathered, named by its path and where it was met.
+        Err(NotChecked::Fact { adt, at }) => {
+            use core::fmt::Write;
+            let mut path = Words::EMPTY;
+            let _ = write!(path, "{}", ItemShown::of_in(r.names, &*r.keys, &*r.store, adt));
+            Some(BorrowRefused::LinearUngathered { adt, path, at })
+        }
         Err(NotChecked::Bound { what, limit }) => Some(BorrowRefused::Bound(blaze_flow::Bound::Passes { what, limit })),
         Err(NotChecked::Untyped(_)) => Some(BorrowRefused::FactUnread(FactUnread::Malformed { item: body.owner, what: "a place row the linearity check reads, with no type" })),
     };
