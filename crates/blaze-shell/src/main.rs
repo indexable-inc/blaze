@@ -24,14 +24,14 @@ fn main() {
 fn headless_repl() {
     use std::io::{self, BufRead, Write};
 
-    use blaze_own::Alloc;
+    use blaze_own::Heap;
     use blaze_sh::{
         Bytes, ColDisplay, DateTime, EngineState, ErrorKind, Nanos, PathKind, Record, ShellError,
         Span, Table, Value,
     };
     use blaze_shell::host::{RunOpts, run_command_line};
 
-    let alloc = Alloc::global();
+    let alloc = Heap::process().alloc();
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "/".to_owned());
@@ -3133,8 +3133,9 @@ mod macos_app {
         startup.mark("show window");
         let mut scale = window.backingScaleFactor().max(1.0);
         let mut fonts = FontBook::new(FONT_POINTS, scale);
-        // The heap grant's allocator once `main` takes `heap: Heap` (listed); ambient until then.
-        let mut icon_atlas = IconAtlas::new(scale, Alloc::global());
+        // The process's heap, named once at the program's entry (D102); `main` taking `heap: Heap` is listed.
+        let heap = blaze_own::Heap::process();
+        let mut icon_atlas = IconAtlas::new(scale, heap.alloc());
         let mut image_atlas = ImageAtlas::new(scale);
         startup.mark("fonts and atlases");
         let mut size = view.bounds().size;
@@ -3146,7 +3147,7 @@ mod macos_app {
         let mut last_term_rev = term_server.revision();
         startup.mark("term server");
 
-        let (mut wm, _, first_pane_id) = TileManager::new(blaze_own::Alloc::global());
+        let (mut wm, _, first_pane_id) = TileManager::new(heap.alloc());
         let mut panes: std::collections::HashMap<PaneId, ShellApp> = std::collections::HashMap::new();
         let mut first_pane = ShellApp::new_in(cli.cwd.as_deref());
         startup.mark("first pane");
@@ -3288,7 +3289,7 @@ mod macos_app {
         let mut was_key_window = window.isKeyWindow();
         let mut pty_sizes_dirty = false;
         let mut composite_scene = Scene::new();
-        let mut tile_layout = TileLayout::empty(blaze_own::Alloc::global());
+        let mut tile_layout = TileLayout::empty(heap.alloc());
         let mut dragging_split: Option<SplitHandle> = None;
         let mut dragging_agent_sidebar = false;
         let mut dragging_table_col: Option<(BlockId, usize, f32)> = None;
@@ -5825,7 +5826,7 @@ mod macos_app {
                                         HitAction::InspectProcessPid(target_pid) => {
                                             active_popover = None;
                                             let mut sm = blaze_shell::sysmon_view::SysMonState::new();
-                                            let snap = blaze_shell::sysmon_driver::sample_snapshot(Alloc::global());
+                                            let snap = blaze_shell::sysmon_driver::sample_snapshot(heap.alloc());
                                             sm.engine.ingest(snap);
                                             sm.set_filter(target_pid.to_string());
                                             if let Some(prev_id) = shell.active_sysmon.take()
@@ -6820,7 +6821,7 @@ mod macos_app {
                         && sm.running
                     {
                         if !sm.engine.paused() {
-                            let snap = blaze_shell::sysmon_driver::sample_snapshot(Alloc::global());
+                            let snap = blaze_shell::sysmon_driver::sample_snapshot(heap.alloc());
                             sm.engine.ingest(snap);
                             let vis = if pane.sysmon_fullscreen {
                                 blaze_shell::sysmon_view::visible_rows_for_height(
