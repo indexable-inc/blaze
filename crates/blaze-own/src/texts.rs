@@ -155,7 +155,7 @@ pub struct Iter<'a> {
 }
 
 impl<'a> Iter<'a> {
-    fn new(bytes: &'a [u8], ends: &'a [u32]) -> Iter<'a> {
+    pub(crate) fn new(bytes: &'a [u8], ends: &'a [u32]) -> Iter<'a> {
         Iter { base: bytes.as_ptr(), ends: ends.iter(), start: 0, bytes: core::marker::PhantomData }
     }
 }

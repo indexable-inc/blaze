@@ -13,6 +13,7 @@
 //! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant, and `grow_in_place`'s early return |
 //! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
 //! | `FrameSortedMap` | `Plant::FrameSortedInsertAppends` | frame_sorted.rs, `FrameSortedMap::put`: the `at` the search gave (the plant puts a new key at the end) |
+//! | `FrameLists` | `Plant::FrameListsPopKeepsItems` | frame_flat.rs, `FrameLists::pop_row`: `self.items.truncate(start)` |
 //!
 //! Growth asks the arena first to grow the block where it lies ([`crate::ExtendTop`]), which
 //! only its newest block may: `two_arenas_case` holds that over two vectors and two arenas of
@@ -36,7 +37,8 @@ use blaze_sim::{Broke, Tape};
 
 use super::{Counting, Token, bounds, cases, panics, same, tokens};
 use crate::{
-    Alloc, AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameSortedMap, FrameSortedSet, FrameString, FrameVec, Inline,
+    Alloc, AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameLists, FrameSortedMap, FrameSortedSet, FrameString, FrameTexts,
+    FrameVec, Inline,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
 };
@@ -1026,6 +1028,82 @@ fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
         drop(ours);
         tokens::check(0)
     })
+}
+
+/// `FrameTexts` against a `Vec<String>` and `FrameLists` of `Token`s against a `Vec<Vec<u64>>`:
+/// push, pop, clear, every row and string read back and the walks compared after every step,
+/// the tokens counted; no arena call-back.
+fn frame_flat_case(tape: &Tape) -> Result<(), Broke> {
+    tokens::fresh();
+    in_arena(|arena| {
+        let mut texts = FrameTexts::new();
+        let mut lists: FrameLists<'_, Token> = FrameLists::new();
+        let mut model_texts: StdVec<StdString> = StdVec::new();
+        let mut model_lists: StdVec<StdVec<u64>> = StdVec::new();
+        for _ in 0..tape.index(60, "steps") {
+            match tape.below(6, "op") {
+                0 | 1 => {
+                    let text = *tape.one_of(&["", "a", "naïve", "a longer line of text"], "text");
+                    if texts.push(&arena, text) != model_texts.len() {
+                        return Err(Broke::Oracle(format!("push {text:?}: the index differs from the model")));
+                    }
+                    model_texts.push(StdString::from(text));
+                    let n = tape.index(6, "row len");
+                    let v = tape.below(1000, "v");
+                    let row: StdVec<u64> = (0..n as u64).map(|i| v + i).collect();
+                    if lists.push_row(&arena, row.iter().map(|&x| Token::new(x))) != model_lists.len() {
+                        return Err(Broke::Oracle(String::from("push_row: the index differs from the model")));
+                    }
+                    model_lists.push(row);
+                }
+                2 | 3 => {
+                    if texts.pop() != model_texts.pop().is_some() || lists.pop_row() != model_lists.pop().is_some() {
+                        return Err(Broke::Oracle(String::from("pop: differs from the model")));
+                    }
+                }
+                4 => {
+                    let at = tape.index(8, "row");
+                    match (lists.get_mut(at), model_lists.get_mut(at)) {
+                        (Some(ours), Some(theirs)) => {
+                            ours.iter_mut().for_each(|t| t.value += 1);
+                            theirs.iter_mut().for_each(|x| *x += 1);
+                        }
+                        (None, None) => {}
+                        _ => return Err(Broke::Oracle(format!("get_mut {at}: differs from the model"))),
+                    }
+                }
+                _ => {
+                    texts.clear();
+                    lists.clear();
+                    model_texts.clear();
+                    model_lists.clear();
+                }
+            }
+            if !texts.iter().eq(model_texts.iter().map(StdString::as_str)) || texts.len() != model_texts.len() {
+                return Err(Broke::Oracle(format!("the texts {texts:?} differ from the model's {model_texts:?}")));
+            }
+            let rows: StdVec<StdVec<u64>> = lists.iter().map(|row| row.iter().map(|t| t.value).collect()).collect();
+            if rows != model_lists {
+                return Err(Broke::Oracle(format!("the rows {rows:?} differ from the model's {model_lists:?}")));
+            }
+            tokens::check(model_lists.iter().map(StdVec::len).sum())?;
+        }
+        drop(lists);
+        tokens::check(0)
+    })
+}
+
+#[test]
+fn frame_texts_and_lists_match_std() {
+    blaze_sim::check(cases(300), frame_flat_case);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_texts_and_lists_match_std`")]
+fn the_oracle_catches_a_pop_row_that_keeps_its_items() {
+    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_flat_case(tape));
+    // The kept items are still live when the step's count is taken: the token book sees them.
+    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameListsPopKeepsItems, "never dropped", run);
 }
 
 #[test]

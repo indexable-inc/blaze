@@ -44,6 +44,9 @@ pub(crate) enum Plant {
     /// `FrameSortedMap`'s insert of a new key puts it at the end, not where the search left
     /// off, so the keys stop being sorted.
     FrameSortedInsertAppends,
+    /// `FrameLists::pop_row` takes the row's end off but leaves its items, so the next row
+    /// starts with them.
+    FrameListsPopKeepsItems,
 }
 
 std::thread_local! {

@@ -637,11 +637,12 @@ pub mod set {
 /// | [`arena::FrameBox`] | `Box<T>`, `Box<[T]>`, `Box<dyn Trait>` of a `T` that needs drop (`Arena::put` for one that does not) | 8 B, 16 B |
 /// | [`arena::FrameMap`], [`arena::FrameSet`] | `HashMap`, `HashSet` | 24 B |
 /// | [`arena::FrameSortedMap`], [`arena::FrameSortedSet`] | a small or read-mostly `BTreeMap`, `BTreeSet`, `SortedMap` | 16 B |
+/// | [`arena::FrameTexts`], [`arena::FrameLists`] | `Vec<String>`, `Vec<Vec<T>>`, `Texts`, `Lists` | 32 B |
 pub mod arena {
     pub use blaze_hash::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};
     pub use blaze_own::{
-        Arena, FrameBox, FrameDeque, FrameDrain, FrameIntoIter, FrameSink, FrameSortedEntry, FrameSortedMap, FrameSortedSet,
-        FrameString, FrameVec, OccupiedFrameSortedEntry, VacantFrameSortedEntry,
+        Arena, FrameBox, FrameDeque, FrameDrain, FrameIntoIter, FrameLists, FrameSink, FrameSortedEntry, FrameSortedMap,
+        FrameSortedSet, FrameString, FrameTexts, FrameVec, OccupiedFrameSortedEntry, VacantFrameSortedEntry,
     };
     /// One chain of writers to arena text (blaze-text put.rs).
     pub use blaze_text::{frame_text_in, text_exact_in_arena, text_in_arena};
