@@ -780,10 +780,12 @@ fn edge_at<'l, R>(
         (None, Some(home)) => Some(bstd::mem::format_in!(frame, "{}/.cargo", home.trim_end_matches('/'))),
         (None, None) => None,
     };
-    let exe_dir = match std::env::current_exe() {
-        Err(error) => Err(crate::fetch::ExeDirWhy::Unknown { kind: error.kind() }),
-        Ok(exe) => match exe.parent().and_then(|dir| dir.to_str()) {
-            Some(dir) => Ok(bstd::mem::format_in!(frame, "{dir}")),
+    // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
+    let exe_dir = match host.exe() {
+        Err(missing) => Err(crate::fetch::ExeDirWhy::Unknown(missing)),
+        Ok(exe) => match exe.rsplit_once('/') {
+            Some(("", _)) => Ok(bstd::mem::format_in!(frame, "/")),
+            Some((dir, _)) => Ok(bstd::mem::format_in!(frame, "{dir}")),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },
     };
@@ -2255,10 +2257,12 @@ pub(crate) fn open_pinned_standing<R>(
         (None, Some(c)) => Some(bstd::mem::format_in!(frame, "{c}")),
         (None, None) => Some(bstd::mem::format_in!(frame, "{}/.cargo", store_home.trim_end_matches('/'))),
     };
-    let exe_dir = match std::env::current_exe() {
-        Err(error) => Err(crate::fetch::ExeDirWhy::Unknown { kind: error.kind() }),
-        Ok(exe) => match exe.parent().and_then(|dir| dir.to_str()) {
-            Some(dir) => Ok(bstd::mem::format_in!(frame, "{dir}")),
+    // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
+    let exe_dir = match host.exe() {
+        Err(missing) => Err(crate::fetch::ExeDirWhy::Unknown(missing)),
+        Ok(exe) => match exe.rsplit_once('/') {
+            Some(("", _)) => Ok(bstd::mem::format_in!(frame, "/")),
+            Some((dir, _)) => Ok(bstd::mem::format_in!(frame, "{dir}")),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },
     };
@@ -4821,7 +4825,7 @@ fn checking<'f, 's: 'f>(
             owed.extend(entering_tasks.iter().map(|task| task.planned.file).filter(|file| file.kind == Kind::FileItems));
             owed.sort_unstable();
             owed.dedup();
-            let names_missing: std::sync::OnceLock<Name> = std::sync::OnceLock::new();
+            let names_missing: bstd::sync::PublishOnce<Name> = bstd::sync::PublishOnce::new();
             let inputs = crate::engine_names::NamesInputs::stood(stage, crate::engine_names::Stood { pages: last, missing: &names_missing });
             let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
             let closed = bodies.ready_reads(cx, &mut store, graph, inputs, scoped, body_tool, &moved, outlined, ready_plant, frame, g)?;
@@ -8157,7 +8161,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // need (engine_names.rs `NamesInputs::stood`), never taken as missing: a crate with no names
     // row at all is still refused by name, and a standing row naming no record is this
     // request's error below.
-    let names_missing: std::sync::OnceLock<Name> = std::sync::OnceLock::new();
+    let names_missing: bstd::sync::PublishOnce<Name> = bstd::sync::PublishOnce::new();
     let names_stood = crate::engine_names::Stood { pages: stored, missing: &names_missing };
     share_names_trees(rq);
     let names_inputs = rq.names.as_ref().map(|stage| crate::engine_names::NamesInputs::stood(stage, names_stood));

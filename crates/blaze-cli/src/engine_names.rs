@@ -1025,7 +1025,7 @@ pub(crate) enum NamesFrom<'h> {
 #[derive(Clone, Copy)]
 pub(crate) struct Stood<'h> {
     pub(crate) pages: &'h dyn blaze_engine::StoredPages,
-    pub(crate) missing: &'h OnceLock<Name>,
+    pub(crate) missing: &'h bstd::sync::PublishOnce<Name>,
 }
 
 impl Stood<'_> {

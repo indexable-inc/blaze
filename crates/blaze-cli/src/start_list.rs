@@ -75,7 +75,7 @@
 //! at its first call like any row ([`Held::Other`]).
 
 use core::fmt;
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};

@@ -45,7 +45,7 @@ pub(crate) struct StoredShelf<'p, 'a> {
     found: blaze_core::SharedMap<CrateItemKey, Found, SharedAlloc<'static>>,
     /// The crates whose tables were read (the profile's count beside `complete`'s).
     read: AtomicU32,
-    fault: std::sync::OnceLock<&'static str>,
+    fault: bstd::sync::PublishOnce<&'static str>,
 }
 
 impl<'p, 'a: 'p> StoredShelf<'p, 'a> {
@@ -54,7 +54,7 @@ impl<'p, 'a: 'p> StoredShelf<'p, 'a> {
             stored,
             found: blaze_core::SharedMap::new_in("engine.impl tables found on the stored answer's pages", heap.shared()),
             read: AtomicU32::new(0),
-            fault: std::sync::OnceLock::new(),
+            fault: bstd::sync::PublishOnce::new(),
         }
     }
 

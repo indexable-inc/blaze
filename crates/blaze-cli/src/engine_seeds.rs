@@ -601,7 +601,7 @@ pub(crate) struct PagedHeads<'p> {
     overlay: blaze_own::Vec<(Name, HeadEntry), SharedAlloc<'static>>,
     found: blaze_core::SharedMap<Name, HeadEntry, SharedAlloc<'static>>,
     records: AtomicU32,
-    fault: std::sync::OnceLock<&'static str>,
+    fault: bstd::sync::PublishOnce<&'static str>,
     plant: PagedPlant,
 }
 
@@ -625,7 +625,7 @@ impl<'p> PagedHeads<'p> {
             overlay,
             found: blaze_core::SharedMap::new_in("engine.head task rows found on the stored answer's pages", heap.shared()),
             records: AtomicU32::new(0),
-            fault: std::sync::OnceLock::new(),
+            fault: bstd::sync::PublishOnce::new(),
             plant,
         }
     }
