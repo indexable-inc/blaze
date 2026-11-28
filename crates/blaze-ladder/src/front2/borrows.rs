@@ -342,6 +342,13 @@ impl core::fmt::Display for BorrowRefused {
                 };
                 write!(f, "[{} -> {}] ", endpoint(*from), endpoint(*into))?;
             }
+            // A closure's or an inline const block's refusal by its condition, first: the class
+            // the refusals are counted by (each condition a different fix).
+            Self::Lower(r) => match r.form {
+                blaze_flow_lower::Form::Closure { why } => write!(f, "[Closure/{why:?}] ")?,
+                blaze_flow_lower::Form::ConstBlockUnchecked { holds } => write!(f, "[ConstBlockUnchecked/{holds:?}] ")?,
+                _ => {}
+            },
             _ => {}
         }
         write!(f, "{}: {self:?}", self.text())
