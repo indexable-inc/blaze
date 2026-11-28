@@ -67,12 +67,10 @@ use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicUsize, Ordering},
 };
-use std::io;
-
 use blaze_own::alloc_ref::{Describe, Full, Who};
 use blaze_own::{Alloc, Headed, Header, SharedAlloc};
 
-use crate::{MemError, Region, Tag};
+use crate::{MemError, OsError, Region, Tag};
 
 /// The smallest block, and the unit of the small classes.
 pub const GRAIN: usize = 16;
@@ -170,9 +168,9 @@ impl Refused {
         match error {
             MemError::Exhausted { .. } => Refused::Exhausted { wanted },
             MemError::TooLarge { .. } => Refused::TooLarge { wanted },
-            MemError::Commit { bytes, os, .. } => Refused::Commit { bytes: *bytes, errno: os.raw_os_error().unwrap_or(0) },
+            MemError::Commit { bytes, os, .. } => Refused::Commit { bytes: *bytes, errno: os.code() },
             MemError::Reserve { os, .. } | MemError::Evict { os, .. } => {
-                Refused::Commit { bytes: wanted, errno: os.raw_os_error().unwrap_or(0) }
+                Refused::Commit { bytes: wanted, errno: os.code() }
             }
         }
     }
@@ -181,7 +179,7 @@ impl Refused {
     fn error(self, tag: Tag, reserved: usize) -> MemError {
         match self {
             Refused::Exhausted { wanted } => MemError::Exhausted { tag, reserved, wanted },
-            Refused::Commit { bytes, errno } => MemError::Commit { tag, bytes, os: io::Error::from_raw_os_error(errno) },
+            Refused::Commit { bytes, errno } => MemError::Commit { tag, bytes, os: OsError::Kept { code: errno } },
             Refused::TooLarge { wanted } => MemError::TooLarge { tag, what: "a block of a root (its largest class)", wanted },
             Refused::Align { wanted } => MemError::TooLarge { tag, what: "a block's alignment in a root (at most 64 KiB)", wanted },
         }

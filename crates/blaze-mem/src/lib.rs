@@ -107,7 +107,7 @@ pub use arena::{Arena, ArenaLocal};
 pub use blocks::Kept;
 pub use bound::{Child, ChildOpts, Lease, Share, SharedChild};
 pub use column::{Block, Column};
-pub use error::MemError;
+pub use error::{HugetlbStep, MemError, OsError, SettingText, SysCode};
 pub use frame::{Frame, Marker};
 pub use root::SharedBump;
 pub use host::HostMemory;

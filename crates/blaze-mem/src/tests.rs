@@ -244,14 +244,13 @@ fn a_huge_region_hit_allocates_nothing() {
 
 #[test]
 fn the_huge_pages_setting_is_read_or_named_in_its_error() {
-    use std::ffi::OsStr;
-    assert_eq!(huge::choose(Some(OsStr::new("off"))).expect("off"), Pages::Base);
-    let error = huge::choose(Some(OsStr::new("always"))).expect_err("not a setting");
+    assert_eq!(huge::choose(Some(b"off".as_slice())).expect("off"), Pages::Base);
+    let error = huge::choose(Some(b"always".as_slice())).expect_err("not a setting");
     assert!(error.to_string().contains("BLAZE_HUGE_PAGES=\"always\""), "{error}");
     let default = huge::choose(None).expect("the default");
     let offered = if crate::os::transparent_offered() { Pages::Transparent } else { Pages::Base };
     assert_eq!(default, offered, "the default is what the system offers with no setup");
-    assert_eq!(huge::choose(Some(OsStr::new("transparent"))).expect("transparent"), default);
+    assert_eq!(huge::choose(Some(b"transparent".as_slice())).expect("transparent"), default);
 }
 
 /// A number from a sysfs file, or 0 when it has none.
