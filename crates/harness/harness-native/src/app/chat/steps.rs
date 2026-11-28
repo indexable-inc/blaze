@@ -164,18 +164,26 @@ fn tally<'c>(calls: impl IntoIterator<Item = &'c wire::Call>) -> Vec<(&'static s
 }
 
 /// The step the live line last filled is on (the chat in front's turn): what a tucked-away window's item shows. A world
-/// singleton, `think` until a live line sets it (the app sets that first value at startup).
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::app) struct LiveFace(pub &'static str);
+/// singleton, `think` until a live line sets it (the app sets that first value at startup). The words are a
+/// [`ScriptString`](harness_native_flecs::ScriptString), as every component holding words (`PixelBlock::face`): a
+/// component's fields need a `Layout`, and `&str` has none.
+#[derive(Component, Clone, Default, Debug, PartialEq)]
+pub(in crate::app) struct LiveFace(pub harness_native_flecs::ScriptString);
 
 impl LiveFace {
-    /// Before any turn's live line filled.
-    pub(in crate::app) const FIRST: Self = Self("think");
+    /// The face before any turn's live line filled.
+    const FIRST: &'static str = "think";
+
+    /// The value the app sets at startup: [`Self::FIRST`].
+    pub(in crate::app) fn first() -> Self {
+        Self(Self::FIRST.into())
+    }
 }
 
-/// The step the turn in front is on, as its live line last showed it.
-pub(in crate::app) fn live_face(w: WorldRef<'_>) -> &'static str {
-    w.try_get::<&LiveFace>(|f| f.0).unwrap_or(LiveFace::FIRST.0)
+/// The tucked-away window's item (harness_native_render::block::item) of the step the turn in front is on, as its live
+/// line last showed it.
+pub(in crate::app) fn live_item(w: WorldRef<'_>) -> &'static str {
+    w.try_get::<&LiveFace>(|f| harness_native_render::block::item(f.0.as_str())).unwrap_or_else(|| harness_native_render::block::item(LiveFace::FIRST))
 }
 
 /// The kind of step `calls` are on now: the newest step of the newest call still running; `think` when none runs (the
@@ -525,8 +533,8 @@ pub(super) fn fill_line(row: View<'_>, l: &Line) {
         // The step it is on, to the ear (src/audio.rs: a new one plays its cue), and for a tucked-away window's item.
         crate::audio::step(kind);
         let w = e.world();
-        if w.try_get::<&LiveFace>(|f| f.0) != Some(kind) {
-            w.set(LiveFace(kind));
+        if w.try_get::<&LiveFace>(|f| f.0.as_str() == kind) != Some(true) {
+            w.set(LiveFace(kind.into()));
         }
     }
     let tally: &[(&'static str, usize)] = if l.live.is_some() { &[] } else { &l.tally };

@@ -143,7 +143,7 @@ mod palette;
 mod steps;
 
 pub(super) use rename::Rename;
-pub(super) use steps::{LiveFace, live_face};
+pub(super) use steps::{LiveFace, live_item};
 pub(super) use pick::{effort_meter, model_icon};
 
 pub(super) use genui::Live as GenLive;

@@ -512,7 +512,7 @@ impl App {
         };
         let world = scene_world_with(explorer)?;
         // The live face chat's cards draw starts at its first (src/app/chat.rs `LiveFace`, a world singleton).
-        world.set(chat::LiveFace::FIRST);
+        world.set(chat::LiveFace::first());
         let app = world.entity_named(APP);
         let w = world.world_ref();
         // The rule's delays for a finished run with no session and a past top-level session, from the scene's tokens
@@ -2154,7 +2154,7 @@ impl App {
         let chats = self.chats.borrow();
         let Some(t) = chats.get(&sid) else { return ("done", false) };
         if t.busy {
-            return (harness_native_render::block::item(chat::live_face(self.world.world_ref())), true);
+            return (chat::live_item(self.world.world_ref()), true);
         }
         let failed = t.items.iter().rev().find(|i| !matches!(i, model::chat::Item::TurnEnd { .. })).is_some_and(|i| matches!(i, model::chat::Item::Error { .. }));
         (if failed { "fail" } else { "done" }, false)
