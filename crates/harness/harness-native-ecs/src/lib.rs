@@ -7,12 +7,13 @@
 //!
 //! flecs's hooks are plain C function pointers with no context argument, so what they reach is process state: the
 //! `static`s below (the log sink, the clock on wasm32, the `fopen` flecs had, the embedded lists, the init guard) and one
-//! `thread_local!` (the last error, per thread as flecs logs it). Each is named where it is declared; none is reachable
+//! `#[thread_local]` static (the last error, per thread as flecs logs it). Each is named where it is declared; none is reachable
 //! but through these hooks and the setters here.
 //!
 //! The typed `Store`, `Home` and the dynamic components that were here (copied from den) had no caller in the harness and
 //! were deleted on 2026-11-27; git keeps them.
 #![allow(unsafe_code)]
+#![feature(thread_local)]
 
 use blaze_own::{FixedString, OsStr};
 use blaze_text::{Put, Writes};
@@ -33,10 +34,11 @@ static LOG_SINK: AtomicUsize = AtomicUsize::new(0);
 /// flecs's clock on wasm32, set by [`set_clock_ns`].
 static CLOCK_NS: AtomicU64 = AtomicU64::new(0);
 
-std::thread_local! {
-    /// The last error flecs logged on this thread, inline (flecs's log hook has no context and must not allocate to report).
-    static LAST_ERROR: Cell<FixedString<LINE_BYTES>> = const { Cell::new(FixedString::new()) };
-}
+/// The last error flecs logged on this thread, inline (flecs's log hook has no context and must not allocate to report).
+/// A `#[thread_local]` static (the language's, as bstd's own per-thread state is): const-initialized and `Copy` inside, so
+/// it needs no lazy init and no destructor, and nothing of Rust's std.
+#[thread_local]
+static LAST_ERROR: Cell<FixedString<LINE_BYTES>> = Cell::new(FixedString::new());
 
 /// Where flecs log lines go: `(level, text)` with flecs levels (-4 fatal, -3 error, -2 warning, 0 info, >0 debug). The
 /// default drops them (a terminal view must not write to stderr).
@@ -48,7 +50,7 @@ pub fn set_log_sink(sink: fn(i32, &str)) {
 /// harness-native-flecs's `FlecsError` message (`set_message_source(last_error)`). A line longer than [`LINE_BYTES`] is
 /// written as its length, never cut.
 pub fn last_error(out: &mut dyn Put) {
-    let last = LAST_ERROR.with(Cell::get);
+    let last = LAST_ERROR.get();
     match last.text() {
         Ok(text) => out.put_str(text),
         Err(over) => {
@@ -155,7 +157,7 @@ unsafe extern "C" fn os_log(level: i32, file: *const c_char, line: i32, msg: *co
     }
     text.show(msg);
     if level < -2 {
-        LAST_ERROR.with(|e| e.set(text));
+        LAST_ERROR.set(text);
     }
     let sink = LOG_SINK.load(Ordering::Relaxed);
     if sink != 0 {
@@ -168,7 +170,7 @@ unsafe extern "C" fn os_log(level: i32, file: *const c_char, line: i32, msg: *co
 }
 
 unsafe extern "C" fn os_abort() {
-    let last = LAST_ERROR.with(Cell::get);
+    let last = LAST_ERROR.get();
     // A panic cannot unwind out of an extern "C" fn: this prints the message and aborts.
     match last.text() {
         Ok(text) => panic!("flecs aborted: {text}"),
