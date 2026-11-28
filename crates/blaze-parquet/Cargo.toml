@@ -5,7 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -29,8 +29,8 @@ blaze-leb128.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-# The measurement's global allocator handle for blaze-columns' encoders (tests/measure.rs).
-blaze-own = { workspace = true, features = ["std", "testing"] }
+# `testing::TestHeap`: the tests' allocator, a zero-sized handle to the test heap.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
