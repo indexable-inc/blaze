@@ -23,7 +23,7 @@ use blaze_report::frame::Choice;
 use blaze_report::frame::words::{self, Area, Kind as WordKind};
 use bstd::Cx;
 use bstd::entry::Status;
-use bstd::fs::{Content, Dir, Durable, Fs, ReadWrite};
+use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
 use bstd::mem::{Bytes, Frame, format_in};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -885,9 +885,11 @@ fn write_output_file(
             .map_err(|_| CliError::Text { what: "could not open directory for CI output file" })?;
         let leaf = Path::new(file_part)?;
         if append {
+            // Only a file that is not there is created; any other failure to open it is returned.
             let file = match dir.open(cx, &leaf) {
                 Ok(f) => f,
-                Err(_) => dir.create(cx, &leaf)?,
+                Err(error) if error.kind == FsKind::NotFound => dir.create(cx, &leaf)?,
+                Err(error) => return Err(error.into()),
             };
             // The file (linear) is closed before a failed append is returned, never dropped open.
             let appended = file.append(cx, bytes, Durable::No);
@@ -904,9 +906,11 @@ fn write_output_file(
     }
     let rel = Path::new(raw_path)?;
     if append {
+        // As above: only a file that is not there is created.
         let file = match checkout.open(cx, &rel) {
             Ok(f) => f,
-            Err(_) => checkout.create(cx, &rel)?,
+            Err(error) if error.kind == FsKind::NotFound => checkout.create(cx, &rel)?,
+            Err(error) => return Err(error.into()),
         };
         // As above: closed before a failed append is returned.
         let appended = file.append(cx, bytes, Durable::No);
