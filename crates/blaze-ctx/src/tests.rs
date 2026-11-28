@@ -185,10 +185,10 @@ Superseded refinement serialization notes.
 fn tokenizer_splits_identifiers_camel_snake_kebab_and_paths() {
     let a = heap();
     let toks = tokenize("HTTPServer::parse_refinement_predicates crates/blaze-ty/src/lib.rs FooBar2Baz", a);
-    let as_strs: std::vec::Vec<&str> = toks.as_slice().iter().map(AString::as_str).collect();
+    let as_strs: alloc::vec::Vec<&str> = toks.as_slice().iter().map(AString::as_str).collect();
     assert_eq!(
         as_strs,
-        std::vec![
+        alloc::vec![
             "http",
             "server",
             "parse",
@@ -264,7 +264,7 @@ fn hybrid_bm25_trigram_and_1hop_graph_expansion() {
     let opts = QueryOpts::new("terminal persisted refinement serialization", 2000);
     let res = search(&index, &opts, a).expect("search should succeed");
     assert!(!res.hits.is_empty());
-    let top_ids: std::vec::Vec<&str> = res.hits.as_slice().iter().map(|h| h.id.as_str()).collect();
+    let top_ids: alloc::vec::Vec<&str> =res.hits.as_slice().iter().map(|h| h.id.as_str()).collect();
     assert!(top_ids.contains(&"doc:docs/v2/plan/design/refined-values.md"));
     assert!(top_ids.contains(&"crate:blaze-ty"));
 
