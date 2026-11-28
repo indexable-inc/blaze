@@ -459,7 +459,7 @@ impl Daemon {
             meta["claude_session"] = json!(uuid);
         }
         let launch = profiles::launch(
-            kind, &profiles::Ctx { session: id, cwd: &cwd, sock: &sock, user_args: &args, prompt: if chat { None } else { prompt }, chat },
+            kind, &profiles::Ctx { session: id, cwd: &cwd, sock: &sock, user_args: &args, prompt: if chat { None } else { prompt }, chat, a: self.heap.shared() },
         )?;
         if chat {
             return self.spawn_chat(id, kind, launch, parent, cwd, prompt, name, env, meta, created_ms, codex_choice);
@@ -964,7 +964,7 @@ fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
         other => anyhow::bail!("{other} has no chat adapter to resume with"),
     }
     let launch = profiles::launch(
-        &s.kind, &profiles::Ctx { session: s.id, cwd: &s.cwd, sock: &paths::sock(), user_args: &args, prompt: None, chat: true },
+        &s.kind, &profiles::Ctx { session: s.id, cwd: &s.cwd, sock: &paths::sock(), user_args: &args, prompt: None, chat: true, a: s.heap.shared() },
     )?;
     Ok(Relaunch { launch, session, chosen, meta })
 }

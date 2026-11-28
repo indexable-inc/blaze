@@ -23,6 +23,8 @@ pub struct Ctx<'a> {
     pub prompt: Option<&'a str>,
     /// A chat session (chat/mod.rs): the agent speaks its structured protocol on stdin and stdout, not its TUI.
     pub chat: bool,
+    /// What the launch's JSON (skills, settings) is read and written in: the daemon's heap.
+    pub a: crate::proto::H,
 }
 
 pub const KINDS: &[&str] = &["claude", "codex", "cursor", "shell"];
@@ -54,7 +56,7 @@ struct Note {
 impl Note {
     fn of(ctx: &Ctx) -> anyhow::Result<Note> {
         let cwd = std::path::Path::new(ctx.cwd);
-        let skills = crate::skills::Skills::discover(cwd)?;
+        let skills = crate::skills::Skills::discover(cwd, ctx.a)?;
         let instructions = crate::instructions::Instructions::discover(cwd)?.note();
         let index = skills.index();
         let text = SYSTEM_NOTE_PARTS
@@ -80,7 +82,7 @@ fn mcp_env(ctx: &Ctx) -> BTreeMap<String, String> {
 /// The kernel's environment: [`mcp_env`] plus the skills it serves.
 fn kernel_env(ctx: &Ctx, note: &Note) -> BTreeMap<String, String> {
     let mut env = mcp_env(ctx);
-    env.insert("HARNESS_SKILLS".into(), note.skills.env());
+    env.insert("HARNESS_SKILLS".into(), note.skills.env(ctx.a));
     env
 }
 
@@ -392,7 +394,7 @@ fn cursor(ctx: &Ctx, note: &Note) -> anyhow::Result<Launch> {
     env.insert("HOME".into(), home.display().to_string());
     env.insert("HARNESS_CWD".into(), ctx.cwd.into());
     env.insert("HARNESS_MCP_INSTRUCTIONS".into(), note.text.clone());
-    env.insert("HARNESS_SKILLS".into(), note.skills.env());
+    env.insert("HARNESS_SKILLS".into(), note.skills.env(ctx.a));
     let program = which("cursor-agent").unwrap_or_else(|| real_home.join(".local/bin/cursor-agent").display().to_string());
     Ok(Launch { program, args, env, effort: None })
 }
