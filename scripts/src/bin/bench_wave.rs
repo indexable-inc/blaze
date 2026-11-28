@@ -331,7 +331,7 @@ impl Drop for WorkRoot {
     reason = "bench_wave reports the host core count for Rule 84 per-core metrics and does not run inside blaze's worker pool"
 )]
 fn host_cores() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
 }
 
 fn write_stdout(text: &str) {
@@ -350,7 +350,7 @@ fn write_stderr(text: &str) {
     }
 }
 
-fn push_line(out: &mut String, args: std::fmt::Arguments<'_>) {
+fn push_line(out: &mut String, args: core::fmt::Arguments<'_>) {
     if out.write_fmt(args).is_ok() {
         out.push('\n');
     }

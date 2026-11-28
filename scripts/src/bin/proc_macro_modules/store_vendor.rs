@@ -275,7 +275,7 @@ pub(super) fn from_store<'a>(
     }
     let mut seen = vec![false; lock.packages.len()];
     while let Some(id) = todo.pop() {
-        if std::mem::replace(&mut seen[id.index()], true) {
+        if core::mem::replace(&mut seen[id.index()], true) {
             continue;
         }
         todo.extend(lock.package(id).deps.iter().copied());
@@ -373,7 +373,7 @@ pub(super) fn from_store<'a>(
                     .read("Cargo.toml", std::alloc::Global)
                     .map_err(|why| refused(&record, format!("{}", Shown(&why))))?
                     .ok_or_else(|| refused(&record, "the crate's record holds no Cargo.toml".to_owned()))?;
-                let text = std::str::from_utf8(file.bytes.as_slice()).map_err(|error| refused(&record, format!("its Cargo.toml is not UTF-8: {error}")))?;
+                let text = core::str::from_utf8(file.bytes.as_slice()).map_err(|error| refused(&record, format!("its Cargo.toml is not UTF-8: {error}")))?;
                 let path = Path::new(&format!("{}-{}", package.name, package.version)).join("Cargo.toml");
                 member_dependencies::rewritten_manifest(text, &path, requested.as_slice(), alloc)?
             }
@@ -521,7 +521,7 @@ impl<'a> Requests<'a> {
         let mut todo: AVec<'a, LockId> = (0..below.len()).filter(|&at| below[at]).map(|at| LockId(at as u32)).collect_in(alloc);
         while let Some(id) = todo.pop() {
             for &dep in lock.package(id).deps.iter() {
-                if !std::mem::replace(&mut below[dep.index()], true) {
+                if !core::mem::replace(&mut below[dep.index()], true) {
                     todo.push(dep);
                 }
             }
@@ -580,7 +580,7 @@ fn manifest_in_record(store: &Path, unit: &Unit<'_, '_>) -> Result<Option<String
         .read("Cargo.toml", std::alloc::Global)
         .map_err(|why| refuse(format!("{}", Shown(&why))))?
         .ok_or_else(|| refuse("the crate's record holds no Cargo.toml".to_owned()))?;
-    let text = std::str::from_utf8(file.bytes.as_slice()).map_err(|error| refuse(format!("its Cargo.toml is not UTF-8: {error}")))?;
+    let text = core::str::from_utf8(file.bytes.as_slice()).map_err(|error| refuse(format!("its Cargo.toml is not UTF-8: {error}")))?;
     Ok(Some(text.to_owned()))
 }
 

@@ -12,7 +12,7 @@
 //! the JSON: it starts no cargo itself.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use core::fmt;
 
 use blaze_script::{Value, json};
 
@@ -157,7 +157,7 @@ impl fmt::Display for ReachError {
     }
 }
 
-impl std::error::Error for ReachError {}
+impl core::error::Error for ReachError {}
 
 fn field<'v>(value: &'v Value, key: &str, path: &str, what: &'static str, at: &str) -> Result<&'v Value, ReachError> {
     value.get(key).ok_or_else(|| ReachError::Shape { path: path.to_owned(), what, at: at.to_owned() })

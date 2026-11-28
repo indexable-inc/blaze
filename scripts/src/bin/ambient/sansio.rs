@@ -1447,7 +1447,7 @@ impl fmt::Display for SansError {
     }
 }
 
-impl std::error::Error for SansError {}
+impl core::error::Error for SansError {}
 
 /// Rows of `n` numbers after the crate, from `text`.
 fn parse_numbers<const N: usize>(text: &str, list: &'static str) -> Result<BTreeMap<String, [usize; N]>, SansError> {

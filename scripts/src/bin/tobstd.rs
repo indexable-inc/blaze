@@ -275,7 +275,7 @@ impl fmt::Display for ToolError {
     }
 }
 
-impl std::error::Error for ToolError {}
+impl core::error::Error for ToolError {}
 
 /// One row of the table, the fields this tool reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1679,7 +1679,7 @@ fn parse_format(src: &str, raw: bool) -> Result<Vec<Piece>, String> {
                 let close = (i + 1..c.len()).find(|&j| c[j] == '}').ok_or("an unclosed `{`")?;
                 let inner: String = c[i + 1..close].iter().collect();
                 if !lit.is_empty() {
-                    pieces.push(Piece::Lit(std::mem::take(&mut lit)));
+                    pieces.push(Piece::Lit(core::mem::take(&mut lit)));
                 }
                 let (name, spec) = inner.split_once(':').unwrap_or((&inner, ""));
                 pieces.push(Piece::Arg(arg_ref(name.trim())?, parse_spec(spec)?));

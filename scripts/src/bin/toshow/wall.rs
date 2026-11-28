@@ -1,7 +1,7 @@
 //! Why a site is left as it is: each class one variant, printed `path:line  class  why`. A wall
 //! is never an approximation taken quietly; the site keeps its `core::fmt` form and is listed.
 
-use std::fmt;
+use core::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Wall {

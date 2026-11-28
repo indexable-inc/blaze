@@ -159,7 +159,7 @@ impl fmt::Display for ToolError {
     }
 }
 
-impl std::error::Error for ToolError {}
+impl core::error::Error for ToolError {}
 
 /// What the workspace and the crate say, read once per run.
 #[derive(Debug, Clone, Default)]
@@ -510,7 +510,7 @@ fn run_mode(a: &Args) -> Result<Summary, ToolError> {
     let work = read_work(&root, &texts)?;
     let tmp = TempDir::new("toshow-").map_err(|e| ToolError::File { path: "a temporary directory".to_owned(), why: e.to_string() })?;
     let mut out = Summary { files: files.len(), ..Summary::default() };
-    let modes: &[Mode] = if a.mode == Mode::Census { &[Mode::Display, Mode::Format, Mode::Debug] } else { std::slice::from_ref(&a.mode) };
+    let modes: &[Mode] = if a.mode == Mode::Census { &[Mode::Display, Mode::Format, Mode::Debug] } else { core::slice::from_ref(&a.mode) };
     for (path, text) in &texts {
         let scan = Scan::new(path, text);
         let fx = FileCx { scan: &scan, work: &work, tests: a.tests };

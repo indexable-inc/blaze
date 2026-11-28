@@ -544,8 +544,8 @@ fn selftest() {
         kinds: vec![KindRow { kind: "casts.cast".to_owned(), label: "bare casts".to_owned(), rule: "76".to_owned(), instead: "blaze_int".to_owned(), mechanical: false }],
         sites: vec![Site { krate: "b".to_owned(), file: "crates/b/é.rs".to_owned(), line: 2, kind: "casts.cast".to_owned(), detail: Some("a \"q\"".to_owned()), instead: None }],
     };
-    let (one_kinds, one_ranked) = rank(std::slice::from_ref(&one), None);
-    let printed = json::to_string(&document(Some("b"), std::slice::from_ref(&one), &one_kinds, &one_ranked));
+    let (one_kinds, one_ranked) = rank(core::slice::from_ref(&one), None);
+    let printed = json::to_string(&document(Some("b"), core::slice::from_ref(&one), &one_kinds, &one_ranked));
     let mut want = String::from("{\"schema\":\"blaze-advice/1\",\"crate\":\"b\",\"sources\":[{\"source\":\"casts\",\"findings\":1}],\"not_run\":[");
     let rows: Vec<String> = NOT_RUN.iter().map(|(source, why)| format!("{{\"source\":\"{source}\",\"why\":\"{why}\"}}")).collect();
     want.push_str(&rows.join(","));

@@ -153,7 +153,7 @@ impl fmt::Display for ReadError {
     }
 }
 
-impl std::error::Error for ReadError {}
+impl core::error::Error for ReadError {}
 
 /// The text of the file `path` (from the root), or `None` when there is none.
 fn read_file(root: &Path, path: &str) -> Result<Option<String>, ReadError> {

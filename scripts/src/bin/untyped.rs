@@ -293,8 +293,8 @@ impl fmt::Display for BaseError {
     }
 }
 
-impl std::error::Error for ListError {}
-impl std::error::Error for BaseError {}
+impl core::error::Error for ListError {}
+impl core::error::Error for BaseError {}
 
 /// The test code and sites of one file's text; `bin_root` when the file is a binary's crate
 /// root, whose `main` module is not counted.

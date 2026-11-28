@@ -1409,7 +1409,7 @@ fn run_query(args: &QueryArgs) -> Result<QueryResult, String> {
     Ok(QueryResult { total_scanned, total_matched, hits: filtered_hits })
 }
 
-fn push_fmt_line(out: &mut String, args: std::fmt::Arguments<'_>) {
+fn push_fmt_line(out: &mut String, args: core::fmt::Arguments<'_>) {
     if out.write_fmt(args).is_ok() {
         out.push('\n');
     }

@@ -1110,7 +1110,7 @@ fn wrap(text: &str, width: usize, indent: &str) -> String {
         let next_len = if line.is_empty() { word_len } else { line_len + 1 + word_len };
         let limit = width.saturating_sub(if out.is_empty() { 0 } else { indent_len });
         if next_len > limit && !line.is_empty() {
-            out.push(std::mem::take(&mut line));
+            out.push(core::mem::take(&mut line));
             line.push_str(word);
             line_len = word_len;
         } else {

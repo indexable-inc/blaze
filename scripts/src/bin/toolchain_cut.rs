@@ -501,7 +501,7 @@ fn crate_files(top: &Path, dir: &str) -> Vec<(String, Vec<u8>, Mode)> {
     let mut done_folders: Vec<String> = Vec::new();
     while !folders.is_empty() || !singles.is_empty() {
         let mut fresh: Vec<String> = Vec::new();
-        for folder in std::mem::take(&mut folders) {
+        for folder in core::mem::take(&mut folders) {
             if done_folders.iter().any(|done| within(&folder, done)) {
                 continue;
             }
@@ -513,7 +513,7 @@ fn crate_files(top: &Path, dir: &str) -> Vec<(String, Vec<u8>, Mode)> {
                 files.insert(path, (bytes, mode));
             }
         }
-        for single in std::mem::take(&mut singles) {
+        for single in core::mem::take(&mut singles) {
             if files.contains_key(&single) {
                 continue;
             }

@@ -825,7 +825,7 @@ fn tok_str_opt<'a>(text: &'a str, tokens: &[SrcTok], idx: usize) -> Option<&'a s
 fn normalize_tokens(
     text: &str,
     tokens: &[SrcTok],
-    range: std::ops::Range<usize>,
+    range: core::ops::Range<usize>,
     own_name_idx: Option<usize>,
     locals: &HashSet<String>,
     body_start: usize,
@@ -1217,7 +1217,7 @@ fn collect_sources(root: &Path, dirs: &[String], skip: &HashSet<String>, include
     }
 
     // Parallel file read + test-line scan across cores (`Tests::of` runs regexes per line).
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let mut test_files: BTreeSet<String> = BTreeSet::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut loaded: Vec<(Vec<String>, String, String, Vec<bool>)> = Vec::with_capacity(work.len());
@@ -1442,9 +1442,9 @@ fn sorted_jaccard(a: &[u32], b: &[u32]) -> f64 {
     let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
+            core::cmp::Ordering::Less => i += 1,
+            core::cmp::Ordering::Greater => j += 1,
+            core::cmp::Ordering::Equal => {
                 inter += 1;
                 i += 1;
                 j += 1;
@@ -1503,7 +1503,7 @@ fn lcs_dp(a: &[u32], b: &[u32]) -> usize {
                 prev[j + 1].max(curr[j])
             };
         }
-        std::mem::swap(&mut prev, &mut curr);
+        core::mem::swap(&mut prev, &mut curr);
     }
     prev[short.len()] as usize
 }
@@ -1521,7 +1521,7 @@ fn lcs_dp_u64(a: &[u64], b: &[u64]) -> usize {
                 prev[j + 1].max(curr[j])
             };
         }
-        std::mem::swap(&mut prev, &mut curr);
+        core::mem::swap(&mut prev, &mut curr);
     }
     prev[short.len()] as usize
 }
@@ -1718,7 +1718,7 @@ fn detect_near(
         cand_list.sort_unstable();
 
         let chunks: Vec<&[(usize, usize)]> = cand_list.chunks(64).collect();
-        let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+        let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
         let threshold = args.threshold;
         let ident_threshold = args.ident_threshold;
         let mut verified: Vec<(usize, usize, f64, f64)> = Vec::new();
@@ -1783,7 +1783,7 @@ fn detect_blocks(
         .enumerate()
         .filter_map(|(idx, item)| (item.kind == ItemKind::Fn && item.block_ids.len() >= k + win).then_some(idx))
         .collect();
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let idx_chunks: Vec<&[usize]> = fn_indices.chunks(64).collect();
     let mut index: FxMap<u64, Vec<(usize, usize)>> = FxMap::default();
     fan_out(
@@ -1835,8 +1835,8 @@ fn detect_blocks(
                 let (mut a, mut pa) = list[x];
                 let (mut b, mut pb) = list[y];
                 if a > b || (a == b && pa > pb) {
-                    std::mem::swap(&mut a, &mut b);
-                    std::mem::swap(&mut pa, &mut pb);
+                    core::mem::swap(&mut a, &mut b);
+                    core::mem::swap(&mut pa, &mut pb);
                 }
                 if a == b || item_comp.find(a) == item_comp.find(b) || items_overlap(&items[a], &items[b]) {
                     continue;
@@ -2089,7 +2089,7 @@ fn detect_semantic(
     let thresh = args.embed_threshold as f32;
     let cross_only = args.cross_crate_only;
     let indices: Vec<usize> = (0..items.len()).collect();
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let mut found: Vec<(usize, usize, f32)> = Vec::new();
     fan_out(
         jobs,
@@ -2296,8 +2296,8 @@ fn build_groups(args: &Args, items: &[Item], pairs: &[MatchPair], dismissed: &Ha
             true
         } else {
             // Count how many cross-edges exist between component `ra` and component `rb`.
-            let members_a: &[usize] = if ma.is_empty() { std::slice::from_ref(&ra) } else { ma };
-            let members_b: &[usize] = if mb.is_empty() { std::slice::from_ref(&rb) } else { mb };
+            let members_a: &[usize] = if ma.is_empty() { core::slice::from_ref(&ra) } else { ma };
+            let members_b: &[usize] = if mb.is_empty() { core::slice::from_ref(&rb) } else { mb };
             let mut cross = 0usize;
             for &u in members_a {
                 for &v in members_b {
@@ -2475,8 +2475,8 @@ enum DismissalsError {
     Field { row: usize, key: &'static str },
 }
 
-impl std::fmt::Display for DismissalsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for DismissalsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             DismissalsError::NotJson(e) => write!(f, "is not valid JSON: {e}"),
             DismissalsError::NotAnObject => write!(f, "is not a JSON object"),
@@ -2962,7 +2962,7 @@ fn run_pipeline(args: &Args, root: &Path) -> (Vec<Item>, HashMap<String, String>
         .collect();
 
     let files = collect_sources(root, &args.dirs, &skip, args.include_examples, args.skip_generated, &tests);
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(16);
+    let jobs = std::thread::available_parallelism().map_or(4, core::num::NonZeroUsize::get).min(16);
     let mut raw_items = Vec::new();
     fan_out(
         jobs,

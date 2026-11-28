@@ -394,9 +394,9 @@ impl fmt::Display for TreeError {
     }
 }
 
-impl std::error::Error for ListError {}
-impl std::error::Error for AtBaseError {}
-impl std::error::Error for TreeError {}
+impl core::error::Error for ListError {}
+impl core::error::Error for AtBaseError {}
+impl core::error::Error for TreeError {}
 
 /// The byte of `line` after the attribute it starts with when that attribute is
 /// `#[cfg(any(test, feature = "testing"))]` (either order, any spacing): a module only tests
@@ -824,7 +824,7 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
                 if let Some(effect) = in_tests::effect_of(text, at, end) {
                     effects.insert((line, effect));
                 }
-                let was_defining = std::mem::replace(&mut defining, DEFINING.contains(&word));
+                let was_defining = core::mem::replace(&mut defining, DEFINING.contains(&word));
                 match word {
                     "use" if use_from.is_none() => use_from = Some(end),
                     "std" | "alloc" if names_crate(text, at, after, use_from) => {
@@ -1159,7 +1159,7 @@ fn row_notes(text: &str, header: &str) -> BTreeMap<String, Vec<String>> {
             pending.push(line.to_owned());
         } else if let Some(krate) = line.split('\t').next().filter(|it| !it.is_empty()) {
             if !pending.is_empty() {
-                notes.insert(krate.to_owned(), std::mem::take(&mut pending));
+                notes.insert(krate.to_owned(), core::mem::take(&mut pending));
             }
         }
     }

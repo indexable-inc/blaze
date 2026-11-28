@@ -4,7 +4,7 @@
 //! same graph as the count (one concept, one home): the members are [`members_of`]'s.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use core::fmt;
 
 use super::{DEP_TABLES, DepsError, Fixture, Place, ROOT, Tree, expect, get_bool, get_str, get_strs, get_table, line_of, manifest_path, members_of, read_toml, toml};
 

@@ -250,7 +250,7 @@ pub fn parse(value: &str) -> Result<Vec<Piece>, BadFormat> {
                 }
                 i += 1;
                 if !lit.is_empty() {
-                    pieces.push(Piece::Lit(std::mem::take(&mut lit)));
+                    pieces.push(Piece::Lit(core::mem::take(&mut lit)));
                 }
                 pieces.push(Piece::Arg { arg, spec, text: c[open..i].iter().collect() });
             }

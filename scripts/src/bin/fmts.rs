@@ -271,8 +271,8 @@ impl fmt::Display for BaseError {
     }
 }
 
-impl std::error::Error for ListError {}
-impl std::error::Error for BaseError {}
+impl core::error::Error for ListError {}
+impl core::error::Error for BaseError {}
 
 /// What a token is, as [`sites`] reads them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

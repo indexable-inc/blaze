@@ -299,7 +299,7 @@ impl fmt::Display for TestsListError {
     }
 }
 
-impl std::error::Error for TestsListError {}
+impl core::error::Error for TestsListError {}
 
 fn parse_tests_list(text: &str) -> Result<TestsList, TestsListError> {
     let mut list = TestsList::default();

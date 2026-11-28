@@ -615,7 +615,7 @@ struct PathPackage {
 /// read like any other, where a scan of the text before its first table found no name.
 struct Members<'c> {
     checkout: &'c Path,
-    read: std::cell::OnceCell<Result<Vec<PathPackage>, Failure>>,
+    read: core::cell::OnceCell<Result<Vec<PathPackage>, Failure>>,
 }
 
 /// The most passes the layout reader is given: a pass asks for everything it can see it needs,
@@ -625,7 +625,7 @@ const LAYOUT_PASSES: usize = 64;
 
 impl<'c> Members<'c> {
     fn new(checkout: &'c Path) -> Members<'c> {
-        Members { checkout, read: std::cell::OnceCell::new() }
+        Members { checkout, read: core::cell::OnceCell::new() }
     }
 
     /// The folder of the member `wanted` names: matched by name, then its version checked
@@ -797,7 +797,7 @@ fn git_origin(args: &Args, wanted: &Wanted, source: &str, alloc: blaze_own::Allo
         // Every manifest of the commit is a candidate, as cargo walks a git source; its name is
         // read as TOML (a comment may open it). One that is no TOML is no package, as cargo
         // skips a malformed package there; it is named, not passed over in silence.
-        let name = match std::str::from_utf8(bytes.as_slice()) {
+        let name = match core::str::from_utf8(bytes.as_slice()) {
             Ok(text) => match manifest_package_name(text, alloc) {
                 Ok(name) => name,
                 Err(why) => {
@@ -1971,7 +1971,7 @@ fn decls_export(wasm: &[u8]) -> Option<String> {
             let count = leb(wasm, &mut p)?;
             for _ in 0..count {
                 let len = usize::try_from(leb(wasm, &mut p)?).ok()?;
-                let name = std::str::from_utf8(wasm.get(p..p + len)?).ok()?;
+                let name = core::str::from_utf8(wasm.get(p..p + len)?).ok()?;
                 p += len;
                 let kind = *wasm.get(p)?;
                 p += 1;
