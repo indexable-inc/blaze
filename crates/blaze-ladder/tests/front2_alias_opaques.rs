@@ -138,7 +138,7 @@ impl Fixture {
         let mut crate_keys = Vec::new();
         for c in names.crates() {
             crate_keys.push(c.key);
-            kept.names.push(aligned(&names_record::encode(c, alloc()).expect("names record"), blaze_own::testing::bump()));
+            kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump()));
             kept.items.push(aligned(&items_record::encode(c, alloc()).expect("items record"), blaze_own::testing::bump()));
         }
         let log = Box::leak(Box::new(Log::new(&["user", "dep", "core"], alloc())));

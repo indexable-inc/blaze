@@ -1181,7 +1181,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     k.made(at, &done.record, &done.inner, &read);
                     if k.keeps_names() {
                         par.stage(crate::task::Stage::NamesRecord);
-                        let names = crate::names_record::encode(done.names, alloc).unwrap_or_else(|e| panic!("the names record of `{}` did not write: {e:?}", input.name));
+                        let names = crate::names_record::encode(blaze_own::Arena::of(bump), done.names).unwrap_or_else(|e| panic!("the names record of `{}` did not write: {e:?}", input.name));
                         k.names(at, &names);
                     }
                     if k.keeps_items() {
@@ -1326,8 +1326,8 @@ fn resolve_crate_decoded<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         // `call_scratch` frame, copying ONLY the final record bytes into the crate frame
         // (~110 MB saved on `core`, rule 11). When `!write_inner`, `inner` is skipped completely.
         let mut written = None;
-        let mode = par.call_scratch(&mut |scratch_alloc| {
-            written = Some(write_records_opt(&names, built, leak_private, write_inner, scratch_alloc).map(|Records { exports, inner }| {
+        let mode = par.call_scratch(&mut |scratch| {
+            written = Some(write_records_opt(&names, built, leak_private, write_inner, scratch.alloc()).map(|Records { exports, inner }| {
                 let mut out_exports = RecordBytes::with_capacity_in(exports.len(), alloc);
                 out_exports.extend_from_slice(&exports);
                 let out_inner = if write_inner {
@@ -1408,7 +1408,7 @@ impl<P: Par> Par for OfMembers<'_, P> {
         self.par.stage(stage);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Alloc<'_>)) -> crate::task::Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> crate::task::Scratch {
         self.par.call_scratch(work)
     }
 
@@ -1465,7 +1465,7 @@ impl<P: Par> Par for Strategy<'_, P> {
         self.par.stage(stage);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Alloc<'_>)) -> crate::task::Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> crate::task::Scratch {
         self.par.call_scratch(work)
     }
 
@@ -1590,7 +1590,7 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
         // frame with every body's work kept (21 Nov 05:33). No macro call is open here (the
         // crate is solved), and a body's own calls run in this frame (resolve.rs
         // `solve_held_body_scratch`), so the scratch is never asked twice at once.
-        let hook = |work: &mut dyn FnMut(Alloc<'_>)| par.call_scratch(work);
+        let hook = |work: &mut dyn FnMut(blaze_own::Arena<'_>)| par.call_scratch(work);
         for held in c.bodies.iter() {
             match crate::body_scope::body_scope_scratch(&tree, &body_deps, input, source, *held, sources, prepares, &hook, bump) {
                 Ok(scope) => scopes.push(scope),

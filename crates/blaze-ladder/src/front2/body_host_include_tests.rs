@@ -150,7 +150,7 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
             Err(e) => panic!("the origins of the `make!()` call: {e:?}"),
         };
         let kept = Kept {
-            names: aligned(&names_record::encode(krate, alloc).expect("names record"), bump),
+            names: aligned(&names_record::encode(blaze_own::Arena::of(bump), krate).expect("names record"), bump),
             items: aligned(&items_record::encode(krate, alloc).expect("items record"), bump),
             made: (call, made.text, origins),
         };

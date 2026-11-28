@@ -527,7 +527,7 @@ fn records_answer_what_the_solved_names_answer() {
     let make = |names: &blaze_scope::resolve::Names<'_>, no_items: Option<usize>| -> Kept {
         let mut kept = Kept { names: Vec::new(), items: Vec::new(), files: Vec::new(), expansions: Vec::new(), origins: Vec::new(), no_items };
         for c in names.crates().iter() {
-            kept.names.push(aligned(&names_record::encode(c, g).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+            kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             // The bucket index resolved by the whole graph's names (`encode_with`): every impl
             // header's paths are walked to their end, as the reader's names would walk them.
             kept.items.push(aligned(&items_record::encode_with(c, names, g).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));

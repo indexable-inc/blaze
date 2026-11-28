@@ -177,7 +177,7 @@ fn walk_lazy_twice(text: &str) {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
     let c = &names.crates()[0];
-    let names_bytes = aligned(&names_record::encode(c, alloc).expect("names record"), blaze_own::testing::bump());
+    let names_bytes = aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump());
     let items_bytes = aligned(&items_record::encode_with(c, &names, alloc).expect("items record"), blaze_own::testing::bump());
     let keys_slice: [CrateItemKey; 1] = [c.key];
     let crate_names: [&str; 1] = ["ladder"];

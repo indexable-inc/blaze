@@ -386,7 +386,7 @@ fn a_ctor_with_a_drop_field_is_made_over_records() {
     let main = {
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the one solve: {e}"));
         for c in names.crates().iter() {
-            kept.names.push(blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(c, a).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
+            kept.names.push(blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("the names record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.items.push(blaze_scope::resolve::aligned(&blaze_scope::items_record::encode_with(c, &names, a).unwrap_or_else(|e| panic!("the items record of `{}`: {e:?}", c.name)), blaze_own::testing::bump()));
             kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
         }

@@ -89,7 +89,7 @@ fn stored() -> std::vec::Vec<Stored> {
     let names: Names<'static> = blaze_scope::resolve::resolve_crates(&inputs, sysroot, &Files, &blaze_scope::task::Serial, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("the three crates' names: {e:?}"));
     let mut out = std::vec::Vec::new();
     for c in names.crates().iter() {
-        let n = blaze_scope::names_record::encode(c, g).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name));
+        let n = blaze_scope::names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names record of `{}`: {e:?}", c.name));
         let i = blaze_scope::items_record::encode(c, g).unwrap_or_else(|e| panic!("items record of `{}`: {e:?}", c.name));
         // The writer names.rs `scope_record` writes through: the directory is the section, the
         // expansion records are put beside the crate's record (front_load.rs's tests' `payloads`).

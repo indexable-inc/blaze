@@ -648,7 +648,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                 .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
-                let bytes = blaze_scope::names_record::encode(names_ref.get(), erased.bump().alloc())
+                let bytes = blaze_scope::names_record::encode(erased.arena(), names_ref.get())
                     .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
                 let digest = ContentId::of(NAMES_OUT_DOMAIN, &bytes);
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
@@ -789,7 +789,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         append_section(&mut payload, &mut places, 1, &[]);
         // Section 2: Names.
         let names_out = metered.with_scratch(|scratch| {
-            let bytes = blaze_scope::names_record::encode(done.names, scratch.alloc())
+            let bytes = blaze_scope::names_record::encode(blaze_own::Arena::of(scratch), done.names)
                 .map_err(|error| unwritten("names", std::format!("{error:?}")))?;
             let digest = ContentId::of(NAMES_OUT_DOMAIN, &bytes);
             append_section(&mut payload, &mut places, 2, &bytes);

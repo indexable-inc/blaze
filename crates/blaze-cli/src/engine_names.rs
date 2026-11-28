@@ -3053,8 +3053,8 @@ pub(crate) mod schedule_test {
             },
         ];
         let solved = resolve_crates(&crates, Sysroot::default(), &sources, &blaze_scope::task::Serial, bump).expect("resolve_crates");
-        let user_names = blaze_scope::names_record::encode(solved.krate(1), alloc).expect("encode user names");
-        let normal_names = blaze_scope::names_record::encode(solved.krate(2), alloc).expect("encode normal names");
+        let user_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(1)).expect("encode user names");
+        let normal_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(2)).expect("encode normal names");
 
         assert!(has_shadowed_test_attr(&user_names, bump), "crate importing user #[proc_macro_attribute] pub fn test must trigger definition_cell reads");
         assert!(!has_shadowed_test_attr(&normal_names, bump), "normal crate using built-in #[test] must not trigger definition_cell reads");
@@ -3131,10 +3131,10 @@ pub(crate) mod schedule_test {
             mk("normal", "/normal/lib.rs", &[]),
         ];
         let solved = resolve_crates(&crates, Sysroot::default(), &sources, &blaze_scope::task::Serial, bump).expect("resolve_crates");
-        let local_names = blaze_scope::names_record::encode(solved.krate(1), alloc).expect("encode local");
-        let import_names = blaze_scope::names_record::encode(solved.krate(2), alloc).expect("encode import");
-        let noprelude_names = blaze_scope::names_record::encode(solved.krate(3), alloc).expect("encode noprelude");
-        let normal_names = blaze_scope::names_record::encode(solved.krate(4), alloc).expect("encode normal");
+        let local_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(1)).expect("encode local");
+        let import_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(2)).expect("encode import");
+        let noprelude_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(3)).expect("encode noprelude");
+        let normal_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), solved.krate(4)).expect("encode normal");
 
         assert!(has_shadowed_expr_macro(&local_names, &[], bump), "local macro_rules! assert_eq must trigger expr-macro shadow guard");
         assert!(has_shadowed_expr_macro(&import_names, &[], bump), "imported use dep_macros::println must trigger expr-macro shadow guard");

@@ -80,7 +80,7 @@ fn keep<'a>(names: &Names<'_>, frame: &'a Frame, alloc: blaze_own::Alloc<'a>) ->
         let file = &c.files[0];
         KeptCrate {
             key: c.key,
-            names: aligned(&names_record::encode(c, alloc).expect("names record"), blaze_own::testing::bump()),
+            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump()),
             items: aligned(&items_record::encode_with(c, names, alloc).expect("items record"), blaze_own::testing::bump()),
             path: frame.alloc_str(file.package.as_str()),
             text: frame.alloc_str(file.text),

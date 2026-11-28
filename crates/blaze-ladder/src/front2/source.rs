@@ -2691,8 +2691,8 @@ mod tests {
         ];
         let solved = resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump)
             .expect("solve test crates");
-        let n0 = aligned(&names_record::encode(&solved.crates()[0], g).expect("encode n0"), bump);
-        let n1 = aligned(&names_record::encode(&solved.crates()[1], g).expect("encode n1"), bump);
+        let n0 = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]).expect("encode n0"), bump);
+        let n1 = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[1]).expect("encode n1"), bump);
         let i0 = aligned(&items_record::encode(&solved.crates()[0], g).expect("encode i0"), bump);
         let i1 = aligned(&items_record::encode(&solved.crates()[1], g).expect("encode i1"), bump);
         let p0 = Verified::check(n0).expect("verify n0");

@@ -1959,7 +1959,7 @@ fn main() {
                 }
                 let bytes: Vec<&'static [u8]> = all
                     .iter()
-                    .map(|c| blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(c.names, g()).unwrap_or_else(|e| panic!("encode: {e:?}")), bump))
+                    .map(|c| blaze_scope::resolve::aligned(&blaze_scope::names_record::encode(blaze_own::testing::arena(), c.names).unwrap_or_else(|e| panic!("encode: {e:?}")), bump))
                     .collect();
                 let keys: Vec<blaze_id::CrateItemKey> = all.iter().map(|c| c.names.key).collect();
                 let read = blaze_scope::names_record::RecordNames::new(&keys, Loaded(bytes), g());

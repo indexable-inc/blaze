@@ -479,7 +479,7 @@ impl Par for FilePar<'_> {
         self.meter.expand_part(part, name, size);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Alloc<'_>)) -> blaze_scope::task::Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> blaze_scope::task::Scratch {
         if self.in_par_map.load(Ordering::Acquire) > 0 {
             // One call's working memory on a parallel worker: its own frame of the serial
             // path's bound ([`CALL_SCRATCH`]), dropped after the call, so the most it holds is
@@ -490,7 +490,7 @@ impl Par for FilePar<'_> {
                 Err(error) => panic!("names: a parallel macro call's scratch frame ({CALL_SCRATCH} bytes) could not be made: {error}"),
             };
             let erased = Erased::new(&local);
-            work(erased.handle());
+            work(erased.arena());
             return blaze_scope::task::Scratch::Reset;
         }
         self.meter.call_scratch(work)

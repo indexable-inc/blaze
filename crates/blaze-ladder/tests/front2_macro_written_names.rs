@@ -185,7 +185,7 @@ fn keep<'a>(names: &Names<'_>, frame: &'a Frame, alloc: Alloc<'a>) -> Kept<'a> {
     Kept(names.crates().iter().map(|c| {
         let [file] = c.files.as_slice() else { panic!("expected one file in {}", c.name) };
         Held {
-            names: aligned(&names_record::encode(c, alloc).expect("encode names"), blaze_own::testing::bump()),
+            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("encode names"), blaze_own::testing::bump()),
             items: aligned(&items_record::encode_with(c, names, alloc).expect("encode items"), blaze_own::testing::bump()),
             file: frame.alloc_str(file.text),
             expansions: frame.alloc(expansion_records::write(c, alloc).expect("encode expansions")),

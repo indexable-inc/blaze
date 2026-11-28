@@ -40,7 +40,7 @@ use blaze_file_items::{Outline, outline};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AString, AVec, Alloc, BString, BVec, Bump};
+use blaze_own::{AString, AVec, Alloc, Arena, BString, BVec, Bump};
 pub use blaze_own::found::{Found, Unread};
 use blaze_surface::{
     Binding, BindingState, BuildError, BuiltinFn, CallShape, CrateRootBuilder, CrateRootView,
@@ -1736,7 +1736,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         let seen = |def: ItemKey, input: &str| par.expand_call(def, input);
         // Where each macro call's working memory is held (lane N5): the Par's scratch, reset
         // after each call, or (`Scratch::Kept`) the crate's allocator.
-        let scratch = |work: &mut dyn FnMut(Alloc<'_>)| par.call_scratch(work);
+        let scratch = |work: &mut dyn FnMut(Arena<'_>)| par.call_scratch(work);
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
         // The cell core solves and writes the scopes. The files' blocks that hold impls are
         // modules before it starts: it is told of them as of any made module. Run `blocks_of`
@@ -1744,8 +1744,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         // the crate's frame.
         par.stage(crate::task::Stage::Solve);
         par.names_part(crate::task::NamesPart::Blocks);
-        crate::task::Scratch::run(&scratch, alloc, |block_scratch| {
-            blocks_of(&base, &run, &low.bodies, None, block_scratch, None);
+        crate::task::Scratch::run(&scratch, Arena::of(bump), |block_scratch| {
+            blocks_of(&base, &run, &low.bodies, None, block_scratch.alloc(), None);
         });
         let places = |m: ItemKey| run.block_places.lock().get(&m).copied();
         let expand_batch = |batch: &[(ItemKey, Def)]| {
@@ -2182,7 +2182,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         let mark = |_: crate::task::Stage| {};
         let part = |_: ExpandPart, _: &str, _: usize| {};
         let seen = |_: ItemKey, _: &str| {};
-        let scratch = |_: &mut dyn FnMut(Alloc<'_>)| crate::task::Scratch::Kept;
+        let scratch = |_: &mut dyn FnMut(Arena<'_>)| crate::task::Scratch::Kept;
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
         make_blocks(&base, &run, core::slice::from_ref(&body.src), body.writer, alloc, None);
         let mut outermost: AVec<'a, ItemKey> = AVec::new_in(alloc);
@@ -2231,9 +2231,9 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         }
         // The crate's own standard prelude (core's, std's) is read as one of its modules.
         let prelude: &[ItemKey] = c.crate_root.head.prelude.and_then(|p| c.chains.get(&p)).map(|up| &up[..]).unwrap_or(&[]);
-        let solved = crate::task::Scratch::run(hook, alloc, |work: Alloc<'_>| {
+        let solved = crate::task::Scratch::run(hook, Arena::of(bump), |work: Arena<'_>| {
             let tree = crate::cells::BodyTree { made: &made, members: &own, places: &places, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
-            crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, c.root, tree, &expand, work, alloc)
+            crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, c.root, tree, &expand, work.alloc(), alloc)
         })
         .map_err(|error| BodySolveError::Cells { body: at, error })?;
         (solved.scopes, solved.made_outside, outermost, finished.read(), enums.read())
@@ -2767,7 +2767,7 @@ fn lower_modules<'a, P: Par>(
                     LowerCx { krate, tools, edition, cfg, walked: tree, procs, entry: entry && i == 0, harness: harness && i == 0, order },
                     fragment,
                     work_out,
-                    scratch,
+                    scratch.alloc(),
                     work_bump,
                 ));
             });
@@ -3261,7 +3261,7 @@ struct FillCx<'r, 'a, 'rp, 'p, S> {
 type PartMark<'r> = &'r dyn Fn(ExpandPart, &str, usize);
 
 /// [`crate::task::Par::call_scratch`] as [`expand_decls`] takes it.
-type CallScratch<'r> = &'r dyn Fn(&mut dyn FnMut(Alloc<'_>)) -> crate::task::Scratch;
+type CallScratch<'r> = &'r dyn Fn(&mut dyn FnMut(Arena<'_>)) -> crate::task::Scratch;
 
 impl<'a, 'p: 'a, S: SourceTexts<'a>> crate::task::Expand for FillCx<'_, 'a, '_, 'p, S> {
     fn expand(&self, request: ExpandRequest) -> crate::task::Expanded {
@@ -3552,7 +3552,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     return ParCallResult::Serial;
                 };
                 let mut res = None;
-                let _ = par.call_scratch(&mut |scratch_alloc| {
+                let _ = par.call_scratch(&mut |scratch| {
                     res = Some(expand_one_par(
                         base,
                         run,
@@ -3561,7 +3561,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                         base_shadowed_slice,
                         attr_plant,
                         attr_order,
-                        scratch_alloc,
+                        scratch.alloc(),
                         par_bump,
                     ));
                 });
@@ -4619,17 +4619,18 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>>(
     last: &core::cell::Cell<Option<ExpandNote<'a>>>,
 ) -> Option<(DeclsBuilder<'a, &'a str>, Option<&'a ExpansionText<'a>>)> {
     let mut out = None;
-    let mut work = |s: Alloc<'_>| out = expand_call(base, run, request, part, seen, refused_env, last, s);
+    let mut work = |s: Arena<'_>| out = expand_call(s, base, run, request, part, seen, refused_env, last);
     if scratch(&mut work) == crate::task::Scratch::Kept {
-        work(base.alloc);
+        work(Arena::of(base.bump));
     }
     out
 }
 
-/// [`expand_decls`]'s one call, its work in `alloc` (a scratch or the crate's allocator), what
+/// [`expand_decls`]'s one call, its work in `arena` (a scratch or the crate's own bump), what
 /// it keeps in `base.alloc` (`home`).
 #[allow(clippy::too_many_arguments, reason = "the call's context, each named")]
 fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
+    arena: Arena<'_>,
     base: &Base<'_, 'a, S>,
     run: &Run<'a, '_, 'p>,
     request: ExpandRequest,
@@ -4637,9 +4638,12 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     seen: &dyn Fn(ItemKey, &str),
     refused_env: &crate::refused::EnvRefusal<'a>,
     last: &core::cell::Cell<Option<ExpandNote<'a>>>,
-    alloc: Alloc<'_>,
 ) -> Option<(DeclsBuilder<'a, &'a str>, Option<&'a ExpansionText<'a>>)> {
-    // `home` keeps what outlives the call; `alloc` is the call's work.
+    // `home` keeps what outlives the call; `arena` is the call's work. The kept entry's bytes
+    // are the one arena-lived output (`kept::write_entry`); every other callee is still
+    // allocator-general and takes the downgrade (`alloc`), until it converts with the scope
+    // group (CONVERT-scope.md, "expand_call").
+    let alloc = arena.alloc();
     let home = base.alloc;
     let home_bump = base.bump;
     let call = request.call;
@@ -5066,7 +5070,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 // The entry's token record counts origins in record tokens of the call's sources.
                 Ok(()) if asked_fits => {
                     let sources = blaze_expand::SourceIndexes::of(def.def(), &call_of, alloc);
-                    blaze_expand::kept::write_entry(&asked, &expansion, &sources.maps(), alloc).ok()
+                    blaze_expand::kept::write_entry(arena, &asked, &expansion, &sources.maps()).ok()
                 }
                 _ => None,
             };
@@ -6385,11 +6389,11 @@ mod parallel_determinism_tests {
             }
         }
 
-        fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> crate::task::Scratch {
+        fn call_scratch(&self, work: &mut dyn FnMut(Arena<'_>)) -> crate::task::Scratch {
             if self.in_map.load(Ordering::Acquire) > 0 {
                 let local = Frame::with_reserve(32 << 20, Tag::Expand).expect("worker scratch");
                 let erased = Erased::new(&local);
-                work(erased.handle());
+                work(erased.arena());
                 return crate::task::Scratch::Reset;
             }
             crate::task::Scratch::Kept
@@ -6498,7 +6502,7 @@ mod parallel_determinism_tests {
             serial_bump,
         )
         .expect("serial resolve");
-        let serial_names = crate::names_record::encode(serial.names, serial_bump.alloc()).expect("serial names record");
+        let serial_names = crate::names_record::encode(blaze_own::Arena::of(serial_bump), serial.names).expect("serial names record");
         let serial_items = crate::items_record::encode(serial.names, serial_bump.alloc()).expect("serial items record");
 
         // Parallel run (4 real OS threads, shared Root-backed Prepares + parallel_bump).
@@ -6522,7 +6526,7 @@ mod parallel_determinism_tests {
             par_bump_local,
         )
         .expect("parallel resolve");
-        let par_names = crate::names_record::encode(parallel.names, par_bump_local.alloc()).expect("par names record");
+        let par_names = crate::names_record::encode(blaze_own::Arena::of(par_bump_local), parallel.names).expect("par names record");
         let par_items = crate::items_record::encode(parallel.names, par_bump_local.alloc()).expect("par items record");
 
         // Verify all 3 parallel stages (lower_modules, macro wave, Cells::scope) actually ran.

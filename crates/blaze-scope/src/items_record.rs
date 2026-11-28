@@ -3859,7 +3859,7 @@ mod twins {
         let names_frame = blaze_mem::Frame::with_reserve(16 << 20, blaze_mem::Tag::Nameres).expect("names encode frame");
         let names_erased = blaze_own::Erased::new(&names_frame);
         let names_bump = names_erased.bump();
-        let names_bytes = crate::names_record::encode(krate, names_bump.alloc()).expect("encode large names record");
+        let names_bytes = crate::names_record::encode(blaze_own::Arena::of(names_bump), krate).expect("encode large names record");
         let names_abandoned = names_frame.abandoned().bytes;
         assert!(
             names_abandoned < u64::try_from(names_bytes.len()).unwrap_or(u64::MAX).saturating_mul(2),

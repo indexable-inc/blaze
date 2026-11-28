@@ -482,7 +482,7 @@ fn write_toolchain(
     for (scope, c) in scopes.iter().zip(toolchain.iter()) {
         let krate = c.name;
         store.put(section_key(world, c.key, "exports"), &scope.record)?;
-        let n = names_record::encode(scope.names, alloc).map_err(|why| TestStoreError::NamesRecord { krate, why })?;
+        let n = names_record::encode(blaze_own::testing::arena(), scope.names).map_err(|why| TestStoreError::NamesRecord { krate, why })?;
         store.put(section_key(world, c.key, "names"), &n)?;
         let i = items_record::encode_with(scope.names, &names, alloc).map_err(|why| TestStoreError::ItemsRecord { krate, why })?;
         store.put(section_key(world, c.key, "items"), &i)?;
@@ -651,7 +651,7 @@ pub fn front_over_records(shelf_dir: &str, user: &'static UserCrate<'static>, al
     let scope = resolve_crate(&crates[0], &deps, sysroot, &own_texts, 0, &Serial, prepares, bump).map_err(|why| TestStoreError::Program { why })?;
     let own: &'static CrateNames<'static> = scope.names;
     let krate = own.name;
-    let names = aligned(&names_record::encode(own, alloc).map_err(|why| TestStoreError::NamesRecord { krate, why })?, bump);
+    let names = aligned(&names_record::encode(blaze_own::testing::arena(), own).map_err(|why| TestStoreError::NamesRecord { krate, why })?, bump);
     let items = aligned(&items_record::encode(own, alloc).map_err(|why| TestStoreError::ItemsRecord { krate, why })?, bump);
     let program_took = program_start.elapsed();
     let files = own.files.iter().map(|f| (leak(f.package.as_str()), f.text)).collect();

@@ -505,7 +505,7 @@ impl Par for ScratchSerial {
         Serial.map(n, f, out);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
         let Ok(mut slot) = self.frame.try_borrow_mut() else {
             return Scratch::Kept;
         };
@@ -514,7 +514,7 @@ impl Par for ScratchSerial {
         };
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         Scratch::Reset
     }

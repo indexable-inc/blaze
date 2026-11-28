@@ -365,7 +365,7 @@ struct Saved<'a>(Vec<CrateRecords<'a>>);
 impl<'a> Saved<'a> {
     fn new<'n: 'a>(names: &Names<'n>, keep: blaze_own::Bump<'a>, scratch: Alloc<'_>) -> Self {
         Self(names.crates().iter().map(|c| CrateRecords {
-            names: aligned(&names_record::encode(c, scratch).expect("names record"), keep),
+            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), keep),
             items: aligned(&items_record::encode_with(c, names, scratch).expect("items record"), keep),
             files: c.files.iter().map(|f| (f.package.as_str(), f.text)).collect(),
             expansions: c.expansions.iter().filter_map(|(key, row)| {

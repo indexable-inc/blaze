@@ -394,7 +394,7 @@ impl Par for CompilePar {
         Serial.map(n, f, out);
     }
 
-    fn call_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+    fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
         // A call made while the scratch is held (a macro call inside one's work): `Kept` tells
         // the asker the Par did not run it, so it runs in the crate's own allocator, the
         // answer the trait has for it (blaze-scope fill.rs `Scratch::Kept`); no result moves.
@@ -403,7 +403,7 @@ impl Par for CompilePar {
         };
         frame.scope(|f| {
             let erased = Erased::new(f);
-            work(erased.handle());
+            work(erased.arena());
         });
         Scratch::Reset
     }
@@ -2762,7 +2762,7 @@ fn compile_unit_in<'a>(
                     kept.names.push(aligned(&fresh.names, bump));
                     kept.items.push(aligned(&fresh.items, bump));
                 } else {
-                    let nr = names_record::encode(c, alloc)
+                    let nr = names_record::encode(blaze_own::Arena::of(bump), c)
                         .map_err(|e| std::format!("names_record encode for `{}`: {e:?}", c.name))?;
                     kept.names.push(aligned(&nr, bump));
                     let ir = items_record::encode(c, alloc)

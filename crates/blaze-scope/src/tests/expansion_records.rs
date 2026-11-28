@@ -197,7 +197,7 @@ fn tables(text: &'static str, alloc: blaze_own::Bump<'static>) -> (Vec<u8>, Vec<
     let a = alloc.alloc();
     let names = solve(text, alloc);
     let (split, directory) = split_of(names, alloc);
-    let names_bytes = crate::names_record::encode(names, a).unwrap_or_else(|e| panic!("the names record: {e:?}"));
+    let names_bytes = crate::names_record::encode(blaze_own::Arena::of(alloc), names).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let items_bytes = crate::items_record::encode(names, a).unwrap_or_else(|e| panic!("the items record: {e:?}"));
     let wholes = [(Section::Names, &names_bytes[..]), (Section::Items, &items_bytes[..]), (Section::Expansions, &split.directory[..])];
     let with = crate_table(names, &names_bytes, &items_bytes, &wholes, alloc).unwrap_or_else(|e| panic!("the cell table: {e:?}"));

@@ -144,7 +144,7 @@ fn fixture(text: &str) -> Fixture {
     let mut kept = Kept::default();
     for c in names.crates().iter() {
         kept.names.push(aligned(
-            &names_record::encode(c, a).unwrap_or_else(|e| panic!("names record: {e:?}")),
+            &names_record::encode(blaze_own::testing::arena(), c).unwrap_or_else(|e| panic!("names record: {e:?}")),
             blaze_own::testing::bump(),
         ));
         kept.items.push(aligned(

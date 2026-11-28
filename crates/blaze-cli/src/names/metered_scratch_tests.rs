@@ -91,7 +91,7 @@ fn run<'o>(mode: CallScratch, text: &str, out: Alloc<'o>) -> Ran<'o> {
     let peak = home.peak();
     let bytes = metered.finish(Label::of(format_args!("fixture")));
     let krate = names.krate(0);
-    let record = blaze_scope::names_record::encode(krate, g).unwrap_or_else(|e| panic!("the names record: {e:?}"));
+    let record = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
     let record = AVec::from_slice_in(&record[..], out);
     let mut made: AVec<'_, (ItemKey, &str, Option<&[u8]>)> = AVec::with_capacity_in(krate.expansions.len(), g);
     made.extend(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins.ok()))));
