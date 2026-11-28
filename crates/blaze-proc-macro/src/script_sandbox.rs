@@ -2208,7 +2208,7 @@ impl System for ScriptSandbox {
         }
     }
 
-    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
+    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<&[u8]> {
         Ok(Err(Errno::INVAL))
     }
 
