@@ -32,7 +32,7 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{NONE, each, filled, Item},
+    dce::{NONE, each, filled, for_each_operand_use, for_each_use, Item},
     value_info::ValueInfo,
 };
 use crate::{
@@ -1269,6 +1269,7 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
         }
 
         // Ensure no loop-body instruction escapes to outside blocks except via exit edge arguments.
+        // An outside block's own `jump`/`br`/`switch` arguments are uses too.
         let mut used_outside = filled(len, false, &alloc);
         for b in 0..blocks {
             let b_u32 = to_u32(b);
@@ -1276,11 +1277,7 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                 continue;
             }
             for inst in view.block(Block(b_u32)) {
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        set_at(&mut used_outside, to_idx(v), true);
-                    }
-                });
+                for_each_use(view, inst, |v| set_at(&mut used_outside, to_idx(v), true));
             }
         }
         let mut has_illegal_escape = false;
@@ -1545,10 +1542,8 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                     if inst == bi || Some(inst) == extra_idx {
                         continue;
                     }
-                    each(view, inst, |item| {
-                        if let Item::Value(v) = item
-                            && (v == p_inst || extra_acc_use == Some(v))
-                        {
+                    for_each_use(view, inst, |v| {
+                        if v == p_inst || extra_acc_use == Some(v) {
                             other_use = true;
                         }
                     });
@@ -1582,10 +1577,8 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                     if inst == bi {
                         continue;
                     }
-                    each(view, inst, |item| {
-                        if let Item::Value(v) = item
-                            && v == p_inst
-                        {
+                    for_each_use(view, inst, |v| {
+                        if v == p_inst {
                             other_use = true;
                         }
                     });
@@ -1661,10 +1654,8 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                 if inst == bi {
                     continue;
                 }
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item
-                        && v == p_inst
-                    {
+                for_each_use(view, inst, |v| {
+                    if v == p_inst {
                         other_use = true;
                     }
                 });
@@ -1924,11 +1915,8 @@ fn find_vectorizable_loop<A: Allocator + Copy>(
                 break;
             }
             set_at(&mut needed, vi, true);
-            each(view, vi, |item| {
-                if let Item::Value(opnd) = item {
-                    stack.push(opnd);
-                }
-            });
+            // Operand-only: `vi` is a vector ALU op, never a terminator, so it has no edge args.
+            for_each_operand_use(view, vi, |opnd| stack.push(opnd));
         }
         if expr_bad {
             continue;
@@ -2537,7 +2525,8 @@ fn find_prefix_scan_loop<A: Allocator + Copy>(
             }
         }
 
-        // Verify no loop instruction escapes outside except `HeaderBody` header params.
+        // Verify no loop instruction escapes outside except `HeaderBody` header params. An
+        // outside block's own `jump`/`br`/`switch` arguments are uses too.
         let mut used_outside = filled(len, false, &alloc);
         for b in 0..blocks {
             let b_u32 = to_u32(b);
@@ -2545,11 +2534,7 @@ fn find_prefix_scan_loop<A: Allocator + Copy>(
                 continue;
             }
             for inst in view.block(Block(b_u32)) {
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        set_at(&mut used_outside, to_idx(v), true);
-                    }
-                });
+                for_each_use(view, inst, |v| set_at(&mut used_outside, to_idx(v), true));
             }
         }
         let mut has_illegal_escape = false;
@@ -2773,27 +2758,25 @@ fn find_prefix_scan_loop<A: Allocator + Copy>(
         if matches!(shape, LoopShape::HeaderBody { .. }) {
             let h_range = view.block(Block(header));
             for inst in h_params.end..(h_range.end - 1) {
-                each(view, inst, |item| {
-                    if let Item::Value(v) = item
-                        && (v == acc_param || v == load_inst || v == acc_update)
-                    {
+                for_each_use(view, inst, |v| {
+                    if v == acc_param || v == load_inst || v == acc_update {
                         bad_uses = true;
                     }
                 });
             }
         }
+        // `body_end` is the terminator: its edge arguments are uses (only `acc_update` on it is
+        // allowed, as the back-edge argument).
         for inst in body_start..=body_end {
-            each(view, inst, |item| {
-                if let Item::Value(v) = item {
-                    if v == load_inst && inst != acc_upd_i {
-                        bad_uses = true;
-                    }
-                    if v == acc_param && inst != acc_upd_i && !(!inclusive && inst == store_i) {
-                        bad_uses = true;
-                    }
-                    if v == acc_update && inst != body_end && !(inclusive && inst == store_i) {
-                        bad_uses = true;
-                    }
+            for_each_use(view, inst, |v| {
+                if v == load_inst && inst != acc_upd_i {
+                    bad_uses = true;
+                }
+                if v == acc_param && inst != acc_upd_i && !(!inclusive && inst == store_i) {
+                    bad_uses = true;
+                }
+                if v == acc_update && inst != body_end && !(inclusive && inst == store_i) {
+                    bad_uses = true;
                 }
             });
         }
@@ -4585,12 +4568,10 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 continue;
             }
             for inst in view.block(Block(b_u32)) {
-                each(&view, inst, |item| {
-                    if let Item::Value(v) = item {
-                        let vi = to_idx(v);
-                        if is_loop_blk(at(&inst_block, vi)) && !(vi >= h_params.start && vi < h_params.end) {
-                            bad = true;
-                        }
+                for_each_use(&view, inst, |v| {
+                    let vi = to_idx(v);
+                    if is_loop_blk(at(&inst_block, vi)) && !(vi >= h_params.start && vi < h_params.end) {
+                        bad = true;
                     }
                 });
             }
@@ -4673,10 +4654,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         for &bi in &body_insts {
             let bi_idx = to_idx(bi);
             if !at(&is_div_lshr, bi_idx) {
-                each(&view, bi_idx, |item| {
-                    if let Item::Value(v) = item
-                        && at(&is_div_umulhi, to_idx(v))
-                    {
+                for_each_use(&view, bi_idx, |v| {
+                    if at(&is_div_umulhi, to_idx(v)) {
                         bad = true;
                     }
                 });
@@ -5007,19 +4986,18 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     if plan.div_sites.iter().any(|ds| ds.lshr_inst == bi) {
                         continue;
                     }
-                    each(&view, to_idx(bi), |item| {
-                        if let Item::Value(v) = item {
-                            let vi = to_idx(v);
-                            let vb = at(&inst_block, vi);
-                            if vb != plan.header && vb != body_blk_id && inv_splats.iter().all(|&(old, _)| old != v) {
-                                let t32 = if let Some(c) = const_u64(&view, vi) {
-                                    push_iconst(&mut func, Ty::I32, c)
-                                } else {
-                                    push_inst(&mut func, Op::Trunc, Flags::NONE, Ty::I32, at(&val_map, vi), 0)
-                                };
-                                let sp = push_inst(&mut func, Op::Splat, Flags::NONE, vec32_ty, t32, 0);
-                                inv_splats.push((v, sp));
-                            }
+                    // Operand-only: `body_insts` are non-terminator ALU ops, so no edge args.
+                    for_each_operand_use(&view, to_idx(bi), |v| {
+                        let vi = to_idx(v);
+                        let vb = at(&inst_block, vi);
+                        if vb != plan.header && vb != body_blk_id && inv_splats.iter().all(|&(old, _)| old != v) {
+                            let t32 = if let Some(c) = const_u64(&view, vi) {
+                                push_iconst(&mut func, Ty::I32, c)
+                            } else {
+                                push_inst(&mut func, Op::Trunc, Flags::NONE, Ty::I32, at(&val_map, vi), 0)
+                            };
+                            let sp = push_inst(&mut func, Op::Splat, Flags::NONE, vec32_ty, t32, 0);
+                            inv_splats.push((v, sp));
                         }
                     });
                 }
@@ -5207,14 +5185,13 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     if plan.div_sites.iter().any(|ds| ds.lshr_inst == bi) {
                         continue;
                     }
-                    each(&view, to_idx(bi), |item| {
-                        if let Item::Value(v) = item {
-                            let vi = to_idx(v);
-                            let vb = at(&inst_block, vi);
-                            if vb != plan.header && vb != body_blk_id && inv_splats.iter().all(|&(old, _)| old != v) {
-                                let sp = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, at(&val_map, vi), 0);
-                                inv_splats.push((v, sp));
-                            }
+                    // Operand-only: `body_insts` are non-terminator ALU ops, so no edge args.
+                    for_each_operand_use(&view, to_idx(bi), |v| {
+                        let vi = to_idx(v);
+                        let vb = at(&inst_block, vi);
+                        if vb != plan.header && vb != body_blk_id && inv_splats.iter().all(|&(old, _)| old != v) {
+                            let sp = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, at(&val_map, vi), 0);
+                            inv_splats.push((v, sp));
                         }
                     });
                 }
