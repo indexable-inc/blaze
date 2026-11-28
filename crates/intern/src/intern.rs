@@ -12,7 +12,7 @@
 //!
 //! Safe code: the typed store and the handle's pointer are [`crate::typed`]'s.
 
-use std::{
+use core::{
     fmt::{self, Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
