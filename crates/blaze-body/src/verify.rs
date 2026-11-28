@@ -876,7 +876,7 @@ fn terminator(b: &BodyRef<'_>, x: Block) -> Result<(), VerifyError> {
 /// of `held`: the read would then answer, and the panic would not come.
 #[cfg(test)]
 mod held_tests {
-    use std::alloc::Global;
+    use blaze_own::testing::TestHeap;
 
     use super::*;
 
@@ -885,7 +885,7 @@ mod held_tests {
     #[test]
     #[should_panic(expected = "invariant verified-rows")]
     fn a_statement_past_the_body_names_the_invariant() {
-        let b = crate::parse(ONE_BLOCK, Global).unwrap_or_else(|e| panic!("{e:?}"));
+        let b = crate::parse(ONE_BLOCK, TestHeap).unwrap_or_else(|e| panic!("{e:?}"));
         let v = verify(&b).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(v.stmt(Stmt(0)).kind, StmtKind::Return, "a row of the body reads");
         let _ = v.stmt(Stmt(v.stmts()));
@@ -894,7 +894,7 @@ mod held_tests {
     #[test]
     #[should_panic(expected = "invariant verified-rows")]
     fn an_asm_text_past_the_data_names_the_invariant() {
-        let b = crate::parse(ONE_BLOCK, Global).unwrap_or_else(|e| panic!("{e:?}"));
+        let b = crate::parse(ONE_BLOCK, TestHeap).unwrap_or_else(|e| panic!("{e:?}"));
         let v = verify(&b).unwrap_or_else(|e| panic!("{e:?}"));
         // Was `""`: an empty template read as the body's.
         let _ = v.asm_str(0, 1);

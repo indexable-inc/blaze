@@ -5,7 +5,9 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+# bstd's edition: `std` names bstd (crates/blaze-std); the library stays `#![no_std]` on core and
+# blaze-own, and its tests take the test heap from blaze-own, naming no `std`.
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -15,6 +17,8 @@ doctest = false
 
 # core only beside the crates it names; the allocator is a value the caller passes in.
 [dependencies]
+# bstd, the `std` of the blaze edition (the library names none of it: `#![no_std]`).
+blaze-std.workspace = true
 # `Vec`: every table, in the allocator the builder is given.
 blaze-own.workspace = true
 # `PTy`, `ItemKey`, `List`, `ExprId`, `PatId`, `Mutbl`: the checked record's portable types and
@@ -28,6 +32,10 @@ blaze-format-core.workspace = true
 blaze-hash.workspace = true
 # A byte constant's digits in the text form, written and read back.
 blaze-hex.workspace = true
+
+[dev-dependencies]
+# `testing::TestHeap`: the tests' allocator, in place of `Global`.
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

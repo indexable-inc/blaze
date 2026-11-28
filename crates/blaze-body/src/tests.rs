@@ -1,9 +1,8 @@
 //! The body's tests, written in the text form: a body with an unwind path verifies, each
 //! [`VerifyError`] has a body that triggers exactly it, and the text and the record round trip.
 
-use std::alloc::Global;
-use std::string::String;
-
+use blaze_own::testing::TestHeap;
+use blaze_own::{CollectIn as _, String};
 use blaze_typeck::{PNode, PTys, UintTy};
 
 use crate::body::{List, Mutbl, PTy};
@@ -13,24 +12,24 @@ use crate::{
     Span, Stmt, StmtKind, Table, Unwind, VerifyError, encode, open, try_encode, verify, verify_ref,
 };
 
-fn parse(text: &str) -> Body<Global> {
-    crate::parse(text, Global).unwrap_or_else(|e| panic!("{e:?} in:\n{text}"))
+fn parse(text: &str) -> Body<TestHeap> {
+    crate::parse(text, TestHeap).unwrap_or_else(|e| panic!("{e:?} in:\n{text}"))
 }
 
-fn print(b: crate::BodyRef<'_>) -> String {
-    let mut out = String::new();
+fn print(b: crate::BodyRef<'_>) -> String<TestHeap> {
+    let mut out = String::new_in(TestHeap);
     crate::print(&b, &mut out).expect("a parsed body prints");
     out
 }
 
-fn refused(b: &Body<Global>) -> VerifyError {
+fn refused(b: &Body<TestHeap>) -> VerifyError {
     match verify(b) {
         Ok(_) => panic!("verify accepted:\n{}", print(b.view())),
         Err(e) => e,
     }
 }
 
-fn accepted(b: &Body<Global>) {
+fn accepted(b: &Body<TestHeap>) {
     if let Err(e) = verify(b) {
         panic!("verify refused {e:?}:\n{}", print(b.view()));
     }
@@ -148,11 +147,11 @@ fn text_round_trips() {
 fn record_round_trips() {
     for text in [STRAIGHT, SWITCH, SUSPEND, UNWIND] {
         let b = parse(text);
-        let bytes = encode(&b.view(), Global);
+        let bytes = encode(&b.view(), TestHeap);
         let read = open(&bytes).expect("a written record opens");
         assert!(verify_ref(read).is_ok(), "the record of\n{text}is refused: {:?}", verify_ref(read).err());
         assert_eq!(print(read), text);
-        assert_eq!(encode(&read, Global).as_slice(), bytes.as_slice());
+        assert_eq!(encode(&read, TestHeap).as_slice(), bytes.as_slice());
     }
 }
 
@@ -353,8 +352,8 @@ bb0:
 ";
 
 /// Builds a body against [`LACKS`] whose return type is `(u32, bool)`.
-fn overlay_built() -> Body<Global> {
-    let mut b = BodyBuilder::new_with_types_in(PTys::flat(&LACKS, &[]), Global);
+fn overlay_built() -> Body<TestHeap> {
+    let mut b = BodyBuilder::new_with_types_in(PTys::flat(&LACKS, &[]), TestHeap);
     let l = b.intern_list(&[PTy(1), PTy(0)]).expect("both entries are the record's");
     let pair = b.intern_ty(PNode::Tuple(l)).expect("a tuple of the record's types");
     b.new_local(LocalDecl { ty: pair, kind: LocalKind::Return, mutbl: Mutbl::Not });
@@ -369,7 +368,7 @@ fn overlay_built() -> Body<Global> {
 /// overlay. Prints [`OVERLAY`]'s `ty t2 = tuple <0,2>`.
 #[test]
 fn intern_ty_overlays_what_the_record_lacks() {
-    let mut b = BodyBuilder::new_with_types_in(PTys::flat(&LACKS, &[]), Global);
+    let mut b = BodyBuilder::new_with_types_in(PTys::flat(&LACKS, &[]), TestHeap);
     let l = b.intern_list(&[PTy(1), PTy(0)]).expect("in range");
     assert_eq!(l, List { start: 0, len: 2 });
     let pair = b.intern_ty(PNode::Tuple(l)).expect("in range");
@@ -379,7 +378,7 @@ fn intern_ty_overlays_what_the_record_lacks() {
     assert_eq!(b.intern_ty(PNode::Bool), Ok(PTy(0)));
     assert_eq!(b.body().view().own_tys(), 1);
 
-    let mut b = BodyBuilder::new_with_types_in(PTys::flat(&HAS, &HAS_LISTS), Global);
+    let mut b = BodyBuilder::new_with_types_in(PTys::flat(&HAS, &HAS_LISTS), TestHeap);
     let l = b.intern_list(&[PTy(1), PTy(0)]).expect("in range");
     assert_eq!(b.intern_ty(PNode::Tuple(l)), Ok(PTy(2)));
     assert_eq!(b.body().view().ty_base(), None);
@@ -392,13 +391,13 @@ fn intern_ty_overlays_what_the_record_lacks() {
     assert_eq!(v.ty(&record, PTy(2)), Ok(PNode::Tuple(List { start: 0, len: 2 })));
     assert_eq!(v.ty(&record, PTy(1)), Ok(PNode::Uint(UintTy::U32)));
     let entries = v.ty_list(&record, List { start: 0, len: 2 }).expect("the overlay's list");
-    assert_eq!(entries.iter().collect::<std::vec::Vec<_>>(), [PTy(1), PTy(0)]);
+    assert_eq!(entries.iter().collect_in(TestHeap), [PTy(1), PTy(0)]);
 }
 
 /// `intern_ty` with no record table is refused by name, and the refusal is kept.
 #[test]
 fn intern_ty_needs_the_record() {
-    let mut b = BodyBuilder::new_in(Global);
+    let mut b = BodyBuilder::new_in(TestHeap);
     assert_eq!(b.intern_ty(PNode::Bool), Err(crate::BuildError::NoTypeTable));
     assert_eq!(b.error(), Some(crate::BuildError::NoTypeTable));
 }
@@ -409,14 +408,14 @@ fn overlay_round_trips() {
     let b = parse(OVERLAY);
     accepted(&b);
     assert_eq!(print(b.view()), OVERLAY);
-    let bytes = encode(&b.view(), Global);
+    let bytes = encode(&b.view(), TestHeap);
     let read = open(&bytes).expect("a written record opens");
     assert!(verify_ref(read).is_ok());
     assert_eq!(print(read), OVERLAY);
-    assert_eq!(encode(&read, Global).as_slice(), bytes.as_slice());
-    let tried = try_encode(&read, Global).expect("far under 2 GiB");
+    assert_eq!(encode(&read, TestHeap).as_slice(), bytes.as_slice());
+    let tried = try_encode(&read, TestHeap).expect("far under 2 GiB");
     assert_eq!(tried.as_slice(), bytes.as_slice());
-    assert_eq!(encode(&overlay_built().view(), Global).as_slice(), bytes.as_slice());
+    assert_eq!(encode(&overlay_built().view(), TestHeap).as_slice(), bytes.as_slice());
 }
 
 /// An overlay type naming a type after itself: `TypeChild { ty: PTy(2), child: PTy(5) }`.
@@ -454,7 +453,7 @@ fn set_discriminant_and_deinit_round_trip() {
     assert!(v.place(one).of_drop_type);
     assert_eq!(v.stmt(Stmt(0)).kind, StmtKind::Deinit(one));
     assert_eq!(v.stmt(Stmt(1)).kind, StmtKind::SetDiscriminant { place: one, variant: 2 });
-    let bytes = encode(&b.view(), Global);
+    let bytes = encode(&b.view(), TestHeap);
     let read = open(&bytes).expect("a written record opens");
     assert!(verify_ref(read).is_ok());
     assert_eq!(print(read), SET_DISCR);
@@ -478,7 +477,7 @@ fn set_discriminant_and_deinit_bad_place() {
 /// one id; a string of another type is another.
 #[test]
 fn places_and_constants_intern() {
-    let mut b = BodyBuilder::new_in(Global);
+    let mut b = BodyBuilder::new_in(TestHeap);
     let l = b.new_local(LocalDecl { ty: PTy(0), kind: LocalKind::Return, mutbl: Mutbl::Not });
     let root = b.local_place(l);
     let field = Proj::Field { index: 0, ty: PTy(1) };
