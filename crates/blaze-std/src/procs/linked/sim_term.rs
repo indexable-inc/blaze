@@ -10,7 +10,6 @@
 //! boundary is [`Message::Closed`], inside one [`ChannelError::Torn`]), the model's
 //! simplification; the tests that use it send nothing after the forward.
 
-use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::time::Duration;
 

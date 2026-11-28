@@ -20,7 +20,6 @@
 //! the loop cannot step the child after its end, and the test reads the child's record
 //! ([`SimChild::killed`], [`SimChild::answers`]) once the loop has returned.
 
-use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::time::Duration;
 
