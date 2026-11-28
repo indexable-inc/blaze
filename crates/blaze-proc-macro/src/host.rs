@@ -82,7 +82,9 @@ use std::{
 use blaze_expand::{Edition, HostAsk, HostError, HostWhy, ProcCall, ProcLimit, Produced, ReadAnswer, ReadKind, Reads};
 use blaze_own::Alloc;
 use blaze_wasi::{Stop, W32, W64, Width};
-use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OperatorCost, OptLevel, ResourceLimiter, Store, Trap, TypedFunc, Val, WasmBacktraceDetails, WasmTy};
+use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OperatorCost, OptLevel, Store, Trap, TypedFunc, Val, WasmBacktraceDetails, WasmTy};
+
+use crate::wasmtime_edge::{Fault, Guest, Limiter, fault};
 
 use crate::{
     module::{Exported, ModuleRecord, sha256_hex},
@@ -100,9 +102,6 @@ const IMPORTS_64: &str = "blaze_proc_macro_64";
 
 /// The deepest a module's stack may grow.
 pub const MAX_WASM_STACK: usize = 4 << 20;
-
-/// The most elements a module's tables may hold.
-const TABLE_MAX: usize = 1 << 20;
 
 /// What one expansion may spend.
 #[derive(Clone, Copy, Debug)]
@@ -683,36 +682,15 @@ pub struct Host {
     bridge_nanos: u64,
 }
 
-struct Limiter {
-    memory: usize,
-    peak: usize,
-    over: bool,
-}
-
-impl ResourceLimiter for Limiter {
-    fn memory_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        if desired > self.memory {
-            self.over = true;
-            return Ok(false);
-        }
-        self.peak = self.peak.max(desired);
-        Ok(true)
-    }
-
-    fn table_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        Ok(desired <= TABLE_MAX)
-    }
-}
-
 fn stopped() -> wasmtime::Error {
-    wasmtime::Error::msg("a call of the host stopped the expansion")
+    fault(Fault::HostStopped(Guest::Expansion))
 }
 
 /// Runs `f` on the module's memory and the call's [`Host`]; a [`Stop`] it returns is kept and
 /// ends the instance.
 fn with<R>(caller: &mut Caller<'_, Host>, f: impl FnOnce(&mut [u8], &mut Host) -> Result<R, Stop>) -> wasmtime::Result<R> {
     let Some(memory) = caller.data().memory else {
-        return Err(wasmtime::Error::msg("the module called the host before its memory was found"));
+        return Err(fault(Fault::CalledBeforeMemory(Guest::Expansion)));
     };
     let (mem, host) = memory.data_and_store_mut(caller);
     match f(mem, host) {
@@ -1050,7 +1028,7 @@ impl Runtime {
             server,
             sandbox: Sandbox::new(package),
             memory: None,
-            limiter: Limiter { memory: limits.memory, peak: 0, over: false },
+            limiter: Limiter::new(limits.memory),
             output_limit: limits.output,
             reply: Vec::new(),
             output: None,
@@ -1178,7 +1156,7 @@ fn stopped_by(host: &mut Host, error: &wasmtime::Error, out_of_fuel: bool) -> Re
 fn run(store: &mut Store<Host>, loaded: &Loaded, index: u32, input: &[u8], mark: &mut Mark<'_>) -> wasmtime::Result<()> {
     let instance = loaded.pre.instantiate(&mut *store)?;
     let Some(memory) = instance.get_memory(&mut *store, "memory") else {
-        return Err(wasmtime::Error::msg("the module exports no memory"));
+        return Err(fault(Fault::NoMemory));
     };
     let is_64 = memory.ty(&*store).is_64();
     store.data_mut().memory = Some(memory);
@@ -1188,31 +1166,31 @@ fn run(store: &mut Store<Host>, loaded: &Loaded, index: u32, input: &[u8], mark:
     init.call(&mut *store, ())?;
     mark.lap(Part::Initialize);
     let Some(global) = instance.get_global(&mut *store, &loaded.decls) else {
-        return Err(wasmtime::Error::msg(format!("the module exports no `{}`", loaded.decls)));
+        return Err(fault(Fault::NoGlobal { name: loaded.decls.clone() }));
     };
     let status = if is_64 {
         let Val::I64(decls) = global.get(&mut *store) else {
-            return Err(wasmtime::Error::msg(format!("`{}` is not an i64", loaded.decls)));
+            return Err(fault(Fault::GlobalWidth { name: loaded.decls.clone(), bits: 64 }));
         };
         let alloc: TypedFunc<u64, u64> = instance.get_typed_func(&mut *store, "blaze_proc_macro_alloc")?;
         let expand: TypedFunc<(u64, u32, u64, u64), u32> = instance.get_typed_func(&mut *store, "blaze_proc_macro_expand")?;
         let Ok(len) = u64::try_from(input.len()) else {
-            return Err(wasmtime::Error::msg("its input is more than a 64-bit memory holds"));
+            return Err(fault(Fault::InputTooLarge { bits: 64 }));
         };
         mark.lap(Part::Exports);
         let at = alloc.call(&mut *store, len)?;
-        let offset = usize::try_from(at).map_err(|_| wasmtime::Error::msg("the module returned an allocation address outside host usize"))?;
+        let offset = usize::try_from(at).map_err(|_| fault(Fault::AllocOutsideUsize))?;
         memory.write(&mut *store, offset, input)?;
         mark.lap(Part::Input);
         expand.call(&mut *store, (decls as u64, index, at, len))?
     } else {
         let Val::I32(decls) = global.get(&mut *store) else {
-            return Err(wasmtime::Error::msg(format!("`{}` is not an i32", loaded.decls)));
+            return Err(fault(Fault::GlobalWidth { name: loaded.decls.clone(), bits: 32 }));
         };
         let alloc: TypedFunc<u32, u32> = instance.get_typed_func(&mut *store, "blaze_proc_macro_alloc")?;
         let expand: TypedFunc<(u32, u32, u32, u32), u32> = instance.get_typed_func(&mut *store, "blaze_proc_macro_expand")?;
         let Ok(len) = u32::try_from(input.len()) else {
-            return Err(wasmtime::Error::msg("its input is more than a 32-bit memory holds"));
+            return Err(fault(Fault::InputTooLarge { bits: 32 }));
         };
         mark.lap(Part::Exports);
         let at = alloc.call(&mut *store, len)?;
@@ -1222,12 +1200,12 @@ fn run(store: &mut Store<Host>, loaded: &Loaded, index: u32, input: &[u8], mark:
     };
     match status {
         0 => Ok(()),
-        1 => Err(wasmtime::Error::msg(format!("the module has no macro at index {index}"))),
+        1 => Err(fault(Fault::NoMacroAt { index })),
         status if status & 0xff == 2 => {
             let errno = status >> 8;
             let name = u16::try_from(errno).ok().and_then(|it| blaze_wasi::Errno(it).name()).unwrap_or("?");
-            Err(wasmtime::Error::msg(format!("the shim could not enter its package's folder: {name} (WASI errno {errno})")))
+            Err(fault(Fault::EnterFolder { errno, name }))
         }
-        status => Err(wasmtime::Error::msg(format!("the module returned status {status}, which the shim has not"))),
+        status => Err(fault(Fault::UnknownStatus { status })),
     }
 }

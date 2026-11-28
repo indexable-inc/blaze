@@ -30,7 +30,9 @@ use blaze_build_script::{
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_wasi::{Answer, Errno, Stop, W32, W64, Width};
-use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, ResourceLimiter, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails};
+use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, Store as WasmStore, Trap, TypedFunc, WasmBacktraceDetails};
+
+use crate::wasmtime_edge::{Fault, Guest, Limiter, fault};
 
 use crate::{
     host::{MAX_WASM_STACK, fuel_cost},
@@ -49,9 +51,6 @@ const WASI: &str = <W32 as Width>::MODULE;
 
 /// 64-bit (`memory64`) WASI's module, for the calls `blaze_wasi` leaves out.
 const WASI_64: &str = <W64 as Width>::MODULE;
-
-/// The most elements a module's tables may hold.
-const TABLE_MAX: usize = 1 << 20;
 
 /// Which limit stopped a script.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,39 +171,18 @@ pub struct ScriptHost {
     stop: Option<Stop>,
 }
 
-struct Limiter {
-    memory: usize,
-    peak: usize,
-    over: bool,
-}
-
-impl ResourceLimiter for Limiter {
-    fn memory_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        if desired > self.memory {
-            self.over = true;
-            return Ok(false);
-        }
-        self.peak = self.peak.max(desired);
-        Ok(true)
-    }
-
-    fn table_growing(&mut self, _current: usize, desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
-        Ok(desired <= TABLE_MAX)
-    }
-}
-
 /// Runs `f` on the module's memory and the run's host; a [`Stop`] it returns is kept and ends
 /// the instance.
 fn with<R>(caller: &mut Caller<'_, ScriptHost>, f: impl FnOnce(&mut [u8], &mut ScriptHost) -> Result<R, Stop>) -> wasmtime::Result<R> {
     let Some(memory) = caller.data().memory else {
-        return Err(wasmtime::Error::msg("the script called the host before its memory was found"));
+        return Err(fault(Fault::CalledBeforeMemory(Guest::BuildScript)));
     };
     let (mem, host) = memory.data_and_store_mut(caller);
     match f(mem, host) {
         Ok(it) => Ok(it),
         Err(stop) => {
             host.stop.get_or_insert(stop);
-            Err(wasmtime::Error::msg("a call of the host stopped the build script"))
+            Err(fault(Fault::HostStopped(Guest::BuildScript)))
         }
     }
 }
@@ -497,7 +475,7 @@ impl ScriptRuntime {
         let host = ScriptHost {
             sandbox: ScriptSandbox::new(Arc::clone(&script)),
             memory: None,
-            limiter: Limiter { memory: usize::try_from(limits.memory).unwrap_or(usize::MAX), peak: 0, over: false },
+            limiter: Limiter::new(usize::try_from(limits.memory).unwrap_or(usize::MAX)),
             stop: None,
         };
         let mut store = WasmStore::new(&self.engine, host);
@@ -566,7 +544,7 @@ pub(crate) fn c_inputs<'a>(sandbox: &ScriptSandbox, outputs: &mut Outputs<'a>, a
 fn start(store: &mut WasmStore<ScriptHost>, loaded: &LoadedScript) -> wasmtime::Result<()> {
     let instance = loaded.pre.instantiate(&mut *store)?;
     let Some(memory) = instance.get_memory(&mut *store, "memory") else {
-        return Err(wasmtime::Error::msg("the module exports no memory"));
+        return Err(fault(Fault::NoMemory));
     };
     store.data_mut().memory = Some(memory);
     let start: TypedFunc<(), ()> = instance.get_typed_func(&mut *store, "_start")?;
