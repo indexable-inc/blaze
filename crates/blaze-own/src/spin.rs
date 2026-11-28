@@ -474,6 +474,26 @@ mod tests {
     static TABLE: [OnceCell<u32, OsYield>; 2] =
         [const { OnceCell::new(OnceCellOpts { name: "test.once.table", yielder: OsYield, .. }) }; 2];
 
+    /// The table's shape, asked by no other test: what the constant made is read back on one
+    /// thread (dedup-1127: under eight threads every asker of `TABLE[0]` was `Stuck` after
+    /// its 65536 yields, as if the state were MAKING from the start). Fails here, on one
+    /// thread, when the static's bytes from constant evaluation are not the cell `new` makes
+    /// (a state other than EMPTY, the name or the bound misplaced); passes when the fault is
+    /// the threads'.
+    static FRESH: [OnceCell<u32, OsYield>; 2] =
+        [const { OnceCell::new(OnceCellOpts { name: "test.once.fresh", yielder: OsYield, .. }) }; 2];
+
+    #[test]
+    fn a_constant_made_cell_starts_empty_and_makes_on_one_thread() {
+        for cell in &FRESH {
+            assert_eq!(cell.name(), "test.once.fresh");
+            assert!(cell.get().is_none(), "a constant-made cell holds a value");
+        }
+        assert!(FRESH[0].get_or_try_init(|| Ok::<u32, ()>(7)).ok().copied() == Some(7), "one asker, no other: made, not stuck");
+        assert_eq!(FRESH[0].get().copied(), Some(7));
+        assert_eq!(FRESH[1].get(), None, "the other element was written too");
+    }
+
     /// Eight threads add under the lock; none is lost.
     #[test]
     fn spin_mutex_loses_no_update_under_threads() {
