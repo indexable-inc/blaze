@@ -390,6 +390,11 @@ pub mod term;
 /// reflection, no `Debug` bound), and `expect_ok` / `expect_err`: reached through `bstd::test`.
 #[doc(hidden)]
 pub mod test_asserts;
+/// What a test needs that Rust's std gave it (`say!`, `text!`, the test arena's `List`, `Text`,
+/// `Map`, `Set`, fixtures) and the std-to-bstd rewriter's table: reached through `bstd::test`.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod test_kit;
 /// Civil calendar dates, Unix epoch conversions, strict RFC 3339 parsing/formatting, and human durations.
 pub mod time;
 pub mod trace;
@@ -895,6 +900,26 @@ pub mod test {
     /// deletes `Io::native`. Behind the `testing` feature.
     #[cfg(any(test, feature = "testing"))]
     pub use crate::rt::testing_native::native;
+
+    /// A test's surface on bstd in place of Rust std's (test_kit.rs has the 1:1 table): a line of
+    /// output, a panic as a value with its output suppressed, text and collections in the test
+    /// arena, fixtures. Behind the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::rt::caught::{At, Caught, catch, expect_panic};
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::test_kit::{Disp, Entry, IntoIter, LINE, List, Map, Pairs, Set, Text, collect, owned};
+    #[cfg(any(test, feature = "testing"))]
+    pub use crate::{
+        __bstd_test_fixture as fixture, __bstd_test_fixture_bytes as fixture_bytes, __bstd_test_list as list,
+        __bstd_test_map as map, __bstd_test_say as say, __bstd_test_say_err as say_err, __bstd_test_set as set,
+        __bstd_test_text as text,
+    };
+    /// The test arena the containers live in: never freed, the test process's (test_kit.rs).
+    #[cfg(any(test, feature = "testing"))]
+    pub use blaze_own::testing::arena;
+    /// The parts a `say!`/`text!` takes beyond plain values.
+    #[cfg(any(test, feature = "testing"))]
+    pub use blaze_text::{Dbg, Fixed, Hex, Show, show_with};
 
     /// The model checker's shims, with std's API: a crate's code switches to them under
     /// `cfg(blaze_check)`.

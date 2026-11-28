@@ -51,6 +51,9 @@ pub use launch::{SPEC_MARK, SPEC_MARK_VALUE, launch, launch_with};
 // A test's native world, from a test's root of real-OS authority (`bstd::test::native`).
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing_native;
+// A test's panic as a value (`bstd::test::catch`, `expect_panic`), its output suppressed.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod caught;
 
 /// The baseline threads the native driver runs file calls on where it has a pool (kqueue, IOCP):
 /// scaled up to [`MAX_FILE_THREADS`] on wide-core hosts ([`machine::file_threads`], std.md).
