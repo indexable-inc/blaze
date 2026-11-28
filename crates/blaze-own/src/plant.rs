@@ -41,6 +41,9 @@ pub(crate) enum Plant {
     /// An `Inline` buffer grows any of its blocks in place (`ExtendTop`), not only the newest:
     /// the grown block runs over the blocks after it.
     ExtendIgnoresTop,
+    /// `FrameSortedMap`'s insert of a new key puts it at the end, not where the search left
+    /// off, so the keys stop being sorted.
+    FrameSortedInsertAppends,
 }
 
 std::thread_local! {

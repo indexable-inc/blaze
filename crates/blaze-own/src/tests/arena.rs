@@ -12,6 +12,7 @@
 //! | `FrameString` | `Plant::FrameStringTruncateKeepsLen` | frame_string.rs, `FrameString::truncate`: `return;` under the plant |
 //! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant, and `grow_in_place`'s early return |
 //! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
+//! | `FrameSortedMap` | `Plant::FrameSortedInsertAppends` | frame_sorted.rs, `FrameSortedMap::put`: the `at` the search gave (the plant puts a new key at the end) |
 //!
 //! Growth asks the arena first to grow the block where it lies ([`crate::ExtendTop`]), which
 //! only its newest block may: `two_arenas_case` holds that over two vectors and two arenas of
@@ -35,7 +36,7 @@ use blaze_sim::{Broke, Tape};
 
 use super::{Counting, Token, bounds, cases, panics, same, tokens};
 use crate::{
-    Alloc, AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameString, FrameVec, Inline,
+    Alloc, AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameSortedMap, FrameSortedSet, FrameString, FrameVec, Inline,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
 };
@@ -938,4 +939,103 @@ fn frame_deque_refusals_keep_the_ring() {
     q.push_back(&arena, 4);
     assert!(q.iter().copied().eq([1, 2, 3, 4]), "the room a pop left wraps");
     counted.inner().assert_never_freed();
+}
+
+// ---------------------------------------------------------------------------------------------
+// `FrameSortedMap` and `FrameSortedSet`.
+
+/// A sorted map of `u16` to `Token` against a `BTreeMap` of the values, and a sorted set of the
+/// keys against a `BTreeSet`: insert, get-or-insert, entry, remove, pop, retain, range, every
+/// key looked up and the walk compared in order after every step; no arena call-back.
+fn frame_sorted_case(tape: &Tape) -> Result<(), Broke> {
+    tokens::fresh();
+    in_arena(|arena| {
+        let mut ours: FrameSortedMap<'_, u16, Token> = FrameSortedMap::new();
+        let mut set: FrameSortedSet<'_, u16> = FrameSortedSet::new();
+        let mut model: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
+        let keys = 1 + tape.below(60, "keys") as u16;
+        for _ in 0..tape.index(80, "steps") {
+            let key = tape.below(u64::from(keys), "key") as u16;
+            let v = tape.below(1000, "value");
+            match tape.below(8, "op") {
+                0 | 1 => {
+                    let old = ours.insert(&arena, key, Token::new(v)).map(|t| t.value);
+                    if old != model.insert(key, v) {
+                        return Err(Broke::Oracle(format!("insert {key}: the old value differs from the model")));
+                    }
+                    if set.insert(&arena, key) == old.is_some() {
+                        return Err(Broke::Oracle(format!("set insert {key}: newness differs from the model")));
+                    }
+                }
+                2 => {
+                    let got = ours.get_or_insert_with(&arena, &key, |k| (*k, Token::new(v))).value;
+                    let want = *model.entry(key).or_insert(v);
+                    set.insert(&arena, key);
+                    if got != want {
+                        return Err(Broke::Oracle(format!("get_or_insert_with {key}: {got}, differs from the model's {want}")));
+                    }
+                }
+                3 => {
+                    let got = ours.entry(&arena, key).and_modify(|t| t.value += 7).or_insert_with(|| Token::new(v)).value;
+                    let want = *model.entry(key).and_modify(|held| *held += 7).or_insert(v);
+                    set.insert(&arena, key);
+                    if got != want {
+                        return Err(Broke::Oracle(format!("entry {key}: {got}, differs from the model's {want}")));
+                    }
+                }
+                4 | 5 => {
+                    let got = ours.remove(&key).map(|t| t.value);
+                    if got != model.remove(&key) || set.remove(&key) != got.is_some() {
+                        return Err(Broke::Oracle(format!("remove {key}: differs from the model")));
+                    }
+                }
+                6 => {
+                    let first = tape.coin("first");
+                    let got = if first { ours.pop_first() } else { ours.pop_last() }.map(|(k, t)| (k, t.value));
+                    let want = if first { model.pop_first() } else { model.pop_last() };
+                    if let Some((k, _)) = got {
+                        set.remove(&k);
+                    }
+                    if got != want {
+                        return Err(Broke::Oracle(format!("pop: {got:?}, differs from the model's {want:?}")));
+                    }
+                }
+                _ => {
+                    let m = 2 + tape.below(3, "m") as u16;
+                    ours.retain(|k, _| k % m != 0);
+                    set.retain(|k| k % m != 0);
+                    model.retain(|k, _| k % m != 0);
+                }
+            }
+            let walked: StdVec<(u16, u64)> = ours.iter().map(|(k, t)| (*k, t.value)).collect();
+            let modelled: StdVec<(u16, u64)> = model.iter().map(|(k, v)| (*k, *v)).collect();
+            if walked != modelled || !set.iter().copied().eq(model.keys().copied()) {
+                return Err(Broke::Oracle(format!("the walk {walked:?} differs from the model's {modelled:?}")));
+            }
+            for probe in 0..keys {
+                if ours.get(&probe).map(|t| t.value) != model.get(&probe).copied() || set.contains(&probe) != model.contains_key(&probe) {
+                    return Err(Broke::Oracle(format!("get {probe}: differs from the model")));
+                }
+            }
+            let (lo, hi) = (key / 2, key);
+            if !ours.range(lo..hi).map(|(k, t)| (*k, t.value)).eq(model.range(lo..hi).map(|(k, v)| (*k, *v))) {
+                return Err(Broke::Oracle(format!("range {lo}..{hi}: differs from the model")));
+            }
+            tokens::check(model.len())?;
+        }
+        drop(ours);
+        tokens::check(0)
+    })
+}
+
+#[test]
+fn frame_sorted_map_and_set_match_std() {
+    blaze_sim::check(cases(300), frame_sorted_case);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_sorted_map_and_set_match_std`")]
+fn the_oracle_catches_a_sorted_insert_that_appends() {
+    let run = |tape: &Tape, p: Plant| plant::with(p, || frame_sorted_case(tape));
+    blaze_sim::control(cases(300), Plant::Clean, Plant::FrameSortedInsertAppends, "differs from the model", run);
 }
