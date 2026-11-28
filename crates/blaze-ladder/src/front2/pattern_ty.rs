@@ -58,7 +58,9 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
             return Err(Why::Unsupported("an `impl Trait` a type macro writes outside a fn's return type", r));
         }
         // The expansion is a text of its own, read at `env.module`: the item's marks are not
-        // its tokens' (front2 item_site.rs).
+        // its tokens' (front2 item_site.rs). Its words' marks (the item's words its input
+        // passed on, and the ones the macros wrote) are in its own view, which `resolve_at`
+        // reads first (`View::mark_of_path`; type_expand.rs `expand_type_text`).
         let own = Builder { resolver: crate::resolve::Paths { names: self.resolver.names }, heads: self.heads, marks: None };
         let own_env = Env { anon: &[], ..*env };
         match sink {

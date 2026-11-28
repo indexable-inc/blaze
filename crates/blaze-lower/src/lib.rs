@@ -127,7 +127,7 @@ pub use crate::driver::{
 };
 pub use crate::form::*;
 pub use crate::machine::Mode;
-pub use crate::type_text::{TypeTextRefused, lower_type_text, lower_type_text_expanding};
+pub use crate::type_text::{TypeTextRefused, lower_type_text, lower_type_text_expanding, lower_type_text_expanding_marked};
 
 /// The domain of [`signature_key`], a subject key: what is asked, never which code answers
 /// (decision D105: a cache of lowered records mixes in the lowering's `ProducerId`). Its number
