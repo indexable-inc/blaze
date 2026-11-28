@@ -35,7 +35,7 @@ use crate::{
     coroutine::{CoroutineError, PANICKED, Plant, Saved, Shape, Split, StateField, split, split_planted},
     func::{Conv, RefId, RefKind, SigId, SlotId, SlotKind},
     op::Target,
-    parse, print, verify,
+    parse_in, print, verify,
 };
 
 /// The bytes of the two `i64` upvars every body here has.
@@ -989,7 +989,7 @@ fn a_suspend_reads_back_and_its_blocks_take_no_parameters() {
     let func = body(false).expect("a suspend to plain blocks is LIR");
     let text = print(func.view());
     assert!(text.contains("suspend 0") && text.contains("cancelled"), "{text}");
-    assert_eq!(parse(&text).expect("the text parses").view(), func.view());
+    assert_eq!(parse_in(&text, TestHeap).expect("the text parses").view(), func.view());
     match body(true) {
         Err(BuildError::Verify(error)) => {
             assert_eq!(error.rule, "a suspend whose resume or cancel block has parameters or is a landing block");
