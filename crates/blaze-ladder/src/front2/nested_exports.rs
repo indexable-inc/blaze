@@ -616,8 +616,8 @@ fn rule_refusal(top: &str, refusal: NestedRefusal<'_>) -> Front2Refusal {
 }
 
 /// Crate 0's free fns, consts and statics whose text can hold an export, in key order.
-fn tops<'n, S: NamesSource<'n>>(names: S) -> Result<Vec<LibKey, Global>, Front2Refusal> {
-    let mut keys: Vec<LibKey, Global> = Vec::new_in(Global);
+fn tops<'n, S: NamesSource<'n>>(names: S, alloc: Alloc<'n>) -> Result<Vec<LibKey, Alloc<'n>>, Front2Refusal> {
+    let mut keys: Vec<LibKey, Alloc<'n>> = Vec::new_in(alloc);
     let listed = names.each_item(0, &mut |key, _module| {
         if matches!(names.kind_of_item(key), Some(ItemKind::Function | ItemKind::Const | ItemKind::Static)) && names.member_owner(key).is_none() {
             keys.push(key);
@@ -652,7 +652,7 @@ fn walk_top<'n, S: NamesSource<'n>>(names: S, key: LibKey, alloc: Alloc<'n>) -> 
 /// module-level candidates. One needed as the entry whose key the text does not give is
 /// refused by name ([`Unkeyed`]).
 pub(super) fn nested_entries<'n, S: NamesSource<'n>>(names: S, alloc: Alloc<'n>, found: &mut Vec<(u8, LibKey, Box<str>), Global>) -> Result<(), Front2Refusal> {
-    for key in tops(names)? {
+    for key in tops(names, alloc)? {
         let Some((walked, top)) = walk_top(names, key, alloc)? else { continue };
         for e in walked.exports.iter() {
             let rank = match (e.form, e.symbol) {
@@ -674,12 +674,12 @@ pub(super) fn nested_entries<'n, S: NamesSource<'n>>(names: S, alloc: Alloc<'n>,
 /// crate 0 item (an [`LibKey::is_inner`] key); empty for any other entry. Each is lowered
 /// before the entry, in this order, so its local items are kept (locals.rs `Locals::keep`)
 /// and the next one's (at last the entry's) head and text are known.
-pub(super) fn enclosing_bodies<'n, S: NamesSource<'n>>(names: S, alloc: Alloc<'n>, entry: LibKey) -> Result<Vec<LibKey, Global>, Front2Refusal> {
-    let mut out: Vec<LibKey, Global> = Vec::new_in(Global);
+pub(super) fn enclosing_bodies<'n, S: NamesSource<'n>>(names: S, alloc: Alloc<'n>, entry: LibKey) -> Result<Vec<LibKey, Alloc<'n>>, Front2Refusal> {
+    let mut out: Vec<LibKey, Alloc<'n>> = Vec::new_in(alloc);
     if !entry.is_inner() {
         return Ok(out);
     }
-    for key in tops(names)? {
+    for key in tops(names, alloc)? {
         let Some((walked, top)) = walk_top(names, key, alloc)? else { continue };
         for e in walked.exports.iter() {
             if e.key != Ok(entry) {
