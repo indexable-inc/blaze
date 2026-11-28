@@ -2,8 +2,8 @@
 //! `plainString`), and table-driven cases (name, ghostty's file:line, bytes, expected text and
 //! cursor).
 
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_own::planted::Planted;
@@ -113,7 +113,7 @@ pub(crate) fn run_cases(cases: &[Case]) {
         let got = text(&t);
         let at = cursor(&t);
         if got != c.text || at != c.cursor {
-            failed.push(std::format!(
+            failed.push(alloc::format!(
                 "{} ({}):\n  text   {:?}\n  wanted {:?}\n  cursor {:?}, wanted {:?}",
                 c.name,
                 c.at,

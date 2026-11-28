@@ -170,7 +170,7 @@ fn put_hex(w: &mut Wire, mut n: u32) {
 mod tests {
     use super::*;
 
-    fn wire(r: Response) -> std::vec::Vec<u8> {
+    fn wire(r: Response) -> alloc::vec::Vec<u8> {
         r.encode().as_bytes().to_vec()
     }
 

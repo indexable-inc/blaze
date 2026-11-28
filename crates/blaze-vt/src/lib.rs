@@ -30,8 +30,10 @@
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
+// The tests' reference model, expected texts and blaze-sim's `Broken::Harness(String)` use
+// Rust's `alloc` (under the blaze edition `std` names bstd, and Rust's `std` has no name).
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 pub mod color;
 pub mod dcs;

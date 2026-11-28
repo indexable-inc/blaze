@@ -5,7 +5,9 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+# The blaze edition: `std` names bstd and Rust's `std` has no name (toolchain.md section 3), so
+# the crate leaves the root manifest's `std-allow-rust`.
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -14,6 +16,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# bstd, the edition's `std` (a workspace member here, so its line is no `toolchain-crate-named`).
+blaze-std.workspace = true
 # Vec, Box, String with the allocator named (rule 11).
 blaze-own.workspace = true
 # Display width and grapheme clusters of what is printed.

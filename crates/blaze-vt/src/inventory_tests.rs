@@ -1,7 +1,7 @@
 //! One test per row of vt-inventory.md §2 (C0/C1), §3 (ESC), §4 (CSI but SGR), §5 (modes) and
 //! §11 (screen model) that terminal_tests.rs does not already cover. Each names its row.
 
-use std::vec::Vec as StdVec;
+use alloc::vec::Vec as StdVec;
 
 use crate::page::RowPrompt;
 use crate::screen::{Charset, CursorShape, ProtectedMode};
@@ -104,7 +104,7 @@ fn c1_controls_mid_sequence_act_as_esc_fe() {
 fn c1_dcs_osc_sos_pm_apc_open_strings() {
     // Each opens its string; the stubs swallow it and the text after ST prints.
     for opener in [0x90u8, 0x9D, 0x98, 0x9E, 0x9F] {
-        let mut bytes = std::vec![0x1b, b'[', opener];
+        let mut bytes = alloc::vec![0x1b, b'[', opener];
         bytes.extend_from_slice(b"x\x1b\\Y");
         let t = fed(10, 2, &bytes);
         assert_eq!(text(&t), "Y", "opener {opener:#x}");
@@ -372,7 +372,7 @@ fn csi_decscusr_all_values() {
         (6, CursorShape::Bar, false),
     ];
     for (n, shape, blink) in cases {
-        let t = fed(10, 2, std::format!("\x1b[{n} q").as_bytes());
+        let t = fed(10, 2, alloc::format!("\x1b[{n} q").as_bytes());
         assert_eq!((t.screen().cursor.shape, t.mode(Mode::CursorBlinking)), (shape, blink), "{n}");
     }
 }
@@ -543,9 +543,9 @@ fn mode_mouse_off_resets_event_and_format() {
         (1000, 1003, MouseEvents::Normal),
         (1003, 1002, MouseEvents::Any),
     ] {
-        let mut t = fed(10, 2, std::format!("\x1b[?{on}h").as_bytes());
+        let mut t = fed(10, 2, alloc::format!("\x1b[?{on}h").as_bytes());
         assert_eq!(t.flags().mouse_event, ev);
-        t.feed(std::format!("\x1b[?{off}l").as_bytes());
+        t.feed(alloc::format!("\x1b[?{off}l").as_bytes());
         assert_eq!(t.flags().mouse_event, MouseEvents::None);
     }
     for (n, f) in [
@@ -554,7 +554,7 @@ fn mode_mouse_off_resets_event_and_format() {
         (1015, MouseFormat::Urxvt),
         (1016, MouseFormat::SgrPixels),
     ] {
-        let mut t = fed(10, 2, std::format!("\x1b[?{n}h").as_bytes());
+        let mut t = fed(10, 2, alloc::format!("\x1b[?{n}h").as_bytes());
         assert_eq!(t.flags().mouse_format, f);
         t.feed(b"\x1b[?1005l");
         assert_eq!(t.flags().mouse_format, MouseFormat::X10);
@@ -685,7 +685,7 @@ fn screen_scrollback_is_capped_in_bytes() {
     o.scrollback_bytes = 2048;
     let mut t = Terminal::new_in(o, heap()).unwrap();
     for i in 0..500 {
-        t.feed(std::format!("{i}\r\n").as_bytes());
+        t.feed(alloc::format!("{i}\r\n").as_bytes());
     }
     let s = t.screen();
     assert!(s.pages.scrollback() < 100, "scrollback rows {}", s.pages.scrollback());
@@ -703,7 +703,7 @@ fn screen_zero_scrollback_keeps_at_most_one_page_more() {
     o.scrollback_bytes = 0;
     let mut t = Terminal::new_in(o, heap()).unwrap();
     for i in 0..50 {
-        t.feed(std::format!("{i}\r\n").as_bytes());
+        t.feed(alloc::format!("{i}\r\n").as_bytes());
     }
     let s = t.screen();
     assert!(s.pages.scrollback() <= 2 * s.pages.page_rows(), "{}", s.pages.scrollback());

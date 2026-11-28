@@ -3,7 +3,7 @@
 //! reply halves of stream_terminal.zig), one test per vt-inventory.md §12 row this module
 //! owns, and properties.
 
-use std::vec::Vec as StdVec;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::{Alloc, Erased, Inline, Vec, testing};
 
@@ -421,7 +421,7 @@ fn ask(payload: &[u8]) -> StdVec<u8> {
 }
 
 fn hex(s: &[u8]) -> StdVec<u8> {
-    s.iter().flat_map(|b| std::format!("{b:02X}").into_bytes()).collect()
+    s.iter().flat_map(|b| alloc::format!("{b:02X}").into_bytes()).collect()
 }
 
 #[test]
@@ -745,7 +745,7 @@ fn a_refused_reply_leaves_the_buffer_as_it_was() {
             s.bg = Color::Palette(tape.int_in(0..=255u8, "bg"));
         });
         let name_len = tape.int_in(0..=200usize, "title");
-        let title = std::vec![b'x'; name_len];
+        let title = alloc::vec![b'x'; name_len];
         for _ in 0..tape.int_in(1..=12usize, "replies") {
             let before = out.as_slice().to_vec();
             let r = match tape.int_in(0..=4u8, "which") {
@@ -779,17 +779,17 @@ fn decimal_and_hex_match_std() {
         let cw = tape.int_in(0..=u32::MAX, "cw");
         let ch = tape.int_in(0..=u32::MAX, "ch");
         let s = Size { rows, columns: cols, cell_width: cw, cell_height: ch };
-        let want = std::format!(
+        let want = alloc::format!(
             "\x1b[48;{rows};{cols};{};{}t",
             u64::from(rows) * u64::from(ch),
             u64::from(cols) * u64::from(cw)
         );
         eq(bytes(|o| size_report(o, SizeReport::Mode2048, s)), want.as_bytes());
         let id = tape.int_in(0..=u32::MAX, "unit");
-        eq(bytes(|o| da3(o, id)), std::format!("\x1bP!|{id:08X}\x1b\\").as_bytes());
+        eq(bytes(|o| da3(o, id)), alloc::format!("\x1bP!|{id:08X}\x1b\\").as_bytes());
         let (r, g, b) =
             (tape.int_in(0..=255u8, "r"), tape.int_in(0..=255u8, "g"), tape.int_in(0..=255u8, "b"));
-        let want = std::format!(
+        let want = alloc::format!(
             "\x1b]11;rgb:{:04x}/{:04x}/{:04x}\x1b\\",
             u16::from(r) * 257,
             u16::from(g) * 257,

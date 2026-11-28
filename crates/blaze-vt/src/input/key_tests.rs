@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::input::function_keys;
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 const D: KittyFlags = KittyFlags::DISAMBIGUATE;
 const EV: KittyFlags = KittyFlags::REPORT_EVENTS;
@@ -25,7 +25,7 @@ fn kitty_opts(flags: KittyFlags) -> EncodeOpts {
 }
 
 fn enc(event: &KeyEvent<'_>, opts: &EncodeOpts) -> Vec<u8> {
-    let mut buf = std::vec![0u8; max_len(event)];
+    let mut buf = alloc::vec![0u8; max_len(event)];
     encode(event, opts, &mut buf).unwrap().to_vec()
 }
 
@@ -995,7 +995,7 @@ fn pc_style_runs_expand_like_ghostty() {
     for (i, &m) in modifiers.iter().enumerate() {
         assert_eq!(m.legacy_param(), Some(i as u8 + 2));
         for &(key, fmt) in cases {
-            let want = fmt.replace("{}", &std::format!("{}", i + 2));
+            let want = fmt.replace("{}", &alloc::format!("{}", i + 2));
             for cursor_app in [false, true] {
                 let e = KeyEvent { key, mods: m, ..ev() };
                 let o = EncodeOpts { cursor_key_application: cursor_app, ..opts() };
@@ -1058,7 +1058,7 @@ fn every_encoding_fits_max_len() {
     const ACTIONS: [Action; 3] = [Action::Press, Action::Release, Action::Repeat];
     const CHARS: &[char] = &['a', 'A', '\u{10FFFF}', 'ч', '\x7F', '\x1B', ' ', '\u{337}', '\r'];
     blaze_sim::check(blaze_sim::Config::cases(4000), |tape| {
-        let text: std::string::String = tape
+        let text: alloc::string::String = tape
             .vec(0..=6, "text", |t| *t.pick(CHARS, "char").unwrap_or(&'a'))
             .into_iter()
             .collect();
@@ -1086,7 +1086,7 @@ fn every_encoding_fits_max_len() {
             kitty_flags: KittyFlags::from_bits(tape.int_in(0..=31u8, "kitty")),
             macos_option_as_alt: *tape.pick(&ALT_OPTS, "option").unwrap_or(&OptionAsAlt::False),
         };
-        let mut buf = std::vec![0u8; max_len(&e)];
+        let mut buf = alloc::vec![0u8; max_len(&e)];
         assert!(encode(&e, &o, &mut buf).is_ok(), "{e:?} {o:?}");
     });
 }

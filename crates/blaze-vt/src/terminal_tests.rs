@@ -1,7 +1,7 @@
 //! Terminal tests: ghostty's Terminal.zig tests ported (each names its line), the quirks kept
 //! (each names ghostty's line), the HPA/VPA fix, and the replies.
 
-use std::vec::Vec as StdVec;
+use alloc::vec::Vec as StdVec;
 
 use crate::page::Wide;
 use crate::screen::ProtectedMode;
@@ -1064,8 +1064,8 @@ fn decrqm() {
             continue;
         }
         let _ = m;
-        t.feed(std::format!("\x1b[?{n}$p").as_bytes());
-        let want = std::format!("\x1b[?{n};{}$y", if default { 1 } else { 2 });
+        t.feed(alloc::format!("\x1b[?{n}$p").as_bytes());
+        let want = alloc::format!("\x1b[?{n};{}$y", if default { 1 } else { 2 });
         assert_eq!(replies(&mut t), want.as_bytes(), "mode {n}");
     }
 }
@@ -1077,13 +1077,13 @@ fn every_mode_sets_resets_saves_and_restores() {
         let q = if ansi { "" } else { "?" };
         let mut t = term(80, 24);
         assert_eq!(t.mode(m), default, "mode {n} default");
-        t.feed(std::format!("\x1b[{q}{n}h").as_bytes());
+        t.feed(alloc::format!("\x1b[{q}{n}h").as_bytes());
         let expect_on = !(m == Mode::Col132);
         assert_eq!(t.mode(m), expect_on, "mode {n} set");
-        t.feed(std::format!("\x1b[{q}{n}l").as_bytes());
+        t.feed(alloc::format!("\x1b[{q}{n}l").as_bytes());
         assert!(!t.mode(m), "mode {n} reset");
         if !ansi {
-            t.feed(std::format!("\x1b[?{n}h\x1b[?{n}s\x1b[?{n}l\x1b[?{n}r").as_bytes());
+            t.feed(alloc::format!("\x1b[?{n}h\x1b[?{n}s\x1b[?{n}l\x1b[?{n}r").as_bytes());
             assert_eq!(t.mode(m), expect_on, "mode {n} restored");
         }
     }
@@ -1124,7 +1124,7 @@ fn kitty_keyboard_stack() {
     assert_eq!(replies(&mut t), b"\x1b[?0u");
     // Eight pushes evict the oldest.
     for f in 1..=9 {
-        t.feed(std::format!("\x1b[>{f}u").as_bytes());
+        t.feed(alloc::format!("\x1b[>{f}u").as_bytes());
     }
     t.feed(b"\x1b[<7u\x1b[?u");
     assert_eq!(replies(&mut t), b"\x1b[?2u");
@@ -1213,7 +1213,7 @@ fn grapheme_mode_2027() {
     // Terminal.zig:4567 "print multicodepoint grapheme, mode 2027": the family emoji is one
     // wide cell with its codepoints.
     let fam = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
-    let t = fed(80, 2, std::format!("\x1b[?2027h{fam}").as_bytes());
+    let t = fed(80, 2, alloc::format!("\x1b[?2027h{fam}").as_bytes());
     assert_eq!(cursor(&t), (2, 0));
     assert_eq!(text(&t), fam);
     assert_eq!(wide_at(&t, 0, 0), Wide::Wide);
