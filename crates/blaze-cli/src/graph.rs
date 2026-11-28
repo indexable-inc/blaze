@@ -730,7 +730,11 @@ mod tests {
         assert_eq!(grew, 0, "the task's frame grew by the graph's record");
         let other = blaze_own::Erased::new(Global);
         let mut refused = crate::work::Made::new_in(name, &frame);
-        assert!(super::hand_graph(&mut refused, blaze_own::Vec::from_slice_in(&bytes[..16], other.handle())).is_err(), "bytes over another allocator were taken");
+        match super::hand_graph(&mut refused, blaze_own::Vec::from_slice_in(&bytes[..16], other.handle())) {
+            Err(crate::CliError::Text { .. }) => {}
+            Err(other) => panic!("bytes over another allocator were refused otherwise: {other}"),
+            Ok(()) => panic!("bytes over another allocator were taken"),
+        }
         assert!(refused.payload_bytes().unwrap().is_empty(), "a refused hand holds no payload");
         println!("graph record handed: {} bytes, frame grew by {grew}", made.payload_bytes().unwrap().len());
         // A released payload is refused, never read as empty bytes (rule 76).

@@ -1881,8 +1881,11 @@ mod tests {
         let mut torn = LEAVES_MAGIC.to_vec();
         torn.extend_from_slice(&9u32.to_le_bytes());
         torn.extend_from_slice(b"a.r");
-        let refused = Leaves::of(&torn).err().expect("a malformed table of this form is refused");
-        assert!(std::format!("{refused}").contains("leaf table"), "{refused}");
+        match Leaves::of(&torn) {
+            Err(CliError::Leaves(WireError { what: "leaf table", .. })) => {}
+            Err(other) => panic!("a malformed table of this form is refused as a leaf table, not: {other}"),
+            Ok(_) => panic!("a malformed table of this form is refused"),
+        }
     }
 
     /// A stamp with no inode is none: such a file system's stamps prove nothing.
@@ -2109,14 +2112,12 @@ mod tests {
             // SDK resolution errors must propagate through sweep rather than substituting the
             // empty SDK digest and falsely accepting stale no-SDK probe records.
             let failing_sdk = || Err(CliError::Text { what: "simulated SDK resolution I/O failure" });
-            let err = Follow { stamps: &model, plant: Plant::None }
-                .follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), frame)
-                .err()
-                .expect("SDK resolution failure must propagate during c-probe sweep");
-            assert!(
-                std::format!("{err}").contains("simulated SDK resolution I/O failure"),
-                "unexpected SDK sweep error: {err}"
-            );
+            // Matched by variant: the closure's error comes back through `?` unchanged.
+            match Follow { stamps: &model, plant: Plant::None }.follow_served_with_sdk(&cx, &root, Some(&home), None, &last, None, None, Some(&failing_sdk), frame) {
+                Err(CliError::Text { what: "simulated SDK resolution I/O failure" }) => {}
+                Err(other) => panic!("unexpected SDK sweep error: {other}"),
+                Ok(_) => panic!("SDK resolution failure must propagate during c-probe sweep"),
+            }
         }
 
         // Replace ONLY probe A's sealed file with a different answer; probe B stays valid.

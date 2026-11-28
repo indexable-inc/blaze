@@ -1210,7 +1210,11 @@ mod tests {
         assert_eq!(made.payload_bytes().unwrap().as_ptr(), at, "the record reads the payload where it was made: it was copied");
         assert_eq!(grew, 0, "the task's frame grew by the payload");
         let mut again = crate::work::Made::new_in(name, &frame);
-        assert!(super::hand_payload(&mut resolved, &mut again).is_err(), "a second answer of the crate was not refused");
+        match super::hand_payload(&mut resolved, &mut again) {
+            Err(crate::CliError::Text { .. }) => {}
+            Err(other) => panic!("a second answer of the crate was refused otherwise: {other}"),
+            Ok(()) => panic!("a second answer of the crate was not refused"),
+        }
         assert!(again.payload_bytes().unwrap().is_empty(), "a refused answer holds no payload");
         println!("scope payload lent: {} bytes, frame grew by {grew}", made.payload_bytes().unwrap().len());
     }
