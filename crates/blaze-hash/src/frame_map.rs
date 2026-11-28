@@ -77,6 +77,28 @@ impl<'a, K, V> FrameMap<'a, K, V, FixedState> {
     }
 }
 
+// The sized constructors live on `FixedState` alone, as `new` does (std's `HashMap::new` and
+// `with_capacity` on `RandomState`): a defaulted parameter does not drive inference in a
+// value path, so a form generic in `S` left `FrameMap::with_capacity_in(&arena, n)` with its
+// hasher unknown wherever the binding's type was not written. Another hasher sizes through
+// `with_capacity_and_hasher_in(&arena, n, S::default())`.
+impl<'a, K: Eq, V> FrameMap<'a, K, V, FixedState>
+where
+    FixedState: KeyHash<K>,
+{
+    /// An empty map on the tree's fixed seed with room for `capacity` entries: the form of
+    /// `HashMap::with_capacity_in(n, alloc)`.
+    pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameMap<'a, K, V, FixedState>, AllocFailure> {
+        FrameMap::try_with_capacity_and_hasher_in(arena, capacity, FixedState)
+    }
+
+    /// [`FrameMap::try_with_capacity_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameMap<'a, K, V, FixedState> {
+        FrameMap::with_capacity_and_hasher_in(arena, capacity, FixedState)
+    }
+}
+
 impl<'a, K, V, S> FrameMap<'a, K, V, S> {
     /// An empty map on `hasher`: no allocation, no arena.
     #[inline]
@@ -361,24 +383,6 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
             Ok(map) => map,
             Err(failure) => arena.fail(failure),
         }
-    }
-
-    /// An empty map on the default hasher (for `FixedState`, the tree's fixed seed) with room
-    /// for `capacity` entries: the form of `HashMap::with_capacity_in(n, alloc)`.
-    pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameMap<'a, K, V, S>, AllocFailure>
-    where
-        S: Default,
-    {
-        FrameMap::try_with_capacity_and_hasher_in(arena, capacity, S::default())
-    }
-
-    /// [`FrameMap::try_with_capacity_in`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameMap<'a, K, V, S>
-    where
-        S: Default,
-    {
-        FrameMap::with_capacity_and_hasher_in(arena, capacity, S::default())
     }
 
     /// `key`'s hash under the map's hasher.
@@ -904,6 +908,24 @@ impl<'a, K> FrameSet<'a, K, FixedState> {
     }
 }
 
+// On `FixedState` alone, as `FrameMap`'s sized constructors (why: there).
+impl<'a, K: Eq> FrameSet<'a, K, FixedState>
+where
+    FixedState: KeyHash<K>,
+{
+    /// An empty set on the tree's fixed seed with room for `capacity` keys: the form of
+    /// `HashSet::with_capacity_in(n, alloc)`.
+    pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameSet<'a, K, FixedState>, AllocFailure> {
+        Ok(FrameSet { map: FrameMap::try_with_capacity_in(arena, capacity)? })
+    }
+
+    /// [`FrameSet::try_with_capacity_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameSet<'a, K, FixedState> {
+        FrameSet { map: FrameMap::with_capacity_in(arena, capacity) }
+    }
+}
+
 impl<'a, K, S> FrameSet<'a, K, S> {
     /// An empty set on `hasher`.
     #[inline]
@@ -967,24 +989,6 @@ impl<'a, K: Eq, S: KeyHash<K>> FrameSet<'a, K, S> {
     /// An empty set on `hasher` with room for `capacity` keys.
     pub fn try_with_capacity_and_hasher_in(arena: &Arena<'a>, capacity: usize, hasher: S) -> Result<FrameSet<'a, K, S>, AllocFailure> {
         Ok(FrameSet { map: FrameMap::try_with_capacity_and_hasher_in(arena, capacity, hasher)? })
-    }
-
-    /// An empty set on the default hasher with room for `capacity` keys: the form of
-    /// `HashSet::with_capacity_in(n, alloc)`.
-    pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameSet<'a, K, S>, AllocFailure>
-    where
-        S: Default,
-    {
-        FrameSet::try_with_capacity_and_hasher_in(arena, capacity, S::default())
-    }
-
-    /// [`FrameSet::try_with_capacity_in`], panicking with the refusal, naming the arena.
-    #[track_caller]
-    pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameSet<'a, K, S>
-    where
-        S: Default,
-    {
-        FrameSet { map: FrameMap::with_capacity_in(arena, capacity) }
     }
 
     /// Adds `key`: whether it was not held already. A refused growth gives it back with why.

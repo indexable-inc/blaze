@@ -440,26 +440,37 @@ impl<T, I: LenIdx> RawParts<T, I> {
 /// reset or drop. Growth allocates a fresh slice and copies elements without deallocating the old
 /// bump slice. Dropping a `FrameVec` runs element destructors only (elided for non-`Drop` types)
 /// and performs **zero `deallocate` calls**.
-pub struct FrameVec<'id, T, I: LenIdx = u32> {
+///
+/// The width `I` is named by the three aliases, which are how code writes the type:
+/// [`FrameVec`] (`u32`), [`SmallFrameVec`] (`u16`) and [`LargeFrameVec`] (`usize`);
+/// `FrameVecIdx` itself is for code generic over the width. The width is NOT a defaulted
+/// parameter: a default does not drive inference in a value path, so `FrameVec::new()` on a
+/// struct with `I = u32` left `I` unknown wherever the binding's type was not written. Through
+/// an alias the path fixes it (`FrameVec::new()` is `FrameVecIdx::<'_, _, u32>::new()`), and
+/// the constructors stay one generic impl.
+pub struct FrameVecIdx<'id, T, I: LenIdx> {
     raw: RawParts<T, I>,
     _brand: Brand<'id>,
 }
 
+/// 16-byte bump-arena vector (`u32` len/cap, up to `u32::MAX` elements): the default width.
+pub type FrameVec<'id, T> = FrameVecIdx<'id, T, u32>;
+
 /// 12-byte (align 4) bump-arena vector (`u16` len/cap, up to `65,535` elements).
 ///
 /// Packs with a `u32` tag into **16 bytes total**: `size_of::<(u32, SmallFrameVec<'_, T>)>() == 16`.
-pub type SmallFrameVec<'id, T> = FrameVec<'id, T, u16>;
+pub type SmallFrameVec<'id, T> = FrameVecIdx<'id, T, u16>;
 
 /// 24-byte bump-arena vector (`usize` len/cap) for rare > 4 GiB buffers.
-pub type LargeFrameVec<'id, T> = FrameVec<'id, T, usize>;
+pub type LargeFrameVec<'id, T> = FrameVecIdx<'id, T, usize>;
 
 // SAFETY: `FrameVec` uniquely owns its initialized `T` elements (`T: Send`) and holds no allocator
 // reference; its `Drop` only drops `T` elements.
-unsafe impl<T: Send, I: LenIdx> Send for FrameVec<'_, T, I> {}
+unsafe impl<T: Send, I: LenIdx> Send for FrameVecIdx<'_, T, I> {}
 // SAFETY: a shared `&FrameVec` exposes only `&[T]` (`T: Sync`).
-unsafe impl<T: Sync, I: LenIdx> Sync for FrameVec<'_, T, I> {}
+unsafe impl<T: Sync, I: LenIdx> Sync for FrameVecIdx<'_, T, I> {}
 
-impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
+impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Creates an empty `FrameVec` with zero allocations (needs no arena handle).
     #[inline]
     pub const fn new() -> Self {
@@ -750,7 +761,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     }
 }
 
-impl<'id, T, I: LenIdx> Default for FrameVec<'id, T, I> {
+impl<'id, T, I: LenIdx> Default for FrameVecIdx<'id, T, I> {
     #[inline]
     fn default() -> Self {
         Self::new()
@@ -762,7 +773,7 @@ impl<'id, T, I: LenIdx> Default for FrameVec<'id, T, I> {
 // `'id`: the elements sit in the arena borrowed for `'id`, and dropping them reads that memory,
 // so `'id` must be live at the drop (else a vector declared before its frame would drop its
 // elements out of freed blocks: `Arena`'s point 4).
-unsafe impl<'id, #[may_dangle] T, I: LenIdx> Drop for FrameVec<'id, T, I> {
+unsafe impl<'id, #[may_dangle] T, I: LenIdx> Drop for FrameVecIdx<'id, T, I> {
     #[inline]
     fn drop(&mut self) {
         let len = self.raw.len();
@@ -778,7 +789,7 @@ unsafe impl<'id, #[may_dangle] T, I: LenIdx> Drop for FrameVec<'id, T, I> {
     }
 }
 
-impl<T, I: LenIdx> Deref for FrameVec<'_, T, I> {
+impl<T, I: LenIdx> Deref for FrameVecIdx<'_, T, I> {
     type Target = [T];
 
     #[inline]
@@ -787,42 +798,42 @@ impl<T, I: LenIdx> Deref for FrameVec<'_, T, I> {
     }
 }
 
-impl<T, I: LenIdx> DerefMut for FrameVec<'_, T, I> {
+impl<T, I: LenIdx> DerefMut for FrameVecIdx<'_, T, I> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T, I: LenIdx> AsRef<[T]> for FrameVec<'_, T, I> {
+impl<T, I: LenIdx> AsRef<[T]> for FrameVecIdx<'_, T, I> {
     #[inline]
     fn as_ref(&self) -> &[T] {
         self.as_slice()
     }
 }
 
-impl<T, I: LenIdx> AsMut<[T]> for FrameVec<'_, T, I> {
+impl<T, I: LenIdx> AsMut<[T]> for FrameVecIdx<'_, T, I> {
     #[inline]
     fn as_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T, I: LenIdx> Borrow<[T]> for FrameVec<'_, T, I> {
+impl<T, I: LenIdx> Borrow<[T]> for FrameVecIdx<'_, T, I> {
     #[inline]
     fn borrow(&self) -> &[T] {
         self.as_slice()
     }
 }
 
-impl<T, I: LenIdx> BorrowMut<[T]> for FrameVec<'_, T, I> {
+impl<T, I: LenIdx> BorrowMut<[T]> for FrameVecIdx<'_, T, I> {
     #[inline]
     fn borrow_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for FrameVec<'_, T, I> {
+impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for FrameVecIdx<'_, T, I> {
     type Output = Idx::Output;
 
     #[inline]
@@ -831,14 +842,14 @@ impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for FrameVec<'_, T, I> {
     }
 }
 
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for FrameVec<'_, T, I> {
+impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for FrameVecIdx<'_, T, I> {
     #[inline]
     fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
         IndexMut::index_mut(self.as_mut_slice(), index)
     }
 }
 
-impl<'a, T, I: LenIdx> IntoIterator for &'a FrameVec<'_, T, I> {
+impl<'a, T, I: LenIdx> IntoIterator for &'a FrameVecIdx<'_, T, I> {
     type Item = &'a T;
     type IntoIter = slice::Iter<'a, T>;
 
@@ -848,7 +859,7 @@ impl<'a, T, I: LenIdx> IntoIterator for &'a FrameVec<'_, T, I> {
     }
 }
 
-impl<'a, T, I: LenIdx> IntoIterator for &'a mut FrameVec<'_, T, I> {
+impl<'a, T, I: LenIdx> IntoIterator for &'a mut FrameVecIdx<'_, T, I> {
     type Item = &'a mut T;
     type IntoIter = slice::IterMut<'a, T>;
 
@@ -858,45 +869,45 @@ impl<'a, T, I: LenIdx> IntoIterator for &'a mut FrameVec<'_, T, I> {
     }
 }
 
-impl<T: fmt::Debug, I: LenIdx> fmt::Debug for FrameVec<'_, T, I> {
+impl<T: fmt::Debug, I: LenIdx> fmt::Debug for FrameVecIdx<'_, T, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_slice(), f)
     }
 }
 
-impl<T: PartialEq<U>, U, I: LenIdx, J: LenIdx> PartialEq<FrameVec<'_, U, J>>
-    for FrameVec<'_, T, I>
+impl<T: PartialEq<U>, U, I: LenIdx, J: LenIdx> PartialEq<FrameVecIdx<'_, U, J>>
+    for FrameVecIdx<'_, T, I>
 {
     #[inline]
-    fn eq(&self, other: &FrameVec<'_, U, J>) -> bool {
+    fn eq(&self, other: &FrameVecIdx<'_, U, J>) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<[U]> for FrameVec<'_, T, I> {
+impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<[U]> for FrameVecIdx<'_, T, I> {
     #[inline]
     fn eq(&self, other: &[U]) -> bool {
         self.as_slice() == other
     }
 }
 
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<&[U]> for FrameVec<'_, T, I> {
+impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<&[U]> for FrameVecIdx<'_, T, I> {
     #[inline]
     fn eq(&self, other: &&[U]) -> bool {
         self.as_slice() == *other
     }
 }
 
-impl<T: PartialEq<U>, U, I: LenIdx, const N: usize> PartialEq<[U; N]> for FrameVec<'_, T, I> {
+impl<T: PartialEq<U>, U, I: LenIdx, const N: usize> PartialEq<[U; N]> for FrameVecIdx<'_, T, I> {
     #[inline]
     fn eq(&self, other: &[U; N]) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<T: Eq, I: LenIdx> Eq for FrameVec<'_, T, I> {}
+impl<T: Eq, I: LenIdx> Eq for FrameVecIdx<'_, T, I> {}
 
-impl<T: Hash, I: LenIdx> Hash for FrameVec<'_, T, I> {
+impl<T: Hash, I: LenIdx> Hash for FrameVecIdx<'_, T, I> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
@@ -910,28 +921,34 @@ impl<T: Hash, I: LenIdx> Hash for FrameVec<'_, T, I> {
 /// [`UnmanagedVec::free`] or [`DropWith::drop_with`] with the matching `&BrandedAlloc<'id, A>`.
 /// Under blaze's linear-type checker (`docs/v2/plan/design/drop-with.md`), teardown is inserted
 /// automatically whenever a single live `&BrandedAlloc<'id, A>` binding is in scope.
+///
+/// The width `I` is named by the aliases, as [`FrameVecIdx`]'s: [`UnmanagedVec`] (`u32`),
+/// [`SmallUnmanagedVec`] (`u16`), [`LargeUnmanagedVec`] (`usize`).
 #[blaze::linear]
-pub struct UnmanagedVec<'id, T, I: LenIdx = u32> {
+pub struct UnmanagedVecIdx<'id, T, I: LenIdx> {
     raw: RawParts<T, I>,
     _brand: Brand<'id>,
 }
+
+/// 16-byte linear unmanaged vector (`u32` len/cap): the default width.
+pub type UnmanagedVec<'id, T> = UnmanagedVecIdx<'id, T, u32>;
 
 /// 12-byte (align 4) linear unmanaged vector (`u16` len/cap, up to `65,535` elements).
 ///
 /// Packs with a `u32` tag into **16 bytes total**:
 /// `size_of::<(u32, SmallUnmanagedVec<'_, T>)>() == 16`.
-pub type SmallUnmanagedVec<'id, T> = UnmanagedVec<'id, T, u16>;
+pub type SmallUnmanagedVec<'id, T> = UnmanagedVecIdx<'id, T, u16>;
 
 /// 24-byte linear unmanaged vector (`usize` len/cap) for rare > 4 GiB buffers.
-pub type LargeUnmanagedVec<'id, T> = UnmanagedVec<'id, T, usize>;
+pub type LargeUnmanagedVec<'id, T> = UnmanagedVecIdx<'id, T, usize>;
 
 // SAFETY: `UnmanagedVec` uniquely owns its initialized `T` elements (`T: Send`) and backing
 // buffer; any subsequent allocation or free still requires `&BrandedAlloc<'id, A>` for `'id`.
-unsafe impl<T: Send, I: LenIdx> Send for UnmanagedVec<'_, T, I> {}
+unsafe impl<T: Send, I: LenIdx> Send for UnmanagedVecIdx<'_, T, I> {}
 // SAFETY: a shared `&UnmanagedVec` exposes only `&[T]` (`T: Sync`).
-unsafe impl<T: Sync, I: LenIdx> Sync for UnmanagedVec<'_, T, I> {}
+unsafe impl<T: Sync, I: LenIdx> Sync for UnmanagedVecIdx<'_, T, I> {}
 
-impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
+impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// Creates an empty `UnmanagedVec` with zero allocations (needs no allocator handle).
     #[inline]
     pub const fn new() -> Self {
@@ -1258,7 +1275,7 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
 }
 
 impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
-    for UnmanagedVec<'id, T, I>
+    for UnmanagedVecIdx<'id, T, I>
 {
     #[inline]
     #[blaze::consumes]
@@ -1267,7 +1284,7 @@ impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
     }
 }
 
-impl<T, I: LenIdx> Deref for UnmanagedVec<'_, T, I> {
+impl<T, I: LenIdx> Deref for UnmanagedVecIdx<'_, T, I> {
     type Target = [T];
 
     #[inline]
@@ -1276,42 +1293,42 @@ impl<T, I: LenIdx> Deref for UnmanagedVec<'_, T, I> {
     }
 }
 
-impl<T, I: LenIdx> DerefMut for UnmanagedVec<'_, T, I> {
+impl<T, I: LenIdx> DerefMut for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T, I: LenIdx> AsRef<[T]> for UnmanagedVec<'_, T, I> {
+impl<T, I: LenIdx> AsRef<[T]> for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn as_ref(&self) -> &[T] {
         self.as_slice()
     }
 }
 
-impl<T, I: LenIdx> AsMut<[T]> for UnmanagedVec<'_, T, I> {
+impl<T, I: LenIdx> AsMut<[T]> for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn as_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T, I: LenIdx> Borrow<[T]> for UnmanagedVec<'_, T, I> {
+impl<T, I: LenIdx> Borrow<[T]> for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn borrow(&self) -> &[T] {
         self.as_slice()
     }
 }
 
-impl<T, I: LenIdx> BorrowMut<[T]> for UnmanagedVec<'_, T, I> {
+impl<T, I: LenIdx> BorrowMut<[T]> for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn borrow_mut(&mut self) -> &mut [T] {
         self.as_mut_slice()
     }
 }
 
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for UnmanagedVec<'_, T, I> {
+impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for UnmanagedVecIdx<'_, T, I> {
     type Output = Idx::Output;
 
     #[inline]
@@ -1320,14 +1337,14 @@ impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for UnmanagedVec<'_, T, I> {
     }
 }
 
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for UnmanagedVec<'_, T, I> {
+impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
         IndexMut::index_mut(self.as_mut_slice(), index)
     }
 }
 
-impl<'a, T, I: LenIdx> IntoIterator for &'a UnmanagedVec<'_, T, I> {
+impl<'a, T, I: LenIdx> IntoIterator for &'a UnmanagedVecIdx<'_, T, I> {
     type Item = &'a T;
     type IntoIter = slice::Iter<'a, T>;
 
@@ -1337,7 +1354,7 @@ impl<'a, T, I: LenIdx> IntoIterator for &'a UnmanagedVec<'_, T, I> {
     }
 }
 
-impl<'a, T, I: LenIdx> IntoIterator for &'a mut UnmanagedVec<'_, T, I> {
+impl<'a, T, I: LenIdx> IntoIterator for &'a mut UnmanagedVecIdx<'_, T, I> {
     type Item = &'a mut T;
     type IntoIter = slice::IterMut<'a, T>;
 
@@ -1347,29 +1364,29 @@ impl<'a, T, I: LenIdx> IntoIterator for &'a mut UnmanagedVec<'_, T, I> {
     }
 }
 
-impl<T: fmt::Debug, I: LenIdx> fmt::Debug for UnmanagedVec<'_, T, I> {
+impl<T: fmt::Debug, I: LenIdx> fmt::Debug for UnmanagedVecIdx<'_, T, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_slice(), f)
     }
 }
 
-impl<T: PartialEq<U>, U, I: LenIdx, J: LenIdx> PartialEq<UnmanagedVec<'_, U, J>>
-    for UnmanagedVec<'_, T, I>
+impl<T: PartialEq<U>, U, I: LenIdx, J: LenIdx> PartialEq<UnmanagedVecIdx<'_, U, J>>
+    for UnmanagedVecIdx<'_, T, I>
 {
     #[inline]
-    fn eq(&self, other: &UnmanagedVec<'_, U, J>) -> bool {
+    fn eq(&self, other: &UnmanagedVecIdx<'_, U, J>) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<[U]> for UnmanagedVec<'_, T, I> {
+impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<[U]> for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn eq(&self, other: &[U]) -> bool {
         self.as_slice() == other
     }
 }
 
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<&[U]> for UnmanagedVec<'_, T, I> {
+impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<&[U]> for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn eq(&self, other: &&[U]) -> bool {
         self.as_slice() == *other
@@ -1377,7 +1394,7 @@ impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<&[U]> for UnmanagedVec<'_, T, I> {
 }
 
 impl<T: PartialEq<U>, U, I: LenIdx, const N: usize> PartialEq<[U; N]>
-    for UnmanagedVec<'_, T, I>
+    for UnmanagedVecIdx<'_, T, I>
 {
     #[inline]
     fn eq(&self, other: &[U; N]) -> bool {
@@ -1385,9 +1402,9 @@ impl<T: PartialEq<U>, U, I: LenIdx, const N: usize> PartialEq<[U; N]>
     }
 }
 
-impl<T: Eq, I: LenIdx> Eq for UnmanagedVec<'_, T, I> {}
+impl<T: Eq, I: LenIdx> Eq for UnmanagedVecIdx<'_, T, I> {}
 
-impl<T: Hash, I: LenIdx> Hash for UnmanagedVec<'_, T, I> {
+impl<T: Hash, I: LenIdx> Hash for UnmanagedVecIdx<'_, T, I> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
@@ -1402,7 +1419,7 @@ impl<T: Hash, I: LenIdx> Hash for UnmanagedVec<'_, T, I> {
 /// `drain`, `into_slice`) take no arena. A panic out of a caller's closure or an element's
 /// drop leaves the vector whole: every slot is counted once, never dropped twice (the guards
 /// below, `DropGuard`s as in `RawParts`).
-impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
+impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Inserts `value` at `index`, shifting the rest right; a refused growth gives the value
     /// back with why, the vector unchanged.
     ///
@@ -1727,7 +1744,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
 // growing method has a `try_` form whose refusal leaves the vector as it was (but
 // `try_replace_range`, which says what a late refusal leaves), and a panicking one that names
 // the arena. None frees, grows in place or shrinks through the arena (`Arena`'s point 1).
-impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
+impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Makes the length `new_len`: the tail cut and dropped, or clones of `value` appended
     /// (`value` itself the last). A clone that panics leaves the ones before it.
     pub fn try_resize<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, new_len: usize, value: T) -> Result<(), AllocFailure>
@@ -1790,11 +1807,11 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
 
     /// A clone of the vector in `arena` (any arena: the copy's lifetime is that arena's).
     /// A clone that panics drops the clones before it.
-    pub fn try_clone_in<'b, A: Allocator>(&self, arena: &BrandedBump<'b, A>) -> Result<FrameVec<'b, T, I>, AllocFailure>
+    pub fn try_clone_in<'b, A: Allocator>(&self, arena: &BrandedBump<'b, A>) -> Result<FrameVecIdx<'b, T, I>, AllocFailure>
     where
         T: Clone,
     {
-        let mut copy = FrameVec::try_with_capacity_in(arena, self.len())?;
+        let mut copy = FrameVecIdx::<'b, T, I>::try_with_capacity_in(arena, self.len())?;
         // SAFETY: `copy` is empty with room for `self.len()`, a block of its own that `self`'s
         // slice does not overlap.
         unsafe { copy.raw.extend_from_slice_unchecked(self.as_slice()) };
@@ -1803,7 +1820,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
 
     /// [`FrameVec::try_clone_in`], panicking with the refusal, naming the arena.
     #[track_caller]
-    pub fn clone_in<'b, A: Allocator>(&self, arena: &BrandedBump<'b, A>) -> FrameVec<'b, T, I>
+    pub fn clone_in<'b, A: Allocator>(&self, arena: &BrandedBump<'b, A>) -> FrameVecIdx<'b, T, I>
     where
         T: Clone,
     {
@@ -1815,7 +1832,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
 
     /// Moves every element of `other` to the end of `self`, in order, leaving `other` empty (its
     /// block stays the arena's).
-    pub fn try_append<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, other: &mut FrameVec<'_, T, I>) -> Result<(), AllocFailure> {
+    pub fn try_append<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, other: &mut FrameVecIdx<'_, T, I>) -> Result<(), AllocFailure> {
         let more = other.len();
         self.try_reserve(arena, more)?;
         let len = self.len();
@@ -1833,7 +1850,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
 
     /// [`FrameVec::try_append`], panicking with the refusal, naming the arena.
     #[track_caller]
-    pub fn append<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, other: &mut FrameVec<'_, T, I>) {
+    pub fn append<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, other: &mut FrameVecIdx<'_, T, I>) {
         if let Err(failure) = self.try_append(arena, other) {
             fail_in(failure, arena.inner());
         }
@@ -1845,11 +1862,11 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     ///
     /// When `at > len`.
     #[track_caller]
-    pub fn try_split_off<'b, A: Allocator>(&mut self, arena: &BrandedBump<'b, A>, at: usize) -> Result<FrameVec<'b, T, I>, AllocFailure> {
+    pub fn try_split_off<'b, A: Allocator>(&mut self, arena: &BrandedBump<'b, A>, at: usize) -> Result<FrameVecIdx<'b, T, I>, AllocFailure> {
         let len = self.len();
         assert!(at <= len, "split_off index (is {at}) should be <= len (is {len})");
         let moved = len - at;
-        let mut tail = FrameVec::try_with_capacity_in(arena, moved)?;
+        let mut tail = FrameVecIdx::<'b, T, I>::try_with_capacity_in(arena, moved)?;
         // SAFETY: slots `at..len` hold values; `tail` is empty with room for `moved` in a block
         // of its own. The values move bitwise, `self`'s length drops to `at` (which fits, as
         // `at <= len`) and `tail`'s rises to `moved` (within its capacity), so each is owned once.
@@ -1863,7 +1880,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
 
     /// [`FrameVec::try_split_off`], panicking with the refusal, naming the arena.
     #[track_caller]
-    pub fn split_off<'b, A: Allocator>(&mut self, arena: &BrandedBump<'b, A>, at: usize) -> FrameVec<'b, T, I> {
+    pub fn split_off<'b, A: Allocator>(&mut self, arena: &BrandedBump<'b, A>, at: usize) -> FrameVecIdx<'b, T, I> {
         match self.try_split_off(arena, at) {
             Ok(tail) => tail,
             Err(failure) => fail_in(failure, arena.inner()),
@@ -1899,7 +1916,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
         let kept = self.len();
         // However the appending ends (done, refused, or a panic in the iterator), what it
         // appended is turned from the end into the range's place. A rotation runs no user code.
-        let mut this = DropGuard::new(&mut *self, move |v: &mut FrameVec<'id, T, I>| {
+        let mut this = DropGuard::new(&mut *self, move |v: &mut FrameVecIdx<'id, T, I>| {
             #[cfg(test)]
             if crate::plant::on(crate::plant::Plant::FrameReplaceRangeAppends) {
                 return;
@@ -2000,7 +2017,7 @@ unsafe impl<T: Send> Send for IntoIter<'_, T> {}
 // SAFETY: `&IntoIter` reaches only `&[T]` (`as_slice`).
 unsafe impl<T: Sync> Sync for IntoIter<'_, T> {}
 
-impl<'id, T, I: LenIdx> IntoIterator for FrameVec<'id, T, I> {
+impl<'id, T, I: LenIdx> IntoIterator for FrameVecIdx<'id, T, I> {
     type Item = T;
     type IntoIter = IntoIter<'id, T>;
 

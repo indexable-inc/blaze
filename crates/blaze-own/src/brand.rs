@@ -87,7 +87,7 @@ pub fn with_brand<R>(f: impl for<'id> FnOnce(Brand<'id>) -> R) -> R {
 
 /// An allocator `A` paired with a unique invariant [`Brand<'id>`].
 ///
-/// Used with [`UnmanagedVec<'id, T, I>`](crate::UnmanagedVec) so every growth, shrink, and
+/// Used with [`UnmanagedVecIdx<'id, T, I>`](crate::UnmanagedVecIdx) so every growth, shrink, and
 /// [`DropWith`] teardown is statically tied to the allocator instance that owns the backing block.
 #[derive(Clone, Copy, Debug)]
 pub struct BrandedAlloc<'id, A> {

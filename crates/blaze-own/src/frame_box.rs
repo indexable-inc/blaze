@@ -25,7 +25,7 @@ use core::{
 use crate::{
     brand::Arena,
     error::AllocFailure,
-    frame_vec::{FrameVec, LenIdx},
+    frame_vec::{FrameVecIdx, LenIdx},
     vec::Refused,
 };
 
@@ -160,9 +160,9 @@ impl<'a, T: ?Sized> FrameBox<'a, T> {
     }
 }
 
-impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
+impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// The elements as an owned slice in the arena: the vector is consumed, its block left to
-    /// the arena, and the box's drop drops the elements. The form of [`FrameVec::into_slice`]
+    /// the arena, and the box's drop drops the elements. The form of [`FrameVecIdx::into_slice`]
     /// for a `T` that needs drop. The spare capacity stays the arena's (16 bytes, not 24).
     #[inline]
     pub fn into_boxed_slice(self) -> FrameBox<'id, [T]>
