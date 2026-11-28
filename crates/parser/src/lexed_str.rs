@@ -20,7 +20,6 @@ mod scan;
 pub(crate) use scan::plant;
 
 use core::ops;
-use std::borrow::Cow;
 
 use blaze_mem::scratch::{self, Lent};
 
@@ -31,7 +30,7 @@ use crate::unescape::{
 };
 
 use crate::{
-    Edition,
+    Edition, Message,
     SyntaxKind::{self, *},
     T,
 };
@@ -78,7 +77,7 @@ const _: () = assert!((SyntaxKind::__LAST as u32) <= KIND_MASK, "a kind fits in 
 /// The messages are mostly fixed text: only an unterminated literal's, an unknown prefix's and
 /// a bad raw name's are formatted, so a valid token allocates nothing.
 struct LexError {
-    msg: Cow<'static, str>,
+    msg: Message,
     token: u32,
 }
 
@@ -428,7 +427,7 @@ impl<'a> Converter<'a> {
     }
 
     /// An error of the token pushed next.
-    fn error(&mut self, msg: impl Into<Cow<'static, str>>) {
+    fn error(&mut self, msg: impl Into<Message>) {
         let msg = msg.into();
         if !msg.is_empty() {
             self.res.error.push(LexError { msg, token: self.res.tokens.len() as u32 });

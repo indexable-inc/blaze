@@ -1,9 +1,7 @@
 //! See [`Parser`].
 
-use std::borrow::Cow;
-
 use crate::{
-    Edition,
+    Edition, Message,
     SyntaxKind::{self, EOF, ERROR},
     T, TokenSet,
     event::Events,
@@ -75,7 +73,7 @@ impl<'t> Parser<'t> {
         Parser { outline: true, ..Parser::new(inp) }
     }
 
-    pub(crate) fn finish(self) -> (blaze_mem::scratch::Lent<Events>, Vec<Cow<'static, str>>) {
+    pub(crate) fn finish(self) -> (blaze_mem::scratch::Lent<Events>, Vec<Message>) {
         (self.sink.events, self.sink.errors)
     }
 }
@@ -507,7 +505,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// A failed [`Parser::expect`] and every path of [`Parser::err_recover`] come through
     /// here, so each counts as a step.
     /// A fixed message is kept borrowed; only a formatted one is an owned `String`.
-    pub(crate) fn error<T: Into<Cow<'static, str>>>(&mut self, message: T) {
+    pub(crate) fn error<T: Into<Message>>(&mut self, message: T) {
         self.step();
         let at = self.at_token();
         self.sink.error(message.into(), at);

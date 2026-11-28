@@ -3,11 +3,11 @@
 //! parser, so as to allow to evolve the tree representation
 //! and the parser algorithm independently.
 use core::{mem, num::NonZeroU32};
-use std::borrow::Cow;
 
 use blaze_mem::scratch;
 
 use crate::{
+    Message,
     SyntaxKind::{self, *},
     output::Output,
 };
@@ -174,7 +174,7 @@ pub(crate) fn lend_events(tokens: usize) -> scratch::Lent<Events> {
 
 /// Generate the syntax tree with the control of events. `errors` is the
 /// side table of error messages built up alongside the `events` stream.
-pub(super) fn process(mut events: scratch::Lent<Events>, errors: Vec<Cow<'static, str>>) -> Output {
+pub(super) fn process(mut events: scratch::Lent<Events>, errors: Vec<Message>) -> Output {
     scratch::with::<ForwardParents, _>(|forward_parents| {
         process_with(&mut events, errors, forward_parents)
     })
@@ -182,7 +182,7 @@ pub(super) fn process(mut events: scratch::Lent<Events>, errors: Vec<Cow<'static
 
 fn process_with(
     events: &mut [Event],
-    mut errors: Vec<Cow<'static, str>>,
+    mut errors: Vec<Message>,
     forward_parents: &mut Vec<SyntaxKind>,
 ) -> Output {
     // Each event becomes roughly one u32 in Output, so preallocate to avoid

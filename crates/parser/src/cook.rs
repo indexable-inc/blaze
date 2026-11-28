@@ -6,9 +6,9 @@
 //! and decides what an error does to it.
 
 use core::ops::Range;
-use std::borrow::Cow;
 
 use rustc_lexer::{Base, LiteralKind, RawStrError, validate_raw_str};
+use crate::Message;
 use crate::line_break::is_bare_cr;
 #[cfg(doc)]
 use crate::line_break::line_comment_text;
@@ -35,11 +35,11 @@ pub enum LitKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CookError {
     pub range: Range<u32>,
-    pub message: Cow<'static, str>,
+    pub message: Message,
 }
 
 impl CookError {
-    fn new(range: Range<u32>, message: impl Into<Cow<'static, str>>) -> CookError {
+    fn new(range: Range<u32>, message: impl Into<Message>) -> CookError {
         CookError { range, message: message.into() }
     }
 }
@@ -179,7 +179,7 @@ fn cook_quoted<'s>(
 /// `report_raw_str_error`, always fatal: why the raw string at the start of `rest` (after a
 /// `prefix_len`-byte `r` or `br`) is bad.
 fn raw_str_error(rest: &str, token_len: u32, prefix_len: u32) -> CookError {
-    let message: Cow<'static, str> = match validate_raw_str(rest, prefix_len) {
+    let message: Message = match validate_raw_str(rest, prefix_len) {
         Err(RawStrError::InvalidStarter { bad_char }) => {
             // alloc: error path
             let mut message = String::from(
