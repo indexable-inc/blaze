@@ -5,8 +5,8 @@
 //! node or a piece of text derived from one, so the universe is finite and evaluation terminates.
 
 use std::alloc::Global;
+use core::ops::Range;
 use std::borrow::Cow;
-use std::ops::Range;
 
 use ast_merge_langs::Lang;
 use astlog_engine::{BodyAtom, Facts, Row};

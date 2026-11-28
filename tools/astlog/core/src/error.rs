@@ -1,4 +1,4 @@
-use std::fmt;
+use core::fmt;
 use std::path::PathBuf;
 
 /// Every way an astlog run over tree-sitter trees can fail: the engine's errors and this
@@ -88,8 +88,8 @@ impl fmt::Display for SourceError {
     }
 }
 
-impl std::error::Error for SourceError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for SourceError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::ReadFile { source, .. } | Self::Walk { source, .. } => Some(source),
             Self::Language { source, .. } => Some(source),
