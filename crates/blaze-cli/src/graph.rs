@@ -536,6 +536,21 @@ impl core::fmt::Display for RustflagsTold<'_, '_> {
     }
 }
 
+/// Why graph.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A later source record that could not be mapped, after the first was kept ([`Mapped`]).
+    AfterFirstUnmapped,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFirstUnmapped => "after-first-unmapped: the first source record the store could not map is the task's error, returned once the graph is resolved; a later one comes after the task is already refused",
+        }
+    }
+}
+
 /// The records of the `Fetch` jobs the task was handed, mapped from `<home>/.blaze/v2/sources/` once a
 /// command and read in place (never read whole).
 struct Mapped<'s, 'f> {
@@ -565,8 +580,12 @@ impl Records<'static> for Mapped<'_, '_> {
                 self.mapped.insert_shift(at, (key, bytes));
                 Some(bytes)
             }
+            // The first unmapped record is kept; a later one ends by name.
             Err(error) => {
-                self.error.get_or_insert(error);
+                match self.error {
+                    None => *self.error = Some(error),
+                    Some(_) => bstd::error::ignored(error, Ignore::AfterFirstUnmapped),
+                }
                 None
             }
         }

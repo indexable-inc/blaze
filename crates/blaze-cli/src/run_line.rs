@@ -33,6 +33,21 @@ use bstd::env::Env;
 use bstd::out::{Out, OutError};
 use bstd::{Cx, Stopped};
 
+/// Why run_line.rs drops an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A later refused read of an environment variable, after the first was kept (`LineOpts::from_env`).
+    AfterFirstRefusal,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterFirstRefusal => "after-first-refusal: the first variable the command's `Env` may not read is the error `LineOpts::from_env` returns once the line is made; a later one comes after the command is already refused",
+        }
+    }
+}
+
 /// The longest the ticker sleeps with nothing due; it reads the terminal's width when it wakes.
 const IDLE: Duration = Duration::from_secs(1);
 /// The ticker's own context's scratch: it allocates nothing.
@@ -98,9 +113,15 @@ impl LineOpts {
         let var = |name: &str| -> Option<String> {
             match crate::env_var(env, name) {
                 Ok(value) => value.map(String::from),
+                // The first refusal is kept; a later one ends by name (`Ignore::AfterFirstRefusal`).
                 Err(error) => {
-                    let first = refused.take();
-                    refused.set(Some(first.unwrap_or(error)));
+                    match refused.take() {
+                        None => refused.set(Some(error)),
+                        Some(first) => {
+                            bstd::error::ignored(error, Ignore::AfterFirstRefusal);
+                            refused.set(Some(first));
+                        }
+                    }
                     None
                 }
             }

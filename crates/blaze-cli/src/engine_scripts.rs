@@ -1271,7 +1271,7 @@ impl<'f> ScriptsStage<'f> {
         // A simulated completion still waits for the real worker to hand over its bytes.
         wait_finished(cx, queue.clock, queue.waiter, || finished.is_set(), "the selected Scripts worker to return", 1)?;
         let Running { task, drive, handle, output, lane, .. } = queue.running.remove(&name)
-            .ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
+            .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
         queue.slots.release();
         queue.joined_later.push(handle);
         let (answer, start, end) = output.lock().take().ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
