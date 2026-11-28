@@ -72,15 +72,17 @@ fn forever<T: 'static>(value: T) -> &'static T {
     blaze_own::testing::bump().alloc_val(value)
 }
 
-/// An oracle's finding. blaze-sim's `Broke` holds std's `String` (its public test API is still on
-/// std, blaze-sim lib.rs): these two are the only place the tests name std.
+/// An oracle's finding, written in the test heap and handed to blaze-sim's `Broke`, which copies
+/// it into its own `String` (blaze-sim's test API still holds the global heap's; no `std` path is
+/// named here, so the crate's tests build under the blaze edition).
 fn oracle(why: fmt::Arguments<'_>) -> Broke {
-    Broke::Oracle(std::fmt::format(why))
+    Broke::oracle(format_t!("{}", why).as_str())
 }
 
-/// The harness gone wrong (see [`oracle`]).
+/// The harness gone wrong (see [`oracle`]): `Broke::Harness` has no constructor from text, so the
+/// text is converted by `From<&str>` into the variant's own `String`.
 fn harness(why: fmt::Arguments<'_>) -> Broke {
-    Broke::Harness(std::fmt::format(why))
+    Broke::Harness(format_t!("{}", why).as_str().into())
 }
 
 /// tempo-primitives and reth-codecs in miniature: dev-dependency unification (src/tests/dev_unify.rs).
