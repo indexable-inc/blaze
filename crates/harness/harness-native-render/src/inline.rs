@@ -118,7 +118,7 @@ fn component<'w>(w: WorldRef<'w>, tag: &Tag) -> Option<(EntityView<'w>, InlineRe
 pub fn target(w: WorldRef<'_>, tag: &Tag, cwd: &str, home: &str) -> Result<String, TargetError> {
     let (_, r) = component(w, tag).ok_or_else(|| TargetError::NotAComponent { name: tag.name.clone() })?;
     if !r.href.as_str().is_empty() {
-        return open_target(&format(r.href.as_str(), tag)?, None, cwd, home);
+        return Ok(open_target(&format(r.href.as_str(), tag)?, None, cwd, home)?);
     }
     let loc = tag.prop(r.target.as_str())?;
     let line = if r.line.as_str().is_empty() { None } else { tag.line(r.line.as_str())? };

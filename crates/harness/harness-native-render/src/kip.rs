@@ -89,8 +89,10 @@ impl Mascots {
         };
 
         let desc = MTLRenderPipelineDescriptor::new();
-        desc.setVertexFunction(Some(&entry(&lib, SHADER, "mascot_vs")?));
-        desc.setFragmentFunction(Some(&entry(&lib, SHADER, "mascot_fs")?));
+        // Bound first: `Some(&entry(..)?)` is refused, since `&`'s expected `ProtocolObject` reaches the `?` match's arm.
+        let (vs_fn, fs_fn) = (entry(&lib, SHADER, "mascot_vs")?, entry(&lib, SHADER, "mascot_fs")?);
+        desc.setVertexFunction(Some(&vs_fn));
+        desc.setFragmentFunction(Some(&fs_fn));
         desc.setRasterSampleCount(SAMPLES);
         desc.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
         // SAFETY: attachment 0 always exists.
@@ -98,8 +100,9 @@ impl Mascots {
         let mesh = made(&desc, "mascot_vs", "mascot_fs")?;
 
         let desc = MTLRenderPipelineDescriptor::new();
-        desc.setVertexFunction(Some(&entry(&lib, SHADER, "mascot_quad_vs")?));
-        desc.setFragmentFunction(Some(&entry(&lib, SHADER, "mascot_quad_fs")?));
+        let (vs_fn, fs_fn) = (entry(&lib, SHADER, "mascot_quad_vs")?, entry(&lib, SHADER, "mascot_quad_fs")?);
+        desc.setVertexFunction(Some(&vs_fn));
+        desc.setFragmentFunction(Some(&fs_fn));
         // SAFETY: attachment 0 always exists.
         let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         att.setPixelFormat(PIXEL_FORMAT);

@@ -18,7 +18,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
 use objc2_quartz_core::CAMetalDrawable as _;
-use blaze_text::{Put, Show, Shown};
+use blaze_text::{Put, Show, Shown, Writes};
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -215,8 +215,11 @@ pub fn entry(
 
 fn pipeline(dev: &Dev, lib: &Library, vs: &'static str, fs: &'static str) -> Result<Pso, ShaderError> {
     let desc = MTLRenderPipelineDescriptor::new();
-    desc.setVertexFunction(Some(&entry(lib, "harness", vs)?));
-    desc.setFragmentFunction(Some(&entry(lib, "harness", fs)?));
+    // Bound first: `Some(&entry(..)?)` is refused, since `&`'s expected `ProtocolObject` reaches the `?` match's arm.
+    let vs_fn = entry(lib, "harness", vs)?;
+    let fs_fn = entry(lib, "harness", fs)?;
+    desc.setVertexFunction(Some(&vs_fn));
+    desc.setFragmentFunction(Some(&fs_fn));
     // SAFETY: attachment 0 always exists.
     let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     att.setPixelFormat(PIXEL_FORMAT);
