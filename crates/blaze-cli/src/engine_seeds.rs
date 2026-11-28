@@ -78,6 +78,26 @@ use crate::engine_heads::{HeadAt, Owners, Subjects};
 use crate::engine_names::NamesStage;
 use crate::store::{CommandStore, Sharing, Store as _};
 
+/// Why engine_seeds.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The error is written into the words of a `Bad` read, which fails the request at the merge.
+    SaidInRefusal,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the Bad read that fails the request at the merge; nothing goes on as if it had not failed",
+        }
+    }
+}
+
+/// The re-read of a key a [`MemberRead::Found`] or [`DependencyRead::Found`] read under this
+/// snapshot: a snapshot's `get` is a pure read of fixed bytes (blaze-cas snapshot.rs
+/// `get_proved`: no lock, no allocation, no syscall), so it answers as the first read did.
+const REREAD_INVARIANT: &str = "INVARIANT pure-snapshot-read: this key was read Found under this snapshot, whose get is a pure read (engine_seeds.rs)";
+
 /// Where a request's bodies take their heads from: the one seam (rule 78), each tested equal
 /// (engine_check_tests.rs `engine_check_checks_bodies_from_frozen_heads`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -885,7 +905,7 @@ impl<'p> RequestTable<'p> {
             }
         };
         let MemberRead::Found { key, at, len } = read else { return None };
-        let bytes = self.snapshot.get(&blaze_cas::Key(key.0)).ok().flatten()?.get(at..at + len)?;
+        let bytes = self.snapshot.get(&blaze_cas::Key(key.0)).expect(REREAD_INVARIANT)?.get(at..at + len)?;
         let taken = self.taken.pin();
         if !taken.contains(&id) {
             taken.insert(id);
@@ -904,7 +924,11 @@ impl<'p> RequestTable<'p> {
         let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return MemberRead::Bad("a head task's record the answer names is not in the store's snapshot (engine_seeds.rs `RequestTable::read_member`)"),
-            Err(_) => return MemberRead::Bad("the store's snapshot could not read a head task's record (engine_seeds.rs `RequestTable::read_member`)"),
+            Err(why) => {
+                let words = crate::engine_head_notes::leak(self.heap.alloc(), format_args!("the store's snapshot could not read a head task's record: {why} (engine_seeds.rs `RequestTable::read_member`)"));
+                bstd::error::ignored(why, Ignore::SaidInRefusal);
+                return MemberRead::Bad(words);
+            }
         };
         let payload = match blaze_drive::record::open(bytes) {
             Ok(Stored::Whole(view)) => view.payload,
@@ -956,7 +980,7 @@ impl<'p> RequestTable<'p> {
             }
         };
         match read {
-            DependencyRead::Found => self.snapshot.get(&blaze_cas::Key(key.0)).ok().flatten().and_then(|bytes| bytes.get(KEY_BYTES..)),
+            DependencyRead::Found => self.snapshot.get(&blaze_cas::Key(key.0)).expect(REREAD_INVARIANT).and_then(|bytes| bytes.get(KEY_BYTES..)),
             DependencyRead::FoundDecoded(slice) => self.decoded_deps.get().map(|slab| slab.get(slice)),
             DependencyRead::Absent | DependencyRead::Bad(_) => None,
         }
@@ -969,7 +993,11 @@ impl<'p> RequestTable<'p> {
         let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return DependencyRead::Absent,
-            Err(_) => return DependencyRead::Bad("the store's snapshot could not read a dependency head's record (engine_seeds.rs `RequestTable::read_dependency`)"),
+            Err(why) => {
+                let words = crate::engine_head_notes::leak(self.heap.alloc(), format_args!("the store's snapshot could not read a dependency head's record: {why} (engine_seeds.rs `RequestTable::read_dependency`)"));
+                bstd::error::ignored(why, Ignore::SaidInRefusal);
+                return DependencyRead::Bad(words);
+            }
         };
         match dependency_head_decoded(bytes, names_at, cell, self.heap.shared()) {
             Ok(crate::store::record_codec::Decoded::Borrowed(_)) => DependencyRead::Found,
