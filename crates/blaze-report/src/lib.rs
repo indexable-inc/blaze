@@ -54,7 +54,6 @@
 mod data;
 pub mod finding;
 pub mod frame;
-pub mod out;
 pub mod palette;
 pub mod query;
 mod render;
