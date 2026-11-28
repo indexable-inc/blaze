@@ -23,12 +23,10 @@
 //! as a whole would call every closure `Copy`.
 
 use core::cell::RefCell;
-use std::alloc::Global;
-use std::vec::Vec;
 
 use blaze_build::layout::LayoutFacts;
 use blaze_build::{BuildError, Instance};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Vec};
 use blaze_typeck::{ItemKey, LangItem, List, PNode, PTy, PortableTys, ResolveError};
 
 use crate::fn_shim::past_ground;
@@ -281,16 +279,17 @@ pub(crate) struct Clones {
     copy: Option<ItemKey>,
     /// Ground `Self`, whether it is `Copy`, and the tabled fn whose world asked it (the one
     /// the built function's own calls resolve in), in the order met; a handful a build.
-    copies: RefCell<Vec<(PTy, bool, usize), Global>>,
+    copies: RefCell<Vec<(PTy, bool, usize), Alloc<'static>>>,
 }
 
 impl Clones {
     /// Asks the lang items once per build; a lookup the front end refuses stops it by name.
-    pub(crate) fn of<P: FrontEnd>(program: &P) -> Result<Clones, LangRefusal> {
+    /// `alloc` is the build's: it holds the `Self` met for the build.
+    pub(crate) fn of<P: FrontEnd>(program: &P, alloc: Alloc<'static>) -> Result<Clones, LangRefusal> {
         Ok(Clones {
             clone: program.lang_trait_fn(LangItem::Clone, "clone"),
             copy: program.lang_item(LangItem::Copy)?,
-            copies: RefCell::new(Vec::new_in(Global)),
+            copies: RefCell::new(Vec::new_in(alloc)),
         })
     }
 

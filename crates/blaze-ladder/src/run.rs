@@ -2204,7 +2204,7 @@ fn build_from<P: FrontEnd>(
     let consts = eval_consts(program, &checked, &mut ground, &mut static_instances, &mut eval_vtables, alloc)?;
     let langs = BackLangs::of(program)?;
     // `Clone::clone` at a tuple, closure, fn item or fn pointer: built (clone_shim.rs).
-    let clones = crate::clone_shim::Clones::of(program).map_err(RunError::Lang)?;
+    let clones = crate::clone_shim::Clones::of(program, alloc).map_err(RunError::Lang)?;
     let (mut image, mut tls_vars) = static_image(program, &consts, survey.survey.as_deref_mut())?;
     // The rows the descriptor holds: a thread-local first numbered past them has none.
     let tls_rows = tls_vars.as_ref().map_or(0, TlsVars::len);
