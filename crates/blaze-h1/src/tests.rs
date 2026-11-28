@@ -454,9 +454,9 @@ fn the_head_alone_is_taken_and_the_connection_kept_by_the_rules() {
         let second = r.feed_head(&bytes[first.consumed..]).expect("a head");
         assert_eq!(first.consumed + second.consumed, bytes.len() - 3, "cut at {cut}");
         assert!(r.has_head() && !second.done && r.content_length() == Some(3), "cut at {cut}");
-        let mut out = StdVec::new();
+        let mut out = Vec::new_in(heap());
         assert_eq!(r.feed(b"abc", &mut out).map(|it| it.done), Ok(true));
-        assert_eq!(out, b"abc");
+        assert_eq!(out.as_slice(), b"abc");
         assert!(r.reusable());
     }
     let kept = |head: &[u8], method_head: bool| {
