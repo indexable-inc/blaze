@@ -711,7 +711,8 @@ not the transcript.\n\nThe conversation:\n{}",
             return true;
         }
         let topic = match harness_learn::intent::of(&text) {
-            harness_learn::Intent::Learn { topic } => Some(topic),
+            // The topic borrows `text`, which is moved into a new chat below: owned here.
+            harness_learn::Intent::Learn { topic } => Some(topic.to_owned()),
             harness_learn::Intent::Do => course.then_some(text.clone()),
         };
         if let Some(topic) = topic {

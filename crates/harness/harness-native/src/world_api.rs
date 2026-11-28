@@ -373,17 +373,18 @@ pub fn forget(index: Option<usize>, a: H) -> Result<usize, String> {
 /// `into` with `from` laid over it: a map's members one by one, anything else whole. How a value that names only
 /// some members becomes the whole value to write.
 pub fn merge(into: &mut Value, from: Value, a: H) {
-    match (into, from) {
-        (Value::Map(m), Value::Map(from)) => {
-            for (k, v) in from.iter() {
-                match m.get_mut(k) {
-                    Some(slot) => merge(slot, v.copy_in(a), a),
-                    None => drop(m.insert(proto::text(k, a), v.copy_in(a))),
-                }
+    // `from` is matched by reference: `Value` has a `Drop`, so its map cannot be moved out of
+    // it by a pattern (E0509); its members are copied in, and a non-map `from` moves whole.
+    if let (Value::Map(m), Value::Map(members)) = (&mut *into, &from) {
+        for (k, v) in members.iter() {
+            match m.get_mut(k) {
+                Some(slot) => merge(slot, v.copy_in(a), a),
+                None => drop(m.insert(proto::text(k, a), v.copy_in(a))),
             }
         }
-        (slot, v) => *slot = v,
+        return;
     }
+    *into = from;
 }
 
 #[cfg(test)]

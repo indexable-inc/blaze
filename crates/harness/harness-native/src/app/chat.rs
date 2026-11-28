@@ -2709,7 +2709,9 @@ impl App {
             None
         } else {
             self.chat.borrow().get(&sid).filter(|st| st.images.is_empty()).and_then(|st| match harness_learn::intent::of(&st.draft.text) {
-                harness_learn::Intent::Learn { topic } => Some(topic),
+                // The topic borrows the draft inside the `Ref` this statement drops, and the draft
+                // is spent below: owned here.
+                harness_learn::Intent::Learn { topic } => Some(topic.to_owned()),
                 harness_learn::Intent::Do => None,
             })
         };
