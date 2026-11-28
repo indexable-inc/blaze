@@ -452,6 +452,8 @@ mod tests {
     //! refuses an unsorted or repeated string by index, `open` refuses damage by name, a short
     //! buffer is `EncError::Buffer`, and a path corpus codes under half of the plain column.
 
+    use std::{format, println, string::String, vec, vec::Vec};
+
     use blaze_own::{AVec, Alloc};
     use blaze_sim::{Config, Tape};
 
