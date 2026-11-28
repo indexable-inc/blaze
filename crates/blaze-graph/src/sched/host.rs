@@ -608,7 +608,7 @@ impl<'a> Host<'a> {
     /// Where the thread's stack could not be found or the kernel refused the advice, naming
     /// the range: a refusal over a live stack is a bug in how the range was found, which the
     /// pool stops on as on a refused park, never a page kept quietly.
-    pub(crate) fn give_back_stacks(&mut self) -> std::io::Result<usize> {
+    pub(crate) fn give_back_stacks(&mut self) -> Result<usize, super::stack::StackError> {
         let _switch = DriverSpan::open(Driving::Switch);
         for fiber in self.idle.drain(..) {
             exit(fiber);

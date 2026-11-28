@@ -2523,7 +2523,9 @@ impl Local {
             if blaze_mem::frame::settle_spare() {
                 runner
                     .give_back_stacks()
-                    .map_err(|why| blaze_core::wait::WaitError::io(IDLE_STACKS, why))?;
+                    // `WaitError` carries an OS error (blaze-core wait/retry.rs): the typed
+                    // `StackError` rides inside it until blaze-core takes a typed cause.
+                    .map_err(|why| blaze_core::wait::WaitError::io(IDLE_STACKS, io::Error::other(why)))?;
             }
             crate::sched::idle(&shared.sched, true);
             let parked = DriverSpan::open(Driving::Idle);

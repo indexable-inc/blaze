@@ -50,7 +50,7 @@ use blaze_core::lock::LockGuard;
 use super::{
     CoreId, Cores, CounterId, Cycle, JobId, OWN, Spawn, Stats, Suspend, Wait, World, Yielded,
     domain::{Domain, Guard, Scheduler, lock_joined, wait_cell},
-    stack::{FIBER_STACK, Resumed, Stack, Stackful, Yielder},
+    stack::{FIBER_STACK, Resumed, Stack, StackError, Stackful, Yielder},
 };
 use crate::Key;
 
@@ -94,7 +94,7 @@ pub struct Handle {
 #[derive(Debug)]
 pub enum DriverError {
     /// A fiber's stack could not be mapped.
-    Stack { bytes: usize, why: io::Error },
+    Stack { bytes: usize, why: StackError },
     /// A worker's setup (binding it to its core, its QoS class) failed.
     Setup { core: CoreId, why: io::Error },
     /// A worker thread could not be started.
@@ -399,10 +399,7 @@ fn new_fiber<W: Work>(shared: &Arc<Shared<W>>) -> Result<Fiber<W::Job>, DriverEr
     let bytes = shared.config.stack;
     #[cfg(test)]
     if shared.fail_fibers.load(Ordering::Acquire) {
-        return Err(DriverError::Stack {
-            bytes,
-            why: io::Error::other("a test failed the driver's next fiber"),
-        });
+        return Err(DriverError::Stack { bytes, why: StackError::Planted });
     }
     let stack = Stack::new(bytes).map_err(|why| DriverError::Stack { bytes, why })?;
     let limit = stack.limit();

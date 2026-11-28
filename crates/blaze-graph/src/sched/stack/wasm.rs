@@ -13,9 +13,9 @@
 //! the seed's runner, a wasm32 one) is refused at instantiation, naming them.
 
 use core::{alloc::Layout, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
-use std::{alloc, io};
+use std::alloc;
 
-use super::Resumed;
+use super::{Resumed, StackError};
 
 // The seed's fiber calls (blaze-wasi `seed`): the host runs `entry(arg)` on a fiber of its own
 // with `__stack_pointer` at `stack_pointer`; `fiber_resume` answers 0 when the fiber suspended,
@@ -42,23 +42,15 @@ pub struct Stack {
 }
 
 impl Stack {
-    pub fn new(bytes: usize) -> io::Result<Stack> {
-        let layout = Layout::from_size_align(bytes.next_multiple_of(16), 16).map_err(|why| {
-            // alloc: the error of a fiber not made, once
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("a fiber's stack of {bytes} bytes: {why}"),
-            )
-        })?;
+    pub fn new(bytes: usize) -> Result<Stack, StackError> {
+        let layout = Layout::from_size_align(bytes.next_multiple_of(16), 16)
+            .map_err(|why| StackError::Layout { bytes, why })?;
         if layout.size() == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a fiber's stack of 0 bytes"));
+            return Err(StackError::Empty);
         }
         // SAFETY: `layout` has a nonzero size, checked above.
         let at = unsafe { alloc::alloc(layout) };
-        let at = NonNull::new(at).ok_or_else(|| {
-            // alloc: the error of a fiber not made, once
-            io::Error::new(io::ErrorKind::OutOfMemory, format!("a fiber's stack of {bytes} bytes"))
-        })?;
+        let at = NonNull::new(at).ok_or(StackError::OutOfMemory { bytes })?;
         Ok(Stack { at, layout })
     }
 

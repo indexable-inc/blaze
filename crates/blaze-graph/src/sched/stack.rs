@@ -27,9 +27,99 @@ pub(super) use wasm::{Stack, Stackful, Yielder};
 /// wasm: a thread's stack is the host's, outside linear memory, and linear memory gives no
 /// page back: nothing is advised, and nothing is said to be.
 #[cfg(target_family = "wasm")]
-pub(super) fn give_back_below_here() -> std::io::Result<usize> {
+pub(super) fn give_back_below_here() -> Result<usize, StackError> {
     Ok(0)
 }
+
+/// Why a fiber's stack could not be made, or the pages of a thread's own stack could not be
+/// given back ([`give_back_below_here`]): each names the stack's size or the range.
+#[derive(Debug)]
+pub enum StackError {
+    /// The address space of a stack of `bytes` (its guard included) could not be reserved.
+    #[cfg(unix)]
+    Reserve { bytes: usize, why: blaze_mem::MemError },
+    /// The guard of `bytes` at `at`, below a stack, could not be made inaccessible.
+    #[cfg(unix)]
+    Guard { at: usize, bytes: usize, errno: blaze_sys::Errno },
+    /// The top `bytes` of a new stack, what every fiber's first call touches, could not be
+    /// counted.
+    #[cfg(unix)]
+    Standing { bytes: usize, why: blaze_mem::MemError },
+    /// corosensei's own stack of `bytes` could not be made (a target that is neither Unix nor
+    /// wasm: Windows, out of scope).
+    #[cfg(all(not(unix), not(target_family = "wasm")))]
+    Default { bytes: usize, why: std::io::Error },
+    /// A shadow stack of `bytes` has no layout (wasm).
+    #[cfg(target_family = "wasm")]
+    Layout { bytes: usize, why: core::alloc::LayoutError },
+    /// A shadow stack of 0 bytes was asked for (wasm).
+    #[cfg(target_family = "wasm")]
+    Empty,
+    /// Linear memory has no room for a shadow stack of `bytes` (wasm).
+    #[cfg(target_family = "wasm")]
+    OutOfMemory { bytes: usize },
+    /// The calling thread's own stack range could not be read: `call` refused with `errno`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ThreadStack { call: &'static str, errno: blaze_sys::Errno },
+    /// The calling frame at `here` is outside the thread's stack `[low, high)`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Outside { here: usize, low: usize, high: usize },
+    /// `sysconf(_SC_PAGESIZE)` gave no power of two.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    PageSize,
+    /// The kernel refused the advice on `[from, to)` of the thread's stack `[low, high)`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Advise { from: usize, to: usize, low: usize, high: usize, errno: blaze_sys::Errno },
+    /// A test failed the driver's next fiber on purpose (`fiber`'s `fail_fibers`).
+    #[cfg(test)]
+    Planted,
+}
+
+impl core::fmt::Display for StackError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            #[cfg(unix)]
+            StackError::Reserve { bytes, why } => {
+                write!(f, "reserving a fiber stack of {bytes} B: {why}")
+            }
+            #[cfg(unix)]
+            StackError::Guard { at, bytes, errno } => {
+                write!(f, "mprotect of a fiber stack's guard at {at:#x} ({bytes} B): {errno}")
+            }
+            #[cfg(unix)]
+            StackError::Standing { bytes, why } => {
+                write!(f, "counting the top {bytes} B of a fiber stack: {why}")
+            }
+            #[cfg(all(not(unix), not(target_family = "wasm")))]
+            StackError::Default { bytes, why } => write!(f, "a fiber stack of {bytes} B: {why}"),
+            #[cfg(target_family = "wasm")]
+            StackError::Layout { bytes, why } => write!(f, "a fiber's stack of {bytes} bytes: {why}"),
+            #[cfg(target_family = "wasm")]
+            StackError::Empty => f.write_str("a fiber's stack of 0 bytes"),
+            #[cfg(target_family = "wasm")]
+            StackError::OutOfMemory { bytes } => {
+                write!(f, "a fiber's stack of {bytes} bytes: linear memory is out of room")
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            StackError::ThreadStack { call, errno } => write!(f, "{call} of this thread: {errno}"),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            StackError::Outside { here, low, high } => {
+                write!(f, "this frame at {here:#x} is outside the thread's stack {low:#x}..{high:#x}")
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            StackError::PageSize => f.write_str("sysconf(_SC_PAGESIZE) gave no page size"),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            StackError::Advise { from, to, low, high, errno } => write!(
+                f,
+                "madvise of this thread's stack {from:#x}..{to:#x} (of {low:#x}..{high:#x}): {errno}"
+            ),
+            #[cfg(test)]
+            StackError::Planted => f.write_str("a test failed the driver's next fiber"),
+        }
+    }
+}
+
+impl core::error::Error for StackError {}
 
 /// The bytes every live fiber's stack was seen to hold ([`resident`]), each counted to the page
 /// of the deepest frame it switched out from, and taken off as its stack is unmapped.
