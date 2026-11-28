@@ -5,7 +5,9 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+# bstd's edition: `std` names bstd (crates/blaze-std); the crate stays `#![no_std]` on core and
+# blaze-own.
+edition = "blaze-2026.11"
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
@@ -14,6 +16,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+# bstd, the `std` of the blaze edition.
+blaze-std.workspace = true
 # `ClaimTable`: one slot per need's key, the owner, the waiters and the cycle walk.
 blaze-core.workspace = true
 # `ContentId` and its domain hash: a need's subject and its key.
@@ -27,7 +31,7 @@ blaze-own.workspace = true
 # The simulation: bodies with needs met late, made by any task in any order; its controls.
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()`: the tests' root allocator capability (D102).
-blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true
