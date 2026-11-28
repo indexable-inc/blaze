@@ -24,7 +24,9 @@
 //! blaze-only.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
 mod carried;
 

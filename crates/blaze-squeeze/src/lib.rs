@@ -26,7 +26,9 @@
 //! decoder in safe Rust is the plan to make it ours.
 
 #![no_std]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
