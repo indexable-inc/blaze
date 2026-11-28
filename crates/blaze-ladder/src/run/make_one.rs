@@ -2531,10 +2531,16 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 }
                 // As the make's `pull_constants`: what the worlds noted is made and the walk
                 // asked again (bounded, rule 18); nothing made, the refusal is the instance's.
+                // What was noted naming an item gone today ([`unless_gone`]): stale.
                 Err(error) => {
-                    if rounds < crate::front2::check::MOST_ROUNDS && program.make_asked(i)? {
-                        rounds += 1;
-                        continue;
+                    if rounds < crate::front2::check::MOST_ROUNDS {
+                        let Some(made) = unless_gone(program.make_asked(i))? else {
+                            return Ok(gone);
+                        };
+                        if made {
+                            rounds += 1;
+                            continue;
+                        }
                     }
                     return Err(RunError::Build { function: program.function(i).named(), error, range: None });
                 }
@@ -2581,8 +2587,14 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 }
             }
             Err(e) => {
-                if lays > crate::front2::check::MOST_ROUNDS as usize || !program.make_asked(i)? {
+                if lays > crate::front2::check::MOST_ROUNDS as usize {
                     return Err(e);
+                }
+                // What was noted naming an item gone today ([`unless_gone`]): stale.
+                match unless_gone(program.make_asked(i))? {
+                    None => return Ok(stale),
+                    Some(false) => return Err(e),
+                    Some(true) => {}
                 }
             }
         }
@@ -2607,12 +2619,14 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 break;
             };
             if pulled < crate::front2::check::MOST_ROUNDS {
-                match program.make_asked(i) {
-                    Ok(true) => {
+                match unless_gone(program.make_asked(i)) {
+                    Ok(Some(true)) => {
                         pulled += 1;
                         continue;
                     }
-                    Ok(false) => {}
+                    Ok(Some(false)) => {}
+                    // What was noted names an item gone today ([`unless_gone`]): stale.
+                    Ok(None) => break 'asked Ok(Verdict::Stale { kind: ReadKind::Const, item: tabled }),
                     Err(e) => break 'asked Err(e),
                 }
             }
@@ -2630,13 +2644,28 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
 }
 
 /// A front-end ask of [`verify_instance`] split by what failed (rule 3): `Ok(None)` only where
-/// the item asked of is gone from today's program (`LazyRefusal::NotFound`: the row that named
-/// it cannot hold, so the entry is stale); every other refusal is returned as the instance's
-/// error, as its make returns it.
+/// an item asked of is gone from today's program, so the row that named it cannot hold and the
+/// entry is stale. Two refusals say "gone": `LazyRefusal::NotFound` (the lazy program searched
+/// the key's crate and found no item), and an impl question the ask-again (`make_asked`) made
+/// for a row that names a nominal type or trait whose key neither the key map nor its crate's
+/// records hold today (`ImplQuestionError::NoLibraryKey`: an entry made in a world that had the
+/// item, e.g. a `cfg(test)` type of a crate built as the crate under test, found by a world
+/// that builds that crate without it). A records read that failed on the way is filed by the
+/// source where it was met (front2/source.rs `key_beginning`), not hidden here. Every other
+/// refusal is returned as the instance's error, as its make returns it; the make that follows
+/// a stale entry meets any question that is really the instance's and refuses it by name.
 pub(crate) fn unless_gone<T>(asked: Result<T, RunError>) -> Result<Option<T>, RunError> {
     match asked {
         Ok(answer) => Ok(Some(answer)),
         Err(RunError::Front2(Front2Refusal::Lazy(LazyRefusal::NotFound { .. }))) => Ok(None),
+        Err(RunError::Front2(Front2Refusal::Asked {
+            error:
+                crate::front2::check::CheckFail::ImplQuestion {
+                    error: crate::front2::buckets::ImplQuestionError::NoLibraryKey { .. },
+                    ..
+                },
+            ..
+        })) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -2710,17 +2739,23 @@ fn verify_rows<'n>(program: &mut RecordsProgram<'n>, core: &mut MakerCore, i: us
             // item is gone today), the need is handed up as a need (the walk's first moved row
             // then says so) and the make that follows meets the question itself. A
             // refusal of the making is the instance's error, never "stale".
+            // What the rows noted naming an item gone today ([`unless_gone`]: an impl question
+            // about a type no crate of today's program holds) is a row that cannot hold: stale.
             needs @ Verdict::Needs { kind, item, .. } => {
-                if rounds.allow_key(Some(AskKey::Row(kind, item))) && program.make_asked(i)? {
-                    continue;
+                if rounds.allow_key(Some(AskKey::Row(kind, item))) {
+                    match unless_gone(program.make_asked(i))? {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => return Ok(Verdict::Stale { kind, item }),
+                    }
                 }
                 return Ok(needs);
             }
             // A row answered otherwise: what the rows asked is made (a row may differ only for
             // a fact asked of another, unmade record) and they are asked again; nothing made,
-            // the entry is stale.
+            // or what they noted names an item gone today, the entry is stale.
             stale @ Verdict::Stale { kind, item } => {
-                if rounds.allow_key(Some(AskKey::Row(kind, item))) && program.make_asked(i)? {
+                if rounds.allow_key(Some(AskKey::Row(kind, item))) && unless_gone(program.make_asked(i))? == Some(true) {
                     continue;
                 }
                 return Ok(stale);
@@ -5288,6 +5323,32 @@ mod ask_progress_tests {
         let unmade = RunError::Build { function: Named { path: "test::f".into(), at: crate::front_words::At { file: 0, place: 0 } }, error: BuildError::MissingRecord { item: key }, range: None };
         assert!(matches!(unless_gone::<u8>(Err(unmade)), Err(RunError::Build { .. })), "a need must surface as a need");
         assert!(matches!(unless_gone(Ok::<u8, RunError>(7)), Ok(Some(7))));
+    }
+
+    /// dedup-1127 (blaze-hash's `fnv::tests::parts_hash_as_the_whole_at_32_bits`, blaze-emit's
+    /// variadic test): a found entry's read list, asked again, noted an impl question about a
+    /// nominal type whose key today's names hold no item for, and the ask-again's refusal
+    /// (`Asked { ImplQuestion { NoLibraryKey } }`) stopped the whole suite. That type is gone
+    /// today: the entry is stale and made again. Another impl-question refusal (a shape no
+    /// table row is written at) stays the instance's error. Removing the `NoLibraryKey` arm of
+    /// `unless_gone` fails the first assert.
+    #[test]
+    fn verify_reads_an_impl_question_about_a_type_gone_today_as_stale() {
+        use super::unless_gone;
+        use crate::front2::buckets::ImplQuestionError;
+        use crate::front2::check::CheckFail;
+        use crate::front2::program::Front2Refusal;
+        let owner = ItemKey(0x21EE);
+        let asked = |error: ImplQuestionError| {
+            RunError::Front2(Front2Refusal::Asked { function: "<impl<A: Step> Iterator for ops::RangeInclusive<A>>::next".into(), error: CheckFail::ImplQuestion { owner, error } })
+        };
+        let gone = asked(ImplQuestionError::NoLibraryKey { of: "the nominal type an impl question is about", key: ItemKey(0xEFC7) });
+        assert!(matches!(unless_gone::<bool>(Err(gone)), Ok(None)), "a type no crate of today's program holds: the entry is stale");
+        let shape = asked(ImplQuestionError::AskedShape { shape: blaze_typeck::Shape::Param });
+        assert!(
+            matches!(unless_gone::<bool>(Err(shape)), Err(RunError::Front2(Front2Refusal::Asked { error: CheckFail::ImplQuestion { error: ImplQuestionError::AskedShape { .. }, .. }, .. }))),
+            "an impl question refused for another reason is the instance's error, never stale"
+        );
     }
 
     #[test]
