@@ -78,6 +78,49 @@ pub struct Table {
     pub type_name: fn() -> &'static str,
     /// Who the allocator is, if it says ([`Describe::who`]).
     pub who: unsafe fn(header: NonNull<Header>) -> Option<Who>,
+    /// Grows the arena's newest block where it lies, if `ptr`'s block is it
+    /// ([`ExtendTop::extend_top`], whose contract the caller keeps).
+    pub extend_top: unsafe fn(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension,
+}
+
+/// What an arena answers a request to grow a block where it lies ([`ExtendTop::extend_top`]):
+/// `Ok(Some(block))` grown, `Ok(None)` not its newest block or no room after it (nothing
+/// changed: the caller takes a fresh block), `Err` the arena refused while it could have
+/// grown it (a span's pages the kernel would not commit): a refusal, never a cue to try again.
+pub type Extension = Result<Option<NonNull<[u8]>>, AllocError>;
+
+/// Growing the newest block of a bump arena where it lies, the one in-place resize an arena
+/// container asks for: what makes a lone growing `FrameVec` take about its final size of the
+/// arena, not twice it (each doubling would otherwise leave the old block behind).
+///
+/// A container may be grown through any arena of its lifetime (`Arena`'s points 1 and 2), so
+/// the block handed in may be another arena's: the answer is decided on addresses alone
+/// (`ptr.addr()`, never a read through `ptr`), and is `Some` only for the block that ends at
+/// this arena's cursor, inside the bytes it handed out. Every allocator has the trait; one that
+/// cannot answer (a general heap, an atomic shared bump, a wrapper that does not forward)
+/// answers `Ok(None)`, and the container takes a fresh block and copies.
+pub trait ExtendTop {
+    /// Grows the block at `ptr` from `old` to `new` where it lies, when it is this arena's
+    /// newest block and the bytes after it are free and in reach.
+    ///
+    /// On `Ok(Some(block))`: `block` starts at `ptr`'s address, is `new.size()` bytes, has this
+    /// arena's provenance over all of them (use it, not `ptr`, from here on: `ptr`'s own may
+    /// end at `old.size()`), its first `old.size()` bytes are the old block's, unchanged, and it
+    /// stays live as the old block would have. On `Ok(None)` and `Err` nothing changed.
+    ///
+    /// # Safety
+    ///
+    /// `[ptr, ptr + old.size())` is a live block the caller owns (no other reference into it is
+    /// live), handed out by a bump arena live for the caller's borrow (this one or any other);
+    /// `old.size() > 0`, `new.align() == old.align()` and `new.size() >= old.size()`.
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension;
+}
+
+impl<A: Allocator + ?Sized> ExtendTop for A {
+    #[inline]
+    default unsafe fn extend_top(&self, _ptr: NonNull<u8>, _old: Layout, _new: Layout) -> Extension {
+        Ok(None)
+    }
 }
 
 /// Who an allocator is: the name it was given (its tag's, or the one a child's `ChildOpts` gives
@@ -197,7 +240,8 @@ pub unsafe trait Headed: Allocator {}
 /// What a shared borrow `&'b Self` allocates stays live, at its address, for all of `'b`:
 /// nothing reachable through `&Self` frees, rewinds or reuses a block that was handed out but
 /// the [`Allocator`] calls its owner makes on that one block (`deallocate`, `grow`, `shrink`,
-/// which an arena container never makes); a reset takes `&mut Self`, or runs a scope whose
+/// which an arena container never makes, and [`ExtendTop::extend_top`], which takes only free
+/// bytes past the newest block); a reset takes `&mut Self`, or runs a scope whose
 /// borrow cannot escape it. Forgetting a
 /// container backed by `Self` leaks nothing past the arena's own life (it reclaims in bulk on
 /// drop or reset). For a borrowing type (`&A`, `ArenaLocal<'x>`) the borrow it holds is the one
@@ -252,6 +296,7 @@ impl<T: Headed> Entries for T {
         arena: <T as IsArena>::is_arena,
         type_name: core::any::type_name::<T>,
         who: who::<T>,
+        extend_top: extend_top::<T>,
     };
 }
 
@@ -315,6 +360,11 @@ unsafe fn refusal<T: Headed>(header: NonNull<Header>) -> Option<Full> {
 unsafe fn who<T: Headed>(header: NonNull<Header>) -> Option<Who> {
     // SAFETY: the entries' contract, passed on.
     Describe::who(unsafe { this::<T>(header) })
+}
+
+unsafe fn extend_top<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+    // SAFETY: the entries' contract, passed on; `extend_top`'s own is the caller's.
+    unsafe { ExtendTop::extend_top(this::<T>(header), ptr, old, new) }
 }
 
 /// The allocator as a value: one word, `Copy`, borrowing the allocator it stands for for `'a`
@@ -592,6 +642,17 @@ impl Describe for Alloc<'_> {
     }
 }
 
+// Sound under `min_specialization`, as `Describe`'s. The handle's allocator answers through its
+// table.
+impl ExtendTop for Alloc<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the handle's invariants are the entry's contract; `extend_top`'s own is the
+        // caller's.
+        unsafe { (self.table().extend_top)(self.header, ptr, old, new) }
+    }
+}
+
 // SAFETY: a copy is the same address, so the same allocator (invariant 3); copying or dropping
 // a handle touches nothing of it.
 unsafe impl AllocatorClone for Alloc<'_> {}
@@ -640,6 +701,15 @@ impl Describe for SharedAlloc<'_> {
     #[inline]
     fn who(&self) -> Option<Who> {
         self.alloc.who()
+    }
+}
+
+// Sound under `min_specialization`, as `Alloc`'s.
+impl ExtendTop for SharedAlloc<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { self.alloc.extend_top(ptr, old, new) }
     }
 }
 
@@ -719,6 +789,15 @@ impl Describe for Bump<'_> {
     #[inline]
     fn who(&self) -> Option<Who> {
         self.alloc.who()
+    }
+}
+
+// Sound under `min_specialization`, as `Alloc`'s: the arena's table answers.
+impl ExtendTop for Bump<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { self.alloc.extend_top(ptr, old, new) }
     }
 }
 
@@ -969,6 +1048,16 @@ impl<A: Allocator> Describe for Erased<A> {
     #[inline]
     fn who(&self) -> Option<Who> {
         Describe::who(&self.inner)
+    }
+}
+
+// Sound under `min_specialization`, as `Describe`'s above: the wrapper answers what its
+// allocator answers (the blanket `Ok(None)` unless that allocator's type specializes it).
+impl<A: Allocator> ExtendTop for Erased<A> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { ExtendTop::extend_top(&self.inner, ptr, old, new) }
     }
 }
 

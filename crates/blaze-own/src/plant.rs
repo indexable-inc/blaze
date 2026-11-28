@@ -38,6 +38,9 @@ pub(crate) enum Plant {
     FrameDequeGrowKeepsWrap,
     /// `FrameVec::replace_range` leaves the new items at the end, never moved to the range.
     FrameReplaceRangeAppends,
+    /// An `Inline` buffer grows any of its blocks in place (`ExtendTop`), not only the newest:
+    /// the grown block runs over the blocks after it.
+    ExtendIgnoresTop,
 }
 
 std::thread_local! {

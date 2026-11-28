@@ -919,6 +919,40 @@ fn frame_vec_matches_vec_and_grows_in_place() {
     assert_eq!(vec.as_ptr(), first, "the frame's top allocation grows in place");
 }
 
+/// blaze-own's `FrameVec` over a frame's arena grows its block in place while it is the
+/// frame's newest (`ExtendTop for Frame`), and moves once another block follows it; a vector of
+/// another frame grown through this one never extends here.
+#[test]
+fn frame_arena_vectors_extend_only_the_newest_block() {
+    let frame = Frame::new(Tag::Infer).expect("reserve");
+    let other = Frame::new(Tag::Infer).expect("reserve");
+    // One lifetime for both arenas, as a container grown through either needs.
+    let (arena, elsewhere) = (frame.arena(), other.arena());
+    let mut v = blaze_own::FrameVec::<u64>::new();
+    v.push(&arena, 0);
+    let first = v.as_ptr();
+    for i in 1..10_000u64 {
+        v.push(&arena, i);
+    }
+    assert_eq!(v.as_ptr(), first, "the newest block grows where it lies");
+    assert!(v.iter().copied().eq(0..10_000));
+    // Another block after it: the next growth moves.
+    let fence = arena.put(7u64);
+    let cap = v.capacity();
+    while v.capacity() == cap {
+        v.push(&arena, 1);
+    }
+    assert_ne!(v.as_ptr(), first, "an older block moves");
+    assert_eq!(*fence, 7, "the block after it is untouched");
+    // Grown through the other frame: a fresh block there, never an extension of this one's.
+    let moved = v.as_ptr();
+    let cap = v.capacity();
+    while v.capacity() == cap {
+        v.push(&elsewhere, 2);
+    }
+    assert_ne!(v.as_ptr(), moved, "another frame's block is not this frame's newest");
+}
+
 #[test]
 fn frame_collect_is_the_copies_it_replaced() {
     /// blaze-link's `arena::collect_in` and hir-ty-wfcheck's `mem::collect`.

@@ -453,6 +453,40 @@ unsafe impl blaze_own::BumpAlloc for ArenaLocal<'_> {}
 // method replaces it. For every `'a`, as `BumpAlloc`'s impl is.
 unsafe impl Headed for ArenaLocal<'_> {}
 
+// Sound under `min_specialization`: a concrete type, its lifetime standing once. `grow`'s
+// in-place branch without its move: only the block that ends where the local block's free part
+// begins (`is_top`), so a block of the arena's other locals, of another arena or frame, or an
+// earlier block of this local is `Ok(None)`.
+impl blaze_own::ExtendTop for ArenaLocal<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> blaze_own::Extension {
+        // `is_top` holds only with a block (it checks the block is not null).
+        let Some(block) = NonNull::new(self.block.get()) else {
+            return Ok(None);
+        };
+        if old.size() == 0 || !self.is_top(ptr, old.size()) || ptr.as_ptr().align_offset(new.align()) != 0 {
+            return Ok(None);
+        }
+        let from = self.offset_in_block(ptr);
+        match from.checked_add(new.size()) {
+            Some(end) if end <= BLOCK => {
+                self.used.set(end);
+                // The local block's pointer, so the block's provenance covers its new bytes.
+                Ok(Some(NonNull::slice_from_raw_parts(offset(block, from), new.size())))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+impl blaze_own::ExtendTop for &ArenaLocal<'_> {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> blaze_own::Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { blaze_own::ExtendTop::extend_top(*self, ptr, old, new) }
+    }
+}
+
 // SAFETY: blocks come from the local's own block or from blocks and regions the arena hands
 // out once each, disjoint and committed. Each stays valid until the arena resets or drops, both
 // of which take `&mut Arena` or ownership, impossible while this local (which borrows the arena

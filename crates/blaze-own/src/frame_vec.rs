@@ -631,6 +631,22 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     ) -> Result<(), AllocFailure> {
         let (new_cap, new_layout) = self.raw.plan_grow(additional, exact)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
+        // The newest block of the arena grows where it lies: the bytes stay, nothing is copied
+        // and no old block is left behind (`Arena`'s point 1).
+        if let Some(old) = self.raw.current_layout() {
+            // SAFETY: `ptr` is this vector's block of `old` (`current_layout` is `Some` only for
+            // a sized `T` with `cap > 0`, so `old.size() > 0`), from an arena live for `'id`
+            // (the brand), owned by `&mut self`; `new_layout` is `Layout::array::<T>` too, so the
+            // same alignment, and of more elements, so no smaller.
+            let grown = unsafe { arena.try_extend_top(self.raw.ptr_non_null().cast(), old, new_layout) };
+            if let Some(block) = grown.map_err(|_| refused)? {
+                // The first `old.size()` bytes are the old block's (`try_extend_top`), so slots
+                // `0..len` still hold the values; the arena's pointer is the one used from here.
+                self.raw.ptr = I::Ptr::<T>::from_non_null(block.cast());
+                self.raw.cap = new_cap;
+                return Ok(());
+            }
+        }
         // Allocate a fresh slice from the bump arena; never call `deallocate` on the old slice.
         let block = arena.inner().allocate(new_layout).map_err(|_| refused)?;
         let new_ptr: NonNull<T> = block.cast();

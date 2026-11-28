@@ -122,10 +122,27 @@ impl<'a, T> FrameDeque<'a, T> {
         }
         let new_cap = (wanted as u32).max(MIN_CAP).next_power_of_two();
         let layout = Layout::array::<T>(new_cap as usize).map_err(|_| overflow)?;
+        let refused = AllocFailure::Refused { what: type_name::<T>(), layout };
+        // The newest block of the arena grows where it lies (`Arena`'s point 1); then only the
+        // wrapped part of the ring moves, to just past the old room.
+        if self.cap > 0 && size_of::<T>() > 0 {
+            // SAFETY: `Layout::array::<T>(cap)` succeeded when the block was made (the
+            // invariant), and `cap` has not changed since.
+            let old = unsafe { Layout::array::<T>(self.cap as usize).unwrap_unchecked() };
+            // SAFETY: `old` is this ring's block (the invariant), of more than zero bytes, from
+            // an arena live for `'a`, owned by `&mut self`; `layout` is an array of the same
+            // `T`, so the same alignment, of `new_cap > cap` slots.
+            let grown = unsafe { arena.try_extend_top(self.ptr.cast(), old, layout) };
+            if let Some(block) = grown.map_err(|_| refused)? {
+                self.ptr = block.cast();
+                self.grow_in_place(new_cap);
+                return Ok(());
+            }
+        }
         let block = arena
             .inner()
             .allocate(layout)
-            .map_err(|_| AllocFailure::Refused { what: type_name::<T>(), layout })?;
+            .map_err(|_| refused)?;
         let fresh: NonNull<T> = block.cast();
         let len = self.len as usize;
         if len > 0 {
@@ -150,6 +167,31 @@ impl<'a, T> FrameDeque<'a, T> {
         self.head = 0;
         self.cap = new_cap;
         Ok(())
+    }
+
+    /// The ring's block, just grown in place from `cap` to `new_cap` slots, made a ring of
+    /// `new_cap`: the values from the head to the old end stay; the wrapped rest, at slots
+    /// `0..`, moves to just past the old end, where slot `(head + i) & (new_cap - 1)` now reads
+    /// them.
+    fn grow_in_place(&mut self, new_cap: u32) {
+        let (cap, head, len) = (self.cap as usize, self.head as usize, self.len as usize);
+        let wrapped = (head + len).saturating_sub(cap);
+        // The plant as on the copying path: a full ring taken as it lies in the block, as if it
+        // never wrapped (the head put at slot 0, nothing moved).
+        #[cfg(test)]
+        if plant::on(Plant::FrameDequeGrowKeepsWrap) && self.len == self.cap {
+            self.head = 0;
+            self.cap = new_cap;
+            return;
+        }
+        if wrapped > 0 {
+            // SAFETY: slots `0..wrapped` hold the ring's last values (it wraps: `head + len >
+            // cap`); slots `cap..cap + wrapped` are the grown block's new bytes, in it since
+            // `new_cap >= 2 * cap >= cap + wrapped` (powers of two, `wrapped <= len <= cap`),
+            // and disjoint from `0..wrapped` (`wrapped <= cap`).
+            unsafe { ptr::copy_nonoverlapping(self.ptr.as_ptr(), self.ptr.as_ptr().add(cap), wrapped) };
+        }
+        self.cap = new_cap;
     }
 
     /// Room for one more value.

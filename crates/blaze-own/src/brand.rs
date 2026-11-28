@@ -14,6 +14,7 @@ use core::{
 
 use crate::{
     Alloc, Bump, BumpAlloc, Headed,
+    alloc_ref::{ExtendTop, Extension},
     error::{AllocFailure, fail_in},
     vec::Refused,
 };
@@ -143,6 +144,27 @@ impl<'id, A> BrandedBump<'id, A> {
         &self.alloc
     }
 
+    /// Grows the block at `ptr` from `old` to `new` where it lies, when it is this arena's
+    /// newest block: the one in-place resize an arena container makes (`Arena`'s point 1).
+    /// `Ok(Some(block))`: grown, and `block` (this arena's pointer, not `ptr`) is the
+    /// container's from here on; `Ok(None)`: not the newest block, or no room after it, nothing
+    /// changed, so take a fresh block and copy; `Err`: the arena refused. An arena type that
+    /// cannot answer says `Ok(None)` ([`ExtendTop`]).
+    ///
+    /// # Safety
+    ///
+    /// [`ExtendTop::extend_top`]'s: `[ptr, ptr + old.size())` is a live block the caller owns,
+    /// from any bump arena live for `'id`; `old.size() > 0`, `new.align() == old.align()`,
+    /// `new.size() >= old.size()`.
+    #[inline]
+    pub unsafe fn try_extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension
+    where
+        A: Allocator,
+    {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { ExtendTop::extend_top(&self.alloc, ptr, old, new) }
+    }
+
     /// The invariant brand identifying this arena scope.
     #[inline]
     pub const fn brand(&self) -> Brand<'id> {
@@ -216,11 +238,21 @@ impl<'a> Brand<'a> {
 /// A [`FrameVec<'a, T>`](crate::FrameVec) (and every arena container built on it) may be grown
 /// through any `Arena<'a>`, not only the one that made its buffer. That is sound because:
 ///
-/// 1. **An arena container never frees, grows in place or shrinks through the arena.** Growth
-///    allocates a fresh block and copies (`FrameVec::try_grow_cold`: `allocate`, then
-///    `copy_nonoverlapping`, no `deallocate`, `grow` or `shrink`); its `Drop` runs element
-///    destructors only. So a block is never handed back to an allocator other than the one that
-///    made it: none is ever handed back at all.
+/// 1. **An arena container never frees, shrinks, or calls `grow` through the arena.** Its
+///    `Drop` runs element destructors only, and no block is ever handed back to an allocator,
+///    so never to one that did not make it. Growth first asks the arena it was handed to
+///    extend the block where it lies ([`BrandedBump::try_extend_top`], `FrameVec::try_grow_cold`
+///    and `FrameDeque::try_grow_to`), and otherwise allocates a fresh block and copies. The
+///    request is safe to make of any arena, even one that did not make the block: each arena
+///    decides on addresses alone and says yes only for the block that ends at its own cursor,
+///    inside the bytes it handed out ([`ExtendTop`]: `Inline`, blaze-mem's `Frame` and
+///    `ArenaLocal`, the test arenas). A block that ends there is that arena's newest (two live
+///    blocks never overlap; a block of an arena nested in another's newest block lies inside
+///    that one allocation, so it is still that arena's memory); a block of any other arena, a
+///    frame lent to an inner task (whose bump end is the lend's cursor), or a frame's earlier
+///    block fails the check. The grown block is re-derived from the arena's own pointer, so its
+///    provenance covers the new bytes. `'a` is untouched: the extension lives as the arena's
+///    other blocks do (point 2).
 /// 2. **A borrowed arena handle's blocks live for the borrow.** [`Bump<'a>`] is built only by
 ///    `Bump::of(&'a T)` with `T: Headed + BumpAlloc` (`alloc_ref.rs`, the one constructor;
 ///    `Erased::bump` and [`Alloc::arena`] call it or check the same), and [`BumpAlloc`]'s

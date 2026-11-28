@@ -700,3 +700,37 @@ unsafe impl<const BYTES: usize> Allocator for &Inline<BYTES> {
         Ok(self.block(start, new.size()))
     }
 }
+
+// Sound under `min_specialization`: a concrete type, its lifetime and length standing once.
+// The answer is decided on addresses alone, so a block of any other allocator (whose address
+// may lie anywhere, or before this buffer: hence the checked offset) is safe to ask about.
+impl<const BYTES: usize> crate::alloc_ref::ExtendTop for &Inline<BYTES> {
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::alloc_ref::Extension {
+        let Some(start) = ptr.addr().get().checked_sub(self.base().addr()) else {
+            return Ok(None);
+        };
+        // A block of this buffer ends at or below the top; one that ends exactly there is the
+        // newest (blocks never overlap). The planted bug of the two-vector control drops that
+        // check: any block of the buffer grows over whatever follows it.
+        #[cfg(test)]
+        let newest = if crate::plant::on(crate::plant::Plant::ExtendIgnoresTop) {
+            start.checked_add(old.size()).is_some_and(|end| end <= self.top.get())
+        } else {
+            start.checked_add(old.size()) == Some(self.top.get())
+        };
+        #[cfg(not(test))]
+        let newest = start.checked_add(old.size()) == Some(self.top.get());
+        if old.size() == 0 || !newest || !ptr.addr().get().is_multiple_of(new.align()) {
+            return Ok(None);
+        }
+        match start.checked_add(new.size()) {
+            Some(end) if end <= BYTES => {
+                // The newest block ends at the top (or, planted, below it), so `start..end` is
+                // that block and free bytes of the buffer.
+                self.top.set(end.max(self.top.get()));
+                Ok(Some(self.block(start, new.size())))
+            }
+            _ => Ok(None),
+        }
+    }
+}

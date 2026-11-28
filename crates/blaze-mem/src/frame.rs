@@ -51,7 +51,7 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use blaze_own::alloc_ref::{Describe, Full, Parent, Who};
+use blaze_own::alloc_ref::{Describe, ExtendTop, Extension, Full, Parent, Who};
 use blaze_own::{Arena, Headed, Header};
 
 use crate::{
@@ -1256,6 +1256,40 @@ impl Describe for &Frame {
 
     fn who(&self) -> Option<Who> {
         Describe::who(*self)
+    }
+}
+
+// Sound under `min_specialization`: a concrete type (blaze-own spec.rs's notes). `grow`'s
+// in-place branch, without its move: the block must end at the cursor, in the current block
+// (`is_top`), so a block of another frame or arena, an earlier block of this one, and the
+// outer frame's blocks while it is lent (its bump end is the lend's cursor, and an inner
+// frame's floor is past every outer block) are all `Ok(None)`.
+impl ExtendTop for Frame {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        if old.size() == 0 || !self.is_top(ptr, old.size()) || ptr.as_ptr().align_offset(new.align()) != 0 {
+            return Ok(None);
+        }
+        let Some(end) = ptr.addr().get().checked_add(new.size()) else {
+            return Ok(None);
+        };
+        // A span the kernel would not commit further is a refusal, not a cue to move.
+        if !self.grow_top(end).map_err(|_| AllocError)? {
+            return Ok(None);
+        }
+        // The cursor's pointer, so the block's provenance is the current block's, covering the
+        // new bytes; `ptr`'s may be narrower (an arena nested in this frame's newest block).
+        // SAFETY: `ptr` is at or past the floor of the current block, so not null.
+        let at = unsafe { NonNull::new_unchecked(self.cursor.get().with_addr(ptr.addr().get())) };
+        Ok(Some(NonNull::slice_from_raw_parts(at, new.size())))
+    }
+}
+
+impl ExtendTop for &Frame {
+    #[inline]
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { ExtendTop::extend_top(*self, ptr, old, new) }
     }
 }
 

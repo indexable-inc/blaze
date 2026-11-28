@@ -10,7 +10,13 @@
 //! | `FrameVec` | `Plant::FrameRemoveSwaps` | frame_vec.rs, `FrameVec::remove`: `return self.raw.swap_remove(index);` |
 //! | `FrameVec` | `Plant::FrameReplaceRangeAppends` | frame_vec.rs, `try_replace_range`'s guard: `return;` under the plant |
 //! | `FrameString` | `Plant::FrameStringTruncateKeepsLen` | frame_string.rs, `FrameString::truncate`: `return;` under the plant |
-//! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant |
+//! | `FrameDeque` | `Plant::FrameDequeGrowKeepsWrap` | frame_deque.rs, `try_grow_to`: the `let (head, first) = ..` under the plant, and `grow_in_place`'s early return |
+//! | in-place growth | `Plant::ExtendIgnoresTop` | fixed.rs, `Inline`'s `extend_top`: `start + old.size() == top` (the plant takes any block below the top) |
+//!
+//! Growth asks the arena first to grow the block where it lies ([`crate::ExtendTop`]), which
+//! only its newest block may: `two_arenas_case` holds that over two vectors and two arenas of
+//! one lifetime, and `a_lone_growing_vector_takes_its_final_size_once` that a lone vector (a
+//! string, a ring) takes about 1x its final size of the arena, not 2x.
 //!
 //! That the brand keeps a container inside its arena's borrow is a compile-time fact: the
 //! `compile_fail` examples on [`Arena`] (a vector outliving its arena, a slice frozen out of
@@ -31,11 +37,12 @@ use super::{Counting, Token, bounds, cases, panics, same, tokens};
 use crate::{
     Alloc, AllocFailure, Arena, Erased, FrameDeque, FrameString, FrameVec, Inline,
     plant::{self, Plant},
-    testing::{self, CountingBump},
+    testing::{self, CountingBump, TestArena, TestArenaOpts},
 };
 
-/// Room enough for a case's growth: every growth is a fresh block (never a resize), so a
-/// case's blocks add up, at most a few times its largest, and `frame_vec_case`'s copies
+/// Room enough for a case's growth: a growth that is not of the arena's newest block is a fresh
+/// block (never a `grow`), so a case's blocks add up, at most a few times its largest, and
+/// `frame_vec_case`'s copies
 /// (`clone_in`, `split_off`, a rebuilt vector) add one block of its length a step: its
 /// length grows at most six a step over 48 steps, some 115 KiB of `Token`s at the most.
 const ROOM: usize = 1 << 18;
@@ -558,6 +565,170 @@ fn into_slice_outlives_the_vector() {
     frozen[0] = 9;
     assert_eq!(frozen, [9, 1, 2, 3, 4]);
     assert_eq!(later.len(), 100);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Growing the newest block in place.
+
+/// Two vectors and two arenas of one lifetime; each step pushes onto one vector through either
+/// arena, one value at a time. The model knows which vector's block is each arena's newest (a
+/// vector's block becomes the newest of the arena it was grown through, and stops being any
+/// arena's when it moves), and holds that a growth is in place exactly when the vector's block
+/// was the newest of the arena it was grown through: never another arena's block, never an
+/// older block of the same arena. The contents hold too (an in-place growth over another
+/// vector's block would overwrite it).
+fn two_arenas_case(tape: &Tape) -> Result<(), Broke> {
+    // At most 576 values a vector, so capacities up to 1024 `u64`s: both vectors' blocks in one
+    // arena come to 32 KiB at the most, so no growth is refused for want of room.
+    let (first, second) = (Inline::<{ 1 << 16 }>::new(), Inline::<{ 1 << 16 }>::new());
+    let (first, second) = (Erased::new(CountingBump::new(&first)), Erased::new(CountingBump::new(&second)));
+    let arenas = [Arena::of_frame(&first), Arena::of_frame(&second)];
+    let counted = [first.inner(), second.inner()];
+    let mut ours: [FrameVec<'_, u64>; 2] = [FrameVec::new(), FrameVec::new()];
+    let mut model: [StdVec<u64>; 2] = [StdVec::new(), StdVec::new()];
+    // The vector whose block is each arena's newest, if one's is.
+    let mut newest: [Option<usize>; 2] = [None, None];
+    for step in 0..tape.index(64, "steps") {
+        let (v, k) = (tape.index(2, "vector"), tape.index(2, "arena"));
+        for i in 0..tape.index(9, "pushes") as u64 + 1 {
+            let (ptr, cap, extends) = (ours[v].as_ptr(), ours[v].capacity(), counted[k].extends());
+            let value = step as u64 * 16 + i;
+            ours[v].push(&arenas[k], value);
+            model[v].push(value);
+            if ours[v].capacity() == cap {
+                continue;
+            }
+            let expected = cap > 0 && newest[k] == Some(v);
+            let in_place = cap > 0 && ours[v].as_ptr() == ptr;
+            if in_place != (counted[k].extends() > extends) {
+                return Err(Broke::Harness(format!("vector {v}: the pointer and arena {k}'s count disagree")));
+            }
+            if in_place && !expected {
+                return Err(Broke::Oracle(format!(
+                    "vector {v} grew in place a block that was not its arena's newest (arena {k}, newest {:?})",
+                    newest[k]
+                )));
+            }
+            if !in_place && expected {
+                return Err(Broke::Oracle(format!("vector {v}, the newest block of arena {k}, moved instead of growing")));
+            }
+            // Its block is now the newest of `k`, and no longer any block of the other arena's.
+            for (at, slot) in newest.iter_mut().enumerate() {
+                if at != k && *slot == Some(v) && !in_place {
+                    *slot = None;
+                }
+            }
+            newest[k] = Some(v);
+        }
+        for at in 0..2 {
+            same("a vector over two arenas", ours[at].iter().copied(), model[at].iter().copied())?;
+        }
+    }
+    for bump in counted {
+        let (frees, grows, shrinks) = (bump.frees(), bump.grows(), bump.shrinks());
+        if frees + grows + shrinks > 0 {
+            return Err(Broke::Oracle(format!("called the arena back: {frees} deallocate, {grows} grow, {shrinks} shrink")));
+        }
+    }
+    Ok(())
+}
+
+/// The refinement: growth is in place exactly for the newest block of the arena grown through.
+#[test]
+fn two_vectors_in_two_arenas_grow_in_place_only_at_the_top() {
+    blaze_sim::check(cases(300), two_arenas_case);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "a planted bug: two vectors overlap on purpose; its clean half is `two_vectors_in_two_arenas_grow_in_place_only_at_the_top`")]
+fn the_oracle_catches_an_extension_without_the_top_check() {
+    let run = |tape: &Tape, p: Plant| plant::with(p, || two_arenas_case(tape));
+    blaze_sim::control(cases(300), Plant::Clean, Plant::ExtendIgnoresTop, "was not its arena's newest", run);
+}
+
+/// The footprint: a vector grown alone takes one block of its final capacity of the arena (1x),
+/// where one that is never the newest block leaves every old block behind (about 2x). The same
+/// for a string and a ring.
+#[test]
+fn a_lone_growing_vector_takes_its_final_size_once() {
+    const N: u64 = 10_000;
+    let opts = || TestArenaOpts { chunk: 1 << 20 };
+
+    let lone = TestArena::new(opts());
+    let arena = lone.arena();
+    let mut v = FrameVec::<u64>::new();
+    for i in 0..N {
+        v.push(&arena, i);
+    }
+    let block = v.capacity() * 8;
+    assert_eq!(v.capacity(), 16_384, "doubling from 4");
+    assert_eq!(lone.used(), block, "1x: every growth in place, nothing left behind");
+    assert!(v.iter().copied().eq(0..N));
+
+    // Another block after each growth: the vector is never the newest, so each growth moves.
+    let crowded = TestArena::new(opts());
+    let arena = crowded.arena();
+    let mut w = FrameVec::<u64>::new();
+    let mut fences = 0;
+    for i in 0..N {
+        let cap = w.capacity();
+        w.push(&arena, i);
+        if w.capacity() != cap {
+            arena.put(0u64);
+            fences += 1;
+        }
+    }
+    // Capacities 4, 8, .., 16_384 are all left in the arena: 2 * 16_384 - 4 of them.
+    assert_eq!(crowded.used(), (2 * 16_384 - 4) * 8 + fences * 8, "about 2x: every old block left behind");
+    assert!(w.iter().copied().eq(0..N));
+
+    let text = TestArena::new(opts());
+    let arena = text.arena();
+    let mut s = FrameString::new();
+    for _ in 0..N {
+        s.push(&arena, 'x');
+    }
+    assert_eq!(text.used(), s.capacity(), "a string: 1x");
+
+    let ring = TestArena::new(opts());
+    let arena = ring.arena();
+    let mut q = FrameDeque::<u64>::new();
+    for i in 0..N {
+        // Both ends, so the ring wraps when it grows and the wrapped part moves within the block.
+        if i % 3 == 0 { q.push_front(&arena, i) } else { q.push_back(&arena, i) }
+    }
+    assert_eq!(ring.used(), q.capacity() * 8, "a ring: 1x");
+    let mut model = StdDeque::new();
+    for i in 0..N {
+        if i % 3 == 0 { model.push_front(i) } else { model.push_back(i) }
+    }
+    assert!(q.iter().copied().eq(model.iter().copied()), "the wrapped values moved in place, in order");
+}
+
+/// A test arena takes chunks as it needs them, gives all but the first back on `reset`, and
+/// `with_arena` makes and frees one per call.
+#[test]
+fn a_test_arena_resets_and_frees() {
+    let mut test = TestArena::new(TestArenaOpts { chunk: 1 << 10 });
+    {
+        let arena = test.arena();
+        // The first chunk, of the size asked for; then one for what it cannot hold.
+        arena.put(1u64);
+        assert_eq!(test.held(), 1 << 10);
+        let big = FrameVec::<u8>::from_iter_in(&arena, (0..5000u32).map(|i| i as u8));
+        assert!(test.held() > 1 << 10, "a second chunk for what the first could not hold");
+        assert!(big.iter().copied().eq((0..5000u32).map(|i| i as u8)));
+    }
+    test.reset();
+    assert_eq!((test.used(), test.held()), (0, 1 << 10), "all but the first chunk given back");
+    let arena = test.arena();
+    let small = arena.put_slice(&[1u32, 2, 3]);
+    assert_eq!(small, [1, 2, 3]);
+    let total = testing::with_arena(|arena| {
+        let v = FrameVec::<u64>::from_iter_in(&arena, 1..=100);
+        v.iter().sum::<u64>()
+    });
+    assert_eq!(total, 5050);
 }
 
 // ---------------------------------------------------------------------------------------------
