@@ -1531,7 +1531,7 @@ pub(crate) fn probe_lan_segz(
             Err(err) => last_err = err.kind,
         }
     }
-    let udp = sock.ok_or(SegzFetchError::Net(last_err))?;
+    let Some(udp) = sock else { return Err(SegzFetchError::Net(last_err)) };
 
     let mut tx = Batch::new();
     for &target in targets {
@@ -1631,10 +1631,9 @@ impl SegzPeerConn {
             "GET {SEGZ_ROUTE_PREFIX}{hex_str} HTTP/1.1\r\nHost: {}\r\nConnection: {conn_hdr}\r\n\r\n",
             self.peer,
         );
-        let conn = self
-            .conn
-            .take()
-            .ok_or(SegzFetchError::BadResponse("peer connection already closed"))?;
+        let Some(conn) = self.conn.take() else {
+            return Err(SegzFetchError::BadResponse("peer connection already closed"));
+        };
         let finish_conn = |c: Conn| {
             let _ = c.finish(&cx.until(clock.after(CLOSE_WAIT)));
         };
@@ -2027,7 +2026,14 @@ mod tests {
                     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
                     let (listener, tcp_port, first_conn) =
                         open_listener(&peer_cx, &peer_net, &peer_clock, &mut peer_rng, ip, 0, peer_cx.frame())?;
-                    let (udp, _) = open_udp(&peer_cx, &peer_net, ip, udp_port, peer_cx.frame())?;
+                    // The listener and the first connection are linear: a failed UDP open closes them.
+                    let (udp, _) = match open_udp(&peer_cx, &peer_net, ip, udp_port, peer_cx.frame()) {
+                        Ok(opened) => opened,
+                        Err(why) => {
+                            close_server(&peer_cx, &peer_clock, listener, None, first_conn);
+                            return Err(why);
+                        }
+                    };
                     _ = ready_tx.send(SocketAddr::new(ip, udp_port));
                     serve_loop(
                         &peer_cx,
@@ -2305,7 +2311,14 @@ mod tests {
                     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
                     let (listener, tcp_port, first_conn) =
                         open_listener(&peer_cx, &peer_net, &peer_clock, &mut peer_rng, ip, 0, peer_cx.frame())?;
-                    let (udp, _) = open_udp(&peer_cx, &peer_net, ip, udp_port, peer_cx.frame())?;
+                    // The listener and the first connection are linear: a failed UDP open closes them.
+                    let (udp, _) = match open_udp(&peer_cx, &peer_net, ip, udp_port, peer_cx.frame()) {
+                        Ok(opened) => opened,
+                        Err(why) => {
+                            close_server(&peer_cx, &peer_clock, listener, None, first_conn);
+                            return Err(why);
+                        }
+                    };
                     _ = ready_tx.send(SocketAddr::new(ip, udp_port));
                     serve_loop(
                         &peer_cx,
@@ -2485,7 +2498,14 @@ mod tests {
                         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
                         let (mut listener, tcp_port, first_conn) =
                             open_listener(peer_cx, &peer_net, &peer_clock, &mut peer_rng, ip, 0, peer_cx.frame())?;
-                        let (udp, _) = open_udp(peer_cx, &peer_net, ip, udp_port, peer_cx.frame())?;
+                        // The listener and the first connection are linear: a failed UDP open closes them.
+                        let (udp, _) = match open_udp(peer_cx, &peer_net, ip, udp_port, peer_cx.frame()) {
+                            Ok(opened) => opened,
+                            Err(why) => {
+                                close_server(peer_cx, &peer_clock, listener, None, first_conn);
+                                return Err(why);
+                            }
+                        };
                         let cache = Bzs1Cache::new();
                         _ = ready_tx.send(SocketAddr::new(ip, udp_port));
                         let res = serve_loop_with_cache(
