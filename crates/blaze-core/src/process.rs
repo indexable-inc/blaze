@@ -297,7 +297,7 @@ pub(crate) fn start(
                 ));
             };
             // alloc: once per sandboxed spawn, its scratch directory, kept until it exits.
-            let scratch = spawns.join(format!("{}-{n}", std::process::id()));
+            let scratch = spawns.join(format!("{}-{n}", blaze_sys::posix::thread::getpid()));
             _ = std::fs::remove_dir_all(&scratch);
             std::fs::create_dir_all(&scratch)?;
             match confine.confine(&command, &scratch) {

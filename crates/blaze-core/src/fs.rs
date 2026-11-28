@@ -75,7 +75,14 @@ fn temporary_into(path: &Path, into: &mut PathBuf) {
 }
 
 /// What tells this process's temporary names from every other's: its id.
-#[cfg(not(target_os = "wasi"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn writer() -> u32 {
+    blaze_sys::posix::thread::getpid().cast_unsigned()
+}
+
+/// What tells this process's temporary names from every other's on Windows: its id (no
+/// blaze-sys form of `GetCurrentProcessId` yet).
+#[cfg(windows)]
 fn writer() -> u32 {
     std::process::id()
 }

@@ -147,7 +147,7 @@ fn open(path: &Path) -> io::Result<File> {
 fn create(path: &Path, initial: &[u64], len: usize) -> io::Result<()> {
     let mut temp = OsString::from(path.as_os_str());
     // alloc: a file name, once the file is made
-    temp.push(format!(".{}.new", std::process::id()));
+    temp.push(format!(".{}.new", blaze_sys::posix::thread::getpid()));
     let temp = PathBuf::from(temp);
     let written = (|| {
         let mut file =

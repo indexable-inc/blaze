@@ -77,7 +77,7 @@ impl Cgroup {
         let mut path = spare.unwrap_or_default();
         path.clear();
         path.extend_from_slice(parent.as_os_str().as_bytes());
-        write!(path, "/blaze-{}-{n}", std::process::id())?;
+        write!(path, "/blaze-{}-{n}", blaze_sys::posix::thread::getpid())?;
         if path.contains(&0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a cgroup path with a NUL"));
         }
@@ -568,7 +568,7 @@ fn ready(own: &Path) -> io::Result<()> {
             }
         }
         // alloc: once per process, finding and readying the parent cgroup.
-        write(&leaf.join("cgroup.procs"), std::process::id().to_string().as_bytes())?;
+        write(&leaf.join("cgroup.procs"), blaze_sys::posix::thread::getpid().to_string().as_bytes())?;
     }
     write(&subtree, b"+memory").map_err(|error| match error.raw_os_error() {
         Some(code) if code == i32::from(blaze_sys::Errno::Busy.raw()) => {

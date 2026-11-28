@@ -243,7 +243,7 @@ fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
     put(into, b".")?;
     put(into, leaf)?;
     put(into, b".")?;
-    put_decimal(into, u64::from(std::process::id()))?;
+    put_decimal(into, u64::from(blaze_sys::posix::thread::getpid().cast_unsigned()))?;
     put(into, b"-")?;
     put_decimal(into, n)?;
     put(into, b".tmp")?;
