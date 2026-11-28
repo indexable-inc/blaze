@@ -398,18 +398,20 @@ mod tests {
         let mut bits = 0u8;
         while bits < 32 {
             let set = EffectSet::from_bits(bits);
-            let mut want = std::string::String::from("expect(");
+            // The longest label, all five words, is under 64 bytes.
+            let mut want: blaze_own::FixedString<128> = blaze_own::FixedString::new();
+            want.try_push_str("expect(").expect("fits");
             let mut first = true;
             for (word, one) in EffectSet::WORDS {
                 if set.contains(one) {
                     if !first {
-                        want.push_str(", ");
+                        want.try_push_str(", ").expect("fits");
                     }
-                    want.push_str(word);
+                    want.try_push_str(word).expect("fits");
                     first = false;
                 }
             }
-            want.push(')');
+            want.try_push(')').expect("fits");
             assert_eq!(set.canonical_label(), want.as_str(), "bits {bits:#07b}");
             bits += 1;
         }

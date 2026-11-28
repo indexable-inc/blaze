@@ -29,6 +29,9 @@
 // first probe, so a batch's cache misses overlap.
 #![feature(hint_prefetch)]
 #![register_tool(blaze)]
+// Not yet on the blaze edition only because the tests (src/tests.rs) still build Rust std's
+// `Vec`/`String` with `vec!`/`format!`; shipped code names no `std` or `alloc` path.
+#![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
