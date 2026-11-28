@@ -6018,19 +6018,15 @@ mod should_panic_tests {
     #[test]
     fn with_unwound_allows_exact_marker_and_rejects_unsafe_paths() {
         let alloc = blaze_own::testing::heap().alloc();
-        let plain = blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc);
-        assert!(plain.is_ok());
-        if let Ok(base) = plain {
-            let marker = "/h/.blaze/v2/test/tmp/1/0/unwound-3";
-            let granted = with_unwound(base, Some(marker));
-            assert!(granted.is_ok());
-            if let Ok(profile) = granted {
-                assert!(profile.as_str().ends_with("(allow file-write* (literal \"/h/.blaze/v2/test/tmp/1/0/unwound-3\"))\n"));
-            }
-        }
-        let plain2 = blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc);
-        if let Ok(base) = plain2 {
-            assert!(matches!(with_unwound(base, Some("/h/\"bad/unwound-3")), Err(OneError::Profile { .. })));
+        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc));
+        let marker = "/h/.blaze/v2/test/tmp/1/0/unwound-3";
+        let profile = bstd::test::expect_ok(with_unwound(base, Some(marker)));
+        assert!(profile.as_str().ends_with("(allow file-write* (literal \"/h/.blaze/v2/test/tmp/1/0/unwound-3\"))\n"));
+        let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/v2/test/tmp/1/0/3", None, alloc));
+        match with_unwound(base, Some("/h/\"bad/unwound-3")) {
+            Err(OneError::Profile { .. }) => {}
+            Err(other) => panic!("a marker with a quote, refused otherwise: {other:?}"),
+            Ok(_) => panic!("a marker with a quote was granted"),
         }
     }
 }
@@ -6140,7 +6136,7 @@ mod zero_spawn_tests {
     fn open_sim_lent(sim: Sim, nonce: u64, alloc: Alloc<'static>) -> Option<Lent<Sim, StoreAlloc>> {
         let name = FileName::new("store")?;
         let cfg = config(name, &StoreSettings::default(), Facts { boot: Some(1), nonce }, alloc);
-        open(sim, cfg, alloc).ok()
+        Some(bstd::test::expect_ok(open(sim, cfg, alloc)))
     }
 
     fn build_ids<'a>(
@@ -6162,7 +6158,7 @@ mod zero_spawn_tests {
         ];
         let mut ans = CleanBody { chk0, key0, chk1, key1 };
         let ids = RunIds::new(cx, ToolchainId(blaze_toolchain::PINNED.0), &TwoCrates, tools, &bodies, &[], &mut ans, None, Most::USUAL, bump).ok()?;
-        ids.reading::<ByNeed>(ReadsFrom::new(proofs, asked, Most::USUAL)).ok()
+        Some(bstd::test::expect_ok(ids.reading::<ByNeed>(ReadsFrom::new(proofs, asked, Most::USUAL))))
     }
 
     struct NoRefusal;
