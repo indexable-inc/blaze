@@ -107,7 +107,7 @@ mod tests {
     /// The pinned bridge's table, as the toolchain this tree builds with ships it.
     const MOD_RS: &str = include_str!("../../../library/proc_macro/src/bridge/mod.rs");
 
-    /// The test's root allocator (D102), never `Global`.
+    /// The test's root allocator capability (D102).
     fn heap() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
     }
