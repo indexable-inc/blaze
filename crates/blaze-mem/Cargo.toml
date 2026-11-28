@@ -40,6 +40,8 @@ blaze-check.workspace = true
 
 [dev-dependencies]
 blaze-alloc-count.workspace = true
+# `testing::heap()`: the general allocator a test holds up against a frame's arena flag.
+blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-rng.workspace = true
 blaze-sim.workspace = true
 

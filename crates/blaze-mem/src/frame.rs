@@ -52,6 +52,7 @@ use core::{
 };
 
 use blaze_own::alloc_ref::{Describe, Full, Parent, Who};
+use blaze_own::{Arena, Headed, Header};
 
 use crate::{
     MemError, Region, Tag,
@@ -211,7 +212,14 @@ fn data(block: *mut Block) -> *mut u8 {
 }
 
 /// A bump allocator over a chain of blocks. Not `Sync`: a frame is its task's.
+///
+/// `#[repr(C)]` with its [`Header`] first, so a handle to it is its address ([`Headed`]):
+/// [`Frame::arena`], `Alloc::of(&frame)`, with no `Erased` around it.
+#[repr(C)]
 pub struct Frame {
+    /// The handles' table, made by `Header::of::<Frame>()` in `Frame::empty`, the one place a
+    /// frame is made, and never written after.
+    header: Header,
     /// The next free byte, in the current block (or `EMPTY`).
     cursor: Cell<*mut u8>,
     /// The bump's end in the current block: its end, a span's committed end, or the limit's.
@@ -332,6 +340,15 @@ impl Frame {
         Who { name: self.name, at: self.opened_at, parent: self.parent }
     }
 
+    /// The frame as an arena, for blaze-own's arena containers (`FrameVec`, `FrameString`,
+    /// `FrameMap`, `Arena::put`): what they hold lives while the frame is borrowed, and a reset
+    /// (which takes `&mut self`) cannot happen meanwhile. Its handle (`arena.alloc()`) answers
+    /// `Alloc::arena` with `Some`.
+    #[inline]
+    pub fn arena(&self) -> Arena<'_> {
+        Arena::of_frame(self)
+    }
+
     /// Takes `bytes` of its bound for a child: refused, naming this frame, when that is more
     /// than it has neither used nor granted. The frame's bump end is pulled in at once, so not
     /// a byte past the new bound is handed out.
@@ -368,6 +385,7 @@ impl Frame {
     #[track_caller]
     fn empty(limit: usize, tag: Tag, id: u32, task: bool) -> Frame {
         Frame {
+            header: Header::of::<Frame>(),
             cursor: Cell::new(ptr::without_provenance_mut(EMPTY)),
             end: Cell::new(EMPTY),
             floor: Cell::new(usize::MAX),
@@ -1120,6 +1138,11 @@ impl Drop for Frame {
 // reclaiming all storage in bulk; forgetting a container handle never leaks memory past the frame.
 unsafe impl blaze_own::BumpAlloc for Frame {}
 
+// SAFETY: `#[repr(C)]` with `header: Header::of::<Frame>()` its first field, made in
+// `Frame::empty` (every constructor goes through it) and never written after: the field is
+// private, and no method replaces it. `Allocator`'s entries take `&Frame`, as a handle does.
+unsafe impl Headed for Frame {}
+
 unsafe impl Allocator for Frame {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -1218,12 +1241,21 @@ impl Describe for Frame {
     fn refusal(&self) -> Option<Full> {
         self.exhaustion.get().map(|(used, wanted)| self.full(used, wanted))
     }
+
+    /// Its name, where it was made and its parent ([`Frame::who`]).
+    fn who(&self) -> Option<Who> {
+        Some(Frame::who(self))
+    }
 }
 
 /// `&Frame` is how a frame is an allocator (`Vec<T, &Frame>`, `Erased::new(&frame)`).
 impl Describe for &Frame {
     fn refusal(&self) -> Option<Full> {
         Describe::refusal(*self)
+    }
+
+    fn who(&self) -> Option<Who> {
+        Describe::who(*self)
     }
 }
 
@@ -2601,5 +2633,32 @@ mod tests {
         assert_eq!(wide, ShelfSize { chunks: 2, spans: 2 });
         let huge = ShelfSize::for_threads(256);
         assert!(huge.chunks >= 2 && huge.spans >= 2, "256 cores got {huge:?}");
+    }
+
+    /// A frame, a shared bump and an arena's local are arenas: their handles (through their
+    /// `arena()` routes and `Alloc::of`) answer `Alloc::arena` with `Some` and say who they
+    /// are; the heap's handle answers `None`.
+    #[test]
+    fn a_frame_is_an_arena_and_the_heap_is_not() {
+        let frame = Frame::new(Tag::Other).expect("a frame");
+        let arena = frame.arena();
+        assert!(arena.alloc().arena().is_some(), "a frame's handle is an arena");
+        assert!(blaze_own::Alloc::of(&frame).arena().is_some(), "and so is `Alloc::of`'s");
+        let mut v = blaze_own::FrameVec::<u64>::new();
+        v.push(&arena, 7);
+        assert!(frame.used() >= 8, "the arena allocates from the frame");
+        let who = Describe::who(&arena.alloc()).expect("a frame's handle says who it is");
+        assert_eq!(who.name, Frame::who(&frame).name);
+        assert_eq!(who.at, Frame::who(&frame).at, "where it was made");
+
+        let shared = crate::SharedBump::new(1 << 20, Tag::Other).expect("a shared bump");
+        assert!(shared.arena().alloc().arena().is_some(), "a shared bump's handle is an arena");
+        assert!(Describe::who(&shared.arena().alloc()).is_some(), "and says who it is");
+
+        let pool = crate::Arena::new(Tag::Other);
+        let local = pool.local();
+        assert!(local.as_arena().alloc().arena().is_some(), "an arena's local's handle is an arena");
+
+        assert!(blaze_own::testing::heap().alloc().arena().is_none(), "the heap is not an arena");
     }
 }

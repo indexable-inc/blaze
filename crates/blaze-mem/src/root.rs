@@ -1100,11 +1100,20 @@ impl Describe for Root {
         let used = self.carved.0.load(Ordering::Acquire);
         Some(Full { who: self.who, bound: self.region.reserved(), used, wanted })
     }
+
+    /// Its name, where it was made and its parent.
+    fn who(&self) -> Option<Who> {
+        Some(self.who)
+    }
 }
 
 impl Describe for &Root {
     fn refusal(&self) -> Option<Full> {
         Describe::refusal(*self)
+    }
+
+    fn who(&self) -> Option<Who> {
+        Describe::who(*self)
     }
 }
 
@@ -1150,6 +1159,14 @@ impl SharedBump {
     pub fn refused_why(&self) -> Option<MemError> {
         self.root.refused_why()
     }
+
+    /// The arena as one, for blaze-own's arena containers: what they hold lives while it is
+    /// borrowed (its root frees in bulk at its drop). Its handle answers `Alloc::arena` with
+    /// `Some`.
+    #[inline]
+    pub fn arena(&self) -> blaze_own::Arena<'_> {
+        blaze_own::Arena::of_frame(self)
+    }
 }
 
 // Sound under `min_specialization`: a concrete type.
@@ -1157,11 +1174,20 @@ impl Describe for SharedBump {
     fn refusal(&self) -> Option<Full> {
         Describe::refusal(&self.root)
     }
+
+    /// Its root's: the name, place and parent it was made with.
+    fn who(&self) -> Option<Who> {
+        Describe::who(&self.root)
+    }
 }
 
 impl Describe for &SharedBump {
     fn refusal(&self) -> Option<Full> {
         Describe::refusal(*self)
+    }
+
+    fn who(&self) -> Option<Who> {
+        Describe::who(*self)
     }
 }
 

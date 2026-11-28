@@ -301,8 +301,9 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
     }
 
     /// The arena of a borrowed bump allocator that carries its own header: `of(Bump::of(arena))`.
-    /// A frame or `Inline` buffer without a header is wrapped first:
-    /// `Arena::of_frame(&Erased::new(&frame))`.
+    /// A bump without a header (an `Inline` buffer, a test's bump) is wrapped first:
+    /// `Arena::of_frame(&Erased::new(&inline))`. blaze-mem's `Frame`, `SharedBump` and
+    /// `ArenaLocal` carry one: `frame.arena()`, `shared.arena()`, `local.as_arena()`.
     #[inline]
     pub fn of_frame<T: Headed + BumpAlloc>(arena: &'a T) -> Arena<'a> {
         Arena::of(Bump::of(arena))

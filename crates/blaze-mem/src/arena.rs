@@ -23,6 +23,8 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
+use blaze_own::{Headed, Header};
+
 use crate::{
     MemError, Region, Tag,
     chunks::{self, CHUNK, Chunk},
@@ -101,7 +103,12 @@ impl Arena {
 
     /// A bump allocator into this arena, for one task or worker.
     pub fn local(&self) -> ArenaLocal<'_> {
-        ArenaLocal { arena: self, block: Cell::new(ptr::null_mut()), used: Cell::new(0) }
+        ArenaLocal {
+            header: Header::of::<ArenaLocal<'_>>(),
+            arena: self,
+            block: Cell::new(ptr::null_mut()),
+            used: Cell::new(0),
+        }
     }
 
     /// Bytes of chunks and regions it holds.
@@ -270,7 +277,14 @@ fn offset(base: NonNull<u8>, by: usize) -> NonNull<u8> {
 
 /// One task's bump allocator into an [`Arena`]. What it allocates lives as long as the arena.
 /// Not `Sync`; it may move to another thread with its task.
+///
+/// `#[repr(C)]` with its [`Header`] first, so a handle to it is its address ([`Headed`]):
+/// [`ArenaLocal::as_arena`].
+#[repr(C)]
 pub struct ArenaLocal<'a> {
+    /// The handles' table, made by `Header::of::<ArenaLocal>()` in [`Arena::local`], the one
+    /// place a local is made, and never written after.
+    header: Header,
     arena: &'a Arena,
     /// The block it bumps in (null: none yet) and the bytes of it used.
     block: Cell<*mut u8>,
@@ -282,8 +296,19 @@ pub struct ArenaLocal<'a> {
 unsafe impl Send for ArenaLocal<'_> {}
 
 impl<'a> ArenaLocal<'a> {
+    /// The [`Arena`] it allocates from (not a `blaze_own::Arena`: that is
+    /// [`ArenaLocal::as_arena`]).
     pub fn arena(&self) -> &'a Arena {
         self.arena
+    }
+
+    /// The local as a `blaze_own::Arena`, for blaze-own's arena containers (`FrameVec`,
+    /// `FrameString`, `FrameMap`, `Arena::put`): what they hold lives while the local is
+    /// borrowed (its blocks live as long as the arena, longer still). Its handle answers
+    /// `Alloc::arena` with `Some`.
+    #[inline]
+    pub fn as_arena(&self) -> blaze_own::Arena<'_> {
+        blaze_own::Arena::of_frame(self)
     }
 
     /// Takes `layout`'s bytes, aligned, for as long as the arena lives.
@@ -422,6 +447,11 @@ impl<'a> ArenaLocal<'a> {
 // SAFETY: `ArenaLocal` bump-allocates from its parent `Arena`, whose chunks are reclaimed in bulk
 // when the arena resets or drops; forgetting a handle never leaks memory past the arena.
 unsafe impl blaze_own::BumpAlloc for ArenaLocal<'_> {}
+
+// SAFETY: `#[repr(C)]` with `header: Header::of::<ArenaLocal>()` its first field, made in
+// `Arena::local` (the only constructor) and never written after: the field is private, and no
+// method replaces it. For every `'a`, as `BumpAlloc`'s impl is.
+unsafe impl Headed for ArenaLocal<'_> {}
 
 // SAFETY: blocks come from the local's own block or from blocks and regions the arena hands
 // out once each, disjoint and committed. Each stays valid until the arena resets or drops, both
