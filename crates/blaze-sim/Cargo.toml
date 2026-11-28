@@ -25,9 +25,5 @@ blaze-own = { workspace = true, features = ["testing"] }
 # `SplitMix64`: a seeded tape is its stream.
 blaze-rng.workspace = true
 
-[dev-dependencies]
-# `Alloc::global()`, which the tests still name (blaze-own's `std` feature), and `testing::heap()`.
-blaze-own = { workspace = true, features = ["std", "testing"] }
-
 [lints]
 workspace = true

@@ -12,8 +12,7 @@
 
 use core::alloc::Allocator;
 use core::ops::Range;
-use std::sync::TryLockError;
-
+use blaze_own::spin::{SpinMutex, SpinMutexOpts, Yield};
 use blaze_rng::SplitMix64;
 
 use crate::Root;
@@ -313,12 +312,19 @@ pub(crate) fn list_stop_one_in(min: usize, max: usize) -> u64 {
 }
 
 /// The lock a tape's handles share. It is only ever tried: a second draw while one is under way
-/// is a refusal, never a wait.
-#[expect(
-    clippy::disallowed_types,
-    reason = "blaze-sim sits below blaze-core and cannot name blaze_core::lock; the lock is only ever tried, never waited for"
-)]
-type Shared = blaze_own::Arc<std::sync::Mutex<State>, Root>;
+/// is a refusal, never a wait. blaze-own's spin lock (blaze-sim sits below blaze-core and its
+/// named locks): only `try_lock` is called, one compare-and-swap, so it never spins or yields.
+type Shared = blaze_own::Arc<SpinMutex<State, OnlyTried>, Root>;
+
+/// The tape lock's yielder, which is never called: the lock is only tried (`Tape::with`), and
+/// a `try_lock` neither spins nor yields.
+struct OnlyTried;
+
+impl Yield for OnlyTried {
+    fn yield_now(&self) {
+        unreachable!("the tape's lock waited: it is only ever tried (`Tape::with`)")
+    }
+}
 
 /// The handle every part of a case draws from. `Clone` is the same tape.
 #[derive(Clone)]
@@ -330,6 +336,12 @@ pub struct Tape {
     #[cfg(test)]
     plant: Plant,
 }
+
+// As with the std `Mutex` the tape held before (unwind-safe, its poisoning ignored by
+// `Tape::with`): a hold a panic ended leaves the state whole (every hold is short), so a tape
+// seen again after a caught panic is the tape as its last draw left it.
+impl core::panic::UnwindSafe for Tape {}
+impl core::panic::RefUnwindSafe for Tape {}
 
 impl core::fmt::Debug for Tape {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -377,7 +389,15 @@ impl Tape {
         };
         state.start(prefix, tail);
         Tape {
-            state: blaze_own::Arc::new_in(std::sync::Mutex::new(state), root),
+            state: blaze_own::Arc::new_in(
+                SpinMutex::new(SpinMutexOpts {
+                    name: "blaze_sim.tape",
+                    value: state,
+                    yielder: OnlyTried,
+                    rounds: 0,
+                }),
+                root,
+            ),
             recording,
             #[cfg(test)]
             plant: Plant::None,
@@ -428,19 +448,13 @@ impl Tape {
     }
 
     /// Runs `body` on the state under the lock. A lock already held is two draws at once, which
-    /// is refused; a poisoned one is taken anyway, since every hold is short and leaves the state
-    /// whole.
-    #[expect(
-        blaze::std_use,
-        reason = "bstd's named `Lock` is not in this tree and blaze-sim sits below blaze-core; `try_lock` never waits, and a poisoned hold is taken since every hold leaves the state whole"
-    )]
+    /// is refused. A hold a panic ended lets the lock go as its guard drops (no poisoning), which
+    /// is right since every hold is short and leaves the state whole.
     fn with<R>(&self, label: &'static str, body: impl FnOnce(&mut State) -> R) -> R {
-        let mut guard = match self.state.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => panic!(
+        let Some(mut guard) = self.state.try_lock() else {
+            panic!(
                 "two draws at once on one tape (`{label}`): a case that draws from two threads at a time is not a function of its tape"
-            ),
+            )
         };
         body(&mut *guard)
     }

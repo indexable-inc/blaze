@@ -13,7 +13,7 @@
 )]
 
 #[cfg(feature = "edge-first")]
-use blaze_own::Alloc;
+use blaze_own::testing;
 
 #[cfg(feature = "edge-first")]
 use crate::search::{Broke, Config, Verdict};
@@ -176,7 +176,7 @@ fn the_draws_keep_their_promises() {
             return Err(broke(format_args!("bytes: {} bytes outside {sizes:?}", bytes.len())));
         }
         let text = tape.text(sizes.clone(), "text");
-        let name = tape.name(sizes.clone(), "name", Alloc::global());
+        let name = tape.name(sizes.clone(), "name", testing::heap().alloc());
         for (what, count) in [("text", text.chars().count()), ("name", name.chars().count())] {
             if !sizes.contains(&count) {
                 return Err(broke(format_args!("{what}: {count} characters outside {sizes:?}")));
