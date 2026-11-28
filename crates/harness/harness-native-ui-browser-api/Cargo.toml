@@ -6,10 +6,11 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+edition = "blaze-2026.11"
 rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-std.workspace = true
 harness-native-flecs.workspace = true
 hyperion-api-layouts.workspace = true
