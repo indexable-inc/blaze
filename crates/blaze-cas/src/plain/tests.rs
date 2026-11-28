@@ -1012,7 +1012,7 @@ fn scenario_traced(
             let keys: Vec<u32> = (0..per).map(|k| next[i] + k).collect();
             next[i] += per;
             for &n in &keys {
-                actor.store.put(key(n), space(n), TAG, &value(n)).map_err(|it| it.to_string())?;
+                actor.store.put(key(n), space(n), TAG, &value(n)).map_err(|why| super::oracle_text("a put", why))?;
                 ledger.maybe.insert(n, space(n));
             }
             if let Some(trace) = trace {
@@ -2532,7 +2532,7 @@ const LITTER_FROM: u32 = 1 << 28;
 /// so far.
 fn tier_put(a: &mut Actor<'_>, ledger: &mut Ledger, keys: &[u32], sweeping: Option<&mut Sweeping>) -> Result<(), String> {
     for &n in keys {
-        a.store.put(key(n), space(n), TAG, &value(n)).map_err(|it| it.to_string())?;
+        a.store.put(key(n), space(n), TAG, &value(n)).map_err(|why| super::oracle_text("a put", why))?;
         ledger.maybe.insert(n, space(n));
     }
     let Some(sweeping) = sweeping else { return Ok(()) };
@@ -2542,7 +2542,7 @@ fn tier_put(a: &mut Actor<'_>, ledger: &mut Ledger, keys: &[u32], sweeping: Opti
     for _ in 0..3 * keys.len() + 2 {
         let n = LITTER_FROM + sweeping.litter;
         sweeping.litter += 1;
-        a.store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|it| it.to_string())?;
+        a.store.put(key(n), Namespace::LOCAL, TAG, &value(n)).map_err(|why| super::oracle_text("a litter put", why))?;
     }
     let named: Vec<Key> = keys.iter().map(|&n| key(n)).collect();
     let index = a.store.index(&named).map_err(|it| it.to_string())?;
@@ -3051,7 +3051,7 @@ fn merge_cut_as_told(seed: u64, plant: Plant) -> Result<(), String> {
     let before: Vec<format::Segment> = a.store.named_rows().to_vec();
     let keys = local_keys(&mut next, 1);
     for &n in &keys {
-        a.store.put(key(n), space(n), TAG, &value(n)).map_err(|it| it.to_string())?;
+        a.store.put(key(n), space(n), TAG, &value(n)).map_err(|why| super::oracle_text("a put", why))?;
         ledger.maybe.insert(n, space(n));
     }
     a.store.commit(&[], sim.wall_ns(), &mut a.effects).map_err(|it| it.to_string())?;
@@ -3418,7 +3418,7 @@ fn sealing(seed: u64, rounds: u32, per: u32, cut_after: Option<u32>, fail_one_in
             let keys: Vec<u32> = (0..per).map(|k| next[i] + k).collect();
             next[i] += per;
             for &n in &keys {
-                actor.store.put(key(n), space(n), TAG, &value(n)).map_err(|it| it.to_string())?;
+                actor.store.put(key(n), space(n), TAG, &value(n)).map_err(|why| super::oracle_text("a put", why))?;
                 ledger.maybe.insert(n, space(n));
             }
             actor.store.commit(&[],sim.wall_ns(), &mut actor.effects).map_err(|it| it.to_string())?;
@@ -4344,7 +4344,7 @@ fn daemon_head_generation_on_disk_catches_external_commits() {
 /// 2. Every committed record reads back equal and the on-disk segment bytes match `seal_segment`
 ///    byte-for-byte.
 /// 3. A planted unbounded commit (`Plant::CommitWholeWindow`) is caught by the commit meter.
-fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
+fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), String> {
     use super::core::{COMMIT_PIECES_IN_FLIGHT, LentRecord};
     use super::driven::Driven;
     use super::format::{record_crc, seal_segment};
@@ -4368,12 +4368,12 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
     let mut batch = Batch::new(Namespace::LOCAL);
     let big_k = key(2000 + base);
     let big_v: blaze_own::Vec<u8, &blaze_mem::Frame> = blaze_own::Vec::from_iter_in((0..10_333usize).map(|j| ((j * 17 + seed as usize) & 0xff) as u8), &root);
-    batch.put(big_k, TAG, &big_v).map_err(|_| "batch put")?;
+    batch.put(big_k, TAG, &big_v).map_err(|why| super::oracle_text("batch put", why))?;
     expected.push((big_k, big_v));
     for i in 1..6u32 {
         let k = key(2000 + base + i);
         let v: blaze_own::Vec<u8, &blaze_mem::Frame> = blaze_own::Vec::from_iter_in((0..(1_300 + (i as usize) * 211)).map(|j| ((j * 13 + i as usize) & 0xff) as u8), &root);
-        batch.put(k, TAG, &v).map_err(|_| "batch put")?;
+        batch.put(k, TAG, &v).map_err(|why| super::oracle_text("batch put", why))?;
         expected.push((k, v));
     }
     // 3. Lent records (simulating shared arena records)
@@ -4404,7 +4404,7 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
     let mut meter = Meter::default();
     let mut done = Default::default();
     for (k, v) in expected.iter().take(12) {
-        actors[0].store.put(*k, Namespace::LOCAL, TAG, v).map_err(|_| "plain put")?;
+        actors[0].store.put(*k, Namespace::LOCAL, TAG, v).map_err(|why| super::oracle_text("plain put", why))?;
     }
     meter.on = true;
     actors[0]
@@ -4428,17 +4428,17 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
     }
     meter.on = false;
     if actors[0].store.broken().is_some() {
-        return Err("plain broken");
+        return Err("plain broken".into());
     }
     let committed = actors[0].store.take_committed().ok_or("commit did not settle")?.map_err(|_| "commit err")?;
     if meter.total <= window_cap {
-        return Err("fixture too small");
+        return Err("fixture too small".into());
     }
     if meter.alive_most > window_cap {
-        return Err("the commit meter: peak in-flight payload bytes exceeded cap");
+        return Err("the commit meter: peak in-flight payload bytes exceeded cap".into());
     }
     if meter.write_most > piece_bytes as u64 {
-        return Err("the commit meter: single WriteAt exceeded piece_bytes");
+        return Err("the commit meter: single WriteAt exceeded piece_bytes".into());
     }
     // Verify byte-for-byte equality with `seal_segment`!
     let refs: blaze_own::Vec<(RecordRef, &[u8]), &blaze_mem::Frame> = blaze_own::Vec::from_iter_in(
@@ -4451,20 +4451,20 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), &'static str> {
     let seg_path = format!("plain/seg-{seg_id:016x}");
     let disk = sim.contents(&FileName::new(&seg_path).expect("seg path"));
     if disk.as_slice() != sealed_bytes.as_slice() {
-        return Err("segment bytes mismatch vs seal_segment");
+        return Err("segment bytes mismatch vs seal_segment".into());
     }
 
     // Also run `Driven::commit_records` end-to-end and verify every record reads back equal!
     let mut driven = Driven::with(Sim::new(seed, Faults::default()), Path::new("/sim"), cfg(1, 1, true, &root), &root).map_err(|_| "driven open")?;
     driven.core_mut().set_commit_piece_bytes(piece_bytes);
     for (k, v) in expected.iter().take(12) {
-        driven.put(*k, Namespace::LOCAL, TAG, v).map_err(|_| "driven put")?;
+        driven.put(*k, Namespace::LOCAL, TAG, v).map_err(|why| super::oracle_text("driven put", why))?;
     }
     let _ = driven.commit_records(&[&batch], &lent_recs).map_err(|_| "driven commit")?;
     for (k, v) in &expected {
         let got = driven.get(k).map_err(|_| "get")?.ok_or("missing key")?;
         if driven.got(got).bytes != v.as_slice() {
-            return Err("record payload mismatch");
+            return Err("record payload mismatch".into());
         }
     }
     Ok(())
