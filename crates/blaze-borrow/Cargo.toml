@@ -5,9 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-# The blaze edition: `std` is bstd, given by the toolchain with no dependency line
-# (toolchain.md section 4: a line naming `bstd`/`blaze-std` is Cli rule 9's error).
-edition = "blaze-2026.11"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true

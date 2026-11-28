@@ -2,7 +2,7 @@
 name = "blaze-diag-parse"
 description = "Pure no_std, zero-unsafe, sans-IO inline Markdown parser and universal compiler/CLI diagnostic line classifier on blaze-own explicit allocators"
 version = "0.0.0"
-edition = "blaze-2026.11"
+edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
 authors = ["blaze contributors"]

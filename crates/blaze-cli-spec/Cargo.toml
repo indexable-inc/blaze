@@ -2,7 +2,7 @@
 name = "blaze-cli-spec"
 description = "Pure no_std, zero-unsafe, sans-IO CLI flag & subcommand spec parser (--help, fish completions, man pages, curated manual specs, and cache codec) on blaze-own explicit allocators"
 version = "0.0.0"
-edition = "blaze-2026.11"
+edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
 authors = ["blaze contributors"]

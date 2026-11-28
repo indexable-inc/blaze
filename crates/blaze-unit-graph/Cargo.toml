@@ -5,9 +5,7 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-# The blaze edition (bstd is its `std`, given by the toolchain with no line here: a `bstd` line
-# would be Cli 9, toolchain-crate-named). The root stays `#![no_std]`: core and blaze-own only.
-edition = "blaze-2026.11"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true

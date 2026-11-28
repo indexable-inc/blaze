@@ -74,7 +74,7 @@ fn forever<T: 'static>(value: T) -> &'static T {
 
 /// An oracle's finding, written in the test heap and handed to blaze-sim's `Broke`, which copies
 /// it into its own `String` (blaze-sim's test API still holds the global heap's; no `std` path is
-/// named here, so the crate's tests build under the blaze edition).
+/// named here, so the tests are ready for the blaze edition once its tests are built: S5b).
 fn oracle(why: fmt::Arguments<'_>) -> Broke {
     Broke::oracle(format_t!("{}", why).as_str())
 }
