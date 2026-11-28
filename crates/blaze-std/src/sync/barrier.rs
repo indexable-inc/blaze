@@ -264,9 +264,11 @@ mod tests {
     fn releases_on_a_full_count(plant: BarrierPlant) -> Result<(), &'static str> {
         let mut core = BarrierCore::new(three(), plant);
         let Arrival::Waits { generation: first } = core.arrive() else { return Err("released at one of three") };
-        // The first waiter stops and withdraws.
-        if core.withdraw(first) != (Withdrawal::TakenBack { arrived: 0 }) {
-            return Err("a withdrawal did not take its arrival back");
+        // The first waiter stops and withdraws. Judged by what the count does next (the three
+        // arrivals below), not by the count the core reports: that report is the planted
+        // code's own word, and the control must be caught by its effect.
+        if !matches!(core.withdraw(first), Withdrawal::TakenBack { .. }) {
+            return Err("a withdrawal of a waiting generation was not taken back");
         }
         // Three fresh arrivals: only the third releases.
         for at in 1..=3 {

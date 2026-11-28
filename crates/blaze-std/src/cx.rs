@@ -760,7 +760,14 @@ impl Cx {
                 return Err(stopped);
             }
             match io.take_or_poll(tag, deadline) {
-                Ok(done) => return Ok(done),
+                // A completion this poll made is a resume like any other: the placement is
+                // updated (and, under the plant, moved) before the task goes on. Returning
+                // before `resumed` (84f2a75157) left a timer's wait unseen by it, so
+                // tests::placement's control never saw a task move.
+                Ok(done) => {
+                    self.resumed();
+                    return Ok(done);
+                }
                 Err(0) => idle += 1,
                 Err(_) => idle = 0,
             }
