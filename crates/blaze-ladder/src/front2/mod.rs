@@ -28,6 +28,8 @@ pub mod body_host;
 pub mod body_scopes;
 #[cfg(test)]
 mod body_host_include_tests;
+#[cfg(test)]
+mod method_probe_tests;
 pub mod body_left;
 pub mod body_reads;
 pub mod borrow_reads;

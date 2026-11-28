@@ -40,7 +40,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::Segment;
 use crate::columns::AdjustKind;
-use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal};
+use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal, PendingWhyStep, WhyReached};
 use crate::error::{CheckError, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, List, Mutbl, Name, ScopeId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Step, Then};
@@ -70,9 +70,9 @@ struct Cand {
 }
 
 /// Why the probe found no method: the code. For a plain "no method" (`DiagCode::NoMethod`),
-/// also the first inherent candidate whose `self` matched at some step but whose impl's
-/// where-clause cannot hold, with that adjusted receiver (rustc's `NoMatchData::
-/// unsatisfied_predicates`).
+/// also the first candidate whose `self` matched at some step but whose impl's where-clause
+/// cannot hold (an inherent impl's, or the impl a trait candidate's trait ref selects), with
+/// that adjusted receiver (rustc's `NoMatchData::unsatisfied_predicates`).
 struct Miss {
     code: DiagCode,
     unmet: Option<(Cand, Ty)>,
@@ -165,10 +165,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             _ => None,
                         };
                         match goal {
-                            Some(goal) => {
+                            Some((goal, leaf)) => {
                                 let at = self.body.method_name_range(e).map_or(At::Expr(e), At::Written);
                                 self.errors += 1;
-                                self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(recv), goal, None).with_name(Some(name)));
+                                self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(recv), goal, leaf).with_name(Some(name)));
                             }
                             None => self.diag(code, At::Expr(e), About::found_named(recv, name)),
                         }
@@ -226,8 +226,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             *not_method = true;
                             continue;
                         }
+                        // Why a candidate was dropped is asked until the first one says (a
+                        // trait candidate's costs a walk of the solver).
+                        let ask = first_unmet.is_none();
                         let mut unmet = false;
-                        if self.probe(|m| m.instantiate_method(c, adjusted, None, &mut unmet))?.is_some() {
+                        if self.probe(|m| m.instantiate_method(c, adjusted, None, if ask { Some(&mut unmet) } else { None }))?.is_some() {
                             if stable_only && c.denied {
                                 continue;
                             }
@@ -390,7 +393,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             for autoref in Autoref::ORDER {
                 let Some(adjusted) = self.autoref_ty(step.ty, autoref, unsize)? else { continue };
                 for &c in private.iter() {
-                    if c.is_method && self.probe(|m| m.instantiate_method(c, adjusted, None, &mut false))?.is_some() {
+                    if c.is_method && self.probe(|m| m.instantiate_method(c, adjusted, None, None))?.is_some() {
                         return Ok(Err(Miss { code: DiagCode::PrivateMethod, unmet: None }));
                     }
                 }
@@ -425,7 +428,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         c: Cand,
         adjusted: Ty,
         seg: Option<(At, Segment)>,
-        unmet: &mut bool,
+        unmet: Option<&mut bool>,
     ) -> Result<Option<(TyList, TyList)>, Stop> {
         // A bound candidate's `Self` is the step it was found at (`Cand::on`).
         let self_ty = match c.on {
@@ -452,15 +455,45 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !self.unify(self_in, adjusted)? {
             return Ok(None);
         }
+        // A trait candidate applies only where its trait ref may hold: the solver selects the
+        // impl and evaluates its where-clauses, nested auto-trait goals on a type's fields and
+        // a closure's captures included; an undecided goal (a variable, captures not yet
+        // inferred) keeps it, as rustc's `predicate_may_hold` does.
         if let Some(tr) = c.trait_ {
             if !self.ty.may_hold(Goal::Trait { trait_: tr, args: parent }, &mut self.reads)? {
+                if let Some(unmet) = unmet {
+                    *unmet = self.failed_impl_clause(tr, parent)?.is_some();
+                }
                 return Ok(None);
             }
         } else if !self.impl_clauses_may_hold(c.container, parent, cause)? {
-            *unmet = true;
+            if let Some(unmet) = unmet {
+                *unmet = true;
+            }
             return Ok(None);
         }
         Ok(Some((parent, args)))
+    }
+
+    /// The where-clause that fails of the impl `args[0]: trait_<args[1..]>` selects: the
+    /// solver's first step under the goal when it is [`WhyReached::ImplClause`], with that
+    /// clause's goal. This is rustc's `consider_probe` for a `TraitCandidate` whose trait ref
+    /// does not hold (method/probe.rs): when `select_trait_candidate` picks an impl, the
+    /// impl's failing nested obligations become `possibly_unsatisfied_predicates`, which E0599
+    /// names ("the method `ok` exists for reference `&P<Cell<i32>>`, but its trait bounds
+    /// were not satisfied ... `Cell<i32>: Pure` which is required by `P<Cell<i32>>: Yes`");
+    /// a trait ref that selects no impl drops the candidate with nothing to say. `None` in
+    /// that case, when the goal does not fail under the walk, and when the step's goal names
+    /// a variable the walk made or is not a positive trait goal ([`TypeCtx::why_chain`]).
+    fn failed_impl_clause(&mut self, trait_: ItemKey, args: TyList) -> Result<Option<(ItemKey, TyList)>, Stop> {
+        let mut steps: Vec<PendingWhyStep, Alloc<'a>> = Vec::new_in(self.alloc);
+        if self.ty.why_chain(Goal::Trait { trait_, args }, &mut steps, &mut self.reads)?.is_none() {
+            return Ok(None);
+        }
+        Ok(match steps.get(1) {
+            Some(&PendingWhyStep { goal, reached: WhyReached::ImplClause { .. } }) => goal,
+            _ => None,
+        })
     }
 
     /// Whether every where-clause of the inherent impl `imp` may hold at its arguments `args`:
@@ -524,9 +557,28 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// rustc's E0599 lists: "the method `get` exists for struct `W<B>`, but its trait bounds
     /// were not satisfied". It runs outside a probe, so the goal's terms stay in the table
     /// for writeback. It is asked only after the probe found nothing, for the candidate it
-    /// dropped by this clause.
-    fn unmet_impl_clause(&mut self, c: Cand, adjusted: Ty) -> Result<Option<PendingGoal>, Stop> {
-        let self_ty = self.fresh()?;
+    /// dropped by this clause. The answer is [`PendingDiag::unmet`]'s goal and leaf: an
+    /// inherent candidate's failing clause with no leaf, or a trait candidate's trait ref with
+    /// its selected impl's failing clause as the leaf (`P<Cell<i32>>: Yes` and `Cell<i32>:
+    /// Pure`, read "`Cell<i32>: Pure` which is required by `P<Cell<i32>>: Yes`").
+    fn unmet_impl_clause(&mut self, c: Cand, adjusted: Ty) -> Result<Option<(PendingGoal, Option<PendingGoal>)>, Stop> {
+        let self_ty = match (c.trait_, c.on) {
+            (Some(_), Some(t)) => t,
+            _ => self.fresh()?,
+        };
+        if let Some(tr) = c.trait_ {
+            let parent = self.trait_args_for(c.item, self_ty)?;
+            let Some(sig) = self.reads.fn_sig(c.item)? else { return Ok(None) };
+            let own = self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?;
+            let args = self.concat(parent, own)?;
+            let Some(&first) = sig.inputs.first() else { return Ok(None) };
+            let self_in = self.lower(sig.types, first, Lower::Args(args), Cause::Body)?;
+            if !self.unify(self_in, adjusted)? {
+                return Ok(None);
+            }
+            let Some((trait_, clause)) = self.failed_impl_clause(tr, parent)? else { return Ok(None) };
+            return Ok(Some((PendingGoal::Trait { trait_: tr, args: parent }, Some(PendingGoal::Trait { trait_, args: clause }))));
+        }
         let Some(parent) = self.impl_args(c.container, self_ty, Cause::Body)? else { return Ok(None) };
         let Some(sig) = self.reads.fn_sig(c.item)? else { return Ok(None) };
         let own = self.fresh_generic_args(c.item, sig.parent_count, sig.own_count)?;
@@ -536,7 +588,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !self.unify(self_in, adjusted)? {
             return Ok(None);
         }
-        self.first_unmet_impl_clause(c.container, parent)
+        Ok(self.first_unmet_impl_clause(c.container, parent)?.map(|goal| (goal, None)))
     }
 
     /// `ConfirmContext::confirm`: the inputs after `self` and the output.
@@ -546,7 +598,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // The probe picked it only where `autoref_ty` gave a type.
             return Err(Stop::Error(CheckError::Malformed(Malformed::Expr(receiver))));
         };
-        let Some((parent, args)) = self.instantiate_method(pick.cand, adjusted, Some((At::Expr(e), seg)), &mut false)? else {
+        let Some((parent, args)) = self.instantiate_method(pick.cand, adjusted, Some((At::Expr(e), seg)), None)? else {
             return Ok(None);
         };
         // The receiver's adjustments: derefs to the step (to the array before an unsize), the

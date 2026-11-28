@@ -251,6 +251,18 @@ mod plain {
         Probe(PhantomData)
     }
 
+    fn sets_cell(seen: &Cell<u32>) -> impl Fn(&u32) + '_ {
+        move |key: &u32| seen.set(*key)
+    }
+
+    fn bumps_atomic(count: &AtomicU32) -> impl Fn(&u32) -> u32 + '_ {
+        move |_: &u32| count.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn pushes_through_mut(held: &mut StdVec<u32>) -> impl FnMut(&u32) + '_ {
+        move |key: &u32| held.push(*key)
+    }
+
     /// Prints `test sync::memo::tests::plain::the_purity_bound_accepts_only_closures_over_immutable_captures ... ok`.
     #[test]
     fn the_purity_bound_accepts_only_closures_over_immutable_captures() {
@@ -261,12 +273,17 @@ mod plain {
         assert!((&probe(&over_text)).immutable(), "a closure over `&str` was refused");
         assert!((&probe(&over_rows)).immutable(), "a closure over `&[u64]` was refused");
 
+        // The refused controls are made by other functions: a closure of this body has its
+        // captures inferred only after the body is typed, so at the probe `{closure}:
+        // Immutable` is undecided, `Yes` is kept and picked, and the bound then fails (E0277),
+        // in rustc as in blaze. An opaque type's hidden closure was typed in its own body, and
+        // its auto traits leak to this one decided.
         let seen = Cell::new(0u32);
-        let over_cell = |key: &u32| seen.set(*key);
+        let over_cell = sets_cell(&seen);
         let count = AtomicU32::new(0);
-        let over_atomic = |_: &u32| count.fetch_add(1, Ordering::Relaxed);
+        let over_atomic = bumps_atomic(&count);
         let mut held: StdVec<u32> = StdVec::new();
-        let over_mut = |key: &u32| held.push(*key);
+        let over_mut = pushes_through_mut(&mut held);
         assert!(!(&probe(&over_cell)).immutable(), "a closure over a `Cell` was taken as pure");
         assert!(!(&probe(&over_atomic)).immutable(), "a closure over an atomic was taken as pure");
         assert!(!(&probe(&over_mut)).immutable(), "a closure over a `&mut` was taken as pure");
