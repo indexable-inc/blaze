@@ -3709,7 +3709,7 @@ fn move_words(kind: MoveFindingKind) -> (&'static str, &'static str) {
 /// What a stricter relation can make falsely (`check_borrows`, blaze-flow-lower
 /// `Lowered::coarse`).
 pub(super) fn reads_regions(d: &BorrowDiagnostic) -> bool {
-    !matches!(d.code, "E0382" | "E0507" | "E0508" | "E0509")
+    !matches!(d.code, "E0382" | "E0507" | "E0508" | "E0509" | "linear" | "must_handle")
 }
 
 /// An invalidated loan's code and words, from the statement at `at` and the access of it that
