@@ -221,11 +221,11 @@ impl From<astlog_core::Error> for Error {
     }
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ReadRules { path, .. } => write!(f, "read rules {}", path.display()),
-            Self::Core { source } => std::fmt::Display::fmt(source, f),
+            Self::Core { source } => core::fmt::Display::fmt(source, f),
             Self::NoRelation { name, available } => {
                 write!(f, "relation `{name}` is not defined; available: {available}")
             }
@@ -236,12 +236,12 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::ReadRules { source, .. } | Self::WriteFixed { source, .. } => Some(source),
             // Transparent: the core error displays as this one, so its own source is next.
-            Self::Core { source } => std::error::Error::source(source),
+            Self::Core { source } => core::error::Error::source(source),
             Self::NoRelation { .. } | Self::Findings { .. } | Self::Json { .. } => None,
         }
     }
