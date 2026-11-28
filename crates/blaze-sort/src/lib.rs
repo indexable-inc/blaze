@@ -77,6 +77,7 @@
 // under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+#![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
     reason = "the radix scatters write each key at its digit's next slot unchecked (sound by `RadixKey`'s promise that the image is pure); the merge and the permutation move values through raw pointers with a guard that refills the gap; plain keys are read as bytes or lanes (`PlainKey`'s promise of no padding and byte equality); each block names what it relies on"

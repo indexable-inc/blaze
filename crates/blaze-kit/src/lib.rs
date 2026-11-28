@@ -58,6 +58,7 @@
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+#![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
     reason = "the collections' own memory: `InlineVec`'s union of inline slots and a heap block, `ChunkedBitSet`'s counted chunk blocks and `Branded`'s read proven in range; each block names the invariant it relies on"

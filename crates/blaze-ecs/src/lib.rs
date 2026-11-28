@@ -32,6 +32,7 @@
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
+#![deny(blaze::std_use)]
 
 pub mod column;
 pub mod error;
