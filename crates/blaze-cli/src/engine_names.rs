@@ -37,6 +37,58 @@ use crate::names::{DepExports, Names, Resolution, Resolved, ScopeJob};
 use crate::work;
 use crate::CliError;
 
+/// Why engine_names.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A stop met after the one the wave returns.
+    AfterStop,
+    /// A failed task's read of a dependency's exports, named by its whole cell instead.
+    CoarserRead,
+    /// The kept snapshot's refusal of a key, answered by taking a fresh snapshot.
+    FreshSnapshot,
+    /// The error's words are kept in the refusal said for it.
+    SaidInRefusal,
+    /// A snapshot read for a bitmap, read again at the dependency's verify, where it is said.
+    SaidAtVerify,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::AfterStop => "after-stop: the Names wave already stops with an earlier error, which is returned; this one was met after it on the way out",
+            Ignore::CoarserRead => "coarser-read: a failed task names the reads it failed under; a dependency whose exports' record does not read from the snapshot is named by its whole cell, which every change of its exports also moves, so no change is missed; the failure itself is the task's answer",
+            Ignore::FreshSnapshot => "fresh-snapshot: the kept snapshot refused the dependency's key, so a fresh snapshot is taken and the record read from it, where a refusal is returned or said",
+            Ignore::SaidInRefusal => "said-in-refusal: the error's words are kept in the dependency's `Unreadable` row and the crate's refusal (\"the record of its dependency\"); the crate is refused, never checked as if it had read",
+            Ignore::SaidAtVerify => "said-at-verify: the module bitmap is an aid to the rebind; the same key is read again where the dependency's exports are verified, and that refusal is the crate's failure, in words",
+        }
+    }
+}
+
+/// The first of `stops` (in the order the wave meets them), the rest ignored by name: one error
+/// is returned and none is dropped unread.
+fn first_stop<const N: usize>(stops: [Option<CliError>; N]) -> Result<(), CliError> {
+    let mut first = None;
+    for stop in stops {
+        match (stop, first.is_some()) {
+            (Some(later), true) => bstd::error::ignored(later, Ignore::AfterStop),
+            (Some(stop), false) => first = Some(stop),
+            (None, _) => {}
+        }
+    }
+    match first {
+        Some(stop) => Err(stop),
+        None => Ok(()),
+    }
+}
+
+/// `result`'s error as a stop of [`first_stop`].
+fn stop_of(result: Result<(), CliError>) -> Option<CliError> {
+    match result {
+        Ok(()) => None,
+        Err(stop) => Some(stop),
+    }
+}
+
 /// Where the rule that refuses a crate on this path is.
 const RULE: &str = "engine_names.rs";
 
@@ -911,11 +963,10 @@ impl<'f> NamesStage<'f> {
                     Err(why) => { stopped.get_or_insert(why); }
                 }
             }
-            scope.join(&cx).map_err(CliError::Pool)?;
-            dispatch?;
-            waited?;
-            if let Some(why) = stopped { return Err(CliError::Pool(why)); }
-            if let Some(why) = error { return Err(why); }
+            // The first stop in this order is returned and the later ones ignored by name (each
+            // `?` here dropped the ones after it).
+            let joined = scope.join(&cx).map_err(CliError::Pool);
+            first_stop([stop_of(joined), stop_of(dispatch), stop_of(waited), stopped.map(CliError::Pool), error])?;
         }
         order_completions(&mut answered);
         for (i, answer) in answered {
@@ -1363,7 +1414,13 @@ impl<'j> LazyUncommitted<'j> {
         if let Some(Ok((_, digest))) = self.checked.get() {
             return Some(*digest);
         }
-        let record = snap?.get(key).ok().flatten()?;
+        let record = match snap?.get(key) {
+            Ok(record) => record?,
+            Err(refused) => {
+                bstd::error::ignored(refused, Ignore::CoarserRead);
+                return None;
+            }
+        };
         let end = self.offset.checked_add(self.len)?;
         let slice = record.get(self.offset..end)?;
         Some(exports_digest(slice))
@@ -1630,7 +1687,15 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         while self.running.len() < self.width && self.slots.free() && let Some(waiting) = self.waiting.pop() {
             self.slots.take();
             let name = waiting.task.planned.name;
-            self.running.insert(name, waiting.start(self.frame));
+            // A name runs once: `Admissions::admit` refuses a second admission, so a running
+            // task under this name is the coordinator's bug, and its handle is never overwritten
+            // (an overwrite dropped the live task unjoined).
+            match self.running.entry(name) {
+                blaze_own::btree::Entry::Vacant(slot) => {
+                    slot.insert(waiting.start(self.frame));
+                }
+                blaze_own::btree::Entry::Occupied(_) => panic!("Names dispatch: `{name:?}` is already running; `Admissions::admit` admits a name once (engine_names.rs `dispatch`)"),
+            }
         }
     }
 
@@ -1821,7 +1886,13 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                             let use_snapshot = matches!(route, crate::engine_memory::ExportsRoute::InPlace);
                             if use_snapshot {
                                 let has_key = match &self.uncommitted_snap {
-                                    Some((_, snap)) => snap.get(input.at).ok().flatten().is_some(),
+                                    Some((_, snap)) => match snap.get(input.at) {
+                                        Ok(got) => got.is_some(),
+                                        Err(refused) => {
+                                            bstd::error::ignored(refused, Ignore::FreshSnapshot);
+                                            false
+                                        }
+                                    },
                                     None => false,
                                 };
                                 if !has_key {
@@ -1845,6 +1916,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                     Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                                     Err(error) => {
                                         let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                                        bstd::error::ignored(error, Ignore::SaidInRefusal);
                                         if let Some(slot) = self.uncommitted_mapped.get_mut(g) {
                                             *slot = Some((input, UncommittedMapped::Unreadable(why)));
                                         }
@@ -1870,6 +1942,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                     Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                                     Err(error) => {
                                         let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                                        bstd::error::ignored(error, Ignore::SaidInRefusal);
                                         if let Some(slot) = self.mapped.get_mut(g) {
                                             *slot = Some((input, Mapped::Unreadable(why)));
                                         }
@@ -1883,6 +1956,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                         Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                         Err(error) => {
                             let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                            bstd::error::ignored(error, Ignore::SaidInRefusal);
                             if let Some(slot) = self.mapped.get_mut(g) {
                                 *slot = Some((input, Mapped::Unreadable(why)));
                             }
@@ -2171,10 +2245,16 @@ impl Job<'_, '_> {
             Vec::with_capacity_in(uncommitted_count, alloc);
         if let Some(snap) = snap_ref {
             for (idx, dep) in self.deps.iter().enumerate() {
-                if let Some(ExportRef::LazyInSnapshot(lazy)) = dep.exports
-                    && let Ok(Some(record)) = snap.get(dep.input.at)
-                    && let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end))
-                {
+                let Some(ExportRef::LazyInSnapshot(lazy)) = dep.exports else { continue };
+                let record = match snap.get(dep.input.at) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => continue,
+                    Err(refused) => {
+                        bstd::error::ignored(refused, Ignore::SaidAtVerify);
+                        continue;
+                    }
+                };
+                if let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end)) {
                     uncommitted_bitmaps.push((idx, ModuleBitmap::for_bytes(slice)));
                 }
             }
