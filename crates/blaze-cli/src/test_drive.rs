@@ -128,6 +128,8 @@ enum Ignore {
     CaptureAfterFailure,
     /// A child's stop refused after its test had already failed in blaze ([`stop_after`]).
     StopAfterFailure,
+    /// A closing step's failure met after an earlier one's was kept ([`first_close`]).
+    SecondClose,
 }
 
 impl bstd::error::Why for Ignore {
@@ -137,6 +139,7 @@ impl bstd::error::Why for Ignore {
             Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",
             Ignore::CaptureAfterFailure => "capture-after-failure: the test's run already failed and that error is returned; its spilled stderr file is in the command's own temp folder, removed whole at the command's end (`MineCleanup`)",
             Ignore::StopAfterFailure => "stop-after-failure: the test already failed in blaze and that error is returned; a child whose explicit stop was refused is still killed and reaped when its run is dropped",
+            Ignore::SecondClose => "second-close: a closing step of a run that did not stop (saying a stop, its summary, saving verified binary pairs) already failed and that error is returned; a later step's failure comes after the command already fails",
         }
     }
 }
@@ -229,6 +232,9 @@ pub(crate) enum OneError {
     Temp(FsError),
     Home(bstd::fs::HomeError),
     NoHome,
+    /// The command's environment may not read `HOME` (its capability was narrowed): never
+    /// taken for `HOME` unset ([`OneError::NoHome`]).
+    HomeNotAllowed(bstd::env::NotAllowed),
     Parent(ParentError),
     CannotBuild(InstanceRefusal),
     Launcher(crate::own_process::OwnError),
@@ -271,6 +277,7 @@ impl fmt::Display for OneError {
             OneError::Temp(error) => write!(f, "a test's temporary folder: {error}"),
             OneError::Home(error) => write!(f, "the home's folders: {error}"),
             OneError::NoHome => f.write_str("the command's environment names no `HOME`"),
+            OneError::HomeNotAllowed(why) => write!(f, "the command's environment: {why}"),
             OneError::Parent(error) => write!(f, "a test's run parent: {error}"),
             OneError::CannotBuild(refusal) => refusal.fmt(f),
             OneError::Launcher(error) => write!(f, "the launcher: {error}"),
@@ -502,6 +509,28 @@ pub(crate) mod refusal_tests {
     use blaze_ladder::code_records::{CodeKey, CodeRecordError, StoreError};
     use blaze_ladder::run::{Named, RunError};
 
+    /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        /// A cause the test made only to ask [`instance_site`] where it belongs.
+        Sorted,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::Sorted => "sorted: a cause the test made only to ask `instance_site` whose it is; the assertion reads the answer and nothing else holds the cause",
+            }
+        }
+    }
+
+    /// [`instance_site`] of a cause the test made, the cause ended once its answer is read.
+    fn site_of(cause: ParentError) -> Option<([u8; 32], Option<(ItemKey, u32)>)> {
+        let site = instance_site(&cause);
+        bstd::error::ignored(cause, TestIgnore::Sorted);
+        site
+    }
+
     pub(crate) fn missing_code() -> InstanceRefusal {
         let symbol = [17; 32];
         let item = ItemKey(3);
@@ -519,12 +548,12 @@ pub(crate) mod refusal_tests {
         let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let store = || StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) };
-        assert_eq!(instance_site(&ParentError::Walk { symbol, why: WalkError::Store(store()) }), None);
-        assert_eq!(instance_site(&make(RunError::CodeRecord { function: named(), error: CodeRecordError::Store(store()) })), None);
-        assert_eq!(instance_site(&ParentError::UndeclaredSlot { slot: 4 }), None);
+        assert_eq!(site_of(ParentError::Walk { symbol, why: WalkError::Store(store()) }), None);
+        assert_eq!(site_of(make(RunError::CodeRecord { function: named(), error: CodeRecordError::Store(store()) })), None);
+        assert_eq!(site_of(ParentError::UndeclaredSlot { slot: 4 }), None);
         let range = blaze_typeck::Range { start: 15, end: 22 };
         let why = RunError::Front2(blaze_ladder::front2::program::Front2Refusal::Literal { function: "lib::callee".into(), what: "an unsupported literal", range });
-        assert_eq!(instance_site(&make(why)), Some((symbol, Some((item, range.start)))));
+        assert_eq!(site_of(make(why)), Some((symbol, Some((item, range.start)))));
     }
 
     /// A test's code blaze refuses (a static's data, a thread local, a lowering, an unwinding
@@ -538,14 +567,14 @@ pub(crate) mod refusal_tests {
         let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let range = blaze_typeck::Range { start: 15, end: 22 };
-        assert_eq!(instance_site(&make(RunError::UnwindRaised { function: named() })), Some((symbol, Some((item, 0)))));
-        assert_eq!(instance_site(&make(RunError::Lower { refusals: std::vec::Vec::new(), shown: "a lowering".into() })), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(make(RunError::UnwindRaised { function: named() })), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(make(RunError::Lower { refusals: std::vec::Vec::new(), shown: "a lowering".into() })), Some((symbol, Some((item, 0)))));
         let literal = RunError::Front2(blaze_ladder::front2::program::Front2Refusal::Literal { function: "lib::callee".into(), what: "an unsupported literal", range });
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(literal), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), Some((symbol, Some((item, range.start)))), "a carried refusal is judged by what it carries");
+        assert_eq!(site_of(make(carried)), Some((symbol, Some((item, range.start)))), "a carried refusal is judged by what it carries");
         let store = RunError::CodeRecord { function: named(), error: CodeRecordError::Store(StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) }) };
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(store), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), None, "planted: a carried store fault stops the suite");
+        assert_eq!(site_of(make(carried)), None, "planted: a carried store fault stops the suite");
     }
 
     /// Before (tempo a1425, 2026-11-21): a make the names records voided fell to `_` and stopped
@@ -559,11 +588,11 @@ pub(crate) mod refusal_tests {
         let item = ItemKey(3);
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let void = || RunError::Front2(Front2Refusal::Lazy(LazyRefusal::RecordsVoid { tabled: item, first: "no record answers yet".into(), kept: 1, dropped: 0 }));
-        assert_eq!(instance_site(&make(void())), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(make(void())), Some((symbol, Some((item, 0)))));
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(void()), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), Some((symbol, Some((item, 0)))), "twin: a carried void is the test's too");
+        assert_eq!(site_of(make(carried)), Some((symbol, Some((item, 0)))), "twin: a carried void is the test's too");
         let store = StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) };
-        assert_eq!(instance_site(&ParentError::Walk { symbol, why: WalkError::Store(store) }), None, "control: a store fault stops the suite");
+        assert_eq!(site_of(ParentError::Walk { symbol, why: WalkError::Store(store) }), None, "control: a store fault stops the suite");
     }
 
     /// A walk bound the test's code passes (a name past its cap, the names' arena full, an item
@@ -575,12 +604,12 @@ pub(crate) mod refusal_tests {
         let (item, declarer) = (ItemKey(3), ItemKey(4));
         let walk = |why| ParentError::Walk { symbol, why };
         let recursion = WalkError::RecursionLimit { tabled: item, item, declarer: Some(declarer), depth: 129, limit: 128 };
-        assert_eq!(instance_site(&walk(recursion)), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(walk(recursion)), Some((symbol, Some((item, 0)))));
         let large = WalkError::NameTooLarge { tabled: item, declarer: Some(declarer), bytes: 1 << 30, most: 1 << 29, heads: [Some(item), None, None] };
-        assert_eq!(instance_site(&walk(large)), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(walk(large)), Some((symbol, Some((item, 0)))));
         let arena = WalkError::ArenaFull { tabled: item, bytes: 1 << 32, adding: 20 };
-        assert_eq!(instance_site(&walk(arena)), Some((symbol, Some((item, 0)))));
-        assert_eq!(instance_site(&walk(WalkError::Cap { most: 4 })), None, "control: the walk's own cap stops the suite");
+        assert_eq!(site_of(walk(arena)), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(walk(WalkError::Cap { most: 4 })), None, "control: the walk's own cap stops the suite");
     }
 
     /// INVERTED (wave-1119, handoff c8): a failure of making an instance that no stopping class
@@ -598,19 +627,19 @@ pub(crate) mod refusal_tests {
         let named = || Named { path: "lib::callee".into(), at: blaze_ladder::front_words::At { file: 0, place: 80 } };
         let make = |why| ParentError::Walk { symbol, why: WalkError::Make { tabled: item, why } };
         let not_found = || LazyRefusal::NotFound { key: item, krate: "crate 91".into(), searched: "its item, module and variant rows".into() };
-        assert_eq!(instance_site(&make(RunError::Front2(Front2Refusal::Lazy(not_found())))), Some((symbol, Some((item, 0)))));
+        assert_eq!(site_of(make(RunError::Front2(Front2Refusal::Lazy(not_found())))), Some((symbol, Some((item, 0)))));
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(RunError::Front2(Front2Refusal::Lazy(not_found()))), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), Some((symbol, Some((item, 0)))), "twin: carried by `NotBuilt`");
+        assert_eq!(site_of(make(carried)), Some((symbol, Some((item, 0)))), "twin: carried by `NotBuilt`");
         let row = Front2Refusal::Lazy(LazyRefusal::Row { function: "lib::callee".into(), refusal: std::boxed::Box::new(Front2Refusal::Lazy(not_found())) });
-        assert_eq!(instance_site(&make(RunError::Front2(row))), Some((symbol, Some((item, 0)))), "twin: through a row's refusal");
+        assert_eq!(site_of(make(RunError::Front2(row))), Some((symbol, Some((item, 0)))), "twin: through a row's refusal");
         let unanswered = Front2Refusal::Lazy(LazyRefusal::Unanswered { question: "each_item", item: "crate 91".into() });
-        assert_eq!(instance_site(&make(RunError::Front2(unanswered))), Some((symbol, Some((item, 0)))), "twin: a class no list names is the test's");
+        assert_eq!(site_of(make(RunError::Front2(unanswered))), Some((symbol, Some((item, 0)))), "twin: a class no list names is the test's");
         let store = RunError::CodeRecord { function: named(), error: CodeRecordError::Store(StoreError::TwoValues { key: CodeKey(ContentId([7; 32])) }) };
         let carried = RunError::NotBuilt { refusal: std::boxed::Box::new(store), not_built: 1, reached: 2 };
-        assert_eq!(instance_site(&make(carried)), None, "planted: a carried store fault stops the suite");
+        assert_eq!(site_of(make(carried)), None, "planted: a carried store fault stops the suite");
         let capped = Front2Refusal::Capped { entry: "lib::main".into(), queued: 9, cap: 8, items: 9, forced: false, report: "".into() };
-        assert_eq!(instance_site(&make(RunError::Front2(capped))), None, "control: the program's queue cap stops the suite");
-        assert_eq!(instance_site(&make(RunError::TooManyInstances)), None, "control: the run's instance bound stops the suite");
+        assert_eq!(site_of(make(RunError::Front2(capped))), None, "control: the program's queue cap stops the suite");
+        assert_eq!(site_of(make(RunError::TooManyInstances)), None, "control: the run's instance bound stops the suite");
     }
 
     #[test]
@@ -1506,7 +1535,10 @@ mod pool_tests {
         pool.start(SuiteId(4), 2).expect("two slots");
         pool.ask(3, TestId([3; 32]), Nanos(100)).expect("first");
         pool.ask(7, TestId([7; 32]), Nanos(100)).expect("second");
-        assert!(pool.ask(9, TestId([9; 32]), Nanos(100)).is_err());
+        match pool.ask(9, TestId([9; 32]), Nanos(100)) {
+            Err(RunError::Seam { .. }) => {}
+            other => panic!("a third child asked of two slots was not refused by the seam: {other:?}"),
+        }
         pool.wait(Nanos(100)).expect("ready");
         assert!(matches!(pool.heard(0), Some(Heard::Ready)));
         pool.clear();
@@ -1569,7 +1601,10 @@ mod pool_tests {
         pool.ask(7, TestId([7; 32]), Nanos(100)).expect("row 7");
         pool.wait(Nanos(100)).expect("ready");
         pool.clear();
-        assert!(pool.wait(Nanos(100)).is_err());
+        match pool.wait(Nanos(100)) {
+            Err(RunError::Seam { call: "serving workspace binary stub", .. }) => {}
+            other => panic!("an owned pump failure did not stop the wait at the binary stub: {other:?}"),
+        }
         assert!(matches!(pool.failed, Some((7, OneError::BinServe(_)))));
         assert!(pool.failed_unowned.is_none());
 
@@ -1580,7 +1615,10 @@ mod pool_tests {
         pool.ask(3, TestId([3; 32]), Nanos(100)).expect("row 3");
         pool.wait(Nanos(100)).expect("ready");
         pool.clear();
-        assert!(pool.wait(Nanos(100)).is_err());
+        match pool.wait(Nanos(100)) {
+            Err(RunError::Seam { call: "serving workspace binary stub", .. }) => {}
+            other => panic!("an unowned pump failure did not stop the wait at the binary stub: {other:?}"),
+        }
         assert!(pool.failed.is_none());
         assert!(matches!(pool.failed_unowned, Some(OneError::BinServe(_))));
     }
@@ -1956,8 +1994,11 @@ mod pool_tests {
         let silent = Hung { tick: Cell::new(0), honor_deadline: false, observed_stall: Cell::new(u64::MAX), timed_out_at: Cell::new(0) };
         let clock = || Nanos(silent.tick.get());
         let pool = OneEach::new(&silent, &signals, clock, heap, heap).expect("process heap");
-        let stopped = drive_one_each(pool, 1, BUDGET, 1).expect_err("silent child must trip ZygoteSilent");
-        assert!(matches!(stopped, RunError::ZygoteSilent { row: 0, .. }), "expected ZygoteSilent, got {stopped:?}");
+        match drive_one_each(pool, 1, BUDGET, 1) {
+            Err(RunError::ZygoteSilent { row: 0, .. }) => {}
+            Err(stopped) => panic!("expected ZygoteSilent, got {stopped:?}"),
+            Ok(_) => panic!("silent child must trip ZygoteSilent"),
+        }
         assert_eq!(silent.observed_stall.get(), 0, "idle Doing::Relaying must never credit stall time");
     }
 
@@ -5518,7 +5559,7 @@ fn say_stopped(
     let one = DriveError::One;
     if let (Err(DriveError::Run(_)), Some((row, failed))) = (status, failed) {
         let row_idx = usize::try_from(*row).map_err(|_| one(OneError::NoRow { row: *row }))?;
-        let location = locations.get(row_idx).ok_or(one(OneError::NoRow { row: *row }))?;
+        let location = locations.get(row_idx).ok_or_else(|| one(OneError::NoRow { row: *row }))?;
         let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
         let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
         let tests = unit.tests;
@@ -5533,7 +5574,7 @@ fn say_stopped(
     }
     if let (Err(DriveError::Run(RunError::ZygoteSilent { .. })), Some(turn)) = (status, longest) {
         let row_idx = usize::try_from(turn.row).map_err(|_| one(OneError::NoRow { row: turn.row }))?;
-        let location = locations.get(row_idx).ok_or(one(OneError::NoRow { row: turn.row }))?;
+        let location = locations.get(row_idx).ok_or_else(|| one(OneError::NoRow { row: turn.row }))?;
         let suite_idx = usize::try_from(location.suite.0).map_err(|_| DriveError::NoSuite { suite: location.suite })?;
         let unit = suites.get(suite_idx).and_then(|suite| suite.as_ref()).ok_or(DriveError::NoSuite { suite: location.suite })?.unit;
         let loc_row = usize::try_from(location.row).map_err(|_| one(OneError::NoRow { row: location.row }))?;
@@ -5570,6 +5611,26 @@ fn stopped(stop: DriveError, said: Result<bool, DriveError>, summed: Result<(), 
     }
 }
 
+/// The first error of a run's closing steps when the run itself did not stop ([`run_dirty`]):
+/// saying a stop, its summary, saving the verified binary pairs, in that order. A later one is
+/// ignored by name ([`Ignore::SecondClose`]), never written over the first (a `?` on each
+/// dropped the later ones).
+fn first_close(said: Result<bool, DriveError>, summed: Result<(), DriveError>, bin_saved: Result<(), DriveError>) -> Result<(), DriveError> {
+    let mut first: Option<DriveError> = None;
+    for step in [said.map(|_| ()), summed, bin_saved] {
+        if let Err(why) = step {
+            match first {
+                None => first = Some(why),
+                Some(_) => bstd::error::ignored(why, Ignore::SecondClose),
+            }
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(why) => Err(why),
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty test loop, records, and specific runtime capabilities")]
 fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     cx: &Cx,
@@ -5589,7 +5650,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     // 1. The records folder and this command's test folder, under the command's own home
     // (rule 75: read here, at the edge). Per-suite subfolders are created lazily on first run.
     let home_name = bstd::env::VarName::new("HOME").map_err(|_| one(OneError::NoHome))?;
-    let home = env.get(&home_name).ok().flatten().ok_or(one(OneError::NoHome))?;
+    let home = env.get(&home_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?.ok_or_else(|| one(OneError::NoHome))?;
     let home = home.trim_end_matches('/');
     let v2 = fs.home(cx, home, &Path::new(".blaze/v2").map_err(|why| one(OneError::Path(why)))?).map_err(|why| one(OneError::Home(why)))?;
     let test = made_or_there(cx, &v2, "test").map_err(one)?;
@@ -5776,9 +5837,7 @@ fn run_dirty<'a, 'r, 'm, 'h, D: blaze_core::Driver>(
     drop(_mine_cleanup);
     let status = match status {
         Ok(status) => {
-            said?;
-            summed?;
-            bin_saved?;
+            first_close(said, summed, bin_saved)?;
             status
         }
         Err(stop) => return Err(stopped(stop, said, summed, bin_saved)),
@@ -6144,19 +6203,16 @@ mod should_panic_tests {
             },
         ];
 
-        let outcome = run_cases(&cases);
-        assert!(outcome.is_ok(), "driver failed: {outcome:?}");
-        if let Ok((status, report)) = outcome {
-            assert_eq!((status.passed, status.failed), (2, 6), "{report}");
-            assert!(!report.contains("FAILED m::should_panic_ok"), "{report}");
-            assert!(!report.contains("FAILED m::expected_matches"), "{report}");
-            assert!(report.contains("m::should_panic_did_not_panic") && report.contains("did not panic"), "{report}");
-            assert!(report.contains("m::expected_wrong_text") && report.contains("without the expected text: actual bar"), "{report}");
-            assert!(report.contains("m::expected_did_not_panic") && report.contains("did not panic"), "{report}");
-            assert!(report.contains("m::real_sigabrt_under_should_panic") && report.contains("ended by signal 6"), "{report}");
-            assert!(report.contains("m::exit_101_without_unwind") && report.contains("exited with code 101"), "{report}");
-            assert!(report.contains("m::normal_test_panics") && report.contains("panicked: boom in normal test"), "{report}");
-        }
+        let (status, report) = bstd::test::expect_ok(run_cases(&cases));
+        assert_eq!((status.passed, status.failed), (2, 6), "{report}");
+        assert!(!report.contains("FAILED m::should_panic_ok"), "{report}");
+        assert!(!report.contains("FAILED m::expected_matches"), "{report}");
+        assert!(report.contains("m::should_panic_did_not_panic") && report.contains("did not panic"), "{report}");
+        assert!(report.contains("m::expected_wrong_text") && report.contains("without the expected text: actual bar"), "{report}");
+        assert!(report.contains("m::expected_did_not_panic") && report.contains("did not panic"), "{report}");
+        assert!(report.contains("m::real_sigabrt_under_should_panic") && report.contains("ended by signal 6"), "{report}");
+        assert!(report.contains("m::exit_101_without_unwind") && report.contains("exited with code 101"), "{report}");
+        assert!(report.contains("m::normal_test_panics") && report.contains("panicked: boom in normal test"), "{report}");
     }
 
     #[test]
