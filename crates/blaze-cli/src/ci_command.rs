@@ -282,7 +282,8 @@ impl Summary {
 /// second sum beside it that misses a case.
 pub(crate) const fn test_failures_of(ts: &crate::test_loop::Status) -> u32 {
     let counted = ts.failed.saturating_add(ts.not_run);
-    if ts.passed() { counted } else { counted.max(1) }
+    // `Ord::max` is not callable in a `const fn` on the pinned nightly: the comparison written out.
+    if ts.passed() || counted >= 1 { counted } else { 1 }
 }
 
 /// Compute 1-based `(line, col)` for byte offset `offset` in `text`.
