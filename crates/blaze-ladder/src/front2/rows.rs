@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn a_stable_type_table_interns_alike_through_a_shared_borrow() {
         use blaze_typeck::{CheckError, PNode, PTy, PortableTys};
-        let g = blaze_own::Alloc::global();
+        let g = blaze_own::testing::heap().alloc();
         let stable = stable_tys(g).expect("the stable table");
         let mut owned = PortableTys::new_in(g);
         let unit = PNode::Tuple(blaze_typeck::List::EMPTY);
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn a_view_taken_before_an_import_reads_it() {
         use blaze_typeck::{CheckError, List, Malformed, OwnTys, PNode, PTy, PTys, PortableTys};
-        let g = blaze_own::Alloc::global();
+        let g = blaze_own::testing::heap().alloc();
         let stable = stable_tys(g).expect("the stable table");
         let mut owned = PortableTys::new_in(g);
         let unit = PNode::Tuple(List::EMPTY);
@@ -401,7 +401,7 @@ mod tests {
         let old_len = old.len();
         let seeded = OwnTys::in_base(g);
         let body_view = seeded.view(&stable).expect("a seeded body's view");
-        let mut made: Vec<(PTy, List), Global> = Vec::new_in(Global);
+        let mut made: Vec<(PTy, List), blaze_own::Alloc<'_>> = Vec::new_in(g);
         let mut last = first;
         for _ in 0..1_000u32 {
             let list = stable.intern_list_shared(&[last, first]).expect("a list");
@@ -433,9 +433,9 @@ mod tests {
             assert_eq!(owned_view.list(list).ok(), fresh.list(list).ok());
         }
         // (d) The control: the old snapshot without the column.
-        let mut nodes = Vec::new_in(Global);
+        let mut nodes = Vec::new_in(g);
         nodes.extend(old.nodes().copied());
-        let mut lists = Vec::new_in(Global);
+        let mut lists = Vec::new_in(g);
         lists.extend(old.lists().copied());
         let snapshot = PTys::flat(&nodes, &lists);
         assert_eq!(snapshot.node(first).ok(), Some(unit));
@@ -448,19 +448,20 @@ mod tests {
     /// on-the-spot head rests on. The control: the same through a `Vec` moves the row.
     #[test]
     fn a_row_never_moves() {
-        let rows: Rows<u64, Vec<u64, Global>> = Rows::new_in(Global);
-        let mut first = Vec::new_in(Global);
+        let g = blaze_own::testing::heap().alloc();
+        let rows: Rows<u64, Vec<u64, blaze_own::Alloc<'_>>, blaze_own::Alloc<'_>> = Rows::new_in(g);
+        let mut first = Vec::new_in(g);
         first.extend_from_slice(&[7, 8, 9]);
         rows.insert(1, first);
-        let held: &Vec<u64, Global> = rows.get(&1).expect("filed");
-        let at = held as *const Vec<u64, Global> as usize;
+        let held: &Vec<u64, blaze_own::Alloc<'_>> = rows.get(&1).expect("filed");
+        let at = held as *const Vec<u64, blaze_own::Alloc<'_>> as usize;
         let data = held.as_ptr() as usize;
         for k in 2..100_000u64 {
-            let mut v = Vec::new_in(Global);
+            let mut v = Vec::new_in(g);
             v.push(k);
             rows.insert(k, v);
         }
-        let mut again = Vec::new_in(Global);
+        let mut again = Vec::new_in(g);
         again.push(1);
         let replaced = rows.insert(1, again).expect("the old row");
         assert_eq!(replaced as *const _ as usize, at);
@@ -473,12 +474,12 @@ mod tests {
         assert_eq!(&held[..], &[7, 8, 9]);
         assert_eq!(rows.len(), 99_998);
         // Live rows only, in the order filed: the replaced row of 1 and the removed 5 are not.
-        let mut keys = Vec::new_in(Global);
+        let mut keys = Vec::new_in(g);
         keys.extend(rows.keys().copied().take(3));
         assert_eq!(&keys[..], &[2, 3, 4]);
         assert_eq!(rows.iter().count(), 99_998);
         // Control: a `Vec`'s element moves when it grows.
-        let mut v: Vec<u64, Global> = Vec::with_capacity_in(1, Global);
+        let mut v: Vec<u64, blaze_own::Alloc<'_>> = Vec::with_capacity_in(1, g);
         v.push(0);
         let before = v.as_ptr() as usize;
         v.extend(1..100_000u64);
