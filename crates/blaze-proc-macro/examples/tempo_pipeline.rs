@@ -711,12 +711,15 @@ fn main() -> Result<(), RunError> {
         if let Some(at) = built.iter().position(|m| m.name == name && m.version == version) {
             assert_eq!(crate_key(&built.swap_remove(at).key), key, "{name} {version}: the builder's module key is the crate's");
         }
-        // A crate with no module lists no exports here, so a call of it reads as unresolved
-        // (its exports are in its source, which this example does not read).
-        let exports = procs.exports(key);
-        if exports.is_empty() {
-            println!("macro crate {name} {version}: no module");
-        }
+        let exports = match procs.exports(key) {
+            Ok(Some(exports)) => exports,
+            Ok(None) => {
+                return Err(RunError::new(heap.alloc(), format_args!("macro crate {name} {version}: not registered in runner")));
+            }
+            Err(error) => {
+                return Err(RunError::new(heap.alloc(), format_args!("macro crate {name} {version}: {error}")));
+            }
+        };
         for e in exports {
             macros.push(Macro { package, krate: key, kind: e.kind, name: e.name.clone(), helpers: e.helpers.clone() });
         }
