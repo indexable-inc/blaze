@@ -1,5 +1,11 @@
 //! Appearance components shared by native views and UI modules. Component names stay stable across the host and module images.
 use harness_native_flecs::prelude::*;
+use std::math::{cosf, sin_cosf, sinf};
+
+/// `x` cubed: the product `powi(3)` is (LLVM's `powi` is the same multiplications).
+fn cube(x: f32) -> f32 {
+    x * x * x
+}
 
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rgba {
@@ -183,7 +189,7 @@ impl CopyLook {
             return 0.0;
         }
         let (p, rise) = (age / self.secs, self.rise.clamp(1e-3, 0.999));
-        if p <= rise { 1.0 - (1.0 - p / rise).powi(3) } else { (1.0 - (p - rise) / (1.0 - rise)).powi(3) }
+        if p <= rise { 1.0 - cube(1.0 - p / rise) } else { cube(1.0 - (p - rise) / (1.0 - rise)) }
     }
 
     /// The sweep `age` seconds in: how far across the band is (0 just before the shape, 1 just past it, on an ease-in-out
@@ -194,7 +200,8 @@ impl CopyLook {
             return None;
         }
         let turn = core::f32::consts::PI * age / self.sweep;
-        Some((0.5 - 0.5 * turn.cos(), turn.sin()))
+        let (sin, cos) = sin_cosf(turn);
+        Some((0.5 - 0.5 * cos, sin))
     }
 
     /// Under Reduce Motion, how bright the shape is `age` seconds in: up and back as `sin(pi * t)` over `secs`.
@@ -203,7 +210,7 @@ impl CopyLook {
         if self.secs <= 0.0 || !(0.0..self.secs).contains(&age) {
             return 0.0;
         }
-        (core::f32::consts::PI * age / self.secs).sin()
+        sinf(core::f32::consts::PI * age / self.secs)
     }
 }
 
@@ -270,7 +277,7 @@ impl Sheen {
         if u >= 1.0 {
             return None;
         }
-        let sine = 0.5 - 0.5 * (core::f32::consts::PI * u).cos();
+        let sine = 0.5 - 0.5 * cosf(core::f32::consts::PI * u);
         let across = u + (sine - u) * self.ease.clamp(0.0, 1.0);
         let band = self.band.max(1.0);
         Some(-band + (span.max(0.0) + 2.0 * band) * across)

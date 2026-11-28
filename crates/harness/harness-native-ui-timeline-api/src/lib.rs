@@ -4,6 +4,12 @@
 //! Any numeric member of any reflected component can be cued, so layout, looks and motion need nothing new to be animated:
 //! a cued `Size` relays out its neighbours, a cued `Pose` moves only the node. `harness-native-ui-timeline` applies them.
 use harness_native_flecs::prelude::*;
+use std::math::{expf, powf};
+
+/// `x` cubed: the product `powi(3)` is (LLVM's `powi` is the same multiplications).
+fn cube(x: f32) -> f32 {
+    x * x * x
+}
 
 /// How a cue's progress (0 to 1 in time) maps to its value's (0 to 1 from `from` to `to`).
 #[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -32,22 +38,23 @@ impl Ease {
         match self {
             Self::Linear => t,
             Self::In => t * t * t,
-            Self::Out => 1.0 - (1.0 - t).powi(3),
+            Self::Out => 1.0 - cube(1.0 - t),
             Self::InOut => {
                 if t < 0.5 {
                     4.0 * t * t * t
                 } else {
-                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                    1.0 - cube(-2.0 * t + 2.0) / 2.0
                 }
             }
             Self::Back => {
                 let (c1, c3) = (1.70158_f32, 2.70158_f32);
-                1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+                let u = t - 1.0;
+                1.0 + c3 * cube(u) + c1 * (u * u)
             }
             Self::Spring => {
                 // x(t) = 1 - (1 + wt) e^(-wt), normalised so it lands exactly on 1 at t = 1.
                 let w = 8.0_f32;
-                let x = |t: f32| 1.0 - (1.0 + w * t) * (-w * t).exp();
+                let x = |t: f32| 1.0 - (1.0 + w * t) * expf(-w * t);
                 x(t) / x(1.0)
             }
         }
@@ -91,7 +98,7 @@ impl GlyphsIn {
         let t = since / self.dur.max(1e-6);
         let p = self.ease.at(t);
         let heat = if self.cool > 0.0 { 1.0 - Ease::InOut.at(since / self.cool) } else { 0.0 };
-        (t.clamp(0.0, 1.0).powf(0.6), self.by * (1.0 - p), heat)
+        (powf(t.clamp(0.0, 1.0), 0.6), self.by * (1.0 - p), heat)
     }
 }
 
