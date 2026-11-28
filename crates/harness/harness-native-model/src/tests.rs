@@ -40,7 +40,8 @@ fn rows_read_what_the_serde_json_variants_read() {
     let old: std::vec::Vec<serde_json::Value> = [CHAT, NAMED, SUB].iter().map(|t| serde_json::from_str(t).expect("JSON")).collect();
     let (crate::Mail::List(want), crate::Mail::List(got)) = (
         bridge::mail_of(crate::Msg::List(old), alloc),
-        bridge::mail_of(crate::Msg::rows(crate::Answer::List, list()).expect("a list"), alloc),
+        // `expect_ok` prints a refusal by reflection: `NotAList` derives no `Debug`.
+        bridge::mail_of(bstd::test::expect_ok(crate::Msg::rows(crate::Answer::List, list())), alloc),
     ) else {
         panic!("both forms are a list answer");
     };
