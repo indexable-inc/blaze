@@ -4530,10 +4530,30 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return self.refuse(unaligned(SigSite::Count { input }), root);
             }
             let start = self.origs.len() as u32;
+            // The return value's slots an opaque output relates (each into its region below):
+            // its outlives components, never a `dyn`'s predicate slots, which hold the object's
+            // own `for<..>` regions (a rigid `dyn_bound_placeholders` entry once the body calls
+            // through it or hands it to a generic callee). Rust's hidden-type check reads the
+            // type's FREE regions; a region its binder binds is none. Before, every slot was
+            // related: `fn granted<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator
+            // + 's { self.inputs.iter().filter(move |i| i.granted(on)) }` (blaze-manifest
+            // native.rs) was "a lifetime must outlive another" at the body: the captured `on`'s
+            // predicate placeholder into the opaque's region. KNOWN LOOSENESS (diagnostic only,
+            // not soundness: `dyn Tr<'r> + 'o: 'x` iff `'o: 'x`): a NAMED region in a dyn's
+            // predicate that the opaque does not capture (`use<..>`) is not reported (E0700).
+            let mut free: Vec<bool, A> = Vec::new_in(self.alloc);
+            if rpit_opaque || !rpit_laid.slots.is_empty() {
+                let walked = self.outlives_slots(t.ty, n, false, &mut free, root)?;
+                if walked != n {
+                    return self.refuse(unaligned(SigSite::Count { input }), root);
+                }
+            }
             if rpit_opaque {
                 let out_o = self.future_region(regions);
                 for k in 0..n {
-                    self.rpit_outs.push((k, out_o));
+                    if free.get(k as usize).copied() == Some(true) {
+                        self.rpit_outs.push((k, out_o));
+                    }
                 }
             }
             let mut rpit_group_origins: Vec<Origin, A> = Vec::new_in(self.alloc);
@@ -4561,7 +4581,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     && let Some(&(_, gid)) = rpit_laid.slots.iter().find(|&&(slot, _)| slot == k32)
                     && let Some(&out_o) = usize::try_from(gid).ok().and_then(|gi| rpit_group_origins.get(gi))
                 {
-                    self.rpit_outs.push((k32, out_o));
+                    // A slot under a nested opaque: related into its group's region when it
+                    // is an outlives component (`free`, above), as the whole opaque's are.
+                    if free.get(k).copied() == Some(true) {
+                        self.rpit_outs.push((k32, out_o));
+                    }
                     self.b.origin(false)
                 } else {
                     match laid.get(k) {
@@ -7186,11 +7210,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     /// Emits `origin: target` for every RFC 1214 outlives-component origin of `root` laid in
-    /// `self.origs[start..start + len]` (exact `npos` pre-order): for `dyn Tr + 'o`, only the
-    /// object lifetime `'o` (slot 0) must outlive `target`, NEVER the `dyn`'s higher-ranked
-    /// predicate slots `1..` (which hold rigid `dyn_bound_placeholders`; `blaze-borrow/src/relate.rs`
-    /// "`dyn Tr + 'o: 'r` iff `'o: 'r`"). When `captures_only` is true on a top-level `Closure`,
-    /// only its `len` capture slots are walked (excluding trailing owner-signature slots).
+    /// `self.origs[start..start + len]` (exact `npos` pre-order; which slots those are:
+    /// [`Lower::outlives_slots`]). When `captures_only` is true on a top-level `Closure`, only
+    /// its `len` capture slots are walked (excluding trailing owner-signature slots).
     fn emit_outlives_origins(
         &mut self,
         root: PTy,
@@ -7203,6 +7225,31 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if len == 0 {
             return Ok(());
         }
+        let mut mask: Vec<bool, A> = Vec::new_in(self.alloc);
+        self.outlives_slots(root, len, captures_only, &mut mask, e)?;
+        for (k, &component) in mask.iter().enumerate() {
+            if component {
+                let idx = (start as usize).saturating_add(k);
+                self.b.subset(self.origs[idx], target);
+            }
+        }
+        Ok(())
+    }
+
+    /// Which of the first `len` slots of a value of type `root` (exact `npos` pre-order) are its
+    /// RFC 1214 outlives components, into `out` (exactly `len` entries; `true`: a component).
+    /// For `dyn Tr + 'o` only the object lifetime `'o` (slot 0) is one, NEVER the `dyn`'s
+    /// predicate slots `1..`: they hold the object's own `for<..>` regions (rigid
+    /// `dyn_bound_placeholders`; blaze-borrow relate.rs "`dyn Tr + 'o: 'r` iff `'o: 'r`"), no
+    /// region of the value an outlives relation reaches. `captures_only` on a top-level
+    /// `Closure` or async block: only its captures' slots are walked. Returns how many slots the
+    /// walk counted (components or not, past `len` too), so a caller can require it to be the
+    /// value's whole count. The ONE home of the walk: [`Lower::emit_outlives_origins`] and the
+    /// return relation of a body whose output is an opaque type ([`Lower::signature`]).
+    fn outlives_slots(&self, root: PTy, len: u32, captures_only: bool, out: &mut Vec<bool, A>, e: ExprId) -> Result<u32, Refusal> {
+        out.clear();
+        let want = len as usize;
+        let mut walked = 0u32;
         enum Item {
             Ty(PTy),
             Emit(u32),
@@ -7210,8 +7257,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let mut stack: Vec<Item, A> = Vec::new_in(self.alloc);
         stack.push(Item::Ty(root));
-        let mut cursor = start;
-        let end = start + len;
         let mut steps = 0u32;
         let mut top = true;
         while let Some(item) = stack.pop() {
@@ -7221,14 +7266,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             match item {
                 Item::Emit(n) => {
-                    let hi = cursor.saturating_add(n).min(end);
-                    for idx in cursor..hi {
-                        self.b.subset(self.origs[idx as usize], target);
+                    walked = walked.saturating_add(n);
+                    for _ in 0..n {
+                        if out.len() >= want {
+                            break;
+                        }
+                        out.push(true);
                     }
-                    cursor = hi;
                 }
                 Item::Skip(n) => {
-                    cursor = cursor.saturating_add(n).min(end);
+                    walked = walked.saturating_add(n);
+                    for _ in 0..n {
+                        if out.len() >= want {
+                            break;
+                        }
+                        out.push(false);
+                    }
                 }
                 Item::Ty(t) => {
                     let is_top = top;
@@ -7320,7 +7373,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
         }
-        Ok(())
+        // Slots the walk did not reach are no component (as the emitter before the split left
+        // them unrelated).
+        while out.len() < want {
+            out.push(false);
+        }
+        Ok(walked)
     }
 
     /// Whether type `t` contains a `PNode::Dynamic` anywhere inside its structural wrappers.

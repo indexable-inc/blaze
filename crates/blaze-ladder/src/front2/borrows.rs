@@ -7301,3 +7301,126 @@ fn main() {}
         }
     }
 }
+
+/// A body whose output is an opaque type relates its returned value's FREE regions into the
+/// opaque's (blaze-flow-lower lib.rs `signature`, `outlives_slots`), never a `dyn`'s predicate
+/// slots, which hold the object's own `for<..>` regions. The real case is blaze-manifest
+/// native.rs `NativeInputs::granted` (blaze's self-check: "a lifetime must outlive another and
+/// the signature does not say so" at the body, with or without `where 'a: 's`).
+#[cfg(test)]
+mod opaque_output_free_regions_tests {
+    use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const SOURCE: &str = r#"
+extern crate alloc;
+use alloc::vec::Vec;
+
+pub struct S<'a>(Vec<&'a str>);
+
+pub struct Input<'a> {
+    pub name: &'a str,
+}
+
+impl<'a> Input<'a> {
+    pub fn granted(&self, package: &str, on: impl Fn(&str) -> bool) -> bool {
+        on(package) && !self.name.is_empty()
+    }
+}
+
+pub struct Inputs<'a> {
+    pub inputs: Vec<Input<'a>>,
+}
+
+impl<'a> S<'a> {
+    // The brief's reduction: no closure, no `dyn` (control for the cause: clean before too).
+    pub fn plain_iter<'s>(&'s self) -> impl Iterator<Item = &'s &'a str> + 's {
+        self.0.iter()
+    }
+
+    // A closure capturing a `&'s dyn Fn(&str) -> bool` and calling through it.
+    pub fn dyn_capture_iter<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s &'a str> + 's {
+        self.0.iter().filter(move |x| on(x))
+    }
+
+    // The `dyn` itself returned in the opaque after a call through it.
+    pub fn dyn_returned<'s>(&'s self, on: &'s dyn Fn(&str) -> bool) -> impl Fn(&str) -> bool + 's {
+        let _ = on("x");
+        on
+    }
+
+    // NEGATIVE: the hidden type holds `'s` (the slice iterator), the opaque promises `'static`.
+    pub fn static_bound_bad<'s>(&'s self) -> impl Iterator<Item = &'s &'a str> + 'static {
+        self.0.iter()
+    }
+
+    // NEGATIVE: the hidden type names `'o`, which the opaque does not capture (`use<..>`).
+    pub fn uncaptured_bad<'s, 'o>(&'s self, o: &'o u8) -> impl Sized + use<'s, 'a> {
+        let _ = self;
+        o
+    }
+}
+
+impl<'a> Inputs<'a> {
+    // blaze-manifest native.rs `NativeInputs::granted`, as written there (explicit `'a: 's`).
+    pub fn granted_where<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s Input<'a>> + 's
+    where
+        'a: 's,
+    {
+        self.inputs.iter().filter(move |input| input.granted(package, on))
+    }
+
+    // The same without the `where` (implied by `&'s Inputs<'a>`).
+    pub fn granted_implied<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s Input<'a>> + 's {
+        self.inputs.iter().filter(move |input| input.granted(package, on))
+    }
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn an_opaque_output_relates_free_regions_only() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let home = std::env::var("HOME").expect("HOME is set");
+        let shelf = blaze_own::format_in!(alloc, "{home}/.blaze/v2/toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(shelf.as_str().into())).expect("installed toolchain");
+        let files = [("/opaque_free/src/main.rs".to_string(), SOURCE.to_string())];
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "opaque_free", dir: "/opaque_free/", root: "/opaque_free/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let member = |method: &str| {
+            bodies
+                .iter()
+                .find_map(|&(body, _)| {
+                    let BodyRef::Member { name, .. } = body else { return None };
+                    (name == method).then_some(body)
+                })
+                .unwrap_or_else(|| panic!("missing fixture method {method}"))
+        };
+        // Positives: Rust accepts each. A failure prints the flows the check ran over (which
+        // origin pair it could not prove: the deciding output if the cause is another).
+        for name in ["plain_iter", "dyn_capture_iter", "dyn_returned", "granted_where", "granted_implied"] {
+            let mut shown = std::string::String::new();
+            let (types, borrows) = world.check_borrows_shown(member(name), &mut shown, alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(borrows.is_clean(), "{name} borrows: {borrows:?}\n{shown}");
+        }
+        // Negatives: rustc rejects each (`+ 'static` over a `'s` hidden type; E0700 for `'o`).
+        for name in ["static_bound_bad", "uncaptured_bad"] {
+            let (types, bad) = world.check_borrows(member(name), alloc);
+            assert!(types.is_clean(), "{name} types: {types:?}");
+            assert!(bad.refused.is_none(), "{name} refused: {bad:?}");
+            assert!(!bad.findings.is_empty(), "{name} must report a lifetime error: {bad:?}");
+        }
+    }
+}
