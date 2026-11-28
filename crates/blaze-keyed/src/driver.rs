@@ -1053,20 +1053,17 @@ fn first_fact(a: &[Fact], b: &[Fact]) -> Option<ContentId> {
 /// that does not open is still a difference, and `First::Payload` is the honest "somewhere in
 /// the bytes"; no build decision reads it.
 pub fn first_difference(found: &[u8], made: &[u8]) -> First {
-    let open = |bytes: &[u8]| -> Option<(Vec<Fact, Global>, Vec<Fact, Global>)> {
+    // The read and made lists as they lie in the record's bytes: compared in place, not copied.
+    fn open(bytes: &[u8]) -> Option<(&[Fact], &[Fact])> {
         let root = blaze_format::open::<Traced>(bytes).ok()?;
-        let mut reads = Vec::new_in(Global);
-        reads.extend_from_slice(root.reads.follow(bytes).ok()?);
-        let mut facts = Vec::new_in(Global);
-        facts.extend_from_slice(root.facts.follow(bytes).ok()?);
-        Some((reads, facts))
-    };
+        Some((root.reads.follow(bytes).ok()?, root.facts.follow(bytes).ok()?))
+    }
     match (open(found), open(made)) {
         (Some((found_reads, found_facts)), Some((made_reads, made_facts))) => {
-            if let Some(id) = first_fact(&found_reads, &made_reads) {
+            if let Some(id) = first_fact(found_reads, made_reads) {
                 return First::Read(id);
             }
-            match first_fact(&found_facts, &made_facts) {
+            match first_fact(found_facts, made_facts) {
                 Some(id) => First::Made(id),
                 None => First::Payload,
             }
