@@ -419,6 +419,19 @@ pub fn substitute<'a, H: Heads + ?Sized>(
     text: &str,
     alloc: Alloc<'a>,
 ) -> Result<Option<String<Alloc<'a>>>, Stop> {
+    substitute_mapped(heads, resolve, self_adt, text, alloc, None)
+}
+
+/// [`substitute`], optionally recording each leaf replacement's byte mapping into `edits`
+/// so head-level anonymous constants keep their enclosing item's block coordinates.
+pub fn substitute_mapped<'a, H: Heads + ?Sized>(
+    heads: &H,
+    resolve: &dyn Fn(bool, &[&str]) -> Result<Target, ResolveError>,
+    self_adt: Option<ItemKey>,
+    text: &str,
+    alloc: Alloc<'a>,
+    mut edits: Option<&mut blaze_own::AVec<'static, super::anon::TextEdit>>,
+) -> Result<Option<String<Alloc<'a>>>, Stop> {
     let Some(table) = heads.inherent_leaves() else { return Ok(None) };
     let mut found: [Option<Candidate<'_>>; MOST_IN_TEXT] = [const { None }; MOST_IN_TEXT];
     let Some(count) = candidates(text, &mut found) else { return Err(Stop::Full) };
@@ -436,8 +449,20 @@ pub fn substitute<'a, H: Heads + ?Sized>(
                 let Some(bits) = heads.const_bits(need) else { continue };
                 let Some(before) = text.get(copied..c.start) else { return Ok(None) };
                 out.push_str(before);
+                let sub_start = out.len();
                 if !super::const_qpath::push_literal(&mut out, ty, bits) {
                     return Ok(None);
+                }
+                let sub_end = out.len();
+                if let Some(edits) = edits.as_deref_mut()
+                    && let (Ok(sub_start), Ok(sub_end), Ok(orig_start), Ok(orig_end)) = (
+                        u32::try_from(sub_start),
+                        u32::try_from(sub_end),
+                        u32::try_from(c.start),
+                        u32::try_from(c.end),
+                    )
+                {
+                    edits.push(super::anon::TextEdit { sub_start, sub_end, orig_start, orig_end });
                 }
                 copied = c.end;
                 any = true;
@@ -601,7 +626,7 @@ fn remake_waiting<'n, S: NamesSource<'n>>(
     for (mk, w) in due {
         let mut steps = 0u32;
         loop {
-            match r.store.remake_const(r.names, w, mk) {
+            match r.store.remake_const(r.names, r.keys, w, mk) {
                 Ok(()) => {
                     r.store.fn_gaps.remove(&mk);
                     break;
@@ -666,11 +691,13 @@ fn file<'n, S: NamesSource<'n>>(
 }
 
 /// Answers the leaf under need key `c` and every other asked leaf with no answer yet (one round
-/// for a head of many leaves), with the evaluator `r` holds. `false`: `c` is no leaf's need key
+/// for a head of many leaves), with the evaluator `r` holds. `None`: `c` is no leaf's need key
 /// (nothing done). Called by `check::eval_len` before it evaluates `c` as a constant.
-pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey) -> bool {
+/// An infrastructure failure (`HeadError::NoText`, `Cfg`, `Filed`) is propagated as `Some(Err(..))`
+/// instead of being filed as a leaf refusal.
+pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey) -> Option<Result<(), ConstFail>> {
     if !r.store.maps.inherents.borrow().has(c) {
-        return false;
+        return None;
     }
     let mut from = 0usize;
     loop {
@@ -702,9 +729,19 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         {
             b.clear_provisional();
         }
-        file(r, e.need, out, &mut |r, need_c| super::check::eval_len(r, need_c));
+        match out {
+            Err(InherentFail::Eval { error, .. }) if error.infra_head_error().is_some() => {
+                r.store.maps.inherents.borrow_mut().set(e.need, State::Asked);
+                return Some(Err(error));
+            }
+            Err(InherentFail::Fill { error, .. }) if super::consts::check_infra_head_error(&error).is_some() => {
+                r.store.maps.inherents.borrow_mut().set(e.need, State::Asked);
+                return Some(Err(ConstFail::Check { item: checker_of(e.need), error }));
+            }
+            out => file(r, e.need, out, &mut |r, need_c| super::check::eval_len(r, need_c)),
+        }
     }
-    true
+    Some(Ok(()))
 }
 
 /// The evaluator's work list (consts.rs `Consts::first`) asks the leaf `c` while an evaluation
@@ -721,13 +758,17 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
         Ok(Some((constant, ty))) => match consts.value(r, prepared, constant).map(int_of) {
             Ok(Some(bits)) => Ok(Some((bits, ty))),
             Ok(None) => Err(InherentFail::NotInteger { constant }),
-            Err(error) if super::const_open::needed_first(&error).is_some() => {
+            Err(error) if super::const_open::needed_first(&error).is_some() || error.infra_head_error().is_some() => {
                 r.store.maps.inherents.borrow_mut().set(c, State::Asked);
                 return Some(Err(error));
             }
             Err(error) => Err(InherentFail::Eval { constant, error }),
         },
         Ok(None) => Ok(None),
+        Err(InherentFail::Fill { error, .. }) if super::consts::check_infra_head_error(&error).is_some() => {
+            r.store.maps.inherents.borrow_mut().set(c, State::Asked);
+            return Some(Err(ConstFail::Check { item: checker_of(c), error }));
+        }
         Err(e) => Err(e),
     };
     file(r, c, out, &mut |r, need_c| consts.eval_const_need(r, prepared, need_c));

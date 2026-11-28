@@ -56,7 +56,7 @@ use crate::task::{
     CallSrc, Cfg, Fill, FillEnv, FillReport, Files, First, Fragment, FragmentTokens, Held, ImplSrc,
     ItemText, LangSrc, Loc, LowerCx, LowerNote, Lowered, MacroBody, MacroSrc, Member, ModMade, Par,
     PreludeImport, RootInput, RootNote, RootPlan, TaskError, Tree, Variant, Where,
-    crate_root, crate_tools, file_attrs, lower, lower_in, walk,
+    crate_root, crate_tools, file_attrs, file_enables_feature, lower, lower_in, walk,
 };
 use crate::task::{joined, pop_dir};
 use crate::task::ExpandPart;
@@ -135,11 +135,13 @@ pub trait SourceTexts<'a> {
 
     /// The macros the built module of the proc-macro crate at `krate` declares to the host:
     /// what the crate exports, declared at its root in place of its text's `#[proc_macro*]`
-    /// attributes. `None`: no module is held, and the text is read. The list is a function of
-    /// the module, whose key [`SourceTexts::proc_macro_key`] is made from.
-    fn proc_exports(&self, krate: usize) -> Option<&'a [ProcExport<'a>]> {
+    /// attributes. `Ok(None)`: no runner or unregistered crate, and the text is read.
+    /// `Err(why)`: a registered proc-macro module is missing or unreadable and resolution stops
+    /// with [`NamesError::ProcExports`] instead of silently falling back to text (rule 3).
+    /// The list is a function of the module, whose key [`SourceTexts::proc_macro_key`] is made from.
+    fn proc_exports(&self, krate: usize) -> Result<Option<&'a [ProcExport<'a>]>, &'a str> {
         let _ = krate;
-        None
+        Ok(None)
     }
 
     /// Runs the proc macro `def` (a definition of a crate [`SourceTexts::proc_macro_key`] gave)
@@ -788,6 +790,9 @@ pub enum NamesError<'a> {
     /// The crate root's `#![recursion_limit]` attribute is malformed (not an unsigned decimal
     /// integer string literal).
     InvalidRecursionLimit { krate: &'a str, attr: &'a str },
+    /// A registered proc-macro crate's compiled module was missing or unreadable, so its
+    /// exports could not be read (rule 3: never fall back silently to parsing source text).
+    ProcExports { krate: &'a str, why: &'a str },
     /// Two items' keys begin with the same 16 bytes (a checker key's, front2 keys.rs
     /// `checker_of`), so [`Names::key_beginning`] could not say which one a checker key names
     /// (rule 21: two values under one key is a refusal; the fix is the key). `first` and
@@ -819,6 +824,9 @@ impl fmt::Display for NamesError<'_> {
             NamesError::TreeRecord { krate, error } => write!(f, "crate `{krate}`: its module tree record: {error:?}"),
             NamesError::InvalidRecursionLimit { krate, attr } => {
                 write!(f, "crate `{krate}`: malformed `#![{attr}]`: recursion limit must be an unsigned integer string literal")
+            }
+            NamesError::ProcExports { krate, why } => {
+                write!(f, "crate `{krate}`: its proc-macro module exports could not be read: {why}")
             }
             NamesError::KeyBeginning { first, second } => {
                 write!(f, "items {first:?} and {second:?}: their keys begin with the same 16 bytes, so a checker key cannot name one (rule 21, keys-cover-every-input)")
@@ -1574,7 +1582,7 @@ struct Lowering<'a> {
     at: AVec<'a, usize>,
     tables: Tables<'a>,
     prelude: Option<PreludeImport<'a, 'a>>,
-    macro_use: AVec<'a, &'a str>,
+    macro_use: AVec<'a, crate::task::MacroUseImport<'a, 'a>>,
     macro_exports: AVec<'a, (&'a str, ItemKey, MacroShapes)>,
     /// The files' bodies that may write an impl in a block, in module then text order.
     bodies: AVec<'a, crate::task::BodySrc<'a>>,
@@ -1641,7 +1649,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         Some(prepared) => prepared,
         None => walked_files(graph, input, id, index, edition, &cfg, built, sources, par, &opts, &mut notes, bump)?,
     };
-    let Prepared { set, tree, low, listed, root_attrs, root_bytes, record } = prepared;
+    let Prepared { set, tree, low, listed, root_attrs, root_bytes, record, cfg_version } = prepared;
+    let cfg = cfg.with_cfg_version(cfg_version);
 
     // The records, written and read back: what the fill and later crates read.
     par.stage(crate::task::Stage::Decls);
@@ -1671,7 +1680,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let needs_tree_record = par.names_groups()
         || par.names_members().is_some()
         || par.block_scopes() == crate::surface::BlockScopes::Bodies;
-    let tree_record: &'a [u8] = match &record {
+    let mut tree_record: &'a [u8] = match &record {
         Some((bytes, _)) => bytes,
         None if needs_tree_record => {
             let written = tree_record_of(&set, &tree, &decls, &low.tables.macros, &low.tables.enums, &cfg, edition, &crate_root_record.tools, root_attrs, root_bytes, bump);
@@ -1700,6 +1709,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let mut fill: Fill<'a, &'a str> = Fill::new_in(alloc);
     fill.first = first;
     let added_externs: AVec<'a, (&'a str, ItemKey)>;
+    let final_macro_use: Option<AVec<'a, blaze_surface::MacroUseCrate<'a, &'a str>>>;
     let shapes: AVec<'a, crate::GroupShape<'a>>;
     let cuts: AVec<'a, ((ItemKey, u32), u32)>;
     {
@@ -1786,6 +1796,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         }
         fill.done = solved.done;
         added_externs = solved.added_externs;
+        final_macro_use = solved.final_macro_use;
         shapes = solved.groups;
         cuts = solved.cuts;
     }
@@ -1793,10 +1804,34 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     // items' names too (libc's `cfg_if! { extern crate rustc_std_workspace_core as core; }`
     // under `no_core`), which a walk over the record (names.rs `walk`, `lexical`) reads; none of
     // them was in it before (cells R8), so the merge only adds.
+    let mut root_changed = false;
     if !added_externs.is_empty() {
         crate_root_record.extern_prelude.extend_from_slice(&added_externs);
         crate_root_record.extern_prelude.sort_by(|a, b| a.0.cmp(b.0));
         crate_root_record.extern_prelude.dedup_by_key(|it| it.0);
+        root_changed = true;
+    }
+    // Macro-written root `#[macro_use] extern crate` items' dependency roots (and allowlists) also
+    // belong in the crate root record's `#[macro_use]` prelude in canonical expanded source order
+    // (e.g. reqwest's `if_hyper! { #[macro_use] extern crate doc_comment; }`), so downstream
+    // lexical lookups, body solves, and incremental one-group solves all see them.
+    if let Some(macro_use) = final_macro_use {
+        crate_root_record.macro_use = macro_use;
+        root_changed = true;
+    }
+    let root_differs = root_changed || record.as_ref().is_some_and(|(_, rec)| rec.crate_root != root_bytes);
+    if root_differs && !tree_record.is_empty() {
+        let updated_root = crate_root_record
+            .write(alloc)
+            .map_err(|e| NamesError::RootRecord { krate: input.name, error: RecordError::Refused(e) })?;
+        let updated_root = aligned(&updated_root, bump);
+        let mut tr = TreeRecord::read(tree_record, alloc)
+            .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
+        if tr.crate_root != updated_root {
+            tr.crate_root = updated_root;
+            let rewritten = tr.write(alloc).map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
+            tree_record = aligned(&rewritten, bump);
+        }
     }
     // Synthesize the proc-macro crate's `_DECLS` harness static AFTER macro expansion completes
     // so macro-generated `#[proc_macro*]` exports (e.g. `derive_more-impl`'s `create_derive!`)
@@ -2005,18 +2040,22 @@ pub struct BodyReads<'a> {
 
 /// Why a held body's blocks were not solved, naming the body (rules 3, 19).
 #[derive(Clone, Debug)]
-pub enum BodySolveError {
+pub enum BodySolveError<'a> {
     /// The crate's module tree record, which places every walked module for the body solve,
     /// does not read.
     TreeRecord { body: ItemKey, error: crate::tree_record::TreeRecordError },
+    /// The proc-macro crate's compiled module was missing or unreadable, so its exports
+    /// could not be read (rule 3: never fall back silently to parsing source text).
+    ProcExports { body: ItemKey, krate: &'a str, why: &'a str },
     /// The cell core wrote no scopes for the body's blocks.
     Cells { body: ItemKey, error: crate::cells::Unwritten },
 }
 
-impl fmt::Display for BodySolveError {
+impl fmt::Display for BodySolveError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BodySolveError::TreeRecord { body, error } => write!(f, "body {body:?}: the crate's module tree record: {error:?}"),
+            BodySolveError::ProcExports { body, krate, why } => write!(f, "body {body:?}: crate `{krate}`: its proc-macro module exports could not be read: {why}"),
             BodySolveError::Cells { body, error } => write!(f, "body {body:?}: its blocks: {error}"),
         }
     }
@@ -2064,7 +2103,7 @@ pub fn solve_held_body<'a, S: SourceTexts<'a>>(
     sources: &S,
     prepares: &'a Prepares<'a>,
     alloc: Bump<'a>,
-) -> Result<BodySolved<'a>, BodySolveError> {
+) -> Result<BodySolved<'a>, BodySolveError<'a>> {
     let tree = ReadTree::of(c, alloc).map_err(|error| BodySolveError::TreeRecord { body: body.src.key, error })?;
     solve_held_body_in(&tree, deps, input, source, body, sources, prepares, alloc)
 }
@@ -2111,7 +2150,7 @@ pub fn solve_held_body_in<'a, S: SourceTexts<'a>>(
     sources: &S,
     prepares: &'a Prepares<'a>,
     alloc: Bump<'a>,
-) -> Result<BodySolved<'a>, BodySolveError> {
+) -> Result<BodySolved<'a>, BodySolveError<'a>> {
     solve_held_body_scratch(tree, deps, input, source, body, sources, prepares, &crate::task::Scratch::kept, alloc)
 }
 
@@ -2130,7 +2169,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     prepares: &'a Prepares<'a>,
     hook: crate::task::ScratchHook<'_>,
     bump: Bump<'a>,
-) -> Result<BodySolved<'a>, BodySolveError> {
+) -> Result<BodySolved<'a>, BodySolveError<'a>> {
     let alloc = bump.alloc();
     let c = tree.names;
     let at = body.src.key;
@@ -2153,6 +2192,14 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     } else {
         FileSet::over(&c.files[..], tree.files, alloc)
     };
+    let listed = if input.implicit.proc_macro {
+        sources
+            .proc_exports(source)
+            .map_err(|why| BodySolveError::ProcExports { body: at, krate: input.name, why })?
+            .is_some()
+    } else {
+        false
+    };
     let run = Run::new_in(files, prepares, alloc);
     let base = Base {
         index: source,
@@ -2169,7 +2216,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         record: Some(record),
         built: &built,
         sources,
-        listed: input.implicit.proc_macro && sources.proc_exports(source).is_some(),
+        listed,
         proc_macro: false,
         kept: &kept,
         blocks: BlocksAt::Body,
@@ -2268,6 +2315,8 @@ struct Prepared<'a> {
     root_bytes: &'a [u8],
     /// The module tree record handed in (its bytes, read); `None`: it is written from the walk.
     record: Option<(&'a [u8], TreeRecord<'a>)>,
+    /// Whether the crate root enables `#![feature(cfg_version)]`.
+    cfg_version: bool,
 }
 
 /// Module `i`'s place, as its `ModuleDecls` record's head holds it.
@@ -2300,6 +2349,13 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let mut set = FileSet::new_in(alloc);
     let root_outline = blaze_file_items::outline_auto_extensions(root_text, edition, blaze_file_items::Bodies::Skipped, alloc);
     let root_file = set.add(file_of(input.root, root_text, root_outline, input.shown_from, bump));
+    let cfg_version = file_enables_feature(cfg, &set.at(usize::try_from(root_file).unwrap_or(0)).outline, root_text, "cfg_version", alloc);
+    let cfg_with_version = if cfg_version {
+        Some(Cfg::from_atoms(cfg.atoms(), alloc).with_cfg_version(true))
+    } else {
+        None
+    };
+    let cfg = cfg_with_version.as_ref().unwrap_or(cfg);
     let mut root_dir = AString::from_str_in(input.root, alloc);
     pop_dir(&mut root_dir);
     let mut tried: HashMap<&'a str, (), Alloc<'a>> = HashMap::new_in(alloc);
@@ -2336,7 +2392,11 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
 
     // Each walked module's own text, lowered.
     par.stage(crate::task::Stage::Lower);
-    let listed = if input.implicit.proc_macro { sources.proc_exports(index) } else { None };
+    let listed = if input.implicit.proc_macro {
+        sources.proc_exports(index).map_err(|why| NamesError::ProcExports { krate: input.name, why })?
+    } else {
+        None
+    };
     // The root's attributes first: its `#![register_tool]`s are the crate's tools, which every
     // module's lowering reads to know an item's taker (names-attr-3).
     let root = set.at(root_file as usize);
@@ -2352,7 +2412,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     };
     let macro_exports = core::mem::replace(&mut low.macro_exports, AVec::new_in(alloc));
     let root_bytes = root_record_of(graph, input, id, root.id, &attrs, &tree, &mut low, &macro_exports, built, notes, bump)?;
-    Ok(Prepared { set, tree, low, listed, root_attrs, root_bytes, record: None })
+    Ok(Prepared { set, tree, low, listed, root_attrs, root_bytes, record: None, cfg_version })
 }
 
 /// The crate root's record from the root's lowering (`low.at[0]` is the root) and the crate's
@@ -2389,7 +2449,13 @@ fn root_record_of<'a>(
     // there. The written name is read from the root's own text; one a root macro call writes
     // is not seen (stated gap).
     if let Some(name) = plan.injected.filter(|name| input.edition == Edition::E2015 || !root_binds_type(&low.decls[0], name)) {
-        low.decls[0].extern_crates.push(ExternCrateDecl { target: ExternTarget::Dep(name), rename: Rename::Same, vis: WrittenVis::Private });
+        low.decls[0].extern_crates.push(ExternCrateDecl {
+            target: ExternTarget::Dep(name),
+            rename: Rename::Same,
+            vis: WrittenVis::Private,
+            macro_use: blaze_surface::MacroUse::None,
+            pos: 0,
+        });
     }
     let root_input = RootInput {
         krate: input.key,
@@ -2496,6 +2562,27 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
             path: AString::from_str_in(m.path, alloc),
         });
     }
+    let root_member = at.first() == Some(&0);
+    let stored = aligned(record.crate_root, bump);
+    let stored_view = CrateRootView::read(stored).map_err(|_| refuse(MemberRefusal::TreeCrateRoot))?;
+    let stored_cfg_version = stored_view.has_feature("cfg_version");
+    let cfg_version = if root_member {
+        let root = set.at(usize::try_from(tree.modules[0].file).unwrap_or(0));
+        let enabled = file_enables_feature(cfg, &root.outline, root.text, "cfg_version", alloc);
+        if enabled != stored_cfg_version {
+            return Ok(None);
+        }
+        enabled
+    } else {
+        stored_cfg_version
+    };
+    let cfg_with_version = if cfg_version {
+        Some(Cfg::from_atoms(cfg.atoms(), alloc).with_cfg_version(true))
+    } else {
+        None
+    };
+    let cfg = cfg_with_version.as_ref().unwrap_or(cfg);
+
     // Each member's text as the walk reads it: equal to its row, the walk makes the same
     // children of it.
     par.names_part(crate::task::NamesPart::Walk);
@@ -2512,9 +2599,11 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     }
 
     par.stage(crate::task::Stage::Lower);
-    let listed = if input.implicit.proc_macro { sources.proc_exports(index) } else { None };
-    let root_member = at.first() == Some(&0);
-    let stored = aligned(record.crate_root, bump);
+    let listed = if input.implicit.proc_macro {
+        sources.proc_exports(index).map_err(|why| NamesError::ProcExports { krate: input.name, why })?
+    } else {
+        None
+    };
     let (tools, attrs) = if root_member {
         let root = set.at(tree.modules[0].file as usize);
         let attrs = file_attrs(cfg, &root.outline, root.text, alloc);
@@ -2529,7 +2618,6 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     // The members' notes are kept only when the record holds: a tree made again notes its own.
     let mut own_notes = AVec::new_in(alloc);
     let mut low = lower_modules(input.key, input.implicit.entry, input.implicit.proc_macro, edition, cfg, &tools, &set, &tree, listed, &mut own_notes, par, opts, Some(at), sources.attr_order(), bump);
-    let stored_view = CrateRootView::read(stored).map_err(|_| refuse(MemberRefusal::TreeCrateRoot))?;
     if members_moved(input.key, &tree, &low, &record, &stored_view, bump) {
         return Ok(None);
     }
@@ -2569,7 +2657,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
             (root_attrs, root_record_of(graph, input, id, root_file, &attrs, &tree, &mut low, &exports, built, notes, bump)?)
         }
     };
-    Ok(Some(Prepared { set, tree, low, listed, root_attrs, root_bytes, record: Some((bytes, record)) }))
+    Ok(Some(Prepared { set, tree, low, listed, root_attrs, root_bytes, record: Some((bytes, record)), cfg_version }))
 }
 
 /// The crate's effective macro expansion recursion limit from its root file's attributes, or a
@@ -3388,6 +3476,10 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
         Ok(self.cfg.eval(&text).unwrap_or(false))
     }
 
+    fn cfg_version_enabled(&self) -> bool {
+        self.cfg.cfg_version_enabled()
+    }
+
     fn include(&self, _written: &str, _how: IncludeAs) -> Result<Included<'_>, HostError> {
         self.needs_serial.set(true);
         Err(HostError { ask: HostAsk::Include, why: HostWhy::Refused })
@@ -3785,7 +3877,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         },
     };
 
-    let input = match src.tokens {
+    let mut input = match src.tokens {
         crate::nested_input::CallTokens::Expansion(tokens) => match tokens.copy_in(alloc) {
             Ok(stream) => stream,
             Err(error) => {
@@ -3807,18 +3899,30 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         },
     };
 
-    let site = CallSite { edition, panic_edition: edition, ctx: Ctx::root(edition) };
     let cfg_atom = |name: &str, value: Option<&str>| base.cfg.atoms().binary_search(&(name, value)).is_ok();
     let atom = &mut |name: &str, value: Option<&str>| Ok::<bool, Infallible>(cfg_atom(name, value));
     let (args, item): (Option<TokenStream<'_>>, TokenStream<'_>);
     let derive_facts;
     let call_of = match src.kind {
-        CallShape::FnLike => Call::fn_like(&input, site),
+        CallShape::FnLike => {
+            let site = match src.tokens {
+                crate::nested_input::CallTokens::Expansion(tokens) => match tokens.start.checked_sub(1).and_then(|open| usize::try_from(open).ok()) {
+                    Some(open) => match CallSite::before_open(tokens.of.stream, open, &mut input, edition) {
+                        Ok(site) => site,
+                        Err(error) => return fail_with(ExpandNote::Expand { macro_name: mac.name, error: ExpandError::Stream { stream: None, error } }, &mut notes, &mut last, eager_checked_cell.into_inner()),
+                    },
+                    None => CallSite::root(edition),
+                },
+                crate::nested_input::CallTokens::Text | crate::nested_input::CallTokens::Refused(_) => CallSite::root(edition),
+            };
+            Call::fn_like(&input, site)
+        }
         CallShape::Attr if src.implicit => {
-            let made = match ItemAttrs::new(input).implicit_call(atom) {
+            let made = match ItemAttrs::new(input).with_cfg_version(base.cfg.cfg_version_enabled()).implicit_call(atom) {
                 Ok(made) => made,
                 Err(error) => return fail_with(ExpandNote::ItemAttrs { macro_name: mac.name, error }, &mut notes, &mut last, eager_checked_cell.into_inner()),
             };
+            let site = made.call_site(edition);
             (args, item) = (made.args, made.item);
             Call::attr(args.as_ref(), &item, site)
         }
@@ -3827,7 +3931,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
                 Ok(stream) => stream,
                 Err(error) => return fail_with(ExpandNote::Lex { macro_name: mac.name, what: Lexed::Path, error }, &mut notes, &mut last, eager_checked_cell.into_inner()),
             };
-            let mut walk = ItemAttrs::new(input);
+            let mut walk = ItemAttrs::new(input).with_cfg_version(base.cfg.cfg_version_enabled());
             let attr = loop {
                 match walk.next(atom) {
                     Ok(NextAttr::Call { path, attr })
@@ -3849,11 +3953,12 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
                 Ok(made) => made,
                 Err(error) => return fail_with(ExpandNote::ItemAttrs { macro_name: mac.name, error: ItemAttrsError::Stream(error) }, &mut notes, &mut last, eager_checked_cell.into_inner()),
             };
+            let site = made.call_site(edition);
             (args, item) = (made.args, made.item);
             Call::attr(args.as_ref(), &item, site)
         }
         CallShape::Derive => {
-            let derives = match ItemAttrs::new(input).derives(atom) {
+            let mut derives = match ItemAttrs::new(input).with_cfg_version(base.cfg.cfg_version_enabled()).derives(atom) {
                 Ok(Some(derives)) => derives,
                 Ok(None) => return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true },
                 Err(error) => return fail_with(ExpandNote::ItemAttrs { macro_name: mac.name, error }, &mut notes, &mut last, eager_checked_cell.into_inner()),
@@ -3862,13 +3967,17 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
                 Ok(stream) => stream,
                 Err(error) => return fail_with(ExpandNote::Lex { macro_name: mac.name, what: Lexed::Path, error }, &mut notes, &mut last, eager_checked_cell.into_inner()),
             };
-            let Some(used) = derives.uses.iter().find(|u| match attr_plant {
+            let Some((used_at, used)) = derives.uses.iter().enumerate().find(|(_, u)| match attr_plant {
                 AttrPlant::None => blaze_expand::same_path(&u.tokens, 0..u.tokens.len(), &named, 0..named.len()),
                 AttrPlant::Spelling => same_spelling(&u.path, src.name),
             }) else {
                 return fail_with(ExpandNote::AttrNotFound { name: src.name }, &mut notes, &mut last, eager_checked_cell.into_inner());
             };
             derive_facts = derives.facts(used);
+            let site = match derives.call_site(used_at, edition) {
+                Ok(site) => site,
+                Err(error) => return fail_with(ExpandNote::ItemAttrs { macro_name: mac.name, error: ItemAttrsError::Stream(error) }, &mut notes, &mut last, eager_checked_cell.into_inner()),
+            };
             item = derives.input;
             Call::derive(&item, derive_facts, site)
         }
@@ -4019,7 +4128,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         CallShape::FnLike => blaze_expand::origin_column::InputShape::Inside,
         CallShape::Attr | CallShape::Derive => blaze_expand::origin_column::InputShape::Whole,
     };
-    let mark_of = |at: usize| expansion.text_mark(at);
+    let mark_of = |at: usize| expansion.text_mark_of(at, own_key.0);
     let origin_column = crate::expansion_origins::column_of(call, &placed, &roots, &expansion.origins, input_index, &mark_of, alloc);
     let (rendered_text, text, made, column, moved_copies, synthetic_blocks): (
         &'a str,
@@ -4295,6 +4404,10 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
         Ok(self.cfg.eval(&text).unwrap_or(false))
     }
 
+    fn cfg_version_enabled(&self) -> bool {
+        self.cfg.cfg_version_enabled()
+    }
+
     /// The Reference ("Macros", built-in `include!`; core's `include_str!`): "The file is
     /// located relative to the current file (similarly to how modules are found)": the calling
     /// file's folder joined with the written path (`blaze_expand::include_target`), read from
@@ -4486,6 +4599,61 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
         }
         out.push_str(suffix);
     }
+    /// Whether `tokens[at..]` is a desugared doc comment (`# [ doc = DocStrRaw ]` or
+    /// `# ! [ doc = DocStrRaw ]`): returns `(inner, token_count, body)`.
+    fn doc_comment_at<'s>(stream: &'s TokenStream<'_>, at: usize) -> Option<(bool, usize, &'s str)> {
+        let tokens = stream.tokens();
+        if !matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Punct { char: '#', .. })) {
+            return None;
+        }
+        let inner = matches!(tokens.get(at + 1).map(|t| t.kind), Some(TokenKind::Punct { char: '!', .. }));
+        let open = at + 1 + usize::from(inner);
+        if tokens.get(open).map(|t| t.kind) != Some(TokenKind::Open(Delim::Bracket)) {
+            return None;
+        }
+        let doc = tokens.get(open + 1)?;
+        if !matches!(doc.kind, TokenKind::Ident { raw: Raw::No, .. }) || stream.text_of(doc) != "doc" {
+            return None;
+        }
+        if !matches!(tokens.get(open + 2).map(|t| t.kind), Some(TokenKind::Punct { char: '=', .. })) {
+            return None;
+        }
+        let lit = tokens.get(open + 3)?;
+        if !matches!(lit.kind, TokenKind::Literal { kind: LitKind::DocStrRaw(_), suffix_len: 0, .. }) {
+            return None;
+        }
+        if tokens.get(open + 4).map(|t| t.kind) != Some(TokenKind::Close(Delim::Bracket)) {
+            return None;
+        }
+        Some((inner, open + 5 - at, stream.text_of(lit)))
+    }
+    /// Whether `body` can be written directly inside `/**body*/` (or `/*!body*/` when `inner`).
+    fn valid_block_doc_body(body: &str, inner: bool) -> bool {
+        if body.is_empty() || body.contains('\r') {
+            return false;
+        }
+        if !inner && (body.starts_with('*') || body.starts_with('/')) {
+            return false;
+        }
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        let mut nesting = 0u32;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                nesting += 1;
+                i += 2;
+            } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                let Some(next) = nesting.checked_sub(1) else {
+                    return false;
+                };
+                nesting = next;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        nesting == 0
+    }
     while at < tokens.len() {
         let token = &tokens[at];
         let text = stream.text_of(token);
@@ -4493,6 +4661,43 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
             note_word(&mut words, None);
             at += 1;
             continue;
+        }
+        // Inside a generated `macro_rules!` / `macro` definition, render desugared doc comments
+        // back as doc-comment syntax (`///...\n` / `/**...*/`) so re-lexing `MacroBody::Rules`
+        // preserves `LitKind::DocStrRaw` provenance (so `Compiler::doc_attr_end` still ignores doc
+        // comments in generated matchers while keeping explicit `#[doc = r"..."]`).
+        if in_def.is_some()
+            && let Some((inner, len, body)) = doc_comment_at(stream, at)
+        {
+            let as_line = !body.contains('\n') && !body.contains('\r') && (inner || !body.starts_with('/'));
+            let as_block = !as_line && valid_block_doc_body(body, inner);
+            if as_line || as_block {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                let start = out.len();
+                if as_line {
+                    out.push_str(if inner { "//!" } else { "///" });
+                    out.push_str(body);
+                    let comment_end = out.len();
+                    out.push('\n');
+                    placed(at, start, comment_end, None);
+                    prev = None;
+                } else {
+                    out.push_str(if inner { "/*!" } else { "/**" });
+                    out.push_str(body);
+                    out.push_str("*/");
+                    placed(at, start, out.len(), None);
+                    prev = Some(TokenKind::Close(Delim::Bracket));
+                }
+                for k in 0..len {
+                    let w = word + u32::try_from(k).unwrap_or(0);
+                    note_word(&mut words, Some(w));
+                }
+                word += u32::try_from(len).unwrap_or(0);
+                at += len;
+                continue;
+            }
         }
         if prev.is_some_and(|p| !blaze_expand::glued_in_text(p, token.kind)) {
             out.push(' ');
@@ -4563,7 +4768,15 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
                 let (body, suffix) = text.split_at(split);
                 match kind {
                     LitKind::Str => quoted(&mut out, "", 0, '"', body, suffix),
-                    LitKind::StrRaw(n) => quoted(&mut out, "r", n, '"', body, suffix),
+                    LitKind::StrRaw(n) | LitKind::DocStrRaw(n) if !blaze_expand::raw_str_fits(n, body) => {
+                        out.push('"');
+                        for ch in body.escape_debug() {
+                            out.push(ch);
+                        }
+                        out.push('"');
+                        out.push_str(suffix);
+                    }
+                    LitKind::StrRaw(n) | LitKind::DocStrRaw(n) => quoted(&mut out, "r", n, '"', body, suffix),
                     LitKind::ByteStr => quoted(&mut out, "b", 0, '"', body, suffix),
                     LitKind::ByteStrRaw(n) => quoted(&mut out, "br", n, '"', body, suffix),
                     LitKind::CStr => quoted(&mut out, "c", 0, '"', body, suffix),
@@ -4766,7 +4979,6 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // builtin or a proc macro has nothing to compile and is built for its call's shape.
     let declarative = matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. });
     seen(def_key, src.input);
-    let site = CallSite { edition, panic_edition: edition, ctx: Ctx::root(edition) };
     let file = base_files(run).at(src.loc.file as usize);
     // The file the call is written in ([`CallSrc::written`]): where its `include!` reads from.
     let calling: &'a str = src.written;
@@ -4854,7 +5066,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // is the item, lexed as text of its own. A call written in an expansion takes its input as
     // that expansion's sealed tokens (crate::nested_input): each keeps its context, so a
     // `$crate` or a definition-site name passed down keeps its mark, and the key holds them.
-    let input = match src.tokens {
+    let mut input = match src.tokens {
         crate::nested_input::CallTokens::Expansion(tokens) => match tokens.copy_in(alloc) {
             Ok(stream) => stream,
             Err(error) => {
@@ -4895,17 +5107,33 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let (args, item): (Option<TokenStream<'_>>, TokenStream<'_>);
     let derive_facts;
     let call_of = match src.kind {
-        CallShape::FnLike => Call::fn_like(&input, site),
+        CallShape::FnLike => {
+            let site = match src.tokens {
+                crate::nested_input::CallTokens::Expansion(tokens) => match tokens.start.checked_sub(1).and_then(|open| usize::try_from(open).ok()) {
+                    Some(open) => match CallSite::before_open(tokens.of.stream, open, &mut input, edition) {
+                        Ok(site) => site,
+                        Err(error) => {
+                            note(ExpandNote::Expand { macro_name: mac.name, error: ExpandError::Stream { stream: None, error } });
+                            return None;
+                        }
+                    },
+                    None => CallSite::root(edition),
+                },
+                crate::nested_input::CallTokens::Text | crate::nested_input::CallTokens::Refused(_) => CallSite::root(edition),
+            };
+            Call::fn_like(&input, site)
+        }
         CallShape::Attr if src.implicit => {
             // D104: no attribute names the call; it stands outermost, so the item is all of
             // the input, each `#[cfg_attr]` applied (blaze-expand `ItemAttrs::implicit_call`).
-            let made = match ItemAttrs::new(input).implicit_call(atom) {
+            let made = match ItemAttrs::new(input).with_cfg_version(base.cfg.cfg_version_enabled()).implicit_call(atom) {
                 Ok(made) => made,
                 Err(error) => {
                     item_note(error);
                     return None;
                 }
             };
+            let site = made.call_site(edition);
             (args, item) = (made.args, made.item);
             Call::attr(args.as_ref(), &item, site)
         }
@@ -4916,7 +5144,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             // `#[$crate::linkme::distributed_slice(..)]` statics, 2026-11-17).
             let plant = base.sources.attr_plant();
             let named = lexed(src.name, Lexed::Path)?;
-            let mut walk = ItemAttrs::new(input);
+            let mut walk = ItemAttrs::new(input).with_cfg_version(base.cfg.cfg_version_enabled());
             let attr = loop {
                 match walk.next(atom) {
                     Ok(NextAttr::Call { path, attr })
@@ -4947,11 +5175,12 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                     return None;
                 }
             };
+            let site = made.call_site(edition);
             (args, item) = (made.args, made.item);
             Call::attr(args.as_ref(), &item, site)
         }
         CallShape::Derive => {
-            let derives = match ItemAttrs::new(input).derives(atom) {
+            let mut derives = match ItemAttrs::new(input).with_cfg_version(base.cfg.cfg_version_enabled()).derives(atom) {
                 Ok(Some(derives)) => derives,
                 // The item's cfg is false: nothing of it is derived.
                 Ok(None) => return Some((DeclsBuilder::new_in(home), None)),
@@ -4963,7 +5192,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             // Found by the path's words, as an attribute call is (the arm above).
             let plant = base.sources.attr_plant();
             let named = lexed(src.name, Lexed::Path)?;
-            let Some(used) = derives.uses.iter().find(|u| match plant {
+            let Some((used_at, used)) = derives.uses.iter().enumerate().find(|(_, u)| match plant {
                 AttrPlant::None => blaze_expand::same_path(&u.tokens, 0..u.tokens.len(), &named, 0..named.len()),
                 AttrPlant::Spelling => same_spelling(&u.path, src.name),
             }) else {
@@ -4971,6 +5200,13 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 return None;
             };
             derive_facts = derives.facts(used);
+            let site = match derives.call_site(used_at, edition) {
+                Ok(site) => site,
+                Err(error) => {
+                    item_note(ItemAttrsError::Stream(error));
+                    return None;
+                }
+            };
             item = derives.input;
             Call::derive(&item, derive_facts, site)
         }
@@ -5202,7 +5438,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         CallShape::FnLike => blaze_expand::origin_column::InputShape::Inside,
         CallShape::Attr | CallShape::Derive => blaze_expand::origin_column::InputShape::Whole,
     };
-    let mark_of = |at: usize| expansion.text_mark(at);
+    let mark_of = |at: usize| expansion.text_mark_of(at, own_key.0);
     let origin_column = crate::expansion_origins::column_of(call, &placed, &roots, &expansion.origins, input_index, &mark_of, alloc);
     let (rendered_text, text, made, column, moved_copies, synthetic_blocks): (
         &'a str,
@@ -5684,6 +5920,7 @@ struct EagerFrame<'a> {
     def: MacroDefinition<'a>,
     name: &'static str,
     input: TokenStream<'a>,
+    site: CallSite,
     nested: Option<AVec<'a, NestedCall>>,
     answers: AVec<'a, TokenStream<'a>>,
 }
@@ -5725,7 +5962,7 @@ impl<'a, 'w> EagerDriver<'_, 'a, 'w> {
                 let (key, result) = {
                     let mut refs: AVec<'_, &TokenStream<'_>> = AVec::with_capacity_in(top.answers.len(), alloc);
                     refs.extend(top.answers.iter());
-                    let call = Call { kind: CallKind::FnLike { args: &top.input }, site, eager: blaze_expand::Eager { inside: Inside::EagerInput, answers: &refs } };
+                    let call = Call { kind: CallKind::FnLike { args: &top.input }, site: top.site, eager: blaze_expand::Eager { inside: Inside::EagerInput, answers: &refs } };
                     (call_key(&top.def, &call).0, expand(&top.def, &call, cx, alloc))
                 };
                 let name = top.name;
@@ -5790,11 +6027,17 @@ impl<'a, 'w> EagerDriver<'_, 'a, 'w> {
                 (Some(_), true) => return Err(self.refused(&path, EagerRefusal::Shadowed)),
             };
             let inner = call.inner();
-            let Ok(args) = input.copy_in(inner.start as usize..inner.end as usize, alloc) else {
+            let Ok(mut args) = input.copy_in(inner.start as usize..inner.end as usize, alloc) else {
+                return Err(self.refused(&path, EagerRefusal::Stream));
+            };
+            let Some((path_start, path_end)) = usize::try_from(call.path.start).ok().zip(usize::try_from(call.path.end).ok()) else {
+                return Err(self.refused(&path, EagerRefusal::Stream));
+            };
+            let Ok(child_site) = CallSite::from_path(input, path_start..path_end, &mut args, site.edition) else {
                 return Err(self.refused(&path, EagerRefusal::Stream));
             };
             let def = MacroDefinition::builtin_fn(which, self.def_at, alloc);
-            stack.push(EagerFrame { def, name: which.name(), input: args, nested: None, answers: AVec::new_in(alloc) });
+            stack.push(EagerFrame { def, name: which.name(), input: args, site: child_site, nested: None, answers: AVec::new_in(alloc) });
         }
     }
 }

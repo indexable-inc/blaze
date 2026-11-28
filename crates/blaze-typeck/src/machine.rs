@@ -373,6 +373,8 @@ pub(crate) struct CoerceMany {
     pub first_source: u32,
     /// Last index into `Machine::coerce_sources` for this site (`u32::MAX` when empty).
     pub last_source: u32,
+    /// First index into `Machine::coerce_sources` for this site's `!` sources (`u32::MAX` when empty).
+    pub first_never: u32,
 }
 
 /// An enclosing loop or block that a `break` may leave (`BreakableCtxt`).
@@ -448,6 +450,7 @@ pub(crate) struct MachineSnapshot<S> {
     inferred_err_coercions: usize,
     deferred_try_obs: usize,
     tail_calls: usize,
+    deferred_dyn_unsizes: usize,
 }
 
 /// Per-match narrowing state for a structural union scrutinee (`rules/control.rs`).
@@ -543,6 +546,8 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub ret: Ty,
     /// Whether the code checked so far always diverges (rustc's `Diverges::Always`).
     pub diverges: bool,
+    /// Whether this body contains any `.do` suspension point (`expr_do`).
+    pub suspends: bool,
     pub frames: Vec<Frame, Alloc<'a>>,
     pub max_frames: usize,
     /// Foreign records whose output, witness, or signature is being instantiated.
@@ -710,6 +715,11 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// Each `become`'s callee signature, compared with `own_sig` over the settled types
     /// (rules/tail_call.rs `tail_call_signatures`).
     pub tail_calls: Vec<crate::rules::tail_call::PendingTailCall, Alloc<'a>>,
+    /// Unsizing pairs `(source, target)` deferred while `source` held an unresolved variable,
+    /// alias, or opaque type facing a `dyn` object (`coerce_unsized` / `coerce_unsized_adt`):
+    /// consulted by `resolve_dyn_metadata_unsized` when a pending `<V as Pointee>::Metadata ==
+    /// DynMetadata<dyn T>` obligation also constrains the same variable `V`.
+    pub deferred_dyn_unsizes: Vec<(Ty, Ty), Alloc<'a>>,
 }
 
 impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
@@ -754,6 +764,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             common,
             ret: err,
             diverges: false,
+            suspends: false,
             frames: Vec::new_in(alloc),
             lowering_records: Vec::new_in(alloc),
             max_frames: 4 * body.nodes() + 64,
@@ -849,6 +860,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             deferred_try_obs: Vec::new_in(alloc),
             own_sig: None,
             tail_calls: Vec::new_in(alloc),
+            deferred_dyn_unsizes: Vec::new_in(alloc),
             alloc,
         })
     }
@@ -1044,6 +1056,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             pushed: 0,
             first_source: u32::MAX,
             last_source: u32::MAX,
+            first_never: u32::MAX,
         });
         Ok(at)
     }
@@ -1058,20 +1071,49 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         };
         let cm = self.coerce_many[site as usize];
         let ty = self.try_structurally_resolve(ty)?;
-        let merged = cm.final_ty.unwrap_or(cm.expected);
+        let merged = self.ty.shallow_resolve(cm.final_ty.unwrap_or(cm.expected));
         if self.is_err(ty) || self.is_err(merged) {
             self.coerce_many[site as usize].final_ty = Some(self.common.err);
             return Ok(());
         }
+        // A diverging source (`!`) does not constrain the site's type yet; its `NeverToAny`
+        // adjustment is recorded once the site's final merged type is settled in
+        // `coerce_many_complete`.
+        if let Some(e) = e
+            && self.is_never(ty)
+        {
+            let idx = u32::try_from(self.coerce_sources.len())
+                .map_err(|_| CheckError::Limit(Limit::Table))?;
+            let prev = self.coerce_many[site as usize].first_never;
+            self.coerce_sources.push((e, prev));
+            self.coerce_many[site as usize].first_never = idx;
+            return Ok(());
+        }
+        // When `expected` is an unconstrained general type variable (e.g. `?V` from `&[?V]`),
+        // do not eagerly unify it on source 0: later sources may widen the LUB (e.g. `&String`
+        // then `&str` -> `&str`) before the outer coercion unifies the finished site with `?V`.
+        // Keep eager binding for defining opaque hidden-type vars and `Result<_, _>` inferred
+        // error vars, which represent concrete body-level obligations rather than open LUB vars.
+        let unconstrained_expected = cm.pushed == 0
+            && self.is_ty_var(merged)
+            && self.active_inferred_err_var() != Some(merged)
+            && !self.is_defining_var(merged);
         let ok = match e {
             None => {
                 // A block with no tail, or a `break`/`return` with no value: `()` is unified,
                 // not coerced.
-                if self.unify(cm.expected, ty)? { Some(cm.expected) } else { None }
+                if unconstrained_expected {
+                    Some(ty)
+                } else if self.unify(merged, ty)? {
+                    Some(merged)
+                } else {
+                    None
+                }
             }
+            Some(_) if unconstrained_expected => Some(ty),
             Some(e) if cm.pushed == 0 => {
-                // The first source is coerced to the expected type.
-                if self.coerce(Some(e), ty, cm.expected, false)? { Some(cm.expected) } else { None }
+                // The first source is coerced to the concrete expected type.
+                if self.coerce(Some(e), ty, merged, false)? { Some(merged) } else { None }
             }
             Some(e) => self.coercion_lub(site, e, merged, ty)?,
         };
@@ -1080,9 +1122,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 let entry = &mut self.coerce_many[site as usize];
                 entry.final_ty = Some(t);
                 entry.pushed += 1;
-                if let Some(e) = e
-                    && !self.is_never(ty)
-                {
+                if let Some(e) = e {
                     let idx = u32::try_from(self.coerce_sources.len())
                         .map_err(|_| CheckError::Limit(Limit::Table))?;
                     self.coerce_sources.push((e, u32::MAX));
@@ -1137,12 +1177,54 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(None)
     }
 
-    /// `CoerceMany::complete`: the merged type, or `!` when nothing was pushed.
-    pub(crate) fn coerce_many_complete(&mut self, site: u32) -> Ty {
-        match self.coerce_many[site as usize].final_ty {
-            Some(t) => t,
-            None => self.common.never,
+    /// Whether `t` (already shallow-resolved) is the hidden-type variable of an opaque this body
+    /// defines (`rules/opaque_def.rs`).
+    fn is_defining_var(&mut self, t: Ty) -> bool {
+        for i in 0..self.defining.len() {
+            let v = self.defining[i].1;
+            if self.ty.shallow_resolve(v) == t {
+                return true;
+            }
         }
+        false
+    }
+
+    /// `CoerceMany::complete`: the merged type, or `!` when nothing was pushed.
+    pub(crate) fn coerce_many_complete(&mut self, site: u32) -> Result<Ty, Stop> {
+        let cm = self.coerce_many[site as usize];
+        let final_ty = match cm.final_ty {
+            Some(t) => t,
+            None if cm.first_never != u32::MAX => {
+                let expected = self.ty.shallow_resolve(cm.expected);
+                if self.is_err(expected) {
+                    expected
+                } else if self.is_ty_var(expected) && self.active_inferred_err_var() != Some(expected) {
+                    // Queue a defining opaque hidden-type var itself for diverging fallback so
+                    // `fn f() -> impl Sized { panic!() }` resolves its hidden type to `!`; for
+                    // an unconstrained outer var, use a fresh diverging var instead of binding it.
+                    let v = if self.is_defining_var(expected) {
+                        expected
+                    } else {
+                        self.fresh()?
+                    };
+                    self.diverging.push(v);
+                    v
+                } else {
+                    expected
+                }
+            }
+            None => return Ok(self.common.never),
+        };
+        if !self.is_err(final_ty) {
+            let mut cur = cm.first_never;
+            while cur != u32::MAX {
+                let Ok(ix) = usize::try_from(cur) else { break };
+                let (e, next) = self.coerce_sources[ix];
+                self.adjust.push((e, AdjustKind::NeverToAny, final_ty));
+                cur = next;
+            }
+        }
+        Ok(final_ty)
     }
 
     // Types.
@@ -1314,9 +1396,23 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     // Selection.
 
+    /// Selects all obligations provable now, resolving any type variable uniquely pinned by both
+    /// `<V as Pointee>::Metadata == DynMetadata<dyn T>` and a deferred unsizing to `dyn U`.
+    fn select_fixed_point(&mut self) -> Result<(), Stop> {
+        const MAX_DYN_META_ROUNDS: u32 = 16;
+        self.ty.select_where_possible(&mut self.reads)?;
+        for _ in 0..MAX_DYN_META_ROUNDS {
+            if self.deferred_dyn_unsizes.is_empty() || !self.resolve_dyn_metadata_unsized()? {
+                break;
+            }
+            self.ty.select_where_possible(&mut self.reads)?;
+        }
+        Ok(())
+    }
+
     /// `select_obligations_where_possible`, reporting what failed (E0277).
     pub(crate) fn select(&mut self) -> Result<(), Stop> {
-        self.ty.select_where_possible(&mut self.reads)?;
+        self.select_fixed_point()?;
         self.report_fulfill_errors(false)
     }
 
@@ -1325,6 +1421,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     pub(crate) fn select_all(&mut self) -> Result<(), Stop> {
         // A direct forwarding await may have completed a witness during body analysis.
         self.bind_witnesses(true)?;
+        if !self.deferred_dyn_unsizes.is_empty() {
+            self.select_fixed_point()?;
+        }
         self.ty.select_all(&mut self.reads)?;
         self.report_fulfill_errors(true)?;
         // Every obligation has now been decided, stalled, or reported. Flow consumes
@@ -2219,6 +2318,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             inferred_err_coercions: self.inferred_err_coercions.len(),
             deferred_try_obs: self.deferred_try_obs.len(),
             tail_calls: self.tail_calls.len(),
+            deferred_dyn_unsizes: self.deferred_dyn_unsizes.len(),
         }
     }
 
@@ -2252,6 +2352,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.inferred_err_coercions.truncate(s.inferred_err_coercions);
         self.deferred_try_obs.truncate(s.deferred_try_obs);
         self.tail_calls.truncate(s.tail_calls);
+        self.deferred_dyn_unsizes.truncate(s.deferred_dyn_unsizes);
     }
 
     /// Runs `f` in a snapshot that is always rolled back (`probe`).
@@ -2372,7 +2473,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 holey.insert(at);
                 continue;
             }
-            let ty = self.lower_node(node, types, &mut low, mode, cause)?;
+            let ty = self.lower_node(PTy(at), node, types, &mut low, mode, cause)?;
             low.memo.insert(at, ty);
         }
         // The lowered nodes are exactly the type's subtree: checked in node order, so the
@@ -2421,7 +2522,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             let node = types.node(PTy(at))?;
             if expanded {
-                let ty = self.lower_node(node, types, low, mode, cause)?;
+                let ty = self.lower_node(PTy(at), node, types, low, mode, cause)?;
                 low.pool.push((at, ty));
                 continue;
             }
@@ -2466,7 +2567,48 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.mk_list(&v)
     }
 
-    fn lower_node(&mut self, node: PNode, types: PTys<'_>, memo: &mut Lowered<'a>, mode: Lower, cause: Cause) -> Result<Ty, Stop> {
+    /// Checks written `ConstValue` generic arguments on an ADT in a body against the ADT's
+    /// declared const-parameter types (e.g. `let _: S<N>;` where `S<const B: bool>` and
+    /// `const N: u8 = 1` must report E0308). Only reads `const_params(k)` when at least one
+    /// argument is a `ConstValue`.
+    fn check_adt_const_args(&mut self, k: ItemKey, args: TyList, cause: Cause) -> Result<TyList, Stop> {
+        let len = self.ty.list_len(args);
+        let mut has_const_val = false;
+        for i in 0..len {
+            if matches!(self.view(self.ty.list_get(args, i)), TyView::ConstValue { .. }) {
+                has_const_val = true;
+                break;
+            }
+        }
+        if !has_const_val {
+            return Ok(args);
+        }
+        let consts = self.reads.const_params(k)?;
+        let use_site = if matches!(cause, Cause::Body) { At::Expr(self.body.root) } else { At::of(cause) };
+        let empty = self.mk_list(&[])?;
+        let mut replaced: Option<Vec<Ty, Alloc<'a>>> = None;
+        for i in 0..len {
+            let arg = self.ty.list_get(args, i);
+            let TyView::ConstValue { ty: found, .. } = self.view(arg) else { continue };
+            let Some(declared) = consts.type_of(i) else { continue };
+            let d = self.lower(consts.types, declared, Lower::Args(empty), cause)?;
+            if !self.demand_eq(use_site, d, found)? {
+                let fresh = self.ty.fresh(VarKind::Const)?;
+                let list = replaced.get_or_insert_with(|| self.list(args));
+                if let Ok(idx) = usize::try_from(i)
+                    && let Some(slot) = list.get_mut(idx)
+                {
+                    *slot = fresh;
+                }
+            }
+        }
+        match replaced {
+            Some(v) => self.mk_list(&v),
+            None => Ok(args),
+        }
+    }
+
+    fn lower_node(&mut self, at: PTy, node: PNode, types: PTys<'_>, memo: &mut Lowered<'a>, mode: Lower, cause: Cause) -> Result<Ty, Stop> {
         // A trait fn's `impl Trait` at a concrete `Self` (rules/rpitit_use.rs): the projection
         // it is in Rust (RFC 3425; the Reference, "Impl trait"), which the impl's row
         // normalizes to the type the impl's fn returns.
@@ -2489,7 +2631,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 if let Some(names) = types.record_names(s) {
                     self.register_record_schema(s, names)?;
                 }
-                TyView::Record(s, self.lowered_list(memo, types, l)?)
+                let list = self.lowered_list(memo, types, l)?;
+                let tag = types.record_defaults_tag(at);
+                return self.ty.mk_record_with_defaults(s, tag, list).map_err(Stop::from);
             }
             PNode::Union(l) => TyView::Union(self.lowered_list(memo, types, l)?),
             PNode::Ref(m, t) => TyView::Ref(m, Self::lowered(memo, t)?),
@@ -2505,7 +2649,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             PNode::Slice(t) => TyView::Slice(Self::lowered(memo, t)?),
             PNode::Pat(t, l) => TyView::Pat(Self::lowered(memo, t)?, self.lowered_list(memo, types, l)?),
-            PNode::Adt(k, l) => TyView::Adt(k, self.lowered_list(memo, types, l)?),
+            PNode::Adt(k, l) => {
+                let args = self.lowered_list(memo, types, l)?;
+                let args = if matches!(mode, Lower::Body) { self.check_adt_const_args(k, args, cause)? } else { args };
+                TyView::Adt(k, args)
+            }
             PNode::FnDef(k, l) => TyView::FnDef(k, self.lowered_list(memo, types, l)?),
             PNode::FnPtr(l, h) => TyView::FnPtr(self.lowered_list(memo, types, l)?, h),
             // A closure of another body: its identity from the record, its signature and kind

@@ -4522,3 +4522,4 @@ mod coroutines_emit;
 mod become_refusals;
 mod never_reads;
 mod track_caller;
+mod do_defer;

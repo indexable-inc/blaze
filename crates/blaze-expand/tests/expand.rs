@@ -1178,6 +1178,10 @@ fn a_cfg_predicate_is_read_from_its_tokens() {
         });
         (out, asked)
     };
+    let eval_ver = |text: &str| {
+        let tokens = lex(text, Edition::E2021, blaze_own::testing::heap().alloc()).expect("the predicate lexes");
+        blaze_expand::cfg_predicate_with_version(&tokens, true, blaze_own::testing::heap().alloc(), &mut |n, v| set(n, v))
+    };
     let cases = [
         ("unix", true),
         ("windows", false),
@@ -1191,6 +1195,27 @@ fn a_cfg_predicate_is_read_from_its_tokens() {
     for (text, want) in cases {
         assert_eq!(eval(text).0, Ok(want), "{text}");
     }
+    // `version(..)` requires `#![feature(cfg_version)]` (enforced whether true or false).
+    for gated in ["version(\"1.76\")", "version(\"99.0\")", "not(version(\"99.0\"))", "all(unix, version(\"99.0\"))"] {
+        assert!(matches!(eval(gated).0, Err(CfgPredicateError::UnstableCfgVersion { .. })), "{gated} must be gated");
+    }
+    // With `cfg_version` enabled, `version(..)` evaluates cooked escapes, line continuations, and raw strings.
+    let ver_cases = [
+        ("version(\"1.76\")", true),
+        ("version(\"1.76.0\")", true),
+        ("version(\"1.76\",)", true),
+        ("version(\"\\x31.76\")", true),
+        ("version(\"1.\\\n  76\")", true),
+        ("version(r\"1.76\")", true),
+        ("version(r#\"1.76\"#)", true),
+        ("version(\"99.0\")", false),
+        ("not(version(\"99.0\"))", true),
+        ("version(\"..\")", false),
+        ("all(unix, version(\"1.76\"), not(version(\"99.0\")))", true),
+    ];
+    for (text, want) in ver_cases {
+        assert_eq!(eval_ver(text), Ok(want), "{text}");
+    }
     assert_eq!(eval("all(unix, test)").1, ["unix", "test"]);
     assert!(matches!(eval("not(unix, test)").0, Err(CfgPredicateError::NotTakesOne { .. })));
     assert!(matches!(eval("not()").0, Err(CfgPredicateError::NotTakesOne { .. })));
@@ -1199,6 +1224,10 @@ fn a_cfg_predicate_is_read_from_its_tokens() {
     assert!(matches!(eval("all(unix,,)").0, Err(CfgPredicateError::Malformed { .. })));
     assert!(matches!(eval("unix test").0, Err(CfgPredicateError::Malformed { .. })));
     assert!(matches!(eval("feature = 3").0, Err(CfgPredicateError::Malformed { .. })));
+    for bad in ["version()", "version(123)", "version(\"1.76\", \"1.77\")", "version(unix)", "unknown_call(\"foo\")"] {
+        assert!(matches!(eval(bad).0, Err(CfgPredicateError::Malformed { .. })), "{bad}");
+        assert!(matches!(eval_ver(bad), Err(CfgPredicateError::Malformed { .. })), "{bad} (with cfg_version)");
+    }
     assert_eq!(eval("any(unix, unknown)").0, Err(CfgPredicateError::Atom(())));
 }
 
@@ -2105,41 +2134,48 @@ fn non_transparent_mark_skips_transparent_and_preserves_semi_opaque_and_opaque()
     let transparent_2024_over_semi_2021 = stream.context(CtxNode { parent: semi_2021_ctx, mark: transparent_2024 }).expect("ctx");
     let transparent_over_opaque = stream.context(CtxNode { parent: opaque_ctx, mark: transparent_a }).expect("ctx");
 
-    use blaze_expand::origin_column::TextMark;
+    use blaze_expand::{local_hygiene, origin_column::TextMark};
+    let this = ContentId([99; 32]);
+    let semi_h = local_hygiene(&stream, semi_ctx, this);
+    let semi_2021_h = local_hygiene(&stream, semi_2021_ctx, this);
+    let opaque_h = local_hygiene(&stream, opaque_ctx, this);
+    assert_ne!(semi_h, 0);
+    assert_ne!(semi_2021_h, 0);
+    assert_ne!(opaque_h, 0);
     assert_eq!(stream.non_transparent_mark(root), None);
-    assert_eq!(stream.text_mark(root), None);
+    assert_eq!(stream.text_mark_of(root, this), None);
     assert_eq!(stream.node(only_transparent).map(|n| n.mark), Some(transparent_a));
     assert_eq!(stream.hygiene(only_transparent).mark, None);
     assert_eq!(stream.non_transparent_mark(only_transparent), None);
-    assert_eq!(stream.text_mark(only_transparent), Some(TextMark::of(transparent_a)));
+    assert_eq!(stream.text_mark_of(only_transparent, this), Some(TextMark::of(transparent_a)));
     assert_eq!(stream.non_transparent_mark(semi_ctx), Some(semi_b));
-    assert_eq!(stream.text_mark(semi_ctx), Some(TextMark::of(semi_b)));
+    assert_eq!(stream.text_mark_of(semi_ctx, this), Some(TextMark { hygiene: semi_h, ..TextMark::of(semi_b) }));
     assert_eq!(stream.non_transparent_mark(opaque_ctx), Some(opaque_c));
-    assert_eq!(stream.text_mark(opaque_ctx), Some(TextMark::of(opaque_c)));
+    assert_eq!(stream.text_mark_of(opaque_ctx, this), Some(TextMark { hygiene: opaque_h, ..TextMark::of(opaque_c) }));
     assert_eq!(stream.node(transparent_over_semi).map(|n| n.mark), Some(transparent_a));
     assert_eq!(stream.hygiene(transparent_over_semi).mark, Some(semi_b));
     assert_eq!(stream.non_transparent_mark(transparent_over_semi), Some(semi_b));
     // Nested E2021 Transparent over E2024 SemiOpaque keeps SemiOpaque hygiene + E2021 edition.
     assert_eq!(
-        stream.text_mark(transparent_over_semi),
-        Some(TextMark { site: semi_b.site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false })
+        stream.text_mark_of(transparent_over_semi, this),
+        Some(TextMark { site: semi_b.site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: semi_h })
     );
     // Reverse nesting: E2024 Transparent over E2021 SemiOpaque keeps SemiOpaque hygiene + E2024 edition.
     assert_eq!(
-        stream.text_mark(transparent_2024_over_semi_2021),
-        Some(TextMark { site: semi_b_2021.site, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false })
+        stream.text_mark_of(transparent_2024_over_semi_2021, this),
+        Some(TextMark { site: semi_b_2021.site, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false, hygiene: semi_2021_h })
     );
-    // `TextMark::local_hygiene()` depends only on `(site, transparency)`, not `edition`.
+    // `TextMark::local_hygiene()` depends only on `(site, transparency, hygiene)`, not `edition`.
     assert_eq!(
-        TextMark::of(semi_b).local_hygiene(),
-        stream.text_mark(transparent_over_semi).expect("mark").local_hygiene(),
+        stream.text_mark_of(semi_ctx, this).expect("mark").local_hygiene(),
+        stream.text_mark_of(transparent_over_semi, this).expect("mark").local_hygiene(),
     );
     assert_eq!(stream.node(transparent_over_opaque).map(|n| n.mark), Some(transparent_a));
     assert_eq!(stream.hygiene(transparent_over_opaque).mark, Some(opaque_c));
     assert_eq!(stream.non_transparent_mark(transparent_over_opaque), Some(opaque_c));
     assert_eq!(
-        stream.text_mark(transparent_over_opaque),
-        Some(TextMark { site: opaque_c.site, transparency: Transparency::Opaque, edition: Edition::E2021, local_inner: false })
+        stream.text_mark_of(transparent_over_opaque, this),
+        Some(TextMark { site: opaque_c.site, transparency: Transparency::Opaque, edition: Edition::E2021, local_inner: false, hygiene: opaque_h })
     );
 
     // `body_words` uses `text_mark`: preserves innermost `Transparent` edition while keeping
@@ -2168,14 +2204,14 @@ fn non_transparent_mark_skips_transparent_and_preserves_semi_opaque_and_opaque()
 
 #[test]
 fn include_text_mark_and_body_words_preserve_caller_edition() {
-    use blaze_expand::{CtxNode, Mark, Transparency, body_words, origin_column::TextMark};
+    use blaze_expand::{CtxNode, Mark, Transparency, body_words, local_hygiene, origin_column::TextMark};
     let alloc = blaze_own::testing::heap().alloc();
     let cx = TestCx {
         files: &[("inc.rs", b"match self { Self::A(ref mut x) => *x }")],
         ..TestCx::new()
     };
 
-    // 1. E2024 `include!` invoked from E2021 caller -> `text_mark` and `body_words` carry `None`
+    // 1. E2024 `include!` invoked from E2021 caller -> `text_mark_of` and `body_words` carry `None`
     //    (falling back to caller E2021, never the built-in macro's E2024).
     let def_2024 = MacroDefinition::builtin_fn(
         BuiltinFn::Include,
@@ -2190,13 +2226,13 @@ fn include_text_mark_and_body_words_preserve_caller_edition() {
     let exp_2021 = done(expand(&def_2024, &call_2021, &cx, alloc));
     assert!(exp_2021.diagnostics.is_empty(), "{:?}", exp_2021.diagnostics);
     for i in 0..exp_2021.tokens.len() {
-        assert_eq!(exp_2021.text_mark(i), None, "E2024 include! in E2021 caller must leave text_mark None");
+        assert_eq!(exp_2021.text_mark_of(i, ContentId([1; 32])), None, "E2024 include! in E2021 caller must leave text_mark_of None");
         assert_eq!(exp_2021.hygiene(i).edition, Edition::E2021);
     }
     let bw_2021 = body_words(&exp_2021.tokens, ContentId([1; 32]), alloc);
     assert!(bw_2021.words.iter().all(|w| w.mark.is_none()));
 
-    // 2. E2021 `include!` invoked from E2024 caller -> `text_mark` and `body_words` carry `None`
+    // 2. E2021 `include!` invoked from E2024 caller -> `text_mark_of` and `body_words` carry `None`
     //    (falling back to caller E2024, never the built-in macro's E2021).
     let def_2021 = MacroDefinition::builtin_fn(
         BuiltinFn::Include,
@@ -2211,7 +2247,7 @@ fn include_text_mark_and_body_words_preserve_caller_edition() {
     let exp_2024 = done(expand(&def_2021, &call_2024, &cx, alloc));
     assert!(exp_2024.diagnostics.is_empty(), "{:?}", exp_2024.diagnostics);
     for i in 0..exp_2024.tokens.len() {
-        assert_eq!(exp_2024.text_mark(i), None, "E2021 include! in E2024 caller must leave text_mark None");
+        assert_eq!(exp_2024.text_mark_of(i, ContentId([2; 32])), None, "E2021 include! in E2024 caller must leave text_mark_of None");
         assert_eq!(exp_2024.hygiene(i).edition, Edition::E2024);
     }
     let bw_2024 = body_words(&exp_2024.tokens, ContentId([2; 32]), alloc);
@@ -2241,7 +2277,7 @@ fn include_text_mark_and_body_words_preserve_caller_edition() {
     let exp_trans = done(expand(&def_2021, &trans_call, &cx, alloc));
     assert!(exp_trans.diagnostics.is_empty(), "{:?}", exp_trans.diagnostics);
     for i in 0..exp_trans.tokens.len() {
-        assert_eq!(exp_trans.text_mark(i), None, "include! inside Transparent proc-macro must inherit caller root E2024");
+        assert_eq!(exp_trans.text_mark_of(i, ContentId([3; 32])), None, "include! inside Transparent proc-macro must inherit caller root E2024");
         assert_eq!(exp_trans.hygiene(i).edition, Edition::E2024);
     }
 
@@ -2277,8 +2313,10 @@ fn include_text_mark_and_body_words_preserve_caller_edition() {
     );
     let exp_layered = done(expand(&def_2024, &layered_call, &cx, alloc));
     assert!(exp_layered.diagnostics.is_empty(), "{:?}", exp_layered.diagnostics);
+    let layered_key = ContentId([4; 32]);
     for i in 0..exp_layered.tokens.len() {
-        assert_eq!(exp_layered.text_mark(i), Some(TextMark::of(semi_mark)));
+        let want_h = local_hygiene(&exp_layered.tokens, exp_layered.tokens.tokens()[i].ctx, layered_key);
+        assert_eq!(exp_layered.text_mark_of(i, layered_key), Some(TextMark { hygiene: want_h, ..TextMark::of(semi_mark) }));
     }
 }
 
@@ -2287,24 +2325,27 @@ fn lex_marked_preserves_transparent_edition_without_folding_dollar_crate() {
     use blaze_expand::{Transparency, origin_column::TextMark};
     let alloc = blaze_own::testing::heap().alloc();
     let site = DefSite { krate: CrateItemKey(ContentId([41; 32])), module: None };
-    let transparent_2021 = TextMark { site, transparency: Transparency::Transparent, edition: Edition::E2021, local_inner: false };
-    let semi_2021 = TextMark { site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false };
+    let transparent_2021 = TextMark { site, transparency: Transparency::Transparent, edition: Edition::E2021, local_inner: false, hygiene: 0 };
+    let semi_2021 = TextMark { site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: 0 };
 
     let text = "$crate::Foo";
     // Transparent mark: `$` and `crate` remain two tokens (same as unmarked), while preserving
-    // the transparent mark's edition via `text_mark`.
+    // the transparent mark's edition via `text_mark_of`.
     let ts_trans = blaze_expand::lex_marked(text, Edition::E2024, &|_| Some(transparent_2021), alloc).expect("lex transparent");
     assert_eq!(ts_trans.len(), 5, "transparent `$crate::Foo` stays `$`, `crate`, `:`, `:`, `Foo`");
     assert!(matches!(ts_trans.tokens()[0].kind, TokenKind::Punct { char: '$', .. }));
     assert_eq!(ts_trans.text_at(1), "crate");
-    assert_eq!(ts_trans.text_mark(ts_trans.tokens()[0].ctx), Some(transparent_2021));
+    assert_eq!(ts_trans.text_mark_of(ts_trans.tokens()[0].ctx, ContentId::default()), Some(transparent_2021));
     assert_eq!(ts_trans.non_transparent_mark(ts_trans.tokens()[0].ctx), None);
 
     // Control: SemiOpaque mark folds `$` + `crate` into one `$crate` identifier.
     let ts_semi = blaze_expand::lex_marked(text, Edition::E2024, &|_| Some(semi_2021), alloc).expect("lex semi");
     assert_eq!(ts_semi.len(), 4, "semi-opaque `$crate::Foo` folds to `$crate`, `:`, `:`, `Foo`");
     assert_eq!(ts_semi.text_at(0), "$crate");
-    assert_eq!(ts_semi.text_mark(ts_semi.tokens()[0].ctx), Some(semi_2021));
+    assert_eq!(
+        ts_semi.text_mark_of(ts_semi.tokens()[0].ctx, ContentId::default()),
+        Some(TextMark { hygiene: semi_2021.local_hygiene(), ..semi_2021 })
+    );
 }
 
 #[test]
@@ -2367,13 +2408,15 @@ fn nested_transparent_proc_macro_over_semi_opaque_call_site_preserves_innermost_
     let call_1 = Call::fn_like(&input_2024, CallSite { edition: Edition::E2024, panic_edition: Edition::E2024, ctx: semi_2024_ctx });
     let exp_1 = done(expand(&proc_2021, &call_1, &EmitRefMut(Edition::E2021), alloc));
     assert!(exp_1.diagnostics.is_empty(), "{:?}", exp_1.diagnostics);
-    let want_1 = TextMark { site: semi_2024.site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false };
+    let key_1 = ContentId([0x61; 32]);
+    let h_1 = blaze_expand::local_hygiene(&exp_1.tokens, exp_1.tokens.tokens()[0].ctx, key_1);
+    let want_1 = TextMark { site: semi_2024.site, transparency: Transparency::SemiOpaque, edition: Edition::E2021, local_inner: false, hygiene: h_1 };
     for i in 0..exp_1.tokens.len() {
-        assert_eq!(exp_1.text_mark(i), Some(want_1));
+        assert_eq!(exp_1.text_mark_of(i, key_1), Some(want_1));
         assert_eq!(exp_1.non_transparent_mark(i), Some(semi_2024));
     }
-    let bw_1 = body_words(&exp_1.tokens, ContentId([0x61; 32]), alloc);
-    assert!(bw_1.words.iter().all(|w| w.mark == Some(want_1) && w.hygiene != 0));
+    let bw_1 = body_words(&exp_1.tokens, key_1, alloc);
+    assert!(bw_1.words.iter().all(|w| w.mark == Some(want_1) && w.hygiene == h_1 && w.hygiene != 0));
 
     // Direction 2: E2024 transparent proc-macro invoked from E2021 SemiOpaque `macro_rules!` ctx.
     let proc_2024 = MacroDefinition::proc_macro(
@@ -2399,13 +2442,15 @@ fn nested_transparent_proc_macro_over_semi_opaque_call_site_preserves_innermost_
     let call_2 = Call::fn_like(&input_2021, CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: semi_2021_ctx });
     let exp_2 = done(expand(&proc_2024, &call_2, &EmitRefMut(Edition::E2024), alloc));
     assert!(exp_2.diagnostics.is_empty(), "{:?}", exp_2.diagnostics);
-    let want_2 = TextMark { site: semi_2021.site, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false };
+    let key_2 = ContentId([0x62; 32]);
+    let h_2 = blaze_expand::local_hygiene(&exp_2.tokens, exp_2.tokens.tokens()[0].ctx, key_2);
+    let want_2 = TextMark { site: semi_2021.site, transparency: Transparency::SemiOpaque, edition: Edition::E2024, local_inner: false, hygiene: h_2 };
     for i in 0..exp_2.tokens.len() {
-        assert_eq!(exp_2.text_mark(i), Some(want_2));
+        assert_eq!(exp_2.text_mark_of(i, key_2), Some(want_2));
         assert_eq!(exp_2.non_transparent_mark(i), Some(semi_2021));
     }
-    let bw_2 = body_words(&exp_2.tokens, ContentId([0x62; 32]), alloc);
-    assert!(bw_2.words.iter().all(|w| w.mark == Some(want_2) && w.hygiene != 0));
+    let bw_2 = body_words(&exp_2.tokens, key_2, alloc);
+    assert!(bw_2.words.iter().all(|w| w.mark == Some(want_2) && w.hygiene == h_2 && w.hygiene != 0));
 }
 
 #[test]
@@ -2581,4 +2626,547 @@ fn local_inner_mark_stamps_def_tokens_and_survives_metavar_forwarding_and_record
     let bw = body_words(&wrapper_exp.tokens, ContentId([0x77; 32]), alloc);
     let ic_word = bw.words.iter().find(|w| &bw.text[w.text.0 as usize..w.text.1 as usize] == "inner_code").expect("inner_code word");
     assert_eq!(ic_word.mark.map(|m| (m.site.krate, m.local_inner)), Some((dep_krate, true)));
+}
+
+#[test]
+fn call_site_ctx_from_derive_attr_fn_like_and_call_key_hygiene() {
+    use blaze_expand::{
+        ItemAttrs, NextAttr, ProcCall, ProcKind, Produced, Reads, Transparency, body_words,
+        call_key, local_hygiene,
+    };
+    use blaze_own::AVec;
+
+    struct EmitHost(Transparency);
+    impl ExpandCx for EmitHost {
+        fn cfg(&self, _: &TokenStream<'_>) -> Result<bool, HostError> {
+            Err(HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })
+        }
+        fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
+            Err(HostError { ask: HostAsk::Env, why: HostWhy::Refused })
+        }
+        fn include(&self, _: &str, _: IncludeAs) -> Result<Included<'_>, HostError> {
+            Err(HostError { ask: HostAsk::Include, why: HostWhy::Refused })
+        }
+        fn place(&self, _: PlaceOf) -> Result<Place<'_>, HostError> {
+            Err(HostError { ask: HostAsk::Place, why: HostWhy::Refused })
+        }
+        fn run_proc_macro<'a>(
+            &self,
+            _: &MacroDefinition<'_>,
+            call: ProcCall<'_>,
+            alloc: Alloc<'a>,
+        ) -> Result<Produced<'a>, HostError> {
+            // Find `host` in input to echo as `TokenOrigin::Input`, and synthesize a second
+            // `host` with `self.0` (`Transparent` = call_site, `SemiOpaque` = mixed_site,
+            // `Opaque` = def_site).
+            let host_at = (0..call.input.len())
+                .find(|&i| call.input.text_at(i) == "host")
+                .map(|i| u32::try_from(i).expect("short"));
+            let mut out = TokenStream::new_in(alloc);
+            let mut origins = AVec::new_in(alloc);
+            if let Some(at) = host_at {
+                out.ident("host", Ctx::root(Edition::E2021)).expect("push");
+                origins.push(TokenOrigin::Input(at));
+            }
+            out.ident("host", Ctx::root(Edition::E2021)).expect("push");
+            origins.push(TokenOrigin::Made(self.0));
+            Ok(Produced {
+                tokens: out,
+                origins,
+                reads: Reads::new_in(alloc),
+                diagnostics: AVec::new_in(alloc),
+                text: AVec::new_in(alloc),
+            })
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let outer_krate = CrateItemKey(ContentId([0xA1; 32]));
+    let inner_krate = CrateItemKey(ContentId([0xA2; 32]));
+    let proc_krate = CrateItemKey(ContentId([0xA3; 32]));
+
+    // 1. Nested `outer!()` -> `inner!()` -> `#[derive(Snafu)] enum E { A { host: u32 } }`:
+    //    `Derives::call_site` imports the full parent chain into `derives.input`, so a
+    //    `Transparent` (`Span::call_site()`) token emitted by the derive matches `local_hygiene`
+    //    and `text_mark` of the input `host` token, while `Opaque` (`def_site`) and `SemiOpaque`
+    //    (`mixed_site`) stay hygienically isolated!
+    let inner_def = MacroDefinition::rules(
+        lex("() => { #[derive(Snafu)] enum E { A { host: u32 } } };", Edition::E2024, alloc).expect("lex"),
+        DefAt { site: DefSite { krate: inner_krate, module: None }, edition: Edition::E2024, ..at(0xA2) },
+    );
+    let outer_def = MacroDefinition::rules(
+        lex("() => { inner!(); };", Edition::E2021, alloc).expect("lex"),
+        DefAt { site: DefSite { krate: outer_krate, module: None }, edition: Edition::E2021, ..at(0xA1) },
+    );
+    let outer_exp = done(expand(&outer_def, &Call::fn_like(&TokenStream::new_in(alloc), CallSite::root(Edition::E2024)), &TestCx::new(), alloc));
+    let mut outer_sealed = outer_exp.tokens.clone_in(alloc);
+    let outer_key = ContentId([0xB1; 32]);
+    outer_sealed.seal(outer_key);
+
+    // Extract `inner!()` call site via `CallSite::before_open`.
+    let open = (0..outer_sealed.len()).find(|&i| matches!(outer_sealed.tokens()[i].kind, TokenKind::Open(Delim::Paren))).expect("open");
+    let close = outer_sealed.close_of(open).expect("close");
+    let mut inner_args = outer_sealed.copy_in(open + 1..close, alloc).expect("copy args");
+    let inner_site = CallSite::before_open(&outer_sealed, open, &mut inner_args, Edition::E2024).expect("before_open");
+    assert_eq!(inner_site.edition, Edition::E2021, "fn-like call site takes path token's edition");
+    assert_eq!(inner_args.non_transparent_mark(inner_site.ctx).map(|m| m.site.krate), Some(outer_krate));
+
+    let inner_exp = done(expand(&inner_def, &Call::fn_like(&inner_args, inner_site), &TestCx::new(), alloc));
+    let mut inner_sealed = inner_exp.tokens.clone_in(alloc);
+    let inner_key = ContentId([0xB2; 32]);
+    inner_sealed.seal(inner_key);
+
+    let mut derives = ItemAttrs::new(inner_sealed)
+        .derives(&mut |_, _| Ok::<bool, ()>(true))
+        .expect("derives")
+        .expect("item stays");
+    let derive_site = derives.call_site(0, Edition::E2021).expect("derive call_site");
+    assert_eq!(derive_site.edition, Edition::E2024, "derive call site takes derive path token's edition");
+    assert_eq!(derives.input.non_transparent_mark(derive_site.ctx).map(|m| m.site.krate), Some(inner_krate));
+
+    let derive_def = MacroDefinition::proc_macro(
+        proc_krate,
+        ProcKind::Derive,
+        "Snafu",
+        &[],
+        DefAt { site: DefSite { krate: proc_krate, module: None }, edition: Edition::E2021, ..at(0xA3) },
+        alloc,
+    )
+    .expect("proc derive");
+
+    let call_call_site = Call::derive(&derives.input, DeriveFacts::PLAIN, derive_site);
+    let this_key = ContentId([0xB3; 32]);
+
+    // Transparent (`Span::call_site()`): matches `Input` `host` in both `local_hygiene` and `TextMark::local_hygiene`!
+    let exp_trans = done(expand(&derive_def, &call_call_site, &EmitHost(Transparency::Transparent), alloc));
+    let h_input = local_hygiene(&exp_trans.tokens, exp_trans.tokens.tokens()[0].ctx, this_key);
+    let h_made = local_hygiene(&exp_trans.tokens, exp_trans.tokens.tokens()[1].ctx, this_key);
+    assert_ne!(h_input, 0);
+    assert_eq!(h_made, h_input, "Span::call_site() must share local_hygiene with enclosing macro_rules! input token");
+    assert_eq!(
+        exp_trans.text_mark_of(1, this_key).expect("made mark").local_hygiene(),
+        exp_trans.text_mark_of(0, this_key).expect("input mark").local_hygiene(),
+        "Span::call_site() TextMark::local_hygiene must match enclosing macro_rules! input token"
+    );
+    let bw = body_words(&exp_trans.tokens, this_key, alloc);
+    assert_eq!(bw.words[0].hygiene, bw.words[1].hygiene);
+
+    // Negative controls: `Opaque` (`def_site`) and `SemiOpaque` (`mixed_site`) MUST NOT match!
+    for neg in [Transparency::Opaque, Transparency::SemiOpaque] {
+        let exp_neg = done(expand(&derive_def, &call_call_site, &EmitHost(neg), alloc));
+        let h_in = local_hygiene(&exp_neg.tokens, exp_neg.tokens.tokens()[0].ctx, this_key);
+        let h_out = local_hygiene(&exp_neg.tokens, exp_neg.tokens.tokens()[1].ctx, this_key);
+        assert_ne!(h_out, h_in, "{neg:?} proc-macro token must stay hygienically isolated from input `host`");
+        assert_ne!(
+            exp_neg.text_mark_of(1, this_key).expect("neg mark").local_hygiene(),
+            exp_neg.text_mark_of(0, this_key).expect("input mark").local_hygiene(),
+            "{neg:?} TextMark::local_hygiene must stay isolated from input `host`"
+        );
+    }
+
+    // 2. Attribute macro (`ItemAttrs::attr_call`): imports attribute path ctx into `made.item`.
+    let attr_emitter = MacroDefinition::rules(
+        lex("() => { #[my_attr] fn f() { let host = 1; } };", Edition::E2021, alloc).expect("lex"),
+        DefAt { site: DefSite { krate: inner_krate, module: None }, edition: Edition::E2021, ..at(0xA2) },
+    );
+    let attr_exp = done(expand(&attr_emitter, &Call::fn_like(&TokenStream::new_in(alloc), CallSite::root(Edition::E2024)), &TestCx::new(), alloc));
+    let mut attr_sealed = attr_exp.tokens.clone_in(alloc);
+    attr_sealed.seal(ContentId([0xB4; 32]));
+    let mut walk = ItemAttrs::new(attr_sealed);
+    let NextAttr::Call { attr, .. } = walk.next(&mut |_, _| Ok::<bool, ()>(true)).expect("next") else {
+        panic!("expected attr call");
+    };
+    let made = walk.attr_call(attr).expect("attr_call");
+    let attr_site = made.call_site(Edition::E2024);
+    assert_eq!(attr_site.edition, Edition::E2021);
+    assert_eq!(made.item.non_transparent_mark(attr_site.ctx).map(|m| m.site.krate), Some(inner_krate));
+
+    // 3. Key hygiene (Rule 21): two calls with identical token text & input stream but different
+    //    `CallSite.ctx` produce distinct `call_key`s!
+    let mut shared_input = lex("host", Edition::E2021, alloc).expect("lex");
+    let mark_a = blaze_expand::Mark {
+        of: MarkOf::Outer(ContentId([0xC1; 32])),
+        transparency: Transparency::SemiOpaque,
+        edition: Edition::E2021,
+        site: DefSite { krate: outer_krate, module: None },
+        local_inner: false,
+    };
+    let mark_b = blaze_expand::Mark {
+        of: MarkOf::Outer(ContentId([0xC2; 32])),
+        transparency: Transparency::SemiOpaque,
+        edition: Edition::E2021,
+        site: DefSite { krate: inner_krate, module: None },
+        local_inner: false,
+    };
+    let ctx_a = shared_input.context(blaze_expand::CtxNode { parent: Ctx::root(Edition::E2021), mark: mark_a }).expect("ctx_a");
+    let ctx_b = shared_input.context(blaze_expand::CtxNode { parent: Ctx::root(Edition::E2021), mark: mark_b }).expect("ctx_b");
+    let fn_proc = MacroDefinition::proc_macro(
+        proc_krate,
+        ProcKind::FnLike,
+        "emit",
+        &[],
+        DefAt { site: DefSite { krate: proc_krate, module: None }, edition: Edition::E2021, ..at(0xA3) },
+        alloc,
+    )
+    .expect("fn proc");
+    let key_root = call_key(&fn_proc, &Call::fn_like(&shared_input, CallSite::root(Edition::E2021)));
+    let key_a = call_key(&fn_proc, &Call::fn_like(&shared_input, CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: ctx_a }));
+    let key_b = call_key(&fn_proc, &Call::fn_like(&shared_input, CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: ctx_b }));
+    assert_ne!(key_root, key_a, "root CallSite.ctx vs outer mark A must yield distinct call_key");
+    assert_ne!(key_a, key_b, "outer mark A vs outer mark B must yield distinct call_key");
+
+    // 4. `Call::check` (Rule 74): refuses a `CallSite.ctx` that does not belong to `Call::input()`.
+    let empty_input = TokenStream::new_in(alloc);
+    let bad_call = Call::fn_like(&empty_input, CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: ctx_a });
+    assert!(
+        matches!(
+            expand(&fn_proc, &bad_call, &EmitHost(Transparency::Transparent), alloc),
+            Err(blaze_expand::ExpandError::Stream { stream: Some(blaze_expand::Stream::Input), error: blaze_expand::StreamError::NoSuchContext { .. } })
+        ),
+        "Call::check must refuse a CallSite.ctx not in Call::input()"
+    );
+}
+
+#[test]
+fn recursive_macro_rules_text_mark_preserves_distinct_local_hygiene() {
+    use blaze_expand::{call_key, lex_marked, local_hygiene};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let varint_def = MacroDefinition::rules(
+        lex(
+            "($ty:ty, $proto_ty:ident) => ( \
+                 varint!($ty, $proto_ty, from_uint64(value) { value as $ty }); \
+             ); \
+             ($ty:ty, $proto_ty:ident, from_uint64($from_val:ident) $from_expr:expr) => ( \
+                 pub fn merge(value: &mut $ty) { let $from_val = 42u64; *value = $from_expr; } \
+             );",
+            Edition::E2021,
+            alloc,
+        )
+        .expect("varint def lexes"),
+        DefAt {
+            site: DefSite { krate: CrateItemKey(ContentId([0x55; 32])), module: Some(ItemKey(ContentId([0x56; 32]))) },
+            edition: Edition::E2021,
+            export: Export::Local,
+            local_inner: LocalInner::No,
+            transparency: None,
+        },
+    );
+
+    // Expansion 1: `varint!(i32, int32)` matches Arm 1 and emits Arm 2 invocation.
+    let call1_input = lex("i32, int32", Edition::E2021, alloc).expect("call1 input");
+    let call1 = Call::fn_like(&call1_input, CallSite::root(Edition::E2021));
+    let key1 = call_key(&varint_def, &call1).0;
+    let exp1 = done(expand(&varint_def, &call1, &TestCx::new(), alloc));
+    assert!(exp1.diagnostics.is_empty(), "{:?}", exp1.diagnostics);
+    let mut sealed1 = exp1.tokens.clone_in(alloc);
+    sealed1.seal(key1);
+
+    // Expansion 2: extract `varint!(...)` args from Expansion 1 and expand Arm 2.
+    let open = (0..sealed1.len()).find(|&i| matches!(sealed1.tokens()[i].kind, TokenKind::Open(Delim::Paren))).expect("open");
+    let close = sealed1.close_of(open).expect("close");
+    let mut call2_input = sealed1.copy_in(open + 1..close, alloc).expect("copy args");
+    let call2_site = CallSite::before_open(&sealed1, open, &mut call2_input, Edition::E2021).expect("before_open");
+    let call2 = Call::fn_like(&call2_input, call2_site);
+    let key2 = call_key(&varint_def, &call2).0;
+    assert_ne!(key1, key2);
+    let exp2 = done(expand(&varint_def, &call2, &TestCx::new(), alloc));
+    assert!(exp2.diagnostics.is_empty(), "{:?}", exp2.diagnostics);
+
+    // Locate the 4 occurrences of `value` in Arm 2's output:
+    //   [0] `value: &mut i32` (Arm 2 template)
+    //   [1] `let value = 42u64;` (Arm 1 template via `$from_val`)
+    //   [2] `*value` (Arm 2 template)
+    //   [3] `value as i32` (Arm 1 template via `$from_expr`)
+    let mut value_positions = blaze_own::Vec::new_in(alloc);
+    value_positions.extend((0..exp2.tokens.len()).filter(|&i| exp2.tokens.text_at(i) == "value"));
+    assert_eq!(value_positions.len(), 4, "expected 4 `value` tokens, got {value_positions:?}");
+
+    let m_param = exp2.text_mark_of(value_positions[0], key2).expect("param mark");
+    let m_let = exp2.text_mark_of(value_positions[1], key2).expect("let mark");
+    let m_deref = exp2.text_mark_of(value_positions[2], key2).expect("deref mark");
+    let m_cast = exp2.text_mark_of(value_positions[3], key2).expect("cast mark");
+
+    // Same macro definition => identical `(site, transparency, edition, local_inner)`.
+    assert_eq!((m_param.site, m_param.transparency, m_param.edition, m_param.local_inner), (m_let.site, m_let.transparency, m_let.edition, m_let.local_inner));
+    // Arm 2 tokens match each other; Arm 1 tokens match each other; Arm 1 != Arm 2!
+    assert_eq!(m_param, m_deref);
+    assert_eq!(m_let, m_cast);
+    assert_ne!(m_param.hygiene, m_let.hygiene, "Arm 1 and Arm 2 must carry distinct hygiene");
+    assert_ne!(m_param.as_outer_mark().of, m_let.as_outer_mark().of);
+    assert_ne!(m_param.local_hygiene(), m_let.local_hygiene());
+    assert_eq!(m_param.local_hygiene(), m_deref.local_hygiene());
+    assert_eq!(m_let.local_hygiene(), m_cast.local_hygiene());
+
+    // `lex_marked` round-trip preserves exact bit-for-bit `body::local_hygiene == TextMark::local_hygiene()`.
+    let relexed_param = lex_marked("value", Edition::E2021, &|_| Some(m_param), alloc).expect("relex param");
+    let relexed_let = lex_marked("value", Edition::E2021, &|_| Some(m_let), alloc).expect("relex let");
+    let h_relex_param = local_hygiene(&relexed_param, relexed_param.tokens()[0].ctx, ContentId([0x77; 32]));
+    let h_relex_let = local_hygiene(&relexed_let, relexed_let.tokens()[0].ctx, ContentId([0x77; 32]));
+    assert_eq!(h_relex_param, m_param.local_hygiene());
+    assert_eq!(h_relex_let, m_let.local_hygiene());
+    assert_ne!(h_relex_param, h_relex_let);
+}
+
+#[test]
+fn doc_comment_desugars_to_str_raw_with_minimal_hashes() {
+    // Doc-comment provenance on `LitKind` must add 0 bytes to `LitKind`, `TokenKind`, and `Token`.
+    assert_eq!(core::mem::size_of::<LitKind>(), 2);
+    assert_eq!(core::mem::size_of::<TokenKind>(), 8);
+    assert_eq!(core::mem::size_of::<blaze_expand::Token>(), 20);
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let assert_doc_lit = |src: &str, inner: bool, want_kind: LitKind, want_body: Option<&str>| {
+        let stream = lex(src, Edition::E2021, alloc).expect("doc comment lexes");
+        let idx = if inner { 5 } else { 4 };
+        let tok = stream.tokens()[idx];
+        let TokenKind::Literal { kind, suffix_len, .. } = tok.kind else {
+            panic!("expected literal at token {idx} for `{src:?}`, got {:?}", tok.kind);
+        };
+        assert_eq!((kind, suffix_len), (want_kind, 0), "literal kind for `{src:?}`");
+        if let Some(body) = want_body {
+            assert_eq!(stream.text_at(idx), body, "literal body for `{src:?}`");
+        }
+        // Every desugared doc comment must round-trip through source rendering back to the exact
+        // same raw/cooked literal kind (without doc provenance) and body text.
+        let mut rendered = blaze_own::AString::new_in(alloc);
+        blaze_expand::write_tokens(&stream, &mut rendered);
+        let relexed = lex(rendered.as_str(), Edition::E2021, alloc).expect("rendered doc comment re-lexes");
+        assert_eq!(relexed.tokens().len(), stream.tokens().len(), "round-trip token count for `{src:?}`");
+        let TokenKind::Literal { kind: rk, suffix_len: rsl, .. } = relexed.tokens()[idx].kind else {
+            panic!("expected literal after round-trip for `{src:?}`");
+        };
+        assert_eq!((rk, rsl), (kind.without_doc_provenance(), 0), "round-trip literal kind for `{src:?}`");
+        assert_eq!(relexed.text_at(idx), stream.text_at(idx), "round-trip literal body for `{src:?}`");
+    };
+
+    assert_doc_lit("/// attr\n", false, LitKind::DocStrRaw(0), Some(" attr"));
+    assert_doc_lit("///\n", false, LitKind::DocStrRaw(0), Some(""));
+    assert_doc_lit("//! inner\n", true, LitKind::DocStrRaw(0), Some(" inner"));
+    assert_doc_lit("/** block */", false, LitKind::DocStrRaw(0), Some(" block "));
+    assert_doc_lit("/*! inner block */", true, LitKind::DocStrRaw(0), Some(" inner block "));
+    assert_doc_lit("/// has \"quote\"\n", false, LitKind::DocStrRaw(1), Some(" has \"quote\""));
+    assert_doc_lit("/// trailing \"\n", false, LitKind::DocStrRaw(1), Some(" trailing \""));
+    assert_doc_lit("/// has \"#\n", false, LitKind::DocStrRaw(2), Some(" has \"#"));
+    assert_doc_lit("/// a\"###b\n", false, LitKind::DocStrRaw(4), Some(" a\"###b"));
+    assert_doc_lit("/// \"\"#\n", false, LitKind::DocStrRaw(2), Some(" \"\"#"));
+    assert_doc_lit("/// has \\n backslash\n", false, LitKind::DocStrRaw(0), Some(" has \\n backslash"));
+    assert_doc_lit("/** a\r\nb */", false, LitKind::DocStrRaw(0), Some(" a\nb "));
+
+    // 254 hashes after `"` needs 255 hashes (the u8 maximum for raw strings); 255+ hashes after `"`
+    // saturates at `DocStrRaw(255)` (preserving the raw literal kind, matching `rustc_ast/src/tokenstream.rs`).
+    let mut hashes_254 = blaze_own::AString::new_in(alloc);
+    hashes_254.push_str("/// \"");
+    for _ in 0..254 {
+        hashes_254.push('#');
+    }
+    hashes_254.push('\n');
+    let mut want_254 = blaze_own::AString::new_in(alloc);
+    want_254.push_str(" \"");
+    for _ in 0..254 {
+        want_254.push('#');
+    }
+    assert_doc_lit(hashes_254.as_str(), false, LitKind::DocStrRaw(255), Some(want_254.as_str()));
+
+    for n in [255usize, 256] {
+        let mut src = blaze_own::AString::new_in(alloc);
+        src.push_str("/// \"");
+        for _ in 0..n {
+            src.push('#');
+        }
+        src.push('\n');
+        let mut want = blaze_own::AString::new_in(alloc);
+        want.push_str(" \"");
+        for _ in 0..n {
+            want.push('#');
+        }
+        let stream = lex(src.as_str(), Edition::E2021, alloc).expect("255+ hashes doc lexes");
+        let tok = stream.tokens()[4];
+        assert_eq!(
+            tok.kind,
+            TokenKind::Literal { kind: LitKind::DocStrRaw(255), suffix_len: 0, spacing: Spacing::Alone },
+            "{n} hashes after `\"` must saturate at DocStrRaw(255)"
+        );
+        assert_eq!(stream.text_at(4), want.as_str());
+        // Forwarding through `macro_rules!` must preserve raw `StrRaw(255)`, never cooked `Str`.
+        let forward = rules("($($t:tt)*) => { $($t)* };", 1);
+        let forwarded = call_fn(&forward, src.as_str(), &TestCx::new());
+        assert_eq!(
+            forwarded.tokens.tokens()[4].kind,
+            TokenKind::Literal { kind: LitKind::StrRaw(255), suffix_len: 0, spacing: Spacing::Alone },
+            "forwarded {n}-hash doc comment must remain StrRaw(255)"
+        );
+        assert_eq!(forwarded.tokens.text_at(4), want.as_str());
+
+        // Final textual rendering (`write_tokens`) must still produce valid, lexable Rust source
+        // whose string literal decodes back to the exact original doc body (falling back to a
+        // cooked escaped string literal because `"` + 255 `#`s cannot fit in a raw string).
+        let mut rendered = blaze_own::AString::new_in(alloc);
+        blaze_expand::write_tokens(&forwarded.tokens, &mut rendered);
+        let relexed = lex(rendered.as_str(), Edition::E2021, alloc).expect("rendered saturated doc comment lexes");
+        let mut decoded = blaze_own::AString::new_in(alloc);
+        blaze_expand::write_token(&relexed, &relexed.tokens()[4], &mut decoded);
+        let mut value = blaze_own::AString::new_in(alloc);
+        assert!(blaze_expand::decode_str_literal(decoded.as_str(), |ch| value.push(ch)), "rendered literal decodes");
+        assert_eq!(value.as_str(), want.as_str());
+    }
+
+    // Bare `\r` (not followed by `\n`) in a doc comment is refused by the lexer, matching rustc.
+    assert!(lex("/** bare\rcr */", Edition::E2021, alloc).is_err());
+}
+
+#[test]
+fn previous_expansion_schema_4_is_refused() {
+    use blaze_format::{Part, Record, Slice, Writer, WriterOpts, schema_of};
+    let alloc = blaze_own::testing::heap().alloc();
+    let v4 = schema_of(&[
+        Part::Str("blaze-expand Expansion"),
+        Part::U64(4),
+        Part::Schema(<[Slice<u8>; 15] as Record>::SCHEMA),
+    ]);
+    assert_ne!(v4, blaze_expand::EXPANSION_SCHEMA);
+    let mut w = Writer::new(WriterOpts { schema: v4, alloc, capacity: None });
+    let root: [Slice<u8>; 15] = [Slice::EMPTY; 15];
+    let at = w.push(&root);
+    let bytes = w.finish(at);
+    let aligned = Aligned::copy_from(&bytes);
+    assert!(matches!(Expansion::<'static>::read_record(&aligned, alloc), Err(blaze_expand::RecordError::Format(_))));
+}
+
+#[test]
+fn previous_stream_schema_2_is_refused() {
+    use blaze_format::{Part, Record, Slice, Writer, WriterOpts, schema_of};
+    let alloc = blaze_own::testing::heap().alloc();
+    let v2 = schema_of(&[
+        Part::Str("blaze-expand TokenStream"),
+        Part::U64(2),
+        Part::Schema(<[Slice<u8>; 14] as Record>::SCHEMA),
+    ]);
+    assert_ne!(v2, blaze_expand::STREAM_SCHEMA);
+    let mut w = Writer::new(WriterOpts { schema: v2, alloc, capacity: None });
+    let root: [Slice<u8>; 14] = [Slice::EMPTY; 14];
+    let at = w.push(&root);
+    let bytes = w.finish(at);
+    let aligned = Aligned::copy_from(&bytes);
+    assert!(matches!(TokenStream::read_record(&aligned, alloc), Err(blaze_expand::RecordError::Format(_))));
+}
+
+/// Exact `ctor-1.0.13` pattern (`__parse_feature_input!` in `ctor-1.0.13/src/macros/features.rs`):
+/// doc comments desugar to `#[doc = r"..."]` (`LitKind::StrRaw(n)`), so `#[doc = r" attr"]`,
+/// `#[doc = r" crate"]`, `#[doc = r#" has "quote""#]`, and `#[doc = $s:literal]` all match as in
+/// rustc, while mismatched text, leading spaces, hash counts, and cooked `LitKind::Str` do not.
+#[test]
+fn doc_comment_matches_raw_doc_attr_in_macro_rules() {
+    let cx = TestCx::new();
+
+    // ctor-1.0.13 optional `/// crate` and `/// attr` sections followed by `$doc:literal`.
+    let ctor_def = rules(
+        "(
+            $( #[doc = r\" crate\"] $( #[doc = $doc_crate:literal] )* )?
+            feature: $feat:literal;
+            $( #[doc = r\" attr\"] $( #[doc = $doc_attr:literal] )* )?
+            attr: $attr:ident;
+        ) => {
+            const FEAT: &str = $feat;
+            const ATTR_DOCS: &[&str] = &[ $( $( $doc_attr ),* )? ];
+            const CRATE_DOCS: &[&str] = &[ $( $( $doc_crate ),* )? ];
+            struct $attr;
+        }",
+        1,
+    );
+    let exp = call_fn(
+        &ctor_def,
+        "/// crate\n/// crate doc\nfeature: \"my_feat\";\n/// attr\n/// attr doc 1\n/// attr doc 2\nattr: MyAttr;",
+        &cx,
+    );
+    assert!(exp.diagnostics.is_empty(), "{:?}", exp.diagnostics);
+    assert_eq!(exp.arm, Some(0));
+    assert!(show(&exp.tokens).contains("struct MyAttr ;"), "got: {}", show(&exp.tokens));
+
+    // Quotes, hashes, inner doc comments, `:literal`, and `:expr` capture.
+    let raw_match = rules(
+        "(#[doc = r#\" has \"quote\"\"#]) => { const Q: i32 = 1; };
+         (#[doc = r##\" has \"#\"##]) => { const H: i32 = 2; };
+         (#![doc = r\" inner\"]) => { const I: i32 = 3; };
+         (#[doc = $s:literal]) => { const L: &str = $s; };",
+        1,
+    );
+    let q = call_fn(&raw_match, "/// has \"quote\"\n", &cx);
+    assert_eq!((q.arm, q.diagnostics.is_empty()), (Some(0), true));
+    let h = call_fn(&raw_match, "/// has \"#\n", &cx);
+    assert_eq!((h.arm, h.diagnostics.is_empty()), (Some(1), true));
+    let inner = call_fn(&raw_match, "//! inner\n", &cx);
+    assert_eq!((inner.arm, inner.diagnostics.is_empty()), (Some(2), true));
+    let fallback = call_fn(&raw_match, "/// other\n", &cx);
+    assert_eq!((fallback.arm, fallback.diagnostics.is_empty()), (Some(3), true));
+
+    // Explicit `#[doc = " attr"]` matches explicit cooked string, NOT `/// attr` (rustc semantics).
+    let cooked_def = rules("(#[doc = \" attr\"]) => { const COOKED: i32 = 1; };", 1);
+    let cooked_ok = call_fn(&cooked_def, "#[doc = \" attr\"]", &cx);
+    assert_eq!((cooked_ok.arm, cooked_ok.diagnostics.is_empty()), (Some(0), true));
+    let cooked_doc = call_fn(&cooked_def, "/// attr\n", &cx);
+    assert_eq!(cooked_doc.arm, None, "cooked #[doc = \" attr\"] must not match /// attr");
+
+    // Negative controls for `#[doc = r" attr"]` and hash-count strictness.
+    let attr_def = rules("(#[doc = r\" attr\"]) => { const OK: i32 = 1; };", 1);
+    assert_eq!(call_fn(&attr_def, "/// attr\n", &cx).arm, Some(0));
+    assert_eq!(call_fn(&attr_def, "/// other\n", &cx).arm, None, "different doc text must not match");
+    assert_eq!(call_fn(&attr_def, "///attr\n", &cx).arm, None, "missing leading space must not match");
+    assert_eq!(call_fn(&attr_def, "", &cx).arm, None, "explicit #[doc = r\" attr\"] must not match empty");
+
+    let hash_strict = rules("(#[doc = r#\" attr\"#]) => { const OK: i32 = 1; };", 1);
+    assert_eq!(call_fn(&hash_strict, "/// attr\n", &cx).arm, None, "StrRaw(1) must not match StrRaw(0)");
+}
+
+#[test]
+fn doc_comment_in_matcher_still_ignored_for_all_doc_forms() {
+    let cx = TestCx::new();
+    let def = rules(
+        "(
+            /// line doc in matcher
+            //! inner doc in matcher
+            /** block doc in matcher */
+            /*! inner block doc in matcher */
+            $x:ident
+        ) => { fn $x() {} }",
+        1,
+    );
+    let ok = call_fn(&def, "hello", &cx);
+    assert_eq!(show(&ok.tokens), "fn hello ( ) { }", "{:?}", ok.diagnostics);
+    let with_doc = call_fn(&def, "/// line doc in matcher\nhello", &cx);
+    assert_eq!(with_doc.arm, None, "a doc comment written in a matcher must not match a doc comment in the call");
+
+    // Explicitly spaced `# [ doc = r" attr" ]`, `# [ doc = " attr" ]`, and `# ! [ doc = r" attr" ]`
+    // in a matcher are NOT doc comments: they stay real matcher tokens (Codex P2 regression test).
+    let spaced_raw = rules("(# [ doc = r\" attr\" ] $x:ident) => { fn $x() {} };", 1);
+    assert_eq!(call_fn(&spaced_raw, "/// attr\nfoo", &cx).arm, Some(0));
+    assert_eq!(call_fn(&spaced_raw, "#[doc = r\" attr\"] foo", &cx).arm, Some(0));
+    assert_eq!(call_fn(&spaced_raw, "foo", &cx).arm, None, "explicit spaced #[doc = r\" attr\"] must not be skipped");
+
+    let spaced_cooked = rules("(# [ doc = \" attr\" ] $x:ident) => { fn $x() {} };", 1);
+    assert_eq!(call_fn(&spaced_cooked, "#[doc = \" attr\"] foo", &cx).arm, Some(0));
+    assert_eq!(call_fn(&spaced_cooked, "/// attr\nfoo", &cx).arm, None);
+    assert_eq!(call_fn(&spaced_cooked, "foo", &cx).arm, None, "explicit spaced #[doc = \" attr\"] must not be skipped");
+
+    let spaced_inner = rules("(# ! [ doc = r\" inner\" ] $x:ident) => { fn $x() {} };", 1);
+    assert_eq!(call_fn(&spaced_inner, "//! inner\nfoo", &cx).arm, Some(0));
+    assert_eq!(call_fn(&spaced_inner, "foo", &cx).arm, None, "explicit spaced #![doc = r\" inner\"] must not be skipped");
+
+    // Forwarding a doc comment through `macro_rules!` strips doc provenance at the declarative
+    // input boundary (`LitKind::StrRaw`), whereas a `///` written directly in a template keeps
+    // `LitKind::DocStrRaw` (matching rustc).
+    let forward = rules("($($t:tt)*) => { $($t)* };", 1);
+    let forwarded = call_fn(&forward, "/// forwarded\n", &cx);
+    assert!(
+        matches!(forwarded.tokens.tokens()[4].kind, TokenKind::Literal { kind: LitKind::StrRaw(0), .. }),
+        "forwarded doc comment should become plain StrRaw(0), got {:?}",
+        forwarded.tokens.tokens()[4].kind
+    );
+    let from_template = rules("() => { /// templated\n };", 1);
+    let templated = call_fn(&from_template, "", &cx);
+    assert!(
+        matches!(templated.tokens.tokens()[4].kind, TokenKind::Literal { kind: LitKind::DocStrRaw(0), .. }),
+        "template doc comment should keep DocStrRaw(0), got {:?}",
+        templated.tokens.tokens()[4].kind
+    );
 }

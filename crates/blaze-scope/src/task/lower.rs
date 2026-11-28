@@ -26,8 +26,8 @@ use blaze_own::{AString, AVec, Alloc, BString, Bump};
 use blaze_surface::{
     AttrKind, BuiltinAttr, BuiltinDerive, CallRole, CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem,
     DeclsBuilder, Def, DefKind, Dep, Edition, ExternCrateDecl, ExternTarget, Item, ItemDetail, ItemIndex, ItemKind,
-    MacroCallDecl, MacroRulesDecl, MacroShapes, Namespace, Path, PathKind, ProcKind, Range, Rename, UseDecl, UseForm,
-    WrittenVis,
+    MacroCallDecl, MacroRulesDecl, MacroShapes, MacroUse, MacroUseCrate, Namespace, Path, PathKind, ProcKind, Range,
+    Rename, UseDecl, UseForm, WrittenVis,
 };
 
 use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_toolchain};
@@ -233,6 +233,7 @@ impl fmt::Display for Target<'_> {
 #[derive(Clone, Debug)]
 pub struct Cfg<'s, 'a> {
     atoms: AVec<'a, (&'s str, Option<&'s str>)>,
+    cfg_version: bool,
 }
 
 /// The most nested a predicate this reads may be (`all(any(not(..)))`): past it, unread.
@@ -308,11 +309,23 @@ impl<'s, 'a> Cfg<'s, 'a> {
         &self.atoms
     }
 
+    /// Enables RFC 2523 `#[cfg(version("..."))]` predicates when `#![feature(cfg_version)]` is
+    /// active in the crate root.
+    pub fn with_cfg_version(mut self, enabled: bool) -> Cfg<'s, 'a> {
+        self.cfg_version = enabled;
+        self
+    }
+
+    /// Whether `#![feature(cfg_version)]` is active for this cfg.
+    pub fn cfg_version_enabled(&self) -> bool {
+        self.cfg_version
+    }
+
     /// The one constructor: `atoms` sorted and each kept once.
     fn from_owned(mut atoms: AVec<'a, (&'s str, Option<&'s str>)>) -> Cfg<'s, 'a> {
         atoms.sort_unstable();
         atoms.dedup();
-        Cfg { atoms }
+        Cfg { atoms, cfg_version: false }
     }
 
     /// What the configuration is, as a key's part: the sorted atoms, so equal atoms give equal
@@ -356,8 +369,19 @@ impl<'s, 'a> Cfg<'s, 'a> {
     }
 
     /// The predicate's value, `None` when it does not read as one (a token or form this does
-    /// not know, or nested past [`MOST_CFG_DEPTH`]).
+    /// not know, an ungated `version(..)` without `#![feature(cfg_version)]`, or nested past
+    /// [`MOST_CFG_DEPTH`]).
     pub fn eval(&self, text: &str) -> Option<bool> {
+        match self.eval_detail(text) {
+            CfgEval::Val(v) => Some(v),
+            CfgEval::UnstableCfgVersion | CfgEval::Unread => None,
+        }
+    }
+
+    /// Like [`Self::eval`], distinguishing an ungated `version(..)` (RFC 2523, E0658) from an
+    /// otherwise unread predicate so the feature gate is reported independently of whether the
+    /// version would hold.
+    fn eval_detail(&self, text: &str) -> CfgEval {
         #[derive(Clone, Copy)]
         enum Op {
             All,
@@ -383,33 +407,51 @@ impl<'s, 'a> Cfg<'s, 'a> {
         let mut depth = 0usize;
         let mut lex = CLex { text, at: 0, peeked: None, bad: false };
         'pred: loop {
-            let Some(CTok::Ident(name)) = lex.next() else { return None };
+            let Some(CTok::Ident(name)) = lex.next() else { return CfgEval::Unread };
             let target = depth > 0 && frames[depth - 1].target;
             let prefix = if target { "target_" } else { "" };
             let mut value = match lex.peek() {
                 Some(CTok::Open) => {
                     lex.next();
-                    let op = match name {
-                        "all" | "target" => Op::All,
-                        "any" => Op::Any,
-                        "not" => Op::Not,
-                        _ => return None,
-                    };
-                    if depth == MOST_CFG_DEPTH {
-                        return None;
+                    if name == "version" && !target {
+                        let Some(CTok::Str { token, .. }) = lex.next() else { return CfgEval::Unread };
+                        if lex.peek() == Some(CTok::Comma) {
+                            lex.next();
+                        }
+                        if lex.next() != Some(CTok::Close) {
+                            return CfgEval::Unread;
+                        }
+                        let Some(holds) = blaze_expand::eval_cfg_version_literal(token) else {
+                            return CfgEval::Unread;
+                        };
+                        if !self.cfg_version {
+                            return CfgEval::UnstableCfgVersion;
+                        }
+                        holds
+                    } else {
+                        let op = match name {
+                            "all" | "target" => Op::All,
+                            "any" => Op::Any,
+                            "not" => Op::Not,
+                            _ => return CfgEval::Unread,
+                        };
+                        if depth == MOST_CFG_DEPTH {
+                            return CfgEval::Unread;
+                        }
+                        frames[depth] = Frame { op, target: target || name == "target", value: matches!(op, Op::All), count: 0 };
+                        depth += 1;
+                        if lex.peek() != Some(CTok::Close) {
+                            continue 'pred;
+                        }
+                        lex.next();
+                        depth -= 1;
+                        let Some(v) = finish(frames[depth]) else { return CfgEval::Unread };
+                        v
                     }
-                    frames[depth] = Frame { op, target: target || name == "target", value: matches!(op, Op::All), count: 0 };
-                    depth += 1;
-                    if lex.peek() != Some(CTok::Close) {
-                        continue 'pred;
-                    }
-                    lex.next();
-                    depth -= 1;
-                    finish(frames[depth])?
                 }
                 Some(CTok::Eq) => {
                     lex.next();
-                    let Some(CTok::Str(value)) = lex.next() else { return None };
+                    let Some(CTok::Str { body: value, .. }) = lex.next() else { return CfgEval::Unread };
                     self.has_pair(prefix, name, value)
                 }
                 _ => self.has_name(prefix, name),
@@ -417,7 +459,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
             // A predicate is read: fold it into the lists it ends.
             loop {
                 if depth == 0 {
-                    return (lex.next().is_none() && !lex.bad).then_some(value);
+                    return if lex.next().is_none() && !lex.bad { CfgEval::Val(value) } else { CfgEval::Unread };
                 }
                 let frame = &mut frames[depth - 1];
                 match frame.op {
@@ -434,10 +476,11 @@ impl<'s, 'a> Cfg<'s, 'a> {
                         lex.next();
                     }
                     Some(CTok::Close) => {}
-                    _ => return None,
+                    _ => return CfgEval::Unread,
                 }
                 depth -= 1;
-                value = finish(frames[depth])?;
+                let Some(v) = finish(frames[depth]) else { return CfgEval::Unread };
+                value = v;
             }
         }
     }
@@ -462,21 +505,39 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 attrs.checks.push(path);
             }
             match name {
-                "cfg" => match self.eval(args(content)) {
-                    Some(true) => {}
-                    Some(false) => attrs.cfg_ok = false,
-                    None => {
+                "cfg" => match self.eval_detail(args(content)) {
+                    CfgEval::Val(true) => {}
+                    CfgEval::Val(false) => {
+                        attrs.cfg_ok = false;
+                        stack.truncate(base);
+                        break;
+                    }
+                    CfgEval::UnstableCfgVersion => {
                         attrs.cfg_ok = false;
                         attrs.cfg_unread += 1;
+                        attrs.cfg_version_gated = true;
+                        stack.truncate(base);
+                        break;
+                    }
+                    CfgEval::Unread => {
+                        attrs.cfg_ok = false;
+                        attrs.cfg_unread += 1;
+                        stack.truncate(base);
+                        break;
                     }
                 },
                 "cfg_attr" => {
                     attrs.cfg_attrs += 1;
                     let mut parts = SplitTop::new(args(content));
                     let Some(predicate) = parts.next() else { continue };
-                    let on = match self.eval(predicate) {
-                        Some(on) => on,
-                        None => {
+                    let on = match self.eval_detail(predicate) {
+                        CfgEval::Val(on) => on,
+                        CfgEval::UnstableCfgVersion => {
+                            attrs.cfg_unread += 1;
+                            attrs.cfg_version_gated = true;
+                            false
+                        }
+                        CfgEval::Unread => {
                             attrs.cfg_unread += 1;
                             false
                         }
@@ -508,7 +569,19 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     attrs.macro_export = true;
                     attrs.local_inner |= args(content).contains("local_inner_macros");
                 }
-                "macro_use" => attrs.macro_use = true,
+                "macro_use" => {
+                    attrs.macro_use = true;
+                    let after_head = skip_attr_trivia(content.get(head(content).len()..).unwrap_or(""));
+                    if after_head.starts_with('(') {
+                        for part in SplitTop::new(args(content)) {
+                            if let Some(ident) = blaze_expand::meta_list_ident(part) {
+                                attrs.macro_use_names.push(ident);
+                            }
+                        }
+                    } else {
+                        attrs.macro_use_all = true;
+                    }
+                }
                 // The Reference, `attributes.testing.test.enabled`: "Test functions are only
                 // compiled when in test mode"; out of it the item is gone as a false `cfg`'s
                 // is (quick-xml's `#[test] fn pi() { use pretty_assertions::assert_eq; .. }`
@@ -612,11 +685,19 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // whose first segment is none of the crate's tools (`Lower::attrs`). An item's
                     // own `register_tool` registers nothing (the Reference, `attributes.tool`:
                     // a crate-level attribute).
+                    let builtin_contract = matches!(
+                        name.trim().trim_start_matches("::"),
+                        "core::contracts::requires"
+                            | "core::contracts::ensures"
+                            | "std::contracts::requires"
+                            | "std::contracts::ensures"
+                    );
                     let tool = tool_segment(name).map(|first| TOOLS.contains(&first));
-                    let candidate = match tool {
-                        Some(tool) => !tool,
-                        None => !is_builtin_attr(name) && attrs.derives.is_empty(),
-                    };
+                    let candidate = !builtin_contract
+                        && match tool {
+                            Some(tool) => !tool,
+                            None => !is_builtin_attr(name) && attrs.derives.is_empty(),
+                        };
                     if candidate {
                         attrs.takers.push(name);
                         if attrs.attr_macro.is_none() {
@@ -627,7 +708,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // derive it is one of the item's after-derive calls too (derive_where's
                     // `#[::derive_where::derive_where_visited]`); `Lower::attrs` drops the paths
                     // of the crate's registered tools.
-                    if tool.map_or(!is_builtin_attr(name), |tool| !tool) {
+                    if !builtin_contract && tool.map_or(!is_builtin_attr(name), |tool| !tool) {
                         attrs.others.push(name);
                         attrs.derives_before.push(attrs.derives.len());
                     }
@@ -665,10 +746,17 @@ fn tool_segment(path: &str) -> Option<&str> {
     path.split_once("::").map(|(first, _)| first.trim())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgEval {
+    Val(bool),
+    UnstableCfgVersion,
+    Unread,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum CTok<'a> {
     Ident(&'a str),
-    Str(&'a str),
+    Str { body: &'a str, token: &'a str },
     Open,
     Close,
     Comma,
@@ -750,6 +838,7 @@ impl<'a> CLex<'a> {
                     });
                 }
                 b'"' => {
+                    let tok_start = self.at;
                     let start = self.at + 1;
                     let mut end = start;
                     while end < bytes.len() && bytes[end] != b'"' {
@@ -760,7 +849,38 @@ impl<'a> CLex<'a> {
                         return None;
                     }
                     self.at = end + 1;
-                    return Some(CTok::Str(&text[start..end]));
+                    let Some(token) = text.get(tok_start..self.at) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    return Some(CTok::Str { body: &text[start..end], token });
+                }
+                b'r' if raw_str_hashes(bytes, self.at).is_some() => {
+                    let tok_start = self.at;
+                    let hashes = raw_str_hashes(bytes, tok_start).unwrap_or(0);
+                    let body_start = tok_start + 2 + hashes;
+                    let mut end = body_start;
+                    let mut found = None;
+                    while let Some(&b) = bytes.get(end) {
+                        if b == b'"' {
+                            let after = end + 1;
+                            if bytes.get(after..after + hashes).is_some_and(|s| s.iter().all(|&x| x == b'#')) {
+                                found = Some((end, after + hashes));
+                                break;
+                            }
+                        }
+                        end += 1;
+                    }
+                    let Some((body_end, tok_end)) = found else {
+                        self.bad = true;
+                        return None;
+                    };
+                    let (Some(body), Some(token)) = (text.get(body_start..body_end), text.get(tok_start..tok_end)) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    self.at = tok_end;
+                    return Some(CTok::Str { body, token });
                 }
                 _ if c == b'_' || c.is_ascii_alphanumeric() => {
                     let start = self.at;
@@ -779,6 +899,15 @@ impl<'a> CLex<'a> {
     }
 }
 
+/// If `bytes[at..]` starts a raw string literal (`r"..."` or `r#"..."#`), returns its `#` count.
+fn raw_str_hashes(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut hashes = 0usize;
+    while bytes.get(at + 1 + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    (bytes.get(at + 1 + hashes) == Some(&b'"')).then_some(hashes)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Attributes.
 
@@ -789,11 +918,17 @@ pub struct Attrs<'t, 'a> {
     pub cfg_attrs: u32,
     /// `cfg` and `cfg_attr` predicates that did not read ([`Cfg::eval`]): each taken as false.
     pub cfg_unread: u32,
+    /// `version(..)` was used in `cfg` / `cfg_attr` without `#![feature(cfg_version)]`.
+    pub cfg_version_gated: bool,
     pub path: Option<&'t str>,
     pub derives: AVec<'a, &'t str>,
     pub macro_export: bool,
     pub local_inner: bool,
     pub macro_use: bool,
+    /// Bare `#[macro_use]` (without an allowlist): imports every exported macro.
+    pub macro_use_all: bool,
+    /// Names listed in `#[macro_use(name1, name2)]` attributes on this item.
+    pub macro_use_names: AVec<'a, &'t str>,
     pub lang: Option<&'t str>,
     /// `lang = <macro call>`, read by [`read_call`] where the edition is known.
     pub lang_call: Option<AttrCall<'t>>,
@@ -909,11 +1044,14 @@ impl<'a> Attrs<'_, 'a> {
             cfg_ok: true,
             cfg_attrs: 0,
             cfg_unread: 0,
+            cfg_version_gated: false,
             path: None,
             derives: AVec::new_in(alloc),
             macro_export: false,
             local_inner: false,
             macro_use: false,
+            macro_use_all: false,
+            macro_use_names: AVec::new_in(alloc),
             lang: None,
             lang_call: None,
             path_call: None,
@@ -1199,6 +1337,9 @@ pub fn item_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, item: &Item,
             continue;
         }
         cfg.attr(&mut attrs, strip_attr(item.text(text, attr.range)), &mut stack);
+        if !attrs.cfg_ok {
+            break;
+        }
     }
     attrs
 }
@@ -1222,6 +1363,60 @@ pub fn file_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &'t st
         }
     }
     attrs
+}
+
+/// Whether a file's inner attributes enable `#![feature(<feature>)]` (directly or via an active
+/// `#![cfg_attr(..., feature(<feature>))]`), collected independently of crate-level `#![cfg(...)]`
+/// attributes so `#![cfg(version("..."))]` written before `#![feature(cfg_version)]` still sees
+/// the feature gate (matching rustc's crate-feature collection before cfg stripping).
+pub fn file_enables_feature(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &str, feature: &str, alloc: Alloc<'_>) -> bool {
+    let mut stack: AVec<'_, &str> = AVec::new_in(alloc);
+    for attr in outline.file_attrs() {
+        if attr.kind == AttrKind::Doc {
+            continue;
+        }
+        let mut next = Some(strip_attr(attr.range.of(text)));
+        stack.clear();
+        loop {
+            let content = match next.take() {
+                Some(it) => it,
+                None => match stack.pop() {
+                    Some(it) => it,
+                    None => break,
+                },
+            };
+            let content = skip_attr_trivia(content);
+            if content.is_empty() {
+                continue;
+            }
+            match prelude_attr(head(content)) {
+                "feature" => {
+                    if SplitTop::new(args(content)).any(|f| f.trim() == feature) {
+                        return true;
+                    }
+                }
+                "cfg_attr" => {
+                    let mut parts = SplitTop::new(args(content));
+                    let Some(predicate) = parts.next() else { continue };
+                    if cfg.eval(predicate) == Some(true) {
+                        let start = stack.len();
+                        for part in parts {
+                            let part = part.trim();
+                            if !part.is_empty() {
+                                stack.push(part);
+                            }
+                        }
+                        if let Some(tail) = stack.get_mut(start..) {
+                            tail.reverse();
+                        }
+                    }
+                }
+                "unsafe" => next = Some(args(content).trim()),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1618,6 +1813,8 @@ pub enum WalkNote<'t, 'a> {
     TooManyModules { at: Loc },
     /// A `#[path = <macro call>]` that does not read to a string: the module is not walked.
     PathValueRefused { at: Loc, refusal: AttrValueRefusal<'t> },
+    /// `#[cfg(version(..))]` used without `#![feature(cfg_version)]` at the crate root.
+    UnstableCfgVersion { at: Loc },
 }
 
 impl fmt::Display for WalkNote<'_, '_> {
@@ -1629,6 +1826,7 @@ impl fmt::Display for WalkNote<'_, '_> {
             WalkNote::PathFileNotFound { .. } => "module: #[path] file not found",
             WalkNote::TooManyModules { .. } => "module: more modules than the walk takes",
             WalkNote::PathValueRefused { .. } => "module: #[path] value is a macro call that does not read to a string",
+            WalkNote::UnstableCfgVersion { .. } => "module: #[cfg(version(..))] requires #![feature(cfg_version)]",
         })
     }
 }
@@ -1796,6 +1994,9 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
         missing: AVec::new_in(alloc),
     };
     let root_attrs = file_attrs(cfg, files.outline(root), files.text(root), alloc);
+    if root_attrs.cfg_version_gated {
+        tree.notes.push(WalkNote::UnstableCfgVersion { at: Loc { file: root, offset: 0 } });
+    }
     let root_dir = joined(root_dir, &[], alloc);
     tree.modules.push(Module {
         key: root_key(krate),
@@ -1823,6 +2024,9 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
         for (idx, child) in o.children(item) {
             let ItemDetail::Mod { inline, .. } = child.detail else { continue };
             let mut attrs = item_attrs(cfg, o, child, text, alloc);
+            if attrs.cfg_version_gated {
+                tree.notes.push(WalkNote::UnstableCfgVersion { at: Loc { file, offset: child.range.start } });
+            }
             if !attrs.cfg_ok {
                 continue;
             }
@@ -1907,6 +2111,9 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 continue;
             };
             let fattrs = file_attrs(cfg, files.outline(cfile), files.text(cfile), alloc);
+            if fattrs.cfg_version_gated {
+                tree.notes.push(WalkNote::UnstableCfgVersion { at: Loc { file: cfile, offset: 0 } });
+            }
             if !fattrs.cfg_ok {
                 continue;
             }
@@ -2147,9 +2354,18 @@ pub struct BodySrc<'t> {
 }
 
 impl<'t> BodySrc<'t> {
-    /// The entry for an item of `detail` and `text`, if its body may write an impl.
+    /// The entry for an item of `detail` and `text`, if its body or head const blocks may
+    /// write an item or macro block.
+    ///
+    /// For `Impl`, `header` is the impl header without its `{ ... }` assoc-item body; for
+    /// `Trait`, `blaze_file_items::nested::trait_head(text)` strips its `{ ... }` assoc-item
+    /// body; for every other item form (`Fn`, `Const`, `Static`, `TypeAlias`, `TraitAlias`,
+    /// `Struct`, `Enum`, `Union`, and associated members), the whole item text is scanned.
+    #[expect(clippy::too_many_arguments, reason = "internal body source constructor forwarding lowering fields")]
     fn of(
         detail: ItemDetail,
+        sig: &'t str,
+        impl_header: Option<&'t str>,
         key: ItemKey,
         module: ItemKey,
         text: &'t str,
@@ -2160,22 +2376,54 @@ impl<'t> BodySrc<'t> {
         marks: Option<crate::crate_roots::TextMarks<'t>>,
         tokens: FragmentTokens<'_, 't>,
     ) -> Option<BodySrc<'t>> {
-        let holds = matches!(
-            detail,
-            ItemDetail::Fn { body_holds_items: true } | ItemDetail::Const { body_holds_items: true } | ItemDetail::Static { body_holds_items: true }
-        );
-        // The words of the items that make a block a module
-        // (`blaze_file_items::nested::NestedKind::makes_module`): a body without one costs
-        // eight substring searches and no scan. A trait declared in a block makes one too
-        // (core's `Write::write_fmt` declares `trait SpecWriteFmt` in its body), and a `mod`
-        // and an `extern crate` (whose first word is `extern`).
-        // A `!` too: a statement call may declare items (crate::expanded_blocks); the scan
-        // decides whether one is in statement position. The one test, shared with the names
-        // digest (`blaze_file_items::nested::may_write_block`, lane CX19).
-        (holds && blaze_file_items::nested::may_write_block(text)).then(|| BodySrc {
+        let scan_text: &'t str = match detail {
+            ItemDetail::Fn { body_holds_items }
+            | ItemDetail::Const { body_holds_items }
+            | ItemDetail::Static { body_holds_items } => {
+                if (body_holds_items && blaze_file_items::nested::may_write_block(text))
+                    || blaze_file_items::nested::has_writing_block(sig)
+                {
+                    text
+                } else {
+                    return None;
+                }
+            }
+            ItemDetail::TypeAlias | ItemDetail::TraitAlias => {
+                if blaze_file_items::nested::has_writing_block(text) {
+                    text
+                } else {
+                    return None;
+                }
+            }
+            ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => {
+                if blaze_file_items::nested::adt_has_writing_block(text) {
+                    text
+                } else {
+                    return None;
+                }
+            }
+            ItemDetail::Trait => {
+                let head = blaze_file_items::nested::trait_head(text);
+                if blaze_file_items::nested::has_writing_block(head) {
+                    head
+                } else {
+                    return None;
+                }
+            }
+            ItemDetail::Impl => {
+                let header = impl_header?;
+                if blaze_file_items::nested::has_writing_block(header) {
+                    header
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        Some(BodySrc {
             key,
             module,
-            text,
+            text: scan_text,
             loc,
             written,
             included_dir: None,
@@ -2263,6 +2511,8 @@ pub enum LowerNoteKind<'t> {
     AttrValueRefused(AttrValueRefusal<'t>),
     /// A generated macro definition mixes `$crate` tokens from two different crates (token-mark-3).
     MixedDollarCrate,
+    /// `#[cfg(version(..))]` used without `#![feature(cfg_version)]` at the crate root (E0658).
+    UnstableCfgVersion,
 }
 
 impl fmt::Display for LowerNoteKind<'_> {
@@ -2282,6 +2532,7 @@ impl fmt::Display for LowerNoteKind<'_> {
             LowerNoteKind::UnhandledItem { syntax } => write!(f, "unhandled item form: {:?}", syntax_kind(*syntax)),
             LowerNoteKind::AttrValueRefused(refusal) => write!(f, "{refusal}"),
             LowerNoteKind::MixedDollarCrate => f.write_str("macro definition mixes `$crate` from different crates"),
+            LowerNoteKind::UnstableCfgVersion => f.write_str("`cfg(version(..))` requires `#![feature(cfg_version)]`"),
         }
     }
 }
@@ -2298,6 +2549,14 @@ pub struct LowerNote<'t> {
     pub in_expansion: bool,
 }
 
+/// One `#[macro_use] extern crate` lowered from a fragment: the dependency name written and an
+/// optional selective allowlist (`None` = bare `#[macro_use]`, `Some(names)` = `#[macro_use(..)]`).
+#[derive(Debug)]
+pub struct MacroUseImport<'t, 'a> {
+    pub name: &'t str,
+    pub only: Option<AVec<'a, &'t str>>,
+}
+
 /// One fragment lowered: a module's own text, or one call's expansion.
 #[derive(Debug)]
 pub struct Lowered<'t, 'a, 's> {
@@ -2310,8 +2569,8 @@ pub struct Lowered<'t, 'a, 's> {
     /// Where each of `decls.uses` is written, by index.
     pub use_locs: AVec<'a, Loc>,
     pub prelude: Option<PreludeImport<'t, 'a>>,
-    /// The crates of `#[macro_use] extern crate x;` items, by the name written.
-    pub macro_use: AVec<'a, &'t str>,
+    /// The crates of `#[macro_use] extern crate x;` items, by the name written and optional allowlist.
+    pub macro_use: AVec<'a, MacroUseImport<'t, 'a>>,
     /// Each item's text (an impl's too).
     pub texts: AVec<'s, ItemText<'t>>,
     /// The items and members whose body may write an impl in a block ([`BodySrc`]).
@@ -2558,8 +2817,14 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
     // cfg.attr.crate-level-attrs: "removing all of the following crate contents"). The walk
     // keeps no module file whose `#![cfg]` is false, so this is the crate root's: the crate
     // exists and is empty (a proc-macro crate's harness lists nothing).
-    if fragment.items.is_none() && fragment.depth == 0 && matches!(fragment.at, Where::File(_)) && !file_attrs(low.cfg, outline, low.text, scratch).cfg_ok {
-        return low.out;
+    if fragment.items.is_none() && fragment.depth == 0 && matches!(fragment.at, Where::File(_)) {
+        let fattrs = file_attrs(low.cfg, outline, low.text, scratch);
+        if fattrs.cfg_version_gated {
+            low.note(LowerNoteKind::UnstableCfgVersion, 0, "cfg(version(..))");
+        }
+        if !fattrs.cfg_ok {
+            return low.out;
+        }
     }
     // A macro crate's module list: the root's fragment declares each macro it names.
     if let ProcDecls::Module { here } = low.procs {
@@ -2703,6 +2968,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 continue;
             }
             self.cfg.attr(&mut attrs, strip_attr(item.text(self.text, attr.range)), &mut self.stack);
+            if !attrs.cfg_ok {
+                break;
+            }
         }
         // The item's taker: the first attribute that takes it whose first segment is none of the
         // crate's tools (a tool the root registers included: the Reference, `attributes.tool`).
@@ -2787,6 +3055,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     fn item(&mut self, idx: ItemIndex, item: &Item) -> bool {
         let text = self.text;
         let attrs = self.attrs(item);
+        if attrs.cfg_version_gated {
+            self.note(LowerNoteKind::UnstableCfgVersion, item.range.start, "cfg(version(..))");
+        }
         if !attrs.cfg_ok {
             // A function-like call's place still counts: calls have no name, so a call's key is
             // its place among its owner's calls, and the body side numbers a block's calls from
@@ -2915,7 +3186,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             let loc = self.loc(at);
             self.out.langs.push(LangSrc { name: lang, key, loc });
         }
-        if let Some(body) = BodySrc::of(item.detail, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
+        let impl_header = matches!(item.detail, ItemDetail::Impl).then(|| self.impl_header(item));
+        if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), impl_header, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
             self.out.bodies.push(body);
         }
         match item.detail {
@@ -2995,7 +3267,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 self.assoc(Some(idx), key);
             }
             ItemDetail::Impl => {
-                let header = self.impl_header(item);
+                let header = impl_header.unwrap_or_else(|| self.impl_header(item));
                 let loc = self.loc(at);
                 self.out.impls.push(ImplSrc { module: self.module, key, header, loc, marks: self.marks });
                 self.assoc(Some(idx), key);
@@ -3070,12 +3342,28 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     Rename::To("_") => Rename::Underscore,
                     other => other,
                 };
-                if attrs.macro_use {
-                    if let ExternTarget::Dep(written) = target {
-                        self.out.macro_use.push(written);
+                let pos = self.next_pos();
+                let macro_use = if !attrs.macro_use {
+                    MacroUse::None
+                } else if attrs.macro_use_all {
+                    MacroUse::All
+                } else {
+                    let mut names = AVec::from_slice_in(&attrs.macro_use_names, self.alloc);
+                    names.sort_unstable();
+                    names.dedup();
+                    MacroUse::Only(names)
+                };
+                if let ExternTarget::Dep(written) = target {
+                    match &macro_use {
+                        MacroUse::None => {}
+                        MacroUse::All => self.out.macro_use.push(MacroUseImport { name: written, only: None }),
+                        MacroUse::Only(names) => self.out.macro_use.push(MacroUseImport {
+                            name: written,
+                            only: Some(AVec::from_slice_in(names, self.alloc)),
+                        }),
                     }
                 }
-                self.out.decls.extern_crates.push(ExternCrateDecl { target, rename, vis });
+                self.out.decls.extern_crates.push(ExternCrateDecl { target, rename, vis, macro_use, pos });
             }
             ItemDetail::ExternBlock { .. } => return true,
             ItemDetail::MacroRules { exported } => {
@@ -3234,12 +3522,14 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// `None`, this fragment's top-level entries (an expansion of a call in the owner's body:
     /// the Reference, "Macro invocation": a macro may be invoked where an associated item is
     /// expected, inside `impl` and `trait` blocks, and expands to zero or more associated
-    /// items). A member that is itself a macro call is declared like a module's call
-    /// ([`Lower::fn_like_call`]) with `parent_key` as its owner: the fill expands it through
-    /// the same hook, and what it writes joins `parent_key`'s members, a call it writes in turn
-    /// the same way. A named member is keyed by its owner, kind and name wherever it is
-    /// written; a call written by an expansion by that expansion's call (its owner's own calls
-    /// are counted in the owner's body, an expansion's in its own text).
+    /// items). A member that is itself a macro call, or that carries an attribute macro, is
+    /// declared like a module's call ([`Lower::fn_like_call`], [`Lower::item`]) with
+    /// `parent_key` as its owner: the fill expands it through the same hook, and what it writes
+    /// joins `parent_key`'s members, a call it writes in turn the same way (an item taken by an
+    /// attribute macro is replaced by its expansion, never kept beside it). A named member is
+    /// keyed by its owner, kind and name wherever it is written; a call written by an expansion
+    /// by that expansion's call (its owner's own calls are counted in the owner's body, an
+    /// expansion's in its own text).
     fn assoc(&mut self, parent: Option<ItemIndex>, parent_key: ItemKey) {
         let outline = self.outline;
         let text = self.text;
@@ -3247,20 +3537,41 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let mut members = AVec::new_in(self.alloc);
         for (idx, item) in outline.children(parent) {
             let attrs = self.attrs(item);
+            if attrs.cfg_version_gated {
+                self.note(LowerNoteKind::UnstableCfgVersion, item.range.start, "cfg(version(..))");
+            }
             if !attrs.cfg_ok {
                 continue;
             }
             let name = item.name.map(|r| unraw(item.text(text, r)));
+            let whole = &text[item.range.start as usize..item.range.end as usize];
+            if let Some(path) = attrs.attr_macro {
+                // The item is the call's input: what it declares is the expansion's (any later
+                // attribute macros too, lowered from the expansion with `members_of = Some(parent_key)`).
+                let at = item.range.start;
+                let call_owner = written_by.unwrap_or(parent_key);
+                let call = self.key(call_owner, "attr", path);
+                let Some(parsed) = parse_path_marked_in(path, self.krate, &|s| self.mark_of(s), self.scratch, self.alloc) else {
+                    self.note(LowerNoteKind::AttrMacroNotLowered { attr: path }, at, name.unwrap_or("_"));
+                    continue;
+                };
+                let pos = self.next_pos();
+                self.out.decls.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call });
+                let place = self.call_in_text(idx, item, whole);
+                let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
+                let src = CallSrc { module: self.module, owner: Some(parent_key), name: path, input: whole, kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit: false, place, tokens, answered: 0, on: None };
+                self.out.calls.push((call, src));
+                continue;
+            }
             let is_call = matches!(item.detail, ItemDetail::MacroCall { .. });
             let key_owner = match written_by {
                 Some(call) if is_call => call,
                 _ => parent_key,
             };
             let key = self.key(key_owner, "assoc", name.unwrap_or(""));
-            let whole = &text[item.range.start as usize..item.range.end as usize];
             members.push(Member { key, name, item: idx, detail: item.detail, text: whole, written_by });
             self.attr_checks(idx, item.range.start, &attrs.checks);
-            if let Some(body) = BodySrc::of(item.detail, key, self.module, whole, self.loc(item.range.start), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
+            if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), None, key, self.module, whole, self.loc(item.range.start), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
                 self.out.bodies.push(body);
             }
             if is_call {
@@ -3369,9 +3680,9 @@ pub struct RootInput<'r, 't, 'a> {
     /// The root's `#[prelude_import]`.
     pub prelude_import: Option<&'r PreludeImport<'t, 'a>>,
     /// The root's `extern crate` items (the injected one included).
-    pub extern_crates: &'r [ExternCrateDecl<&'t str, Path<'a, &'t str>>],
-    /// The root's `#[macro_use] extern crate` names, in order.
-    pub macro_use: &'r [&'t str],
+    pub extern_crates: &'r [ExternCrateDecl<&'t str, Path<'a, &'t str>, AVec<'a, &'t str>>],
+    /// The root's `#[macro_use] extern crate` items, in order.
+    pub macro_use: &'r [MacroUseImport<'t, 'a>],
     /// Every `#[macro_export]` `macro_rules!` of the crate's text, in module order.
     pub macro_exports: &'r [(&'t str, ItemKey, MacroShapes)],
 }
@@ -3475,9 +3786,12 @@ pub fn crate_root<'t, 'a>(
     let mut cr = CrateRootBuilder::new_in(head, alloc);
     // The root's language features (the record sorts them).
     cr.features.extend_from_slice(&attrs.features);
-    // The extern prelude: the graph's, and the root's `extern crate` items (rustc adds an
-    // `extern crate` at the root to it, `extern crate self as name` too).
-    let mut externs: AVec<'a, (&'t str, ItemKey)> = AVec::from_slice_in(&plan.extern_prelude, alloc);
+    // The extern prelude: the root's non-macro `extern crate` items shadow the graph's
+    // `--extern` prelude of the same name (Reference `names.preludes.extern`), and earlier root
+    // declarations win over later ones (including the injected `std`/`core` item appended last
+    // in 2015). Put root `extern crate` bindings ahead of `plan.extern_prelude` and sort stably
+    // by name only so `dedup_by_key` never depends on `ItemKey` order.
+    let mut externs: AVec<'a, (&'t str, ItemKey)> = AVec::with_capacity_in(input.extern_crates.len() + plan.extern_prelude.len(), alloc);
     for e in input.extern_crates {
         let target = match e.target {
             ExternTarget::SelfCrate => Some(root),
@@ -3498,23 +3812,23 @@ pub fn crate_root<'t, 'a>(
             _ => {}
         }
     }
-    externs.sort();
+    externs.extend_from_slice(&plan.extern_prelude);
+    externs.sort_by(|a, b| a.0.cmp(b.0));
     externs.dedup_by_key(|it| it.0);
     cr.extern_prelude.extend_from_slice(&externs);
     cr.deps.extend_from_slice(&plan.deps);
     // The `#[macro_use]` prelude: the injected crate's, then the root's `#[macro_use] extern
     // crate` items in order.
     if let Some(injected) = plan.macro_use {
-        cr.macro_use.push(injected);
+        cr.macro_use.push(MacroUseCrate::all(injected));
     }
-    for &name in input.macro_use {
-        match plan.deps.iter().find(|d| d.name == name) {
+    for entry in input.macro_use {
+        match plan.deps.iter().find(|d| d.name == entry.name) {
             Some(d) => {
-                if !cr.macro_use.contains(&d.root) {
-                    cr.macro_use.push(d.root);
-                }
+                let only = entry.only.as_ref().map(|names| AVec::from_slice_in(names, alloc));
+                cr.macro_use.push(MacroUseCrate { root: d.root, only });
             }
-            None => notes.push(RootNote::MacroUseNotInGraph { name }),
+            None => notes.push(RootNote::MacroUseNotInGraph { name: entry.name }),
         }
     }
     let mut exports: AVec<'a, (&'t str, ItemKey, MacroShapes)> = AVec::new_in(alloc);

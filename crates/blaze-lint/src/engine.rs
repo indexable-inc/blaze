@@ -956,8 +956,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let word_id = t.word;
         if word_id == NO_WORD {
             // No rule reads this word (every word below is in the table, a compile-time check
-            // in sequences.rs): only a recursive call, `match` discriminant table, or
-            // `#[proc_macro*]` attribute can be its use.
+            // in sequences.rs): only a recursive call, `match` discriminant table,
+            // `#[proc_macro*]` attribute, or direct `blaze_sys` syscall path in a sans-IO core
+            // can be its use.
             self.defining = false;
             let len = t.end - t.start;
             if len == 5 && self.rules.runs(Rule::HandWrittenDerivable) && self.str_of(t) == "match" {
@@ -969,6 +970,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && self.back(i, 2).is_some_and(|b| b.k == K::P(b'#'))
             {
                 self.push(Template::ProcMacroDef, self.toks[i - 2].start, t.end, None);
+            } else if len == 9
+                && self.scope.sans_io
+                && self.rules.runs(Rule::SansIoCore)
+                && self.str_of(t) == "blaze_sys"
+                && !self.method(i)
+                && (self.colons_at(i + 1)
+                    || (self.in_use && self.is_word(self.back(i, 1), "use"))
+                    || (self.is_word(self.back(i, 1), "crate") && self.is_word(self.back(i, 2), "extern")))
+            {
+                self.cost.add(Rule::SansIoCore);
+                self.push(Template::SansIoPath, t.start, t.end, None);
             }
             if self.rules.runs(Rule::Recursion) {
                 self.cost.add(Rule::Recursion);
@@ -2374,6 +2386,32 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         root
     }
 
+    /// Whether a segment of the prefix of a `use` group enclosing token `i` is `std` or `bstd`,
+    /// at any depth and at any place in the prefix: `fs` in `use std::{fs}` and `os` in
+    /// `use super::std::{os::unix::net::UnixStream}` or `use bstd::{os::Fd}` are; `net` in
+    /// `use core::{net::IpAddr}` and `os` in `use crate::foo::{os::Target}` are not.
+    fn use_group_through_std(&self, i: usize) -> bool {
+        let mut entry = i;
+        // Bounded: each turn moves `entry` to the first segment of an enclosing group's prefix,
+        // strictly before it, so toward token 0.
+        while let Some(head) = self.use_group_prefix(entry) {
+            let mut seg = head;
+            // Bounded: each turn steps one segment forward, and the prefix ends before `entry`.
+            while seg < entry {
+                let t = self.toks[seg];
+                if t.word == W_STD || self.str_of(t) == "bstd" {
+                    return true;
+                }
+                if !self.colons_at(seg + 1) {
+                    break;
+                }
+                seg += 3;
+            }
+            entry = head;
+        }
+        false
+    }
+
     /// One level of [`Pass::use_group_root`]: when token `i` starts an entry of a braced group
     /// (after its `{` or a `,`), the first segment of the path before the nearest enclosing
     /// prefixed `{` (`core` for `net` in `core::{fmt, net::IpAddr}`; `a` in `a::b::{..}`).
@@ -2531,14 +2569,16 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         any
     }
 
-    /// In a sans-IO core, a word of [`SANS_IO_WORDS`]: a path through an IO module of std
-    /// (`std::fs`, `fs::` as a path's head, or an entry of a `use` group whose tree is rooted in
-    /// `std`, by [`Pass::use_group_root`]: `use core::{fmt, net::IpAddr}` is not reported, `fs` in
-    /// `use std::{fs, io}` is), an IO type or system-call crate, `File::open`
-    /// and its kin, a blocking call (`.recv()`, `.join()`, `.lock()` with no argument, `.wait(`,
-    /// `block_on(`), the wall clock (`Instant::now`, `SystemTime::now`), a print macro. A bare head
-    /// `io::` is not reported in a file that declares or imports `io` as its own module
-    /// ([`crate::OwnHeads`], in the scope): there the name cannot be std's.
+    /// In a sans-IO core, a word of [`SANS_IO_WORDS`]: a path through an IO module of std/bstd
+    /// (`std::fs`, `bstd::os`, `fs::` as a path's head, or an entry of a `use` group whose tree is
+    /// rooted in `std` or `bstd`, by [`Pass::use_group_root`]: `use core::{fmt, net::IpAddr}` and
+    /// `use crate::foo::{os::Target}` are not reported, `fs` in `use std::{fs, io}` is), an IO
+    /// type or system-call crate, `File::open` and its kin, a blocking call (`.recv()`, `.join()`,
+    /// `.lock()` with no argument, `.wait(`, `block_on(`), the wall clock (`Instant::now`,
+    /// `SystemTime::now`), a print macro. A bare head `io::` is not reported in a file that
+    /// declares or imports `io` as its own module ([`crate::OwnHeads`], in the scope): there the
+    /// name cannot be std's. Pure non-IO FFI representation paths (`os::raw::*`,
+    /// `os::unix::ffi::*`, `os::wasi::ffi::*`, `os::windows::ffi::*`) are exempt.
     fn sans_io_word(&mut self, i: usize, t: Tok, word_id: u8, class: u16) {
         let next = self.tok(i + 1);
         let open_next = matches!(next, Some(n) if n.k == K::P(b'('));
@@ -2547,21 +2587,26 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 return;
             }
             let w = self.str_of(t);
-            let after_std = self.colons_before(i) && matches!(self.back(i, 3), Some(p) if p.word == W_STD);
+            let after_std_or_bstd = self.colons_before(i)
+                && matches!(self.back(i, 3), Some(p) if p.word == W_STD || self.str_of(p) == "bstd");
             // An entry of a `use` group takes the whole tree's head (`use core::{fmt, net::IpAddr}`
-            // is `core::net`; `use std::{fs, net::TcpStream}` is `std::fs` and `std::net`).
+            // is `core::net`; `use std::{fs, net::TcpStream}` is `std::fs` and `std::net`;
+            // `use crate::foo::{os::Target}` is the crate's own; `use super::std::{os::..}` is std's).
             let reported = match self.use_group_root(i) {
-                Some(root) => self.toks[root].word == W_STD,
+                Some(_) => self.use_group_through_std(i),
                 None => {
                     // A bare head is std's only when the file does not make that name its own
                     // (`mod io;`, `use crate::io;`: the scope's `own_heads`, read by `OwnHeads::read`).
                     let own =
                         IO_MODULES.iter().position(|m| *m == w).is_some_and(|at| self.scope.own_heads.0 & (1 << at) != 0);
                     let head = !self.colons_before(i) && self.colons_at(i + 1) && !own;
-                    after_std || head
+                    after_std_or_bstd || head
                 }
             };
             if !reported {
+                return;
+            }
+            if w == "os" && self.is_pure_os_ffi_path(i) {
                 return;
             }
             (Template::SansIoPath, t.end)
@@ -2608,6 +2653,22 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         };
         self.push(template, t.start, end, None);
+    }
+
+    /// True when token `i` (`os`) starts a pure non-IO FFI representation path:
+    /// `os::raw::*` (C primitive type aliases) or `os::{unix,wasi,windows}::ffi::*`
+    /// (zero-syscall `OsStrExt` / `OsStringExt` byte-slice conversions).
+    fn is_pure_os_ffi_path(&self, i: usize) -> bool {
+        if !self.colons_at(i + 1) {
+            return false;
+        }
+        match self.word(self.tok(i + 3)) {
+            Some("raw") => true,
+            Some("unix" | "wasi" | "windows") => {
+                self.colons_at(i + 4) && self.word(self.tok(i + 6)) == Some("ffi")
+            }
+            _ => false,
+        }
     }
 
     // ---- locks (D179) -------------------------------------------------------------------

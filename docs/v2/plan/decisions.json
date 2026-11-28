@@ -1882,6 +1882,14 @@
    "recommended": "One flow pass for both marks (a must-handle error is a linear value in its Err state with two extra consumers), the stricter reading wherever a fact is unknown (rule 6 abandonment unbuilt: `?` with a live value is an error; `Err(_)` consumes nothing; closures refused), and a refusal, never a pass, for a fact not read or a bound reached.",
    "why": "Phase 1 would be deleted the day phase 2 lands (rule 24) and needs typeck registration outside the lane; the flow is already lowered for the borrow check, so the drop points (scope end, temporaries, overwrite, `?`) come for free; elaborating DropWith needs the builder to insert calls on the flow, which no lowering does yet, so refusing by name is the sound subset. The one lenient hole: blaze-lower keeps no attribute on a generic parameter, so rule 4's admission cannot be read and a marked value moved into any call counts as consumed.",
    "state": "decided by the linearity lane 2026-11-27; written, not compiled or run; needs: generic-parameter attributes in blaze-lower (rule 4), `linear`/`must_handle` added to borrows.rs reads_regions' exemptions, blaze-surface tests.rs's attribute-state assertion updated"
+  },
+  {
+   "id": "D234",
+   "date": "2026-11-27",
+   "decision": "Proper sans-IO for bstd (docs/v2/plan/design/sans-io-machines.md). Logic returns a typed request and is resumed with that request's answer; only a driver performs requests. An explicit state machine is one type per state with an ordinary impl whose signature carries what it asks (`type Asks`) and every state it may go to (`type Next = A | B | Fail<E>`); no macro, no new syntax; a state reaches every declared target and only those, is resumed only with its request's answer, and is consumed by its transition. Open resources are handles (slot, generation), private to a linear capability; closing is a request, never a `Drop`. Capability methods build a request and never wait; `cx.run` performs one from driver code; `drive` is the one loop. A direct-style function may be compiled into a machine, under the rule that it holds no borrow of its own local across a suspension point; explicit machines are the default for anything with branching, retries, timeouts or several inputs. Every tradeoff is weighed for a model writing and reading the code, not a person.",
+   "recommended": "The id skips D219 to D233, which are taken on the branch dedup-1127 and reach main as its pieces merge.",
+   "why": "bstd's calls wait for their completion, so their callers are blocked on IO and are not sans-IO cores: 232 public call-and-wait functions, 6 of bstd's 318 files marked sans-IO, and direct IO inside logic across the crates that do IO (2026-11-27 counts). `async` was rejected: an ambient reactor, `Pin`, and states and edges that no signature shows.",
+   "state": "decided by the owner 2026-11-27; the plan is written, the interface crate and typed requests are being written on dedup-1127"
   }
  ]
 }

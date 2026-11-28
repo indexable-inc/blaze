@@ -14,9 +14,9 @@
 //!
 //! 1. `src/rules/<name>.rs` holding `pub(crate) const RULE: Module = Module { .. };` and its
 //!    tests (`#[cfg(test)] mod tests`, using [`tests::found`]).
-//! 2. lib.rs: the next free id after the last row of `enum Rule` (`MyRule = 58,` after
-//!    `RawKeyBytes = 57`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
-//!    (`MyRule = 1058,`). Lanes that add rules at once take ids in the order they commit.
+//! 2. lib.rs: the next free id after the last row of `enum Rule` (`MyRule = 60,` after
+//!    `SuspendInSansIo = 59`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
+//!    (`MyRule = 1060,`). Lanes that add rules at once take ids in the order they commit.
 //! 3. Here: `mod <name>;` and `&<name>::RULE,` at the end of [`MODULES`] (rows in id order).
 //! 4. blaze-lint-defs `lints.rs`: the tool lint `blaze::<lint>` (so `#![deny(blaze::<lint>)]`
 //!    names a known lint), with its count in that crate's tests.

@@ -689,6 +689,7 @@ fn lit_bytes(kind: LitKind) -> [u8; 2] {
         LitKind::CStr => [8, 0],
         LitKind::CStrRaw(n) => [9, n],
         LitKind::Err => [10, 0],
+        LitKind::DocStrRaw(n) => [11, n],
     }
 }
 
@@ -705,6 +706,7 @@ fn lit_of(tag: u8, n: u8) -> Option<LitKind> {
         8 => LitKind::CStr,
         9 => LitKind::CStrRaw(n),
         10 => LitKind::Err,
+        11 => LitKind::DocStrRaw(n),
         _ => return None,
     })
 }
@@ -775,8 +777,9 @@ fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
 /// only `Cargo.toml`. 6: native bridge preserves non-invisible root subtree delimiters
 /// (`Paren`/`Brace`/`Bracket`) in `FlatTree` replies (e.g. `paste::paste! {{ ... }}`). 7:
 /// `Span::file` of `call_site` / `mixed_site` answered for a written call; the key holds where
-/// each token and the call's path were written.
-pub const HOST_VERSION: u32 = 7;
+/// each token and the call's path were written. 8: doc comments carry provenance
+/// (`LitKind::DocStrRaw`) and arrive as cooked `LitKind::Str` literals.
+pub const HOST_VERSION: u32 = 8;
 
 /// The base of `call`'s record: computed from text, before the run.
 pub fn base_key(module_wasm_sha256: &str, export: &Exported, edition: Edition, call: &ProcCall<'_>) -> ContentId {

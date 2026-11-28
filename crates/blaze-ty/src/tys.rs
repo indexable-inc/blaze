@@ -200,11 +200,12 @@ impl AliasKind {
 /// | 8       | `unsafe`                                                           |
 /// | 9       | C variadic                                                         |
 /// | 10      | an effect row is declared (`expect(..)` / `pure` on the type)      |
-/// | 11..16  | the row: the five [`crate::effect_ty::EffectSet`] words            |
-/// | 16..32  | late-bound variables                                               |
+/// | 11..17  | the row: the six [`crate::effect_ty::EffectSet`] words             |
+/// | 17..32  | late-bound variables (at most `0x7fff`)                            |
 ///
-/// An unmarked Rust `fn` keeps bits 10..16 zero, so its word is what it was before effects
-/// were packed: no persisted header changes meaning.
+/// An unmarked Rust `fn` keeps bits 10..17 zero. The sixth word (`suspend`, D234) moved the
+/// late-bound count from bit 16 to bit 17, so a header with bound variables written before it
+/// reads differently: records holding a `FnHeader` need their schema version bumped.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FnHeader(pub u32);
 
@@ -220,10 +221,12 @@ const EFFECTS_FIELD: u32 = EFFECTS_DECLARED | (EFFECTS_MASK << EFFECTS_SHIFT);
 const ABI_FIELD: u32 = 0xff;
 const UNSAFE_FIELD: u32 = 1 << 8;
 const VARIADIC_FIELD: u32 = 1 << 9;
-const BOUND_VARS_SHIFT: u32 = 16;
-const BOUND_VARS_FIELD: u32 = 0xffff << BOUND_VARS_SHIFT;
+const BOUND_VARS_SHIFT: u32 = 17;
+/// The most late-bound variables a header holds.
+const BOUND_VARS_MAX: u16 = 0x7fff;
+const BOUND_VARS_FIELD: u32 = Cast::<u16, u32>::widen(BOUND_VARS_MAX) << BOUND_VARS_SHIFT;
 
-// The fields are disjoint and cover the word: a sixth effect word would run into the bound
+// The fields are disjoint and cover the word: a seventh effect word would run into the bound
 // variables and stop the build here, not shift them silently.
 const _: () = assert!(EFFECTS_FIELD & (ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD | BOUND_VARS_FIELD) == 0);
 const _: () = assert!(ABI_FIELD & (UNSAFE_FIELD | VARIADIC_FIELD | BOUND_VARS_FIELD) == 0);
@@ -236,6 +239,9 @@ impl FnHeader {
     pub const RUST: FnHeader = FnHeader(0);
 
     pub const fn new(abi: u8, is_unsafe: bool, c_variadic: bool, bound_vars: u16) -> FnHeader {
+        // Invariant `fn_header_bound_vars_fit`: a binder of more than 0x7fff late-bound
+        // variables does not fit the header's 15 bits (bit 16 is the sixth effect word).
+        assert!(bound_vars <= BOUND_VARS_MAX, "fn_header_bound_vars_fit: more than 0x7fff late-bound variables");
         let mut bits = Cast::<u8, u32>::widen(abi);
         if is_unsafe {
             bits |= UNSAFE_FIELD;
@@ -264,7 +270,7 @@ impl FnHeader {
     }
 
     /// The header with `effects` as its declared row (`expect(..)`, `pure`): bit 10 set, bits
-    /// 11..16 the five words; a row declared before is replaced whole.
+    /// 11..17 the six words; a row declared before is replaced whole.
     pub const fn with_effects(self, effects: crate::effect_ty::EffectSet) -> FnHeader {
         let cleared = self.0 & !EFFECTS_FIELD;
         let row = (Cast::<u8, u32>::widen(effects.bits()) & EFFECTS_MASK) << EFFECTS_SHIFT;
@@ -1049,8 +1055,28 @@ impl<'a> Tys<'a> {
 
     /// A structural record of canonical schema hash `schema` and sorted field types `fields`.
     pub fn record(&mut self, schema: u64, fields: List) -> Ty {
-        let s = self.scalar(u128::from(schema));
+        self.record_with_defaults(schema, 0, fields)
+    }
+
+    /// A structural record of canonical schema hash `schema`, optional owner-scoped defaults tag
+    /// `defaults` (0 = anonymous / no owner-scoped defaults), and sorted field types `fields`.
+    /// Structural equality and unification compare only `schema` and `fields`; `defaults` is
+    /// carried through type inference so record literals inherit their expected alias's defaults.
+    pub fn record_with_defaults(&mut self, schema: u64, defaults: u64, fields: List) -> Ty {
+        let packed = u128::from(schema) | (u128::from(defaults) << 64);
+        let s = self.scalar(packed);
         self.intern_ty(ty::RECORD, fields.node().bits(), s)
+    }
+
+    /// The owner-scoped defaults tag of a `ty::RECORD` (0 for non-records or untagged records).
+    pub fn record_defaults_tag(&self, t: Ty) -> u64 {
+        let i = ix(t.0);
+        let Row { kind: k, b, .. } = self.ty.at(i);
+        if k != ty::RECORD {
+            return 0;
+        }
+        let [_, _, _, _, _, _, _, _, b8, b9, b10, b11, b12, b13, b14, b15] = self.scalar_value(b).to_le_bytes();
+        u64::from_le_bytes([b8, b9, b10, b11, b12, b13, b14, b15])
     }
 
     /// A structural tagged union of canonical member types `members`.
@@ -1246,21 +1272,21 @@ mod fn_header_tests {
     use super::FnHeader;
     use crate::effect_ty::EffectSet;
 
-    /// Every row round-trips, a row replaces the one before it whole (the fifth bit, `state`,
-    /// included: a 4-bit clear left bit 15 set), and no other field moves.
+    /// Every row round-trips, a row replaces the one before it whole (the fifth and sixth bits,
+    /// `state` and `suspend`, included: a 4-bit clear left bit 15 set), and no other field moves.
     #[test]
     fn every_row_round_trips_and_replaces_the_last() {
-        let base = FnHeader::new(0xA5, true, true, 0xBEEF);
+        let base = FnHeader::new(0xA5, true, true, 0x7EEF);
         let mut bits = 0u8;
-        while bits < 32 {
+        while bits < 64 {
             let row = EffectSet::from_bits(bits);
             let h = base.with_effects(EffectSet::ALL).with_effects(row);
-            assert_eq!(h.declared_effects(), Some(row), "row {bits:#07b}");
-            assert_eq!((h.abi(), h.is_unsafe(), h.c_variadic(), h.bound_vars()), (0xA5, true, true, 0xBEEF));
+            assert_eq!(h.declared_effects(), Some(row), "row {bits:#08b}");
+            assert_eq!((h.abi(), h.is_unsafe(), h.c_variadic(), h.bound_vars()), (0xA5, true, true, 0x7EEF));
             bits += 1;
         }
         // An unmarked header is the word it always was.
-        assert_eq!(FnHeader::new(0xA5, true, true, 0xBEEF).declared_effects(), None);
+        assert_eq!(FnHeader::new(0xA5, true, true, 0x7EEF).declared_effects(), None);
         assert_eq!(FnHeader::RUST.with_effects(EffectSet::PURE).0, 1 << 10);
     }
 }

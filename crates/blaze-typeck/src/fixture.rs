@@ -1021,6 +1021,8 @@ impl World for Fx {
             &i.clauses
         } else if let Some((_, o)) = self.opaques.iter().find(|(k, _)| *k == item) {
             o
+        } else if let Some(t) = self.traits.iter().find(|t| t.key == item) {
+            &t.supers
         } else {
             &[]
         };
@@ -1738,6 +1740,14 @@ impl Bb {
 
     pub fn await_(&mut self, operand: ExprId) -> ExprId {
         self.e(Expr::Await(operand))
+    }
+
+    pub fn do_expr(&mut self, operand: ExprId) -> ExprId {
+        self.e(Expr::Do(operand))
+    }
+
+    pub fn defer_expr(&mut self, body: ExprId) -> ExprId {
+        self.e(Expr::Defer(body))
     }
 
     /// Makes the body an `async fn`'s, returning `output` (a type of the body's table).

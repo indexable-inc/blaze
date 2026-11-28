@@ -353,41 +353,62 @@ pub enum Rule {
     /// A key digest fed raw bytes or an integer's `MAX` by hand: `blaze::raw_key_bytes`,
     /// rules/raw_key_bytes.rs.
     RawKeyBytes = 57,
+    // ---- typed rules added after the module rules took 49..57: built-in rules ([`Rule::BUILT_IN`])
+    // decided by blaze-typeck, numbered on from the last module rule.
+    /// A reference to a function's own local variable held live across a `.do` suspension point:
+    /// a TYPED rule, decided by `blaze-typeck` (`rules/do_expr.rs`), never by this crate's token
+    /// pass ([`Rule::typed`]). Error at every step ([`Step::levels`]). The lint
+    /// `blaze::local_borrow_across_do`.
+    LocalBorrowAcrossDo = 58,
+    /// A `.do` suspension point inside a `#![blaze::sans_io]` body: a TYPED rule, decided by
+    /// `blaze-typeck` (`rules/capability.rs`), never by this crate's token pass ([`Rule::typed`]).
+    /// Error at every step ([`Step::levels`]). The lint `blaze::suspend_in_sans_io`.
+    SuspendInSansIo = 59,
 }
 
 impl Rule {
     /// How many rules there are: the largest id.
     pub const COUNT: usize = core::mem::variant_count::<Rule>();
 
-    /// Every rule, by id: the built-in rules, then the module rules (rules.rs `MODULES`).
+    /// Every rule, by id: the built-in rules and the module rules (rules.rs `MODULES`), each at
+    /// `id - 1` (the module rules hold 49..57; the built-in rules added after them go on at 58).
     pub const ALL: [Rule; Rule::COUNT] = {
         let mut all = [Rule::Casts; Rule::COUNT];
-        let mut at = 0;
+        let mut filled = [false; Rule::COUNT];
+        let mut b = 0;
         // Bounded: one turn per built-in rule.
-        while at < Rule::BUILT_IN.len() {
-            all[at] = Rule::BUILT_IN[at];
-            at += 1;
+        while b < Rule::BUILT_IN.len() {
+            let r = Rule::BUILT_IN[b];
+            assert!(!filled[r as usize - 1], "a built-in rule's id is taken once");
+            all[r as usize - 1] = r;
+            filled[r as usize - 1] = true;
+            b += 1;
         }
         let mut m = 0;
-        // Bounded: one turn per module rule; a missing or extra row is an index out of bounds,
+        // Bounded: one turn per module rule; an id past the count is an index out of bounds,
         // a compile error.
         while m < rules::MODULES.len() {
-            all[at] = rules::MODULES[m].rule;
-            at += 1;
+            let r = rules::MODULES[m].rule;
+            assert!(!filled[r as usize - 1], "a module rule's id is taken once");
+            all[r as usize - 1] = r;
+            filled[r as usize - 1] = true;
             m += 1;
         }
-        assert!(at == Rule::COUNT, "every rule is a built-in rule or a rules.rs row");
+        assert!(
+            Rule::BUILT_IN.len() + rules::MODULES.len() == Rule::COUNT,
+            "every rule is a built-in rule or a rules.rs row"
+        );
         let mut check = 0;
         // Bounded: one turn per rule. `Levels` and `Cost` index by `id - 1`.
         while check < Rule::COUNT {
-            assert!(all[check] as usize == check + 1, "Rule::ALL is in id order without a gap");
+            assert!(filled[check] && all[check] as usize == check + 1, "Rule::ALL is in id order without a gap");
             check += 1;
         }
         all
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 48] = [
+    const BUILT_IN: [Rule; 50] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -436,6 +457,8 @@ impl Rule {
         Rule::ParallelVecs,
         Rule::CostContract,
         Rule::CapabilityInSansIo,
+        Rule::LocalBorrowAcrossDo,
+        Rule::SuspendInSansIo,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -511,6 +534,8 @@ impl Rule {
             Rule::ParallelVecs => "parallel-vecs",
             Rule::CostContract => "cost-contract",
             Rule::CapabilityInSansIo => "capability-in-sans-io",
+            Rule::LocalBorrowAcrossDo => "local-borrow-across-do",
+            Rule::SuspendInSansIo => "suspend-in-sans-io",
             // A module rule is answered above from its row.
             _ => "",
         }
@@ -560,6 +585,8 @@ impl Rule {
             Rule::ParallelVecs => Some("parallel_vecs"),
             Rule::CostContract => Some("cost_contract"),
             Rule::CapabilityInSansIo => Some("capability_in_sans_io"),
+            Rule::LocalBorrowAcrossDo => Some("local_borrow_across_do"),
+            Rule::SuspendInSansIo => Some("suspend_in_sans_io"),
             _ => None,
         }
     }
@@ -574,7 +601,15 @@ impl Rule {
     /// A typed rule is in no [`RuleSet`] a step makes, so a token record's key never moves with
     /// it; the step turns it on through its level alone ([`Step::levels`]).
     pub const fn typed(self) -> bool {
-        matches!(self, Rule::ArgsInline | Rule::UnsafeOpInUnsafeFn | Rule::CostContract | Rule::CapabilityInSansIo)
+        matches!(
+            self,
+            Rule::ArgsInline
+                | Rule::UnsafeOpInUnsafeFn
+                | Rule::CostContract
+                | Rule::CapabilityInSansIo
+                | Rule::LocalBorrowAcrossDo
+                | Rule::SuspendInSansIo
+        )
     }
 
     /// The rule configuration names `name` ([`Rule::name`]'s spelling), if any.
@@ -1630,6 +1665,8 @@ impl Step {
         };
         levels[Rule::CostContract as usize - 1] = Level::Error;
         levels[Rule::CapabilityInSansIo as usize - 1] = Level::Error;
+        levels[Rule::LocalBorrowAcrossDo as usize - 1] = Level::Error;
+        levels[Rule::SuspendInSansIo as usize - 1] = Level::Error;
         Levels(levels)
     }
 }

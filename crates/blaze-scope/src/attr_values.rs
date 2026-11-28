@@ -34,7 +34,7 @@ use core::fmt::{self, Write as _};
 
 use blaze_expand::origin_column::TextMark;
 use blaze_expand::{
-    Call, CallKind, CallSite, Ctx, Delim, Eager, ExpandCx, ExpandError, Expanded, Failed, Inside, LexError, LitKind, NestedKind, ReadAnswer,
+    Call, CallKind, CallSite, Delim, Eager, ExpandCx, ExpandError, Expanded, Failed, Inside, LexError, LitKind, NestedKind, ReadAnswer,
     ReadKind, StreamError, TokenKind, TokenStream, attr_literal, call_key, expand, lex, write_token, write_tokens,
 };
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -416,9 +416,16 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
         }
     }
 
-    fn macro_use(self, i: usize) -> Option<ItemKey> {
+    fn macro_use_len(self) -> usize {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use(root, i),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use_len(root),
+            ValueRoot::Dep { .. } => 0,
+        }
+    }
+
+    fn macro_use(self, i: usize, name: &'a str) -> Option<(ItemKey, bool)> {
+        match self {
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'w, &'a str> as RootRead<&'a str>>::macro_use(root, i, name),
             ValueRoot::Dep { .. } => None,
         }
     }
@@ -634,12 +641,19 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
         }
         let token = stream.tokens()[lo];
         match token.kind {
-            TokenKind::Literal { kind: LitKind::Str | LitKind::StrRaw(_), suffix_len: 0, .. } => {
+            TokenKind::Literal {
+                kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
+                suffix_len: 0,
+                ..
+            } => {
                 let mut text = AString::new_in(self.alloc());
                 write_token(stream, &token, &mut text);
                 attr_literal(&text, self.edition, self.bump).map_err(|_| self.refused(ValueWhy::Escape))
             }
-            TokenKind::Literal { kind: LitKind::Str | LitKind::StrRaw(_), .. } => Err(self.refused(ValueWhy::Suffixed)),
+            TokenKind::Literal {
+                kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
+                ..
+            } => Err(self.refused(ValueWhy::Suffixed)),
             _ => Err(self.refused(ValueWhy::NotAString)),
         }
     }
@@ -733,8 +747,9 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                     return Err(self.refused(ValueWhy::Definition { mac, note }));
                 }
             };
-            let args = cur_stream.copy_in(cur_at.open + 1..cur_at.close, alloc).map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
-            let site = CallSite { edition: self.edition, panic_edition: self.edition, ctx: Ctx::root(self.edition) };
+            let mut args = cur_stream.copy_in(cur_at.open + 1..cur_at.close, alloc).map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
+            let site = CallSite::from_path(cur_stream, cur_at.path.0..cur_at.path.1, &mut args, self.edition)
+                .map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
             let call = Call { kind: CallKind::FnLike { args: &args }, site, eager: Eager { inside: Inside::EagerInput, answers: &[] } };
             let failed = |error| ValueWhy::Expand { mac, error };
             let (mut expansion, mut key, mut finished_mac) = match expand(&definition, &call, self.cx, alloc).map_err(|error| self.refused(failed(error)))? {

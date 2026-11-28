@@ -45,6 +45,7 @@ pub mod index;
 pub mod local;
 // A pinned native input's archive verified, unpacked and checked against its tree pin.
 pub mod native;
+pub mod machine;
 pub mod pack;
 pub mod peer;
 pub mod plan;

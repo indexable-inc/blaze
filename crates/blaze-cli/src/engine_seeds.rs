@@ -111,7 +111,9 @@ pub(crate) enum HeadsFrom {
 }
 
 /// The domain of a dependency head's record key ([`dependency_key`]).
-const DEPENDENCY_DOMAIN: &str = "blaze-cli engine dependency head 1";
+/// 2: invalidates pre-fix closed-dependency `BZFZ` records that may have cached a poisoned
+/// `AliasGap` produced from an infrastructure `HeadError::NoText` during constant evaluation.
+const DEPENDENCY_DOMAIN: &str = "blaze-cli engine dependency head 2";
 /// The domain of a cell's key in the request's shared tables.
 const CELL_DOMAIN: &str = "blaze-cli engine frozen head cell 1";
 /// The domain of the root's name ([`root_name`]).
@@ -1150,8 +1152,12 @@ impl<'p> RequestTable<'p> {
                 not_put.no_names = not_put.no_names.saturating_add(1);
                 continue;
             };
-            let encoded = crate::store::record_codec::encode_selective_in(one.bytes, g)
-                .map_err(|_| CliError::Text { what: "a dependency head could not be compressed into BZR1 (engine_seeds.rs `RequestTable::merge`)" })?;
+            let encoded = crate::store::record_codec::encode_selective_in(
+                one.bytes,
+                crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
+                g,
+            )
+            .map_err(|_| CliError::Text { what: "a dependency head could not be compressed into BZR1 (engine_seeds.rs `RequestTable::merge`)" })?;
             let body = encoded.as_slice();
             let mut payload = blaze_own::Vec::with_capacity_in(KEY_BYTES + body.len(), g);
             payload.extend_from_slice(&names_at.0.0);

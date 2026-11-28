@@ -17,6 +17,7 @@ doctest = false
 blaze-hash.workspace = true
 # A boot id's UUID digits read (`boot`).
 blaze-hex.workspace = true
+blaze-machine.workspace = true
 blaze-mem.workspace = true
 # D169's meter: an effect's kind (`Effect::metered`), opens (descriptors.rs), lock waits
 # (lock.rs) and parks (wait.rs) add to the thread's cells.

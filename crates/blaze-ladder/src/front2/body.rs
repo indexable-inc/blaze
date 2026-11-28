@@ -27,6 +27,7 @@ use blaze_lower::scoped::Prepares;
 use blaze_lower::typeck::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
 use blaze_lower::{Lowered, View};
 use blaze_own::Alloc;
+use blaze_scope::crate_roots::TextMarks;
 use blaze_surface::Range;
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
 
@@ -714,10 +715,11 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             return Types::ty(self, view, t, tys).map(ConstTerm::Is);
         }
         match local {
-            // A local `const` is that constant's value, its type left to the checker as for a
-            // module's constant.
-            Ok(Some(LocalArg::Const(bits))) => {
-                let made = match super::types::intern(tys, blaze_typeck::PNode::Infer) {
+            // A local `const` is that constant's value, stamped with its evaluated primitive type
+            // when known (or left to the checker otherwise).
+            Ok(Some(LocalArg::Const(bits, eval_ty))) => {
+                let node = eval_ty.unwrap_or(blaze_typeck::PNode::Infer);
+                let made = match super::types::intern(tys, node) {
                     Ok(ty) => super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty, bits }),
                     Err(why) => Err(why),
                 };
@@ -747,9 +749,17 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
     /// segment ([`super::world_paths::AliasPaths::expand`], where the rule is quoted). An
     /// alias whose head is not made yet is `Why::Need`: the body is converted again once it
     /// is, as for a written type.
-    fn alias_args(&mut self, view: &View<'_>, path: blaze_typeck::PathIdx, written: &[&[blaze_typeck::PTy]], tys: &mut PortableTys<'_>, out: &mut dyn FnMut(blaze_typeck::PTy)) -> Result<Option<u32>, Refused> {
+    fn alias_args(
+        &mut self,
+        view: &View<'_>,
+        path: blaze_typeck::PathIdx,
+        ns: blaze_lower::typeck::PathNs,
+        written: &[&[blaze_typeck::PTy]],
+        tys: &mut PortableTys<'_>,
+        out: &mut dyn FnMut(blaze_typeck::PTy),
+    ) -> Result<Option<u32>, Refused> {
         let paths = super::world_paths::AliasPaths { builder: &self.builder, env: &self.env, locals: self.locals, owner: self.owner };
-        match paths.expand(view, path, written, tys, out) {
+        match paths.expand(view, path, ns, written, tys, out) {
             Ok(at) => Ok(at),
             Err(why) => {
                 self.failed = Some(why);
@@ -1280,6 +1290,23 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                     Some(t) => tys.view().get(t).copied(),
                     None => None,
                 };
+                // A braced pointer-sized literal (`{ 1usize }`, `{ -1isize }`) skipped the
+                // target-unaware `blaze-lower` literal fast path. When its explicit suffix
+                // disagrees with the expected parameter type (e.g. `{ 1usize }` for `const B:
+                // bool`), evaluate it at its own inferred type so `blaze-typeck` reports E0308
+                // while preserving target-aware overflow checking.
+                let digits = text.strip_prefix('-').map_or(text, str::trim_start);
+                let ptr_lit_mismatch = parser::LexedStr::single_token(parser::Edition::CURRENT, digits)
+                    .is_some_and(|(kind, _)| kind.is_literal())
+                    && ((text.ends_with("usize") && node != Some(blaze_typeck::PNode::Uint(blaze_typeck::UintTy::Usize)))
+                        || (text.ends_with("isize") && node != Some(blaze_typeck::PNode::Int(blaze_typeck::IntTy::Isize))));
+                let eval_want_ty = |tys: &mut PortableTys<'_>| {
+                    if ptr_lit_mismatch {
+                        super::types::intern(tys, blaze_typeck::PNode::Infer)
+                    } else {
+                        want_ty(tys)
+                    }
+                };
                 // Of a type the checker finds (`Infer`): an expression naming an item of the
                 // body is still the body's constant, never read at the module, where the name
                 // means another item; it is filed with its type left to the checker when that
@@ -1289,7 +1316,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 let local = self.body_anon(source, marks, scope, node.unwrap_or(blaze_typeck::PNode::Infer), range, tys);
                 match local {
                     Some(made) => made,
-                    None => self.builder.const_term(tys, &self.env, text, range, &want_ty),
+                    None => self.builder.const_term(tys, &self.env, text, range, &eval_want_ty),
                 }
             }
         };
@@ -1418,11 +1445,18 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             // can be made of it, refused by the expression's name.
             return Some(Err(Why::ConstPath(Box::from(text), range)));
         };
-        let bits = match super::anon::body_value(self.builder.heads, ask.carry_marks(marks), range) {
+        let ask = ask.carry_marks(marks);
+        let need = ask.need;
+        let bits = match super::anon::body_value(self.builder.heads, ask, range) {
             Ok(bits) => bits,
             Err(why) => return Some(Err(why)),
         };
-        Some(super::types::intern(tys, ty).and_then(|t| super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty: t, bits })))
+        let val_ty = if ty == blaze_typeck::PNode::Infer {
+            super::types::Heads::const_ty(self.builder.heads, need).unwrap_or(ty)
+        } else {
+            ty
+        };
+        Some(super::types::intern(tys, val_ty).and_then(|t| super::types::intern(tys, blaze_typeck::PNode::ConstValue { ty: t, bits })))
     }
 
     /// The free fn a call's plain-path callee `path` names, resolved as [`BodyTypes::arg_param`]
@@ -1486,30 +1520,39 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             return Ok(params.iter().find(|(i, _)| *i == at.index).map(|&(_, ty)| ty));
         }
         let Ok((abs, texts, segs, range)) = super::types::path_texts_of(view, at.path, false) else { return Ok(None) };
-        let seg = at.segment as usize;
+        let Ok(seg) = usize::try_from(at.segment) else { return Ok(None) };
         if seg >= texts.len() || segs.iter().take(seg + 1).any(|s| !matches!(s.kind, lf::SegKind::Ident | lf::SegKind::Crate | lf::SegKind::DollarCrate | lf::SegKind::SelfMod | lf::SegKind::Super)) {
             return Ok(None);
         }
-        if self.env.params.iter().any(|(n, _)| *n == Name::of(texts[0])) {
-            return Ok(None);
-        }
-        // A body that is a local item's or a body constant's, or whose blocks declare
-        // something the first segment may be: the module's answer may not be the path's.
-        if self.locals.head(self.owner).is_some() {
-            return Ok(None);
-        }
-        if let Some(b) = self.locals.body(self.owner) {
-            if b.rows.iter().any(|r| r.name == texts[0] || r.name == super::glob_uses::GLOB) {
-                return Ok(None);
-            }
-        }
-        let upto = &texts[..=seg];
+        let Some(upto) = texts.get(..=seg) else { return Ok(None) };
         let ns = if seg + 1 == texts.len() { Ns::Value } else { Ns::Type };
-        let site = super::item_site::written_site(&self.builder.resolver, self.builder.marks, self.env.module, view, at.path, abs, texts[0], range)?;
-        let Ok(found) = self.builder.resolver.path_with(site.module, site.dollar_crate, abs, upto, ns) else { return Ok(None) };
-        if found.consumed as usize != upto.len() {
+        let mark = super::item_site::path_mark(self.builder.marks, view, at.path, range)?;
+        let (owner, scope) = match self.locals.scope_or_declared(self.owner, view.path(at.path)?.scope.map(|s| s.0)) {
+            Some((o, s)) => (o, Some(s)),
+            None => (self.owner, None),
+        };
+        let Some(resolved) = super::world_paths::resolve_body_path(
+            &self.builder.resolver,
+            self.locals,
+            owner,
+            self.env.module,
+            self.env.params,
+            self.env.consts,
+            scope,
+            abs,
+            upto,
+            ns,
+            mark,
+            self.mark_alloc,
+        )
+        .map_err(|gap| Why::Unsupported(gap.form, range))?
+        else {
+            return Ok(None);
+        };
+        if usize::try_from(resolved.consumed).ok() != Some(upto.len()) {
             return Ok(None);
         }
+        let found = resolved.target;
         let index = match found.kind {
             Kind::Trait => at.index + 1,
             Kind::Fn | Kind::Struct | Kind::Enum | Kind::Union | Kind::TypeAlias => at.index,
@@ -1728,40 +1771,53 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
     if !store.fns.contains_key(&key) && !store.fn_gaps.contains_key(&key) {
         if let Some(want) = super::heads::member_head_want(names, keys, key) {
             store.ensure(names, keys, want).map_err(|error| BodyError::Head { item: want.key(), error })?;
+        } else if let Some(&want) = store.where_const_owners.get(&key) {
+            store.ensure_where_const_head(names, keys, key).map_err(|error| BodyError::Head { item: want.key(), error })?;
         }
     }
-    let head: &FnHead<'n> = match store.fns.get(&key) {
-        Some(head) => head,
+    let (head_lib, head_text, head_text_inline, head_has_body) = match store.fns.get(&key) {
+        Some(head) => (head.lib, head.text, head.text_inline, head.has_body),
         // A head refused is its `fn_gaps` row (`Store::member_fn_head` files it and lets the
         // container's head go on): that reason, never "no head" (census r16: 455 fns of tempo
         // were `NoHead` whose head had been refused for a reason of its own).
         None => return Err(refused_head(names, keys, store, key)),
     };
-    if !head.has_body {
+    if !head_has_body {
         return Err(BodyError::NoBody(key));
     }
+    if head_text_inline {
+        store.ensure_field_default_site(names, head_lib, key, head_text).map_err(|why| BodyError::Record { item: head_lib, owner: key, why })?;
+    }
+    let head: &FnHead<'n> = match store.fns.get(&key) {
+        Some(head) => head,
+        None => return Err(refused_head(names, keys, store, key)),
+    };
     let krate = names.crate_of(head.lib).ok_or(BodyError::NoText(head.lib))?;
     // The marks of the member's text, as its head read them (heads/member_fn.rs, heads.rs
     // `trait_members`): the expansion of the call in the container's body that wrote it, or
     // else the container's own (front2 item_site.rs `head_marks`). A derived impl's `default`
     // writes `crate::default::Default::default()`, its `crate` core's only by its mark.
-    let marks = match keys.origin(key) {
-        Some(Origin::Member { kind: MemberKind::Anon, .. }) => store.anon_marks.get(&key).copied(),
-        Some(Origin::Member { kind, name, .. }) => {
-            let item_kind = match kind {
-                MemberKind::Fn => blaze_surface::ItemKind::Function,
-                MemberKind::Const => blaze_surface::ItemKind::Const,
-                MemberKind::Type => blaze_surface::ItemKind::TypeAlias,
-                // A constructor has no text of its own and no body.
-                MemberKind::Ctor | MemberKind::Anon => return Err(BodyError::NoBody(key)),
-            };
-            super::item_site::head_marks(names, head.lib, name, item_kind, head.text).map_err(|lost| BodyError::Record { item: head.lib, owner: key, why: lost.why() })?
-        }
-        // A head in `store.fns` under a key front2 never filed as a member: lowered here only
-        // by a caller's mistake (a free fn is `lower_fn`'s).
-        Some(Origin::Item(_)) | None => {
-            let why = Why::Program(format!("{key:?} has a head but is filed as no member of a trait, an impl or a module (a free fn is lowered by `lower_fn`)").into_boxed_str(), Range::new(0, 0));
-            return Err(BodyError::Record { item: head.lib, owner: key, why });
+    let marks = if head.text_inline {
+        store.anon_marks.get(&key).copied()
+    } else {
+        match keys.origin(key) {
+            Some(Origin::Member { kind: MemberKind::Anon, .. }) => store.anon_marks.get(&key).copied(),
+            Some(Origin::Member { kind, name, .. }) => {
+                let item_kind = match kind {
+                    MemberKind::Fn => blaze_surface::ItemKind::Function,
+                    MemberKind::Const => blaze_surface::ItemKind::Const,
+                    MemberKind::Type => blaze_surface::ItemKind::TypeAlias,
+                    // A constructor has no text of its own and no body.
+                    MemberKind::Ctor | MemberKind::Anon => return Err(BodyError::NoBody(key)),
+                };
+                super::item_site::head_marks(names, head.lib, name, item_kind, head.text).map_err(|lost| BodyError::Record { item: head.lib, owner: key, why: lost.why() })?
+            }
+            // A head in `store.fns` under a key front2 never filed as a member: lowered here only
+            // by a caller's mistake (a free fn is `lower_fn`'s).
+            Some(Origin::Item(_)) | None => {
+                let why = Why::Program(format!("{key:?} has a head but is filed as no member of a trait, an impl or a module (a free fn is lowered by `lower_fn`)").into_boxed_str(), Range::new(0, 0));
+                return Err(BodyError::Record { item: head.lib, owner: key, why });
+            }
         }
     };
     let alloc = store.work_alloc();
@@ -1869,12 +1925,33 @@ const MOST_LOCAL_LEVELS: usize = 64;
 /// in its copy is (core `line!`: "the first macro invocation leading up to the expansion"), so
 /// the offsets inside it are dropped. `None`: no library body (an anonymous constant's
 /// rendering, a chain past [`MOST_LOCAL_LEVELS`]).
-fn body_at<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, item: LibKey, owner: ItemKey, text: &str) -> Option<super::body_host::BodyAt> {
+fn body_at<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, item: LibKey, owner: ItemKey, text: &str) -> Option<super::body_host::BodyAt<'n>> {
     let mut key = owner;
     let mut off = 0u32;
     let mut fixed = false;
     for _ in 0..MOST_LOCAL_LEVELS {
         let Some(h) = store.locals.head(key) else {
+            if let Some(ha) = store.locals.head_anon(key) {
+                let header_off = names
+                    .seeded_text_of(ha.owner_item)
+                    .and_then(|it| it.impl_header.and_then(|hdr| blaze_scope::expansion_origins::offset_in(it.text, hdr)))
+                    .unwrap_or(0);
+                if let Some((_, _, root_call_offset)) = ha.expansion {
+                    let base = header_off.checked_add(root_call_offset)?;
+                    return Some(super::body_host::BodyAt { lib: ha.owner_item, off: base, sub: 0, fixed: true, edits: &[] });
+                }
+                let base = header_off.checked_add(ha.expr_offset)?;
+                if fixed {
+                    let rel = super::anon::orig_offset(ha.edits, off.checked_sub(ha.prefix)?)?;
+                    return Some(super::body_host::BodyAt { lib: ha.owner_item, off: base.checked_add(rel)?, sub: 0, fixed: true, edits: &[] });
+                }
+                if let Some(rel) = off.checked_sub(ha.prefix) {
+                    let rel = super::anon::orig_offset(ha.edits, rel)?;
+                    return Some(super::body_host::BodyAt { lib: ha.owner_item, off: base.checked_add(rel)?, sub: 0, fixed: false, edits: &[] });
+                }
+                let sub = ha.prefix.checked_sub(off)?;
+                return Some(super::body_host::BodyAt { lib: ha.owner_item, off: base, sub, fixed: false, edits: ha.edits });
+            }
             // A library body: the lowered body itself (a free fn: its item; a member: the member
             // whose text it is, never its container, whose first byte is not the member's), or
             // the enclosing body a local was declared in, lowered from its own item's or
@@ -1898,7 +1975,7 @@ fn body_at<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, ite
                     }
                 }
             };
-            return Some(super::body_host::BodyAt { lib, off, fixed });
+            return Some(super::body_host::BodyAt { lib, off, sub: 0, fixed, edits: &[] });
         };
         if h.copied {
             off = h.range.start;
@@ -1929,14 +2006,15 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let atoms = names.cfg_atoms(krate).ok_or(BodyError::NoText(item))?;
 
     // The body's blocks the names library made modules: a call in one, written by hand or by
-    // an expansion, reads its path there (scoped.rs `body_blocks`). Uses `store.locals.library_body`
-    // so both top-level items/members AND local fns/consts/statics whose blocks the names library
-    // wrote (`Locals::library_twin`, e.g. `std::sys::process::unix::<impl Command>::posix_spawn::get_posix_spawn_addchdir`)
-    // resolve block-local macro imports like `use crate::sys::weak::weak; weak!(...);`.
-    let blocks = match (store.locals.library_body(names, keys, item, owner, text), names.crate_key(krate)) {
-        (Some(body), Some(crate_key)) => super::scoped::body_blocks(crate_key, body, text, alloc),
-        _ => None,
-    };
+    // an expansion, reads its path there (scoped.rs `body_blocks`). Uses `store.locals.body_block_modules`
+    // so top-level items/members, local fns/consts/statics whose blocks the names library wrote
+    // (`Locals::library_twin`), AND head-level anonymous constants mapped onto their enclosing item
+    // all resolve block-local items and macro imports.
+    let blocks = names.crate_key(krate).and_then(|crate_key| {
+        let nested = blaze_file_items::nested::scan(text, alloc);
+        let (hand, _) = store.locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc);
+        hand.map(|hand| super::scoped::body_blocks_from(crate_key, nested, hand, alloc))
+    });
     let scoped = ScopedBy { names, module, prepared: Some(prepared), blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules) };
     // The crate's host, the one item-level expansion answers from (census 13, brief 13): env,
     // includes, proc macros; `NoHost` refused them all.
@@ -1954,9 +2032,10 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     } else {
         blaze_lower::ItemContext::TopLevel
     };
+    let mut crate_cfg = CrateCfg::of(names, krate, atoms);
     let lowered = match marks {
-        Some(marks) => blaze_lower::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut CrateCfg(atoms), &mut values, &mut expand, alloc),
-        None => blaze_lower::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut CrateCfg(atoms), &mut values, &mut expand, alloc),
+        Some(marks) => blaze_lower::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
+        None => blaze_lower::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut crate_cfg, &mut values, &mut expand, alloc),
     };
     // D111: a body call's proc-macro read outside the member is a finding at the call, filed
     // through the item host's one filing (body_left.rs), whatever the body's own outcome.
@@ -2143,7 +2222,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             // Every word's mark is in the lowered record (`View::mark_of_path`): an expansion's
             // lowered into the body, and the item's own when a macro wrote it
             // (`lower_body_expanding_marked`), so the builder needs no second copy of them.
-            builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None },
+            builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: Some(owner), expanded: None, expanded_marks: None },
             // A written type's first segment is asked of the blocks' named imports first
             // (super::block_type_uses): a block holding only `use`s is no module to read at.
             env: Env {
@@ -2303,11 +2382,6 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     }
     let Some((typeck, tys, type_misses)) = typeck else { return Err(BodyError::Rounds { item, last }) };
     defaults_gate(names, krate, &typeck).map_err(|why| BodyError::Record { item, owner, why })?;
-    if Store::view_has_record_type(&view) {
-        let body_env = Env { module, params: &params, bounds: Bounds::Done(&bounds), self_, self_assoc: &self_assoc, anon: &[], consts: &consts, body: None };
-        store.register_record_defaults(names, keys, item, &body_env, None, &view).map_err(|why| BodyError::Record { item, owner, why })?;
-    }
-
     let in_scope = names.traits_in_scope(module, alloc).map_err(|error| BodyError::Traits { item, error })?;
     let mut traits = blaze_own::Vec::with_capacity_in(in_scope.len(), alloc);
     for &k in in_scope.iter() {
@@ -2319,6 +2393,17 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // The traits a block's `use` brings into scope there (tracing's `use
     // $crate::__macro_support::Callsite as _;` in the block its macros expand to).
     let blocks = super::block_traits::of(names, &store.locals, owner, module, krate, &traits, alloc);
+
+    if Store::view_has_record_type(&view) {
+        let rec_owner = store
+            .locals
+            .local_head_owner(names, owner, text)
+            .or_else(|| store.locals.library_body(names, keys, item, owner, text).map(|body_lib| (body_lib, text)));
+        let rec_lib = rec_owner.map_or(item, |(k, _)| k);
+        let body_env = Env { module, params: &params, bounds: Bounds::Done(&bounds), self_, self_assoc: &self_assoc, anon: &[], consts: &consts, body: None };
+        store.register_record_defaults(names, keys, rec_lib, owner, rec_owner, &body_env, text_marks, &view).map_err(|why| BodyError::Record { item, owner, why })?;
+    }
+
     drop(view);
     Ok(Body { item, owner, module, lowered, typeck, tys, params, self_, traits, blocks, type_misses, expanded_text: None, param_subst: None })
 }
@@ -3289,5 +3374,141 @@ pub fn use_bit_array() {
             }
         }
         assert!(saw_expanded_array, "expected expanded `[u64; W]` in lowered BitArray path args");
+    }
+
+    /// End-to-end test for attribute proc-macros on associated items inside generic `impl` blocks
+    /// (starlark's `impl<'v> ListRef<'v> { #[ref_cast_custom] pub(crate) fn new<'a>(slice: &'a [Value<'v>]) -> &'a ListRef<'v>; }`):
+    /// the `;`-terminated method is replaced by the attribute proc-macro's expansion with a body,
+    /// its head has `has_body == true`, and both `S::new` and its caller `from_value` lower and
+    /// typecheck cleanly with zero diagnostics.
+    #[test]
+    fn front2_assoc_attr_proc_macro_expands_body_and_typechecks() {
+        use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
+        use blaze_own::{AVec, Alloc};
+
+        use crate::front2::check::{BuildOrder, CheckFail, Records, check_body};
+        use crate::front2::consts::Consts;
+        use crate::front2::keys::{MemberKind, checker_of};
+        use crate::front2::spell::Spelling;
+
+        const PM: &str = "#![no_core]\n#[proc_macro_attribute]\npub fn my_attr(_attr: TokenStream, item: TokenStream) -> TokenStream { item }\n";
+        const USER: &str = r#"#![no_core]
+#[lang = "sized"]
+pub trait Sized {}
+
+pub struct S<'a>(&'a [u32]);
+
+impl<'a> S<'a> {
+    #[macros::my_attr]
+    pub(crate) fn new(x: &'a [u32]) -> &'a S<'a>;
+}
+
+pub fn from_value<'a>(x: &'a [u32]) -> &'a S<'a> {
+    S::new(x)
+}
+"#;
+
+        const RUNNER: CrateItemKey = CrateItemKey(ContentId([17; 32]));
+        struct AssocAttrRunner;
+        impl<'a> SourceTexts<'a> for AssocAttrRunner {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                match (krate, path) {
+                    (0, "/user/src/lib.rs") => Some(USER),
+                    (1, "/macros/src/lib.rs") => Some(PM),
+                    _ => None,
+                }
+            }
+            fn proc_macro_key(&self, krate: usize) -> Option<CrateItemKey> {
+                (krate == 1).then_some(RUNNER)
+            }
+            fn run_proc_macro<'b>(&self, _: usize, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'b>) -> Result<Produced<'b>, HostError> {
+                let refused = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused };
+                let text = match (call.kind, def.proc_name()) {
+                    (ProcKind::Attr, Some("my_attr")) => {
+                        "pub(crate) fn new(x: &'a [u32]) -> &'a S<'a> { unsafe { &*(x as *const [u32] as *const u32 as *const S<'a>) } }"
+                    }
+                    _ => return Err(refused),
+                };
+                let tokens = lex(text, Edition::E2024, alloc).map_err(|_| refused)?;
+                let mut origins = AVec::new_in(alloc);
+                origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
+                Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+            }
+        }
+
+        let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let heap = blaze_own::testing::heap();
+        let store_alloc = heap.alloc();
+        let inputs = [
+            CrateInput {
+                name: "user",
+                key: CrateItemKey(ContentId::of("front2_assoc_attr_user", b"user")),
+                root: "/user/src/lib.rs",
+                shown_from: "/user/",
+                edition: Edition::E2024,
+                implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2024), proc_macro: false, entry: false },
+                features: &[],
+                deps: &[("macros", 1)],
+                cfg: &[],
+                script: None,
+            },
+            CrateInput {
+                name: "macros",
+                key: CrateItemKey(ContentId::of("front2_assoc_attr_pm", b"macros")),
+                root: "/macros/src/lib.rs",
+                shown_from: "/macros/",
+                edition: Edition::E2024,
+                implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2024), proc_macro: true, entry: false },
+                features: &[],
+                deps: &[],
+                cfg: &[],
+                script: None,
+            },
+        ];
+        let names = resolve_crates(&inputs, Sysroot::default(), &AssocAttrRunner, &Serial, bump).expect("resolve");
+        let front_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("front frame");
+        let files = [SourceFile { path: "src/lib.rs", text: USER }];
+        let mut front = Front2::new(&names, &front_frame, &files, store_alloc).expect("front2");
+        let prepared = Prepares::new_in(bump);
+        let mut store = Store::new(front.index.lang("sized"), front.frame, store_alloc);
+
+        // Locate `impl<'a> S<'a>` and ensure its head + `S::new` member fn head.
+        let impl_lib = names.krate(0).tables.impls[0].key;
+        store.ensure(&names, &mut front.keys, super::Want::Impl(impl_lib)).expect("impl head");
+        let new_ck = front.keys.filed_member(checker_of(impl_lib), MemberKind::Fn, "new").expect("`S::new` filed on impl");
+        let new_body = lower_member(&names, &prepared, &mut front.keys, &mut store, new_ck).expect("lower_member `S::new`");
+        let new_head = store.fns.get(&new_ck).expect("`S::new` head in store");
+        assert!(new_head.has_body, "`S::new` expanded by #[my_attr] must have has_body == true");
+
+        // Locate and lower `from_value`.
+        let (from_value_lib, _, _) = names
+            .items(0)
+            .find(|(k, _, _)| names.item_text(*k).and_then(|t| t.name) == Some("from_value"))
+            .expect("from_value item");
+        let from_body = lower_fn(&names, &prepared, &mut front.keys, &mut store, from_value_lib).expect("lower_fn `from_value`");
+
+        // Typecheck BOTH `S::new` and `from_value` cleanly.
+        let (mut buckets, mut consts) = (None, Consts::default());
+        for (label, body) in [("S::new", &new_body), ("from_value", &from_body)] {
+            let view = body.lowered.view();
+            let spell = Spelling::of(&view).expect("spelling");
+            let scope = body.scope(&spell);
+            let mut records = Records {
+                names: &names,
+                keys: &mut front.keys,
+                index: &front.index,
+                store: &mut store,
+                buckets: &mut buckets,
+                order: BuildOrder::AsAsked,
+                consts: Some((&mut consts, &prepared)),
+            };
+            match check_body(&mut records, body, &scope) {
+                Ok(done) => assert!(done.diags.is_empty(), "{label} unexpected diags: {:?}", done.diags),
+                Err(CheckFail::Diags { diags, .. }) => panic!("{label} typecheck diags: {diags:?}"),
+                Err(err) => panic!("{label} typecheck failed: {err}"),
+            }
+        }
     }
 }
