@@ -126,7 +126,7 @@ impl Put for Count {
 }
 
 /// A string in `alloc` from one chain of writers, so a format site is one expression:
-/// `text_in(Global, |out| out.str("x = ").int(x))`. It grows as it is written; for one
+/// `text_in(alloc, |out| out.str("x = ").int(x))` (`alloc` the caller's frame or handed `Alloc`). It grows as it is written; for one
 /// allocation at the exact size, [`text_exact_in`].
 #[inline]
 pub fn text_in<A: Allocator>(alloc: A, write: impl for<'o> FnOnce(&'o mut String<A>) -> &'o mut String<A>) -> String<A> {
