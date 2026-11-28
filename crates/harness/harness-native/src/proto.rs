@@ -146,18 +146,6 @@ pub fn to_json<A: Allocator>(v: &blaze_data::Value<A>) -> serde_json::Value {
         V::Text(s) => serde_json::Value::String(s.as_str().to_owned()),
         V::Bytes(b) => serde_json::Value::from(b.as_slice().to_vec()),
         V::List(items) => serde_json::Value::Array(items.iter().map(to_json).collect()),
-        V::Map(m) => map_to_json(m),
+        V::Map(m) => serde_json::Value::Object(m.iter().map(|(k, v)| (k.to_owned(), to_json(v))).collect()),
     }
-}
-
-/// A blaze-data map as a serde_json object.
-#[must_use]
-pub fn map_to_json<A: Allocator>(m: &blaze_data::Map<A>) -> serde_json::Value {
-    serde_json::Value::Object(m.iter().map(|(k, v)| (k.to_owned(), to_json(v))).collect())
-}
-
-/// Any protocol value as serde_json (a session row for the model's `Msg::List`), through its blaze-data value in `a`.
-#[must_use]
-pub fn json_of<T: ToValue<H> + ?Sized>(v: &T, a: H) -> serde_json::Value {
-    to_json(&v.to_value(a))
 }

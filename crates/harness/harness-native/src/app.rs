@@ -860,37 +860,45 @@ impl App {
     /// `started_ms`, `created_ms`, `ended_ms`, `start_ms`, `end_ms`) given as a negative number is that many ms before now,
     /// so a shot shows a turn that has run for minutes.
     pub fn shot_fixture(&mut self, path: &str) -> Result<(), String> {
-        fn rel(v: &mut serde_json::Value, now: i64) {
+        use crate::proto::Value;
+        fn rel(v: &mut Value, now: i64) {
             match v {
-                serde_json::Value::Object(m) => {
-                    for (k, x) in m.iter_mut() {
+                Value::Map(m) => {
+                    for (k, x) in m.values_mut() {
                         match x.as_i64() {
-                            Some(n) if n < 0 && ["ts", "started_ms", "created_ms", "ended_ms", "start_ms", "end_ms"].contains(&k.as_str()) => *x = (now + n).into(),
+                            Some(n) if n < 0 && ["ts", "started_ms", "created_ms", "ended_ms", "start_ms", "end_ms"].contains(&k) => {
+                                *x = Value::Int(blaze_data::Int::from_i64(now + n));
+                            }
                             _ => rel(x, now),
                         }
                     }
                 }
-                serde_json::Value::Array(a) => a.iter_mut().for_each(|x| rel(x, now)),
+                Value::List(a) => a.iter_mut().for_each(|x| rel(x, now)),
                 _ => {}
             }
         }
-        let text = std::fs::read_to_string(path).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
-        let mut f: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
+        let a = self.shared;
+        let bytes = std::fs::read(path).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
+        let mut f = blaze_json::read_in(&bytes, blaze_json::Limits::SHIPPED, a).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {e}"))?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         rel(&mut f, now);
         // No daemon comes up to restore a selection after: the shot's own (HARNESS_NATIVE_SHOT_SELECT) is the one.
         self.restore = None;
         let mail = self.link.mailbox();
-        mail.send(model::Msg::List(f["list"].as_array().cloned().unwrap_or_default()));
-        mail.send(model::Msg::Runs(f["runs"].as_array().cloned().unwrap_or_default()));
-        for (id, evs) in f["chats"].as_object().into_iter().flatten() {
+        let list = |k: &str| match f.get(k).filter(|v| v.as_list().is_some()) {
+            Some(v) => v.clone(),
+            None => Value::List(crate::proto::List::new_in(a)),
+        };
+        for (answer, k) in [(model::Answer::List, "list"), (model::Answer::Runs, "runs")] {
+            mail.send(model::Msg::rows(answer, list(k)).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {}", blaze_text::Shown(&e)))?);
+        }
+        for (id, evs) in f.get("chats").and_then(Value::as_map).into_iter().flat_map(|m| m.iter()) {
             let id: u64 = id.parse().map_err(|_| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number"))?;
             let mut bytes = Vec::new();
-            for e in evs.as_array().into_iter().flatten() {
-                let v = crate::proto::from_json(e, self.shared);
-                let ev = harness_proto::event::Event::<crate::proto::H>::from_json(&v, self.shared)
-                    .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {e}"))?;
-                bytes.extend_from_slice(&ev.frame(self.shared));
+            for v in evs.as_list().unwrap_or(&[]) {
+                let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
+                    .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a)))?;
+                bytes.extend_from_slice(&ev.frame(a));
             }
             self.shot_feed.insert(id, bytes);
         }

@@ -10,7 +10,7 @@
 //!   bytes, or a chat's T_EVENT frames, and the exit) into [`Msg::Data`] and [`Msg::Exit`]; its write half takes the
 //!   keyboard (`T_DATA`), resizes (`Up::Resize`) and the detach (`Up::Detach`).
 use blaze_own::DefaultIn;
-use harness_native_model::{LinkState, Mailbox, Msg};
+use harness_native_model::{Answer, LinkState, Mailbox, Msg};
 use harness_proto::frame::{self, T_CBOR, T_DATA, T_EVENT};
 use harness_proto::peek::REFS_MAX;
 use serde_json::Value;
@@ -207,19 +207,39 @@ fn ui_sender(a: H) -> Sender<UiEvent> {
     tx
 }
 
-/// A request whose reply is an open record (runs, objects), as serde_json for the model.
-fn record(r: Request, a: H) -> std::io::Result<Result<Value, String>> {
+/// A request whose reply is an open record (runs, objects), as its blaze-data map.
+fn record(r: Request, a: H) -> std::io::Result<Result<proto::Value, String>> {
     Ok(request(r, a)?.and_then(|reply| match reply {
-        Reply::Record(m) => Ok(proto::map_to_json(&m)),
-        Reply::Ok => Ok(serde_json::json!({"ok": true})),
+        Reply::Record(m) => Ok(proto::Value::Map(m)),
+        Reply::Ok => Ok(blaze_data::value!(in a; {"ok": true})),
         r => Err(format!("harnessd answered with {} where a record belongs", describe(&r, a))),
     }))
 }
 
-/// The newest runs (`before`, `q` as `runs` takes them).
-fn runs(limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> std::io::Result<Result<Vec<Value>, String>> {
-    Ok(record(Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before, q: opt_text(q, a) }), a)?
-        .map(|v| v["runs"].as_array().cloned().unwrap_or_default()))
+/// Text field `k` of record `v`; empty when it is missing or not text.
+fn text_of<'v>(v: &'v proto::Value, k: &str) -> &'v str {
+    v.get(k).and_then(proto::Value::as_str).unwrap_or("")
+}
+
+/// The newest runs (`before`, `q` as `runs` takes them): the record's `runs` list (an empty one when it has none).
+fn runs(limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> std::io::Result<Result<proto::Value, String>> {
+    Ok(record(Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before, q: opt_text(q, a) }), a)?.map(|v| {
+        match v.into_map().and_then(|mut m| m.remove("runs")).filter(|r| r.as_list().is_some()) {
+            Some(list) => list,
+            None => proto::Value::List(proto::List::new_in(a)),
+        }
+    }))
+}
+
+/// `rows` as the model's message for `answer`; a list by construction, so the model's refusal is only said.
+fn rows_msg(answer: Answer, rows: proto::Value) -> Option<Msg> {
+    match Msg::rows(answer, rows) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            eprintln!("harness-native: {}", blaze_text::Shown(&e));
+            None
+        }
+    }
 }
 
 /// The `harness` binary to start the daemon with: `$HARNESS_BIN` (as `config` read it), else the `harness` next to this
@@ -299,7 +319,7 @@ fn follow(
     stage: Option<u32>,
     stream: &str,
     live: &dyn Fn() -> bool,
-    mut got: impl FnMut(&Value),
+    mut got: impl FnMut(&proto::Value),
     a: H,
 ) -> bool {
     let mut offset = 0u64;
@@ -331,8 +351,9 @@ fn follow(
             break;
         }
         got(&v);
-        offset = v["next_offset"].as_u64().unwrap_or(offset);
-        if v["done"].as_bool() == Some(true) && v["eof"].as_bool() == Some(true) {
+        offset = v.get("next_offset").and_then(proto::Value::as_u64).unwrap_or(offset);
+        let yes = |k: &str| v.get(k).and_then(proto::Value::as_bool) == Some(true);
+        if yes("done") && yes("eof") {
             break;
         }
     }
@@ -457,12 +478,19 @@ impl Link {
                                 pid.store(p, Ordering::Relaxed);
                             }
                             // The model reads each row by its fields' names (the schema's SessionInfo).
-                            let rows = sessions.iter().map(|s| proto::json_of(s, a)).collect();
-                            tx.send(Msg::List(rows));
+                            let mut rows = proto::List::with_capacity_in(sessions.len(), a);
+                            for s in sessions.iter() {
+                                rows.push(blaze_data::ToValue::to_value(s, a));
+                            }
+                            if let Some(m) = rows_msg(Answer::List, proto::Value::List(rows)) {
+                                tx.send(m);
+                            }
                             // The recent shell runs, beside the sessions they ran in.
                             match runs(RUNS, None, None, a) {
                                 Ok(Ok(r)) => {
-                                    tx.send(Msg::Runs(r));
+                                    if let Some(m) = rows_msg(Answer::Runs, r) {
+                                        tx.send(m);
+                                    }
                                 }
                                 Ok(Err(e)) => eprintln!("harness-native: runs: {e}"),
                                 Err(e) => eprintln!("harness-native: runs: {e}"),
@@ -960,8 +988,8 @@ impl Link {
                     }
                 };
                 if follow(run, stage, "ordered", &live, |v| {
-                    for c in v["chunks"].as_array().into_iter().flatten() {
-                        send(c["err"].as_bool() == Some(true), c["data"].as_str().unwrap_or(""));
+                    for c in v.get("chunks").and_then(proto::Value::as_list).unwrap_or(&[]) {
+                        send(c.get("err").and_then(proto::Value::as_bool) == Some(true), text_of(c, "data"));
                     }
                 }, a) {
                     return;
@@ -970,7 +998,7 @@ impl Link {
                     let (tx, wake, current) = (tx.clone(), wake.clone(), current.clone());
                     std::thread::spawn(move || {
                         follow(run, stage, "err", &current, |v| {
-                            let data = v["data"].as_str().unwrap_or("");
+                            let data = text_of(v, "data");
                             if !data.is_empty() {
                                 tx.send(Msg::RunData {
                                     run,
@@ -983,7 +1011,7 @@ impl Link {
                         }, a);
                     })
                 };
-                follow(run, stage, "out", &live, |v| send(false, v["data"].as_str().unwrap_or("")), a);
+                follow(run, stage, "out", &live, |v| send(false, text_of(v, "data")), a);
                 let _ = err_side.join();
             })
             .expect("run reader thread");
@@ -1002,15 +1030,17 @@ impl Link {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     eprintln!("harness-native: runs before r{before}: {e}");
-                    Vec::new()
+                    proto::Value::List(proto::List::new_in(a))
                 }
                 Err(e) => {
                     eprintln!("harness-native: runs before r{before}: {e}");
-                    Vec::new()
+                    proto::Value::List(proto::List::new_in(a))
                 }
             };
-            let full = runs.len() >= PAGE;
-            tx.send(Msg::RunsPage { runs, full });
+            let full = runs.as_list().is_some_and(|l| l.len() >= PAGE);
+            if let Some(m) = rows_msg(Answer::RunsPage { full }, runs) {
+                tx.send(m);
+            }
             wake();
         });
     }
@@ -1021,7 +1051,9 @@ impl Link {
         let (a, tx, wake, q) = (self.alloc, self.tx.clone(), self.wake.clone(), q.to_owned());
         std::thread::spawn(move || match runs(PAGE, None, Some(&q), a) {
             Ok(Ok(r)) => {
-                tx.send(Msg::RunsFound(r));
+                if let Some(m) = rows_msg(Answer::RunsFound, r) {
+                    tx.send(m);
+                }
                 wake();
             }
             Ok(Err(e)) => eprintln!("harness-native: runs matching {q:?}: {e}"),
