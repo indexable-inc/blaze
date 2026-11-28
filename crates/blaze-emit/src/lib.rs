@@ -629,8 +629,7 @@ impl core::error::Error for EmitError {}
 /// handed in, and nothing here checks it again (D163, rule 74). `via` has one entry per
 /// function reference place the function names.
 pub fn emit<A: Allocator>(func: Verified<'_>, via: &[Via], isa: Isa, out: &mut Code<A>) -> Result<(), EmitError> {
-    let heap = blaze_own::Erased::new(alloc::alloc::Global);
-    emit_in(func, via, isa, out, heap.handle())
+    emit_with_routines(func, via, &RoutinePlaces::NONE, isa, out).map(|_| ())
 }
 
 /// [`emit`] with the pass's scratch (the legalized copy of `func`, the pending short fields,
