@@ -751,6 +751,7 @@ crate::unbuilt! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::string::ToString;
 
     /// `RTLD_DEFAULT` on macOS: every image loaded into the process.
     const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
