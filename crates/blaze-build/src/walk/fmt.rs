@@ -489,12 +489,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
+    use blaze_own::testing::TestHeap;
 
     use super::{SpecError, encode_placeholder, parse_spec};
 
-    fn encoded(spec: &str) -> Result<blaze_own::Vec<u8, Global>, SpecError> {
-        let mut out = blaze_own::Vec::new_in(Global);
+    fn encoded(spec: &str) -> Result<blaze_own::Vec<u8, TestHeap>, SpecError> {
+        let mut out = blaze_own::Vec::new_in(TestHeap);
         // Counts read from arguments take array entries from 1 on (one value before them).
         let mut next_count = 1;
         encode_placeholder(parse_spec(spec)?, &mut next_count, &mut out);

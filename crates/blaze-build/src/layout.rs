@@ -749,7 +749,7 @@ fn transparent_calls_inherit_only_the_abi_fields_convention() {
     let aggregate = g.tuple(&[u, u, u]);
     let wrapped = g.adt(wrapper, &[u]);
     let nested = g.adt(single, &[wrapped]);
-    let mut ls = Layouts::new_in(std::alloc::Global);
+    let mut ls = Layouts::new_in(blaze_own::testing::TestHeap);
     let scalar = |ty| Pass::Scalar { ty, ext: Ext::None, agg: true };
     for (ty, want) in [
         (wrapped, scalar(Ty::I64)),
@@ -807,7 +807,7 @@ fn niche_single_scalar_enum_over_plain_newtype_matches_underlying_scalar_rust_pa
     let res_err_i32 = g.adt(result, &[unit, error_i32]);
     let res_err_u32 = g.adt(result, &[unit, error_u32]);
 
-    let mut ls = Layouts::new_in(std::alloc::Global);
+    let mut ls = Layouts::new_in(blaze_own::testing::TestHeap);
     let want = Pass::Scalar { ty: Ty::I32, ext: Ext::None, agg: true };
     for ty in [res_nz_i32, res_err_i32, res_err_u32] {
         let row = lay(&w, &mut g, &mut ls, ty).unwrap();

@@ -331,20 +331,19 @@ impl<A: Allocator + Copy> StaticImage<A> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
-
     use blaze_ids::ContentId;
+    use blaze_own::testing::TestHeap;
     use blaze_typeck::ItemKey;
 
-    use super::{DataAlloc, DataError, DataRecord, DataReloc, DataTarget, StaticImage};
+    use super::{DataAlloc, DataError, DataRead, DataRecord, DataReloc, DataTarget, StaticImage};
     use crate::InstanceKey;
 
-    fn alloc(bytes: &[u8], align: u8, relocs: &[DataReloc]) -> DataAlloc<Global> {
-        DataAlloc { bytes: bytes.to_vec_in(Global), align, mutable: false, relocs: relocs.to_vec_in(Global) }
+    fn alloc(bytes: &[u8], align: u8, relocs: &[DataReloc]) -> DataAlloc<TestHeap> {
+        DataAlloc { bytes: bytes.to_vec_in(TestHeap), align, mutable: false, relocs: relocs.to_vec_in(TestHeap) }
     }
 
-    fn record(allocs: Vec<DataAlloc<Global>>) -> DataRecord<Global> {
-        let mut v = Vec::new_in(Global);
+    fn record(allocs: Vec<DataAlloc<TestHeap>>) -> DataRecord<TestHeap> {
+        let mut v = Vec::new_in(TestHeap);
         v.extend(allocs);
         DataRecord { allocs: v }
     }
@@ -365,7 +364,7 @@ mod tests {
         let rf = record(vec![alloc(&[0; 8], 3, &[DataReloc { offset: 0, target: DataTarget::Fn(key) }])]);
         let vkey = crate::vtable::VtableKey(ContentId::of("test vtable", b"v"));
         let rd = record(vec![alloc(&[0; 16], 3, &[DataReloc { offset: 0, target: DataTarget::Static(a) }, DataReloc { offset: 8, target: DataTarget::Vtable(vkey) }])]);
-        let image = StaticImage::new(&[(a, &ra), (b, &rb), (f, &rf), (d, &rd)], Global).expect("lays out");
+        let image = StaticImage::new(&[(a, &ra), (b, &rb), (f, &rf), (d, &rd)], TestHeap).expect("lays out");
         // Sorted by key: B (1) at 0, F (2) at 8, A (3) at 16, A's text at 32 (len 3 -> pad to 40), D (4) at 40.
         assert_eq!((image.static_at(b), image.static_at(f), image.static_at(a), image.static_at(d)), (Some(0), Some(8), Some(16), Some(40)));
         let base = 0x1_0000u64;
@@ -390,8 +389,25 @@ mod tests {
         let r = record(vec![alloc(&[0; 8], 0, &[DataReloc { offset: 0, target: DataTarget::Local(5) }])]);
         assert_eq!(r.check(), Err(DataError::Local { alloc: 0, target: 5 }));
         let r = record(vec![alloc(&[0; 8], 0, &[DataReloc { offset: 0, target: DataTarget::Static(ItemKey(9)) }])]);
-        assert!(matches!(StaticImage::new(&[(ItemKey(1), &r)], Global), Err(DataError::NoStatic { .. })));
-        let lit = DataRecord::literal(b"x", Global);
-        assert!(matches!(StaticImage::new(&[(ItemKey(1), &lit), (ItemKey(1), &lit)], Global), Err(DataError::Twice { .. })));
+        assert!(matches!(StaticImage::new(&[(ItemKey(1), &r)], TestHeap), Err(DataError::NoStatic { .. })));
+        let lit = DataRecord::literal(b"x", TestHeap);
+        assert!(matches!(StaticImage::new(&[(ItemKey(1), &lit), (ItemKey(1), &lit)], TestHeap), Err(DataError::Twice { .. })));
+    }
+
+    /// A record read through [`DataRead`] (what the walk reads, allocator erased) gives the
+    /// record's own allocations and none past them, and checks as the record does.
+    #[test]
+    fn a_record_reads_the_same_through_data_read() {
+        let r = record(vec![alloc(&[7; 16], 3, &[DataReloc { offset: 8, target: DataTarget::Local(1) }]), alloc(b"ab", 0, &[])]);
+        let read: &dyn DataRead = &r;
+        assert_eq!(read.allocs(), 2);
+        let root = read.alloc(0).expect("the root");
+        assert_eq!((root.bytes, root.align, root.mutable, root.relocs.len()), (&[7u8; 16][..], 3, false, 1));
+        assert_eq!(read.alloc(1).map(|a| a.bytes), Some(&b"ab"[..]));
+        assert!(read.alloc(2).is_none(), "nothing past the record's end");
+        assert_eq!(read.check(), Ok(()));
+        // Control: a `Local` target past the end is refused through the view as by the record.
+        let bad = record(vec![alloc(&[0; 8], 0, &[DataReloc { offset: 0, target: DataTarget::Local(1) }])]);
+        assert_eq!((&bad as &dyn DataRead).check(), Err(DataError::Local { alloc: 0, target: 1 }));
     }
 }
