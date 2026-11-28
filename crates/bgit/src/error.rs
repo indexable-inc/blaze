@@ -6,7 +6,8 @@
 //! underlying `io::ErrorKind`, and names the operation, the path or peer, and the cause, so one
 //! failing run lists exactly which file or ref bgit could not write.
 
-use std::{error::Error as StdError, fmt, fs, io, path::Path, path::PathBuf};
+use core::{error::Error as StdError, fmt};
+use std::{fs, io, path::Path, path::PathBuf};
 
 use blaze_git::{GitError, storage::RefUpdateStatus, vfs::VfsError};
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::CommitWhy};

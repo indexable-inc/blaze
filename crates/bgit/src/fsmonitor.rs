@@ -746,7 +746,7 @@ pub(crate) fn try_diff_candidates<'a>(
         if base.known_dirty.is_empty() && base.pending_paths.is_empty() {
             return Ok(Some(DiffFastPath::Clean));
         }
-        let pending = std::mem::take(&mut base.pending_paths);
+        let pending = core::mem::take(&mut base.pending_paths);
         base.known_dirty.union(&pending).cloned().collect()
     };
 
