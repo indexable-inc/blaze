@@ -31,14 +31,15 @@ use crate::engine_answer::Stored;
 use crate::engine_body_facts::Class;
 use crate::run_ids::{Answer, BodyFacts, BodyReads, BodyScratch, Checked, Missing, Proof, ProofFold, RunIdsError, Seen, Today, Unread, cell_fact, open_record};
 use crate::store::Store;
+use crate::CliError;
 
 const REFUSED: &str = "a page of the stored answer is refused";
 
 /// Where the record of a row is: the key the driver put it under.
 pub(crate) trait Records: Sync {
     /// `name`'s record key; `Ok(None)`: the row has none (or there is no row). `Err`: the stored
-    /// answer refused the page that holds it.
-    fn record(&self, name: Name) -> Result<Option<Key>, &'static str>;
+    /// answer refused the page that holds it, by its own error.
+    fn record(&self, name: Name) -> Result<Option<Key>, CliError>;
 
     /// Whether the file `file`'s place carries engine_check.rs `PLACE_SKIPPED`: reached only from
     /// a target its features skip, outlined, with no body task (run_ids.rs `Answer::skipped`).
@@ -53,11 +54,8 @@ fn place_skipped(place: Option<&blaze_engine::pages::FilePlace>) -> bool {
 /// The answer read in place: a row's record is in the records section of its own page (the page
 /// `page_of` names), never found through a producer header shard (pages/headers.rs, D187).
 impl Records for Stored<'_> {
-    fn record(&self, name: Name) -> Result<Option<Key>, &'static str> {
-        match crate::engine_ready_edit::page(self, name) {
-            Ok(page) => Ok(page.and_then(|page| page.record(name))),
-            Err(_) => Err(REFUSED),
-        }
+    fn record(&self, name: Name) -> Result<Option<Key>, CliError> {
+        Ok(crate::engine_ready_edit::page(self, name)?.and_then(|page| page.record(name)))
     }
 
     /// The root's place of the file (the root holds every planned file's place, D187).
@@ -68,7 +66,7 @@ impl Records for Stored<'_> {
 
 /// The answer read whole: its `records` column.
 impl Records for Kept<'_> {
-    fn record(&self, name: Name) -> Result<Option<Key>, &'static str> {
+    fn record(&self, name: Name) -> Result<Option<Key>, CliError> {
         Ok(self.records.get(&name).copied())
     }
 
@@ -121,7 +119,7 @@ impl Today for EngineAnswer<'_, '_, '_, '_> {
 
 impl Answer for EngineAnswer<'_, '_, '_, '_> {
     fn open(&mut self, cx: &Cx, name: Name, seen: &mut dyn FnMut(Seen<'_>) -> Result<(), RunIdsError<'static>>) -> Result<bool, RunIdsError<'static>> {
-        let record = self.records.record(name).map_err(|what| RunIdsError::EngineAnswer { name, what })?;
+        let record = self.records.record(name).map_err(|why| RunIdsError::EnginePage { name, why })?;
         let Some(at) = record else {
             // No record: no row, or a row that keeps none; a refused page is told, not skipped.
             self.refused(name)?;
@@ -154,7 +152,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
         // What `WorkspaceBody` holds besides the item: the row's source is the body's entry text
         // and its file the `FileItems` that lists it.
         let held = BodyFacts { key: row.key.0, checked: Checked::Absent(Missing::NoRecord), text: row.source, file: row.file };
-        let record = self.records.record(check).map_err(|what| RunIdsError::EngineAnswer { name: check, what })?;
+        let record = self.records.record(check).map_err(|why| RunIdsError::EnginePage { name: check, why })?;
         // A row with no facts record: never `Clean`.
         let Some(at) = record else { return Ok(Some(held)) };
         let bytes = self.store.get(cx, at).map_err(|why| RunIdsError::AnswerStore { name: check, why })?;
