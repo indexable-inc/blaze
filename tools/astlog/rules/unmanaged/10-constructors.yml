@@ -155,12 +155,15 @@ constraints:
   P: {regex: '^&?(__P__)$'}
 fix: blaze_text::text_exact_in_arena(&arena, $W)
 ---
+# A bare `Map` / `Set` is not matched: it is blaze-data's sorted value map in most files
+# (blaze-cbor, blaze-std, blaze-script, the harness). A hash map imported as `Map` is left; the
+# compiler names it.
 id: unmanaged-map-new
 language: rust
 rule:
   pattern: $T::new_in($P)
 constraints:
-  T: {regex: '^((\w+::)*)(HashMap|Map|AHashMap|FastMap)(::<.*>)?$'}
+  T: {regex: '^((\w+::)*)(HashMap|AHashMap|FastMap)(::<.*>)?$'}
   P: {regex: '^&?(__P__)$'}
 fix: FrameMap::new()
 ---
@@ -169,7 +172,7 @@ language: rust
 rule:
   pattern: $T::new_in($P)
 constraints:
-  T: {regex: '^((\w+::)*)(HashSet|Set|AHashSet|FastSet)(::<.*>)?$'}
+  T: {regex: '^((\w+::)*)(HashSet|AHashSet|FastSet)(::<.*>)?$'}
   P: {regex: '^&?(__P__)$'}
 fix: FrameSet::new()
 ---
@@ -179,7 +182,7 @@ language: rust
 rule:
   pattern: $T::with_capacity_in($N, $P)
 constraints:
-  T: {regex: '^((\w+::)*)(HashMap|Map|AHashMap|FastMap)(::<.*>)?$'}
+  T: {regex: '^((\w+::)*)(HashMap|AHashMap|FastMap)(::<.*>)?$'}
   P: {regex: '^&?(__P__)$'}
 fix: FrameMap::with_capacity_in(&arena, $N)
 ---
