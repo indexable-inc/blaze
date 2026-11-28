@@ -388,6 +388,83 @@ pub enum Msg {
     RunsFound(Vec<serde_json::Value>),
     /// Output of run `r{run}` (of its stage `stage`, or the caller-visible streams), as `run_read` returned it.
     RunData { run: u64, stage: Option<u32>, err: bool, bytes: Vec<u8> },
+    /// The new form of [`Msg::List`], [`Msg::Runs`], [`Msg::RunsPage`] and [`Msg::RunsFound`]: the answer's records as the
+    /// link decoded them (blaze-data, in the link's heap), so nothing goes through `serde_json`. Made by [`Msg::rows`].
+    /// When the link sends only these, the four `serde_json` variants, [`bridge`]'s conversion and the crate's
+    /// `serde_json` row go.
+    Rows { answer: Answer, rows: Rows },
+}
+
+/// Which daemon answer a [`Msg::Rows`] carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Every session the daemon has (`list`).
+    List,
+    /// The recent shell runs (`runs`, newest first).
+    Runs,
+    /// A page of older runs (`runs` with `before`), and whether it was a full page (more may be older).
+    RunsPage { full: bool },
+    /// Runs from all of history matching a search (`runs` with `q`).
+    RunsFound,
+}
+
+/// A daemon answer's records: a blaze-data list in the link's heap, checked to be one by [`Msg::rows`].
+pub struct Rows(Value<SharedAlloc<'static>>);
+
+impl Rows {
+    /// The records, in the order the daemon sent them.
+    #[must_use]
+    pub fn as_slice(&self) -> &[Value<SharedAlloc<'static>>] {
+        let Some(rows) = self.0.as_list() else {
+            unreachable!("harness-native-model: a Rows holds a list ([`Msg::rows`] refuses anything else)")
+        };
+        rows
+    }
+}
+
+/// [`Msg::rows`] was handed something other than a list for an answer's records.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NotAList {
+    pub answer: Answer,
+}
+
+impl blaze_text::Show for NotAList {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        use blaze_text::Writes;
+        let answer = match self.answer {
+            Answer::List => "list",
+            Answer::Runs => "runs",
+            Answer::RunsPage { .. } => "runs (a page before a run)",
+            Answer::RunsFound => "runs (a search)",
+        };
+        out.str("harness-native-model: the daemon's ").str(answer).str(" answer's records are not a list");
+    }
+}
+
+impl Msg {
+    /// `answer`'s records as the world reads them: `list` must be a blaze-data list (one record per session or run).
+    pub fn rows(answer: Answer, list: Value<SharedAlloc<'static>>) -> Result<Msg, NotAList> {
+        if list.as_list().is_none() {
+            return Err(NotAList { answer });
+        }
+        Ok(Msg::Rows { answer, rows: Rows(list) })
+    }
+
+    /// Which waiting slot of the [`Mailbox`] this replaces: a whole-tree answer (`list`, `runs`), or none.
+    fn slot(&self) -> Slot {
+        match self {
+            Msg::List(_) | Msg::Rows { answer: Answer::List, .. } => Slot::List,
+            Msg::Runs(_) | Msg::Rows { answer: Answer::Runs, .. } => Slot::Runs,
+            _ => Slot::None,
+        }
+    }
+}
+
+/// A [`Mailbox`] slot a message takes ([`Msg::slot`]).
+enum Slot {
+    List,
+    Runs,
+    None,
 }
 
 /// Where the daemon link's threads post [`Msg`]s for the `DaemonInbox` system to take, in the order posted, except that
@@ -409,20 +486,21 @@ struct Waiting {
 impl Mailbox {
     pub fn send(&self, msg: Msg) {
         let mut w = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = match msg {
-            Msg::List(_) => w.list,
-            Msg::Runs(_) => w.runs,
-            _ => None,
+        let slot = msg.slot();
+        let waiting = match slot {
+            Slot::List => w.list,
+            Slot::Runs => w.runs,
+            Slot::None => None,
         };
-        if let Some(i) = slot {
+        if let Some(i) = waiting {
             w.msgs[i] = msg;
             return;
         }
         let i = w.msgs.len();
-        match msg {
-            Msg::List(_) => w.list = Some(i),
-            Msg::Runs(_) => w.runs = Some(i),
-            _ => {}
+        match slot {
+            Slot::List => w.list = Some(i),
+            Slot::Runs => w.runs = Some(i),
+            Slot::None => {}
         }
         w.msgs.push_back(msg);
     }
@@ -550,7 +628,42 @@ pub const LOCAL: &str = "devices::local";
 ///
 /// `heap` is the app's long-lived heap (`Heap::shared()`): the inbox system (a flecs callback, with no place to pass one)
 /// captures it for the daemon ids' index, the records it reads and the terminal parsers, which start in `look`.
+///
+/// The archive rule reads the wall clock ambiently ([`now_ms`]): [`install_on`] is the form that takes `main`'s clock;
+/// this one goes when harness-native's `install` call passes it.
 pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox, heap: SharedAlloc<'static>, look: TermLook) -> (Terms, Terms, Chats) {
+    install_with(world, host, sock, mail, heap, look, now_ms)
+}
+
+/// [`install`], with the archive rule reading `clock` (`main`'s `Clock` grant) for the time a finished object is archived
+/// at, not the process's wall clock.
+pub fn install_on(
+    world: WorldRef<'_>,
+    host: &str,
+    sock: &str,
+    mail: Mailbox,
+    heap: SharedAlloc<'static>,
+    look: TermLook,
+    clock: bstd::clock::Clock,
+) -> (Terms, Terms, Chats) {
+    install_with(world, host, sock, mail, heap, look, move || now_ms_on(&clock))
+}
+
+/// Milliseconds since the epoch on `clock`: what [`now_ms`] reads, from a handed clock.
+#[must_use]
+pub fn now_ms_on(clock: &bstd::clock::Clock) -> u64 {
+    u64::try_from(clock.wall().since_epoch().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn install_with(
+    world: WorldRef<'_>,
+    host: &str,
+    sock: &str,
+    mail: Mailbox,
+    heap: SharedAlloc<'static>,
+    look: TermLook,
+    now: impl Fn() -> u64 + 'static,
+) -> (Terms, Terms, Chats) {
     let dev = world.entity_named(LOCAL);
     dev.set(Device { host: host.into(), sock: sock.into() });
     dev.add((Link::id(), Connecting::id()));
@@ -562,7 +675,7 @@ pub fn install(world: WorldRef<'_>, host: &str, sock: &str, mail: Mailbox, heap:
     let view = world.entity_named(ARCHIVE);
     view.add((Kind::id(), *world.component_id::<ArchiveView>()));
     view.set(Name { s: "Archive".into() });
-    install_rule(world);
+    install_rule(world, now);
     let mut idx = Index::new(heap, look);
     // The last list and runs answers applied, as fingerprints of what reconciling reads: an answer that changes none of
     // it is dropped, so a daemon telling the same tree again costs no frame.
@@ -679,7 +792,7 @@ pub fn now_ms() -> u64 {
 ///   after it ended, so the tree keeps what runs and what just ended and files the rest on its own.
 ///
 /// One level a frame: a session archived this frame takes its runs with it the next.
-fn install_rule(world: WorldRef<'_>) {
+fn install_rule(world: WorldRef<'_>, now_ms: impl Fn() -> u64 + 'static) {
     let running = *world.component_id::<Running>();
     world.system_named::<&Created>("ArchiveRule").with((Status::id(), flecs::Wildcard::ID)).without(StageNo::id()).each_entity(move |e, _| {
         if !e.has(Object::id()) && !e.has(Run::id()) {
@@ -791,7 +904,7 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             d.set(LinkError { text: why.as_str().into() });
         }
         // Read into records by `bridge::mail_of`: never here.
-        Msg::List(_) | Msg::Runs(_) | Msg::RunsPage { .. } | Msg::RunsFound(_) => {}
+        Msg::List(_) | Msg::Runs(_) | Msg::RunsPage { .. } | Msg::RunsFound(_) | Msg::Rows { .. } => {}
         Msg::Data { id, bytes } => {
             let Some(e) = by_id.get(&id).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) else { return };
             if e.has(ChatMode::id()) {

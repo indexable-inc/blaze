@@ -30,6 +30,25 @@ fn the_bridge_reads_what_blaze_json_reads() {
     }
 }
 
+/// The new form (`Msg::rows`) reads into the same records the old `serde_json` variants did, and refuses records that
+/// are not a list, naming the answer.
+#[test]
+fn rows_read_what_the_serde_json_variants_read() {
+    let shared = blaze_own::testing::heap().shared();
+    let alloc = shared.local();
+    let list = || blaze_json::read_in(format!("[{CHAT}, {NAMED}, {SUB}]").as_bytes(), Limits::SHIPPED, shared).expect("JSON");
+    let old: std::vec::Vec<serde_json::Value> = [CHAT, NAMED, SUB].iter().map(|t| serde_json::from_str(t).expect("JSON")).collect();
+    let (crate::Mail::List(want), crate::Mail::List(got)) = (
+        bridge::mail_of(crate::Msg::List(old), alloc),
+        bridge::mail_of(crate::Msg::rows(crate::Answer::List, list()).expect("a list"), alloc),
+    ) else {
+        panic!("both forms are a list answer");
+    };
+    assert!(want.as_slice() == got.as_slice(), "the two forms give the same records");
+    let one = blaze_json::read_in(CHAT.as_bytes(), Limits::SHIPPED, shared).expect("JSON");
+    assert!(crate::Msg::rows(crate::Answer::Runs, one).err() == Some(crate::NotAList { answer: crate::Answer::Runs }));
+}
+
 #[test]
 fn a_fingerprint_moves_with_a_field_read_and_not_with_key_order() {
     let run = [read(RUN)];

@@ -1,11 +1,12 @@
-//! The one place `serde_json` is still read: the daemon link (harness-native's `link.rs`, another lane's) still builds
-//! [`Msg`]'s record lists as `serde_json::Value`s, so each is read into a blaze-data [`Record`] once, on arrival, and
-//! everything after reads records. When the link decodes its answers with `blaze_json::read_in` and sends records, this
-//! module and the crate's `serde_json` row go.
+//! Where a daemon answer's records reach the inbox's heap. Two forms arrive: [`Msg::Rows`], blaze-data values the link
+//! decoded, copied into the inbox's heap; and the old `serde_json` variants ([`Msg::List`], [`Msg::Runs`],
+//! [`Msg::RunsPage`], [`Msg::RunsFound`]), read into a blaze-data [`Record`] once, on arrival: the one place `serde_json`
+//! is still read. When harness-native's link sends only [`Msg::Rows`], the `serde_json` half of this module and the
+//! crate's `serde_json` row go.
 use blaze_data::{Int, Map, Value};
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, SharedAlloc, String, Vec};
 
-use crate::{Mail, Msg, Record};
+use crate::{Answer, Mail, Msg, Record};
 
 /// `msg` as the inbox applies it: its record lists read into `alloc`.
 pub(crate) fn mail_of(msg: Msg, alloc: Alloc<'static>) -> Mail {
@@ -14,8 +15,26 @@ pub(crate) fn mail_of(msg: Msg, alloc: Alloc<'static>) -> Mail {
         Msg::Runs(runs) => Mail::Runs(records(&runs, alloc)),
         Msg::RunsPage { runs, full } => Mail::RunsPage { runs: records(&runs, alloc), full },
         Msg::RunsFound(runs) => Mail::RunsFound(records(&runs, alloc)),
+        Msg::Rows { answer, rows } => {
+            let rows = copied(rows.as_slice(), alloc);
+            match answer {
+                Answer::List => Mail::List(rows),
+                Answer::Runs => Mail::Runs(rows),
+                Answer::RunsPage { full } => Mail::RunsPage { runs: rows, full },
+                Answer::RunsFound => Mail::RunsFound(rows),
+            }
+        }
         other => Mail::Plain(other),
     }
+}
+
+/// The link's records, copied into the inbox's heap.
+fn copied(list: &[Value<SharedAlloc<'static>>], alloc: Alloc<'static>) -> Vec<Record, Alloc<'static>> {
+    let mut out = Vec::with_capacity_in(list.len(), alloc);
+    for v in list {
+        out.push(v.copy_in(alloc));
+    }
+    out
 }
 
 fn records(list: &[serde_json::Value], alloc: Alloc<'static>) -> Vec<Record, Alloc<'static>> {
