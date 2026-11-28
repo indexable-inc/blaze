@@ -35,6 +35,25 @@ use crate::phases::Phases;
 use crate::run_ids::{RunIds, RunIdsError};
 use crate::{CliError, program, run_names, run_package};
 
+/// Why engine_start.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// The error's words are the refusal handed on (a `MadeProcs` refusal, a helper binary's
+    /// native-image refusal for each suite that needs it): those types carry words, not errors.
+    SaidInRefusal,
+    /// A second failure of one command, said on stderr by name, while the first is returned.
+    SaidBeforeAnother,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the refusal that is returned or handed to each user of it; nothing goes on as if it had not failed",
+            Ignore::SaidBeforeAnother => "said-before-another: the command already fails with another error, which is returned; this one is said on stderr by name first",
+        }
+    }
+}
+
 /// The start list's shape for `run` and default JIT `build` of the program at `root`
 /// (start_list.rs `ListName::of`): the command and the program's crate root, never the checkout,
 /// so two worktrees of one program share one list.
@@ -165,7 +184,11 @@ impl<'n> RunProcs<'n, '_> {
         let bytes = match self.snapshot.get(self.graph.at) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Err(said(format_args!("no proc-macro runner: the unit graph's record is not in the store's snapshot (engine_start.rs `RunProcs`)"))),
-            Err(_) => return Err(said(format_args!("no proc-macro runner: the unit graph's record could not be read from the store's snapshot (engine_start.rs `RunProcs`)"))),
+            Err(why) => {
+                let refusal = said(format_args!("no proc-macro runner: the unit graph's record could not be read from the store's snapshot (engine_start.rs `RunProcs`): {why}"));
+                bstd::error::ignored(why, Ignore::SaidInRefusal);
+                return Err(refusal);
+            }
         };
         let payload = match blaze_drive::record::open(bytes) {
             Ok(blaze_drive::record::Stored::Whole(view)) => view.payload,
@@ -215,6 +238,20 @@ pub(crate) fn end_procs<'n, F: Fn() -> crate::job_texts::MadeProcs<'n>>(cx: &Cx,
         }
     }
     Ok(())
+}
+
+/// `first`, the error the command fails with, after `ran`'s own error (the program's or the
+/// tests' run, which ended before `first` was met) is said on stderr by name: one error is
+/// returned and the other is not lost. A failed write of that line changes nothing returned.
+fn first_of<T, E: fmt::Display>(cx: &Cx, err: &Out, command: &str, first: CliError, ran: Result<T, E>) -> CliError {
+    if let Err(also) = ran {
+        let told = err.line(cx, format_args!("blaze {command}: the run itself failed too: {also}"));
+        bstd::error::ignored(also, Ignore::SaidBeforeAnother);
+        if let Err(unsaid) = told {
+            bstd::error::ignored(unsaid, Ignore::SaidBeforeAnother);
+        }
+    }
+    first
 }
 
 /// main.rs's `run` and `test` arms: the arguments, the engine's check, then the start. `run`'s
@@ -1305,12 +1342,14 @@ fn run_program_with(
     let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, overrides, &mut names, &mut ids, typed, &mut phases.code_records, watch, heap, frame);
     drop(names);
     read.add_by_need(scope_records.counts());
-    end_procs(cx, &maker, standing.err, "run")?;
+    if let Err(why) = end_procs(cx, &maker, standing.err, "run") {
+        return Err(first_of(cx, standing.err, "run", why, ran));
+    }
     phases.mark_cx(cx, "program_run", frame);
     let ids_line = crate::run_ids::IdsLine { read: asked.bodies(), folded: asked.reads(), ..ids_line };
     phases.run_names = Some(run_names::NamesRead::of(read.counts(), &seen).with_ids(ids_line));
     if let Some(why) = seen.refused() {
-        return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
+        return Err(first_of(cx, standing.err, "run", CliError::RunNames(run_names::RunNamesError::Trees { why }), ran));
     }
     match ran {
         Ok(status) => Ok(Status(status)),
@@ -1709,6 +1748,7 @@ pub(crate) fn run_tests_status(
                                     .as_str(),
                                     frame,
                                 );
+                                bstd::error::ignored(error, Ignore::SaidInRefusal);
                                 if !bin_native_errors.iter().any(|&(p, _)| p == bin_unit.package) {
                                     bin_native_errors.push((bin_unit.package, shown));
                                 }
@@ -1779,7 +1819,9 @@ pub(crate) fn run_tests_status(
                 if let Some(ref sr) = scope_records {
                     read.add_by_need(sr.counts());
                 }
-                end_procs(cx, &maker, err, "test")?;
+                if let Err(why) = end_procs(cx, &maker, err, "test") {
+                    return Err(first_of(cx, err, "test", why, ran));
+                }
                 phases.mark_cx(cx, "test_run", frame);
                 ids_line = Some(ids.line(&asked, ids_ns));
                 ran.map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?
@@ -1930,7 +1972,7 @@ mod tests {
         lent1.put(&blaze_cas::Key(table_a.0), Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), fake_bzri).expect("the fake body ids kept");
         super::save_last_body_ids_if_moved(&lent1, &ptr_wt_a, root_a, table_a).expect("the checkout anchor kept");
         super::save_last_body_ids_if_moved(&lent1, &ws_ptr, root_a, table_a).expect("the workspace anchor kept");
-        assert!(after_answer(&cx, &lent1, 0).is_ok());
+        let _after = bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
 
         // Worktree B opens the shared store on its first edit: its checkout pointer misses, so it
         // adopts Worktree A's anchor through the workspace pointer and hits delta BZRI.
@@ -1977,7 +2019,7 @@ mod tests {
         // Repeat save with identical (root1, table_key1) must write nothing.
         super::save_last_body_ids_if_moved(&lent1, &ptr_whole, root1, table_key1).expect("the anchor kept again");
         assert_eq!(lent1.counts().puts, puts_after_first, "unchanged anchor must not perform redundant puts");
-        assert!(after_answer(&cx, &lent1, 0).is_ok());
+        let _after = bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
 
         // Reload after restart: anchor must recover (root1, fake_bzri).
         let lent2 = open_lent(lent1.into_store().into_driver(), 102);
@@ -2040,7 +2082,7 @@ mod tests {
         assert_eq!(super::load_native_empty_memo(&lent1, &base, true).expect("the memo read"), None);
         lent1.put(&blaze_cas::Key(img_key.0), Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"empty-image").expect("the image kept");
         assert_eq!(super::load_native_empty_memo(&lent1, &base, true).expect("the memo read"), Some(img_key));
-        assert!(after_answer(&cx, &lent1, 0).is_ok());
+        let _after = bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
 
         let lent2 = open_lent(lent1.into_store().into_driver(), 302);
         assert_eq!(super::load_native_empty_memo(&lent2, &base, true).expect("the reopened memo read"), Some(img_key));
@@ -2101,7 +2143,7 @@ mod tests {
         assert!(super::load_test_inventory_cache(&lent1, graph_out, bump).expect("an empty store's inventory").is_none());
         super::save_test_inventory_cache(&lent1, graph_out, payload.as_slice()).expect("the inventory kept");
         assert_eq!(super::load_test_inventory_cache(&lent1, graph_out, bump).expect("the inventory read"), Some(payload.as_slice()));
-        assert!(after_answer(&cx, &lent1, 0).is_ok());
+        let _after = bstd::test::expect_ok(after_answer(&cx, &lent1, 0));
 
         let lent2 = open_lent(lent1.into_store().into_driver(), 402);
         let loaded = super::load_test_inventory_cache(&lent2, graph_out, bump).expect("the reopened inventory read").expect("reopened BZTI");
