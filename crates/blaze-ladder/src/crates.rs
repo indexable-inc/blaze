@@ -64,8 +64,9 @@ impl Shelf for DirShelf {
     type Error = std::io::Error;
     type Bytes = ShelfFile;
 
-    fn place(&self) -> &str {
-        &self.place
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        // The folder it is handed may be any (the tests' and examples' own): its callers name it.
+        blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
 
     fn size(&mut self, name: &str) -> Result<Option<u64>, std::io::Error> {

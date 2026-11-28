@@ -120,8 +120,8 @@ struct Memory(BTreeMap<AString<'static>, AVec<'static, u8>, Alloc<'static>>);
 impl Shelf for Memory {
     type Error = &'static str;
     type Bytes = AVec<'static, u8>;
-    fn place(&self) -> &str {
-        "/home/.blaze/v2/toolchain"
+    fn at(&self) -> shelf::ShelfAt {
+        shelf::ShelfAt::Home
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
         assert!(parse_hex(name.as_bytes()).is_some(), "a shelf is asked only for hex names: {name}");
@@ -165,9 +165,10 @@ fn a_shelf_opens_what_it_holds_and_names_what_it_lacks() {
     shelf.0.remove(Hex::of(&bstd.pack).as_str());
     let error = shelf::open_pack(&mut shelf, id, &bstd).expect_err("gone");
     assert_eq!(error.why, Why::Absent);
-    assert_eq!(error.what, What::pack("blaze-std", "0.1.0"));
+    assert_eq!(error.what, What::pack(&bstd));
+    assert_eq!(error.shelf, shelf::ShelfAt::Home);
     let said = blaze_own::format_in!(heap(), "{error}");
-    assert!(said.contains(Hex::of(&bstd.pack).as_str()) && said.contains("/home/.blaze/v2/toolchain"), "{said}");
+    assert!(said.contains(Hex::of(&bstd.pack).as_str()) && said.contains("`blaze-std`") && said.contains("~/.blaze/v2/toolchain"), "{said}");
 
     // Another toolchain is not opened in its place (rule 3).
     let other = ToolchainId([9; 32]);

@@ -15,8 +15,8 @@ use bstd::fs::{Dir, Fs, ReadOnly};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
-/// The shelf's folder beneath the home.
-pub const SHELF: &str = ".blaze/v2/toolchain";
+/// The shelf's folder beneath the home (blaze-toolchain's, which its errors name).
+pub const SHELF: &str = blaze_toolchain::shelf::HOME_SHELF;
 
 /// Why the shelf's folder could not be reached: the folder, as a person would look for it,
 /// and what was said.
@@ -43,7 +43,6 @@ const MAP_FROM: u64 = 64 * 1024;
 /// The shelf, opened once per command that needs it; a file of [`MAP_FROM`] bytes or more is
 /// mapped, a smaller one read into `frame`.
 pub struct HomeShelf<'c, 'f> {
-    place: String,
     dir: Dir<ReadOnly>,
     cx: &'c Cx,
     frame: &'f Frame,
@@ -92,7 +91,7 @@ impl<'c, 'f> HomeShelf<'c, 'f> {
         let failed = |said: String| ShelfError { place: place.clone(), said };
         let folder = Path::new(SHELF).map_err(|e| failed(format!("{e}")))?;
         let dir = fs.home(cx, home, &folder).map_err(|e| failed(format!("{e}")))?.read_only();
-        Ok(HomeShelf { place, dir, cx, frame })
+        Ok(HomeShelf { dir, cx, frame })
     }
 
     fn path(&self, name: &str) -> Result<Path, String> {
@@ -104,8 +103,8 @@ impl<'c, 'f> Shelf for HomeShelf<'c, 'f> {
     type Error = String;
     type Bytes = Held<'f>;
 
-    fn place(&self) -> &str {
-        &self.place
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Home
     }
 
     fn size(&mut self, name: &str) -> Result<Option<u64>, String> {
@@ -160,7 +159,7 @@ mod tests {
         assert_eq!(opened.as_ref(), &manifest[..]);
         let other = ToolchainId([3; 32]);
         let error = shelf::open_manifest(&mut home, other).expect_err("not there");
-        assert_eq!((error.why, error.place.as_str()), (Why::Absent, "/u/me/.blaze/v2/toolchain"));
+        assert_eq!((error.why, error.shelf), (Why::Absent, shelf::ShelfAt::Home));
     }
 
     /// A pack-sized shelf file is held as its mapping and takes nothing of the frame (no read

@@ -5,12 +5,12 @@
 //! anything absent or other is a [`ToolchainError`] naming the digest and the folder. Never a
 //! fallback to another version, a path or rustup (rules 3, 8).
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use blaze_fetch::{Blake3, PackRefused, PackView};
-use blaze_own::FixedString;
+use blaze_own::TextHead;
 
-use crate::record::{CrateRow, RecordRefused, ToolchainView};
+use crate::record::{CrateRow, RecordRefused, Role, ToolchainView};
 use crate::{Hex, ToolchainId};
 
 /// The most bytes a toolchain manifest may be (rule 18).
@@ -26,54 +26,56 @@ pub trait Shelf {
     type Error: fmt::Display;
     /// The bytes of a file, in what the driver reads into (a frame's, a mapping).
     type Bytes: AsRef<[u8]>;
-    /// Where it is, as a person would look for it (for errors only; never in a key).
-    fn place(&self) -> &str;
+    /// Which shelf it is, for errors only (never in a key): the error names the shelf and the
+    /// file's digest, not a path it would have to own.
+    fn at(&self) -> ShelfAt;
     /// The size of the file `name`, or `None` when there is none.
     fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error>;
     /// The whole file `name`, whose size was just asked: at most `size` bytes are read.
     fn read(&mut self, name: &str, size: u64) -> Result<Self::Bytes, Self::Error>;
 }
 
-/// The most bytes of a crate's name or version an error keeps; past it the text is cut, and
-/// the message says so.
-pub const NAME_MOST: usize = 64;
-/// The most bytes of the folder an error names (a path at the usual `PATH_MAX`).
-pub const PLACE_MOST: usize = 1024;
-/// The most bytes of what the driver said when a read failed.
-pub const SAID_MOST: usize = 256;
+/// The per-user shelf's folder beneath the home (toolchain.md, section 2).
+pub const HOME_SHELF: &str = ".blaze/v2/toolchain";
 
-/// `text` held inline in an error, cut where it stops fitting ([`FixedString::is_refused`]).
-fn kept<const N: usize>(text: impl fmt::Display) -> FixedString<N> {
-    let mut kept = FixedString::new();
-    // A cut is kept and marked (`is_refused`); `Cut` shows it as cut.
-    let _ = write!(kept, "{text}");
-    kept
+/// Which shelf a file was looked for on ([`Shelf::at`]): with the file's digest, the whole
+/// place, since the shelf is flat (one file per record, named by its digest).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShelfAt {
+    /// The per-user shelf: [`HOME_SHELF`] beneath the home.
+    Home,
+    /// A shelf a tool or a test laid out in a folder of its own: the tool names its folder.
+    Elsewhere,
 }
 
-/// An error's inline text as it is shown: what was kept, and that it was cut when it was.
-struct Cut<'t, const N: usize>(&'t FixedString<N>);
-
-impl<const N: usize> fmt::Display for Cut<'_, N> {
+impl fmt::Display for ShelfAt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.as_str())?;
-        if self.0.is_refused() {
-            write!(f, " [cut: it was {} bytes]", self.0.needed())?;
+        match self {
+            ShelfAt::Home => write!(f, "the home's shelf `~/{HOME_SHELF}`"),
+            ShelfAt::Elsewhere => f.write_str("a shelf its tool laid out (not the home's)"),
         }
-        Ok(())
     }
 }
 
-/// What is being opened: the manifest, or one crate's pack.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// A toolchain crate's name in an error: its first 22 bytes (24 in all); the crate is named
+/// exactly by its row and the pack's digest.
+pub type NameHead = TextHead<22>;
+
+/// The driver's words for a failed read, by their first 64 bytes (66 in all): the drivers say
+/// it in words (bstd's `FsKind::Driver`, a `std::io::Error`), so no typed form of it exists.
+pub type SaidHead = TextHead<64>;
+
+/// What is being opened: the manifest, or one crate's pack, by its row of the manifest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum What {
     Manifest,
-    Pack { name: FixedString<NAME_MOST>, version: FixedString<NAME_MOST> },
+    Pack { index: u32, role: Role, name: NameHead },
 }
 
 impl What {
-    /// The pack of the crate `name` at `version`.
-    pub fn pack(name: &str, version: &str) -> What {
-        What::Pack { name: kept(name), version: kept(version) }
+    /// The pack of `krate`.
+    pub fn pack(krate: &CrateRow<'_>) -> What {
+        What::Pack { index: krate.index, role: krate.role, name: NameHead::of(krate.name) }
     }
 }
 
@@ -81,19 +83,30 @@ impl fmt::Display for What {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             What::Manifest => f.write_str("the toolchain manifest"),
-            What::Pack { name, version } => write!(f, "the sources of `{}` {}", Cut(name), Cut(version)),
+            What::Pack { index, role, name } => write!(f, "the sources of `{name}` (the manifest's crate {index}, role {role:?})"),
         }
     }
 }
 
+/// Which read of the driver failed ([`Why::Read`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadStep {
+    /// [`Shelf::size`].
+    Size,
+    /// [`Shelf::read`].
+    Read,
+}
+
 /// Why a toolchain or a crate of it could not be opened: each names the toolchain, the digest
-/// and the folder looked in (rule 19). Its text is held inline: making one allocates nothing.
+/// and the shelf looked on (rule 19). Small, and it owns nothing: the place is the shelf and the
+/// digest, a crate its row, the driver's words their head (it held a 1 KiB path inline until
+/// 2026-11-28, and every `Result<_, CliError>` reserved it).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ToolchainError {
     pub toolchain: ToolchainId,
     pub what: What,
     pub digest: [u8; 32],
-    pub place: FixedString<PLACE_MOST>,
+    pub shelf: ShelfAt,
     pub why: Why,
 }
 
@@ -109,31 +122,39 @@ pub enum Why {
     Record(RecordRefused),
     /// The pack's form.
     Pack(PackRefused),
-    /// The driver could not read it: what it said.
-    Read(FixedString<SAID_MOST>),
+    /// The driver could not read it: which read, and the head of what it said.
+    Read { step: ReadStep, said: SaidHead },
 }
 
 impl fmt::Display for ToolchainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let file = Hex::of(&self.digest);
-        write!(f, "toolchain {}: {} (file {file} in {}): ", self.toolchain, self.what, Cut(&self.place))?;
+        write!(f, "toolchain {}: {} (file {file} on {}): ", self.toolchain, self.what, self.shelf)?;
         match &self.why {
             Why::Absent => write!(f, "not there; this blaze needs its own toolchain installed, run `blaze-toolchain` from its tree or reinstall"),
             Why::Size { found, expected } => write!(f, "{found} bytes, not the {expected} its manifest states"),
             Why::Digest { found } => write!(f, "its BLAKE3 is {}, not its name", Hex::of(found)),
             Why::Record(why) => write!(f, "{why}"),
             Why::Pack(why) => write!(f, "{}", blaze_text::Shown(why)),
-            Why::Read(said) => write!(f, "{}", Cut(said)),
+            Why::Read { step: ReadStep::Size, said } => write!(f, "its size could not be read: {said}"),
+            Why::Read { step: ReadStep::Read, said } => write!(f, "it could not be read: {said}"),
         }
     }
 }
 
 impl core::error::Error for ToolchainError {}
 
+// THE ERROR IS SMALL: it rides in blaze-cli's `CliError` (main.rs's size assert), blaze-world's
+// `WorldError` and blaze-ladder's `CratesError`. By hand: toolchain 32 + digest 32 + what 32
+// (`Pack`: name 24, index 4, role 1) + shelf 1 + why 224 (`Pack`'s blaze-fetch `PackRefused`,
+// 216 with its tag, whose `Submodule` holds two 97-byte `Cut`s; `Record` 72, `Read` 67) = 321,
+// 328 at alignment 8. The floor is `PackRefused`: below this bound it must shrink first.
+const _: () = assert!(core::mem::size_of::<ToolchainError>() <= 336);
+
 /// Reads `name` whole when its size is `expected`, or at most `most` when no size is stated.
 fn read_sized<S: Shelf>(shelf: &mut S, digest: &[u8; 32], expected: Option<u64>, most: u64) -> Result<S::Bytes, Why> {
     let name = Hex::of(digest);
-    let size = shelf.size(name.as_str()).map_err(|said| Why::Read(kept(said)))?.ok_or(Why::Absent)?;
+    let size = shelf.size(name.as_str()).map_err(|said| Why::Read { step: ReadStep::Size, said: SaidHead::shown(&said) })?.ok_or(Why::Absent)?;
     if let Some(expected) = expected
         && size != expected
     {
@@ -142,7 +163,7 @@ fn read_sized<S: Shelf>(shelf: &mut S, digest: &[u8; 32], expected: Option<u64>,
     if size > most {
         return Err(Why::Size { found: size, expected: most });
     }
-    let bytes = shelf.read(name.as_str(), size).map_err(|said| Why::Read(kept(said)))?;
+    let bytes = shelf.read(name.as_str(), size).map_err(|said| Why::Read { step: ReadStep::Read, said: SaidHead::shown(&said) })?;
     let read = bytes.as_ref().len() as u64;
     if read != size {
         return Err(Why::Size { found: read, expected: size });
@@ -153,7 +174,7 @@ fn read_sized<S: Shelf>(shelf: &mut S, digest: &[u8; 32], expected: Option<u64>,
 /// The manifest of toolchain `id` from `shelf`: open it with [`ToolchainView::open`] (done here
 /// once too, so the bytes returned are a checked record).
 pub fn open_manifest<S: Shelf>(shelf: &mut S, id: ToolchainId) -> Result<S::Bytes, ToolchainError> {
-    let error = |shelf: &S, why| ToolchainError { toolchain: id, what: What::Manifest, digest: id.0, place: kept(shelf.place()), why };
+    let error = |shelf: &S, why| ToolchainError { toolchain: id, what: What::Manifest, digest: id.0, shelf: shelf.at(), why };
     let bytes = read_sized(shelf, &id.0, None, MOST_MANIFEST).map_err(|why| error(shelf, why))?;
     ToolchainView::open(bytes.as_ref(), id).map_err(|why| error(shelf, Why::Record(why)))?;
     Ok(bytes)
@@ -165,9 +186,9 @@ pub fn open_manifest<S: Shelf>(shelf: &mut S, id: ToolchainId) -> Result<S::Byte
 pub fn open_pack<S: Shelf>(shelf: &mut S, id: ToolchainId, krate: &CrateRow<'_>) -> Result<S::Bytes, ToolchainError> {
     let error = |shelf: &S, why| ToolchainError {
         toolchain: id,
-        what: What::pack(krate.name, krate.version),
+        what: What::pack(krate),
         digest: krate.pack,
-        place: kept(shelf.place()),
+        shelf: shelf.at(),
         why,
     };
     let bytes = read_sized(shelf, &krate.pack, Some(krate.pack_len), MOST_PACK).map_err(|why| error(shelf, why))?;

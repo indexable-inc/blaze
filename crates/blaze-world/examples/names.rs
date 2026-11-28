@@ -388,8 +388,8 @@ struct DirShelf(String);
 impl Shelf for DirShelf {
     type Error = std::io::Error;
     type Bytes = &'static [u8];
-    fn place(&self) -> &str {
-        &self.0
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Home
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, std::io::Error> {
         match std::fs::metadata(format!("{}/{name}", self.0)) {

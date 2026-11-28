@@ -234,8 +234,8 @@ impl Shelf for DirShelf {
     type Error = std::io::Error;
     type Bytes = Vec<u8>;
 
-    fn place(&self) -> &str {
-        &self.place
+    fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+        blaze_toolchain::shelf::ShelfAt::Home
     }
 
     fn size(&mut self, name: &str) -> Result<Option<u64>, std::io::Error> {
