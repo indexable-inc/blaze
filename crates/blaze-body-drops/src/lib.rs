@@ -16,7 +16,12 @@
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
+#![deny(blaze::std_use)]
 
+// The tests' own collections and `format!` are Rust's `alloc` (the blaze edition's `std` is bstd);
+// `std` stays for the test harness.
+#[cfg(test)]
+extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
