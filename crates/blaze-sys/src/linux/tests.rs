@@ -3,7 +3,7 @@
 //! each call's result against libc's own.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::{ffi::CString, sync::Arc, time::Duration};
+use std::{ffi::CString, string::String, sync::Arc, time::Duration, vec::Vec};
 
 use super::*;
 use crate::{Errno, Fd, Path, Timespec};
