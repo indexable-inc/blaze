@@ -3392,9 +3392,9 @@ fn decode_expansions_table<'a>(
     Ok(())
 }
 
-/// The error of writing `what` at `path` of the sysroot cache, as an `io::Error`'s map.
-fn sysroot_write_err(path: &Path, what: &'static str) -> impl FnOnce(std::io::Error) -> SysrootCacheError + '_ {
-    move |error| SysrootCacheError { path: path.to_path_buf(), why: SysrootCacheWhy::Write { what, error } }
+/// The error of writing `what` at `path` of the sysroot cache.
+fn sysroot_write_err(path: &Path, what: &'static str, error: std::io::Error) -> SysrootCacheError {
+    SysrootCacheError { path: path.to_path_buf(), why: SysrootCacheWhy::Write { what, error } }
 }
 
 fn publish_sysroot_crate(
@@ -3412,13 +3412,12 @@ fn publish_sysroot_crate(
             return Err(SysrootCacheError { path: final_dir, why: SysrootCacheWhy::Incomplete { what } });
         }
     }
-    let write_err = sysroot_write_err;
-    std::fs::create_dir_all(sysroot_dir).map_err(write_err(sysroot_dir, "the cache folder"))?;
+    std::fs::create_dir_all(sysroot_dir).map_err(|error| sysroot_write_err(sysroot_dir, "the cache folder", error))?;
     let stage_root = match sysroot_dir.parent() {
         Some(parent) => parent.join(".stage"),
         None => sysroot_dir.join(".stage"),
     };
-    std::fs::create_dir_all(&stage_root).map_err(write_err(&stage_root, "the staging folder"))?;
+    std::fs::create_dir_all(&stage_root).map_err(|error| sysroot_write_err(&stage_root, "the staging folder", error))?;
     match std::fs::metadata(final_dir.join("expansions.bin")) {
         // Published already (by an earlier compile, or another process's): written once.
         Ok(_) => return Ok(()),
@@ -3429,7 +3428,7 @@ fn publish_sysroot_crate(
     // writes it, so a fresh one is made, and one there already is refused by `create_dir`.
     let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage = stage_root.join(std::format!("{key_hex}.{}.{seq}", std::process::id()));
-    std::fs::create_dir(&stage).map_err(write_err(&stage, "the stage"))?;
+    std::fs::create_dir(&stage).map_err(|error| sysroot_write_err(&stage, "the stage", error))?;
     for (name, bytes) in [
         ("exports.bin", fresh.exports.as_slice()),
         ("inner.bin", fresh.inner.as_slice()),
@@ -3438,7 +3437,7 @@ fn publish_sysroot_crate(
         ("items.bin", fresh.items.as_slice()),
         ("expansions.bin", expansions),
     ] {
-        std::fs::write(stage.join(name), bytes).map_err(write_err(&stage, name))?;
+        std::fs::write(stage.join(name), bytes).map_err(|error| sysroot_write_err(&stage, name, error))?;
     }
     if let Err(error) = std::fs::rename(&stage, &final_dir) {
         // Lost the race to another writer of the same entry (the rename onto its full folder
