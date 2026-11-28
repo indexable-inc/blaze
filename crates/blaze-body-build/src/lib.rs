@@ -30,10 +30,14 @@
 //! writes the result and jumps on, its unwind edge to a fresh landing block that takes the
 //! exception and jumps to the body's cleanup block with it and the values. Under
 //! [`blaze_build::Panic::Abort`] every call is plain and no cleanup block is built (D119 point 2).
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![feature(allocator_api)]
 
-
+// blaze-build's `Built` (and `BuiltCoroutine`) hold `refs`, `statics`, `thread_locals`,
+// `vtables` and `traps` in Rust's `alloc` `Vec` (its prelude's), and the `Cx` columns moved into
+// them must be that type: this alias follows blaze-build's field type, and goes with it in the
+// collections phase (phase 2 of the bstd wave). The tests name `alloc::alloc::Global` for the
+// same reason (blaze-build's `Adts::promoted_value`).
 extern crate alloc;
 use alloc::vec::Vec as AllocVec;
 use blaze_own::Vec;
