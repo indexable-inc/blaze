@@ -74,8 +74,14 @@ fn gc_cli_arg_parsing() {
         parse_args(["--max-bytes=16384"].into_iter()).expect("exact bytes"),
         GcOpts { max_store_bytes: Some(16384), dry_run: false, all_formats: false, background: false }
     );
-    assert!(matches!(parse_args(["--unknown"].into_iter()), Err(CliError::Usage(_))));
-    assert!(matches!(parse_args(["--max-gb", "abc"].into_iter()), Err(CliError::Gc(GcError::InvalidBudget { .. }))));
+    match parse_args(["--unknown"].into_iter()) {
+        Err(CliError::Usage(_)) => {}
+        other => panic!("--unknown: {other:?}"),
+    }
+    match parse_args(["--max-gb", "abc"].into_iter()) {
+        Err(CliError::Gc(GcError::InvalidBudget { .. })) => {}
+        other => panic!("--max-gb abc: {other:?}"),
+    }
 }
 
 #[test]
