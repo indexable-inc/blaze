@@ -6,13 +6,12 @@ publish = false
 
 version.workspace = true
 authors.workspace = true
-edition = "blaze-2026.11"
+edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
 blaze-own.workspace = true
-blaze-std.workspace = true
 blaze-text.workspace = true
 
 [lints.rust]
