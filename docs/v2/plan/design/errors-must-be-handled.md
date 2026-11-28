@@ -1,8 +1,7 @@
 ---
 status: plan
-summary: "Errors must be handled (class 1): an error is propagated, matched by variant, `absent_if`'d for named variants or given to `bstd::error::ignored(err, why)`, the one counted sink; built: the bstd forms, the token lint `blaze::discarded_error` with a per-crate ratchet, blaze-cas ported and denying it; planned: `#[blaze::must_handle]` on error enums, refused by a typed rule, then by the MIR drop check of linear.md."
+summary: "Errors must be handled (class 1): an error is propagated, matched by variant, `absent_if`'d for named variants or given to `bstd::error::ignored(err, why)`, the one counted sink; built: the bstd forms, the token lint `blaze::discarded_error` with a per-crate ratchet, blaze-cas ported and denying it; built 2026-11-27 (D233, uncompiled): `#[blaze::must_handle]` on error enums refused by phase 2, linear.md's flow drop check, directly (phase 1's typed rule skipped); not built: phase 2's generic-callee admission."
 date: 2026-11-27
-unbuilt: [crates/blaze-typeck/src/rules/must_handle.rs]
 ---
 # Errors must be handled
 
@@ -61,17 +60,28 @@ Nothing else drops one.
   `unwrap_or(MAX)` became blaze-int's named ones: `saturate`, `widen_to`, `truncate_to`,
   `narrow()?`, and `narrow_or_stop()` with its invariant beside it.
 
-## The checker rule (specified; the next pass builds it)
+## The checker rule
 
-The current state:
+**Status (2026-11-27, D233; written, not compiled).** Phase 2 is built directly, so phase 1 is
+not to be built (it would be deleted when phase 2 lands, rule 24, and phase 2 landed with the
+linear check it reuses). `#[blaze::must_handle]` is `Checked(Ownership)` in
+`crates/blaze-surface/src/tool_attrs.rs`, read from the head record's `AdtRow::linear` byte;
+the pass is `crates/blaze-flow-lower/src/linear.rs`, its facts
+`crates/blaze-ladder/src/front2/borrow_linear.rs`, its findings code `must_handle`. Built as
+specified: a variant pattern of the marked enum (unguarded, no field still holding one)
+consumes it, a binding moves it, `?` consumes it (the `Try::branch` call takes it), a move into a
+struct's field consumes it (struct fields carry no must-handle bit). `let _ =`, an expression
+statement, `if let Ok(..)` with no `else`, `is_ok`/`is_err`/`iter` on a temporary, and
+`Err(_)`/`_` arms all leave it to its temporary's or scope's end: refused there. `ok`,
+`unwrap_or`, `unwrap_or_default`, `unwrap_or_else`, `map_or`, `map_or_else`, `or`, `and` on a
+`Result` holding one are refused at the call (`Discarded`); `mem::drop`/`mem::forget` too.
+Stricter where unknown: an `Err(_)` arm consumes nothing, a guarded arm consumes nothing.
+Not built: the generic-callee admission below (any call taking the value consumes it, so
+`Vec::push(r)` and `drop_in_place`-like generics pass: the one hole, shared with linear.md
+rule 4), and unwind paths are not walked.
 
-- `#[blaze::must_handle]` is an ADT attribute, enums only, with no arguments. It needs one row in
-  `crates/blaze-surface/src/tool_attrs.rs`: `known("must_handle", Ownership)`.
-- No check on the new item layer reads `linear` yet (linear.md: "not built on the new layer").
-- So phase 1 does not wait for it.
-
-**Phase 1: a typed rule.** It is flow-insensitive and lives in `crates/blaze-typeck/src/rules/must_handle.rs`, beside
-`capability.rs`.
+**Phase 1: a typed rule (superseded by the status above; not to be built).** It was
+flow-insensitive, in blaze-typeck's rules beside `capability.rs`.
 
 - **Storage:** a `TypeAttrs::MUST_HANDLE` bit, bit 25 in `crates/blaze-typeck/src/world.rs`. It
   is set where front2 reads an ADT's tool attributes, the same way `CAPABILITY` is set.

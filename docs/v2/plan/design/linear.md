@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, to be checked with the borrow check (not built on the new layer); generic code admits one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
+summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27, uncompiled): rules 1-3 and 5 on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, closure bodies (refused). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
 date: 2026-11-02
 ---
 # Lane linear: `#[blaze::linear]`
@@ -262,6 +262,41 @@ Owed values, a value that must be handed over (the bug class of a store put drop
 return, after which every build reading that session failed), are marked `#[blaze::linear]` in
 blaze's crates, and will be checked by this check, not by a lint: a linear type is semantics,
 enforced where the borrow check is, with no `#[expect]` to silence it.
+
+## Status (2026-11-27, D233; written, not compiled)
+
+Where: `crates/blaze-flow-lower/src/linear.rs` (the pass, over the owner's flow lowered again
+with type hooks) and `crates/blaze-ladder/src/front2/borrow_linear.rs` (the facts from head
+records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as `linear` and
+`must_handle` beside the borrow check's). Test: `crates/blaze-ladder/tests/front2_linear.rs`.
+
+- **Gate.** A body whose expression and pattern types reach no marked ADT through owned
+  positions (fields, variants, tuple and array elements, `Box`) is not lowered again: cost one
+  type walk plus one `ensure_fact` per reached ADT.
+- **Built.** A forward may-hold dataflow over place rows (own bits and a "rest" for unrowed
+  parts): scope end, temporaries, overwrite (`Overwritten`), partial-move remains, `?` and every
+  other early exit are drop points (rule 1); a move consumes (rule 2); `mem::forget`,
+  `mem::drop`, `ManuallyDrop::new`, `Box::leak` and reads of a `const`/`static` are refused
+  (rule 3); writes behind a reference to a holding place are refused; `async` bodies holding
+  one are refused (rule 5); `#[blaze::consumes]` on the owner leaves its parameters untracked;
+  `#[blaze::holds]` types hold every argument.
+- **Not built, stricter.** Rule 6 abandonment: `?` with a live value is an error (bstd `Task`,
+  `ReadWrite`, and every guarded type alike). Rule 7: a linear type's own non-consuming methods
+  that move out of `self` are checked like any body. Closure bodies naming a marked value are
+  refused by kind. A bound past its limit refuses the body by name.
+- **Not built, lenient (the one hole).** Rule 4: a marked value moved into any call is taken as
+  consumed, a generic callee included (`Vec::push`, `keep<T>`): blaze-lower drops attributes on
+  generic parameters, so `#[blaze::linear] T` cannot be read. Associated-type fields hold
+  nothing. A coarse flow (`Lowered::coarse`) turns a body with a linearity finding into a
+  `Stricter` refusal (never a pass).
+- **`DropWith`.** The implicit elaboration is not built: a linear value at its scope's end is
+  refused with "needs an explicit `free`/`drop_with` call: implicit `DropWith` is not built"
+  whatever contexts are in scope. The trait carries `#[blaze::drop_with]` for the elaboration to
+  find. Specified elaboration (drop-with.md section 3): at each drop point of a linear `x: T`
+  where `T: DropWith<C>` and exactly one live, unborrowed binding `cx: C` (or `&C` reachable as
+  a `Copy` value) is in scope, the builder inserts `DropWith::drop_with(x, cx)` before the
+  `StorageDead`, chosen once per drop point and recorded on the flow (rule 74); zero or two
+  candidates refuse by name.
 
 ## Not checked yet (follow-ups)
 

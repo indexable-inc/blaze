@@ -356,6 +356,13 @@ measured file); the rest was syntax.
   `ArenaVec<'id, T, I = u16>`).
 - **Built (front end):** the `#[blaze::capability]` check on `#![blaze::sans_io]` ADTs
   (`crates/blaze-typeck/src/rules/capability.rs`, lint `blaze::capability_in_sans_io`).
+- **Built (front end, 2026-11-27, D233, uncompiled):** the linearity check (linear.md
+  "Status"): a `#[blaze::linear]` value such as `UnmanagedVec` left at a drop point is refused
+  with "needs an explicit `free`/`drop_with` call: implicit `DropWith` is not built", whatever
+  contexts are in scope. `DropWith` carries `#[blaze::drop_with]` (known, unchecked) so the
+  elaboration can find the trait by mark.
 - **Planned (front end):** drop-elaboration unique-binding resolution for
-  `DropWith<C>`, comptime reflection `DropWith` derivation over `fields_of` / `variants_of`,
-  and the optional `let v = .. with(cx);` disambiguator.
+  `DropWith<C>` (specified in linear.md "Status": one candidate binding per drop point, chosen
+  once and recorded on the flow, zero or two refused by name), comptime reflection `DropWith`
+  derivation over `fields_of` / `variants_of`, and the optional `let v = .. with(cx);`
+  disambiguator.
