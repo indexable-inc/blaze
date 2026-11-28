@@ -3731,9 +3731,15 @@ fn lanes(seed: u64, workers: u32, rounds: u32, cut_at: Option<Cut>, plant: Plant
             let mut keys: Vec<u32> = (0..3).map(|i| w * 10_000 + round * 10 + i).collect();
             keys.push(SHARED + round);
             for n in keys {
-                let got = store.put_in(lane, key(n), Namespace::LOCAL, TAG, &value(n));
-                if !matches!(got, Ok(Put::Written | Put::Same)) {
-                    return Err(format!("worker {w}'s put of record {n}: {got:?}"));
+                // Matched by variant: `matches!` left the must-handle `PutError` live on every
+                // later exit. Other bytes under the key are the oracle's finding (the store read
+                // back what it was not given); any other refusal is the harness's own failure (a
+                // LOCAL put of a short value, no I/O): a panic naming it.
+                match store.put_in(lane, key(n), Namespace::LOCAL, TAG, &value(n)) {
+                    Ok(Put::Written | Put::Same) => {}
+                    Ok(other) => return Err(format!("worker {w}'s put of record {n}: {other:?}")),
+                    Err(super::core::PutError::Mismatch(two)) => return Err(format!("worker {w}'s put of record {n}: other bytes under its key: {two:?}")),
+                    Err(why) => panic!("worker {w}'s put of record {n} was refused: {why:?}"),
                 }
                 if !store.get(Some(lane), &key(n), &root).is_some_and(|it| it.1 == value(n)) {
                     return Err(format!("worker {w} does not see its own put of record {n}"));
@@ -4142,11 +4148,22 @@ fn a_startup_image_round_trips_and_reads_in_place_order() {
     assert_eq!(bytes, again, "decode then encode is the same bytes");
     assert_eq!(StartupImage::decode_in(&bytes, &manifest, &root).unwrap(), image);
     let other = ContentId::of("a program's manifest", b"another");
-    assert_eq!(StartupImage::decode_in(&bytes, &other, &root), Err(ImageError::Manifest { found: manifest, wanted: other }));
+    // Each refusal matched by variant: an `assert_eq!`/`matches!` on the `Result` drops the
+    // must-handle `ImageError` after comparing it.
+    match StartupImage::decode_in(&bytes, &other, &root) {
+        Err(ImageError::Manifest { found, wanted }) => assert_eq!((found, wanted), (manifest, other), "the refusal names both manifests"),
+        got => panic!("another program's image was not refused by its manifest: {got:?}"),
+    }
     let mut old = bytes.clone();
     old[4..8].copy_from_slice(&2u32.to_le_bytes());
-    assert_eq!(StartupImage::decode_in(&old, &manifest, &root), Err(ImageError::Format { found: 2, wanted: 1 }));
-    assert!(matches!(StartupImage::decode_in(&bytes[..bytes.len() - 1], &manifest, &root), Err(ImageError::Short { .. })));
+    match StartupImage::decode_in(&old, &manifest, &root) {
+        Err(ImageError::Format { found, wanted }) => assert_eq!((found, wanted), (2, 1), "the refusal names both formats"),
+        got => panic!("an image of another format was not refused by its format: {got:?}"),
+    }
+    match StartupImage::decode_in(&bytes[..bytes.len() - 1], &manifest, &root) {
+        Err(ImageError::Short { .. }) => {}
+        got => panic!("a short image was not refused as short: {got:?}"),
+    }
     let mut reads = Vec::new_in(&root);
     image.read_order(|k| w[0].store.locate(k), &mut reads);
     assert_eq!(reads.len(), 5, "the key the store does not hold is left out");

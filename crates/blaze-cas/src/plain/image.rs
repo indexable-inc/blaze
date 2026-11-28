@@ -62,8 +62,10 @@ impl<A: Allocator> core::fmt::Debug for StartupImage<A> {
     }
 }
 
-/// Why bytes are not a startup image: what is wrong and the byte it is at.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Why bytes are not a startup image: what is wrong and the byte it is at. Not `Copy`: a copy
+/// of a must-handle error is a second obligation, and the copied-from one is dropped (each
+/// `return Err(ImageError::..)` of `decode_in` was a finding while it was `Copy`).
+#[derive(Clone, PartialEq, Eq, Debug)]
 // An error of this type is propagated, matched by variant, or given to bstd::error::ignored (errors-must-be-handled.md).
 #[blaze::must_handle]
 pub enum ImageError {

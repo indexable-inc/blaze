@@ -148,7 +148,11 @@ fn sweep(tape: &Tape, reader: &Reader<'_>, put: &BTreeSet<u32>, committed: &BTre
         let got = match reader.snapshot.get(&key(n)) {
             Ok(got) => got,
             Err(SnapshotError::Unpublished { .. }) => return Err(Broke::Oracle(format!("{UNPUBLISHED} (key {n}, arena seen {:?})", reader.snapshot.arena_seen()))),
-            Err(why) => return Err(Broke::Oracle(format!("a snapshot read of key {n} was refused: {why}"))),
+            Err(why) => {
+                let finding = format!("a snapshot read of key {n} was refused: {why}");
+                bstd::error::ignored(why, super::TestIgnore::OracleText);
+                return Err(Broke::Oracle(finding));
+            }
         };
         let was = reader.seen.contains(&n);
         let why = match got {
@@ -271,7 +275,7 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
                 readers.iter_mut().for_each(|reader| *reader = None);
                 let cut: BTreeSet<u32> = core::mem::take(&mut pending);
                 lent.cut(Some(Cut::After(after)));
-                let returned = lent.commit().is_ok();
+                let returned = super::lent::reached_or_cut(lent.commit()).map_err(|why| Broke::Oracle(format!("a cut commit was refused by more than the cut: {why}")))?;
                 lent = reopen(lent, true, &mut process, &mut boot)?;
                 // All of the cut commit or none of it (all when it returned: durable).
                 let mut kept = 0usize;
@@ -613,7 +617,8 @@ fn rooted_history(tape: &Tape, how: Rooted) -> Result<(), Broke> {
                 let name = name_root(&all, &mut set);
                 lent.root(&name, &keys).map_err(|why| Broke::Oracle(format!("root `{name}` was refused: {why}")))?;
                 lent.cut(Some(Cut::After(after)));
-                let _ = lent.commit();
+                // Reached or cut, the kill below decides what survives; any other refusal is a finding.
+                super::lent::reached_or_cut(lent.commit()).map_err(|why| Broke::Oracle(format!("a cut commit with its root was refused by more than the cut: {why}")))?;
                 lent = kill(lent, true, &mut process, &mut boot)?;
                 roots_whole(tape, &lent, &set)?;
                 held = held_now(&lent)?;
@@ -671,17 +676,28 @@ fn a_root_naming_a_key_never_put_is_refused_when_set_and_its_twin_is_set() {
             panic!("{visibility:?}: the store did not open");
         };
         lent.put(&key(1), Namespace::LOCAL, TAG, &value(1)).expect("a put");
-        lent.root("twin", &[key(1)]).unwrap_or_else(|why| panic!("{visibility:?}: a root naming this commit's own put was refused: {why}"));
+        // Each refusal matched by variant and panicked on: `unwrap_or_else` drops the `Err` by
+        // its kind (the checker cannot see that the closure only panics).
+        match lent.root("twin", &[key(1)]) {
+            Ok(_) => {}
+            Err(why) => panic!("{visibility:?}: a root naming this commit's own put was refused: {why}"),
+        }
         match lent.root("planted", &[key(1), key(2)]) {
             Err(LentError::Store { why: StoreError::RootNamesUnheld { root: name, key: at }, .. }) => {
                 assert_eq!((name.as_str(), at), ("planted", key(2).0), "{visibility:?}: the refusal names another root or key");
             }
             other => panic!("{visibility:?}: a root naming a key never put was not refused when set: {other:?}"),
         }
-        lent.commit().unwrap_or_else(|why| panic!("{visibility:?}: the commit failed: {why}"));
+        match lent.commit() {
+            Ok(_) => {}
+            Err(why) => panic!("{visibility:?}: the commit failed: {why}"),
+        }
         let named: Vec<String> = lent.roots().into_iter().map(|(name, _)| name).collect();
         assert_eq!(named, vec!["twin".to_owned()], "{visibility:?}: the refused root was set anyway");
-        lent.root("after", &[key(1)]).unwrap_or_else(|why| panic!("{visibility:?}: a root naming a committed key was refused: {why}"));
+        match lent.root("after", &[key(1)]) {
+            Ok(_) => {}
+            Err(why) => panic!("{visibility:?}: a root naming a committed key was refused: {why}"),
+        }
         assert!(lent.put_tally().disk.root_probes >= 4, "{visibility:?}: the root names looked for are not counted");
     }
     println!("set-time guard: a never-put name refused by root and key under both visibilities; the twin set");

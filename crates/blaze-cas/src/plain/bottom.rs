@@ -1164,8 +1164,9 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
                     self.out.push(Effect::WriteAt { file: self.device.share(), at, bytes, tag: own });
                     self.ops.push(Op { own: own.0, outer: Tag(0), file: None, then: Then::Flip });
                 }
-                // alloc: an error's message.
-                Err(why) => self.end_flip(Err(IoError(why.to_string()))),
+                // The refusal handed on whole (`BottomError::into_io` consumes it), not dropped
+                // after its words were read.
+                Err(why) => self.end_flip(Err(why.into_io())),
             },
             // Under the plant too: its one write held both slots, and one sync follows it.
             Stage::Slot => {

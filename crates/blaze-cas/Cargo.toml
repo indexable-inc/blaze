@@ -31,6 +31,9 @@ blaze-trace.workspace = true
 
 [dev-dependencies]
 blaze-sim.workspace = true
+# `bstd::error::ignored`: the one sink for a must-handle error a test drops on purpose, with its
+# reason (plain.rs `TestIgnore`). bstd does not depend on blaze-cas.
+blaze-std.workspace = true
 
 [lints]
 workspace = true

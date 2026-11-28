@@ -279,7 +279,7 @@ fn history(tape: &Tape, plant: SnapshotPlant) -> Result<(), Broke> {
                 readers.iter_mut().for_each(|reader| *reader = None);
                 let cut: BTreeSet<u32> = core::mem::take(&mut pending);
                 lent.cut(Some(Cut::After(after)));
-                let returned = lent.commit().is_ok();
+                let returned = super::super::lent::reached_or_cut(lent.commit()).map_err(|why| Broke::Oracle(format!("a cut commit was refused by more than the cut: {why}")))?;
                 lent = reopen(lent, true, &mut process, &mut boot)?;
                 fresh = true;
                 // What the store kept of the cut commit, read through the `Lent` (not a

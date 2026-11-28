@@ -235,7 +235,7 @@ fn broken(core: Plant) -> (u32, u32) {
             command(&first, 0..40).expect("the first command");
             let second = process(first.into_store().into_driver(), 2, core, &root);
             second.cut(Some(Cut::After(at)));
-            let reached = command(&second, 100..160).is_ok();
+            let reached = super::lent::reached_or_cut(command(&second, 100..160)).expect("the second command refused by more than the cut");
             let mut sim = second.into_store().into_driver();
             if power {
                 sim.crash();

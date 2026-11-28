@@ -237,6 +237,30 @@ pub(crate) fn test_root() -> blaze_mem::Frame {
     blaze_mem::Frame::new(blaze_mem::Tag::Store).expect("a test's frame")
 }
 
+/// Why a test of the plain store drops a must-handle error on purpose
+/// ([`bstd::error::ignored`]): one variant per reason, so `rg 'TestIgnore::'` lists each.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum TestIgnore {
+    /// A crash test's read of a reopened home was refused: the refusal is printed and the home
+    /// counted broken, and that count is what the test asserts on (zero unplanted, more than
+    /// zero under a plant).
+    CountedBroken,
+    /// The error's words are the oracle's finding, returned as blaze-sim's `Broke`, which
+    /// holds text: nothing after it reads the error.
+    OracleText,
+}
+
+#[cfg(test)]
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::CountedBroken => "counted-broken: the refusal is printed and its home counted broken; the count is the test's assertion",
+            TestIgnore::OracleText => "oracle-text: the error's words are returned as the oracle's finding (blaze-sim's Broke holds text)",
+        }
+    }
+}
+
 /// `bytes` as a `str` when every byte of it is UTF-8, else `None`: the check written without a
 /// `Result` (errors-must-be-handled.md), for bytes whose not being UTF-8 is an answer of the
 /// caller's (a torn head's name, a name the store built), not an error to carry. The one home
