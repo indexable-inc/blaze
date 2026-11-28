@@ -202,7 +202,7 @@ impl<A: Allocator> PlanWindow<A> {
 }
 
 /// One model an agent offers ([`Body::Models`]).
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct ModelChoice<A: Allocator> {
     /// What a switch names (claude's alias, `opus`; codex's model id).
     pub id: String<A>,
@@ -216,6 +216,19 @@ pub struct ModelChoice<A: Allocator> {
     pub efforts: Vec<String<A>, A>,
     /// The effort it runs with when none is chosen, when the agent says (left out when None).
     pub effort: Option<String<A>>,
+}
+
+/// Field by field. Written out, not derived: a derive would also ask `A: PartialEq`, which no allocator handle
+/// (`SharedAlloc`, `Alloc`) is, so the link could not tell an unchanged model list (src/link.rs in harness-native).
+impl<A: Allocator> PartialEq for ModelChoice<A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.model == other.model
+            && self.name == other.name
+            && self.about == other.about
+            && self.efforts == other.efforts
+            && self.effort == other.effort
+    }
 }
 
 impl<A: Allocator> ModelChoice<A> {
