@@ -4088,10 +4088,12 @@ fn a_record_naming_the_machine_never_reaches_a_shared_namespace() {
     leaky.extend_from_slice(MACHINE);
     leaky.extend_from_slice(b"/src/lib.rs");
     for space in [Namespace::PUBLIC, org()] {
-        let refused = w[0].store.put(key(1), space, TAG, &leaky);
-        assert!(matches!(refused, Err(super::core::PutError::Machine { at: 18, needle: 0, namespace, .. }) if namespace == space), "{refused:?}");
+        match w[0].store.put(key(1), space, TAG, &leaky) {
+            Err(super::core::PutError::Machine { at: 18, needle: 0, namespace, .. }) => assert_eq!(namespace, space, "the refusal names the namespace put to"),
+            other => panic!("not a refusal of the machine's path at byte 18: {other:?}"),
+        }
     }
-    assert!(w[0].store.put(key(1), Namespace::LOCAL, TAG, &leaky).is_ok(), "the local namespace keeps it");
+    w[0].store.put(key(1), Namespace::LOCAL, TAG, &leaky).expect("the local namespace keeps it");
     let mut batch = super::core::Batch::new(org());
     batch.put(key(2), TAG, &leaky).unwrap();
     let refused = w[0].store.commit(&[&batch],sim.wall_ns(), &mut w[0].effects);
@@ -4101,7 +4103,7 @@ fn a_record_naming_the_machine_never_reaches_a_shared_namespace() {
     open.machine.clear();
     let mut c = [Actor::new(open, &root, Plant::None)];
     settle(&mut sim, &mut c);
-    assert!(c[0].store.put(key(3), Namespace::PUBLIC, TAG, &leaky).is_ok());
+    c[0].store.put(key(3), Namespace::PUBLIC, TAG, &leaky).expect("a store listing no path of the machine keeps it in a shared namespace");
     let mut batch = super::core::Batch::new(org());
     batch.put(key(4), TAG, &leaky).unwrap();
     assert!(c[0].store.commit(&[&batch],sim.wall_ns(), &mut c[0].effects).is_ok());
