@@ -72,7 +72,10 @@ fn require_makes_absence_an_error_and_keeps_the_need() {
     assert!(must(Answer::have(5)) == Ok(5));
     assert!(must(Answer::absent()) == Err(Stop::Failed), "absent is Missing");
     assert!(must(Answer::need(2)) == Err(Stop::Unmade(2)), "PLANTED: a need read as Missing would be Failed");
-    assert!(matches!(Answer::<u8, Q>::absent().require("what"), Err(Missing { what: "what" })));
+    match Answer::<u8, Q>::absent().require("what") {
+        Err(Missing { what }) => assert!(what == "what", "the error names what was required"),
+        Ok(_) => panic!("absent was not Missing"),
+    }
 }
 
 /// A proof that records 1 and 2 are made.
