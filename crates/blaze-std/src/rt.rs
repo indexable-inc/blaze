@@ -515,7 +515,12 @@ pub(crate) mod pool {
     }
 }
 
-#[expect(unsafe_code, reason = "the kernel's calls that place a thread and read the machine's cores: each states its contract")]
+// Linux's calls (the affinity pair) are blaze-sys's safe ones; macOS's sysctl and QoS calls
+// still go through the cold table here.
+#[cfg_attr(
+    target_os = "macos",
+    expect(unsafe_code, reason = "the kernel's calls that place a thread and read the machine's cores: each states its contract")
+)]
 mod machine {
     //! The machine's cores, and placing a worker on one (rule 45 for macOS's).
 
@@ -557,16 +562,10 @@ mod machine {
     /// cache walk or heap allocation at process start).
     #[cfg(target_os = "linux")]
     pub(super) fn logical_cpus() -> usize {
-        let mut mask = [0u8; linux::SET_BYTES];
-        // SAFETY: `mask` is `SET_BYTES` writable bytes, the size passed; 0 is this thread.
-        if unsafe { linux::sched_getaffinity(0, linux::SET_BYTES, mask.as_mut_ptr()) } != 0 {
-            return FILE_THREADS;
+        match blaze_sys::linux::host::sched_getaffinity(0) {
+            Ok(set) => usize::try_from(set.count()).unwrap_or(usize::MAX),
+            Err(_) => FILE_THREADS,
         }
-        let mut count = 0usize;
-        for byte in mask {
-            count = count.saturating_add(usize::try_from(byte.count_ones()).unwrap_or(0));
-        }
-        count
     }
 
     /// Logical CPU count via a single `hw.logicalcpu` sysctl (no `Topology` allocation or
@@ -603,28 +602,12 @@ mod machine {
         Ok(cpus)
     }
 
-    #[cfg(target_os = "linux")]
-    mod linux {
-        /// glibc's and musl's `cpu_set_t`: 1024 bits.
-        pub(super) const SET_BYTES: usize = 128;
-
-        unsafe extern "C" {
-            /// `sched_getaffinity(2)`: the cores thread `pid` (0: the caller) may run on.
-            pub(super) fn sched_getaffinity(pid: i32, size: usize, mask: *mut u8) -> i32;
-            /// `sched_setaffinity(2)`: lets thread `pid` (0: the caller) run only on `mask`.
-            pub(super) fn sched_setaffinity(pid: i32, size: usize, mask: *const u8) -> i32;
-        }
-    }
-
     /// The machine's cores in last-level-cache groups, all foreground, pinned.
     #[cfg(target_os = "linux")]
     pub(super) fn read() -> Result<Topology, TopologyError> {
-        let mut mask = [0u8; linux::SET_BYTES];
-        // SAFETY: `mask` is `SET_BYTES` writable bytes, the size passed.
-        if unsafe { linux::sched_getaffinity(0, linux::SET_BYTES, mask.as_mut_ptr()) } != 0 {
-            return Err(failed("sched_getaffinity", std::io::Error::last_os_error()));
-        }
-        let allowed = |cpu: u32| (cpu as usize) < linux::SET_BYTES * 8 && mask[cpu as usize / 8] & (1 << (cpu % 8)) != 0;
+        let mask = blaze_sys::linux::host::sched_getaffinity(0).map_err(|errno| failed("sched_getaffinity", errno))?;
+        // A core at or past the set's 1024 is in no set (`CpuSet::contains`).
+        let allowed = |cpu: u32| mask.contains(cpu as usize);
         let online = std::fs::read_to_string("/sys/devices/system/cpu/online").map_err(|error| failed("/sys/devices/system/cpu/online", error))?;
         let online = cpu_list(&online).map_err(|why| failed("/sys/devices/system/cpu/online", why))?;
         let mut groups: StdVec<StdVec<u32>> = StdVec::new();
@@ -716,16 +699,14 @@ mod machine {
     /// Pins the calling thread to `cpu` (Linux has no QoS class: `class` places nothing).
     #[cfg(target_os = "linux")]
     pub(super) fn place(cpu: u32, _class: Class) -> Result<(), String> {
-        let mut mask = [0u8; linux::SET_BYTES];
-        let at = cpu as usize;
-        if at >= linux::SET_BYTES * 8 {
+        let mut mask = blaze_sys::linux::host::CpuSet::EMPTY;
+        if !mask.insert(cpu as usize) {
             return Err(format!("core {cpu} is past cpu_set_t's 1024"));
         }
-        mask[at / 8] |= 1 << (at % 8);
-        // SAFETY: `mask` is `SET_BYTES` readable bytes, the size passed; 0 is this thread.
-        match unsafe { linux::sched_setaffinity(0, linux::SET_BYTES, mask.as_ptr()) } {
-            0 => Ok(()),
-            _ => Err(format!("sched_setaffinity to core {cpu}: {}", std::io::Error::last_os_error())),
+        // 0 is this thread.
+        match blaze_sys::linux::host::sched_setaffinity(0, &mask) {
+            Ok(()) => Ok(()),
+            Err(errno) => Err(format!("sched_setaffinity to core {cpu}: {errno}")),
         }
     }
 
