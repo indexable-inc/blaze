@@ -466,6 +466,39 @@ fn a_frame_box_drops_what_it_owns_once() -> Result<(), Broke> {
     })
 }
 
+/// `frame_format!` writes what `format!` does and takes, for a text with no arguments, its
+/// exact bytes; `FrameVec::from_slice_in` clones each item once into an exact block.
+#[test]
+fn frame_format_and_from_slice_match_std() -> Result<(), Broke> {
+    tokens::fresh();
+    let mut test_arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
+    {
+        let arena = test_arena.arena();
+        let (name, n) = ("naïve", 42_u64);
+        let by_value = crate::frame_format!(arena, "{name}-{n}:{:>4}", n * 2);
+        let by_ref = crate::frame_format!(&arena, "{name}-{n}:{:>4}", n * 2);
+        let want = format!("{name}-{n}:{:>4}", n * 2);
+        same("frame_format! of an arena", by_value.chars(), want.chars())?;
+        same("frame_format! of a borrowed arena", by_ref.chars(), want.chars())?;
+    }
+    test_arena.reset();
+    {
+        let arena = test_arena.arena();
+        let literal = crate::frame_format!(arena, "no arguments");
+        same("a literal's capacity", [literal.capacity(), test_arena.used()].into_iter(), [12, 12].into_iter())?;
+    }
+    test_arena.reset();
+    in_arena(|arena| {
+        let items: StdVec<Token> = (0..5).map(Token::new).collect();
+        let copied = FrameVec::from_slice_in(&arena, &items);
+        tokens::check(10)?;
+        same("from_slice_in", copied.iter().map(|t| t.value), 0..5)?;
+        same("from_slice_in's capacity", [copied.capacity()].into_iter(), [5].into_iter())?;
+        drop((copied, items));
+        tokens::check(0)
+    })
+}
+
 /// An iterator whose `len()` is `said` and which gives `gives` tokens.
 struct Liar {
     said: usize,

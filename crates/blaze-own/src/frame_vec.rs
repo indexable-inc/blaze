@@ -1605,6 +1605,29 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
         }
     }
 
+    /// A vector of clones of `items`, its capacity exactly `items.len()`: the form of
+    /// `items.to_vec_in(alloc)` and `Vec::from_slice_in`.
+    pub fn try_from_slice_in<A: Allocator>(arena: &BrandedBump<'id, A>, items: &[T]) -> Result<Self, AllocFailure>
+    where
+        T: Clone,
+    {
+        let mut vec = Self::try_with_capacity_in(arena, items.len())?;
+        vec.try_extend_from_slice(arena, items)?;
+        Ok(vec)
+    }
+
+    /// [`FrameVec::try_from_slice_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn from_slice_in<A: Allocator>(arena: &BrandedBump<'id, A>, items: &[T]) -> Self
+    where
+        T: Clone,
+    {
+        match Self::try_from_slice_in(arena, items) {
+            Ok(vec) => vec,
+            Err(failure) => fail_in(failure, arena.inner()),
+        }
+    }
+
     /// Takes the elements of `range` out, in order, as the iterator is walked; the elements
     /// after it move down when the iterator is dropped. A drain that is leaked
     /// (`mem::forget`) leaves the vector shortened to `range.start`: its tail is lost, never a

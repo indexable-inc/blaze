@@ -362,6 +362,25 @@ impl fmt::Write for FrameSink<'_, '_> {
     }
 }
 
+/// What [`frame_format!`](crate::frame_format) calls: `args` written into a new string in
+/// `arena`, one expression where the two statements `FrameString::new()` and `write!(s.sink(..))`
+/// were. A text with no arguments is copied at its exact size; any other starts at `format!`'s
+/// own estimate, so a short text grows at most rarely (and in place while it is the arena's
+/// newest block).
+///
+/// # Panics
+///
+/// When the arena refuses (naming it), or when a formatting trait implementation returns an
+/// error, which writing to a string never does by itself.
+#[track_caller]
+pub fn frame_format<'a>(arena: &Arena<'a>, args: fmt::Arguments<'_>) -> FrameString<'a> {
+    let mut out = FrameString::with_capacity_in(arena, args.as_str().map_or_else(|| args.estimated_capacity(), str::len));
+    if fmt::Write::write_fmt(&mut out.sink(arena), args).is_err() {
+        panic!("frame_format!: a formatting trait implementation returned an error when writing to an arena string, which never fails");
+    }
+    out
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<FrameString<'static>>() == 16);
