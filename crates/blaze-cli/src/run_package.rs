@@ -1050,6 +1050,41 @@ mod tests {
 
     use super::*;
 
+    /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        /// A refusal the test asked for, matched ([`refused_as`], [`refused`]).
+        Asked,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::Asked => "asked: the refusal is the outcome the test asks for and it was matched; nothing goes on from it",
+            }
+        }
+    }
+
+    /// `result` is refused with an error `is` holds for, which ends there; a panic naming `what`
+    /// and showing the outcome otherwise.
+    #[track_caller]
+    fn refused_as<T>(result: Result<T, CliError>, is: impl FnOnce(&CliError) -> bool, what: &str) {
+        match result {
+            Err(error) if is(&error) => bstd::error::ignored(error, TestIgnore::Asked),
+            Err(error) => panic!("{what}: refused otherwise: {error}"),
+            Ok(_) => panic!("{what}: passed"),
+        }
+    }
+
+    /// `result` is refused, by any error, which ends there; a panic naming `what` otherwise.
+    #[track_caller]
+    fn refused<T>(result: Result<T, CliError>, what: &str) {
+        match result {
+            Err(error) => bstd::error::ignored(error, TestIgnore::Asked),
+            Ok(_) => panic!("{what}: passed"),
+        }
+    }
+
     fn checkout<T>(files: &[(&str, &str)], read: impl FnOnce(&Cx, &Dir<ReadWrite>) -> T) -> T {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -1119,7 +1154,11 @@ mod tests {
                     assert_eq!(defaults.as_slice(), expected);
                     let explicit = test_packages(cx, root, asked(&["tool", "app", "tool"]), cx.frame()).expect("the named packages");
                     assert_eq!(explicit.as_slice(), ["app", "tool"]);
-                    assert!(matches!(test_packages(cx, root, asked(&["absent", "app"]), cx.frame()), Err(CliError::RunPackage(PickError::NoSuchPackage { .. }))));
+                    refused_as(
+                        test_packages(cx, root, asked(&["absent", "app"]), cx.frame()),
+                        |e| matches!(e, CliError::RunPackage(PickError::NoSuchPackage { .. })),
+                        "an absent `-p` is refused by name",
+                    );
                 });
             });
         }
@@ -1321,9 +1360,9 @@ mod tests {
         started(&as_files(&files), std::vec::Vec::new(), |cx, fs| {
             let located = locate(cx, fs, &Checkout::Here, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
             assert_eq!((located.at, located.member), ("", ""));
-            assert!(with_layout(cx, &fs.root(), "", cx.frame(), |_, _| Ok(())).is_err(), "the layout refuses `b`");
+            refused(with_layout(cx, &fs.root(), "", cx.frame(), |_, _| Ok(())), "the layout refuses `b`");
             // CONTROL: from `a`, the layout is walked, and it refuses.
-            assert!(locate(cx, fs, &Checkout::Under(Path::new("a").expect("a path")), cx.frame()).is_err(), "a member's folder reads the layout");
+            refused(locate(cx, fs, &Checkout::Under(Path::new("a").expect("a path")), cx.frame()), "a member's folder reads the layout");
         });
     }
 
@@ -1362,12 +1401,13 @@ mod tests {
                 other => panic!("an unknown `-p` is refused by name: {:?}", other.map(|names| names.len())),
             }
             let two = Select { package: Some("b"), ..asked(&["a", "b"]) };
-            assert!(matches!(pick(cx, &root, two, cx.frame()), Err(CliError::RunPackage(PickError::SeveralPackages { .. }))));
+            refused_as(pick(cx, &root, two, cx.frame()), |e| matches!(e, CliError::RunPackage(PickError::SeveralPackages { .. })), "one program picked from two packages");
             // A member folder no member is at is refused with the members.
-            assert!(matches!(
+            refused_as(
                 test_packages(cx, &root, Select { member: "c", ..Select::NONE }, cx.frame()),
-                Err(CliError::RunPackage(PickError::NotAMember { .. }))
-            ));
+                |e| matches!(e, CliError::RunPackage(PickError::NotAMember { .. })),
+                "a member folder no member is at",
+            );
         });
     }
 
@@ -1403,7 +1443,7 @@ mod tests {
         });
         let excludes = "[workspace]\nmembers = []\nexclude = [\"a\"]\n";
         started(&files, above_with("a", excludes), |cx, fs| {
-            assert!(matches!(locate(cx, fs, &Checkout::Here, cx.frame()), Err(CliError::Program(crate::ManifestRefused { .. }))));
+            refused_as(locate(cx, fs, &Checkout::Here, cx.frame()), |e| matches!(e, CliError::Program(crate::ManifestRefused { .. })), "a member the root above excludes");
         });
         let lone = package("a");
         let files = [("Cargo.toml", lone.as_str()), ("src/main.rs", "fn main() {}")];
@@ -1413,7 +1453,7 @@ mod tests {
         });
         // No manifest anywhere: refused by the start folder.
         started(&[("src/main.rs", "fn main() {}")], std::vec::Vec::new(), |cx, fs| {
-            assert!(matches!(locate(cx, fs, &Checkout::Here, cx.frame()), Err(CliError::RunPackage(PickError::NoManifest { .. }))));
+            refused_as(locate(cx, fs, &Checkout::Here, cx.frame()), |e| matches!(e, CliError::RunPackage(PickError::NoManifest { .. })), "no manifest anywhere");
         });
     }
 
@@ -1446,13 +1486,11 @@ mod tests {
         let commented = std::format!("# [workspace]\n{lone}");
         let claims = "[workspace]\nmembers = [\"solo\"]\n";
         started(&[("Cargo.toml", commented.as_str()), ("src/lib.rs", "")], above_with("solo", claims), |cx, fs| {
-            assert_eq!(
-                locate(cx, fs, &Checkout::Here, cx.frame()).err().and_then(|e| match e {
-                    CliError::RunPackage(why) => Some(why),
-                    _ => None,
-                }),
-                Some(PickError::RootAboveStart { manifest: owned("../Cargo.toml"), package: owned(".") })
-            );
+            match locate(cx, fs, &Checkout::Here, cx.frame()) {
+                Err(CliError::RunPackage(why)) => assert_eq!(why, PickError::RootAboveStart { manifest: owned("../Cargo.toml"), package: owned(".") }),
+                Err(other) => panic!("the root above is named, not: {other}"),
+                Ok(located) => panic!("a root above was taken as {:?}", (located.at, located.member)),
+            }
         });
         // Excluded by parent workspace above: standalone without inheritance succeeds.
         let excludes = "[workspace]\nmembers = []\nexclude = [\"solo\"]\n";
@@ -1464,7 +1502,7 @@ mod tests {
         // and refuses with `ManifestRefused`.
         let dep_inherit = std::format!("{lone}\n[dependencies]\nfoo = {{ workspace = true }}\n");
         started(&[("Cargo.toml", dep_inherit.as_str()), ("src/lib.rs", "")], above_with("solo", excludes), |cx, fs| {
-            assert!(matches!(locate(cx, fs, &Checkout::Here, cx.frame()), Err(CliError::Program(crate::ManifestRefused { .. }))));
+            refused_as(locate(cx, fs, &Checkout::Here, cx.frame()), |e| matches!(e, CliError::Program(crate::ManifestRefused { .. })), "an excluded package that inherits a dependency");
         });
         // Explicit `package.workspace = ".."` beneath start resolves the named workspace root.
         let explicit_ws = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\nworkspace = \"..\"\n";
