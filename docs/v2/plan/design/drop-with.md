@@ -124,22 +124,45 @@ drop outright.
 
 ## 4. Hardware-floor unmanaged containers (`I: LenIdx = u32`) and compressed 32-bit pointers
 
-Implemented today in `crates/blaze-own/src/{brand.rs,frame_vec.rs,frame_string.rs,frame_deque.rs,arena_ptr.rs}`
-and `crates/blaze-hash/src/frame_map.rs` (`#![no_std]`, uncompiled as of 2026-11-27). The family a
-port uses: `Arena<'a>` (`BrandedBump<'a, Bump<'a>>`, one Copy word: `put`, `put_slice`,
-`put_slice_clone`, `put_str`, `put_iter`), handed as the first argument to every call that grows;
-`FrameVec<'a, T>` (Vec's surface, the arena first: `push(&arena, x)`, `try_push` refusing with
-`Refused<T>`, `extend`, `extend_from_slice`, `insert`, `resize`, `append`, `split_off`,
-`replace_range`, `clone_in`, `from_iter_in`, `from_elem_in`, `into_slice` for `T: Copy`);
-`FrameString`/`FrameSink` (`sink(&arena)` is its `fmt::Write`); `FrameDeque`;
-`blaze_hash::FrameMap`/`FrameSet` (one table core with `RawTable`). Where the arena comes from:
-`blaze_mem::Frame::arena`, `SharedBump::arena`, `ArenaLocal::as_arena`, bstd's
-`Mem::arena(name, limit)?.as_arena()`, and `blaze_own::testing::arena()` (a `'static` test arena
-that never frees). `Alloc::arena()`/`expect_arena()` bridge an `Alloc` that is a bump; bstd
-re-exports the family in `mem` (`FrameArena`, `FrameVec`, `FrameString`), `map` and `set`. The
-first ports are `blaze-tokens`' builder, `blaze-expand`'s token record and `blaze-cond` (every
-column a `FrameVec`; its cfg readers allocate nothing). The rest of the tree is
-[Converting the tree](#converting-the-tree).
+Implemented today in `crates/blaze-own/src/{brand.rs,frame_vec.rs,frame_string.rs,frame_deque.rs,frame_box.rs,frame_sorted.rs,frame_flat.rs,arena_ptr.rs}`,
+`crates/blaze-hash/src/frame_map.rs` and `crates/blaze-text/src/put.rs` (`#![no_std]`, uncompiled
+as of 2026-11-27). The family a port uses, all under `bstd::arena`:
+
+- `Arena<'a>` (`BrandedBump<'a, Bump<'a>>`, one Copy word: `put`, `put_slice`, `put_slice_clone`,
+  `put_str`, `put_iter`, each refusing a `T` that needs drop at compile time), handed as the first
+  argument to every call that grows.
+- `FrameVec<'a, T>` (Vec's surface, the arena first: `push(&arena, x)`, `try_push` refusing with
+  `Refused<T>`, `extend`, `extend_from_slice`, `insert`, `resize`, `append`, `split_off`,
+  `replace_range`, `clone_in`, `from_iter_in`, `from_slice_in`, `from_elem_in`; `into_slice` for a
+  `T` that needs no drop; `into_boxed_slice` for one that does).
+- `FrameBox<'a, T: ?Sized>` (8 B, 16 B for `[T]` and `dyn`): `Box` whose drop runs the destructor
+  and frees nothing.
+- `FrameString`/`FrameSink` (`sink(&arena)` is its `fmt::Write` and blaze-text `Put`), with
+  `frame_format!(arena, ..)` and blaze-text's one-call `text_in_arena`, `frame_text_in` and
+  `text_exact_in_arena`.
+- `FrameDeque`.
+- `blaze_hash::FrameMap`/`FrameSet` (one table core with `RawTable`, `with_capacity_in`, and
+  `entry(&arena, k)`).
+- `FrameSortedMap`/`FrameSortedSet` (one sorted `FrameVec`, sharing `SortedMap`'s search).
+- `FrameTexts`/`FrameLists` (the twins of `Texts`/`Lists`).
+
+A container that is its arena's newest block grows in place (`ExtendTop`, answered by `Inline`,
+blaze-mem's `Frame` and `ArenaLocal`, and `TestArena`).
+
+Where the arena comes from:
+- `blaze_mem::Frame::arena`, `SharedBump::arena` and `ArenaLocal::as_arena`;
+- bstd's `Mem::arena(name, limit)?.as_arena()`;
+- `blaze_own::testing::arena()`, a `'static` test arena that never frees;
+- `testing::with_arena(|arena| ..)` and the resettable `TestArena` (bstd's `test::with_arena`), for
+  each case of a simulation test.
+
+`Alloc::arena()`/`expect_arena()` still bridge an `Alloc` that is a bump. The owner's 17:04
+decision deletes them ([unmanaged-conversion.md](unmanaged-conversion.md)), and new code does not
+call them.
+
+The first ports are `blaze-tokens`' builder, `blaze-expand`'s token record and `blaze-cond` (every
+column a `FrameVec`; its cfg readers allocate nothing). The lane contract is `UNMANAGED-RULES-v3`
+(a scratchpad file), and the rest of the tree is [Converting the tree](#converting-the-tree).
 
 - **Invariant generativity (`brand.rs`):** `Brand<'id>` (`PhantomData<fn(&'id ()) -> &'id ()>`,
   0 bytes, invariant in `'id`) is created only inside `with_brand(|brand| ...)`. Two `with_brand`
@@ -254,11 +277,12 @@ roots first, then the mechanical sweep outward from them, one crate batch at a t
 | `String<Alloc<'a>>` | 254 | `FrameString<'a>` | MECHANICAL (by position) |
 | `ADeque` / `VecDeque<T, Alloc>` | 7 + 23 | `FrameDeque<'a, T>` | MECHANICAL |
 | `HashMap`/`HashSet`/`RawTable<.., Alloc>` | 246 | `FrameMap` / `FrameSet` | MECHANICAL, except `.entry(` (below) |
-| `ABox<'a, T>` / `Box<T, Alloc>` | 26 + 55 | `&'a mut T` from `arena.put(v)` | JUDGEMENT: nothing runs `T`'s drop; 25 are `Box<dyn ..>` |
-| `ABTreeMap` / `ABTreeSet` | 157 | none; a sorted `FrameVec` (`sorted_insert`) or `FrameMap` | JUDGEMENT |
-| `ASortedMap` / `ASortedSet` | 16 | none; a sorted `FrameVec` | JUDGEMENT |
-| `AArc` / `ARc` / `AThin*` | 99 + 27 | none (shared ownership has no arena form) | JUDGEMENT: `&'a T` when the arena outlives every holder |
-| `ASoa` / `ALists` / `ATexts` / `APaths` | 13 | none yet | JUDGEMENT (a Frame twin of each, or their columns as `FrameVec`) |
+| `ABox<'a, T>` / `Box<T, Alloc>` | 26 + 55 | `FrameBox<'a, T>` (drops; unsizes to `dyn`, 25 of them) | MECHANICAL |
+| `ABTreeMap` / `ABTreeSet` | 157 | `FrameSortedMap`/`FrameSortedSet` up to about 512 entries or when built in key order; a larger map with random inserts between reads stays `BTreeMap<K, V, Alloc>` (no arena B-tree) | JUDGEMENT |
+| `ASortedMap` / `ASortedSet` | 16 | `FrameSortedMap` / `FrameSortedSet` | MECHANICAL |
+| `AArc` / `ARc` / `AThin*` | 99 + 27 | none (shared ownership has no arena form): `&'a T` from `arena.put`, or a `FrameBox` with one owner; `ptr_eq` (3) is `core::ptr::eq` | JUDGEMENT for `make_mut` (15) and `into_inner` (1) |
+| `ATexts` / `ALists` | 4 | `FrameTexts` / `FrameLists` | MECHANICAL |
+| `ASoa` / `APaths` | 9 | none: a `FrameVec` per column / `FrameTexts` of path bytes | JUDGEMENT |
 
 By position (all forms; ast-grep):
 
@@ -282,12 +306,12 @@ By position (all forms; ast-grep):
 | `String::new_in(a)` | 720 | `FrameString::new()` | MECHANICAL |
 | `String::from_str_in(s, a)` | 1,317 | `FrameString::from_str_in(&arena, s)`, or `arena.put_str(s)` when it never grows | MECHANICAL |
 | `String::with_capacity_in(n, a)` | 59 | `FrameString::with_capacity_in(&arena, n)` | MECHANICAL |
-| `format_in!(a, ..)` / `format_into!` | 1,202 / 121 | `let mut s = FrameString::new(); write!(s.sink(&arena), ..)` | MECHANICAL, two statements: no frame `format!` exists |
-| `Box::new_in(v, a)` | 272 | `arena.put(v)` | JUDGEMENT (drop) |
+| `format_in!(a, ..)` / `format_into!` | 1,202 / 121 | `frame_format!(arena, ..)` / `format_into!(&mut s.sink(&arena), ..)` | MECHANICAL |
+| `Box::new_in(v, a)` | 272 | `FrameBox::new_in(&arena, v)`; `arena.put(v)` under `Box::into_bump_ref` | MECHANICAL |
 | `VecDeque::new_in` / `with_capacity_in` | 82 | `FrameDeque::new()` / `with_capacity_in` | MECHANICAL |
 | map `new_in` / `with_capacity_in` / `with_hasher_in` | 322 | `FrameMap::new()` / `with_capacity_in(&arena, n)` / `with_hasher` | MECHANICAL |
-| `BTreeMap`/`BTreeSet::new_in` | 290 | see the type row | JUDGEMENT |
-| `SortedMap`/`SortedSet::new_in` | 28 | see the type row | JUDGEMENT |
+| `BTreeMap`/`BTreeSet::new_in` | 290 | `FrameSortedMap::new()` under the type row's threshold | JUDGEMENT |
+| `SortedMap`/`SortedSet::new_in` | 28 | `FrameSortedMap::new()` / `FrameSortedSet::new()` | MECHANICAL |
 
 The allocator argument of those constructors (first-argument tally, all shapes):
 
@@ -299,7 +323,7 @@ The allocator argument of those constructors (first-argument tally, all shapes):
 | `Global`, `Alloc::global()` | 978 | JUDGEMENT: ambient (rule 75); a named arena from the caller, or a heap that stays an `UnmanagedVec` |
 | `heap.alloc()`, `heap`, `heap()` (production roots) | about 330 | JUDGEMENT: the root picks an arena and its lifetime (`mem.arena(name, limit)`), or keeps a heap and `UnmanagedVec` with `free` |
 | `testing::heap().alloc()`, `a()`, `TestHeap`, `alloc()` (tests) | about 740 | MECHANICAL: `blaze_own::testing::arena()` |
-| the same inside a `blaze_sim::check` body (364 files, 828 `testing::heap()`) | 828 | JUDGEMENT-light: a `Frame` per case (`blaze_mem::Frame::new(Tag::Other)?.arena()`), since the test arena never frees and thousands of cases add up |
+| the same inside a `blaze_sim::check` body (364 files, 828 `testing::heap()`) | 828 | MECHANICAL: `testing::with_arena(\|arena\| ..)` per case, which frees on return (the `'static` test arena never frees and thousands of cases add up) |
 
 All 915 `heap.alloc()` and 3,267 `testing::heap()` sites, as roots, decide how far the sweep from
 them reaches.
@@ -318,8 +342,8 @@ them reaches.
 | `write!(s, ..)` / `writeln!` into a string | 6,346 / 1,074 | `write!(s.sink(&arena), ..)` | MECHANICAL (most of these count write into `Out`, not a string) |
 | `.clone()` of a collection | 3,430 | `.clone_in(&arena)` | MECHANICAL for a binding; a `#[derive(Clone)]` on a struct holding one is a field-row JUDGEMENT |
 | `.clone_in(a)` / `.to_vec_in(a)` | 311 / 24 | `.clone_in(&arena)` / `FrameVec::from_iter_in(&arena, s.iter().cloned())` | MECHANICAL |
-| `.into_boxed_slice()` / `.leak()` | 91 / 17 | `.into_slice()` | MECHANICAL for `T: Copy`; JUDGEMENT otherwise (no non-Copy freeze) |
-| `.entry(k)` on a map | 502 | `get_or_insert_with(&arena, k, f)` for `or_insert_with`; no `entry` | JUDGEMENT for `and_modify` and `Occupied`/`Vacant` matches |
+| `.into_boxed_slice()` / `.leak()` | 91 / 17 | `.into_boxed_slice()` (a `FrameBox<[T]>`, drops) / `.into_slice()` for a `T` that needs no drop | MECHANICAL (a `leak` of a `T` that needs drop is refused at compile time: JUDGEMENT) |
+| `.entry(k)` on a map | 502 | `.entry(&arena, k)`, std's entry API | MECHANICAL |
 | `.allocator()` | 289 | none: the arena is passed, not asked for | JUDGEMENT |
 | `.shrink_to_fit()` / `.shrink_to(n)` | 38 | none: an arena gives nothing back; delete, or copy into an exact table | JUDGEMENT |
 | `.pop`, `.truncate`, `.clear`, `.retain`, `.drain`, `.dedup`, `.sort*`, `.iter`, `.as_slice` and every other read | unchanged | same name, no arena | MECHANICAL (no edit) |
@@ -333,9 +357,11 @@ MECHANICAL position is MECHANICAL too. The JUDGEMENT work is concentrated:
 - about 5,000 fields, in the structs that hold them;
 - about 4,300 allocator roots: 978 `Global`, about 330 production heaps, 2,123 stored
   `self.alloc` uses, 828 simulation-test sites;
-- about 1,500 calls with no arena form (upper bound): `Box::new_in`, the B-tree and sorted
-  maps' constructors, `.allocator()`, `shrink`, `into_boxed_slice`/`leak` of non-Copy data and
-  `.entry`, plus 126 `Arc`/`Rc`/`Thin*` types.
+- about 600 calls with no mechanical arena form (upper bound): the B-tree constructors past
+  the threshold, `.allocator()`, `shrink`, and `leak` of data that needs drop, plus 126
+  `Arc`/`Rc`/`Thin*` types. Since the first count, `Box::new_in`, `.entry`, `into_boxed_slice`,
+  the sorted maps, `format_in!` and the simulation-test roots have arena forms (`FrameBox`,
+  `FrameMap::entry`, `FrameSortedMap`, `frame_format!`, `testing::with_arena`).
 
 A port is MECHANICAL inside a crate once its roots and structs are decided. `blaze-cond` (above)
 took one decision per struct (`Bdd`, `SpaceBuilder`, `Cover`: no stored allocator, every
@@ -344,10 +370,20 @@ measured file); the rest was syntax.
 
 ## Implementation status
 
-- **Built (`crates/blaze-own`, uncompiled):** the arena family a port uses: `Arena<'a>`,
-  `FrameVec`'s Vec surface with the arena first, `FrameString`/`FrameSink`, `FrameDeque`,
-  `testing::arena`, `Alloc::arena`/`expect_arena`; `blaze_hash::FrameMap`/`FrameSet`; bstd's
-  re-exports; ports of `blaze-tokens`, `blaze-expand`'s token record and `blaze-cond`.
+- **Built (`crates/blaze-own`, uncompiled):** the arena family a port uses:
+  - `Arena<'a>` and `FrameVec`'s Vec surface with the arena first;
+  - `FrameBox`, `FrameString`/`FrameSink`, `frame_format!`, `FrameDeque`,
+    `FrameSortedMap`/`FrameSortedSet` and `FrameTexts`/`FrameLists`;
+  - in-place growth of the arena's newest block (`ExtendTop`);
+  - `testing::arena`, `testing::with_arena` and `TestArena`;
+  - `blaze_hash::FrameMap`/`FrameSet` with `entry` and `with_capacity_in`;
+  - blaze-text's one-call arena text forms;
+  - bstd's `arena` module and `test::with_arena`;
+  - ports of `blaze-tokens`, `blaze-expand`'s token record and `blaze-cond`.
+
+  `Alloc::arena`/`expect_arena` still exist and are to be deleted (owner, 17:04).
+- **Not built:** an arena B-tree (decided against: see the type row), arena forms of `Soa` and
+  `Paths`, `FrameVec<u8>`'s `blaze_format::cursor::Put` sink, and `ToValue` for the frame types.
 - **Built (`crates/blaze-own`):** `Brand<'id>`, `with_brand`, `BrandedAlloc<'id, A>`,
   `BrandedBump<'id, A>`, `DropWith<C>` (with impls for `Option<T>`, `Result<T, E>`, `(T, U)`),
   sealed `LenIdx` (`u16`, `u32`, `usize`), `FrameVec<'id, T, I = u32>`,
