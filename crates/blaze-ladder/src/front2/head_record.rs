@@ -4818,7 +4818,7 @@ mod region_tests {
     const ASSOC_B: Name = Name(2);
 
     fn a() -> Mem {
-        Alloc::global()
+        blaze_own::testing::heap().alloc()
     }
 
     /// Every refusal kind has its own byte and name, and reads back from its bytes (front2

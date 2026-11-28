@@ -6989,7 +6989,7 @@ impl<'n> Store<'n> {
                 let r = v.site(v.type_range(t)?)?;
                 let ret_text = v.text_at(v.type_range(t)?)?;
                 let x = super::type_expand::expand_type_text(names, outer.module, ret_text, marks, r, alloc)?;
-                let mut macro_rets = Vec::new_in(Global);
+                let mut macro_rets = Vec::new_in(alloc);
                 x.impls(ret_text, r, &mut macro_rets)?;
                 rets.extend_from_slice(&macro_rets);
                 Some(x)
@@ -7038,7 +7038,7 @@ impl<'n> Store<'n> {
         let has_own_bounds = !v.rows(v.list(head::GENERICS))?.is_empty() || !v.rows(v.list(head::WHERE))?.is_empty();
         if has_own_bounds {
             if says_misses {
-                let mut tmp_bounds = Vec::with_capacity_in(outer_bounds.len(), Global);
+                let mut tmp_bounds = Vec::with_capacity_in(outer_bounds.len(), alloc);
                 tmp_bounds.extend_from_slice(outer_bounds);
                 b.param_bounds_kept(&mut self.tys, &env, v, parent, &mut tmp_bounds, Some(&mut bound_misses))?;
                 if let Some(added) = tmp_bounds.get(outer_bounds.len()..) {

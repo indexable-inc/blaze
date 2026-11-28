@@ -16,7 +16,6 @@
 //! and are never compared with the item's ([`blaze_lower::View::site`] refuses a range of another
 //! view; a type id carries no view, so callers keep each view's ids in their own list).
 
-use std::alloc::Global;
 use std::format;
 use std::vec::Vec;
 
@@ -50,7 +49,7 @@ impl<'a, 't> Expanded<'a, 't> {
     /// an `impl` before those in its bounds' arguments), appended to `out`. An expansion that is
     /// no type, or that leaves a macro call, is refused naming `text` (the written type): a
     /// signature's type is expanded once, never again (bounded, as `macro_ty` was).
-    pub(super) fn impls(&self, text: &str, r: Range, out: &mut Vec<lf::TypeId, Global>) -> Result<(), Why> {
+    pub(super) fn impls<A: core::alloc::Allocator>(&self, text: &str, r: Range, out: &mut Vec<lf::TypeId, A>) -> Result<(), Why> {
         let v = self.view();
         if let lf::TypeRef::Error = v.ty(self.root)? {
             return Err(Why::TypeMacro(format!("`{text}` (its expansion is no type)").into_boxed_str(), r));
