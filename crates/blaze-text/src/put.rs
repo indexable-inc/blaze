@@ -1,5 +1,6 @@
-//! [`Put`]: where text goes. Three sinks: blaze-own's [`String<A>`] (grows in the allocator it
-//! names), blaze-own's [`FixedString<N>`] (a fixed stack buffer that refuses when full) and
+//! [`Put`]: where text goes. Four sinks: blaze-own's [`String<A>`] (grows in the allocator it
+//! names), its `FrameSink` (a `FrameString` lent with the arena it grows in), blaze-own's
+//! [`FixedString<N>`] (a fixed stack buffer that refuses when full) and
 //! [`Count`] (measures only, so a buffer is sized exactly before it is filled).
 
 use core::alloc::Allocator;
@@ -83,6 +84,28 @@ impl<A: Allocator> Put for String<A> {
     #[inline]
     fn reserve(&mut self, additional: usize) {
         String::reserve(self, additional);
+    }
+}
+
+/// A [`FrameString`](blaze_own::FrameString) lent with its arena (`FrameString::sink`): grows
+/// in the arena, an arena that refuses panicking with blaze-own's `AllocFailure` naming it, as
+/// `String<A>`'s does.
+impl Put for blaze_own::FrameSink<'_, '_> {
+    #[inline]
+    fn put_str(&mut self, text: &str) {
+        self.push_str(text);
+    }
+
+    #[inline]
+    fn put_byte(&mut self, byte: u8) {
+        assert!(byte.is_ascii(), "blaze_text::Put::put_byte: 0x{byte:02x} is not ASCII");
+        // One ASCII byte is one character of one byte.
+        self.push_str(char::from(byte).encode_utf8(&mut [0; 4]));
+    }
+
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        blaze_own::FrameSink::reserve(self, additional);
     }
 }
 

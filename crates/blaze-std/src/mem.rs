@@ -46,8 +46,9 @@ use core::alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator
 use core::ptr::NonNull;
 
 pub use blaze_own::{
-    Alloc, BBox, BString, BVec, Bump, BumpAlloc, CloneIn, DefaultIn, Erased, FromIn, FromStrIn,
-    IntoIn, LocalShare, ParseIn, Share, SharedAlloc, ToOwnedIn,
+    Alloc, Arena, BBox, BString, BVec, Bump, BumpAlloc, CloneIn, DefaultIn, Erased, FrameDeque,
+    FrameDrain, FrameSink, FrameString, FrameVec, FromIn, FromStrIn, IntoIn, LocalShare, ParseIn,
+    Share, SharedAlloc, ToOwnedIn,
 };
 pub use blaze_own::pod::{
     self, AnyBitPattern, CastError, CheckedBitPattern, NoUninit, Pod, TransparentWrapper, Zeroable,

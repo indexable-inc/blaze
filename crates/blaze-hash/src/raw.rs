@@ -48,12 +48,12 @@ type Word = Ctrl<SLOTS>;
 /// The values a table of `groups` groups holds before it is made again: seven of every eight
 /// slots, so at least one slot of every eight stays empty and every probe ends.
 #[inline]
-const fn limit(groups: usize) -> usize {
+pub(crate) const fn limit(groups: usize) -> usize {
     groups * (SLOTS - 1)
 }
 
 /// What a table of values of `T` asks for when it cannot have memory: its name in the message.
-const WHAT: &str = "blaze_hash table";
+pub(crate) const WHAT: &str = "blaze_hash table";
 
 /// Stops with `failure`, as blaze-own's infallible calls do (rule panics-fail-one-job).
 #[cold]
@@ -64,7 +64,7 @@ pub(crate) fn fail(failure: AllocFailure) -> ! {
 }
 
 /// The groups that hold `capacity` values: 0 for none, else a power of two.
-fn groups_for(capacity: usize) -> Result<usize, AllocFailure> {
+pub(crate) fn groups_for(capacity: usize) -> Result<usize, AllocFailure> {
     if capacity == 0 {
         return Ok(0);
     }
@@ -590,7 +590,7 @@ impl<T, A: Allocator> Drop for Moving<'_, T, A> {
 }
 
 /// `groups` groups' memory in `alloc`, every control word written empty.
-fn allocate<T, A: Allocator>(
+pub(crate) fn allocate<T, A: Allocator>(
     alloc: &A,
     groups: usize,
 ) -> Result<(NonNull<u64>, NonNull<T>), AllocFailure> {
@@ -616,6 +616,26 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    /// A walk of the `items` live slots of the `groups` control words at `ctrl` (dangling when
+    /// `groups` is 0): for a table kept outside a [`RawTable`] (`frame_map`'s), walked by
+    /// [`Live::next_in`] over the same words.
+    #[inline]
+    pub(crate) fn over(ctrl: NonNull<u64>, groups: usize, items: usize) -> Live {
+        let slots = if groups == 0 {
+            Ctrl::<SLOTS>(0).live()
+        } else {
+            // SAFETY: `groups > 0`: the first word of the caller's table, written when it was made.
+            Ctrl::<SLOTS>(unsafe { *ctrl.as_ptr() }).live()
+        };
+        Live { group: 0, slots, left: items }
+    }
+
+    /// The live slots not yet walked.
+    #[inline]
+    pub(crate) fn left(&self) -> usize {
+        self.left
+    }
+
     /// The next live slot of `table`.
     #[inline]
     pub(crate) fn next<T, A: Allocator>(&mut self, table: &RawTable<T, A>) -> Option<usize> {
@@ -624,8 +644,10 @@ impl Live {
         self.next_in(table.ctrl, table.groups)
     }
 
+    /// The next live slot of the `groups` control words at `ctrl`, the table [`Live::over`] or
+    /// [`RawTable::live`] made this walk of.
     #[inline]
-    fn next_in(&mut self, ctrl: NonNull<u64>, groups: usize) -> Option<usize> {
+    pub(crate) fn next_in(&mut self, ctrl: NonNull<u64>, groups: usize) -> Option<usize> {
         loop {
             if self.left == 0 {
                 return None;
