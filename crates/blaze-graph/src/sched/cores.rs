@@ -10,7 +10,7 @@
 //! pins no thread to a core, [`Cores::classes`] makes one worker per thread of each QoS class
 //! with no locality between them, and the scheduler decides per class, not per core id.
 
-use std::fmt;
+use core::fmt;
 
 /// How far apart two cores are, nearest first: a steal or a handoff looks at each tier in turn
 /// and reaches the next only when the one before has nothing.

@@ -12,13 +12,8 @@
 //! Nothing here falls back: a module whose host has no `blaze_seed.fiber_*` calls (any host but
 //! the seed's runner, a wasm32 one) is refused at instantiation, naming them.
 
-use std::{
-    alloc::{self, Layout},
-    io,
-    marker::PhantomData,
-    mem::ManuallyDrop,
-    ptr::NonNull,
-};
+use core::{alloc::Layout, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull};
+use std::{alloc, io};
 
 use super::Resumed;
 

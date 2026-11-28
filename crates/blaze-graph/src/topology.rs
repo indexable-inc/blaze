@@ -410,7 +410,8 @@ fn at(path: &Path, why: &io::Error) -> io::Error {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub(crate) mod linux {
-    use std::{collections::BTreeSet, io, mem::size_of};
+    use core::mem::size_of;
+    use std::{collections::BTreeSet, io};
 
     const BITS: usize = 8 * size_of::<core::ffi::c_ulong>();
 
@@ -480,7 +481,8 @@ pub(crate) mod linux {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(crate) mod macos {
-    use std::{ffi::CString, mem::size_of};
+    use core::mem::size_of;
+    use std::ffi::CString;
 
     use blaze_sys::posix::thread::sysctl_bytes;
 

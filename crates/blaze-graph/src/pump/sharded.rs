@@ -3,7 +3,7 @@
 //! baseline.
 
 use blaze_hash::hash_map::Entry;
-use std::{
+use core::{
     cell::UnsafeCell,
     ptr,
     sync::atomic::{AtomicU8, Ordering},

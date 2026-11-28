@@ -15,13 +15,11 @@
 //! process's ([`super::ids`]), so a job's scheduler is found from its id with no lock, and a
 //! key's flight from the process's key index.
 
-use std::{
+use core::{
     ops::{Deref, DerefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+use std::sync::Arc;
 
 use blaze_core::lock::LockGuard;
 use blaze_hash::hash_map;
@@ -93,7 +91,7 @@ impl Drop for Cell {
 #[cfg(test)]
 thread_local! {
     /// How many times this thread took a scheduler's lock.
-    pub(crate) static LOCKS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static LOCKS_TAKEN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 impl Scheduler {

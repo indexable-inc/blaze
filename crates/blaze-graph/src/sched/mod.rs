@@ -52,7 +52,8 @@ pub mod stack;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::VecDeque, fmt};
+use core::fmt;
+use std::collections::VecDeque;
 
 use blaze_core::wheel::Wheel;
 

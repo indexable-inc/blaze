@@ -9,12 +9,12 @@
 //! window the count trails; it is counted at the next suspend. Windows keeps corosensei's
 //! `DefaultStack`, uncounted: its stacks need the thread block's fields corosensei keeps.
 
-use std::{
+use core::{
     cell::Cell,
-    io,
     mem::ManuallyDrop,
     sync::atomic::{AtomicU64, Ordering},
 };
+use std::io;
 
 #[cfg(unix)]
 use blaze_sys::posix::io::{Advice, Prot, madvise, mprotect};
@@ -96,7 +96,7 @@ impl Touch {
 thread_local! {
     /// The [`Touch`] of the fiber this thread runs now ([`Stackful::resume`]), null on none.
     /// `const`, without a destructor: read only between a resume and the switch back.
-    static TOUCHING: Cell<*const Touch> = const { Cell::new(std::ptr::null()) };
+    static TOUCHING: Cell<*const Touch> = const { Cell::new(core::ptr::null()) };
 }
 
 /// The fiber this thread runs suspends from a frame of the caller's: its stack is noted that

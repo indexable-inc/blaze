@@ -37,7 +37,7 @@
 //! [`GaveWay`] is the decision, a state machine with no IO (rule 14). The world keeps each job's
 //! by its id, dropped as the job ends; the driver (`sched::host`) waits.
 
-use std::fmt;
+use core::fmt;
 
 use super::JobId;
 use crate::Key;

@@ -9,17 +9,18 @@
 //! ([`blaze_mem::frame::task`]) inside [`arena::account`] and [`blaze_mem::frame::measure`],
 //! and how long each ran teaches the [`Predict`] the next task's cost comes from.
 
-use std::{
+use core::{
     any::Any,
     cell::UnsafeCell,
-    collections::VecDeque,
     mem::ManuallyDrop,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::AssertUnwindSafe,
     ptr::NonNull,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU32, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
+use std::{
+    collections::VecDeque,
+    panic::{catch_unwind, resume_unwind},
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -1164,14 +1165,11 @@ fn recv_said<T>(rx: &Receiver<T>, name: &'static str) -> Result<T, blaze_core::c
 #[cfg(test)]
 #[allow(clippy::disallowed_types, reason = "a test's own bookkeeping, off every hot path")]
 mod tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicU32, Ordering},
-        },
-        thread::ThreadId,
+    use core::{
+        sync::atomic::{AtomicBool, AtomicU32, Ordering},
         time::Duration,
     };
+    use std::{sync::Arc, thread::ThreadId};
 
     use blaze_hash::{FixedState, Map, MapOpts, Set};
     use blaze_protocol::events::{Event, NodeKind, NodeState, Record};

@@ -1,13 +1,8 @@
 //! The table ([`super::Flights`]) against the design it replaced ([`super::sharded::Sharded`]):
 //! the same steps by the same tasks give the same answers. And the microbench of the two.
 
-use std::{
-    cell::Cell,
-    io::Write as _,
-    panic::AssertUnwindSafe,
-    thread::Scope,
-    time::{Duration, Instant},
-};
+use core::{cell::Cell, panic::AssertUnwindSafe, time::Duration};
+use std::{io::Write as _, thread::Scope, time::Instant};
 
 use blaze_core::chan::{Receiver, Sender, unbounded};
 use blaze_sim::{Config, Tape};

@@ -20,7 +20,7 @@
 //! to the allocator, so no other block of the same address can be in the table at once. A
 //! block that moves ([`lift`], [`land`]) takes its samples with it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The buckets: 8192 of 8 addresses hold 65,536 samples, 256 GiB held at one sample in 4 MiB.
 pub const BUCKETS: usize = 1 << 13;

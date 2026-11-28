@@ -20,16 +20,18 @@
 //! Every call into the scheduler is made with the fiber switched out, on its worker's stack, as
 //! the driver's are ([`super::fiber`]).
 
-use std::{
+use core::{
     cell::{Cell, OnceCell},
-    panic::{self, AssertUnwindSafe},
+    panic::AssertUnwindSafe,
     ptr::{self, NonNull},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use std::{
+    panic,
+    sync::Arc,
     thread::{self, Thread},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use super::{

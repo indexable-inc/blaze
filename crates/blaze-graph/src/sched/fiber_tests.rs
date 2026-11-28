@@ -663,7 +663,7 @@ fn crossed_runs_on_fibers_give_way_once() {
 }
 
 thread_local! {
-    static MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MARK: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[inline(never)]
@@ -724,9 +724,9 @@ fn a_carried_thread_local_follows_its_job_across_waits() {
 thread_local! {
     /// A carried thread-local that owns what it holds: the address of a boxed [`Owned`], 0 for
     /// none.
-    static OWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// A worker's own [`Owned`], set by its setup and checked as the thread ends.
-    static BACK: Back = const { Back(std::cell::Cell::new(0)) };
+    static BACK: Back = const { Back(core::cell::Cell::new(0)) };
 }
 
 /// One test's [`Owned`] boxes (tests run at once, so each counts its own): how many are live,

@@ -28,14 +28,17 @@
 //! checked again, the one function described again), whose loops hold one to a few items
 //! (docs/v2/plan/design/end-state.md D171: a batch is worth its dispatch).
 
-use std::{
+use core::{
     any::Any,
     marker::PhantomData,
     mem::ManuallyDrop,
     ops::Range,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::AssertUnwindSafe,
     ptr, slice,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
+use std::{
+    panic::{catch_unwind, resume_unwind},
     thread,
     time::Instant,
 };
@@ -964,13 +967,11 @@ pub fn all<I: IntoSource>(items: I, f: impl Fn(I::Item) -> bool + Sync) -> bool 
 #[cfg(all(test, not(blaze_check)))]
 #[allow(clippy::disallowed_types, reason = "a test's own bookkeeping, off every hot path")]
 mod tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
+    use core::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::Duration,
     };
+    use std::sync::Arc;
 
     use blaze_ids::rng::SplitMix64 as Rng;
     use blaze_core::chan::unbounded;

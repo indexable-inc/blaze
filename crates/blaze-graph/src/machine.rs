@@ -13,7 +13,7 @@
 //! one-build case this is, so a build script graph and a daemon's many requests are scheduled by
 //! the same rules.
 
-use std::fmt;
+use core::fmt;
 
 use blaze_protocol::events::{NodeKind, NodeState};
 

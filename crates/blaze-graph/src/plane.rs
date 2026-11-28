@@ -54,13 +54,12 @@
 #![forbid(unsafe_code)]
 
 use blaze_hash::hash_map::Entry;
-use std::{
-    borrow::Cow,
+use core::{
     cmp::Reverse,
-    collections::BinaryHeap,
     fmt,
     hash::{Hash, Hasher},
 };
+use std::{borrow::Cow, collections::BinaryHeap};
 
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
 use blaze_kit::Heap4;

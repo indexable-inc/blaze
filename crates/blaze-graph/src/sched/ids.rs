@@ -12,10 +12,8 @@
 //! a client thread's scheduler goes as the thread's locals are destroyed ([`super::host`]'s
 //! `Client`), in whatever order the platform runs them, and frees its ids then.
 
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use super::{CounterId, FIRST_GENERATION, JobId, MAX_JOBS, domain::Cell};
 
@@ -82,7 +80,7 @@ static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     /// This thread's free-list shard, `usize::MAX` until its first. A number with no
     /// destructor, so it reads the same while the thread's other locals are destroyed.
-    static SHARD: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static SHARD: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
 }
 
 fn shard() -> usize {

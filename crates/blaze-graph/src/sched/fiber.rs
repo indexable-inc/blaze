@@ -27,20 +27,22 @@
 //! reason. A thread-local whose value a job keeps across a wait is [`Carried`] with the job:
 //! taken off the thread when the job parks and put on the thread that resumes it.
 
-use std::{
+use core::{
     any::Any,
     cell::Cell,
-    fmt, io, mem,
+    fmt, mem,
     num::NonZeroUsize,
     ops::{Deref, DerefMut},
-    panic::{self, AssertUnwindSafe},
+    panic::AssertUnwindSafe,
     ptr,
-    sync::{
-        Arc, Once,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    time::Duration,
+};
+use std::{
+    io, panic,
+    sync::{Arc, Once},
     thread::{self, JoinHandle, Thread},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use blaze_core::lock::LockGuard;

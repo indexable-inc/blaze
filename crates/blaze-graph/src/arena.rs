@@ -20,14 +20,12 @@
 //! ([`sample_heap_with`]: the profiler walks its stack), so what churns the global heap has an
 //! answer by task, by tag and by call site (.agents/skills/memory-and-data/SKILL.md).
 
-use std::{
+use core::{
     cell::Cell,
     num::NonZeroUsize,
-    sync::{
-        OnceLock,
-        atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+use std::sync::OnceLock;
 
 use blaze_mem::Tag;
 use blaze_queue::SegQueue;
@@ -952,10 +950,8 @@ pub fn kept_of(snapshot: &blaze_mem::tag::Snapshot, footprint: u64) -> u64 {
 #[cfg(test)]
 #[allow(clippy::disallowed_types, reason = "a test's own bookkeeping, off every hot path")]
 mod tests {
-    use std::{
-        alloc::{GlobalAlloc, Layout},
-        io,
-    };
+    use core::alloc::{GlobalAlloc, Layout};
+    use std::io;
 
     use blaze_ids::rng::SplitMix64;
 

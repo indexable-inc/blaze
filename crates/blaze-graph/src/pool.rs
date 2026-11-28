@@ -56,14 +56,17 @@
 //! a build error (`Placed::CLASS`), never a box. A group's injector is a list through the
 //! jobs' own headers behind a lock (Tokio's inject queue), so queueing a job adds no node.
 
-use std::{
+use core::{
     any::Any,
     cell::{Cell, RefCell},
-    io,
     marker::PhantomData,
     mem::MaybeUninit,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::AssertUnwindSafe,
     ptr::{self, NonNull},
+};
+use std::{
+    io,
+    panic::{catch_unwind, resume_unwind},
     sync::Arc,
 };
 
@@ -3151,13 +3154,11 @@ fn bind_to(cpu: &Cpu) -> io::Result<()> {
 #[cfg(all(test, not(blaze_check)))]
 #[allow(clippy::disallowed_types, reason = "a test's own bookkeeping, off every hot path")]
 mod tests {
-    use std::{
-        sync::{
-            Arc,
-            atomic::{AtomicU32, AtomicUsize, Ordering},
-        },
+    use core::{
+        sync::atomic::{AtomicU32, AtomicUsize, Ordering},
         time::Duration,
     };
+    use std::sync::Arc;
 
     use blaze_alloc_count::measure;
     use blaze_ids::rng::SplitMix64 as Rng;
@@ -3538,7 +3539,7 @@ mod tests {
     }
 
     std::thread_local! {
-        static MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static MARK: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
 
     fn take_mark() -> Option<core::num::NonZeroUsize> {
@@ -3584,7 +3585,7 @@ mod tests {
                                 );
                                 frame::current(|now| {
                                     assert!(
-                                        std::ptr::eq(now, mine),
+                                        core::ptr::eq(now, mine),
                                         "the job resumed in another frame"
                                     );
                                     *now.alloc(2u64) += 1;
@@ -3678,14 +3679,14 @@ mod tests {
                                     waiting.store(1, Ordering::SeqCst);
                                     assert_eq!(flights.get_or_run(at, || panic!("the client runs the key")), Ok(round));
                                     frame::current(|now| {
-                                        assert!(std::ptr::eq(now, inner), "the job resumed in another frame");
+                                        assert!(core::ptr::eq(now, inner), "the job resumed in another frame");
                                         let value: *const u64 = now.alloc(3u64);
                                         assert!(inner.contains(value.cast()), "the job allocated outside its own frame");
                                     });
                                 });
                                 frame::task(Tag::Plane, |after| {
                                     frame::current(|now| {
-                                        assert!(std::ptr::eq(now, after), "a task opened after the switch is not current");
+                                        assert!(core::ptr::eq(now, after), "a task opened after the switch is not current");
                                         let values = now.alloc_slice_fill_with(64, |at| at as u64 + u64::from(round));
                                         assert!(
                                             outer.contains(values.as_ptr().cast()),
@@ -4095,7 +4096,7 @@ mod tests {
     }
 
     std::thread_local! {
-        static REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static REFUSED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
 
     /// The value of [`REFUSED`] whose put panics.
@@ -4177,7 +4178,7 @@ mod tests {
     }
 
     std::thread_local! {
-        static LENT: std::cell::RefCell<Option<u32>> = const { std::cell::RefCell::new(None) };
+        static LENT: core::cell::RefCell<Option<u32>> = const { core::cell::RefCell::new(None) };
     }
 
     /// Carries [`LENT`] with each job, once for every test of it: carried twice, the second
@@ -5046,14 +5047,12 @@ mod tests {
 #[cfg(all(test, not(blaze_check)))]
 #[allow(clippy::disallowed_types, reason = "a test's own bookkeeping, off every hot path")]
 mod broken {
-    use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+    use core::{
+        panic::AssertUnwindSafe,
+        sync::atomic::{AtomicBool, Ordering},
         time::Duration,
     };
+    use std::{panic::catch_unwind, sync::Arc};
 
     use blaze_core::chan::bounded;
 
@@ -5306,7 +5305,7 @@ mod broken {
 #[cfg(all(test, not(blaze_check)))]
 #[allow(clippy::disallowed_types, reason = "a test's own bookkeeping, off every hot path")]
 mod victims {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicU32, Ordering};
 
     use blaze_sim::{Config, Tape};
 

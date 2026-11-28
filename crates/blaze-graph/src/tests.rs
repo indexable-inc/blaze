@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_hash::{FixedState, Map, MapOpts, Set};
 use blaze_ids::rng::SplitMix64;

@@ -529,13 +529,11 @@ fn wait<V>(
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
-    use std::{
-        sync::{
-            Arc, Barrier,
-            atomic::{AtomicU32, AtomicUsize, Ordering},
-        },
+    use core::{
+        sync::atomic::{AtomicU32, AtomicUsize, Ordering},
         time::Duration,
     };
+    use std::sync::{Arc, Barrier};
 
     use blaze_alloc_count::{Used, measure};
     use blaze_ids::rng::SplitMix64 as Rng;
@@ -618,7 +616,7 @@ mod tests {
             });
             assert_eq!(value, Ok(n + 1));
         }
-        assert_eq!(GLOBAL_TAKEN.with(std::cell::Cell::get), before);
+        assert_eq!(GLOBAL_TAKEN.with(core::cell::Cell::get), before);
         assert_eq!(flights.running(), 0);
     }
 
@@ -643,7 +641,7 @@ mod tests {
         started.wait();
         let before = GLOBAL_TAKEN.with(core::cell::Cell::get);
         assert_eq!(flights.run_if_idle(key(2), || panic!("ran a key another task runs")), None);
-        assert_eq!(GLOBAL_TAKEN.with(std::cell::Cell::get), before, "giving way takes no lock");
+        assert_eq!(GLOBAL_TAKEN.with(core::cell::Cell::get), before, "giving way takes no lock");
         finish.wait();
         assert_eq!(runner.join().unwrap(), Ok(2));
         assert_eq!(flights.run_if_idle(key(2), || Ok(3)), Some(Ok(3)));
