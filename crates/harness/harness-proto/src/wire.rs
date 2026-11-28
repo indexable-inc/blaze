@@ -71,7 +71,7 @@ impl<A: Allocator + Clone> Out<A> {
         self
     }
 
-    /// `key: true` unless it is false (`skip_serializing_if = "std::ops::Not::not"`).
+    /// `key: true` unless it is false (`skip_serializing_if = "Not::not"`).
     pub(crate) fn unless_false(&mut self, key: &str, v: bool) -> &mut Self {
         if v {
             self.field(key, &v);

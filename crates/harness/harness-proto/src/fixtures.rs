@@ -269,17 +269,22 @@ fn fixtures_are_current() {
     let all = all();
     assert_eq!(all.len(), FILES.len(), "every fixture has its files, in the same order");
     let mut stale = Vec::new_in(H);
+    // Each stale fixture's JSON now, printed in the failure (the test writes nothing itself).
+    let mut now = String::new_in(H);
     for (f, &(name, cbor, text)) in all.iter().zip(FILES) {
         assert_eq!(f.name, name, "fixtures and files in the same order");
         let want = json(&f.value);
         if f.cbor.as_slice() != cbor || want.as_str() != text {
-            std::eprintln!("stale fixture {name}; its JSON now:\n{}", want.as_str());
+            now.push_str("stale fixture ");
+            now.push_str(name);
+            now.push_str("; its JSON now:\n");
+            now.push_str(want.as_str());
             stale.push(name);
         }
         let back = crate::cbor::read(&f.cbor, H).unwrap();
         assert!(crate::cbor::encode(&back, H).as_slice() == f.cbor.as_slice(), "{name}: decoded and encoded again, the same bytes");
     }
-    assert!(stale.is_empty(), "stale fixtures {:?}: write the printed files and commit them", stale.as_slice());
+    assert!(stale.is_empty(), "stale fixtures {:?}: write the printed files and commit them\n{}", stale.as_slice(), now.as_str());
 }
 
 /// Older list rows omit context; a new row round-trips its bounded summary without transcript details.

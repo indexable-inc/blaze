@@ -26,9 +26,8 @@
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-
-#[cfg(test)]
-extern crate std;
+#![blaze::sans_io]
+#![deny(blaze::std_use)]
 
 pub mod browser;
 pub mod cbor;
