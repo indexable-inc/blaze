@@ -654,7 +654,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
     langs: BorrowLangs,
     reads: &mut AVec<'a, Read>,
     verdict: &mut BorrowVerdict<'a>,
-    show: Option<&mut dyn core::fmt::Write>,
+    show: Option<&mut (dyn core::fmt::Write + '_)>,
     alloc: Alloc<'a>,
 ) {
     if !facts.unknown().is_empty() || facts.unread().is_some() {

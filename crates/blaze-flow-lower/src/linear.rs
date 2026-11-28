@@ -482,7 +482,7 @@ pub fn check_linear<A: Allocator + Copy, F: Facts>(
     ck: &Checked<'_>,
     facts: &F,
     lin: &dyn LinearFacts,
-    show: Option<&mut dyn core::fmt::Write>,
+    show: Option<&mut (dyn core::fmt::Write + '_)>,
     alloc: A,
 ) -> Result<LinearOutcome<A>, NotChecked> {
     match prepare_linear(body, ck, facts, lin, alloc)? {
@@ -663,7 +663,7 @@ fn prepare_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
 fn check_prepared<F: Facts, A: Allocator + Copy>(
     p: Prepared<'_, '_, F, A>,
     lin: &dyn LinearFacts,
-    mut show: Option<&mut dyn core::fmt::Write>,
+    mut show: Option<&mut (dyn core::fmt::Write + '_)>,
     alloc: A,
 ) -> Result<LinearOutcome<A>, NotChecked> {
     let (body, ck) = (p.body, p.ck);
@@ -747,7 +747,7 @@ fn check_flow<A: Allocator + Copy, F: Facts>(
     types: &mut Types<'_, '_, A>,
     args_live: bool,
     out: &mut Vec<LinearFinding, A>,
-    show: Option<&mut dyn core::fmt::Write>,
+    show: Option<&mut (dyn core::fmt::Write + '_)>,
     of: Option<ExprId>,
     alloc: A,
 ) -> Result<(), NotChecked> {
@@ -1939,7 +1939,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
 
     /// The rows of the flow named `of` (`None`: the owner's, `Some(e)`: closure `e`'s): each
     /// row's local, parent and projection, and the bits its type gives it (own / rest).
-    fn show_layout(&self, w: &mut dyn core::fmt::Write, of: Option<ExprId>) -> core::fmt::Result {
+    fn show_layout(&self, w: &mut (dyn core::fmt::Write + '_), of: Option<ExprId>) -> core::fmt::Result {
         let (locals, args, rows) = (self.flow.locals, self.flow.args, self.flow.places.len());
         match of {
             None => writeln!(w, "linear flow of the owner: {locals} locals, {args} args, {rows} rows")?,
@@ -1960,7 +1960,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
 
     /// After statement `s` of the last pass: each row with a bit set in `st`, as
     /// `p<row>=<own>/<rest>` (`L` linear, `M` must-handle, `-` none).
-    fn show_rows(&self, w: &mut dyn core::fmt::Write, s: u32, st: &[u8]) -> core::fmt::Result {
+    fn show_rows(&self, w: &mut (dyn core::fmt::Write + '_), s: u32, st: &[u8]) -> core::fmt::Result {
         let row = self.flow.stmt(Stmt(s));
         write!(w, "  s{s} {} {}..{}:", stmt_word(&row.kind), row.span.lo, row.span.hi)?;
         for (q, &b) in st.iter().enumerate() {
@@ -1971,7 +1971,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         writeln!(w)
     }
 
-    fn run(&mut self, args_live: bool, out: &mut Vec<LinearFinding, A>, mut show: Option<&mut dyn core::fmt::Write>, of: Option<ExprId>) -> Result<(), NotChecked> {
+    fn run(&mut self, args_live: bool, out: &mut Vec<LinearFinding, A>, mut show: Option<&mut (dyn core::fmt::Write + '_)>, of: Option<ExprId>) -> Result<(), NotChecked> {
         let (nb, m) = (self.flow.blocks.len(), self.flow.places.len());
         // The dump is a test's and a debugging lane's view (`show`); a failed write to it loses
         // only the view, never a finding, so its `fmt::Result` is not the check's.

@@ -3908,7 +3908,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     done: &tc::Checked<'_>,
     reads: &mut AVec<'a, Read>,
     interiors: &mut AsyncInteriors<'a>,
-    mut show: Option<&mut dyn core::fmt::Write>,
+    mut show: Option<&mut (dyn core::fmt::Write + '_)>,
     plant: FactsPlant,
     alloc: Alloc<'a>,
 ) -> BorrowVerdict<'a> {
@@ -4206,9 +4206,11 @@ pub(super) fn file_flow<'a>(
 /// One lowered flow in the flow's text form, then what that form leaves out: each statement's
 /// item-relative range, the placeholders, which locals mention which origins, the known
 /// relations and each loan's statement. For a test that must show why a finding was made.
-fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
-    struct W<'w>(&'w mut dyn core::fmt::Write);
-    impl core::fmt::Write for W<'_> {
+fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut (dyn core::fmt::Write + '_)) -> core::fmt::Result {
+    // The sink's object lifetime is its own (`'o`), apart from the borrow (`'w`): under `&mut`
+    // it is invariant, so one lifetime for both would hold the borrow as long as the sink.
+    struct W<'w, 'o>(&'w mut (dyn core::fmt::Write + 'o));
+    impl core::fmt::Write for W<'_, '_> {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
             self.0.write_str(s)
         }
@@ -4244,7 +4246,7 @@ fn show_flow<A: Allocator>(flow: &Flow<A>, of: FlowOf, out: &mut dyn core::fmt::
 
 /// What the facts say of each head the body calls: its callee facts, lifetime part, generic
 /// shape and declared bounds, or why its lifetime part was not read.
-fn show_facts(facts: ReadBy<'_, '_>, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+fn show_facts(facts: ReadBy<'_, '_>, out: &mut (dyn core::fmt::Write + '_)) -> core::fmt::Result {
     use core::fmt::Write as _;
     for &k in facts.facts.items() {
         let key = tc::ItemKey(k);
@@ -4275,7 +4277,7 @@ fn show_facts(facts: ReadBy<'_, '_>, out: &mut dyn core::fmt::Write) -> core::fm
 impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// As [`ProjectWorld::check_borrows`], writing each flow the borrow check ran over to `show`
     /// ([`show_flow`]'s form) before its check: a test's view of why a finding was made.
-    pub fn check_borrows_shown<'a>(&mut self, body: BodyRef<'n>, show: &mut dyn core::fmt::Write, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+    pub fn check_borrows_shown<'a>(&mut self, body: BodyRef<'n>, show: &mut (dyn core::fmt::Write + '_), alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
         self.check_borrows_in(body, Some(show), FactsPlant::None, alloc)
     }
 
@@ -4296,7 +4298,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// they were checked clean, its moves and borrows over the same lowered body and `Checked`
     /// record (nothing lowered or checked twice). A body whose types were not checked clean is
     /// [`BorrowRefused::Untyped`]: not checked, never clean.
-    fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, show: Option<&mut dyn core::fmt::Write>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+    fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
         let mut borrows: Option<BorrowVerdict<'a>> = None;
         let mut reads: AVec<'a, Read> = AVec::new_in(alloc);
         let mut decision: Option<Decision<'a>> = None;
