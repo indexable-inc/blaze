@@ -143,7 +143,8 @@ fn toolchain_base_populates_cells_and_merges_from_work_rows() {
         ptr.root,
         |k| match store.get(&cx, k) {
             Ok(Some(held)) => Some(Ok(blaze_engine::pages::Sealed::by_store(k, held.bytes, held.proof))),
-            _ => None,
+            Ok(None) => None,
+            Err(why) => panic!("the store refused a tool-base page: {why}"),
         },
         opts.heap.shared(),
     )
@@ -399,7 +400,8 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
             ptr.root,
             |k| match store.get(&cx, k) {
                 Ok(Some(held)) => Some(Ok(blaze_engine::pages::Sealed::by_store(k, held.bytes, held.proof))),
-                _ => None,
+                Ok(None) => None,
+                Err(why) => panic!("the store refused a tool-base page: {why}"),
             },
             opts.heap.shared(),
         )
@@ -551,7 +553,8 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
             ptr.root,
             |k| match store.get(&cx, k) {
                 Ok(Some(held)) => Some(Ok(blaze_engine::pages::Sealed::by_store(k, held.bytes, held.proof))),
-                _ => None,
+                Ok(None) => None,
+                Err(why) => panic!("the store refused a tool-base page: {why}"),
             },
             opts.heap.shared(),
         )
