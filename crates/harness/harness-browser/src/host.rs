@@ -15,8 +15,8 @@
 //! Errors are typed ([`HostError`], [`PaintError`]); their text is made once, at the wire (an `Error` message, a CDP
 //! error reply, a close reason), in the host's allocator.
 use core::ffi::{c_int, c_void};
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
-use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 use blaze_data::{Map, Value};
