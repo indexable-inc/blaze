@@ -108,7 +108,10 @@ pub use sroa::scalar_replace;
 pub use stage::simplify;
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};
-pub use unroll::{RotateOutput, RotateStats, UnrollOutput, UnrollStats, rotate_loops, unroll_scalar_loops};
+pub use unroll::{
+    NotRotated, RotateDeclines, RotateOutput, RotateStats, UnrollOutput, UnrollStats, rotate_loops,
+    unroll_scalar_loops,
+};
 pub use unswitch::{UnswitchOutput, UnswitchStats, unswitch_loops};
 #[cfg(any(test, feature = "eval"))]
 pub use validate::{
