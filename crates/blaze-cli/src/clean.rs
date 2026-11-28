@@ -40,6 +40,21 @@ use bstd::mem::{Bytes, Frame};
 use bstd::path::{Path, PathError};
 use bstd::Cx;
 
+/// Why clean.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
+#[derive(Clone, Copy)]
+enum Ignore {
+    /// A cause said on stdout with what was left, the clean going on.
+    SaidAndCleanGoesOn,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::SaidAndCleanGoesOn => "said-and-clean-goes-on: the cause is said on stdout with what it leaves (the checkout's answers left rooted, by name); a broken manifest is a reason to clean, so the clean goes on",
+        }
+    }
+}
+
 /// THE ONE LIST of what blaze writes under a checkout's `.blaze/v2` ([`CHECKOUT_STATE`]). Each
 /// writer names its file from here ([`CheckoutEntry::path`]: print.rs `PROFILE`, engine_start.rs
 /// `START_PROFILE`, store.rs `OLD_CHECKOUT`), and `clean` accepts exactly these names
@@ -421,7 +436,9 @@ pub(crate) fn run_with_store<'w>(
                     let checkout_at = match crate::run_package::locate(cx, fs, &checkout, frame) {
                         Ok(located) => Some(located.at),
                         Err(why) => {
-                            out.line(cx, format_args!("cached answers for {checkout_rel:?} left rooted: its workspace root was not found: {why}"))?;
+                            let said = out.line(cx, format_args!("cached answers for {checkout_rel:?} left rooted: its workspace root was not found: {why}"));
+                            bstd::error::ignored(why, Ignore::SaidAndCleanGoesOn);
+                            said?;
                             None
                         }
                     };

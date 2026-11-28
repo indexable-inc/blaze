@@ -875,14 +875,15 @@ impl<'n> StoreLoad<'n> {
 
     /// `answer` for the call `call` of crate `krate`: `Some` served, else filed unserved.
     fn served<T>(&self, krate: usize, call: ItemKey, answer: Result<Option<T>, ExpansionReadError>) -> Option<T> {
-        let (served, why) = match answer {
-            Ok(value) => (value, None),
-            Err(error) => (None, Some(error)),
+        // Each arm moves its refusal where it goes: a refused read is filed with its cause, never
+        // held past a test that the pass cannot read as "no error here".
+        let why = match answer {
+            Ok(Some(value)) => return Some(value),
+            Ok(None) => None,
+            Err(error) => Some(error),
         };
-        if served.is_none() {
-            self.unserved.borrow_mut().push(Unserved { krate, call, why });
-        }
-        served
+        self.unserved.borrow_mut().push(Unserved { krate, call, why });
+        None
     }
 
     /// The ONE store read of `call`'s expansion record: its text and both origin parts, each
@@ -1229,8 +1230,14 @@ mod tests {
             let laid: &'static [u8] = blaze_scope::resolve::aligned(&whole, blaze_own::testing::bump());
             let record = Aligned16::new(laid).unwrap_or_else(|e| panic!("the laid record: {e}"));
             // Both routes open the same directory without reading the records it names.
-            let read = open_record::<InPlace>(name, record, *key, &mut in_place, g).unwrap_or_else(|e| panic!("in place: {e}"));
-            let copied = open_record::<Copying>(name, record, *key, &mut copying, g).unwrap_or_else(|e| panic!("copying: {e}"));
+            let read = match open_record::<InPlace>(name, record, *key, &mut in_place, g) {
+                Ok(opened) => opened,
+                Err(e) => panic!("in place: {e}"),
+            };
+            let copied = match open_record::<Copying>(name, record, *key, &mut copying, g) {
+                Ok(opened) => opened,
+                Err(e) => panic!("copying: {e}"),
+            };
             assert_eq!((read.names, read.items), (copied.names, copied.items), "the two routes read other bytes");
             assert_eq!(read.expansions.len(), copied.expansions.len(), "the two routes' directories hold other rows");
             let inside = laid.as_ptr_range();
