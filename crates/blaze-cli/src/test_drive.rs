@@ -3912,6 +3912,10 @@ impl<'c> Launched<'c, '_, '_> {
         if let Some(map) = bin_map_text.as_ref() {
             vars.push(("BLAZE_LAUNCH_BIN_MAP", map.as_str()));
         }
+        // D96 (3): the test's compiled-in `env!("CARGO_MANIFEST_DIR")` is `/workspace/<dir>`;
+        // the launcher serves `/workspace` from this checkout, so a path built from it opens the
+        // package's file and no key holds the machine's path.
+        vars.push(("BLAZE_LAUNCH_WORKSPACE", self.place.checkout));
         #[cfg(target_os = "macos")]
         let unwound_full = self.tests.harnessed().then(|| bstd::mem::format_in!(frame, "{}/unwound-{row}", self.temp));
         #[cfg(target_os = "macos")]
@@ -5010,6 +5014,11 @@ pub(crate) struct Suite<'s, 'h> {
 pub(crate) struct PackageRun<'s> {
     /// The package's root, absolute: the tests' working directory.
     pub dir: &'s str,
+    /// The checkout's root, absolute, no trailing `/`: what the guest root `/workspace` names in
+    /// the test process, so a path built from the compiled-in `env!("CARGO_MANIFEST_DIR")`
+    /// (`/workspace/<member dir>`) opens the package's file (the launcher's
+    /// `BLAZE_LAUNCH_WORKSPACE`, bin_remap.rs `install_workspace`).
+    pub checkout: &'s str,
     /// Each variable, sorted by name, each name once.
     pub vars: &'s [(&'s str, &'s str)],
 }
@@ -5043,7 +5052,8 @@ pub(crate) fn package_run<'a>(checkout: Option<&str>, facts: blaze_scope::crate_
     let krate = facts.crate_name;
     let blaze_scope::crate_env::SeenRoot::Member { dir: member } = facts.seen else { return Err(PackageRunError::NotMember { krate }) };
     let Some(root) = checkout else { return Err(PackageRunError::NoRoot { krate }) };
-    let mut dir: String<blaze_own::Bump<'a>> = String::from_str_in(root.trim_end_matches('/'), bump);
+    let checkout: &'a str = bump.alloc_str(root.trim_end_matches('/'));
+    let mut dir: String<blaze_own::Bump<'a>> = String::from_str_in(checkout, bump);
     if !member.is_empty() {
         dir.push_str("/");
         dir.push_str(member);
@@ -5061,7 +5071,7 @@ pub(crate) fn package_run<'a>(checkout: Option<&str>, facts: blaze_scope::crate_
     }
     vars.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let vars: &'a [(&'a str, &'a str)] = vars.into_bump_slice();
-    Ok(PackageRun { dir, vars })
+    Ok(PackageRun { dir, checkout, vars })
 }
 
 /// The child pool addresses rows across the request. Each launch and precheck uses

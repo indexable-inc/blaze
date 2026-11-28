@@ -503,6 +503,16 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
         ),
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
     };
+    // The checkout `/workspace` names for a workspace member's test (D96 (3)): its compiled-in
+    // `env!("CARGO_MANIFEST_DIR")` is `/workspace/<member dir>`.
+    let workspace = match (env::var_os("BLAZE_LAUNCH_WORKSPACE"), start.form) {
+        (None, _) => None,
+        (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
+            CANNOT_RUN,
+            "BLAZE_LAUNCH_WORKSPACE is set for a non-test entry",
+        ),
+        (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
+    };
     let open_explore = env::var_os("BLAZE_LAUNCH_EXPLORE").is_some_and(|v| v == "1");
     if let Some(raw_stride) = env::var_os("BLAZE_ALLOC_SAMPLE_BYTES") {
         if let Some(stride) = raw_stride.to_str().and_then(|s| s.parse::<u64>().ok()) {
@@ -521,6 +531,7 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
         "BLAZE_LAUNCH_BINS_DIR",
         "BLAZE_LAUNCH_BINS_SOCK_DIR",
         "BLAZE_LAUNCH_BIN_MAP",
+        "BLAZE_LAUNCH_WORKSPACE",
         grants::VAR,
         telemetry::VAR,
         "BLAZE_LAUNCH_EXPLORE",
@@ -536,6 +547,15 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
             Err(why) => stop(CANNOT_RUN, &why.to_string()),
         },
     };
+    let remap_workspace = match workspace {
+        None => false,
+        Some(raw) => match run_mode::bin_remap::install_workspace(raw.as_encoded_bytes(), shared.local()) {
+            Ok(()) => true,
+            Err(why) => stop(CANNOT_RUN, &why.to_string()),
+        },
+    };
+    // The path wrappers serve both maps: a bound wrapper rewrites a `/workspace` path and a stub path.
+    let remap_bins = remap_bins || remap_workspace;
     #[cfg(target_os = "linux")]
     if let Some(raw_temp) = sandbox_temp {
         let Ok(temp_c) = CString::new(raw_temp.into_vec()) else {
