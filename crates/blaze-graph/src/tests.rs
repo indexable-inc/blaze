@@ -527,7 +527,7 @@ fn the_executor_adds_what_work_finds_and_fails_on_a_panic() {
     let mut machine = Machine::new(Config { io: 2, work: 2, keep_going: true }).unwrap();
     let mut trace = Vec::new();
     let mut records = Vec::new();
-    let drove = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let drove = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
         drive(
             &mut machine,
             vec![spec(0, NodeKind::Manifest, &[], Pool::Io, 1)],

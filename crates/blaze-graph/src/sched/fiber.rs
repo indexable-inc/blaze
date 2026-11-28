@@ -115,7 +115,7 @@ impl fmt::Display for DriverError {
     }
 }
 
-impl std::error::Error for DriverError {}
+impl core::error::Error for DriverError {}
 
 // dyn: a job's panic payload, carried to `Driver::join` and raised there; cold.
 pub(super) type Panic = Box<dyn Any + Send>;

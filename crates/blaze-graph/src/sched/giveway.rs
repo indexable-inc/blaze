@@ -153,7 +153,7 @@ impl fmt::Display for NoProgress {
     }
 }
 
-impl std::error::Error for NoProgress {}
+impl core::error::Error for NoProgress {}
 
 #[cfg(test)]
 mod tests {

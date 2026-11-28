@@ -1148,11 +1148,11 @@ fn set_retry(to: bool) -> bool {
     RETRY.with(|it| it.replace(to))
 }
 
-pub(super) fn take_retry() -> Option<std::num::NonZeroUsize> {
-    set_retry(false).then_some(std::num::NonZeroUsize::MIN)
+pub(super) fn take_retry() -> Option<core::num::NonZeroUsize> {
+    set_retry(false).then_some(core::num::NonZeroUsize::MIN)
 }
 
-pub(super) fn put_retry(_: std::num::NonZeroUsize) {
+pub(super) fn put_retry(_: core::num::NonZeroUsize) {
     set_retry(true);
 }
 
@@ -1325,12 +1325,12 @@ pub fn innermost_scope() -> Option<CounterId> {
 }
 
 /// The scope's counter id plus one, so a counter of id 0 is a value: `None` for no scope.
-pub(super) fn take_scope() -> Option<std::num::NonZeroUsize> {
+pub(super) fn take_scope() -> Option<core::num::NonZeroUsize> {
     let scope = with_scope(|it| it.replace(super::NONE));
-    (scope != super::NONE).then(|| std::num::NonZeroUsize::MIN.saturating_add(scope as usize))
+    (scope != super::NONE).then(|| core::num::NonZeroUsize::MIN.saturating_add(scope as usize))
 }
 
-pub(super) fn put_scope(taken: std::num::NonZeroUsize) {
+pub(super) fn put_scope(taken: core::num::NonZeroUsize) {
     let taken = u32::try_from(taken.get() - 1).expect("a scope taken is a counter's id");
     with_scope(|it| it.set(taken));
 }

@@ -33,7 +33,7 @@ pub(super) fn give_back_below_here() -> std::io::Result<usize> {
 
 /// The bytes every live fiber's stack was seen to hold ([`resident`]), each counted to the page
 /// of the deepest frame it switched out from, and taken off as its stack is unmapped.
-static RESIDENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RESIDENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Bytes the live fibers' stacks hold, each to the deepest page it was seen at as it switched
 /// out (native's `Yielder::suspend`): what the memory breakdown's `stack bytes` row says, the
@@ -41,7 +41,7 @@ static RESIDENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// returned before a suspend is not seen, and the threads' own stacks are not counted. wasm
 /// counts nothing (its shadow stacks are linear memory, taken whole). One relaxed load.
 pub fn resident() -> u64 {
-    RESIDENT.load(std::sync::atomic::Ordering::Relaxed)
+    RESIDENT.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The bytes of each fiber's stack, both drivers' ([`super::host`]'s pool fibers and
@@ -75,12 +75,12 @@ mod tests {
     #[inline(never)]
     fn touch_deep(depth: usize) -> u8 {
         let mut frame = [0u8; 16 << 10];
-        std::hint::black_box(&mut frame).fill(depth as u8);
+        core::hint::black_box(&mut frame).fill(depth as u8);
         if depth == 0 {
             return frame[0];
         }
         let below = touch_deep(depth - 1);
-        std::hint::black_box(&frame)[100].wrapping_add(below)
+        core::hint::black_box(&frame)[100].wrapping_add(below)
     }
 
     /// The pages of `[from, to)` (page-aligned) resident now, by `mincore`.
@@ -89,7 +89,7 @@ mod tests {
         let mut held = vec![0u8; (to - from) / page]; // alloc: a test's
         // SAFETY: `[from, to)` is whole pages of this thread's mapped stack; `held` has a byte
         // a page, which the call writes.
-        let at = unsafe { std::ptr::NonNull::new_unchecked(std::ptr::without_provenance_mut(from)) };
+        let at = unsafe { core::ptr::NonNull::new_unchecked(core::ptr::without_provenance_mut(from)) };
         let result = unsafe { blaze_sys::posix::io::mincore(at, to - from, &mut held) };
         assert!(result.is_ok(), "mincore of {from:#x}..{to:#x}: {result:?}");
         held.iter().filter(|it| **it & 1 != 0).count()
@@ -114,7 +114,7 @@ mod tests {
                 .spawn(move || {
                     touch_deep(DEEP / (16 << 10));
                     let marker = 0u8;
-                    let here = std::ptr::from_ref(std::hint::black_box(&marker)).addr();
+                    let here = core::ptr::from_ref(core::hint::black_box(&marker)).addr();
                     // SAFETY: reads a constant of the system.
                     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
                         .expect("a page size");

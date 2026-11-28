@@ -210,7 +210,7 @@ impl<M: Memo> Plane<M> {
         let request = &mut self.requests[r];
         debug_assert!(request.finished && request.open == 0);
         self.request_index.remove(&request.id);
-        let nodes = std::mem::take(&mut request.nodes);
+        let nodes = core::mem::take(&mut request.nodes);
         for &me in &nodes {
             let node = &mut self.nodes[me];
             debug_assert!(node.state.settled() && node.task.is_none());
@@ -860,7 +860,7 @@ impl<M: Memo> Plane<M> {
         t.running = false;
         let (pool, key, yielding) = (pool_at(t.pool), t.key, t.yielding);
         t.yielding = false;
-        let members = std::mem::take(&mut t.members);
+        let members = core::mem::take(&mut t.members);
         self.running[pool] -= 1;
         if yielding {
             self.yielding[pool] -= 1;
@@ -1001,7 +1001,7 @@ impl<M: Memo> Plane<M> {
             .filter(|&it| self.nodes[it].done_at.is_some())
             .max_by_key(|&it| (self.nodes[it].done_at, Reverse(self.nodes[it].seq)));
         let mut path: Vec<usize> =
-            std::iter::successors(last, |&it| self.nodes[it].blocker).collect();
+            core::iter::successors(last, |&it| self.nodes[it].blocker).collect();
         path.reverse();
         path
     }

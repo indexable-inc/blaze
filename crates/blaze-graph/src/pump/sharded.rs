@@ -50,7 +50,7 @@ pub(super) struct Sharded<V> {
 
 impl<V: Clone + Send + Sync + 'static> Sharded<V> {
     pub(super) fn new() -> Sharded<V> {
-        let count = (4 * std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+        let count = (4 * std::thread::available_parallelism().map_or(1, core::num::NonZero::get))
             .next_power_of_two()
             .max(64);
         Sharded {

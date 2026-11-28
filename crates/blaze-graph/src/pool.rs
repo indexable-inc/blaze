@@ -104,19 +104,19 @@ const THREADS: bool = !cfg!(all(target_family = "wasm", not(target_feature = "at
 /// How long a pool sleeps, idle with jobs parked, before it asks the scheduler whether they
 /// are stalled ([`crate::sched::check_stall`]).
 #[cfg(not(blaze_check))]
-const STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const STALL_AFTER: core::time::Duration = core::time::Duration::from_secs(2);
 
 /// How long a pool's stop waits with jobs parked and none ending before it fails what is still
 /// parked, and as long again, with no job ending after that, before it gives up: what a drop
 /// waits at most past the pool's last progress ([`Pool::stop`]).
 #[cfg(not(blaze_check))]
-pub const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+pub const STOP_BOUND: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// How long a pool's making waits for every worker thread to say it started (and, where asked,
 /// that it is bound to its core): past it the making fails, naming how many did (rule 18). A
 /// thread's start and one `sched_setaffinity` take microseconds; a minute is a machine that
 /// is not running them.
-const STARTING: std::time::Duration = std::time::Duration::from_secs(60);
+const STARTING: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// What the queues hold: a pointer to a job's [`Header`], which says how to run it. One pointer
 /// (8 bytes on 64-bit targets), so a line of a deque's buffer holds eight jobs there.
@@ -462,7 +462,7 @@ impl Job {
             let f = unsafe { f.read() };
             // SAFETY: `at` is the live `Placed<F>` that `erase` wrote; a `Given` is `Copy`.
             let given = unsafe { (*at).given };
-            let kind = std::any::type_name::<F>();
+            let kind = core::any::type_name::<F>();
             // A panic here is the job's failure, given to `f`, never a job dropped unrun.
             let started = catch_unwind(AssertUnwindSafe(move || {
                 give_back(cell);
@@ -680,7 +680,7 @@ impl Slot {
     #[cfg(not(blaze_check))]
     fn park_for(
         &self,
-        wait: Option<std::time::Duration>,
+        wait: Option<core::time::Duration>,
     ) -> Result<(), blaze_core::wait::WaitError> {
         use blaze_core::wait::{Clock as _, Deadline, Monotonic};
         let clock = Monotonic::new();
@@ -723,8 +723,8 @@ pub enum Unable {
 }
 
 #[cfg(not(blaze_check))]
-impl std::fmt::Display for Broken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Broken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "worker {} (group {}) of a pool of {} workers ",
@@ -742,8 +742,8 @@ impl std::fmt::Display for Broken {
 }
 
 #[cfg(not(blaze_check))]
-impl std::error::Error for Broken {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl core::error::Error for Broken {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.why {
             Unable::Park(error) => Some(error),
             Unable::Loop(_) => None,
@@ -1632,13 +1632,13 @@ impl Pool {
     /// [`Unstopped`] when it gave up, naming every wait still parked. Its workers end, though
     /// jobs are parked, and the pool's queues are leaked: a parked job may still be woken into
     /// them.
-    pub fn stop(mut self, bound: std::time::Duration) -> Result<(), Unstopped> {
+    pub fn stop(mut self, bound: core::time::Duration) -> Result<(), Unstopped> {
         self.end(bound)
     }
 
     /// Stops the pool, once: [`Pool::stop`], and its drop.
-    fn end(&mut self, bound: std::time::Duration) -> Result<(), Unstopped> {
-        if std::mem::replace(&mut self.stopped, true) {
+    fn end(&mut self, bound: core::time::Duration) -> Result<(), Unstopped> {
+        if core::mem::replace(&mut self.stopped, true) {
             return Ok(());
         }
         let shared = &*self.shared;
@@ -1655,8 +1655,8 @@ impl Pool {
                 // Its workers end at their next turn, which its thread still gives them: their
                 // fibers and queues live on.
                 shared.abandoned.store(true, Ordering::SeqCst);
-                std::mem::forget(drivers);
-                std::mem::forget(Arc::clone(&self.shared));
+                core::mem::forget(drivers);
+                core::mem::forget(Arc::clone(&self.shared));
             } else {
                 crate::sched::leave_pool(&shared.sched, shared.member.load(Ordering::Relaxed));
             }
@@ -1679,7 +1679,7 @@ impl Pool {
                     crate::wait::WaitOn::Channel("a stopping pool's workers"),
                     None,
                     || {
-                        thread::park_timeout(std::time::Duration::from_nanos(left));
+                        thread::park_timeout(core::time::Duration::from_nanos(left));
                     },
                 );
             });
@@ -1688,7 +1688,7 @@ impl Pool {
                 shared.unpark_workers();
                 // Its member stays in the scheduler, which may wake a parked job into its queues
                 // after this: they live on, as do its workers until they see the stop gave up.
-                std::mem::forget(Arc::clone(&self.shared));
+                core::mem::forget(Arc::clone(&self.shared));
                 self.threads.clear();
                 return Err(unstopped);
             }
@@ -1723,8 +1723,8 @@ pub struct Unstopped {
     pub waits: crate::sched::Waits,
 }
 
-impl std::fmt::Display for Unstopped {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Unstopped {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "a pool's stop gave up: {:.1} s went by with no job ending after it failed every job parked, and {} of its jobs \
@@ -1739,7 +1739,7 @@ impl std::fmt::Display for Unstopped {
     }
 }
 
-impl std::error::Error for Unstopped {}
+impl core::error::Error for Unstopped {}
 
 /// What a pool's stop does next ([`StopClock::advance_clock`]).
 #[cfg(not(blaze_check))]
@@ -1767,7 +1767,7 @@ pub(crate) struct StopClock {
 
 #[cfg(not(blaze_check))]
 impl StopClock {
-    pub(crate) fn new(now: u64, bound: std::time::Duration) -> StopClock {
+    pub(crate) fn new(now: u64, bound: core::time::Duration) -> StopClock {
         StopClock {
             bound: u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX),
             since: now,
@@ -1786,7 +1786,7 @@ impl StopClock {
         }
         let waited_ns = now - self.since;
         self.since = now;
-        if std::mem::replace(&mut self.failed, true) {
+        if core::mem::replace(&mut self.failed, true) {
             StopStep::GiveUp { waited_ns }
         } else {
             StopStep::FailParked { waited_ns }
@@ -1806,7 +1806,7 @@ impl StopClock {
 #[cfg(not(blaze_check))]
 fn stop_bounded(
     shared: &Shared,
-    bound: std::time::Duration,
+    bound: core::time::Duration,
     ended: &dyn Fn() -> bool,
     wait: &dyn Fn(&dyn Fn() -> bool, u64),
 ) -> Result<(), Unstopped> {
@@ -1881,7 +1881,7 @@ impl Drop for Pool {
         #[cfg(not(blaze_check))]
         let ended = self.end(STOP_BOUND);
         #[cfg(blaze_check)]
-        let ended = self.end(std::time::Duration::MAX);
+        let ended = self.end(core::time::Duration::MAX);
         if let Err(unstopped) = ended {
             if thread::panicking() {
                 // A second panic would abort: the first goes on up, and this says what was left.
@@ -2821,9 +2821,9 @@ fn block(until: &dyn Fn() -> bool, deadline: Option<u64>) {
     let scope = Blocked::take();
     // How long until the deadline, if one: `Some(ZERO)` once it is past.
     let left = || {
-        deadline.map(|at| std::time::Duration::from_nanos(at.saturating_sub(crate::sched::now())))
+        deadline.map(|at| core::time::Duration::from_nanos(at.saturating_sub(crate::sched::now())))
     };
-    let rest = |wait: std::time::Duration| {
+    let rest = |wait: core::time::Duration| {
         if THREADS {
             thread::park_timeout(wait);
         } else {
@@ -3073,7 +3073,7 @@ impl Drivers {
     ///
     /// On a thread other than the one that made the pool, naming both: only that one drives it.
     /// Inside one of its own jobs, which the drop would wait for.
-    fn end(&self, shared: &Shared, bound: std::time::Duration) -> Result<(), Unstopped> {
+    fn end(&self, shared: &Shared, bound: core::time::Duration) -> Result<(), Unstopped> {
         let me = std::thread::current().id();
         assert!(
             me == self.owner,
@@ -3541,11 +3541,11 @@ mod tests {
         static MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn take_mark() -> Option<std::num::NonZeroUsize> {
-        std::num::NonZeroUsize::new(MARK.replace(0))
+    fn take_mark() -> Option<core::num::NonZeroUsize> {
+        core::num::NonZeroUsize::new(MARK.replace(0))
     }
 
-    fn put_mark(taken: std::num::NonZeroUsize) {
+    fn put_mark(taken: core::num::NonZeroUsize) {
         MARK.set(taken.get());
     }
 
@@ -3825,7 +3825,7 @@ mod tests {
         let (tx, rx) = unbounded::<()>();
         pool.submit(
             None,
-            || super::CACHES.with(|caches| std::mem::forget(caches.borrow_mut())),
+            || super::CACHES.with(|caches| core::mem::forget(caches.borrow_mut())),
             move |it| {
                 it.unwrap();
                 _ = tx.send(());
@@ -3905,7 +3905,7 @@ mod tests {
     }
 
     /// A panic's message, as a job's `done` gets it.
-    fn message(panic: &(dyn std::any::Any + Send)) -> String {
+    fn message(panic: &(dyn core::any::Any + Send)) -> String {
         panic
             .downcast_ref::<String>()
             .cloned()
@@ -4101,11 +4101,11 @@ mod tests {
     /// The value of [`REFUSED`] whose put panics.
     const REFUSE: usize = usize::MAX;
 
-    fn take_refused() -> Option<std::num::NonZeroUsize> {
-        std::num::NonZeroUsize::new(REFUSED.replace(0))
+    fn take_refused() -> Option<core::num::NonZeroUsize> {
+        core::num::NonZeroUsize::new(REFUSED.replace(0))
     }
 
-    fn put_refused(taken: std::num::NonZeroUsize) {
+    fn put_refused(taken: core::num::NonZeroUsize) {
         assert_ne!(taken.get(), REFUSE, "a carried thread-local refused to move");
         REFUSED.set(taken.get());
     }
@@ -4492,7 +4492,7 @@ mod tests {
                     move |it| _ = tx.send(("timed", it.map_err(|it| message(&*it)))),
                 );
             }
-            let seen = std::cell::Cell::new(false);
+            let seen = core::cell::Cell::new(false);
             until("the timed job to park or end", || {
                 seen.set(pool.parked() == 1);
                 seen.get() || !rx.is_empty()
@@ -4711,7 +4711,7 @@ mod tests {
             let tx = tx.clone();
             pool.submit(
                 (job % 3 != 0).then_some(job % 2),
-                || std::hint::black_box(()),
+                || core::hint::black_box(()),
                 move |_| {
                     _ = tx.send(());
                 },
@@ -5073,7 +5073,7 @@ mod broken {
         crate::spin::SpinWait::within(what, LONG, done);
     }
 
-    fn message(panic: &(dyn std::any::Any + Send)) -> String {
+    fn message(panic: &(dyn core::any::Any + Send)) -> String {
         panic
             .downcast_ref::<String>()
             .cloned()
@@ -5213,7 +5213,7 @@ mod broken {
     /// thread, as the probe of a build script's `rustc` does. Which driver it chose.
     #[cfg(target_os = "linux")]
     fn park_and_wake_under_the_filter(waits: blaze_core::wait::Waits) -> String {
-        use std::sync::atomic::AtomicUsize;
+        use core::sync::atomic::AtomicUsize;
         let pool = Pool::new(&two_groups_of_two(), false).unwrap();
         let sum = AtomicUsize::new(0);
         for _ in 0..8 {
@@ -5406,7 +5406,7 @@ mod victims {
             ran[at].fetch_add(1, Ordering::Relaxed);
             let mut spin = 0u64;
             for it in 0..2000u64 {
-                spin = std::hint::black_box(spin.wrapping_add(it));
+                spin = core::hint::black_box(spin.wrapping_add(it));
             }
             pool.scope(|scope| {
                 for &child in &children[at] {

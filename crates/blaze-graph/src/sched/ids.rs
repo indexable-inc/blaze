@@ -35,7 +35,7 @@ type Words = Table<AtomicU64>;
 
 impl<T> Table<T> {
     const fn new(empty: fn() -> T) -> Table<T> {
-        Table { chunks: [const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNKS], empty }
+        Table { chunks: [const { AtomicPtr::new(core::ptr::null_mut()) }; CHUNKS], empty }
     }
 
     /// The slot of `id`, its chunk made if it was not.
@@ -53,7 +53,7 @@ impl<T> Table<T> {
                 slots.try_into().unwrap_or_else(|_| unreachable!("a chunk is CHUNK slots"));
             let made = Box::into_raw(slots);
             ptr = match slot.compare_exchange(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 made,
                 Ordering::AcqRel,
                 Ordering::Acquire,

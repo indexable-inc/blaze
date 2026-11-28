@@ -502,7 +502,7 @@ mod global {
             sampled::freed(ptr);
             // SAFETY: the caller says `ptr` was allocated by this allocator with `layout`.
             unsafe { self.0.dealloc(ptr, layout) };
-            count(holder, -signed(layout.size()), std::ptr::null_mut());
+            count(holder, -signed(layout.size()), core::ptr::null_mut());
         }
 
         /// A block that moves goes to the running task's tag, as a new one would: a buffer
@@ -521,7 +521,7 @@ mod global {
                 match now == was {
                     true => count(was, signed(new_size) - signed(layout.size()), new),
                     false => {
-                        count(was, -signed(layout.size()), std::ptr::null_mut());
+                        count(was, -signed(layout.size()), core::ptr::null_mut());
                         count(now, signed(new_size), new);
                     }
                 }
@@ -586,7 +586,7 @@ struct Slot {
 /// allocator, zeroed (a zeroed [`Slot`] is a free one), outside [`Counting`]'s Rust entry points:
 /// making one charges no account ([`uncharged`]) and never reenters a charge.
 static SEGMENTS: [AtomicPtr<Slot>; SEGMENT_COUNT] =
-    [const { AtomicPtr::new(std::ptr::null_mut()) }; SEGMENT_COUNT];
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; SEGMENT_COUNT];
 
 /// The slots closed accounts freed, for the next open: the table grows only to the most
 /// accounts open at once.
@@ -609,10 +609,10 @@ fn segment_of(index: usize) -> (usize, usize) {
 /// The layout of segment `segment`. One past the address space is the process out of
 /// memory, as its allocation would be (`handle_alloc_error`): never reached before the
 /// segments below it took the memory there is.
-fn segment_layout(segment: usize) -> std::alloc::Layout {
+fn segment_layout(segment: usize) -> core::alloc::Layout {
     let slots = FIRST_SLOTS.checked_shl(segment as u32).unwrap_or(usize::MAX);
-    std::alloc::Layout::array::<Slot>(slots)
-        .unwrap_or_else(|_| std::alloc::handle_alloc_error(std::alloc::Layout::new::<Slot>()))
+    core::alloc::Layout::array::<Slot>(slots)
+        .unwrap_or_else(|_| std::alloc::handle_alloc_error(core::alloc::Layout::new::<Slot>()))
 }
 
 /// Slot `index`, if its segment was made.
@@ -640,13 +640,13 @@ fn make_slot(index: usize) -> &'static Slot {
     let (segment, at) = segment_of(index);
     let layout = segment_layout(segment);
     // SAFETY: `layout` has a non-zero size (a slot is 64 bytes, a segment holds at least one).
-    let made = unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout) }
+    let made = unsafe { core::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout) }
         .cast::<Slot>();
     if made.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
     let base = match SEGMENTS[segment].compare_exchange(
-        std::ptr::null_mut(),
+        core::ptr::null_mut(),
         made,
         Ordering::AcqRel,
         Ordering::Acquire,
@@ -655,7 +655,7 @@ fn make_slot(index: usize) -> &'static Slot {
         Err(theirs) => {
             // Another open made it first: ours was never published.
             // SAFETY: `made` came from `System` with `layout` just above and nothing else saw it.
-            unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, made.cast(), layout) };
+            unsafe { core::alloc::GlobalAlloc::dealloc(&std::alloc::System, made.cast(), layout) };
             theirs
         }
     };
@@ -1146,7 +1146,7 @@ mod tests {
     fn an_accounts_churn_is_what_its_work_allocated_and_freed_in_all() {
         let ((), spent) = measured(|| {
             for _ in 0..8 {
-                drop(std::hint::black_box(vec![1u8; MB]));
+                drop(core::hint::black_box(vec![1u8; MB]));
             }
         });
         assert!(spent.allocated >= 8 * MB as u64, "{spent:?}");
@@ -1158,19 +1158,19 @@ mod tests {
     #[test]
     fn an_account_says_what_its_work_held_at_most() {
         let (held, peak) = account(|| {
-            let big = std::hint::black_box(vec![1u8; 4 * MB]);
+            let big = core::hint::black_box(vec![1u8; 4 * MB]);
             drop(big);
-            std::hint::black_box(vec![2u8; MB])
+            core::hint::black_box(vec![2u8; MB])
         });
         assert!(peak >= 4 * MB as u64, "{peak}");
         assert!(peak < 5 * MB as u64, "{peak}");
         assert_eq!(held.len(), MB);
         // What was held before it and freed in it lowers what it holds.
-        let before = std::hint::black_box(vec![3u8; 4 * MB]);
+        let before = core::hint::black_box(vec![3u8; 4 * MB]);
         let ((), peak) = account(|| {
             drop(before);
             let again = vec![4u8; MB];
-            std::hint::black_box(&again);
+            core::hint::black_box(&again);
         });
         assert!(peak < MB as u64 / 2, "{peak}");
     }
@@ -1178,8 +1178,8 @@ mod tests {
     #[test]
     fn accounts_nest_and_a_panic_closes_its_own() {
         let ((inner, after), outer) = account(|| {
-            let (_, inner) = account(|| std::hint::black_box(vec![1u8; 8 * MB]).len());
-            let (_, after) = account(|| std::hint::black_box(vec![1u8; MB]).len());
+            let (_, inner) = account(|| core::hint::black_box(vec![1u8; 8 * MB]).len());
+            let (_, after) = account(|| core::hint::black_box(vec![1u8; MB]).len());
             (inner, after)
         });
         assert!(inner >= 8 * MB as u64, "{inner}");
@@ -1189,14 +1189,14 @@ mod tests {
         let ((), outer) = account(|| {
             let caught = std::panic::catch_unwind(|| {
                 account(|| {
-                    let big = std::hint::black_box(vec![1u8; 6 * MB]);
+                    let big = core::hint::black_box(vec![1u8; 6 * MB]);
                     if !big.is_empty() {
                         panic!("on purpose");
                     }
                 })
             });
             assert!(caught.is_err());
-            let after = std::hint::black_box(vec![1u8; 7 * MB]);
+            let after = core::hint::black_box(vec![1u8; 7 * MB]);
             drop(after);
         });
         assert!(
@@ -1215,7 +1215,7 @@ mod tests {
             let ((), _) = account(|| ());
         }
         let ((), peak) = account(|| {
-            charged_to(stale, || drop(std::hint::black_box(vec![1u8; 4 * MB])));
+            charged_to(stale, || drop(core::hint::black_box(vec![1u8; 4 * MB])));
         });
         assert!(peak < MB as u64, "a closed account's bytes reached a live one: {peak}");
     }
@@ -1229,7 +1229,7 @@ mod tests {
         fn nest(left: usize) -> u64 {
             let ((), peak) = account(|| {
                 if left == 0 {
-                    drop(std::hint::black_box(vec![1u8; 2 * MB]));
+                    drop(core::hint::black_box(vec![1u8; 2 * MB]));
                 } else {
                     let inner = nest(left - 1);
                     assert!(inner >= 2 * MB as u64, "{left} levels up saw {inner}");
@@ -1268,7 +1268,7 @@ mod tests {
                 for _ in 0..4 {
                     scope.spawn(|| {
                         charged_to(task, || {
-                            let held = std::hint::black_box(vec![1u8; 32 * MB]);
+                            let held = core::hint::black_box(vec![1u8; 32 * MB]);
                             together.wait();
                             together.wait();
                             drop(held);
@@ -1277,7 +1277,7 @@ mod tests {
                 }
                 // Another task's thread, beside it: not charged.
                 scope.spawn(|| {
-                    let other = std::hint::black_box(vec![2u8; 64 * MB]);
+                    let other = core::hint::black_box(vec![2u8; 64 * MB]);
                     together.wait();
                     together.wait();
                     drop(other);
@@ -1294,15 +1294,15 @@ mod tests {
     #[test]
     fn an_account_carried_to_another_thread_charges_only_its_job() {
         let ((), peak) = account(|| {
-            drop(std::hint::black_box(vec![1u8; 2 * MB]));
+            drop(core::hint::black_box(vec![1u8; 2 * MB]));
             let carried = take_account().expect("an account is open");
             let back = std::thread::scope(|scope| {
                 scope
                     .spawn(move || {
                         // The thread's own: held before the job came and freed after it left.
-                        let before = std::hint::black_box(vec![2u8; 64 * MB]);
+                        let before = core::hint::black_box(vec![2u8; 64 * MB]);
                         put_account(carried);
-                        drop(std::hint::black_box(vec![3u8; 3 * MB]));
+                        drop(core::hint::black_box(vec![3u8; 3 * MB]));
                         let back = take_account().expect("still open");
                         drop(before);
                         back
@@ -1311,7 +1311,7 @@ mod tests {
                     .expect("the thread the job resumed on")
             });
             // The first thread's own, while the job was away.
-            let meanwhile = std::hint::black_box(vec![4u8; 32 * MB]);
+            let meanwhile = core::hint::black_box(vec![4u8; 32 * MB]);
             put_account(back);
             drop(meanwhile);
         });
@@ -1324,7 +1324,7 @@ mod tests {
     fn held_counts_what_the_process_holds() {
         let big = vec![1u8; 32 * MB];
         assert!(held() >= 32 * MB as u64, "{}", held());
-        std::hint::black_box(&big);
+        core::hint::black_box(&big);
     }
 
     /// What blaze holds counts the pages `blaze_mem` maps itself, which the global allocator
@@ -1336,7 +1336,7 @@ mod tests {
         let committed = blaze_mem::tag::snapshot().committed;
         assert!(committed >= 8 * MB as u64, "{committed}");
         assert!(own() >= 8 * MB as u64, "{}", own());
-        std::hint::black_box(&column);
+        core::hint::black_box(&column);
     }
 
     /// A thread's count reaches the total in batches: what it added plus what it has not yet
@@ -1345,7 +1345,7 @@ mod tests {
     #[test]
     fn a_thread_adds_its_count_in_batches_and_the_rest_at_exit() {
         std::thread::spawn(|| {
-            std::hint::black_box(vec![0u8; 16]);
+            core::hint::black_box(vec![0u8; 16]);
             assert_eq!(LOCAL.with(|it| it.batch.get()), BATCH);
             let mut rng = SplitMix64::new(7);
             let mut kept: Vec<Vec<u8>> = Vec::with_capacity(4000);
@@ -1354,7 +1354,7 @@ mod tests {
                     let at = rng.index(kept.len());
                     drop(kept.swap_remove(at));
                 } else {
-                    kept.push(std::hint::black_box(vec![0u8; 1 + rng.index(9000)]));
+                    kept.push(core::hint::black_box(vec![0u8; 1 + rng.index(9000)]));
                 }
                 LOCAL.with(|it| {
                     assert!(it.unflushed.get().unsigned_abs() < BATCH as u64);

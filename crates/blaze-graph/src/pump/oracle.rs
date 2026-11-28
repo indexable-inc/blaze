@@ -595,10 +595,10 @@ impl Watch {
     }
 
     /// Where the case is now, for the message if it hangs here.
-    fn at(&self, now: std::fmt::Arguments<'_>) {
+    fn at(&self, now: core::fmt::Arguments<'_>) {
         let mut at = PLACE.lock();
         at.clear();
-        _ = std::fmt::Write::write_fmt(&mut *at, now);
+        _ = core::fmt::Write::write_fmt(&mut *at, now);
     }
 
     fn end(mut self) {
@@ -657,7 +657,7 @@ fn apply(
     actor: usize,
     todo: Do,
     watch: &Watch,
-    when: std::fmt::Arguments<'_>,
+    when: core::fmt::Arguments<'_>,
 ) {
     let retry = match todo {
         Do::Ask(..) => expect.retry_waits_for(actor),

@@ -12,7 +12,7 @@
 
 use core::alloc::Allocator;
 use core::fmt;
-use std::fmt::Write as _;
+use core::fmt::Write as _;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value, value};
 use blaze_json::{BytesAs, FromJsonError, KeyOrder, Style, WriteOptions};

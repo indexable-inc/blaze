@@ -1108,7 +1108,7 @@ impl<M: Memo> Plane<M> {
     ) -> Result<(), Error> {
         // A time before the last is the last: completions race the clock that stamps them.
         let at = input.at_ns().max(self.last_ns);
-        let mut touched = std::mem::take(&mut self.touched);
+        let mut touched = core::mem::take(&mut self.touched);
         let taken = self.take(at, input, out, &mut touched);
         if taken.is_ok() {
             self.after(at, out, &mut touched);
@@ -1293,7 +1293,7 @@ impl<M: Memo> Plane<M> {
                 }
             }
         }
-        let mut touched = std::mem::take(&mut self.touched);
+        let mut touched = core::mem::take(&mut self.touched);
         touched.push(r);
         self.after(at, out, &mut touched);
         touched.clear();
@@ -1426,10 +1426,10 @@ impl<M: Memo> Plane<M> {
             return;
         }
         // `Batch::new` allocates nothing: the kept buffers come back below.
-        let mut batch = std::mem::replace(&mut self.batch, Batch::new());
+        let mut batch = core::mem::replace(&mut self.batch, Batch::new());
         batch.slots.clear();
         batch.slots.resize(len, NONE);
-        let mut added = std::mem::take(&mut self.added);
+        let mut added = core::mem::take(&mut self.added);
         added.clear();
         for at_node in 0..len {
             let place = match batch.order.get(at_node) {
@@ -1458,7 +1458,7 @@ impl<M: Memo> Plane<M> {
             let priority = row.cost.saturating_add(after);
             self.raise(me, priority);
         }
-        let mut rising = std::mem::take(&mut self.rising);
+        let mut rising = core::mem::take(&mut self.rising);
         rising.clear();
         let request = &self.requests[r as usize];
         for &me in &added {
@@ -1813,7 +1813,7 @@ impl<M: Memo> Plane<M> {
         let mut next = 0;
         while next < self.deferred.len() {
             let me = self.deferred[next].0;
-            let state = std::mem::replace(&mut self.deferred[next].1, NodeState::Waiting);
+            let state = core::mem::replace(&mut self.deferred[next].1, NodeState::Waiting);
             next += 1;
             // Skipped by a failure of the same step before it was settled.
             if self.states[me as usize].settled() {
@@ -1865,7 +1865,7 @@ impl<M: Memo> Plane<M> {
             return;
         }
         let because = row.id.0;
-        let mut skipping = std::mem::take(&mut self.skipping);
+        let mut skipping = core::mem::take(&mut self.skipping);
         skipping.clear();
         push_dependents(&mut skipping, &self.requests[r].edges, row.first_out);
         if !self.requests[r].keep_going {
@@ -2044,7 +2044,7 @@ impl<M: Memo> Plane<M> {
             // Every member is running: a node that leaves a running task is taken out of it.
             debug_assert_eq!(self.states[m], NodeState::Running);
             let state = // clone: each member settles with the outcome; the last takes it
-                if next == NONE { std::mem::replace(&mut state, NodeState::Waiting) } else { state.clone() };
+                if next == NONE { core::mem::replace(&mut state, NodeState::Waiting) } else { state.clone() };
             self.settle(at, member, state, out);
             member = next;
         }
@@ -2165,7 +2165,7 @@ impl<M: Memo> Plane<M> {
             });
         let blocker = |it: &u32| Some(self.cold[*it as usize].blocker).filter(|&it| it != NONE);
         let mut path: Vec<u32> =
-            std::iter::successors(last, blocker).map(|it| self.rows[it as usize].id.0).collect(); // alloc: the payload of the request's one `Event::Critical`
+            core::iter::successors(last, blocker).map(|it| self.rows[it as usize].id.0).collect(); // alloc: the payload of the request's one `Event::Critical`
         path.reverse();
         path
     }

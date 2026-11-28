@@ -20,7 +20,7 @@
 //! clones: a waiter is a node on its own stack, linked into its run's entry, and the runner
 //! writes each waiter its clone.
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 use crate::{
     Cancelled, Key,
@@ -91,12 +91,12 @@ pub fn gave_way() -> u64 {
 /// The switching job's give-ways, which move with it (a loop compares them before and after an
 /// item, which may resume on another thread). Not inlined, as [`gave_way`] is not.
 #[inline(never)]
-pub(crate) fn take_gave_ways() -> Option<std::num::NonZeroUsize> {
-    std::num::NonZeroUsize::new(GAVE_WAYS.with(|it| it.replace(0)) as usize)
+pub(crate) fn take_gave_ways() -> Option<core::num::NonZeroUsize> {
+    core::num::NonZeroUsize::new(GAVE_WAYS.with(|it| it.replace(0)) as usize)
 }
 
 #[inline(never)]
-pub(crate) fn put_gave_ways(taken: std::num::NonZeroUsize) {
+pub(crate) fn put_gave_ways(taken: core::num::NonZeroUsize) {
     GAVE_WAYS.with(|it| it.set(taken.get() as u64));
 }
 
@@ -611,7 +611,7 @@ mod tests {
     fn a_run_nobody_waits_for_takes_no_lock_of_the_process() {
         let flights = Flights::<u32>::new();
         assert_eq!(flights.get_or_run(key(u32::MAX), || Ok(0)), Ok(0));
-        let before = GLOBAL_TAKEN.with(std::cell::Cell::get);
+        let before = GLOBAL_TAKEN.with(core::cell::Cell::get);
         for n in 0..1000u32 {
             let value = flights.get_or_run(key(n), || {
                 flights.get_or_run(key(n + 1_000_000), || Ok(n)).map(|it| it + 1)
@@ -641,7 +641,7 @@ mod tests {
             }
         });
         started.wait();
-        let before = GLOBAL_TAKEN.with(std::cell::Cell::get);
+        let before = GLOBAL_TAKEN.with(core::cell::Cell::get);
         assert_eq!(flights.run_if_idle(key(2), || panic!("ran a key another task runs")), None);
         assert_eq!(GLOBAL_TAKEN.with(std::cell::Cell::get), before, "giving way takes no lock");
         finish.wait();
@@ -903,7 +903,7 @@ mod tests {
                 assert_eq!(self.running[at].fetch_add(1, Ordering::SeqCst), 0, "key {at} twice");
                 let _out = Out(&self.running[at]);
                 for spin in 0..self.spins[at] {
-                    std::hint::black_box(spin);
+                    core::hint::black_box(spin);
                 }
                 let mut value = at as u64 * 1000;
                 for &dep in &self.deps[at] {

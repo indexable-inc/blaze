@@ -173,7 +173,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// The machine's one request of its plane.
 const BUILD: RequestId = RequestId(0);
@@ -235,7 +235,7 @@ impl Machine {
                 PlaneInput::Done { at_ns, id, outcome, added, group: None, peak: 0 }
             }
         };
-        let mut said = std::mem::take(&mut self.said);
+        let mut said = core::mem::take(&mut self.said);
         let taken = self.plane.step_into(input, &mut said);
         if taken.is_ok() {
             out.extend(said.drain(..).map(|output| match output {

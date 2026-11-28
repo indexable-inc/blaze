@@ -1199,7 +1199,7 @@ mod tests {
     fn an_item_of_a_one_job_loop_that_panics_reaches_the_caller() {
         let pool = Pool::new(&Topology::flat(1), false).unwrap();
         let runs = AtomicUsize::new(0);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             pool.install(|| {
                 super::for_each(0..8, |at| {
                     runs.fetch_add(1, Ordering::Relaxed);
@@ -1361,7 +1361,7 @@ mod tests {
                         });
                         for pass in 0..PASSES {
                             let ran =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
                                     super::map(0..1, |at| {
                                         if flights.get_or_run(q, || Ok(0)).is_err() {
                                             std::panic::resume_unwind(Box::new("gave way"));
@@ -1487,7 +1487,7 @@ mod tests {
     fn any_other_panic_of_a_batch_reaches_the_caller_after_every_task() {
         let pool = Pool::new(&Topology::flat(2), false).unwrap();
         let ran = AtomicUsize::new(0);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             pool.install(|| {
                 super::for_each_giving_way(
                     4,
@@ -1751,7 +1751,7 @@ mod tests {
     fn an_items_panic_is_the_callers_and_the_pool_goes_on() {
         let pool = Pool::new(&Topology::flat(4), false).unwrap();
         let ran = Lock::new("graph.test.par.ran", 0usize);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             pool.install(|| {
                 super::for_each(0..10_000usize, |at| {
                     assert_ne!(at, 5_000, "item five thousand");

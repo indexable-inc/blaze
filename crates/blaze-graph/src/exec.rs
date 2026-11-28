@@ -880,7 +880,7 @@ impl<R: Runner, P: Predict, M: Memo> Owner<R, P, M> {
                     // Its room in the plane is given back once it finishes; after that a step
                     // naming it is refused as `UnknownRequest`.
                     let released = self.plane.release(request);
-                    let said = std::mem::take(&mut self.said);
+                    let said = core::mem::take(&mut self.said);
                     self.outputs(request, released, said);
                 } else {
                     self.heard.remove(&request);
@@ -889,7 +889,7 @@ impl<R: Runner, P: Predict, M: Memo> Owner<R, P, M> {
             Msg::Add { request, tasks } => {
                 // alloc: the plane's input, owned by it; `PlaneInput::AddNodes` is the columnar way
                 let mut nodes = Vec::with_capacity(tasks.len());
-                let mut new = std::mem::take(&mut self.new);
+                let mut new = core::mem::take(&mut self.new);
                 new.clear();
                 for Task { mut spec, kind, work } in tasks {
                     self.predict.predict(kind, spec.key).apply(&mut spec);
@@ -916,7 +916,7 @@ impl<R: Runner, P: Predict, M: Memo> Owner<R, P, M> {
             }
             Msg::Close { request } => _ = self.step(request, PlaneInput::Close { at_ns, request }),
             Msg::Cancel { request } => {
-                let mut said = std::mem::take(&mut self.said);
+                let mut said = core::mem::take(&mut self.said);
                 let taken = self.plane.cancel_into(at_ns, request, &mut said);
                 self.outputs(request, taken, said);
             }
@@ -969,7 +969,7 @@ impl<R: Runner, P: Predict, M: Memo> Owner<R, P, M> {
 
     /// Steps the plane; what it refuses goes to `request`'s opener. Whether it took it.
     fn step(&mut self, request: RequestId, input: PlaneInput) -> bool {
-        let mut said = std::mem::take(&mut self.said);
+        let mut said = core::mem::take(&mut self.said);
         let taken = self.plane.step_into(input, &mut said);
         self.outputs(request, taken, said)
     }
@@ -1114,7 +1114,7 @@ unsafe fn run_pooled<R: Runner>(header: NonNull<Header>) {
         build: run.run().build.load(Ordering::Relaxed),
         creator: run.run().creator.load(Ordering::Relaxed),
     });
-    let span = pool::JobSpan::begin(std::any::type_name::<R>());
+    let span = pool::JobSpan::begin(core::any::type_name::<R>());
     let result = catch_unwind(AssertUnwindSafe(|| measured(&ctx.runner, run.live())));
     drop(span);
     let group = pool::group();

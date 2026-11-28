@@ -921,7 +921,7 @@ impl Default for ModelDb {
     }
 }
 
-impl std::ops::Deref for ModelDb {
+impl core::ops::Deref for ModelDb {
     type Target = Db;
     fn deref(&self) -> &Db {
         &self.0
@@ -1244,7 +1244,7 @@ impl Driver {
             Act::Put(key, outcome) => _ = self.db.lock().insert(*key, outcome.clone()),
             Act::Drop(key) => _ = self.db.lock().remove(key),
         }
-        let outputs: Vec<PlaneOutput> = std::mem::take(&mut self.buffer);
+        let outputs: Vec<PlaneOutput> = core::mem::take(&mut self.buffer);
         let seen = Seen::of(&self.plane, self.requests, nodes);
         self.acts.push((act, outputs.clone(), seen));
         outputs
@@ -1461,7 +1461,7 @@ fn simulate(seed: u64, release: bool, idle: bool) -> Simulated {
     for id in model.specs.keys() {
         assert_eq!(driver.plane.state(NodeId(*id)).is_some(), !release, "seed {seed}: #{id}");
     }
-    Simulated { config, outputs: std::mem::take(&mut model.outputs), steps, acts: driver.acts }
+    Simulated { config, outputs: core::mem::take(&mut model.outputs), steps, acts: driver.acts }
 }
 
 /// Random requests under many seeds, checked after every step: nothing runs before its deps;
@@ -1715,7 +1715,7 @@ fn a_long_lived_plane_says_to_each_request_what_a_fresh_one_says() {
         let mut both = |input: PlaneInput, fresh: &mut Plane| {
             let want = fresh.step(input.clone()).unwrap();
             long.step_into(input, &mut buffer).unwrap();
-            let got: Vec<PlaneOutput> = std::mem::take(&mut buffer);
+            let got: Vec<PlaneOutput> = core::mem::take(&mut buffer);
             // A request's id and its nodes' ids are the same each round; only the plane's
             // order of adding and its clock move on, and the clock never goes back, so the
             // fresh plane is given the same times.

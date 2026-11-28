@@ -120,7 +120,7 @@ impl fmt::Display for ShapeError {
     }
 }
 
-impl std::error::Error for ShapeError {}
+impl core::error::Error for ShapeError {}
 
 /// Past every machine made; a core id is a `u32` and a mask a few cache lines.
 pub const MAX_CORES: usize = 1 << 16;

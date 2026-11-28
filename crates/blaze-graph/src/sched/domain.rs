@@ -263,7 +263,7 @@ fn index(key: Key) -> &'static Shard {
             })
             .collect()
     });
-    let hash = std::hash::BuildHasher::hash_one(&blaze_hash::FixedState, key);
+    let hash = core::hash::BuildHasher::hash_one(&blaze_hash::FixedState, key);
     &shards[(hash >> 57) as usize % SHARDS]
 }
 
@@ -400,7 +400,7 @@ fn join(a: &Arc<Cell>, b: &Arc<Cell>) {
 /// `small`'s state moves into `big`'s, both locked: its world, wakers, failures not yet told
 /// and timed waits.
 fn absorb(big: &Cell, into: &mut Domain, small: &Cell, from: &mut Domain) {
-    let world = std::mem::replace(&mut from.world, World::new(0, small.id));
+    let world = core::mem::replace(&mut from.world, World::new(0, small.id));
     into.world.absorb(world);
     into.io.append(&mut from.io);
     into.own.append(&mut from.own);

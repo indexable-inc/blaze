@@ -104,7 +104,7 @@ thread_local! {
 #[inline(never)]
 fn note_depth() {
     let marker = 0u8;
-    let here = std::ptr::from_ref(std::hint::black_box(&marker)).addr();
+    let here = core::ptr::from_ref(core::hint::black_box(&marker)).addr();
     let touch = TOUCHING.get();
     if !touch.is_null() {
         // SAFETY: set by `Stackful::resume` to its own `Touch`, boxed so it does not move,
@@ -142,7 +142,7 @@ impl Stack {
         let low = region.base().as_ptr();
         // SAFETY: `low` is the non-null base of the reservation, and the guard is its own
         // lowest bytes, which nothing has used.
-        let low = unsafe { std::ptr::NonNull::new_unchecked(low) };
+        let low = unsafe { core::ptr::NonNull::new_unchecked(low) };
         if let Err(error) = unsafe { mprotect(low, GUARD, Prot::NONE) } {
             let error = io::Error::from_raw_os_error(error.raw() as i32);
             return Err(io::Error::new(
@@ -211,7 +211,7 @@ pub struct Yielder<I, O>(corosensei::Yielder<I, O>);
 impl<I, O> Yielder<I, O> {
     fn of(yielder: &corosensei::Yielder<I, O>) -> &Yielder<I, O> {
         // SAFETY: `Yielder` is `repr(transparent)` over corosensei's.
-        unsafe { &*std::ptr::from_ref(yielder).cast::<Yielder<I, O>>() }
+        unsafe { &*core::ptr::from_ref(yielder).cast::<Yielder<I, O>>() }
     }
 
     /// Switches the fiber out with `out` as what its `resume` returns; returns what it is
@@ -267,7 +267,7 @@ impl<I, O> Stackful<I, O> {
     #[inline]
     pub fn resume(&mut self, input: I) -> Resumed<O> {
         // A fiber may resume another: the outer one's is put back as this one switches back.
-        let outer = TOUCHING.replace(std::ptr::from_ref(&**self.1));
+        let outer = TOUCHING.replace(core::ptr::from_ref(&**self.1));
         let resumed = self.0.resume(input);
         TOUCHING.set(outer);
         match resumed {
@@ -300,7 +300,7 @@ impl<I, O> Drop for Stackful<I, O> {
 fn thread_stack() -> io::Result<(usize, usize)> {
     // SAFETY: an attribute object of the C library's, zeroed as `pthread_getattr_np` wants it
     // before it fills it.
-    let mut attr: libc::pthread_attr_t = unsafe { std::mem::zeroed() };
+    let mut attr: libc::pthread_attr_t = unsafe { core::mem::zeroed() };
     // SAFETY: `attr` is a live local the call fills; the thread is the caller's own.
     // alloc: glibc's attribute may hold a CPU set, freed by the destroy below
     let rc = unsafe { libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr) };
@@ -310,7 +310,7 @@ fn thread_stack() -> io::Result<(usize, usize)> {
             format!("pthread_getattr_np of this thread: {}", io::Error::from_raw_os_error(rc)), // alloc: error path
         ));
     }
-    let (mut addr, mut size) = (std::ptr::null_mut(), 0usize);
+    let (mut addr, mut size) = (core::ptr::null_mut(), 0usize);
     // SAFETY: `attr` was filled above; both out-pointers are live locals.
     let rc = unsafe { libc::pthread_attr_getstack(&raw const attr, &raw mut addr, &raw mut size) };
     // SAFETY: filled by `pthread_getattr_np` above and destroyed once.
@@ -367,7 +367,7 @@ pub fn give_back_below_here() -> io::Result<usize> {
     let advice = Advice::FreeReusable;
     let (low, high) = thread_stack()?;
     let marker = 0u8;
-    let here = std::ptr::from_ref(std::hint::black_box(&marker)).addr();
+    let here = core::ptr::from_ref(core::hint::black_box(&marker)).addr();
     if !(low..high).contains(&here) {
         return Err(io::Error::other(format!(
             "this frame at {here:#x} is outside the thread's stack {low:#x}..{high:#x}" // alloc: error path
@@ -387,7 +387,7 @@ pub fn give_back_below_here() -> io::Result<usize> {
     // frame of it (the calling frame, and `BELOW_HERE` for the frames of this call): nothing
     // reads their bytes again before writing them, so dropping them changes no live value.
     let from_addr = from;
-    let from = unsafe { std::ptr::NonNull::new_unchecked(std::ptr::without_provenance_mut(from_addr)) };
+    let from = unsafe { core::ptr::NonNull::new_unchecked(core::ptr::without_provenance_mut(from_addr)) };
     if let Err(error) = unsafe { madvise(from, to - from_addr, advice) } {
         let error = io::Error::from_raw_os_error(error.raw() as i32);
         return Err(io::Error::new(
@@ -416,13 +416,13 @@ mod tests {
     #[inline(never)]
     fn deep(yielder: &Yielder<(), ()>, depth: usize) -> u8 {
         let mut frame = [0u8; 16 << 10];
-        std::hint::black_box(&mut frame).fill(depth as u8);
+        core::hint::black_box(&mut frame).fill(depth as u8);
         if depth == 0 {
             yielder.suspend(());
             return frame[0];
         }
         let below = deep(yielder, depth - 1);
-        std::hint::black_box(&frame)[100].wrapping_add(below)
+        core::hint::black_box(&frame)[100].wrapping_add(below)
     }
 
     /// Invariant: a fiber's stack is in its tag's count from its start, by its standing
@@ -445,7 +445,7 @@ mod tests {
                 if frames == 0 {
                     yielder.suspend(());
                 } else {
-                    std::hint::black_box(deep(yielder, frames));
+                    core::hint::black_box(deep(yielder, frames));
                 }
             });
             assert!(matches!(fiber.resume(()), Resumed::Yield(())));

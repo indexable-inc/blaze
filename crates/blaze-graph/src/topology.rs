@@ -208,7 +208,7 @@ impl Topology {
         });
         let rest = rest.into_iter().map(|(it, _)| it);
         // alloc: a worker's steal order, once per worker per pool
-        std::iter::once(group).chain(rest).collect()
+        core::iter::once(group).chain(rest).collect()
     }
 
     /// The NUMA node of each group, by group id.

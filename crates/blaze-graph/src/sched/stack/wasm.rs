@@ -138,7 +138,7 @@ impl<I, O> Yielder<I, O> {
 /// The first frame of a fiber's body, which the host calls on the fiber's own stack with its
 /// `Inner` as `arg`.
 unsafe extern "C" fn entry<I, O>(arg: usize) {
-    let inner = std::ptr::with_exposed_provenance_mut::<Inner<I, O>>(arg);
+    let inner = core::ptr::with_exposed_provenance_mut::<Inner<I, O>>(arg);
     let yielder = Yielder { inner, _not_send: PhantomData };
     // SAFETY: as in `Yielder::suspend`; a fresh fiber holds its body and its first input.
     let (body, input) = unsafe {
@@ -182,7 +182,7 @@ impl<I, O> Stackful<I, O> {
             input: None,
             output: None,
         });
-        let arg = std::ptr::from_mut::<Inner<I, O>>(&mut *inner).expose_provenance();
+        let arg = core::ptr::from_mut::<Inner<I, O>>(&mut *inner).expose_provenance();
         // SAFETY: the host only records `entry`, `arg` and `top` here; it calls `entry(arg)`
         // at the first resume, while `inner` (boxed, never moved) is alive.
         inner.handle = unsafe { fiber_new(entry::<I, O>, arg, top) };

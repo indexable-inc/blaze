@@ -34,7 +34,7 @@ fn key(n: u32) -> Key {
     Key(key)
 }
 
-fn message(panic: &(dyn std::any::Any + Send)) -> String {
+fn message(panic: &(dyn core::any::Any + Send)) -> String {
     panic
         .downcast_ref::<String>()
         .cloned()
