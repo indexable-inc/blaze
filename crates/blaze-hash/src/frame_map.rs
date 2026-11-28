@@ -289,6 +289,34 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         Ok(map)
     }
 
+    /// [`FrameMap::try_with_capacity_and_hasher_in`], panicking with the refusal, naming the
+    /// arena.
+    #[track_caller]
+    pub fn with_capacity_and_hasher_in(arena: &Arena<'a>, capacity: usize, hasher: S) -> FrameMap<'a, K, V, S> {
+        match FrameMap::try_with_capacity_and_hasher_in(arena, capacity, hasher) {
+            Ok(map) => map,
+            Err(failure) => arena.fail(failure),
+        }
+    }
+
+    /// An empty map on the default hasher (for `FixedState`, the tree's fixed seed) with room
+    /// for `capacity` entries: the form of `HashMap::with_capacity_in(n, alloc)`.
+    pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameMap<'a, K, V, S>, AllocFailure>
+    where
+        S: Default,
+    {
+        FrameMap::try_with_capacity_and_hasher_in(arena, capacity, S::default())
+    }
+
+    /// [`FrameMap::try_with_capacity_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameMap<'a, K, V, S>
+    where
+        S: Default,
+    {
+        FrameMap::with_capacity_and_hasher_in(arena, capacity, S::default())
+    }
+
     /// `key`'s hash under the map's hasher.
     #[inline]
     fn hash_of(&self, key: &K) -> u64 {
@@ -826,6 +854,29 @@ impl<'a, K, S> FrameSet<'a, K, S> {
 }
 
 impl<'a, K: Eq, S: KeyHash<K>> FrameSet<'a, K, S> {
+    /// An empty set on `hasher` with room for `capacity` keys.
+    pub fn try_with_capacity_and_hasher_in(arena: &Arena<'a>, capacity: usize, hasher: S) -> Result<FrameSet<'a, K, S>, AllocFailure> {
+        Ok(FrameSet { map: FrameMap::try_with_capacity_and_hasher_in(arena, capacity, hasher)? })
+    }
+
+    /// An empty set on the default hasher with room for `capacity` keys: the form of
+    /// `HashSet::with_capacity_in(n, alloc)`.
+    pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameSet<'a, K, S>, AllocFailure>
+    where
+        S: Default,
+    {
+        FrameSet::try_with_capacity_and_hasher_in(arena, capacity, S::default())
+    }
+
+    /// [`FrameSet::try_with_capacity_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn with_capacity_in(arena: &Arena<'a>, capacity: usize) -> FrameSet<'a, K, S>
+    where
+        S: Default,
+    {
+        FrameSet { map: FrameMap::with_capacity_in(arena, capacity) }
+    }
+
     /// Adds `key`: whether it was not held already. A refused growth gives it back with why.
     pub fn try_insert(&mut self, arena: &Arena<'a>, key: K) -> Result<bool, Refused<K>> {
         match self.map.try_insert(arena, key, ()) {
@@ -1180,5 +1231,23 @@ mod tests {
         let mut keys: Vec<u64> = set.iter().copied().collect();
         keys.sort_unstable();
         assert_eq!(keys, (0..100).step_by(2).collect::<Vec<u64>>());
+    }
+
+    /// A sized map or set takes its whole table once: filling it to the size asked takes not
+    /// one more byte from the arena.
+    #[test]
+    fn a_sized_table_takes_no_more_room_up_to_its_size() {
+        let test_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 64 << 10 });
+        let arena = test_arena.arena();
+        let mut map: FrameMap<'_, u64, u64> = FrameMap::with_capacity_in(&arena, 100);
+        let mut set: FrameSet<'_, u64> = FrameSet::with_capacity_in(&arena, 100);
+        assert!(map.capacity() >= 100 && set.capacity() >= 100, "{} {}", map.capacity(), set.capacity());
+        let sized = test_arena.used();
+        for key in 0..100 {
+            map.insert(&arena, key, key + 1);
+            set.insert(&arena, key);
+        }
+        assert_eq!(test_arena.used(), sized, "a fill up to the size asked grew a table");
+        assert_eq!((map.len(), set.len()), (100, 100));
     }
 }
