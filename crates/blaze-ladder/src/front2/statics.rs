@@ -33,7 +33,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_build::StaticItem;
-use blaze_build::data::{DataAlloc, DataRecord, DataTarget};
+use blaze_build::data::{DataRecord, DataTarget};
 use blaze_lower::head;
 use blaze_own::Alloc;
 use blaze_typeck as tc;
@@ -189,17 +189,8 @@ pub(crate) fn one_static<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: 
     let Some((consts, prepared)) = r.consts.take() else {
         return Err(Box::from("no evaluator: the program's records hold none"));
     };
-    let made = consts.value(r, prepared, k).map(|record| {
-        let mut allocs = Vec::with_capacity_in(record.data.allocs.len(), Global);
-        for a in record.data.allocs.iter() {
-            let mut bytes = Vec::with_capacity_in(a.bytes.len(), Global);
-            bytes.extend_from_slice(&a.bytes);
-            let mut relocs = Vec::with_capacity_in(a.relocs.len(), Global);
-            relocs.extend_from_slice(&a.relocs);
-            allocs.push(DataAlloc { bytes, align: a.align, mutable: a.mutable, relocs });
-        }
-        DataRecord { allocs }
-    });
+    // The one copy of an evaluator's record into the builder's form (const_at.rs).
+    let made = consts.value(r, prepared, k).map(super::const_at::data_record);
     r.consts = Some((consts, prepared));
     // The refusal WHOLE, on one line (rule 19: a cut at 200 characters hid Class Q's gap, the
     // key that had no row, in the middle of its number; hello run 8s, 2026-11-16).
