@@ -809,13 +809,19 @@ fn std_look<'m>(policy: &StdPolicy<'_>, member: &'m layout::Member<'_>, below: b
 /// file's marks from, lints.rs `marks_of`), and the root opens no named hatch for shipped std
 /// ([`shipped_std_use_allow`]).
 ///
-/// What the deny enforces, and where: the lint stage gives each FILE its own top's marks (work.rs
-/// `outline_file` and engine_lints.rs call `marks_of(text, text)`: "the file stands as its own
-/// crate root"), so the deny makes `Rule::Ambient` (engine.rs `ambient_head`) run, at Error,
-/// on the root file alone, test code exempt (`Rule::exempt`: `TestBits::ANY`). A module file is
-/// linted under ITS OWN top: without its own deny, its `std::`/`alloc::` paths are the step's
-/// level, not an error. Until the crate root's marks reach each file's lint key, this gate is
-/// honest for a one-file crate only; for the rest it trusts the root's word.
+/// What the deny enforces, and where. Two guards, one of the language and one of the lint:
+/// (1) `#![no_std]` at the root leaves `std` and `alloc` out of the crate's extern prelude, so a
+/// `std::`/`alloc::` path in ANY file of the crate does not resolve (a compile error) unless
+/// some shipped item writes `extern crate std;` or `extern crate alloc;`; (2) the deny makes
+/// `Rule::Ambient` (engine.rs `ambient_head`) run at Error, test code exempt (`Rule::exempt`:
+/// `TestBits::ANY`), and it finds such an `extern crate` too. The lint's levels are Rust's,
+/// crate-wide: blaze-lint's `CrateMarks` carries a root's levels to every file of its module
+/// tree (lints.rs `FileIn`, `marks_in`). BUT the lint stage does not hand them on yet: work.rs
+/// `outline_file`, engine_lints.rs and print.rs give each file `FileIn::CrateRoot` (its own
+/// top), because no outline job carries what its declaring file gives it. Until that lands,
+/// guard (2) covers the root file only, and an `extern crate alloc;` in another shipped file
+/// is caught by neither guard here; a text scan of every member this gate admits found none on
+/// 2026-11-27 (140 crates, 1391 module-tree files, 0 shipped `std::`/`alloc::`/`extern crate`).
 fn root_marks_gate(root: &str, below: bool) -> StdGate {
     let marks = blaze_lint::RootMarks::read(root);
     match marks.no_std && marks.denies(blaze_lint::Rule::Ambient) && !shipped_std_use_allow(root) {

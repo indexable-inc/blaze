@@ -16,7 +16,7 @@ use blaze_surface::Edition;
 use crate::matcher::{LIVE, Live, NO_SEQ, Pattern, Trie, nodes_for};
 use crate::sequences::{OTHER, PATTERNS, TRIE};
 use crate::{
-    ALLOWED_STATICS, FixError, Findings, Level, OwnHeads, RootMarks, Rule, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
+    ALLOWED_STATICS, CrateMarks, FileMarks, FixError, Findings, LevelSet, Level, OwnHeads, RootMarks, Rule, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
     apply_all, is_hermetic_path, lint, lint_in, show_message, statics_of_path,
 };
 
@@ -907,8 +907,8 @@ fn root_marks_and_lint_names() {
     assert!(RootMarks::read("#![feature(x)]\n#![blaze]\n#![no_std]").no_std);
     assert!(!RootMarks::read("#![blaze::sans_io_extra]").sans_io);
     // A module file's own mark joins its crate's.
-    assert!(RootMarks::NONE.join(RootMarks::read("#![blaze::sans_io]")).sans_io);
-    assert!(!RootMarks::NONE.join(RootMarks::read("#![no_std]")).no_std);
+    assert!(CrateMarks::NONE.under(RootMarks::read("#![blaze::sans_io]")).sans_io);
+    assert!(!CrateMarks::NONE.under(RootMarks::read("#![no_std]")).no_std);
     for (lint, rule) in [
         ("std_use", Rule::Ambient),
         ("implicit_allocator", Rule::AmbientHeap),
@@ -929,6 +929,80 @@ fn root_marks_and_lint_names() {
     assert_eq!(Rule::from_name("lock-without-reason"), Some(Rule::LockWithoutReason));
     let denies = RootMarks::read("#![deny(blaze::lock_without_reason)]\n");
     assert!(denies.denies(Rule::LockWithoutReason) && denies.rules(Step::Rust.rules()).runs(Rule::LockWithoutReason));
+}
+
+/// A crate root's lint levels reach every file of its crate, as Rust's inner lint attributes do:
+/// a module file of a crate whose root denies `blaze::std_use` reports its `std::` path as an
+/// error. Removing `levels: self.levels.under(file.levels)` from `RootMarks::join` (taking the
+/// file's levels alone) flips the first two asserts; removing the `forbid` arm of
+/// `LintLevels::set` (`lowered`) flips the forbid case; dropping `file_marks: FileMarks::NONE`
+/// from `RootMarks::inherited` together with `join`'s `file.file_marks` flips the hatch case.
+#[test]
+fn crate_levels_reach_every_file() {
+    let root = "//! A crate.\n#![no_std]\n#![deny(blaze::std_use)]\n\nmod fs_glue;\n";
+    let module = "use std::fs;\npub fn f() {}\n";
+    let in_crate = |root: &str, file: &str| RootMarks::read(root).inherited().under(RootMarks::read(file));
+    let linted = |marks: RootMarks, text: &'static str, test: TestBits| found(&marks.rules(Step::Rust.rules()), text, marks.scope(Scope::file(test, false, false)));
+    let ambient = |marks: RootMarks| marks.levels(Step::Strict.levels()).of(Rule::Ambient);
+    let marks = in_crate(root, module);
+    assert_eq!(linted(marks, module, TestBits::NONE), [("std", "std")]);
+    assert_eq!(ambient(marks), Level::Error);
+    assert!(marks.no_std, "no_std is the crate root's");
+    // Control: no deny at the root, the file is the step's (strict: advice; rust: not run).
+    let plain = in_crate("#![no_std]\n\nmod fs_glue;\n", module);
+    assert_eq!(linted(plain, module, TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_ne!(ambient(plain), Level::Error);
+    // Test code is exempt under the deny: a `#![cfg(test)]` file, a file the driver scopes as
+    // test (`tests/`, `tests.rs`, or declared by `#[cfg(test)] mod x;`), a `#[cfg(test)]` module.
+    assert_eq!(linted(marks, "#![cfg(test)]\nuse std::fs;\n", TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_eq!(linted(marks, module, TestBits::CFG), StdVec::<(&str, &str)>::new());
+    assert_eq!(linted(marks, "#[cfg(test)]\nmod t {\n    use std::fs;\n}\n", TestBits::NONE), StdVec::<(&str, &str)>::new());
+    // A file its parent declares by `#[cfg(test)] mod x;` is test code with no attribute of its
+    // own, and so is every file under it (removing `declared_test`'s arm of `RootMarks::scope`
+    // flips both).
+    let declared = RootMarks::read(root).inherited().in_test().under(RootMarks::read(module));
+    assert_eq!(linted(declared, module, TestBits::NONE), StdVec::<(&str, &str)>::new());
+    let below = declared.inherited().under(RootMarks::read(module));
+    assert_eq!(linted(below, module, TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_ne!(declared.key(), marks.key());
+    // An integration test (`tests/it.rs`) is its own crate root: its marks are its own top's
+    // (`RootMarks::read`), never the library's, so the library's deny does not reach it.
+    let it = RootMarks::read(module);
+    assert_eq!(linted(it, module, TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_ne!(ambient(it), Level::Error);
+    // The file's own level overrides the root's...
+    let allowed = in_crate(root, "#![allow(blaze::std_use)]\nuse std::fs;\n");
+    assert_eq!(allowed.levels.of(Rule::Ambient), Some(LevelSet::Allow));
+    assert_eq!(ambient(allowed), Level::Off);
+    assert!(!allowed.denies(Rule::Ambient));
+    // A module's own level reaches the modules it declares, as Rust's lint scopes do.
+    assert_eq!(allowed.inherited().under(RootMarks::read(module)).levels.of(Rule::Ambient), Some(LevelSet::Allow));
+    let warned = in_crate(root, "#![warn(blaze::std_use)]\n");
+    assert_eq!(ambient(warned), Level::Advice);
+    assert!(warned.rules(Step::Rust.rules()).runs(Rule::Ambient));
+    // ...but over a `forbid`: the forbid stands and the lowering is kept as refused (E0453).
+    let forbidden = in_crate("#![no_std]\n#![forbid(blaze::std_use)]\n", "#![allow(blaze::std_use)]\nuse std::fs;\n");
+    assert_eq!(forbidden.levels.of(Rule::Ambient), Some(LevelSet::Forbid));
+    assert!(forbidden.levels.refused(Rule::Ambient));
+    assert_eq!(ambient(forbidden), Level::Error);
+    assert!(!marks.levels.refused(Rule::Ambient));
+    // In one file the last attribute wins, as in Rust; a forbid in the same file stands too.
+    assert_eq!(RootMarks::read("#![deny(blaze::std_use)]\n#![allow(blaze::std_use)]\n").levels.of(Rule::Ambient), Some(LevelSet::Allow));
+    assert_eq!(RootMarks::read("#![allow(blaze::std_use)]\n#![deny(blaze::std_use)]\n").levels.of(Rule::Ambient), Some(LevelSet::Deny));
+    assert_eq!(RootMarks::read("#![expect(blaze::std_use, reason = \"x\")]\n").levels.of(Rule::Ambient), Some(LevelSet::Allow));
+    assert!(RootMarks::read("#![forbid(blaze::std_use)]\n#![allow(blaze::std_use)]\n").levels.refused(Rule::Ambient));
+    // A file mark (an escape hatch) at the root does not spread; the root's levels do.
+    let hatch = in_crate("#![blaze::host_glue]\n#![deny(blaze::std_use)]\n", module);
+    assert_eq!(hatch.file_marks, FileMarks::NONE);
+    assert!(hatch.denies(Rule::Ambient));
+    assert_ne!(RootMarks::read("#![blaze::host_glue]\n").file_marks, FileMarks::NONE);
+    // What a root gives is its levels and crate-wide marks, never the rest of its text: an
+    // item more leaves the key, the deny line moves it.
+    let key = |root: &str| RootMarks::read(root).inherited().key();
+    assert_eq!(key(root), key("//! Another doc.\n#![no_std]\n#![deny(blaze::std_use)]\n\nmod fs_glue;\npub fn g() {}\n"));
+    assert_ne!(key(root), key("#![no_std]\n\nmod fs_glue;\n"));
+    assert_ne!(key(root), key("#![no_std]\n#![forbid(blaze::std_use)]\n"));
+    assert_eq!(key("#![blaze::host_glue]\n"), CrateMarks::NONE.key());
 }
 
 /// Expected: "test tests::lock_without_reason ... ok".

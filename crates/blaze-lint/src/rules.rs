@@ -22,7 +22,8 @@
 //!    names a known lint), with its count in that crate's tests.
 //!
 //! A per-file mark a rule reads (`#![blaze::host_glue]`) is one row of [`FILE_MARKS`]: the
-//! file's own top is read by `RootMarks` (a crate root's marks only the root file), carried in
+//! file's own top is read by `RootMarks` (a crate root's file mark marks only the root file:
+//! `RootMarks::inherited` drops it, while the root's lint levels reach every file), carried in
 //! [`Scope::marks`] and so in every unit's key.
 
 use crate::engine::{Cand, K, Plan, Tok};
@@ -150,7 +151,8 @@ pub(crate) const BOUND_ROOT: FileMarks = FileMarks(1 << 2);
 
 const _: () = assert!(FILE_MARKS.len() <= 16, "the file marks fit FileMarks");
 
-/// Which [`FILE_MARKS`] a file's crate root or own top carries, a bit each.
+/// Which [`FILE_MARKS`] a file's own top carries, a bit each (never its crate root's: an
+/// escape hatch does not spread).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
 pub struct FileMarks(pub u16);
 

@@ -76,7 +76,7 @@ use blaze_own::{AVec, Alloc};
 pub use allowed::{ALLOWED_STATICS, Allowed, AllowedStatic, is_hermetic_path, statics_of_path};
 pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
-pub use marks::{OwnHeads, RootMarks};
+pub use marks::{CrateMarks, LevelSet, LintLevels, MarksKey, OwnHeads, RootMarks};
 pub use message::show_message;
 pub use rules::{FileMarks, TEMPLATE_BASE, kind_of};
 pub use units::{ChildHoles, HOLE_MARK, HOLE_MARK_LEN, OwnUnit, UnitLinted, UnitPlan, Units, holes_in, own_place, own_text, real_place, real_range};
@@ -594,7 +594,7 @@ impl Rule {
         }
     }
 
-    /// The rule's bit in a [`RuleSet`] and in `RootMarks`' denied set: room for 127 rules.
+    /// The rule's bit in a [`RuleSet`] and in `LintLevels`' masks: room for 127 rules.
     #[inline]
     const fn bit(self) -> u128 {
         1u128 << (self as u16)
@@ -1253,8 +1253,8 @@ pub struct Scope {
     /// The file belongs to `bstd::procs::hermetic` ([`is_hermetic_path`]), which is allowed to
     /// invoke the OS's `sandbox-exec` binary directly: what `raw-sandbox-exec` reads.
     pub in_hermetic: bool,
-    /// The file marks (rules.rs `FILE_MARKS`: `#![blaze::host_glue]`, ..) the file's crate root
-    /// or own top carries ([`RootMarks::scope`]): the module rules' named escapes.
+    /// The file marks (rules.rs `FILE_MARKS`: `#![blaze::host_glue]`, ..) the file's own top
+    /// carries ([`RootMarks::scope`]): the module rules' named escapes.
     pub marks: FileMarks,
     pub context: Context,
 }

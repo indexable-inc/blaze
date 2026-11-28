@@ -928,11 +928,21 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // `Lint` part, the file's task, over them (lints.rs `file_part`). Sorted by name
             // below: engine_lints.rs `part_place` searches them so.
             if let Some(rules) = job.lints.as_ref()
-                // The file stands as its own crate root: this record is keyed by the file's bytes
-                // alone (rule 21), and no crate root's text reaches a `Job`; engine_lints.rs reads
-                // the same marks, so the two keys agree.
-                && let Err(what) =
-                    crate::lints::parts_in(&outline, text, path, file.subject(), crate::lints::marks_of(text, text), rules, erased.handle(), &mut parts)
+                // OWED: every file stands as its own crate root (`FileIn::CrateRoot`), so a crate
+                // root's `#![deny(blaze::..)]` reaches the root file alone. This record is keyed
+                // by the file's bytes and edition alone (rule 21): no `Job` carries what the file
+                // declaring it gives (lints.rs `FileIn::Module`), so none may be read here.
+                // engine_lints.rs and print.rs read the same marks, so the keys and levels agree.
+                && let Err(what) = crate::lints::parts_in(
+                    &outline,
+                    text,
+                    path,
+                    file.subject(),
+                    crate::lints::marks_in(crate::lints::FileIn::CrateRoot, text),
+                    rules,
+                    erased.handle(),
+                    &mut parts,
+                )
             {
                 return Ok(Err(Why::Refused { what, rule: "blaze-cli lints.rs, parts" }));
             }
