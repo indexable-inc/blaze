@@ -21,8 +21,12 @@
 use core::alloc::Allocator;
 use core::mem::{align_of, offset_of};
 
+// The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
+// (tools/switches.txt).
 #[cfg(feature = "alloc")]
 use alloc::alloc::Global;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec as AllocVec;
 
 use crate::{ALIGN, HEADER_LEN, Header, MAGIC, Record, SchemaHash, raw};
 
@@ -86,32 +90,32 @@ impl<A: Allocator> WriteBuffer for blaze_own::Vec<u8, A> {
 /// deleted with the `alloc` feature.
 #[cfg(feature = "alloc")]
 impl<A: Allocator> WriterIn for A {
-    type Buffer = alloc::vec::Vec<u8, A>;
-    fn buffer(self, capacity: usize) -> alloc::vec::Vec<u8, A> {
-        alloc::vec::Vec::with_capacity_in(capacity, self)
+    type Buffer = AllocVec<u8, A>;
+    fn buffer(self, capacity: usize) -> AllocVec<u8, A> {
+        AllocVec::with_capacity_in(capacity, self)
     }
 }
 
 #[cfg(feature = "alloc")]
-impl<A: Allocator> WriteBuffer for alloc::vec::Vec<u8, A> {
+impl<A: Allocator> WriteBuffer for AllocVec<u8, A> {
     type In = A;
     fn len(&self) -> usize {
-        alloc::vec::Vec::len(self)
+        AllocVec::len(self)
     }
     fn clear(&mut self) {
-        alloc::vec::Vec::clear(self);
+        AllocVec::clear(self);
     }
     fn reserve(&mut self, additional: usize) {
-        alloc::vec::Vec::reserve(self, additional);
+        AllocVec::reserve(self, additional);
     }
     fn extend_from_slice(&mut self, bytes: &[u8]) {
-        alloc::vec::Vec::extend_from_slice(self, bytes);
+        AllocVec::extend_from_slice(self, bytes);
     }
     fn resize(&mut self, len: usize, fill: u8) {
-        alloc::vec::Vec::resize(self, len, fill);
+        AllocVec::resize(self, len, fill);
     }
     fn as_mut_slice(&mut self) -> &mut [u8] {
-        alloc::vec::Vec::as_mut_slice(self)
+        AllocVec::as_mut_slice(self)
     }
 }
 
