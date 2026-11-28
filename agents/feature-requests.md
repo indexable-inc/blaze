@@ -291,3 +291,24 @@ Format for new entries:
 - **Kind**: `strictness/lint`
 - **Friction / Bug**: three exact-text replacements in `crates/blaze-scope/src/crate_scope.rs` were made with a Python `str.replace` instead of the Edit tool. The result was the same text, but nothing stopped it: rule 72 is a prompt rule only.
 - **Request**: a pre-commit check (or a harness hook) that refuses a write to a `.rs` file from any process but the edit tools, astlog or ast-grep.
+
+### 2026-11-28 — what the first self-check and first branch-built `run` exposed
+
+Each row: a mistake blaze accepted or hid, found only by running. Model: claude-fable-5-2 (coordinator).
+
+- **`blaze build` exits 0 with an unbuilt function and with printed errors** (`strictness`): build 9 wrote a binary whose `Arena::try_put` instance was not made (a const assert failed for a caller's type); it failed only when run. The same build printed three borrow errors and exited 0. Request: an instance that cannot be made, and any printed error, fails the build and names the calling function and type.
+- **Unbuilt-function errors do not name the caller** (`diagnostics`): "the instance of fn 0x… was not made" gives the callee and the const block, not who instantiated it with which type.
+- **A second process on one home is not refused** (`strictness`): two commands, or a command and a leftover `journal-helper` of another binary, on one `$HOME/.blaze` gave "the store holds no record at its key" later. Request: a home lock naming the holder's pid and binary; and a command stops its helper when it exits or says it left one.
+- **`BLAZE_HOME` is silently ignored** (`strictness`): an unknown `BLAZE_*` variable should be refused, and `--stats` should print the home in use.
+- **Method probe accepts a candidate without evaluating its impl where-clauses** (`correctness`, rule 4): autoref specialisation (`impl<T: Pure> Yes for P<T>` vs `impl<T> No for &P<T>`) is refused; reduced case in `crates/blaze-std/src/sync/memo/tests.rs`.
+- **Implied bound from `&'s self` not used for a returned `impl Trait + 's`** (`correctness`, rule 4): `crates/blaze-manifest/src/native.rs` `granted`; an explicit `where 'a: 's` does not silence it either.
+- **A shadowed lifetime name (E0496) is not diagnosed**, and the inner name is read as the outer one (`strictness`).
+- **A destructor in a `const fn` (E0493) is not diagnosed** (`strictness`): `crates/blaze-own/src/spin.rs`.
+- **Item-level `#[allow(blaze::…)]` is not honoured by the lint engine**, only file-top attributes (`lint`); say which forms suppress a finding in `crates/blaze-lint/src/marks.rs`.
+- **`Paths::path(module, ..)` in head code resolves `$crate` in the caller's crate** (`lint`): a lint that requires `item_site::resolve_written` there; three unmarked sites remain (`receiver.rs:130,193`, `buckets.rs` `file_by_text`, `shape_step`).
+- **The wasm64 linker silently drops duplicate exported C symbols and skips items it cannot read** (`strictness`, `collect_rust_c_exports`): this linked `getenv` to the wrong definition, so every proc-macro environment read answered "not set".
+- **A removed fallback needs a typed "not mine" answer, and nothing checked that** (`process`): the fallback sweep made three "ask the next resolver/tier" steps fatal (closure `call_once` track-caller lookup, `inline for` instance resolve, sota tier coverage). Request: hello-world `run` joins the checks a piece must pass before it joins the head.
+- **`Cargo.lock` not matching the workspace's members is found only at check time** (`gate`): a gate row; and blaze should write the lock itself (today `cargo update -w`).
+- **`blaze test` cannot select one integration-test target** (`tooling`): no `--test <name>`.
+- **A lane has no per-crate check** (`tooling`): 35 plain compile errors from a day of uncompiled writing would each have been caught at the time of writing.
+- **Sota selectors: 112 refusal reasons, 205 sites past the coverage check, the subset check run twice** (`design`, rule 74): a generated table of reasons and a proof type from `a64_covers`.
