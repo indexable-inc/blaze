@@ -305,8 +305,18 @@ pub enum CliError {
 // `CliError` was 1200 bytes (wave-1119 t59: `Test` 1200, `OwnProcess` 1088, `Ran` 1040,
 // `Program` 1024). The large payloads are boxed in the process heap (`&'static Heap`, never
 // reset: the error outlives every request frame to `main`'s print), or kept in their own small
-// form ([`ManifestRefused`]). Next to shrink: `Input` (441) and `Store` (408).
+// form ([`ManifestRefused`]). Next to shrink: `CrateInput` (449), `Input` (433), `JournalHelper`
+// (408) and `Store` (400). The asserts after the first hold each payload that grew past it once
+// at its own type, so the next growth fails where its writer is editing: `Toolchain` was 1568
+// (a 1 KiB path inline) and `EngineCheck` 816 (`ListDiffers`'s 768-byte text) until 2026-11-28;
+// blaze-toolchain asserts `ToolchainError` (shelf.rs).
 const _: () = assert!(core::mem::size_of::<CliError>() <= 512);
+// By hand: `ListDiffers` is 88 (count 8; first: crate 24, fact 1, two values of 24 each, 80);
+// every other variant <= 96, so the enum is 96 to 104.
+const _: () = assert!(core::mem::size_of::<names::NamesError>() <= 128);
+// `NamesWorld` (`WorldRefused`: `WorldWhy::Make`'s `NamesError` 104 + tags, 112 to 120) is no
+// longer the largest; the rest are <= 216.
+const _: () = assert!(core::mem::size_of::<engine_check::EngineCheckError>() <= 256);
 const _: () = assert!(core::mem::size_of::<Result<engine_check::Checked, CliError>>() <= core::mem::size_of::<engine_check::Checked>() + 512);
 
 /// A program's manifest refused before it runs: blaze-ladder's `RunError::Manifest` words, the
