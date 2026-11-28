@@ -2024,19 +2024,28 @@ impl<D: Driver> Answers for TestCache<'_, '_, D> {
         pairs.dedup_by_key(|(name, _)| *name);
         let address = compute_address(test, &pairs);
 
+        // Only "no record under the slot's key" is no answer (the test runs). A store that fails
+        // to read, a record that does not read, or one that is not this slot's verdict stops the
+        // command by name: never read as absent, so a test is never silently run again over it.
         let pass = match self.lent.get(&result_slot_key(address, Slot::Pass)) {
+            Ok(None) => None,
             Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
                 Ok(Verdict::Pass(passed)) => Some(passed),
-                _ => None,
+                Ok(Verdict::Fail(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
+                Err(why) => return Err(RunError::ResultRecord { test, slot: Slot::Pass, why }),
             },
-            _ => None,
+            Ok(Some(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Pass }),
+            Err(why) => return Err(RunError::ResultStore { test, slot: Slot::Pass, why }),
         };
         let failure = match self.lent.get(&result_slot_key(address, Slot::Failure)) {
+            Ok(None) => None,
             Ok(Some(lend)) if lend.tag == TestRun::TAG => match result::open(lend.bytes) {
                 Ok(Verdict::Fail(failed)) => Some(failed),
-                _ => None,
+                Ok(Verdict::Pass(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Failure }),
+                Err(why) => return Err(RunError::ResultRecord { test, slot: Slot::Failure, why }),
             },
-            _ => None,
+            Ok(Some(_)) => return Err(RunError::ResultMisfiled { test, slot: Slot::Failure }),
+            Err(why) => return Err(RunError::ResultStore { test, slot: Slot::Failure, why }),
         };
         Ok((address, AtAddress { pass, failure }))
     }

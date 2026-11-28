@@ -296,7 +296,9 @@ pub(crate) enum RunPlant {
 
 /// Why the runner stopped the command. Each names the suite and the row or test where there is
 /// one, and the bound that was passed.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// Not `PartialEq`: [`RunError::ResultStore`] carries the store's `LentError`, which is not; a
+/// test matches a `RunError` by variant.
+#[derive(Clone, Debug)]
 pub(crate) enum RunError {
     Loop(LoopError),
     /// An effect of the loop that is not the runner's was handed to it.
@@ -335,6 +337,13 @@ pub(crate) enum RunError {
     ZygoteStayed { suite: SuiteId, waited: Nanos },
     /// A call of the process seam failed.
     Seam { call: &'static str, errno: i32, suite: Option<SuiteId> },
+    /// The store failed to read `test`'s result record in `slot` (test_cache.rs `answer`): the
+    /// store's error by name, never "no result here" (which would run the test again over it).
+    ResultStore { test: TestId, slot: blaze_run::result::Slot, why: blaze_cas::plain::LentError },
+    /// `test`'s result record in `slot` does not read as a result record.
+    ResultRecord { test: TestId, slot: blaze_run::result::Slot, why: blaze_run::result::ResultError },
+    /// The record under `test`'s `slot` key is not a test result, or is the other slot's verdict.
+    ResultMisfiled { test: TestId, slot: blaze_run::result::Slot },
 }
 
 impl RunError {
@@ -418,6 +427,9 @@ impl fmt::Display for RunError {
             }
             RunError::Seam { call, errno, suite: Some(suite) } => write!(f, "suite {}: the test zygote's `{call}` failed: errno {errno}", suite.0),
             RunError::Seam { call, errno, suite: None } => write!(f, "the test zygote's `{call}` failed: errno {errno}"),
+            RunError::ResultStore { test, slot, why } => write!(f, "test {}: the store failed to read its {slot:?} result record: {why} (test_cache.rs `answer`)", Short(*test)),
+            RunError::ResultRecord { test, slot, why } => write!(f, "test {}: its {slot:?} result record does not read: {why} (test_cache.rs `answer`)", Short(*test)),
+            RunError::ResultMisfiled { test, slot } => write!(f, "test {}: the record under its {slot:?} result key is not a {slot:?} test result (test_cache.rs `answer`)", Short(*test)),
         }
     }
 }
