@@ -189,10 +189,10 @@ pub fn token_record<'b>(
     let mut out = TokensBuilder::new();
     // The stream's context table in its order: each parent is a root or an earlier node, so
     // node `k` of the stream is node `k` of the record.
-    let mut ctxs: FrameVec<'b, blaze_tokens::Ctx> = FrameVec::with_capacity_in(stream.contexts().len(), &arena);
+    let mut ctxs: FrameVec<'b, blaze_tokens::Ctx> = FrameVec::with_capacity_in(&arena, stream.contexts().len());
     for node in stream.contexts() {
         let parent = record_ctx(node.parent, &ctxs);
-        ctxs.push(out.context(arena, blaze_tokens::CtxNode { parent, mark: record_mark(node.mark) })?, &arena);
+        ctxs.push(&arena, out.context(arena, blaze_tokens::CtxNode { parent, mark: record_mark(node.mark) })?);
     }
     let made = Made { words, origins, maps, ctxs: &ctxs };
     let mut spelled = FrameString::new();
@@ -211,13 +211,13 @@ pub fn token_record<'b>(
         }
         match token.kind {
             TokenKind::Punct { char: '\'', .. } => quote = Some(at),
-            TokenKind::Open(Delim::Invisible) => open.push(index(out.len()), &arena),
+            TokenKind::Open(Delim::Invisible) => open.push(&arena, index(out.len())),
             TokenKind::Close(Delim::Invisible) => {
                 let start = open.pop().ok_or(TokenRecordError::Group {
                     token: index(at),
                     what: "an invisible group closed that no open delimiter began",
                 })?;
-                groups.push(TokenRange::new(start, index(out.len())), &arena);
+                groups.push(&arena, TokenRange::new(start, index(out.len())));
             }
             _ => {
                 spelled.clear();

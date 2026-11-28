@@ -30,7 +30,7 @@ use core::{
 
 use crate::{
     brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
-    error::{AllocFailure, fail, fail_in},
+    error::{AllocFailure, fail_in},
     spec::CloneSlice,
     vec::Refused,
 };
@@ -464,54 +464,54 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     /// Creates an empty `FrameVec` with room for at least `capacity` elements in `arena`.
     #[inline]
     pub fn try_with_capacity_in<A: Allocator>(
-        capacity: usize,
         arena: &BrandedBump<'id, A>,
+        capacity: usize,
     ) -> Result<Self, AllocFailure> {
         let mut vec = Self::new();
-        vec.try_reserve_exact(capacity, arena)?;
+        vec.try_reserve_exact(arena, capacity)?;
         Ok(vec)
     }
 
     /// Creates an empty `FrameVec` with room for at least `capacity` elements; panics with
-    /// [`AllocFailure`] on overflow or OOM.
+    /// [`AllocFailure`], naming the arena, on overflow or OOM.
     #[inline]
     #[track_caller]
-    pub fn with_capacity_in<A: Allocator>(capacity: usize, arena: &BrandedBump<'id, A>) -> Self {
-        match Self::try_with_capacity_in(capacity, arena) {
+    pub fn with_capacity_in<A: Allocator>(arena: &BrandedBump<'id, A>, capacity: usize) -> Self {
+        match Self::try_with_capacity_in(arena, capacity) {
             Ok(vec) => vec,
-            Err(failure) => fail(failure),
+            Err(failure) => fail_in(failure, arena.inner()),
         }
     }
 
     /// Creates a `FrameVec` containing `n` clones of `value` in `arena`.
     pub fn try_from_elem_in<A: Allocator>(
+        arena: &BrandedBump<'id, A>,
         value: T,
         n: usize,
-        arena: &BrandedBump<'id, A>,
     ) -> Result<Self, AllocFailure>
     where
         T: Clone,
     {
-        let mut vec = Self::try_with_capacity_in(n, arena)?;
+        let mut vec = Self::try_with_capacity_in(arena, n)?;
         // SAFETY: `vec` is empty and has capacity >= `n`.
         unsafe { vec.raw.fill_elem_unchecked(value, n) };
         Ok(vec)
     }
 
     /// Creates a `FrameVec` containing `n` clones of `value` in `arena`; panics with
-    /// [`AllocFailure`] on overflow or OOM.
+    /// [`AllocFailure`], naming the arena, on overflow or OOM.
     #[track_caller]
     pub fn from_elem_in<A: Allocator>(
+        arena: &BrandedBump<'id, A>,
         value: T,
         n: usize,
-        arena: &BrandedBump<'id, A>,
     ) -> Self
     where
         T: Clone,
     {
-        match Self::try_from_elem_in(value, n, arena) {
+        match Self::try_from_elem_in(arena, value, n) {
             Ok(vec) => vec,
-            Err(failure) => fail(failure),
+            Err(failure) => fail_in(failure, arena.inner()),
         }
     }
 
@@ -570,21 +570,22 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     #[inline]
     pub fn try_reserve<A: Allocator>(
         &mut self,
-        additional: usize,
         arena: &BrandedBump<'id, A>,
+        additional: usize,
     ) -> Result<(), AllocFailure> {
         if !self.raw.needs_to_grow(additional) {
             return Ok(());
         }
-        self.try_grow_cold(additional, false, arena)
+        self.try_grow_cold(arena, additional, false)
     }
 
-    /// [`FrameVec::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
+    /// [`FrameVec::try_reserve`], panicking with [`AllocFailure`], naming the arena, on overflow
+    /// or OOM.
     #[inline]
     #[track_caller]
-    pub fn reserve<A: Allocator>(&mut self, additional: usize, arena: &BrandedBump<'id, A>) {
-        if let Err(failure) = self.try_reserve(additional, arena) {
-            fail(failure);
+    pub fn reserve<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, additional: usize) {
+        if let Err(failure) = self.try_reserve(arena, additional) {
+            fail_in(failure, arena.inner());
         }
     }
 
@@ -592,25 +593,26 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     #[inline]
     pub fn try_reserve_exact<A: Allocator>(
         &mut self,
-        additional: usize,
         arena: &BrandedBump<'id, A>,
+        additional: usize,
     ) -> Result<(), AllocFailure> {
         if !self.raw.needs_to_grow(additional) {
             return Ok(());
         }
-        self.try_grow_cold(additional, true, arena)
+        self.try_grow_cold(arena, additional, true)
     }
 
-    /// [`FrameVec::try_reserve_exact`], panicking with [`AllocFailure`] on overflow or OOM.
+    /// [`FrameVec::try_reserve_exact`], panicking with [`AllocFailure`], naming the arena, on
+    /// overflow or OOM.
     #[inline]
     #[track_caller]
     pub fn reserve_exact<A: Allocator>(
         &mut self,
-        additional: usize,
         arena: &BrandedBump<'id, A>,
+        additional: usize,
     ) {
-        if let Err(failure) = self.try_reserve_exact(additional, arena) {
-            fail(failure);
+        if let Err(failure) = self.try_reserve_exact(arena, additional) {
+            fail_in(failure, arena.inner());
         }
     }
 
@@ -618,9 +620,9 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     #[inline(never)]
     fn try_grow_cold<A: Allocator>(
         &mut self,
+        arena: &BrandedBump<'id, A>,
         additional: usize,
         exact: bool,
-        arena: &BrandedBump<'id, A>,
     ) -> Result<(), AllocFailure> {
         let (new_cap, new_layout) = self.raw.plan_grow(additional, exact)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
@@ -643,11 +645,11 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     #[inline]
     pub fn try_push<A: Allocator>(
         &mut self,
-        value: T,
         arena: &BrandedBump<'id, A>,
+        value: T,
     ) -> Result<(), Refused<T>> {
         if self.raw.len == self.raw.cap {
-            if let Err(why) = self.try_grow_cold(1, false, arena) {
+            if let Err(why) = self.try_grow_cold(arena, 1, false) {
                 return Err(Refused { value, why });
             }
         }
@@ -656,14 +658,14 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
         Ok(())
     }
 
-    /// Appends `value`; panics with [`AllocFailure`] on overflow or OOM.
+    /// Appends `value`; panics with [`AllocFailure`], naming the arena, on overflow or OOM.
     #[blaze::cost(amortized O(1))]
     #[inline]
     #[track_caller]
-    pub fn push<A: Allocator>(&mut self, value: T, arena: &BrandedBump<'id, A>) {
+    pub fn push<A: Allocator>(&mut self, arena: &BrandedBump<'id, A>, value: T) {
         if self.raw.len == self.raw.cap {
-            if let Err(failure) = self.try_grow_cold(1, false, arena) {
-                fail(failure);
+            if let Err(failure) = self.try_grow_cold(arena, 1, false) {
+                fail_in(failure, arena.inner());
             }
         }
         // SAFETY: `self.raw.len < self.raw.cap` now holds.
@@ -673,29 +675,30 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
     /// Appends clones of `other` into `self`.
     pub fn try_extend_from_slice<A: Allocator>(
         &mut self,
-        other: &[T],
         arena: &BrandedBump<'id, A>,
+        other: &[T],
     ) -> Result<(), AllocFailure>
     where
         T: Clone,
     {
-        self.try_reserve(other.len(), arena)?;
+        self.try_reserve(arena, other.len())?;
         // SAFETY: `try_reserve` ensured room for at least `other.len()` additional elements.
         unsafe { self.raw.extend_from_slice_unchecked(other) };
         Ok(())
     }
 
-    /// Appends clones of `other` into `self`; panics with [`AllocFailure`] on overflow or OOM.
+    /// Appends clones of `other` into `self`; panics with [`AllocFailure`], naming the arena, on
+    /// overflow or OOM.
     #[track_caller]
     pub fn extend_from_slice<A: Allocator>(
         &mut self,
-        other: &[T],
         arena: &BrandedBump<'id, A>,
+        other: &[T],
     ) where
         T: Clone,
     {
-        if let Err(failure) = self.try_extend_from_slice(other, arena) {
-            fail(failure);
+        if let Err(failure) = self.try_extend_from_slice(arena, other) {
+            fail_in(failure, arena.inner());
         }
     }
 
@@ -917,22 +920,22 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
     /// Creates an empty `UnmanagedVec` with room for at least `capacity` elements in `alloc`.
     #[inline]
     pub fn try_with_capacity_in<A: Allocator>(
-        capacity: usize,
         alloc: &BrandedAlloc<'id, A>,
+        capacity: usize,
     ) -> Result<Self, AllocFailure> {
         let mut vec = Self::new();
-        vec.try_reserve_exact(capacity, alloc)?;
+        vec.try_reserve_exact(alloc, capacity)?;
         Ok(vec)
     }
 
     /// Creates an empty `UnmanagedVec` with room for at least `capacity` elements; panics with
-    /// [`AllocFailure`] on overflow or OOM.
+    /// [`AllocFailure`], naming the allocator, on overflow or OOM.
     #[inline]
     #[track_caller]
-    pub fn with_capacity_in<A: Allocator>(capacity: usize, alloc: &BrandedAlloc<'id, A>) -> Self {
-        match Self::try_with_capacity_in(capacity, alloc) {
+    pub fn with_capacity_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, capacity: usize) -> Self {
+        match Self::try_with_capacity_in(alloc, capacity) {
             Ok(vec) => vec,
-            Err(failure) => fail(failure),
+            Err(failure) => fail_in(failure, alloc.alloc()),
         }
     }
 
@@ -988,21 +991,22 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
     #[inline]
     pub fn try_reserve<A: Allocator>(
         &mut self,
-        additional: usize,
         alloc: &BrandedAlloc<'id, A>,
+        additional: usize,
     ) -> Result<(), AllocFailure> {
         if !self.raw.needs_to_grow(additional) {
             return Ok(());
         }
-        self.try_grow_cold(additional, false, alloc)
+        self.try_grow_cold(alloc, additional, false)
     }
 
-    /// [`UnmanagedVec::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
+    /// [`UnmanagedVec::try_reserve`], panicking with [`AllocFailure`], naming the allocator, on
+    /// overflow or OOM.
     #[inline]
     #[track_caller]
-    pub fn reserve<A: Allocator>(&mut self, additional: usize, alloc: &BrandedAlloc<'id, A>) {
-        if let Err(failure) = self.try_reserve(additional, alloc) {
-            fail(failure);
+    pub fn reserve<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, additional: usize) {
+        if let Err(failure) = self.try_reserve(alloc, additional) {
+            fail_in(failure, alloc.alloc());
         }
     }
 
@@ -1010,25 +1014,26 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
     #[inline]
     pub fn try_reserve_exact<A: Allocator>(
         &mut self,
-        additional: usize,
         alloc: &BrandedAlloc<'id, A>,
+        additional: usize,
     ) -> Result<(), AllocFailure> {
         if !self.raw.needs_to_grow(additional) {
             return Ok(());
         }
-        self.try_grow_cold(additional, true, alloc)
+        self.try_grow_cold(alloc, additional, true)
     }
 
-    /// [`UnmanagedVec::try_reserve_exact`], panicking with [`AllocFailure`] on overflow or OOM.
+    /// [`UnmanagedVec::try_reserve_exact`], panicking with [`AllocFailure`], naming the
+    /// allocator, on overflow or OOM.
     #[inline]
     #[track_caller]
     pub fn reserve_exact<A: Allocator>(
         &mut self,
-        additional: usize,
         alloc: &BrandedAlloc<'id, A>,
+        additional: usize,
     ) {
-        if let Err(failure) = self.try_reserve_exact(additional, alloc) {
-            fail(failure);
+        if let Err(failure) = self.try_reserve_exact(alloc, additional) {
+            fail_in(failure, alloc.alloc());
         }
     }
 
@@ -1036,9 +1041,9 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
     #[inline(never)]
     fn try_grow_cold<A: Allocator>(
         &mut self,
+        alloc: &BrandedAlloc<'id, A>,
         additional: usize,
         exact: bool,
-        alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), AllocFailure> {
         let (new_cap, new_layout) = self.raw.plan_grow(additional, exact)?;
         let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
@@ -1060,8 +1065,8 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
     /// Shrinks capacity down to `max(min_capacity, self.len())`; frees the block if `0`.
     pub fn try_shrink_to<A: Allocator>(
         &mut self,
-        min_capacity: usize,
         alloc: &BrandedAlloc<'id, A>,
+        min_capacity: usize,
     ) -> Result<(), AllocFailure> {
         let Some(old) = self.raw.current_layout() else {
             return Ok(());
@@ -1090,11 +1095,12 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
         Ok(())
     }
 
-    /// [`UnmanagedVec::try_shrink_to`], panicking with [`AllocFailure`] on refusal.
+    /// [`UnmanagedVec::try_shrink_to`], panicking with [`AllocFailure`], naming the allocator, on
+    /// refusal.
     #[track_caller]
-    pub fn shrink_to<A: Allocator>(&mut self, min_capacity: usize, alloc: &BrandedAlloc<'id, A>) {
-        if let Err(failure) = self.try_shrink_to(min_capacity, alloc) {
-            fail(failure);
+    pub fn shrink_to<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, min_capacity: usize) {
+        if let Err(failure) = self.try_shrink_to(alloc, min_capacity) {
+            fail_in(failure, alloc.alloc());
         }
     }
 
@@ -1104,14 +1110,14 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
         &mut self,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), AllocFailure> {
-        self.try_shrink_to(0, alloc)
+        self.try_shrink_to(alloc, 0)
     }
 
     /// [`UnmanagedVec::try_shrink_to_fit`], panicking with [`AllocFailure`] on refusal.
     #[inline]
     #[track_caller]
     pub fn shrink_to_fit<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>) {
-        self.shrink_to(0, alloc);
+        self.shrink_to(alloc, 0);
     }
 
     /// Appends `value`, returning `Err(Refused { value, why })` if growing fails.
@@ -1119,11 +1125,11 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
     #[inline]
     pub fn try_push<A: Allocator>(
         &mut self,
-        value: T,
         alloc: &BrandedAlloc<'id, A>,
+        value: T,
     ) -> Result<(), Refused<T>> {
         if self.raw.len == self.raw.cap {
-            if let Err(why) = self.try_grow_cold(1, false, alloc) {
+            if let Err(why) = self.try_grow_cold(alloc, 1, false) {
                 return Err(Refused { value, why });
             }
         }
@@ -1132,14 +1138,14 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
         Ok(())
     }
 
-    /// Appends `value`; panics with [`AllocFailure`] on overflow or OOM.
+    /// Appends `value`; panics with [`AllocFailure`], naming the allocator, on overflow or OOM.
     #[blaze::cost(amortized O(1))]
     #[inline]
     #[track_caller]
-    pub fn push<A: Allocator>(&mut self, value: T, alloc: &BrandedAlloc<'id, A>) {
+    pub fn push<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, value: T) {
         if self.raw.len == self.raw.cap {
-            if let Err(failure) = self.try_grow_cold(1, false, alloc) {
-                fail(failure);
+            if let Err(failure) = self.try_grow_cold(alloc, 1, false) {
+                fail_in(failure, alloc.alloc());
             }
         }
         // SAFETY: `self.raw.len < self.raw.cap` now holds.
@@ -1149,29 +1155,30 @@ impl<'id, T, I: LenIdx> UnmanagedVec<'id, T, I> {
     /// Appends clones of `other` into `self`.
     pub fn try_extend_from_slice<A: Allocator>(
         &mut self,
-        other: &[T],
         alloc: &BrandedAlloc<'id, A>,
+        other: &[T],
     ) -> Result<(), AllocFailure>
     where
         T: Clone,
     {
-        self.try_reserve(other.len(), alloc)?;
+        self.try_reserve(alloc, other.len())?;
         // SAFETY: `try_reserve` ensured room for at least `other.len()` additional elements.
         unsafe { self.raw.extend_from_slice_unchecked(other) };
         Ok(())
     }
 
-    /// Appends clones of `other` into `self`; panics with [`AllocFailure`] on overflow or OOM.
+    /// Appends clones of `other` into `self`; panics with [`AllocFailure`], naming the
+    /// allocator, on overflow or OOM.
     #[track_caller]
     pub fn extend_from_slice<A: Allocator>(
         &mut self,
-        other: &[T],
         alloc: &BrandedAlloc<'id, A>,
+        other: &[T],
     ) where
         T: Clone,
     {
-        if let Err(failure) = self.try_extend_from_slice(other, alloc) {
-            fail(failure);
+        if let Err(failure) = self.try_extend_from_slice(alloc, other) {
+            fail_in(failure, alloc.alloc());
         }
     }
 
@@ -1391,7 +1398,7 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
         let len = self.len();
         assert!(index <= len, "insertion index (is {index}) should be <= len (is {len})");
         if self.raw.len == self.raw.cap
-            && let Err(why) = self.try_grow_cold(1, false, arena)
+            && let Err(why) = self.try_grow_cold(arena, 1, false)
         {
             return Err(Refused { value, why });
         }
@@ -1538,11 +1545,11 @@ impl<'id, T, I: LenIdx> FrameVec<'id, T, I> {
         items: impl IntoIterator<Item = T>,
     ) -> Result<(), AllocFailure> {
         let mut items = items.into_iter();
-        self.try_reserve(items.size_hint().0, arena)?;
+        self.try_reserve(arena, items.size_hint().0)?;
         while let Some(value) = items.next() {
             if self.raw.len == self.raw.cap {
                 let more = items.size_hint().0.saturating_add(1);
-                self.try_grow_cold(more, false, arena)?;
+                self.try_grow_cold(arena, more, false)?;
             }
             // SAFETY: `len < cap` now holds.
             unsafe { self.raw.push_unchecked(value) };
@@ -1926,7 +1933,7 @@ mod tests {
             assert_eq!(v.capacity(), 0);
 
             for i in 0..64u64 {
-                v.push(i * 10, &arena);
+                v.push(&arena, i * 10);
             }
             assert_eq!(v.len(), 64);
             assert!(v.capacity() >= 64);
@@ -1948,17 +1955,17 @@ mod tests {
             assert_eq!(v.len(), 62);
             v.truncate(10);
             assert_eq!(v.len(), 10);
-            v.extend_from_slice(&[7, 8, 9], &arena);
+            v.extend_from_slice(&arena, &[7, 8, 9]);
             assert_eq!(&v[10..], &[7, 8, 9]);
             v.clear();
             assert!(v.is_empty());
 
             // with_capacity_in and from_elem_in.
-            let pre = FrameVec::<u32>::with_capacity_in(16, &arena);
+            let pre = FrameVec::<u32>::with_capacity_in(&arena, 16);
             assert_eq!(pre.capacity(), 16);
             assert!(pre.is_empty());
 
-            let repeated = FrameVec::<_>::from_elem_in(42u32, 5, &arena);
+            let repeated = FrameVec::<_>::from_elem_in(&arena, 42u32, 5);
             assert_eq!(repeated, [42, 42, 42, 42, 42]);
         });
     }
@@ -1973,7 +1980,7 @@ mod tests {
             let arena = Arena::of_frame(&erased);
             let mut v = FrameVec::<_>::new();
             for id in 0..20u32 {
-                v.push(DropCounter { id, drops: &drops }, &arena);
+                v.push(&arena, DropCounter { id, drops: &drops });
             }
             assert_eq!(drops.get(), 0);
 
@@ -2001,7 +2008,7 @@ mod tests {
 
             // Re-populate 7 more and let FrameVec::drop run.
             for id in 100..107u32 {
-                v.push(DropCounter { id, drops: &drops }, &arena);
+                v.push(&arena, DropCounter { id, drops: &drops });
             }
             assert_eq!(drops.get(), 20);
         });
@@ -2019,7 +2026,7 @@ mod tests {
             let mut zst = FrameVec::<()>::new();
             assert_eq!(zst.capacity(), u32::MAX as usize);
             for _ in 0..1000 {
-                zst.push((), &arena);
+                zst.push(&arena, ());
             }
             assert_eq!(zst.len(), 1000);
             assert_eq!(inline.used(), 0);
@@ -2028,15 +2035,15 @@ mod tests {
             assert_eq!(zst.len(), 10);
 
             // SmallFrameVec (u16): overflow past u16::MAX is refused cleanly, never truncated.
-            let err = SmallFrameVec::<u32>::try_with_capacity_in(u16::MAX as usize + 1, &arena)
+            let err = SmallFrameVec::<u32>::try_with_capacity_in(&arena, u16::MAX as usize + 1)
                 .unwrap_err();
             assert!(matches!(err, AllocFailure::CapacityOverflow { .. }));
 
             let mut small_zst = SmallFrameVec::<()>::new();
             assert_eq!(small_zst.capacity(), u16::MAX as usize);
-            small_zst.extend_from_slice(&[(); 16], &arena);
+            small_zst.extend_from_slice(&arena, &[(); 16]);
             assert_eq!(small_zst.len(), 16);
-            let err = small_zst.try_reserve(u16::MAX as usize, &arena).unwrap_err();
+            let err = small_zst.try_reserve(&arena, u16::MAX as usize).unwrap_err();
             assert!(matches!(err, AllocFailure::CapacityOverflow { .. }));
             assert_eq!(small_zst.len(), 16);
         });
@@ -2051,9 +2058,9 @@ mod tests {
             let arena = Arena::of_frame(&erased);
             let mut v = FrameVec::<u64>::new();
             for i in 0..4u64 {
-                v.try_push(i, &arena).expect("fits in initial 32-byte slice");
+                v.try_push(&arena, i).expect("fits in initial 32-byte slice");
             }
-            let refused = v.try_push(99, &arena).unwrap_err();
+            let refused = v.try_push(&arena, 99).unwrap_err();
             assert_eq!(refused.value, 99);
             assert!(matches!(refused.why, AllocFailure::Refused { .. }));
             assert_eq!(v.as_slice(), &[0, 1, 2, 3]);
@@ -2069,11 +2076,11 @@ mod tests {
             let alloc = BrandedAlloc::new(&counting, brand);
 
             // Single UnmanagedVec with growth, shrink, slice ops, and drop_with.
-            let mut v = UnmanagedVec::<u64>::with_capacity_in(4, &alloc);
+            let mut v = UnmanagedVec::<u64>::with_capacity_in(&alloc, 4);
             for i in 0..50u64 {
-                v.push(i, &alloc);
+                v.push(&alloc, i);
             }
-            v.extend_from_slice(&[100, 101, 102], &alloc);
+            v.extend_from_slice(&alloc, &[100, 101, 102]);
             assert_eq!(v.len(), 53);
             assert_eq!(v.swap_remove(0), 0);
             assert_eq!(v[0], 102);
@@ -2086,8 +2093,8 @@ mod tests {
 
             // Option<UnmanagedVec>: Some and None via DropWith.
             let mut some_v = UnmanagedVec::new();
-            some_v.push(DropCounter { id: 1, drops: &drops }, &alloc);
-            some_v.push(DropCounter { id: 2, drops: &drops }, &alloc);
+            some_v.push(&alloc, DropCounter { id: 1, drops: &drops });
+            some_v.push(&alloc, DropCounter { id: 2, drops: &drops });
             let opt_some: Option<UnmanagedVec<'_, DropCounter<'_>>> = Some(some_v);
             let opt_none: Option<UnmanagedVec<'_, DropCounter<'_>>> = None;
             opt_some.drop_with(&alloc);
@@ -2097,7 +2104,7 @@ mod tests {
 
             // Result<UnmanagedVec, &str>: Ok and Err via DropWith.
             let mut ok_v = UnmanagedVec::new();
-            ok_v.push(7u32, &alloc);
+            ok_v.push(&alloc, 7u32);
             let res_ok: Result<UnmanagedVec<'_, u32>, &str> = Ok(ok_v);
             let res_err: Result<UnmanagedVec<'_, u32>, &str> = Err("nope");
             res_ok.drop_with(&alloc);
@@ -2108,28 +2115,28 @@ mod tests {
             let mut a = UnmanagedVec::<_>::new();
             let mut b = UnmanagedVec::<_>::new();
             for i in 0..12u32 {
-                a.push(i, &alloc);
-                b.push(i * 2, &alloc);
+                a.push(&alloc, i);
+                b.push(&alloc, i * 2);
             }
             (a, b).drop_with(&alloc);
             assert_eq!(counting.live(), 0);
 
             // SmallUnmanagedVec (12 B) + LargeUnmanagedVec (24 B) + ZST.
             let mut small = SmallUnmanagedVec::<u32>::new();
-            small.extend_from_slice(&[1, 2, 3, 4], &alloc);
+            small.extend_from_slice(&alloc, &[1, 2, 3, 4]);
             assert_eq!(small.as_slice(), &[1, 2, 3, 4]);
-            let overflow = small.try_reserve(u16::MAX as usize, &alloc).unwrap_err();
+            let overflow = small.try_reserve(&alloc, u16::MAX as usize).unwrap_err();
             assert!(matches!(overflow, AllocFailure::CapacityOverflow { .. }));
             small.drop_with(&alloc);
 
             let mut large = LargeUnmanagedVec::<u8>::new();
-            large.extend_from_slice(b"blaze", &alloc);
+            large.extend_from_slice(&alloc, b"blaze");
             assert_eq!(large.as_slice(), b"blaze");
             large.drop_with(&alloc);
 
             let mut zst = UnmanagedVec::<()>::new();
-            zst.push((), &alloc);
-            zst.push((), &alloc);
+            zst.push(&alloc, ());
+            zst.push(&alloc, ());
             assert_eq!(zst.len(), 2);
             zst.drop_with(&alloc);
         });
@@ -2146,7 +2153,7 @@ mod tests {
                 // Ensure `v` is always freed even on `?` error return.
                 let res = (|| -> Result<(), AllocFailure> {
                     for i in 0..24u64 {
-                        if let Err(refused) = v.try_push(i, &branded) {
+                        if let Err(refused) = v.try_push(&branded, i) {
                             // Contents prior to refusal must stay completely intact.
                             assert_eq!(v.len(), i as usize);
                             for j in 0..i {
@@ -2155,7 +2162,7 @@ mod tests {
                             return Err(refused.why);
                         }
                     }
-                    v.try_extend_from_slice(&[100, 101, 102, 103], &branded)?;
+                    v.try_extend_from_slice(&branded, &[100, 101, 102, 103])?;
                     Ok(())
                 })();
                 v.drop_with(&branded);
@@ -2182,9 +2189,9 @@ mod tests {
             with_brand(|brand| {
                 let alloc = BrandedAlloc::new(&counting, brand);
                 let mut v = UnmanagedVec::<_>::new();
-                v.push(PanicOnDrop(false), &alloc);
-                v.push(PanicOnDrop(true), &alloc);
-                v.push(PanicOnDrop(false), &alloc);
+                v.push(&alloc, PanicOnDrop(false));
+                v.push(&alloc, PanicOnDrop(true));
+                v.push(&alloc, PanicOnDrop(false));
                 v.free(&alloc);
             });
         }));

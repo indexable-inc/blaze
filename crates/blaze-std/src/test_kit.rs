@@ -31,7 +31,7 @@
 //! `blaze test` runs each test in a process of its own (blaze-cli test_roots.rs), so the memory
 //! is the test's and is returned when it ends; shipped code takes its arena from its caller
 //! (UNMANAGED-RULES section 3) and never names this one. The containers store no arena (the one
-//! arena is known), so a test calls `push(x)`, not `push(x, &arena)`.
+//! arena is known), so a test calls `push(x)`, not `push(&arena, x)`.
 //!
 //! # The 1:1 table (the rewriter's spec)
 //!
@@ -263,25 +263,6 @@ fn arena() -> blaze_own::Arena<'static> {
     blaze_own::testing::arena()
 }
 
-/// `value` at `at` of `items`, the later ones moved up one.
-fn insert_at<T>(items: &mut FrameVec<'static, T>, at: usize, value: T) {
-    let len = items.len();
-    assert!(at <= len, "bstd::test: an insert at {at} of a list of {len}");
-    items.push(value, &arena());
-    items.as_mut_slice()[at..].rotate_right(1);
-}
-
-/// The value at `at` of `items`, the later ones moved down one.
-fn remove_at<T>(items: &mut FrameVec<'static, T>, at: usize) -> T {
-    let len = items.len();
-    assert!(at < len, "bstd::test: a remove at {at} of a list of {len}");
-    items.as_mut_slice()[at..].rotate_left(1);
-    match items.pop() {
-        Some(value) => value,
-        None => unreachable!("the list held the value at {at}"),
-    }
-}
-
 /// A vector in the test arena with `Vec`'s surface and no allocator at any call (the module's
 /// "test arena"). Its slice methods (`len`, `iter`, `sort`, `contains`, `first`, ..) come from
 /// `Deref<Target = [T]>`.
@@ -293,7 +274,7 @@ impl<T> List<T> {
     }
 
     pub fn with_capacity(capacity: usize) -> List<T> {
-        List(FrameVec::with_capacity_in(capacity, &arena()))
+        List(FrameVec::with_capacity_in(&arena(), capacity))
     }
 
     /// The values of `items`, in order.
@@ -310,11 +291,11 @@ impl<T> List<T> {
     where
         T: Clone,
     {
-        List(FrameVec::from_elem_in(value, n, &arena()))
+        List(FrameVec::from_elem_in(&arena(), value, n))
     }
 
     pub fn push(&mut self, value: T) {
-        self.0.push(value, &arena());
+        self.0.push(&arena(), value);
     }
 
     pub fn pop(&mut self) -> Option<T> {
@@ -323,12 +304,12 @@ impl<T> List<T> {
 
     /// `value` at `at`, the later ones moved up (linear).
     pub fn insert(&mut self, at: usize, value: T) {
-        insert_at(&mut self.0, at, value);
+        self.0.insert(&arena(), at, value);
     }
 
     /// The value at `at`, the later ones moved down (linear).
     pub fn remove(&mut self, at: usize) -> T {
-        remove_at(&mut self.0, at)
+        self.0.remove(at)
     }
 
     pub fn swap_remove(&mut self, at: usize) -> T {
@@ -344,19 +325,12 @@ impl<T> List<T> {
     }
 
     pub fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional, &arena());
+        self.0.reserve(&arena(), additional);
     }
 
     /// Keeps the values `keep` says yes to, in order.
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut kept = 0;
-        for at in 0..self.0.len() {
-            if keep(&self.0[at]) {
-                self.0.as_mut_slice().swap(kept, at);
-                kept += 1;
-            }
-        }
-        self.0.truncate(kept);
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.0.retain(keep);
     }
 
     /// Drops each value equal to the one before it.
@@ -364,24 +338,14 @@ impl<T> List<T> {
     where
         T: PartialEq,
     {
-        if self.0.len() < 2 {
-            return;
-        }
-        let mut kept = 1;
-        for at in 1..self.0.len() {
-            if self.0[at] != self.0[kept - 1] {
-                self.0.as_mut_slice().swap(kept, at);
-                kept += 1;
-            }
-        }
-        self.0.truncate(kept);
+        self.0.dedup();
     }
 
     pub fn extend_from_slice(&mut self, items: &[T])
     where
         T: Clone,
     {
-        self.0.extend_from_slice(items, &arena());
+        self.0.extend_from_slice(&arena(), items);
     }
 
     pub fn as_slice(&self) -> &[T] {
@@ -594,11 +558,11 @@ impl Text {
     }
 
     pub fn with_capacity(bytes: usize) -> Text {
-        Text(FrameVec::with_capacity_in(bytes, &arena()))
+        Text(FrameVec::with_capacity_in(&arena(), bytes))
     }
 
     pub fn push_str(&mut self, text: &str) {
-        self.0.extend_from_slice(text.as_bytes(), &arena());
+        self.0.extend_from_slice(&arena(), text.as_bytes());
     }
 
     pub fn push(&mut self, char: char) {
@@ -853,7 +817,7 @@ impl<K: Ord, V> Map<K, V> {
         match self.find(&key) {
             Ok(at) => Some(core::mem::replace(&mut self.0.as_mut_slice()[at].1, value)),
             Err(at) => {
-                insert_at(&mut self.0, at, (key, value));
+                self.0.insert(&arena(), at, (key, value));
                 None
             }
         }
@@ -885,7 +849,7 @@ impl<K: Ord, V> Map<K, V> {
         K: Borrow<Q>,
     {
         let at = self.find(key).ok()?;
-        Some(remove_at(&mut self.0, at).1)
+        Some(self.0.remove(at).1)
     }
 
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
@@ -931,7 +895,7 @@ impl<'m, K: Ord, V> Entry<'m, K, V> {
         let at = match self.map.find(&self.key) {
             Ok(at) => at,
             Err(at) => {
-                insert_at(&mut self.map.0, at, (self.key, make()));
+                self.map.0.insert(&arena(), at, (self.key, make()));
                 at
             }
         };
@@ -954,8 +918,8 @@ impl<K: Ord, V> Default for Map<K, V> {
 
 impl<K: Ord + Clone, V: Clone> Clone for Map<K, V> {
     fn clone(&self) -> Map<K, V> {
-        let mut pairs = FrameVec::with_capacity_in(self.0.len(), &arena());
-        pairs.extend_from_slice(self.0.as_slice(), &arena());
+        let mut pairs = FrameVec::with_capacity_in(&arena(), self.0.len());
+        pairs.extend_from_slice(&arena(), self.0.as_slice());
         Map(pairs)
     }
 }
@@ -1055,7 +1019,7 @@ impl<T: Ord> Set<T> {
         match self.find(&value) {
             Ok(_) => false,
             Err(at) => {
-                insert_at(&mut self.0, at, value);
+                self.0.insert(&arena(), at, value);
                 true
             }
         }
@@ -1075,7 +1039,7 @@ impl<T: Ord> Set<T> {
     {
         match self.find(value) {
             Ok(at) => {
-                drop(remove_at(&mut self.0, at));
+                drop(self.0.remove(at));
                 true
             }
             Err(_) => false,
@@ -1102,8 +1066,8 @@ impl<T: Ord> Default for Set<T> {
 
 impl<T: Ord + Clone> Clone for Set<T> {
     fn clone(&self) -> Set<T> {
-        let mut items = FrameVec::with_capacity_in(self.0.len(), &arena());
-        items.extend_from_slice(self.0.as_slice(), &arena());
+        let mut items = FrameVec::with_capacity_in(&arena(), self.0.len());
+        items.extend_from_slice(&arena(), self.0.as_slice());
         Set(items)
     }
 }

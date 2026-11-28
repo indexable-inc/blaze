@@ -43,7 +43,7 @@ impl<'a> FrameString<'a> {
     /// An empty string with room for `capacity` bytes.
     #[inline]
     pub fn try_with_capacity_in(arena: &Arena<'a>, capacity: usize) -> Result<FrameString<'a>, AllocFailure> {
-        Ok(FrameString { bytes: FrameVec::try_with_capacity_in(capacity, arena)? })
+        Ok(FrameString { bytes: FrameVec::try_with_capacity_in(arena, capacity)? })
     }
 
     /// [`FrameString::try_with_capacity_in`], panicking with the refusal, naming the arena.
@@ -104,7 +104,7 @@ impl<'a> FrameString<'a> {
     /// Room for `additional` more bytes; a refusal leaves the string as it was.
     #[inline]
     pub fn try_reserve(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), AllocFailure> {
-        self.bytes.try_reserve(additional, arena)
+        self.bytes.try_reserve(arena, additional)
     }
 
     /// [`FrameString::try_reserve`], panicking with the refusal, naming the arena.
@@ -120,7 +120,7 @@ impl<'a> FrameString<'a> {
     #[inline]
     pub fn try_push_str(&mut self, arena: &Arena<'a>, text: &str) -> Result<(), AllocFailure> {
         // `try_extend_from_slice` reserves first: all of `text` or none of it.
-        self.bytes.try_extend_from_slice(text.as_bytes(), arena)
+        self.bytes.try_extend_from_slice(arena, text.as_bytes())
     }
 
     /// [`FrameString::try_push_str`], panicking with the refusal, naming the arena.

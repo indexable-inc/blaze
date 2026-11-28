@@ -77,7 +77,7 @@ fn alloc_arena_is_some_only_for_a_bump_arena() {
     let erased = Erased::new(&inline);
     let arena = erased.handle().arena().expect("an `Erased<&Inline>` is a bump arena");
     let mut v = FrameVec::<u64>::new();
-    v.push(7, &arena);
+    v.push(&arena, 7);
     assert!(inline.used() >= 8, "the arena it gave allocates from the same buffer");
     // A counting bump over it: still an arena.
     let counted = Erased::new(CountingBump::new(&inline));
@@ -152,7 +152,7 @@ fn frame_vec_case(tape: &Tape) -> Result<(), Broke> {
                 let v = tape.below(6, "value");
                 match tape.below(12, "op") {
                     0 | 1 => {
-                        ours.push(Token::new(v), &arena);
+                        ours.push(&arena, Token::new(v));
                         model.push(v);
                     }
                     2 => {

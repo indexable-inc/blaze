@@ -57,10 +57,10 @@ impl fmt::Debug for Brand<'_> {
 /// with_brand(|id1| {
 ///     let alloc1 = BrandedAlloc::new(&a, id1);
 ///     let mut v = UnmanagedVec::<u64>::new();
-///     v.push(1, &alloc1);
+///     v.push(&alloc1, 1);
 ///     with_brand(|id2| {
 ///         let alloc2 = BrandedAlloc::new(&b, id2);
-///         v.push(2, &alloc2); // error: `'id1` and `'id2` cannot unify
+///         v.push(&alloc2, 2); // error: `'id1` and `'id2` cannot unify
 ///     });
 /// });
 /// ```
@@ -208,7 +208,8 @@ impl<'a> Brand<'a> {
 
 /// A bump arena borrowed for `'a`, as a value: one word, `Copy`. What a function takes to build
 /// arena-lived collections (`fn lower<'a>(arena: Arena<'a>, ..) -> FrameVec<'a, Item<'a>>`),
-/// and what their growing methods take (`v.push(x, &arena)`, `s.push_str(&arena, "..")`).
+/// and what their growing methods take first after `self` (`v.push(&arena, x)`,
+/// `s.push_str(&arena, "..")`).
 ///
 /// # Why the brand is the borrow's lifetime
 ///
@@ -253,7 +254,7 @@ impl<'a> Brand<'a> {
 ///     let inline = Inline::<256>::new();
 ///     let erased = Erased::new(&inline);
 ///     let arena = Arena::of_frame(&erased);
-///     v.push(1, &arena);
+///     v.push(&arena, 1);
 /// } // error: `erased` and `inline` do not live long enough: `v` is dropped later
 /// ```
 ///
@@ -267,7 +268,7 @@ impl<'a> Brand<'a> {
 ///     let erased = Erased::new(&inline);
 ///     let arena = Arena::of_frame(&erased);
 ///     let mut v = FrameVec::<u64>::new();
-///     v.push(1, &arena);
+///     v.push(&arena, 1);
 ///     v.into_slice()
 /// }; // error: `erased` does not live long enough
 /// assert_eq!(frozen, [1]);
@@ -283,7 +284,7 @@ impl<'a> Brand<'a> {
 /// let arena = Arena::of_frame(&erased);
 /// let frozen: &[u64] = {
 ///     let mut v = FrameVec::<u64>::new();
-///     v.push(1, &arena);
+///     v.push(&arena, 1);
 ///     v.into_slice()
 /// };
 /// assert_eq!(frozen, [1]);

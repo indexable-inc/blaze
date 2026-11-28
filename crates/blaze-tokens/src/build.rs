@@ -136,7 +136,7 @@ impl<'b> TokensBuilder<'b> {
         let index = match self.nodes.iter().position(|made| *made == row) {
             Some(index) => index,
             None => {
-                self.nodes.push(row, &arena);
+                self.nodes.push(&arena, row);
                 self.nodes.len() - 1
             }
         };
@@ -175,14 +175,14 @@ impl<'b> TokensBuilder<'b> {
             return Err(BuildError::Context { token: index });
         }
         let (tag, value) = token.origin.parts();
-        self.words.push(token.word, &arena);
-        self.lexeme_of.push(lexeme, &arena);
-        self.ctxs.push(token.ctx.raw(), &arena);
-        self.origin_values.push(value, &arena);
-        self.origin_tags.push(tag, &arena);
+        self.words.push(&arena, token.word);
+        self.lexeme_of.push(&arena, lexeme);
+        self.ctxs.push(&arena, token.ctx.raw());
+        self.origin_values.push(&arena, value);
+        self.origin_tags.push(&arena, tag);
         let bit = self.len() - 1;
         if bit % 64 == 0 {
-            self.joined.push(0, &arena);
+            self.joined.push(&arena, 0);
         }
         if token.joined {
             let word = self.joined.last_mut().expect("a joined word per 64 tokens");
@@ -207,7 +207,7 @@ impl<'b> TokensBuilder<'b> {
                 what: "a group before one it follows: groups are sorted by start, outer first",
             });
         }
-        self.groups.push(range, &arena);
+        self.groups.push(&arena, range);
         Ok(())
     }
 
@@ -222,7 +222,7 @@ impl<'b> TokensBuilder<'b> {
             }
         }
         for _ in 0..PAD {
-            self.words.push(parser::Tokens::EOF_WORD, &arena);
+            self.words.push(&arena, parser::Tokens::EOF_WORD);
         }
         // `Writer` is not yet arena-lived: it takes the arena's `Alloc` handle (the contract's
         // `arena.alloc()` for code not converted).
@@ -280,10 +280,10 @@ impl<'b> TokensBuilder<'b> {
             .checked_add(text.len())
             .and_then(|end| u32::try_from(end).ok())
             .ok_or(BuildError::TooLarge { what: "lexeme bytes" })?;
-        self.lexeme_bytes.extend_from_slice(text.as_bytes(), &arena);
-        self.lexeme_ends.push(end, &arena);
+        self.lexeme_bytes.extend_from_slice(&arena, text.as_bytes());
+        self.lexeme_ends.push(&arena, end);
         let before = self.lexeme_heads.insert(&arena, hash, k);
-        self.chain.push(before.unwrap_or(NO_LEXEME), &arena);
+        self.chain.push(&arena, before.unwrap_or(NO_LEXEME));
         Ok(k)
     }
 }

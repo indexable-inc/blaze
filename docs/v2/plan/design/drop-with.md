@@ -64,8 +64,8 @@ error:
 with_brand(|brand| -> Result<usize, AllocFailure> {
     let alloc = BrandedAlloc::new(heap, brand);
     let mut xs = UnmanagedVec::new(); // 16 bytes, #[blaze::linear]
-    xs.try_push(10, &alloc)?;
-    xs.try_push(20, &alloc)?;         // on Err(?), compiler inserts xs.drop_with(&alloc)
+    xs.try_push(&alloc, 10)?;
+    xs.try_push(&alloc, 20)?;         // on Err(?), compiler inserts xs.drop_with(&alloc)
     Ok(xs.len())
     // scope exit: compiler inserts xs.drop_with(&alloc) before `alloc` drops
 })
