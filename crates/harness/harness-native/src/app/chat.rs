@@ -3449,8 +3449,8 @@ impl App {
                 .filter(|c| c.2 == sid)
                 .and_then(|(_, e, _)| w.entity_from_id(e).try_cloned::<&model::Cwd>())
                 .map(|c| c.s.as_str().to_owned())
-                .unwrap_or_else(|| home.clone());
-            match harness_native_render::inline::target(w, &t.tag, &cwd, &home) {
+                .unwrap_or_else(|| home.to_owned());
+            match harness_native_render::inline::target(w, &t.tag, &cwd, home) {
                 Ok(target) => target,
                 Err(why) => {
                     eprintln!("harness-native: chat {sid}: {why}");

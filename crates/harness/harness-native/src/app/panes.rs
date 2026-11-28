@@ -239,7 +239,7 @@ impl App {
         let o = self.world.entity_from_id(e);
         o.try_cloned::<&model::Cwd>()
             .or_else(|| o.parent().and_then(|p| p.try_cloned::<&model::Cwd>()))
-            .map(|c| tilde(c.s.as_str()))
+            .map(|c| tilde(self.config.home(), c.s.as_str()))
             .unwrap_or_default()
     }
 

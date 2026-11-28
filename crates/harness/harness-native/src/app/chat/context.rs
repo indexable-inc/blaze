@@ -82,7 +82,7 @@ fn lines(plate: View<'_>, c: &ContextUse, agent: &str, open: bool, pointer: (f32
                 let under = under_pointer(chart, &slices, pointer);
                 // In its middle: how full the window is, or the part under the pointer and its share.
                 let (big, small) = match under.and_then(|i| slices.get(i)) {
-                    Some(s) => (share(s.part.tokens, c.window), s.part.name.clone()),
+                    Some(s) => (share(s.part.tokens, c.window), s.part.name.as_str().to_owned()),
                     None => (share(c.used, c.window), "used".to_owned()),
                 };
                 if let Some(mid) = chart.part("mid") {

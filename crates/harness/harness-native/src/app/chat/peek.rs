@@ -321,7 +321,7 @@ impl App {
         let due = p.asked.is_none_or(|at| self.time - at >= REASK);
         if !p.refs.is_empty() && (fresh || new || due) {
             p.asked = Some(self.time);
-            self.link.github(p.refs.clone(), fresh);
+            self.link.github(&p.refs, fresh);
         }
     }
 
@@ -542,7 +542,8 @@ impl App {
                         }
                     }
                 }
-                Err(why) => lines.push(("why", "hn.PeekMeta", Line::Words(said(&why, alloc)))),
+                // `TargetError` is harness-native-render's, still on `core::fmt`: its `Display`, named.
+                Err(why) => lines.push(("why", "hn.PeekMeta", Line::Words(text_in(alloc, |out| out.put_display(&why))))),
             }
         }
         // The live view's seam, on the card: a link's page; nothing on any other card.
