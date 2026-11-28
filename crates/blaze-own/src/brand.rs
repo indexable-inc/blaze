@@ -127,7 +127,7 @@ impl<'id, A> BrandedAlloc<'id, A> {
 ///
 /// Individual allocations made through a `BrandedBump` are never deallocated one by one: the
 /// arena reclaims all of them in O(1) when reset or dropped. There is no public constructor:
-/// [`Arena::of`] and [`Arena::of_frame`] (and `Alloc::arena`) are the only ways to one, so a
+/// [`Arena::of`] and [`Arena::of_frame`] are the only ways to one, so a
 /// branded container's brand is always the lifetime its memory is borrowed for. (A generative
 /// `with_brand` brand paired with a bump handle let a `FrameVec<'id>` outlive the arena
 /// borrow, since `'id` was free of it; that constructor is gone.)
@@ -258,7 +258,7 @@ impl<'a> Brand<'a> {
 ///    other blocks do (point 2).
 /// 2. **A borrowed arena handle's blocks live for the borrow.** [`Bump<'a>`] is built only by
 ///    `Bump::of(&'a T)` with `T: Headed + BumpAlloc` (`alloc_ref.rs`, the one constructor;
-///    `Erased::bump` and [`Alloc::arena`] call it or check the same), and [`BumpAlloc`]'s
+///    `Erased::bump` calls it), and [`BumpAlloc`]'s
 ///    contract is that what a shared borrow of the arena hands out stays live while that borrow
 ///    does. [`Arena::of_frame`] takes `&'a T`, never an owned arena, so `'a` is a borrow.
 /// 3. **Nothing reclaims through a shared borrow.** blaze-mem's `Frame::reset`, `reset_to` and
@@ -350,8 +350,9 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
         self.alloc
     }
 
-    /// The erased handle, to call code not yet converted: a downgrade, counted with the
-    /// [`Alloc::expect_arena`] bridges until signatures take an `Arena`.
+    /// The erased handle, to call code that stays general (an allocator-generic callee, or one
+    /// a heap also reaches): a downgrade, one way. No route leads back from an `Alloc` to an
+    /// `Arena`; code that needs one takes it.
     #[inline]
     pub fn alloc(self) -> Alloc<'a> {
         self.alloc.alloc()

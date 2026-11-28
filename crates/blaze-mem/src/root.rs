@@ -1161,8 +1161,7 @@ impl SharedBump {
     }
 
     /// The arena as one, for blaze-own's arena containers: what they hold lives while it is
-    /// borrowed (its root frees in bulk at its drop). Its handle answers `Alloc::arena` with
-    /// `Some`.
+    /// borrowed (its root frees in bulk at its drop).
     #[inline]
     pub fn arena(&self) -> blaze_own::Arena<'_> {
         blaze_own::Arena::of_frame(self)

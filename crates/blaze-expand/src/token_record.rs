@@ -39,7 +39,7 @@
 use core::fmt;
 
 use blaze_own::{AVec, Alloc, Arena, FrameString, FrameVec};
-use blaze_tokens::{BuildError, NewToken, Origin, TokenRange, TokensBuilder, TokensBytes};
+use blaze_tokens::{BuildError, NewToken, Origin, TokenRange, TokensBuilder};
 
 use crate::{
     body::{parser_words, spell_token},
@@ -159,33 +159,29 @@ impl fmt::Display for TokenRecordError {
 impl core::error::Error for TokenRecordError {}
 
 impl Expansion<'_> {
-    /// The expansion's tokens as a blaze-tokens record in `alloc` (see the module's doc), its
+    /// The expansion's tokens as a blaze-tokens record in `arena` (see the module's doc), its
     /// origins counted in record tokens of the sources `maps` gives. Equal expansions with
     /// equal maps give equal bytes.
-    pub fn token_record<'b>(
-        &self,
-        maps: &OriginMaps<'_>,
-        alloc: Alloc<'b>,
-    ) -> Result<TokensBytes<'b>, TokenRecordError> {
-        token_record(&self.tokens, &self.origins, maps, alloc)
+    pub fn token_record<'b>(&self, arena: Arena<'b>, maps: &OriginMaps<'_>) -> Result<&'b [u8], TokenRecordError> {
+        token_record(arena, &self.tokens, &self.origins, maps)
     }
 }
 
-/// `stream`, whose token `i` came from `origins[i]`, as a blaze-tokens record in `alloc`, which
-/// must be a bump arena ([`Alloc::expect_arena`]: a heap panics, naming it).
+/// `stream`, whose token `i` came from `origins[i]`, as a blaze-tokens record in `arena`.
 pub fn token_record<'b>(
+    arena: Arena<'b>,
     stream: &TokenStream<'_>,
     origins: &[TokenOrigin],
     maps: &OriginMaps<'_>,
-    alloc: Alloc<'b>,
-) -> Result<TokensBytes<'b>, TokenRecordError> {
-    let parser = parser_words(stream, alloc);
+) -> Result<&'b [u8], TokenRecordError> {
+    // The parser's words stay general (blaze-expand body.rs `parser_words`: a heap reaches it
+    // too), so they take the arena's erased handle.
+    let parser = parser_words(stream, arena.alloc());
     let words = &parser.words[..parser.words.len() - parser::Tokens::PAD];
     let tokens = stream.tokens();
     assert_eq!(tokens.len(), origins.len(), "an expansion holds one origin per token");
     // The builder's columns, its lexeme table, this function's scratch and the record's bytes
-    // live in the caller's arena (the counted bridge: a heap here panics naming it).
-    let arena = alloc.expect_arena();
+    // live in the caller's arena.
     let mut out = TokensBuilder::new();
     // The stream's context table in its order: each parent is a root or an earlier node, so
     // node `k` of the stream is node `k` of the record.
@@ -243,7 +239,8 @@ pub fn token_record<'b>(
     for group in groups.iter() {
         out.group(arena, *group)?;
     }
-    Ok(out.finish(arena)?)
+    let record: &'b [u8] = out.finish(arena)?;
+    Ok(record)
 }
 
 /// What every record token is made with: the stream's parser words, its origins, the sources'

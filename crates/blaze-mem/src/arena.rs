@@ -304,8 +304,7 @@ impl<'a> ArenaLocal<'a> {
 
     /// The local as a `blaze_own::Arena`, for blaze-own's arena containers (`FrameVec`,
     /// `FrameString`, `FrameMap`, `Arena::put`): what they hold lives while the local is
-    /// borrowed (its blocks live as long as the arena, longer still). Its handle answers
-    /// `Alloc::arena` with `Some`.
+    /// borrowed (its blocks live as long as the arena, longer still).
     #[inline]
     pub fn as_arena(&self) -> blaze_own::Arena<'_> {
         blaze_own::Arena::of_frame(self)

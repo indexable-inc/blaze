@@ -16,7 +16,7 @@
 use core::fmt;
 use core::mem::size_of;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Arena, Vec};
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts};
 use blaze_leb128::LebError;
@@ -272,18 +272,20 @@ impl<'a> Columns<'a> {
 }
 
 impl Expansion<'_> {
-    /// The expansion as a record: one blaze-format buffer of [`EXPANSION_SCHEMA`] in `alloc`,
+    /// The expansion as a record: one blaze-format buffer of [`EXPANSION_SCHEMA`] in `arena`,
     /// its columns and its token record ([`Expansion::token_record`], its origins counted in
     /// record tokens of the sources `maps` gives). Equal expansions with equal maps give equal
     /// bytes; a token whose source `maps` lacks is refused by name.
     pub fn write_record<'b>(
         &self,
+        arena: Arena<'b>,
         maps: &OriginMaps<'_>,
-        alloc: Alloc<'b>,
     ) -> Result<RecordBytes<'b>, TokenRecordError> {
-        let tokens = self.token_record(maps, alloc)?;
+        let tokens = self.token_record(arena, maps)?;
+        // The columns and the buffer stay general (`write_columns`, `finish_expansion`).
+        let alloc = arena.alloc();
         let c = Columns { columns: self.write_columns(alloc) };
-        Ok(finish_expansion(&c, &tokens, alloc))
+        Ok(finish_expansion(&c, tokens, alloc))
     }
 
     /// The record's columns, each its own bytes in `alloc`, before any root: what a kept

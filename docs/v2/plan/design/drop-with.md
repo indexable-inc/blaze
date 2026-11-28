@@ -156,9 +156,9 @@ Where the arena comes from:
 - `testing::with_arena(|arena| ..)` and the resettable `TestArena` (bstd's `test::with_arena`), for
   each case of a simulation test.
 
-`Alloc::arena()`/`expect_arena()` still bridge an `Alloc` that is a bump. The owner's 17:04
-decision deletes them ([unmanaged-conversion.md](unmanaged-conversion.md)), and new code does not
-call them.
+No route leads from an `Alloc` back to an `Arena`: the bridge `Alloc::arena()`/`expect_arena()`
+is deleted (owner, 17:04; [unmanaged-conversion.md](unmanaged-conversion.md)). Code that needs an
+arena takes one; `arena.alloc()` downgrades it for a general callee.
 
 The first ports are `blaze-tokens`' builder, `blaze-expand`'s token record and `blaze-cond` (every
 column a `FrameVec`; its cfg readers allocate nothing). The lane contract is `UNMANAGED-RULES-v3`
@@ -381,9 +381,12 @@ measured file); the rest was syntax.
   - bstd's `arena` module and `test::with_arena`;
   - ports of `blaze-tokens`, `blaze-expand`'s token record and `blaze-cond`.
 
-  `Alloc::arena`/`expect_arena` still exist and are to be deleted (owner, 17:04).
+  - `FrameVec<u8>::sink(&arena)`, a `FrameBytes` with its `blaze_format::cursor::Put` impl;
+  - `ToValue` for `FrameVec`, `FrameString`, `FrameBox`, `FrameSortedMap` and `FrameSortedSet`.
+
+  `Alloc::arena`/`expect_arena` are deleted (owner, 17:04).
 - **Not built:** an arena B-tree (decided against: see the type row), arena forms of `Soa` and
-  `Paths`, `FrameVec<u8>`'s `blaze_format::cursor::Put` sink, and `ToValue` for the frame types.
+  `Paths`, and `ToValue` for `FrameMap` / `FrameSet` (their hash order would reach the value).
 - **Built (`crates/blaze-own`):** `Brand<'id>`, `with_brand`, `BrandedAlloc<'id, A>`,
   `BrandedBump<'id, A>`, `DropWith<C>` (with impls for `Option<T>`, `Result<T, E>`, `(T, U)`),
   sealed `LenIdx` (`u16`, `u32`, `usize`), `FrameVec<'id, T, I = u32>`,

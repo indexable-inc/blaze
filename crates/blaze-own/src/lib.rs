@@ -69,7 +69,6 @@
 //! | `fn_traits`, `unboxed_closures` | `FnOnce`, `FnMut` and `Fn` for a [`Box`] of a [`CallOnce`] closure, so a boxed one-shot closure is called as `b(x)` |
 //! | `tuple_trait` | the `Tuple` bound on those impls' argument lists |
 //! | `min_specialization` | the fast paths of [`spec`]: a block copy for `TrivialClone` values, a byte search for bytes, one reservation for an iterator of known length; each impl in the sound subset (its notes) |
-//! | `rustc_attrs` | `#[rustc_unsafe_specialization_marker]` on [`BumpAlloc`], so an allocator's header table says whether it is a bump arena ([`Alloc::arena`]); its impls hold for every lifetime (its contract) |
 //! | `trivial_clone` | `core::clone::TrivialClone`, the specialization trait of a type whose clone is a bitwise copy (every `#[derive(Clone, Copy)]` and core's `Copy` types), which the block copies specialize on |
 //! | `trusted_len` | `core::iter::TrustedLen`, the marker of an iterator whose `size_hint` is exact, which `extend` and `collect_in` specialize on; implemented for this crate's exact iterators |
 //! | `register_tool`, `custom_inner_attributes` | `#![blaze::trust]`, blaze's lint attribute; inert under rustc |
@@ -98,12 +97,7 @@
 // The fast paths of `spec`: one block copy or one byte search where a generic method would go
 // element by element.
 #![feature(min_specialization, trusted_len, trivial_clone)]
-// `BumpAlloc` as a specialization marker: `Alloc::arena`'s flag.
-#![feature(rustc_attrs)]
-#![allow(
-    internal_features,
-    reason = "`min_specialization`, within the subset std itself uses (`spec`); `rustc_attrs` for `BumpAlloc`'s marker"
-)]
+#![allow(internal_features, reason = "`min_specialization`, within the subset std itself uses (`spec`)")]
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 // Rule 83's defaulted tunables in an options struct.

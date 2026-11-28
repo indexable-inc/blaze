@@ -1014,10 +1014,10 @@ fn a_type_edit_keeps_the_surface_and_a_name_edit_moves_it() {
 /// source): what `outline_token_record` reads.
 fn token_record_of(text: &str) -> Aligned {
     // The test arena: blaze-expand's token record is arena-lived.
-    let alloc = blaze_own::testing::arena().alloc();
-    let stream = blaze_expand::lex(text, Edition::E2024, alloc).expect("the fixture lexes");
+    let arena = blaze_own::testing::arena();
+    let stream = blaze_expand::lex(text, Edition::E2024, arena.alloc()).expect("the fixture lexes");
     let origins = vec![blaze_expand::TokenOrigin::Made(blaze_expand::Transparency::Transparent); stream.len()];
-    let record = blaze_expand::token_record(&stream, &origins, &blaze_expand::OriginMaps::NONE, alloc)
+    let record = blaze_expand::token_record(arena, &stream, &origins, &blaze_expand::OriginMaps::NONE)
         .expect("a lexed fixture makes a token record");
     Aligned::copy_from(&record)
 }

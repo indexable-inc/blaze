@@ -1,5 +1,5 @@
 //! The arena-lived containers that do not carry their allocator (`UNMANAGED-RULES.md`):
-//! [`Arena`] and its `put` family, [`Alloc::arena`]'s flag, and `FrameVec`'s added methods,
+//! [`Arena`] and its `put` family, and `FrameVec`'s added methods,
 //! `FrameString` and `FrameDeque`, each against its std model with `Token`s counting the drops,
 //! over a [`CountingBump`] that counts every `deallocate`, `grow` and `shrink` an arena
 //! container must never make (`Arena`'s point 1), and each with one planted bug its oracle
@@ -29,15 +29,15 @@ use std::{
     collections::VecDeque as StdDeque,
     format,
     panic::{AssertUnwindSafe, catch_unwind},
-    string::{String as StdString, ToString},
+    string::String as StdString,
     vec::Vec as StdVec,
 };
 
 use blaze_sim::{Broke, Tape};
 
-use super::{Counting, Token, bounds, cases, panics, same, tokens};
+use super::{Token, bounds, cases, panics, same, tokens};
 use crate::{
-    Alloc, AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameLists, FrameSortedMap, FrameSortedSet, FrameString, FrameTexts,
+    AllocFailure, Arena, Erased, FrameBox, FrameDeque, FrameLists, FrameSortedMap, FrameSortedSet, FrameString, FrameTexts,
     FrameVec, Inline,
     plant::{self, Plant},
     testing::{self, CountingBump, TestArena, TestArenaOpts},
@@ -78,47 +78,6 @@ fn arena_handles_are_small_and_keep_their_niches() {
     assert_eq!(size_of::<crate::FrameSink<'_, '_>>(), 16);
     assert_eq!(size_of::<FrameDeque<'_, u64>>(), 24);
     assert_eq!(size_of::<Option<FrameDeque<'_, u64>>>(), 24);
-}
-
-/// `Alloc::arena` is `Some` exactly for a bump arena's handle: the flag of the header's table.
-#[test]
-fn alloc_arena_is_some_only_for_a_bump_arena() {
-    // A test frame: the process's test bump, an `Erased<TestBump>`.
-    assert!(testing::bump().alloc().arena().is_some(), "the test bump's handle is an arena");
-    // An `Inline` buffer's, through `Erased`.
-    let inline = Inline::<256>::new();
-    let erased = Erased::new(&inline);
-    let arena = erased.handle().arena().expect("an `Erased<&Inline>` is a bump arena");
-    let mut v = FrameVec::<u64>::new();
-    v.push(&arena, 7);
-    assert!(inline.used() >= 8, "the arena it gave allocates from the same buffer");
-    // A counting bump over it: still an arena.
-    let counted = Erased::new(CountingBump::new(&inline));
-    assert!(counted.handle().arena().is_some());
-    // The heap: not one.
-    assert!(testing::heap().alloc().arena().is_none(), "the heap is not a bump arena");
-    // A general allocator, counted: not one, though `Erased` wraps both.
-    let general = Counting::new();
-    let erased = Erased::new(&general);
-    assert!(erased.handle().arena().is_none(), "a counting general allocator is not a bump arena");
-}
-
-#[test]
-fn expect_arena_names_the_allocator_and_the_caller() {
-    let general = Counting::new();
-    let erased = Erased::new(&general);
-    let handle: Alloc<'_> = erased.handle();
-    let panic = catch_unwind(AssertUnwindSafe(|| handle.expect_arena())).expect_err("a general allocator is refused");
-    let message = panic
-        .downcast_ref::<StdString>()
-        .cloned()
-        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-        .expect("a text panic");
-    assert!(message.contains("expect_arena"), "names the call: {message}");
-    assert!(message.contains("Counting"), "names the allocator's type: {message}");
-    assert!(message.contains("not a bump arena"), "says why: {message}");
-    // The caller is the panic's location (`#[track_caller]` on `expect_arena` and its cold
-    // path), which the panic hook prints beside the message.
 }
 
 #[test]

@@ -6,7 +6,8 @@ date: 2026-11-27
 # Unmanaged conversion: one batch, no bridge
 
 Owner decision, 2026-11-27 17:04: "delete bridge and just change all code to the form we want".
-`Alloc::arena()` and `Alloc::expect_arena()` (`crates/blaze-own/src/alloc_ref.rs`) go. A
+`Alloc::arena()` and `Alloc::expect_arena()` (`crates/blaze-own/src/alloc_ref.rs`) are gone
+(the first step, below: no route leads from an `Alloc` back to an `Arena`). A
 function that builds arena-lived collections RECEIVES `arena: Arena<'a>`. HEAP-lived data keeps
 `Vec<T, A>`. The forms and methods are the v3 contract's (the lane scratchpad's
 `UNMANAGED-RULES-v3.md`; its section 8 is the old-form to new-form table with M/J marks); the
@@ -211,25 +212,34 @@ The rules target the family already on the branch:
 - `bstd::arena` (7f660bf057);
 - `testing::with_arena`.
 
-What is left is v3 section 7:
+v3 section 7, built by the first step (branch `dedup-1127`):
 
-- `FrameVec<'a, u8>::sink` with its `blaze_format::cursor::Put` impl;
-- `ToValue` for the Frame types;
-- `Frame: Headed`;
-- deleting `Alloc::arena` / `expect_arena` (`crates/blaze-own/src/alloc_ref.rs:422`, `:437`).
+- `FrameVec<'a, u8>::sink(&arena)` gives a `FrameBytes`, with its `blaze_format::cursor::Put`
+  impl (`crates/blaze-own/src/frame_bytes.rs`, `crates/blaze-format/src/cursor/frame.rs`);
+  `TokensBuilder::finish(arena)` returns the record as `&'b mut [u8]` in the arena;
+- `ToValue` for `FrameVec`, `FrameString`, `FrameBox`, `FrameSortedMap` and `FrameSortedSet`
+  (`crates/blaze-data/src/frame_types.rs`); none for `FrameMap` / `FrameSet`, whose hash order
+  would reach the value;
+- `Frame: Headed` (a45a2073ec);
+- `Alloc::arena` / `expect_arena` deleted, with the header table's `arena` and `type_name`
+  entries, `IsArena` and `BumpAlloc`'s specialization marker (`rustc_attrs` is off).
 
-The bridge has 12 uses:
+The bridge's uses went so:
 
-- **The one production use**, `crates/blaze-expand/src/token_record.rs:188`: it takes
-  `arena: Arena<'b>` first and its two callers pass theirs. The driver writes this.
-- **Six test asserts in blaze-own**, `crates/blaze-own/src/tests/arena.rs:87`, `:91`, `:97`,
-  `:99`, `:103` and `:111` (the `expect_arena` panic test): they are deleted. That a bump
-  gives an `Arena` and a heap gives none is now a fact of the types.
-- **Five asserts in blaze-mem**, `crates/blaze-mem/src/frame.rs:2679`, `:2680`, `:2689`, `:2694`
-  and `:2696`: they are deleted. The `frame.arena()` / `shared.arena()` / `local.as_arena()`
-  lines above them stay.
+- **The one production use**, `crates/blaze-expand/src/token_record.rs`: `token_record`,
+  `Expansion::token_record`, `Expansion::write_record`, `kept::write_entry` and
+  `Failed::write_record` take `arena: Arena<'b>` first and return the token record as
+  `&'b [u8]`; the general callees (`parser_words`, `write_columns`, the record buffer) get
+  `arena.alloc()`. Two callers outside blaze-expand still pass an `Alloc`: blaze-scope
+  `names_record.rs` `failed_section` (the driver converts it with `encode`) and `resolve.rs`
+  `expand_call`'s `write_entry` (its `alloc` is a call scratch's: `CallScratch` hands an
+  `Arena<'_>` once the five `call_scratch` impls give `erased.arena()`).
+- **Two tests in blaze-own** (`tests/arena.rs`) are deleted: that a bump gives an `Arena` and a
+  heap gives none is now a fact of the types.
+- **The blaze-mem asserts** (`frame.rs`) are replaced by a test that `frame.arena()`,
+  `shared.arena()` and `local.as_arena()` each give a working arena.
 
-`.arena()` on `Erased`, `Frame`, `CountingBump` and `TestArena` is not the bridge.
+`.arena()` on `Erased`, `Frame`, `CountingBump` and `TestArena` was never the bridge.
 
 The 22 functions the classification lists in these crates are the allocator's own code (`Bump`'s
 `Allocator` impl, `crates/blaze-own/src/alloc_ref.rs:708`) and blaze-mem's generic `OsString` /

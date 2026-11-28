@@ -72,10 +72,6 @@ pub struct Table {
     /// Why the allocator is full, if it is ([`Describe::refusal`]): what a handle's owner reads
     /// after a refused take, and what [`fail_in`](crate::error) prints.
     pub refusal: unsafe fn(header: NonNull<Header>) -> Option<Full>,
-    /// Whether the allocator is a bump arena ([`BumpAlloc`]): what [`Alloc::arena`] checks.
-    pub arena: fn() -> bool,
-    /// The allocator's type, for a message ([`Alloc::expect_arena`]'s).
-    pub type_name: fn() -> &'static str,
     /// Who the allocator is, if it says ([`Describe::who`]).
     pub who: unsafe fn(header: NonNull<Header>) -> Option<Who>,
     /// Grows the arena's newest block where it lies, if `ptr`'s block is it
@@ -246,35 +242,9 @@ pub unsafe trait Headed: Allocator {}
 /// container backed by `Self` leaks nothing past the arena's own life (it reclaims in bulk on
 /// drop or reset). For a borrowing type (`&A`, `ArenaLocal<'x>`) the borrow it holds is the one
 /// meant. This is what makes [`crate::Arena`]'s brand the borrow's lifetime (its point 2).
-///
-/// The impl must hold for every lifetime in `Self` (never `impl BumpAlloc for Foo<'static>`
-/// alone): the trait is a specialization marker ([`Alloc::arena`]'s flag), and specialization
-/// cannot tell lifetimes apart.
-#[rustc_unsafe_specialization_marker]
+/// An erased [`Alloc`] does not say whether it is one: code that needs an arena takes an
+/// [`Arena`] (made from the `T: BumpAlloc` by [`Bump::of`] / [`Arena::of_frame`]).
 pub unsafe trait BumpAlloc: Allocator {}
-
-/// Whether a type is a bump arena: the flag of its header's table ([`Table::arena`]).
-trait IsArena {
-    fn is_arena() -> bool;
-}
-
-impl<T: Allocator + ?Sized> IsArena for T {
-    #[inline]
-    default fn is_arena() -> bool {
-        false
-    }
-}
-
-// Sound under `min_specialization`: `BumpAlloc` is a specialization marker with no items, and
-// its contract keeps every impl free of lifetime conditions (above), so the specialized answer
-// never depends on a lifetime codegen erases. `TrivialClone`, which `spec` specializes on, is
-// the same kind of marker.
-impl<T: BumpAlloc + ?Sized> IsArena for T {
-    #[inline]
-    fn is_arena() -> bool {
-        true
-    }
-}
 
 // SAFETY: delegating through a shared reference preserves the arena's bulk-reclamation contract.
 unsafe impl<A: BumpAlloc + ?Sized> BumpAlloc for &A {}
@@ -293,8 +263,6 @@ impl<T: Headed> Entries for T {
         grow_zeroed: grow_zeroed::<T>,
         shrink: shrink::<T>,
         refusal: refusal::<T>,
-        arena: <T as IsArena>::is_arena,
-        type_name: core::any::type_name::<T>,
         who: who::<T>,
         extend_top: extend_top::<T>,
     };
@@ -411,51 +379,6 @@ impl<'a> Alloc<'a> {
         // SAFETY: the header is live and not mutably borrowed while the handle exists
         // (invariant 3).
         unsafe { self.header.as_ref() }.table
-    }
-
-    /// The bridge for code that still holds the erased handle: `Some` exactly when this
-    /// allocator is a bump arena (its table's [`Table::arena`] flag, true for every
-    /// `T: Headed + BumpAlloc`, so for [`Bump::of`]'s and an [`Erased<A: BumpAlloc>`]'s
-    /// handle). Counted by a ratchet that only falls; deleted when signatures take an
-    /// [`Arena`].
-    #[inline]
-    pub fn arena(self) -> Option<Arena<'a>> {
-        if (self.table().arena)() {
-            // The handle heads a `T: Headed + BumpAlloc` its table was made for (invariant 1,
-            // and the flag is `T`'s) and borrows it for `'a` (invariant 3): what `Bump::of`
-            // would make of the `&'a T`.
-            Some(Arena::of(Bump { alloc: self }))
-        } else {
-            None
-        }
-    }
-
-    /// [`Alloc::arena`], or a panic naming the allocator (its [`Describe::who`] when it keeps
-    /// one, and its type) and the caller.
-    #[inline]
-    #[track_caller]
-    pub fn expect_arena(self) -> Arena<'a> {
-        match self.arena() {
-            Some(arena) => arena,
-            None => not_an_arena(self),
-        }
-    }
-}
-
-/// [`Alloc::expect_arena`]'s panic.
-#[cold]
-#[inline(never)]
-#[track_caller]
-fn not_an_arena(alloc: Alloc<'_>) -> ! {
-    let type_name = (alloc.table().type_name)();
-    match alloc.who() {
-        Some(who) => panic!(
-            "blaze_own: `Alloc::expect_arena`: `{}` (made at {}, a `{type_name}`) is not a bump arena: hand this code a frame's or an arena's handle",
-            who.name, who.at
-        ),
-        None => panic!(
-            "blaze_own: `Alloc::expect_arena`: the allocator, a `{type_name}`, is not a bump arena: hand this code a frame's or an arena's handle"
-        ),
     }
 }
 

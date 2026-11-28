@@ -342,8 +342,7 @@ impl Frame {
 
     /// The frame as an arena, for blaze-own's arena containers (`FrameVec`, `FrameString`,
     /// `FrameMap`, `Arena::put`): what they hold lives while the frame is borrowed, and a reset
-    /// (which takes `&mut self`) cannot happen meanwhile. Its handle (`arena.alloc()`) answers
-    /// `Alloc::arena` with `Some`.
+    /// (which takes `&mut self`) cannot happen meanwhile.
     #[inline]
     pub fn arena(&self) -> Arena<'_> {
         Arena::of_frame(self)
@@ -2669,30 +2668,34 @@ mod tests {
         assert!(huge.chunks >= 2 && huge.spans >= 2, "256 cores got {huge:?}");
     }
 
-    /// A frame, a shared bump and an arena's local are arenas: their handles (through their
-    /// `arena()` routes and `Alloc::of`) answer `Alloc::arena` with `Some` and say who they
-    /// are; the heap's handle answers `None`.
+    /// A frame, a shared bump and an arena's local each give a working arena (`frame.arena()`,
+    /// `shared.arena()`, `local.as_arena()`): an arena container grows in it, the bytes come
+    /// from that allocator, and its handle says who it is.
     #[test]
-    fn a_frame_is_an_arena_and_the_heap_is_not() {
+    fn a_frame_shared_bump_and_local_give_working_arenas() {
         let frame = Frame::new(Tag::Other).expect("a frame");
         let arena = frame.arena();
-        assert!(arena.alloc().arena().is_some(), "a frame's handle is an arena");
-        assert!(blaze_own::Alloc::of(&frame).arena().is_some(), "and so is `Alloc::of`'s");
         let mut v = blaze_own::FrameVec::<u64>::new();
-        v.push(&arena, 7);
-        assert!(frame.used() >= 8, "the arena allocates from the frame");
+        for n in 0..64 {
+            v.push(&arena, n);
+        }
+        assert!(v.iter().copied().eq(0..64), "what was pushed, in order");
+        assert!(frame.used() >= 64 * 8, "the arena allocates from the frame");
+        let text = arena.put_str("in the frame");
+        assert_eq!(&*text, "in the frame");
         let who = Describe::who(&arena.alloc()).expect("a frame's handle says who it is");
         assert_eq!(who.name, Frame::who(&frame).name);
         assert_eq!(who.at, Frame::who(&frame).at, "where it was made");
 
         let shared = crate::SharedBump::new(1 << 20, Tag::Other).expect("a shared bump");
-        assert!(shared.arena().alloc().arena().is_some(), "a shared bump's handle is an arena");
+        let mut s = blaze_own::FrameString::new();
+        s.push_str(&shared.arena(), "shared");
+        assert_eq!(s.as_str(), "shared");
         assert!(Describe::who(&shared.arena().alloc()).is_some(), "and says who it is");
 
         let pool = crate::Arena::new(Tag::Other);
         let local = pool.local();
-        assert!(local.as_arena().alloc().arena().is_some(), "an arena's local's handle is an arena");
-
-        assert!(blaze_own::testing::heap().alloc().arena().is_none(), "the heap is not an arena");
+        let placed = local.as_arena().put_slice(&[1u32, 2, 3]);
+        assert_eq!(&placed[..], &[1u32, 2, 3][..]);
     }
 }

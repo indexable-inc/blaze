@@ -1503,10 +1503,10 @@ fn same_maps() -> blaze_expand::OriginMaps<'static> {
 #[test]
 fn an_expansion_record_reads_back_equal_and_rewrites_equal_bytes() {
     for exp in varied_expansions() {
-        let bytes = exp.write_record(&same_maps(), blaze_own::testing::arena().alloc()).expect("its tokens make a token record");
+        let bytes = exp.write_record(blaze_own::testing::arena(), &same_maps()).expect("its tokens make a token record");
         let read = Expansion::read_record(&bytes, blaze_own::testing::heap().alloc()).expect("a written record reads back");
         assert!(read == exp, "{exp:?} read back as {read:?}");
-        let again = read.write_record(&same_maps(), blaze_own::testing::arena().alloc()).expect("its tokens make a token record");
+        let again = read.write_record(blaze_own::testing::arena(), &same_maps()).expect("its tokens make a token record");
         assert_eq!(again[..], bytes[..]);
         // A buffer cut short is refused, never read.
         let cut = Expansion::<'static>::read_record(&bytes[..bytes.len() - 1], blaze_own::testing::heap().alloc());
@@ -1576,7 +1576,7 @@ fn a_macro_definition_reads_back_from_its_records() {
 #[test]
 fn an_expansion_record_refuses_a_token_entry_it_does_not_write() {
     let exp = call_fn(&builtin(BuiltinFn::Stringify), "a", &TestCx::new());
-    let mut bytes = exp.write_record(&same_maps(), blaze_own::testing::arena().alloc()).expect("its tokens make a token record");
+    let mut bytes = exp.write_record(blaze_own::testing::arena(), &same_maps()).expect("its tokens make a token record");
     // The one token, an unsuffixed string literal standing alone: tag 2, kind 4 at bit 5.
     let word = (2u32 | 4 << 5).to_le_bytes();
     let at = bytes
@@ -2544,7 +2544,7 @@ fn local_inner_mark_stamps_def_tokens_and_survives_metavar_forwarding_and_record
     let stream_back = TokenStream::read_record(&stream_rec, alloc).expect("stream record reads");
     assert_eq!(stream_back, outer_exp.tokens);
     let sources = SourceIndexes::of(&outer_def, &outer_call, alloc);
-    let exp_rec = outer_exp.write_record(&sources.maps(), alloc).expect("expansion record writes");
+    let exp_rec = outer_exp.write_record(blaze_own::testing::arena(), &sources.maps()).expect("expansion record writes");
     let exp_back = Expansion::read_record(&exp_rec, alloc).expect("expansion record reads");
     assert_eq!(exp_back, outer_exp);
     let _ = OriginMaps::NONE;
