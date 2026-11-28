@@ -687,24 +687,24 @@ pub fn now_ns() -> u64 {
 /// first call, safe to call inside `malloc`/`free` wrappers).
 #[inline]
 pub fn current_thread_id() -> u32 {
-    std::thread_local! {
-        static CACHED_TID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    // The launcher's own thread-local (the language's, as `std::thread_local!` with a const
+    // initializer and no destructor is): one word in the thread's static TLS block.
+    #[thread_local]
+    static CACHED_TID: core::cell::Cell<u32> = core::cell::Cell::new(0);
+    let cell = &CACHED_TID;
+    let cached = cell.get();
+    if cached != 0 {
+        return cached;
     }
-    CACHED_TID.with(|cell| {
-        let cached = cell.get();
-        if cached != 0 {
-            return cached;
-        }
-        #[cfg(target_os = "macos")]
-        let raw = blaze_sys::posix::thread::pthread_self() as usize as u64;
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: `pthread_self` returns the calling thread's opaque handle.
-        let raw = unsafe { libc::pthread_self() } as u64;
-        let mixed = ((raw >> 32) ^ raw).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let id = ((mixed >> 32) as u32) | 1;
-        cell.set(id);
-        id
-    })
+    #[cfg(target_os = "macos")]
+    let raw = blaze_sys::posix::thread::pthread_self() as usize as u64;
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: `pthread_self` returns the calling thread's opaque handle.
+    let raw = unsafe { libc::pthread_self() } as u64;
+    let mixed = ((raw >> 32) ^ raw).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let id = ((mixed >> 32) as u32) | 1;
+    cell.set(id);
+    id
 }
 
 /// Default Go/YourKit-style allocation byte-sampling stride (64 KiB). Set to `0` for exact
@@ -724,13 +724,14 @@ pub fn alloc_sample_bytes() -> u64 {
     ALLOC_SAMPLE_BYTES.load(Ordering::Relaxed)
 }
 
-std::thread_local! {
-    /// Shared per-thread re-entrancy guard across both Rust `__rust_alloc*` slot hooks and
-    /// `ObservedBind` C `malloc`/`free` wrappers so Rust -> `System` -> `malloc` is counted
-    /// once (never double-counted) and internal hook code never recurses.
-    static IN_ALLOC_HOOK: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    static ALLOC_SAMPLE_BUDGET: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-}
+/// Shared per-thread re-entrancy guard across both Rust `__rust_alloc*` slot hooks and
+/// `ObservedBind` C `malloc`/`free` wrappers so Rust -> `System` -> `malloc` is counted
+/// once (never double-counted) and internal hook code never recurses. The language's
+/// thread-local (no destructor, so reachable to the thread's last instruction).
+#[thread_local]
+static IN_ALLOC_HOOK: core::cell::Cell<bool> = core::cell::Cell::new(false);
+#[thread_local]
+static ALLOC_SAMPLE_BUDGET: core::cell::Cell<u64> = core::cell::Cell::new(0);
 
 /// RAII re-entrancy guard for allocation hooks (returns `None` when already inside an alloc hook).
 pub struct AllocHookGuard {
@@ -740,7 +741,7 @@ pub struct AllocHookGuard {
 impl Drop for AllocHookGuard {
     #[inline]
     fn drop(&mut self) {
-        IN_ALLOC_HOOK.with(|flag| flag.set(false));
+        IN_ALLOC_HOOK.set(false);
     }
 }
 
@@ -748,14 +749,12 @@ impl Drop for AllocHookGuard {
 /// `__rust_alloc` calling `std::alloc::System` → libc `malloc`, preventing double-counting).
 #[inline]
 pub fn try_enter_alloc_hook() -> Option<AllocHookGuard> {
-    IN_ALLOC_HOOK.with(|flag| {
-        if flag.get() {
-            None
-        } else {
-            flag.set(true);
-            Some(AllocHookGuard { _private: () })
-        }
-    })
+    if IN_ALLOC_HOOK.get() {
+        None
+    } else {
+        IN_ALLOC_HOOK.set(true);
+        Some(AllocHookGuard { _private: () })
+    }
 }
 
 /// Byte-budget sampling decision shared by `__rust_alloc*` slot hooks and `ObservedBind`.
@@ -766,16 +765,15 @@ pub fn should_sample_alloc(bytes: usize) -> bool {
     if stride == 0 {
         return true;
     }
-    ALLOC_SAMPLE_BUDGET.with(|budget| {
-        let acc = budget.get().saturating_add(bytes as u64);
-        if acc >= stride {
-            budget.set(acc % stride);
-            true
-        } else {
-            budget.set(acc);
-            false
-        }
-    })
+    let budget = &ALLOC_SAMPLE_BUDGET;
+    let acc = budget.get().saturating_add(bytes as u64);
+    if acc >= stride {
+        budget.set(acc % stride);
+        true
+    } else {
+        budget.set(acc);
+        false
+    }
 }
 
 /// Captures up to 3 return-address frames by walking the AArch64 `x29` frame-pointer chain

@@ -630,11 +630,13 @@ pub unsafe extern "C" fn span_exit() {
     )
 }
 
+/// The thread's shadow stack of spans: the language's thread-local (no destructor: a
+/// `ShadowStack` is plain words, so it is reachable to the thread's last instruction, as the
+/// `std::thread_local!` with a const initializer it replaces was).
 #[cfg(target_arch = "aarch64")]
-std::thread_local! {
-    static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
-        const { core::cell::RefCell::new(blaze_launch::telemetry::ShadowStack::new()) };
-}
+#[thread_local]
+static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
+    core::cell::RefCell::new(blaze_launch::telemetry::ShadowStack::new());
 
 #[cfg(target_arch = "aarch64")]
 extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
@@ -642,8 +644,8 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
     let slot = blaze_launch::Slot(unsafe { ((stub + 8) as *const u64).read() } as u32);
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
-    let outcome = SHADOW.try_with(|cell| {
-        let mut stack = cell.borrow_mut();
+    let outcome = {
+        let mut stack = SHADOW.borrow_mut();
         stack.enter(slot, real_lr as u64, caller_sp as u64, ts, |unwound| {
             crate::telemetry::record_unwound_span();
             crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
@@ -655,9 +657,9 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
                 unwound.parent,
             ));
         })
-    });
+    };
     match outcome {
-        Ok(blaze_launch::telemetry::EnterOutcome::Hooked { span, parent }) => {
+        blaze_launch::telemetry::EnterOutcome::Hooked { span, parent } => {
             crate::telemetry::emit_lossy(crate::telemetry::Event::span_enter(
                 tid,
                 slot,
@@ -668,11 +670,10 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
             ));
             span_exit as *const () as usize
         }
-        Ok(blaze_launch::telemetry::EnterOutcome::Overflow) => {
+        blaze_launch::telemetry::EnterOutcome::Overflow => {
             crate::telemetry::record_shadow_overflow();
             0
         }
-        Err(_) => 0,
     }
 }
 
@@ -680,8 +681,8 @@ extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize
 extern "C" fn span_leave(current_sp: usize) -> usize {
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
-    let left = SHADOW.try_with(|cell| {
-        let mut stack = cell.borrow_mut();
+    let left = {
+        let mut stack = SHADOW.borrow_mut();
         stack.leave(current_sp as u64, ts, |unwound| {
             crate::telemetry::record_unwound_span();
             crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
@@ -693,9 +694,9 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
                 unwound.parent,
             ));
         })
-    });
+    };
     match left {
-        Ok(Ok(span)) => {
+        Ok(span) => {
             crate::telemetry::emit_lossy(crate::telemetry::Event::span_exit(
                 tid,
                 span.slot,
@@ -713,7 +714,7 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
 
 /// Ends this launcher process with `SIGABRT` from one shared site.
 pub(crate) fn abort_process() -> ! {
-    std::process::abort()
+    blaze_sys::posix::signal::abort()
 }
 
 /// Restores every `[fp + 8] == span_exit` saved return address on the current thread's AArch64
@@ -731,11 +732,8 @@ pub fn restore_unwind_frames() -> usize {
     // SHADOW_DEPTH).
     let mut drained = [0u64; blaze_launch::telemetry::SHADOW_DEPTH];
     let mut drained_len = 0usize;
-    let _ = SHADOW.try_with(|cell| {
-        let mut stack = cell.borrow_mut();
-        if stack.depth() == 0 {
-            return;
-        }
+    let mut stack = SHADOW.borrow_mut();
+    if stack.depth() != 0 {
         stack.unwind_all(ts, |u| {
             if drained_len < drained.len() {
                 drained[drained_len] = u.real_lr;
@@ -751,7 +749,8 @@ pub fn restore_unwind_frames() -> usize {
                 u.parent,
             ));
         });
-    });
+    }
+    drop(stack);
     if drained_len == 0 {
         return 0;
     }

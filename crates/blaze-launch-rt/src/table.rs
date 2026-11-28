@@ -99,10 +99,11 @@ pub struct Shared {
     native_inits_count: AtomicU32,
 }
 
-thread_local! {
-    /// The id of the thread, once it began as a [`Mutator`]; else 0.
-    static CURRENT: Cell<u64> = const { Cell::new(0) };
-}
+/// The id of the thread, once it began as a [`Mutator`]; else 0. The language's thread-local
+/// (no destructor): one word of the thread's static TLS block, readable to the thread's last
+/// instruction, so a stub firing as the thread ends still reads it (no `try_with` needed).
+#[thread_local]
+static CURRENT: Cell<u64> = Cell::new(0);
 
 impl Shared {
     /// `table` is the address of `slots` words, `stubs` that of the stub region's head and
@@ -273,7 +274,7 @@ impl Birth {
     /// Called on the new thread, first thing.
     pub fn begin(mut self) -> Mutator {
         let thread = self.thread;
-        CURRENT.with(|it| it.set(thread.0));
+        CURRENT.set(thread.0);
         match self.shared.take() {
             Some(shared) => Mutator { shared, thread, clear: Cell::new(None), here: PhantomData },
             // `shared` is `Some` from `Shared::birth` until this call, which consumes `self`.
@@ -338,7 +339,7 @@ impl Drop for Mutator {
     fn drop(&mut self) {
         // This may run in a destructor of the dying thread, after its thread-locals are
         // gone: nothing here may need one (`sys::Handoff`).
-        let _ = CURRENT.try_with(|it| it.set(0));
+        CURRENT.set(0);
         self.shared.send(Event::Thread(Told::Ended { thread: self.thread }));
     }
 }
@@ -423,7 +424,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // thread is ending, after they are gone (`sys::Handoff`). And nothing below allocates
     // or takes a lock but the safepoint's report: a stub can fire inside a signal handler
     // (THREADS.md D6, stub_wait.rs).
-    let thread = Thread(CURRENT.try_with(Cell::get).unwrap_or(0));
+    let thread = Thread(CURRENT.get());
     let row = match shared.waiters.claim(slot as u32, thread.0) {
         Ok(row) => row,
         Err(full) => full.stop(),

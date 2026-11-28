@@ -47,8 +47,11 @@
     internal_features,
     reason = "`core::intrinsics::catch_unwind` stops an uncaught guest exception at `run_mode::call_entry` without invoking host `panic_unwind::__rust_panic_cleanup`"
 )]
-// The launcher's own root word on Linux (run_mode/thread_locals.rs `ROOT`).
-#![cfg_attr(target_os = "linux", feature(thread_local))]
+// The launcher's own thread-locals, the language's (`#[thread_local]`, no `std::thread_local!`):
+// the root word on Linux (run_mode/thread_locals.rs `ROOT`), the thread's id (table.rs
+// `CURRENT`), the allocation hooks' guard and the telemetry thread id (telemetry.rs), the
+// shadow stack of spans (observe.rs `SHADOW`).
+#![feature(thread_local)]
 // `#![blaze::trust]` below names blaze's tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
