@@ -251,6 +251,70 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         }
     }
 
+    /// A clone of the map in `arena` (any arena: the copy's lifetime is that arena's). The table
+    /// layout is copied, not re-inserted: each entry is cloned into the same slot under the same
+    /// tag, and the dead slots stay dead, so the copy iterates in the source's order and its
+    /// probes and growth points are the source's. A clone that panics leaves a copy holding
+    /// exactly the entries cloned before it, which it drops.
+    pub fn try_clone_in<'b>(&self, arena: &Arena<'b>) -> Result<FrameMap<'b, K, V, S>, AllocFailure>
+    where
+        K: Clone,
+        V: Clone,
+        S: Clone,
+    {
+        let mut copy = FrameMap::with_hasher(self.hasher.clone());
+        let groups = self.groups as usize;
+        if groups == 0 {
+            return Ok(copy);
+        }
+        let (ctrl, slots) = raw::allocate::<(K, V), _>(&arena.bump(), groups)?;
+        copy.ctrl = ctrl;
+        copy.groups = self.groups;
+        debug_assert_eq!(slots, copy.slots(), "the slots' offset is `raw::layout`'s");
+        // Each slot is tagged once its entry is written (the words start empty), so the copy
+        // owns exactly the entries cloned so far, which a panicking clone has it drop.
+        let mut live = self.live();
+        while let Some(index) = live.next_in(self.ctrl, groups) {
+            let (key, value) = self.slot_entry(index);
+            let entry = (key.clone(), value.clone());
+            // SAFETY: `index` is a slot of the copy's block, which has the source's groups, and
+            // is EMPTY in it (not yet tagged), holding nothing to overwrite.
+            unsafe { copy.slot_ptr(index).write(entry) };
+            let (group, slot) = (index / SLOTS, index % SLOTS);
+            let word = copy.word(group).with(slot, self.word(group).tag_at(slot));
+            copy.set_word(group, word);
+            copy.items += 1;
+        }
+        // The planted bug of the clone control: the dead tags left out, so the copy's probes
+        // stop at an EMPTY slot where the source's go on.
+        #[cfg(test)]
+        let planted = plant::on(plant::FrameMapPlant::CloneDropsDead);
+        #[cfg(not(test))]
+        let planted = false;
+        if !planted {
+            // Every live tag is the source's now; the source's words add its dead ones.
+            for group in 0..groups {
+                copy.set_word(group, self.word(group));
+            }
+        }
+        copy.growth_left = self.growth_left;
+        Ok(copy)
+    }
+
+    /// [`FrameMap::try_clone_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn clone_in<'b>(&self, arena: &Arena<'b>) -> FrameMap<'b, K, V, S>
+    where
+        K: Clone,
+        V: Clone,
+        S: Clone,
+    {
+        match self.try_clone_in(arena) {
+            Ok(copy) => copy,
+            Err(failure) => arena.fail(failure),
+        }
+    }
+
     /// Drops every entry and marks every slot empty, keeping the table.
     pub fn clear(&mut self) {
         /// Clears every tag when the drops end, a panicking one too: the entries not yet
@@ -409,6 +473,32 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         match self.try_insert(arena, key, value) {
             Ok(old) => old,
             Err(refused) => arena.fail(refused.why),
+        }
+    }
+
+    /// Every entry of `items` inserted in order, a key already held getting the new value as
+    /// [`FrameMap::insert`] gives it. Room is reserved first from the size hint's lower bound:
+    /// all of it for an empty map, half of it otherwise (some keys may be held already, as
+    /// hashbrown's `extend`). A refused growth is returned, the map holding what it held and
+    /// every entry inserted before (the entry that did not fit and the rest of the iterator are
+    /// dropped), as `FrameVec::try_extend`.
+    pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = (K, V)>) -> Result<(), AllocFailure> {
+        let items = items.into_iter();
+        let hint = items.size_hint().0;
+        self.try_reserve(arena, if self.is_empty() { hint } else { hint.div_ceil(2) })?;
+        for (key, value) in items {
+            if let Err(refused) = self.try_insert(arena, key, value) {
+                return Err(refused.why);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`FrameMap::try_extend`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = (K, V)>) {
+        if let Err(failure) = self.try_extend(arena, items) {
+            arena.fail(failure);
         }
     }
 
@@ -851,6 +941,26 @@ impl<'a, K, S> FrameSet<'a, K, S> {
     pub fn clear(&mut self) {
         self.map.clear();
     }
+
+    /// A clone of the set in `arena`, in the source's slot order ([`FrameMap::try_clone_in`]:
+    /// the table layout copied, not re-inserted).
+    pub fn try_clone_in<'b>(&self, arena: &Arena<'b>) -> Result<FrameSet<'b, K, S>, AllocFailure>
+    where
+        K: Clone,
+        S: Clone,
+    {
+        Ok(FrameSet { map: self.map.try_clone_in(arena)? })
+    }
+
+    /// [`FrameSet::try_clone_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn clone_in<'b>(&self, arena: &Arena<'b>) -> FrameSet<'b, K, S>
+    where
+        K: Clone,
+        S: Clone,
+    {
+        FrameSet { map: self.map.clone_in(arena) }
+    }
 }
 
 impl<'a, K: Eq, S: KeyHash<K>> FrameSet<'a, K, S> {
@@ -889,6 +999,19 @@ impl<'a, K: Eq, S: KeyHash<K>> FrameSet<'a, K, S> {
     #[track_caller]
     pub fn insert(&mut self, arena: &Arena<'a>, key: K) -> bool {
         self.map.insert(arena, key, ()).is_none()
+    }
+
+    /// Every key of `items` added, in order ([`FrameMap::try_extend`]: room reserved first from
+    /// the size hint; a refused growth returned with the keys added before kept, the rest
+    /// dropped).
+    pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = K>) -> Result<(), AllocFailure> {
+        self.map.try_extend(arena, items.into_iter().map(|key| (key, ())))
+    }
+
+    /// [`FrameSet::try_extend`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = K>) {
+        self.map.extend(arena, items.into_iter().map(|key| (key, ())));
     }
 
     /// Room for `additional` more keys.
@@ -960,7 +1083,7 @@ const _: () = {
 
 /// The test-only plants of [`FrameMap`]'s oracle controls (rule 53): a removal that always
 /// leaves its slot empty, so a probe stops short of an entry placed past a group that was full;
-/// an entry that never finds a held key.
+/// an entry that never finds a held key; a clone that leaves the dead slots out.
 #[cfg(test)]
 pub(crate) mod plant {
     use core::cell::Cell;
@@ -973,6 +1096,9 @@ pub(crate) mod plant {
         /// `FrameMap::try_entry` skips the probe for a held key when there is room: a held key
         /// comes back vacant and is put in a second slot.
         EntryMissesHeld,
+        /// `FrameMap::try_clone_in` copies the live tags only: the source's dead slots are
+        /// EMPTY in the copy, so a probe there stops short of an entry placed past them.
+        CloneDropsDead,
     }
 
     std::thread_local! {
@@ -1016,9 +1142,13 @@ mod tests {
     /// A map of `u16` to `u32` on `S`, against a `BTreeMap`, over an arena that counts every
     /// free, grow and shrink (none may happen): inserts, removals (many, so full groups fill
     /// with dead slots and growth rehashes them away), get-or-insert, retain, reserve, clear,
+    /// extend (an exact hint and none, keys repeated and held already), a clone into this arena
+    /// and another that must walk in the source's order (the steps after go on with the copy),
     /// every key looked up after every step.
-    fn map_case<S: core::hash::BuildHasher + Default>(tape: &Tape) -> Result<(), Broke> {
-        let inline = Inline::<{ 1 << 16 }>::new();
+    fn map_case<S: core::hash::BuildHasher + Default + Clone>(tape: &Tape) -> Result<(), Broke> {
+        // Room for every table a case leaves behind: the grown ones and one per clone (a table
+        // of at most 64 groups of 72 bytes, 4.6 KiB, on a twelfth of 200 steps: past 64 KiB).
+        let inline = Inline::<{ 1 << 18 }>::new();
         let counted = Erased::new(CountingBump::new(&inline));
         let arena = counted.arena();
         {
@@ -1028,11 +1158,45 @@ mod tests {
             for _ in 0..tape.index(200, "steps") {
                 let key = tape.below(u64::from(keys), "key") as u16;
                 let value = tape.below(1000, "value") as u32;
-                match tape.below(9, "op") {
+                match tape.below(12, "op") {
                     0..=2 => {
                         if map.insert(&arena, key, value) != model.insert(key, value) {
                             return Err(Broke::Oracle(format!("insert {key}: the old value differs from the model")));
                         }
+                    }
+                    9 => {
+                        // Keys from `key` on, wrapping: some held, some repeated in the batch
+                        // (the later value wins, as `insert`'s).
+                        let pairs: Vec<(u16, u32)> = (0..tape.index(12, "n") as u16)
+                            .map(|i| ((key + i % 5) % keys, value + u32::from(i)))
+                            .collect();
+                        map.extend(&arena, pairs.iter().copied());
+                        model.extend(pairs.iter().copied());
+                    }
+                    10 => {
+                        // A filter promises nothing: the table grows part way through.
+                        let n = tape.index(12, "n") as u16;
+                        let pairs = move || (0..n).filter(|i| i % 3 != 1).map(move |i| ((key + i) % keys, value + u32::from(i)));
+                        map.try_extend(&arena, pairs())
+                            .map_err(|failure| Broke::Oracle(format!("try_extend of {n} refused: {failure:?}")))?;
+                        model.extend(pairs());
+                    }
+                    11 => {
+                        let walked: Vec<(u16, u32)> = map.iter().map(|(k, v)| (*k, *v)).collect();
+                        let elsewhere: Vec<(u16, u32)> = blaze_own::testing::with_arena(|other| {
+                            map.clone_in(&other).iter().map(|(k, v)| (*k, *v)).collect()
+                        });
+                        if elsewhere != walked {
+                            return Err(Broke::Oracle(String::from("a clone in another arena walks in an order that differs from the source's")));
+                        }
+                        let copy = map
+                            .try_clone_in(&arena)
+                            .map_err(|failure| Broke::Oracle(format!("try_clone_in refused: {failure:?}")))?;
+                        if !copy.iter().eq(map.iter()) || copy.capacity() != map.capacity() {
+                            return Err(Broke::Oracle(String::from("a clone's walk or capacity differs from the source's")));
+                        }
+                        // The steps after go on with the copy.
+                        map = copy;
                     }
                     3..=5 => {
                         if map.remove(&key) != model.remove(&key) {
@@ -1103,6 +1267,13 @@ mod tests {
     fn the_oracle_catches_a_removal_that_leaves_a_full_group_empty() {
         let run = |tape: &Tape, p: FrameMapPlant| plant::with(p, || map_case::<Clustered>(tape));
         blaze_sim::control(cases(300), FrameMapPlant::Clean, FrameMapPlant::RemoveLeavesEmpty, "differs from the model", run);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "a planted bug: tests the oracle, not unsafe code; its clean half is `frame_map_matches_a_btree_map`")]
+    fn the_oracle_catches_a_clone_that_leaves_the_dead_slots_out() {
+        let run = |tape: &Tape, p: FrameMapPlant| plant::with(p, || map_case::<Clustered>(tape));
+        blaze_sim::control(cases(300), FrameMapPlant::Clean, FrameMapPlant::CloneDropsDead, "differs from the model", run);
     }
 
     /// The entry API against `BTreeMap`'s: `or_insert`, `or_insert_with`, `or_default`,
@@ -1231,6 +1402,34 @@ mod tests {
         let mut keys: Vec<u64> = set.iter().copied().collect();
         keys.sort_unstable();
         assert_eq!(keys, (0..100).step_by(2).collect::<Vec<u64>>());
+    }
+
+    /// A set's `extend` adds each key once (repeats and held keys too), and its clone, in this
+    /// arena or another, walks in the source's slot order.
+    #[test]
+    fn a_set_extends_and_clones_in_slot_order() {
+        blaze_own::testing::with_arena(|arena| {
+            let mut set: FrameSet<'_, u64, Clustered> = FrameSet::default();
+            set.extend(&arena, [3, 1, 3, 2]);
+            set.try_extend(&arena, (0..40u64).filter(|key| key % 4 != 0)).expect("room in a test arena");
+            // Removals, so the clone has dead slots to copy (the hasher crowds every key into
+            // two groups).
+            for key in (1..40u64).step_by(5) {
+                set.remove(&key);
+            }
+            let mut keys: Vec<u64> = set.iter().copied().collect();
+            keys.sort_unstable();
+            let want: Vec<u64> = (0..40u64).filter(|key| key % 4 != 0 && key % 5 != 1).collect();
+            assert_eq!(keys, want);
+            let walked: Vec<u64> = set.iter().copied().collect();
+            let copy = set.clone_in(&arena);
+            assert!(copy.iter().copied().eq(walked.iter().copied()), "a clone walks in the source's order");
+            let elsewhere: Vec<u64> = blaze_own::testing::with_arena(|other| set.clone_in(&other).iter().copied().collect());
+            assert_eq!(elsewhere, walked, "a clone in another arena too");
+            for key in 0..40u64 {
+                assert_eq!(copy.contains(&key), set.contains(&key), "key {key}: the clone's probes are the source's");
+            }
+        });
     }
 
     /// A sized map or set takes its whole table once: filling it to the size asked takes not
