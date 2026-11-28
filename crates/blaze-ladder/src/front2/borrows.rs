@@ -3919,7 +3919,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     }
     let langs = BorrowLangs::of(r.index);
     let facts = gather_facts_planted(r, body.owner, done, langs, plant, alloc);
-    linear::check_body(r, body, done, &facts, langs, reads, &mut verdict, alloc);
+    linear::check_body(r, body, done, &facts, langs, reads, &mut verdict, show.as_deref_mut(), alloc);
     // Every fn's signature regions are its head record's, read in place (D148): the lowering's
     // facts are the gathered ones with the head records' reader. The control
     // (`FactsPlant::NoAliases`) gives none: every call carrying a lifetime is then refused.

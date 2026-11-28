@@ -321,6 +321,65 @@ fn lower_closure_with_override<A: Allocator + Copy, F: Facts, R: crate::one_call
     log: &mut Option<crate::builder::Log<A>>,
 ) -> Result<ClosureFlow<A>, Refusal> {
     let range = range_of(body, closure);
+    let (mut l, mut externals) = closure_walk::<A, F, R>(body, ck, closure, kind_override, facts, logged, false, alloc, log)?;
+    // `'static` and any universal lifetime parameters of the enclosing fn met during the walk
+    // (`Lower::universal`).
+    for &(r, o) in l.uni.iter() {
+        match r {
+            Region::Static => externals.push((o, External::Static)),
+            Region::Param(i) => externals.push((o, External::OwnerParam(i))),
+            Region::Late { .. } => {}
+        }
+    }
+    for p in l.param_origs.iter() {
+        externals.push((p.origin, External::Param(p.param)));
+    }
+    for (idx, &o) in l.dyn_bound_placeholders.iter().enumerate() {
+        if let Ok(ord) = u32::try_from(idx) {
+            externals.push((o, External::DynPlaceholder(ord)));
+        }
+    }
+    let stats = l.stats;
+    let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
+    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    let params = core::mem::replace(&mut l.param_origs, Vec::new_in(alloc));
+    Ok(ClosureFlow { lowered: Lowered { flow, stats, params, coarse: l.coarse.get() }, externals })
+}
+
+/// Closure `closure`'s body lowered as [`lower_closure_external`] lowers it (its settled kind,
+/// production's call rule), with the linearity check's tables kept (linear.rs `check_linear`,
+/// as coroutine.rs `lower_async_linear` keeps an `async fn`'s): the lowering and its flow.
+pub(crate) fn lower_closure_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    closure: ExprId,
+    facts: &'b F,
+    alloc: A,
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::one_call::Production>, A>, blaze_flow::Flow<A>), Refusal> {
+    let range = range_of(body, closure);
+    let (mut l, _) = closure_walk::<A, F, crate::one_call::Production>(body, ck, closure, None, facts, false, true, alloc, &mut None)?;
+    let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
+    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    Ok((l, flow))
+}
+
+/// The walk of closure `closure`'s body (`Lower::run_closure`), the lowering kept with its flow
+/// still in its builder, and what each capture's and signature position's placeholder stands for
+/// in the owner. `lin`: the linearity check's tables on (`Lower::lin`).
+#[expect(clippy::too_many_arguments, reason = "body, checked, closure id, optional kind override, facts, log flag, linearity flag, allocator, log sink")]
+#[expect(clippy::type_complexity, reason = "the kept lowering and its externals")]
+fn closure_walk<'b, 'c, A: Allocator + Copy, F: Facts, R: crate::one_call::CallRule>(
+    body: &'b BodyView<'b>,
+    ck: &'c Checked<'c>,
+    closure: ExprId,
+    kind_override: Option<ClosureKind>,
+    facts: &'b F,
+    logged: bool,
+    lin: bool,
+    alloc: A,
+    log: &mut Option<crate::builder::Log<A>>,
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, R>, A>, Vec<(Origin, External), A>), Refusal> {
+    let range = range_of(body, closure);
     let (params, inner) = match body.exprs.get(closure.ix()) {
         Some(Expr::Closure { is_async: true, .. }) => return Err(Refusal { form: Form::AsyncClosure, range }),
         Some(Expr::Closure { params, body: inner, .. }) => (*params, *inner),
@@ -356,38 +415,20 @@ fn lower_closure_with_override<A: Allocator + Copy, F: Facts, R: crate::one_call
         _ => return Err(Refusal { form: Form::Malformed, range }),
     };
     let Some(row) = row else { return Err(Refusal { form: Form::Malformed, range }) };
-    let mut l: blaze_own::Box<Lower<'_, '_, F, A, R>, A> = Lower::new_nested(body, ck, facts, inner, alloc);
+    let mut l: blaze_own::Box<Lower<'b, 'c, F, A, R>, A> = Lower::new_nested(body, ck, facts, inner, alloc);
     if logged {
         l.b.start_log(alloc);
         l.per_call = true;
+    }
+    if lin {
+        l.lin = Some(crate::linear::Hooks::new_in(alloc));
     }
     let mut externals: Vec<(Origin, External), A> = Vec::new_in(alloc);
     let ran = l.run_closure(closure, row, inner, params, (inputs, output), kind, &mut externals);
     let ran = l.finish_held(ran);
     *log = l.b.take_log();
     ran?;
-    // `'static` and any universal lifetime parameters of the enclosing fn met during the walk
-    // (`Lower::universal`).
-    for &(r, o) in l.uni.iter() {
-        match r {
-            Region::Static => externals.push((o, External::Static)),
-            Region::Param(i) => externals.push((o, External::OwnerParam(i))),
-            Region::Late { .. } => {}
-        }
-    }
-    for p in l.param_origs.iter() {
-        externals.push((p.origin, External::Param(p.param)));
-    }
-    for (idx, &o) in l.dyn_bound_placeholders.iter().enumerate() {
-        if let Ok(ord) = u32::try_from(idx) {
-            externals.push((o, External::DynPlaceholder(ord)));
-        }
-    }
-    let stats = l.stats;
-    let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
-    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
-    let params = core::mem::replace(&mut l.param_origs, Vec::new_in(alloc));
-    Ok(ClosureFlow { lowered: Lowered { flow, stats, params, coarse: l.coarse.get() }, externals })
+    Ok((l, externals))
 }
 
 /// The body of an `async fn` (`BodyView::coroutine` is `Some`) as its own flow, its `.await`s
