@@ -58,7 +58,7 @@ impl App {
     pub fn world_call(&mut self, call: Call) -> Result<Value, String> {
         if let Call::Emotion { device, session, emotion, reason } = call {
             let update = super::emotion::apply(self.world.world_ref(), &device, session, emotion, &reason)?;
-            if update.cue && crate::prefs::get("emotion_sound").and_then(|v| v.as_bool()) != Some(false) {
+            if update.cue && crate::prefs::get("emotion_sound", self.shared).and_then(|v| v.as_bool()) != Some(false) {
                 crate::audio::cue("emotion_negative");
             }
             self.poke();

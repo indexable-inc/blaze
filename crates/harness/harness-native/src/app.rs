@@ -577,7 +577,7 @@ impl App {
         let device = side.child("hn.DeviceRow");
         // Its count shows on its hover (scene/widgets/parts.flecs).
         device.set(HoverAmt::default());
-        let side_w = crate::prefs::get("sidebar_width")
+        let side_w = crate::prefs::get("sidebar_width", shared)
             .and_then(|v| v.as_f64())
             .map(|v| {
                 let t = crate::look::side_drag(w);
@@ -640,7 +640,7 @@ impl App {
         };
         let home_dir = config.home().to_owned();
         let steps_all =
-            crate::prefs::get("chat_steps").and_then(|v| v.as_str().map(|s| s == "all")).unwrap_or(false);
+            crate::prefs::get("chat_steps", shared).and_then(|v| v.as_str().map(|s| s == "all")).unwrap_or(false);
         let mut app = Self {
             world,
             alloc,
@@ -687,17 +687,17 @@ impl App {
             refuse_spawned: None,
             last_kind: None,
             choices: std::collections::BTreeMap::new(),
-            restore: Some(crate::prefs::get("selected").and_then(|v| v.as_u64())),
+            restore: Some(crate::prefs::get("selected", shared).and_then(|v| v.as_u64())),
             saved: None,
             // The older `archived` (or `trashed`) session ids, read once (the next save writes `closed` and drops them).
-            closed: crate::prefs::keys("closed")
+            closed: crate::prefs::keys("closed", shared)
                 .or_else(|| {
-                    crate::prefs::ids("archived")
-                        .or_else(|| crate::prefs::ids("trashed"))
+                    crate::prefs::ids("archived", shared)
+                        .or_else(|| crate::prefs::ids("trashed", shared))
                         .map(|ids| ids.into_iter().map(|i| format!("s{i}")).collect())
                 })
                 .unwrap_or_default(),
-            pinned: crate::prefs::keys("pinned").unwrap_or_default(),
+            pinned: crate::prefs::keys("pinned", shared).unwrap_or_default(),
             pending_archive: false,
             pruned: false,
             relit: 0.0,
@@ -741,7 +741,7 @@ impl App {
         app.load_keys()?;
         // The browser pane's width as it was last dragged (native.json `web_width`).
         app.web_restore_width();
-        let stats = stats_asked.unwrap_or_else(|| crate::prefs::get("stats").and_then(|v| v.as_bool()).unwrap_or(false));
+        let stats = stats_asked.unwrap_or_else(|| crate::prefs::get("stats", app.shared).and_then(|v| v.as_bool()).unwrap_or(false));
         app.set_stats(stats);
         Ok(app)
     }
@@ -1389,7 +1389,7 @@ impl App {
             return;
         }
         if self.saved != Some(now) {
-            crate::prefs::set("selected", serde_json::json!(now));
+            crate::prefs::set("selected", blaze_data::value!(in self.shared; now), self.shared);
             self.saved = Some(now);
         }
     }
@@ -1449,9 +1449,9 @@ impl App {
     /// Write the closed and pinned keys to native.json (dropping the older Archive's and Trash's keys).
     fn save_marks(&self) {
         if self.persist {
-            crate::prefs::set("closed", serde_json::json!(self.closed));
-            crate::prefs::set("pinned", serde_json::json!(self.pinned));
-            crate::prefs::remove(&["archived", "trashed", "hidden"]);
+            crate::prefs::set_keys("closed", self.closed.iter(), self.shared);
+            crate::prefs::set_keys("pinned", self.pinned.iter(), self.shared);
+            crate::prefs::remove(&["archived", "trashed", "hidden"], self.shared);
         }
     }
 
@@ -1879,7 +1879,7 @@ impl App {
     /// Open the new-object picker (File > New…), the kind picked last highlighted (native.json `new_kind`), its pill landing
     /// there rather than sliding from where it was last drawn.
     pub fn open_picker(&mut self) {
-        let last = crate::prefs::get("new_kind").and_then(|v| v.as_str().map(str::to_owned));
+        let last = crate::prefs::get("new_kind", self.shared).and_then(|v| v.as_str().map(str::to_owned));
         let at = last.and_then(|k| self.picks().iter().position(|p| p.kind == k)).unwrap_or(0);
         if let Some(m) = self.world.world_ref().try_lookup("ui_matched::hn_picker") {
             m.destruct();
@@ -1893,12 +1893,12 @@ impl App {
     /// offscreen shot); any overlay open closes.
     fn spawning(&mut self, kind: &str) {
         if self.picking() && self.persist {
-            crate::prefs::set("new_kind", serde_json::json!(kind));
+            crate::prefs::set("new_kind", blaze_data::value!(in self.shared; kind), self.shared);
         }
         if CHAT_KINDS.contains(&kind) {
             self.last_kind = Some(kind.to_owned());
             if self.persist {
-                crate::prefs::set("chat_kind", serde_json::json!(kind));
+                crate::prefs::set("chat_kind", blaze_data::value!(in self.shared; kind), self.shared);
             }
         }
         self.palette = None;
@@ -1914,10 +1914,11 @@ impl App {
         c.effort = effort.map(str::to_owned).or(c.effort);
         self.last_kind = Some(kind.to_owned());
         if self.persist {
-            crate::prefs::set("chat_kind", serde_json::json!(kind));
-            let mut all = crate::prefs::get("chat_choice").and_then(|v| v.as_object().cloned()).unwrap_or_default();
-            all.insert(kind.to_owned(), serde_json::json!({"model": c.model, "effort": c.effort}));
-            crate::prefs::set("chat_choice", serde_json::Value::Object(all));
+            let a = self.shared;
+            crate::prefs::set("chat_kind", blaze_data::value!(in a; kind), a);
+            let mut all = crate::prefs::object("chat_choice", a);
+            all.insert(crate::proto::text(kind, a), blaze_data::value!(in a; {"model": c.model, "effort": c.effort}));
+            crate::prefs::set("chat_choice", crate::proto::Value::Map(all), a);
         }
         self.choices.insert(kind.to_owned(), c);
     }
@@ -1926,7 +1927,7 @@ impl App {
     /// its [`FIRST_CHOICE`] when it has one.
     fn choice_of(&self, kind: &str) -> Choice {
         self.choices.get(kind).cloned().unwrap_or_else(|| {
-            let v = crate::prefs::get("chat_choice").and_then(|v| v.get(kind).cloned());
+            let v = crate::prefs::get("chat_choice", self.shared).and_then(|v| v.get(kind).cloned());
             let s = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_str()).map(str::to_owned);
             match (v.is_some(), FIRST_CHOICE.iter().find(|(k, ..)| *k == kind)) {
                 (false, Some(&(_, model, effort))) => Choice { model: Some(model.to_owned()), effort: Some(effort.to_owned()) },
@@ -1962,7 +1963,7 @@ impl App {
     /// # Errors
     /// The scene's sound is malformed (named), or the system refused the output.
     pub fn start_sound(&self) -> Result<(), String> {
-        let on = |k: &str| crate::prefs::get(k).and_then(|v| v.as_bool()).unwrap_or(k == "sound");
+        let on = |k: &str| crate::prefs::get(k, self.shared).and_then(|v| v.as_bool()).unwrap_or(k == "sound");
         if !on("sound") {
             return Ok(());
         }
@@ -2045,7 +2046,7 @@ impl App {
     /// The agent kind cmd+N starts a chat of: the one last used (here, else native.json `chat_kind`), else the picker's
     /// last pick when that is an agent (`new_kind`), else Claude.
     fn chat_kind(&self) -> String {
-        let pref = |k: &str| crate::prefs::get(k).and_then(|v| v.as_str().map(str::to_owned));
+        let pref = |k: &str| crate::prefs::get(k, self.shared).and_then(|v| v.as_str().map(str::to_owned));
         self.last_kind
             .clone()
             .into_iter()

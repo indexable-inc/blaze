@@ -19,7 +19,8 @@ name = "harness-native"
 path = "src/main.rs"
 
 [dependencies]
-blaze-data.workspace = true
+# `std`: `ToValue`/`FromValue` for the std `String`/`Vec`/`PathBuf` the app still holds (phase 2 ports them).
+blaze-data = { workspace = true, features = ["std"] }
 blaze-hash.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true

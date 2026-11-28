@@ -624,18 +624,21 @@ fn is_aside(d: &Draft) -> bool {
 impl ChatState {
     /// Take chat `sid`'s draft from native.json (`drafts`: `{"s14": {"text", "images"}}`), what was being written when
     /// the app last quit; a picture whose file is gone is left out.
-    fn read_draft(&mut self, sid: u64) {
+    fn read_draft(&mut self, sid: u64, a: crate::proto::H) {
         self.draft_read = true;
-        let Some(d) = crate::prefs::get("drafts").and_then(|v| v.get(format!("s{sid}")).cloned()) else { return };
-        let text = d["text"].as_str().unwrap_or("").to_owned();
-        let images: Vec<String> =
-            d["images"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| std::path::Path::new(p).is_file()).map(str::to_owned).collect();
+        let Some(d) = crate::prefs::object("drafts", a).remove(&format!("s{sid}")) else { return };
+        let text = d.get("text").and_then(crate::proto::Value::as_str).unwrap_or("").to_owned();
+        let list = |k: &str| d.get(k).and_then(crate::proto::Value::as_list).unwrap_or(&[]);
+        let images: Vec<String> = list("images")
+            .iter()
+            .filter_map(crate::proto::Value::as_str)
+            .filter(|p| std::path::Path::new(p).is_file())
+            .map(str::to_owned)
+            .collect();
         // Its mentions: where each `@<path>` starts in the text, and the path.
-        let mentions: Vec<(usize, String)> = d["mentions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| Some((usize::try_from(m.get(0)?.as_u64()?).ok()?, m.get(1)?.as_str()?.to_owned())))
+        let mentions: Vec<(usize, String)> = list("mentions")
+            .iter()
+            .filter_map(|m| Some((usize::try_from(m.at(0)?.as_u64()?).ok()?, m.at(1)?.as_str()?.to_owned())))
             .collect();
         self.draft = Draft::from_wire(&text, &mentions);
         self.images.clone_from(&images);
@@ -1858,7 +1861,7 @@ impl App {
         let mut states = self.chat.borrow_mut();
         let st = states.entry(sid).or_insert_with(|| ChatState::new(self.alloc));
         if external.is_none() && !st.draft_read {
-            st.read_draft(sid);
+            st.read_draft(sid, self.shared);
         }
         // Its own stream of events: attach (again a second after a try while it runs, once when it ended). The stream
         // outlives the agent (a resume's events come on it), and a past chat's is its log replayed by the daemon. A stream
@@ -2886,19 +2889,26 @@ impl App {
         if changed.is_empty() {
             return;
         }
-        let mut drafts = crate::prefs::get("drafts").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let a = self.shared;
+        let mut drafts = crate::prefs::object("drafts", a);
         for (sid, text, images, (wire, mentions)) in changed {
             let key = format!("s{sid}");
             if text.trim().is_empty() && images.is_empty() {
-                drafts.remove(&key);
+                drop(drafts.remove(&key));
             } else {
-                drafts.insert(key, serde_json::json!({"text": wire, "images": images, "mentions": mentions}));
+                // Each mention a pair `[at, path]`, as serde_json wrote a `(usize, String)`.
+                let mut pairs = crate::proto::List::with_capacity_in(mentions.len(), a);
+                for (at, path) in &mentions {
+                    pairs.push(blaze_data::value!(in a; [at, path]));
+                }
+                let v = blaze_data::value!(in a; {"text": wire, "images": images, "mentions": crate::proto::Value::List(pairs)});
+                drafts.insert(crate::proto::text(&key, a), v);
             }
             if let Some(st) = states.get_mut(&sid) {
                 st.draft_saved = (text, images);
             }
         }
-        crate::prefs::set("drafts", Value::Object(drafts));
+        crate::prefs::set("drafts", crate::proto::Value::Map(drafts), a);
     }
 
     /// Pictures pasted into the focused chat's message (absolute paths of PNG or JPEG files this app can show): shown over

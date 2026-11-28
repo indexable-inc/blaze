@@ -193,7 +193,7 @@ impl App {
     pub(super) fn toggle_stats(&mut self) {
         self.set_stats(!self.stats.shown);
         if self.persist {
-            crate::prefs::set("stats", serde_json::json!(self.stats.shown));
+            crate::prefs::set("stats", crate::proto::Value::Bool(self.stats.shown), self.shared);
         }
     }
 
