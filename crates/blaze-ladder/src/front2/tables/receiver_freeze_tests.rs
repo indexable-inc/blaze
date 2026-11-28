@@ -37,7 +37,7 @@ const APP_AT: usize = 0;
 /// them (engine_heads.rs `heads_of`), or with none looked up (the control).
 fn verdict(looked_up: bool) -> Result<(), MemberVerdict> {
     let (names, sized, frame) = world_of(APP);
-    let index = Index::from_source(names, &[APP_AT, CORE_AT]).unwrap_or_else(|_| panic!("the fixture's lang index"));
+    let index = Index::from_source_in(names, &[APP_AT, CORE_AT], a()).unwrap_or_else(|_| panic!("the fixture's lang index"));
     let pointers = match looked_up {
         true => Pointers::find(&index, Paths { names }),
         false => Pointers::NOT_LOOKED_UP,

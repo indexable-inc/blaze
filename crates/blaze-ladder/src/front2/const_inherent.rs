@@ -811,7 +811,7 @@ pub fn six() -> [Row; 6] { Row::FROM_SOURCE }
         // 2. Seeded freeze + re-import round-trip (the Stage-2 path that hit `NoHead`):
         // freezing `Want::Impl` must remake `FROM_SOURCE` (`[Row; Row::COUNT - 1]`) and export its
         // `FnHead` so a fresh seeded store has it in `store.fns` and checks its body cleanly.
-        let index = Index::from_source(names, &[1]).expect("index");
+        let index = Index::from_source_in(names, &[1], a()).expect("index");
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         let mut store_consts = StoreConsts { names, index: &index, prepared: &prepared };
@@ -853,7 +853,7 @@ impl Bad {
 
         // Freezing `impl Bad` must either refuse the impl or export `Bad::A`'s `FnRefused` gap
         // so a seeded store never reports a silent `NoHead`.
-        let index = Index::from_source(names, &[1]).expect("index");
+        let index = Index::from_source_in(names, &[1], a()).expect("index");
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         let mut store_consts = StoreConsts { names, index: &index, prepared: &prepared };

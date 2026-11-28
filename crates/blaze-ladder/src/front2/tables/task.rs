@@ -1729,7 +1729,9 @@ fn body_world<'v, 'n, 'w, 's>(
         }
         None => {
             let lang_crates = view.lang_crates();
-            let index = Index::from_source(view, lang_crates).map_err(TaskError::Lang)?;
+            // In the world's allocator: the index lives in the body's front, dropped with the
+            // world before `alloc` ends (the guard's contract above).
+            let index = Index::from_source_in(view, lang_crates, world_alloc).map_err(TaskError::Lang)?;
             view.records().name_lang_crates(lang_crates);
             (index, None)
         }

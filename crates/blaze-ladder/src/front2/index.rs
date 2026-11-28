@@ -230,8 +230,9 @@ impl<'n> Index<'n> {
     /// are skipped as [`Index::new`] skips the unit. Crates are read in the order given, so
     /// which of two clashing declarations is `first` is a function of that order alone.
     ///
-    /// The old form: the ambient process heap. Callers move to [`Index::from_source_in`] with
-    /// the allocator they hold; then this goes.
+    /// The old form: the ambient process heap, kept only for the caller outside this crate
+    /// (blaze-cli engine_head_consts.rs `lang_index`); it moves to [`Index::from_source_in`]
+    /// with the allocator it holds, then this goes.
     pub fn from_source<S: super::source::NamesSource<'n>>(names: S, lang_crates: &[usize]) -> Result<Index<'n>, LangTwice> {
         Self::from_source_in(names, lang_crates, Alloc::global())
     }
