@@ -533,7 +533,7 @@ mod freed {
                 filed * page,
                 (filed + len) * page
             );
-            std::process::abort();
+            crate::sync::abort();
         }
         if let Some((&before, &len)) = free.range(..at).next_back()
             && before + len == at
