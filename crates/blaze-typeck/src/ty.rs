@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn deep_concrete_type_has_empty_flags() {
-        let mut cx = InferCtx::new_in(Alloc::global());
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
         let mut ty = cx.mk(TyView::Bool).unwrap();
         for _ in 0..256 {
             let pair = cx.mk_list(&[ty, ty]).unwrap();
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn projection_three_levels_deep_sets_alias_flag() {
-        let mut cx = InferCtx::new_in(Alloc::global());
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
         let param = cx.mk(TyView::Param(0)).unwrap();
         let args = cx.mk_list(&[param]).unwrap();
         let projection = cx.mk(TyView::Alias { trait_: ItemKey(1), name: Name::of("Output"), args }).unwrap();
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn type_and_const_variables_each_set_the_infer_flag() {
-        let mut cx = InferCtx::new_in(Alloc::global());
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
         for kind in [VarKind::Ty, VarKind::Int, VarKind::Float, VarKind::Const] {
             let var = cx.fresh(kind).unwrap();
             let args = cx.mk_list(&[var]).unwrap();

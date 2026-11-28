@@ -177,7 +177,7 @@ fn record_with(
     root: PTy,
     plant: ExportPlant,
 ) -> Result<blaze_own::Vec<u8, Alloc<'static>>, Broken<RecordBroken>> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let bytes = encode(c, alloc).map_err(|e| harness("the template's record", e))?;
     let mut d = decode(&bytes, alloc).map_err(|e| harness("the template's record decoded", e))?;
     if plant == ExportPlant::LeakIds {
@@ -193,7 +193,7 @@ fn record_with(
 
 /// (a)'s case: one type, two arenas, two exports; then the re-encode.
 fn arenas_case(tape: &Tape, plant: ExportPlant) -> Result<(), Broken<RecordBroken>> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let c = template()?;
     let m = draw(tape, 3);
     let mut records = Vec::with_capacity(2);
@@ -249,7 +249,7 @@ fn trusting_read(bytes: &[u8]) {
 
 /// (b)'s case: a record of a generated type with one bit flipped.
 fn flip_case(tape: &Tape, plant: ReadPlant) -> Result<(), Broken<RecordBroken>> {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let c = template()?;
     let mut src = PortableTys::new_in(alloc);
     let root = build(&mut src, &draw(tape, 3), false).map_err(|e| harness("the type", e))?;

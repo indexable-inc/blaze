@@ -3147,7 +3147,7 @@ fn normalization_follows_a_variable_bound_to_a_projection() {
     use blaze_solve::term::Ty as SolverTy;
     use blaze_solve::tys::Relate;
 
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut world = Fx::new();
     let trait_ = world.tr("HasOutput", 1, std::vec![], &["Output"]);
     let boolean = world.ty(PNode::Bool);

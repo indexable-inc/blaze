@@ -42,8 +42,6 @@
 
 use std::vec::Vec;
 
-use blaze_own::Alloc;
-
 use crate::body::{BinOp, Expr, IntSuffix};
 use crate::diag::DiagCode;
 use crate::fixture::{Bb, Fx};
@@ -137,10 +135,10 @@ fn run(body: impl Fn(&mut Bb, Params) -> (Vec<StmtId>, Vec<ExprId>)) -> Run {
     let params = Params { a: bb.param("a"), x: bb.param("x"), i: bb.param("i"), r: bb.param("r") };
     let (stmts, probes) = body(&mut bb, params);
     let root = bb.block(&stmts, None);
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     let mut tally = Tally::default();
     let clock = Ticks(core::cell::Cell::new(0));
-    let out = check_counted(&bb.view(owner, root), &fx, &mut cx, &Needs::new_in(Alloc::global()), &mut tally, &clock, Alloc::global());
+    let out = check_counted(&bb.view(owner, root), &fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), &mut tally, &clock, blaze_own::testing::heap().alloc());
     let c = match out {
         Ok(Outcome::Done(c)) => c,
         Ok(Outcome::Need(n)) => panic!("the world missed {:?}", n.questions),

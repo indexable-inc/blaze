@@ -6,8 +6,6 @@
 use std::vec;
 use std::vec::Vec;
 
-use blaze_own::Alloc;
-
 use crate::body::LoopCost;
 use crate::fixture::{Bb, Fx};
 use crate::ids::{ExprId, ItemKey};
@@ -114,8 +112,8 @@ impl CostWorld {
     fn check_findings(&mut self, owner: ItemKey, b: &Bb, root: ExprId) -> Vec<TypedFinding> {
         self.fx.finish();
         let bv = b.view(owner, root);
-        let mut ty = InferCtx::new_in(Alloc::global());
-        let done = match check(&bv, &self.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
+        let mut ty = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let done = match check(&bv, &self.fx, &mut ty, &Needs::new_in(blaze_own::testing::heap().alloc()), blaze_own::testing::heap().alloc()) {
             Ok(Outcome::Done(c)) => c,
             Ok(Outcome::Need(n)) => panic!("cost test missed: {:?}", n.questions),
             Err(e) => panic!("cost test check failed: {e}"),

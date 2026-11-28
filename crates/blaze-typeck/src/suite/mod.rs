@@ -21,8 +21,6 @@ use std::format;
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_own::Alloc;
-
 use crate::columns::{AdjustKind, Checked};
 use crate::diag::DiagCode;
 use crate::body::IntSuffix;
@@ -345,12 +343,12 @@ fn pull_asks_no_goal_again() {
 /// One check of the body; `stop`: the stop strategy. Also how many goals were asked again
 /// after a fact was filled.
 pub(super) fn check_body_by(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId, plant: Plant, ip: InferPlant, stop: bool) -> (Checked<'static>, u64) {
-    let mut cx = InferCtx::new_in(Alloc::global());
+    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
     cx.plant = ip;
     cx.stop_for_facts = stop;
     cx.facts.first_impl_only = ip == InferPlant::FirstImpl;
     cx.facts.drop_const_clauses = ip == InferPlant::DropConstClauses;
-    match check_with(&b.view(owner, root), fx, &mut cx, &Needs::new_in(Alloc::global()), plant, Alloc::global()) {
+    match check_with(&b.view(owner, root), fx, &mut cx, &Needs::new_in(blaze_own::testing::heap().alloc()), plant, blaze_own::testing::heap().alloc()) {
         Ok(Outcome::Done(c)) => (c, cx.need_rounds),
         Ok(Outcome::Need(n)) => panic!("`{}`: the world missed {:?}", fx.name_of(owner), n.questions),
         Err(e) => panic!("`{}`: {e:?}", fx.name_of(owner)),
@@ -697,11 +695,11 @@ fn blanket_impl_against_concrete() {
             diags: &[],
         },
     );
-    let mut ground = crate::portable::PortableTys::new_in(Alloc::global());
+    let mut ground = crate::portable::PortableTys::new_in(blaze_own::testing::heap().alloc());
     for (self_, want_fn, want_impl) in [(it.a, it.kind_a_fn, it.kind_for_a), (it.foo, it.kind_blanket_fn, it.kind_blanket)] {
         let t = ground.intern(PNode::Adt(self_, crate::ids::List::EMPTY)).expect("intern");
         let args = ground.intern_list(&[t]).expect("intern");
-        let r = crate::resolve_instance(&fx, it.kind_fn, args, &mut ground, Alloc::global())
+        let r = crate::resolve_instance(&fx, it.kind_fn, args, &mut ground, blaze_own::testing::heap().alloc())
             .unwrap_or_else(|e| panic!("{}: {e}", fx.name_of(self_)));
         assert_eq!(r.item, want_fn, "`{}`: the `kind` of {}", fx.name_of(self_), fx.name_of(want_impl));
     }
@@ -1035,7 +1033,7 @@ fn solver_cases_over_terms() {
     let hook = std::panic::take_hook();
     std::panic::set_hook(std::boxed::Box::new(|_| {}));
     let base = run_all_with(&all, &TestTys::new);
-    let real = run_all_with(&all, &|| crate::infer::Terms::new_in(Alloc::global()));
+    let real = run_all_with(&all, &|| crate::infer::Terms::new_in(blaze_own::testing::heap().alloc()));
     std::panic::set_hook(hook);
     let base = base.unwrap_or_else(|e| panic!("the case files: {e:?}"));
     let real = real.unwrap_or_else(|e| panic!("the case files: {e:?}"));

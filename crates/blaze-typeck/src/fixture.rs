@@ -185,7 +185,7 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
 impl Fx {
     pub fn new() -> Fx {
         Fx {
-            t: PortableTys::new_in(Alloc::global()),
+            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
             next: 0x5157_0000,
             names: Vec::new(),
             withheld: Vec::new(),
@@ -724,7 +724,7 @@ impl Fx {
         // `contains_illegal_self_type_reference` passes it, as front2's dyn_ty.rs does. The walk
         // stops at such an alias and tests every other node.
         let mut self_outside_receiver = false;
-        let mut kids: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(Alloc::global());
+        let mut kids: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
         while let Some(t) = rest.pop() {
             let n = view.node(t).expect("the fixture's types");
             if n == PNode::Param(0) {
@@ -1263,7 +1263,7 @@ impl Bb {
             pat_editions: Vec::new(),
             loop_marks: Vec::new(),
             record_expr_schemas: Vec::new(),
-            t: PortableTys::new_in(Alloc::global()),
+            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
         }
     }
 

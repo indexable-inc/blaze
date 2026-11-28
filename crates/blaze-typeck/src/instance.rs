@@ -1307,7 +1307,7 @@ mod tests {
     /// import depth boundary may masquerade as failure to export the enclosing tuple.
     #[test]
     fn instance_import_distinguishes_an_unresolved_child_from_depth() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut table = PortableTys::new_in(alloc);
         let boolean = table.intern(PNode::Bool).expect("bool");
         let elements = table.intern_list(&[boolean]).expect("elements");

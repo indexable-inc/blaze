@@ -29,17 +29,17 @@ blaze-id.workspace = true
 blaze-ids.workspace = true
 
 [features]
-# `fixture` (a hand-written world and body builder, on `std`) for `examples/cost.rs`; always on
-# under `cfg(test)`.
-testing = ["blaze-own/std"]
+# `fixture` (a hand-written world and body builder, on `std`, its allocator the test heap
+# `blaze_own::testing::heap()`) for `examples/cost.rs`; always on under `cfg(test)`.
+testing = ["blaze-own/testing"]
 
 [dev-dependencies]
 # Itself with `testing`, so `examples/cost.rs` builds under a plain `--example cost`.
 blaze-typeck = { workspace = true, features = ["testing"] }
 # `check`, `control`: the properties of typeck.md, "Proof".
 blaze-sim.workspace = true
-# `Alloc::global()`: the tests' handle; `testing::Counting`: the overlay's cost test.
-blaze-own = { workspace = true, features = ["std", "testing"] }
+# `testing::heap()`/`TestHeap`: the tests' allocator; `testing::Counting`: the overlay's cost test.
+blaze-own = { workspace = true, features = ["testing"] }
 # The solver's case files and runner (`testing::run`), run over `Terms` by `suite`.
 blaze-solve = { workspace = true, features = ["testing"] }
 

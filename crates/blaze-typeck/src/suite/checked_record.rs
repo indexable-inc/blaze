@@ -81,7 +81,7 @@ fn differs(a: &Checked<'_>, b: &Checked<'_>) -> Option<&'static str> {
 /// check's record is the same bytes. A check that is not clean is refused by name, and kept
 /// no record of.
 pub(super) fn round_trips(body: &str, one: &Checked<'_>, two: &Checked<'_>) {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let bytes = match encode(one, alloc) {
         Ok(b) => b,
         Err(CheckedRecordError::NotClean { .. }) if !one.diags.is_empty() || !one.stalled.is_empty() || !one.undecided.is_empty() => return,
@@ -109,7 +109,7 @@ fn a_call() -> Checked<'static> {
 }
 
 fn bytes_of(c: &Checked<'_>) -> blaze_own::Vec<u8, Alloc<'static>> {
-    encode(c, Alloc::global()).unwrap_or_else(|e| panic!("the record: {e}"))
+    encode(c, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("the record: {e}"))
 }
 
 /// Control of the column comparison and the re-encode: a decoded record with one expression's
@@ -120,7 +120,7 @@ fn control_a_changed_column_is_seen_by_the_comparison_and_the_bytes() {
     let c = a_call();
     assert!(c.diags.is_empty(), "the body is clean: {:?}", c.diags);
     let bytes = bytes_of(&c);
-    let mut d = decode(&bytes, Alloc::global()).unwrap_or_else(|e| panic!("decode: {e}"));
+    let mut d = decode(&bytes, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("decode: {e}"));
     assert_eq!(differs(&c, &d), None, "control's baseline: the decoded record is the check's");
     assert!(bytes[..] == bytes_of(&d)[..], "control's baseline: the decoded record re-encodes equal");
     assert!(c.callees.len() > 0, "the body has a callee row, so the callees column is written");
@@ -145,22 +145,22 @@ fn the_record_refuses_by_name() {
     // `u32::MIN`: no item has it in this world (`unknown_item_on_a_primitive_type_names_both`).
     let (_fx, _b, bad) = prim_case(|b| b.path(&["u32", "MIN"]));
     assert!(!bad.diags.is_empty(), "control: the body has a diagnostic");
-    match encode(&bad, Alloc::global()) {
+    match encode(&bad, blaze_own::testing::heap().alloc()) {
         Err(CheckedRecordError::NotClean { what: "diags", .. }) => {}
         other => panic!("a check with a diagnostic was not refused: {:?}", other.map(|b| b.len())),
     }
     let bytes = bytes_of(&a_call());
     let mut other = bytes[..].to_vec();
     other[7] = b'9';
-    assert_eq!(decode(&other, Alloc::global()).map(drop), Err(CheckedRecordError::Magic));
+    assert_eq!(decode(&other, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Magic));
     let cut = &bytes[..bytes.len() - 1];
-    assert!(matches!(decode(cut, Alloc::global()).map(drop), Err(CheckedRecordError::Length { .. })), "a cut record decoded");
+    assert!(matches!(decode(cut, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Length { .. })), "a cut record decoded");
     let rec = CheckedRecord::open(&bytes).unwrap_or_else(|e| panic!("open: {e}"));
     assert!(rec.rows(Col::TyNodes) > 0, "the body has types");
     let header = 8 + 4 + 4 * COLS.len();
     let mut tagged = bytes[..].to_vec();
     tagged[header] = 0xee;
-    match decode(&tagged, Alloc::global()) {
+    match decode(&tagged, blaze_own::testing::heap().alloc()) {
         Err(CheckedRecordError::Tag { column: "types.nodes", row: 0, tag: 0xee }) => {}
         other => panic!("a node with tag 0xee decoded: {:?}", other.map(|_| ())),
     }
@@ -174,27 +174,27 @@ fn captured_places_round_trip_and_refuse_by_name() {
     use crate::columns::CaptureKind;
     use crate::ids::PatId;
     let bytes = bytes_of(&a_call());
-    let mut d = decode(&bytes, Alloc::global()).unwrap_or_else(|e| panic!("decode: {e}"));
+    let mut d = decode(&bytes, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("decode: {e}"));
     assert!(d.capture_places.len() == 0 && d.capture_projs.len() == 0, "control: a body with no closure has no place rows");
     // `|| x.1` by value, `x: (A, B)`: one place, one field projection.
     d.capture_projs.push((1, 0, 1, PTy(0)));
     d.capture_places.push((ExprId(0), PatId(0), 0, 1, CaptureKind::ByValue, PTy(0)));
     let with = bytes_of(&d);
     assert!(with[..] != bytes[..], "the place rows are in the bytes");
-    let back = decode(&with, Alloc::global()).unwrap_or_else(|e| panic!("decode with places: {e}"));
+    let back = decode(&with, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("decode with places: {e}"));
     assert_eq!(differs(&d, &back), None, "the place rows decode to the rows written");
     assert!(with[..] == bytes_of(&back)[..], "the decoded place rows re-encode equal");
     // The projection column is the last: its one row the last 13 bytes, the kind first.
     let mut kind = with[..].to_vec();
     let at = kind.len() - 13;
     kind[at] = 3;
-    match decode(&kind, Alloc::global()) {
+    match decode(&kind, blaze_own::testing::heap().alloc()) {
         Err(CheckedRecordError::Tag { column: "capture_projs", row: 0, tag: 3 }) => {}
         other => panic!("TWIN: a projection of kind 3 decoded: {:?}", other.map(|_| ())),
     }
     let mut past = back;
     past.capture_places.push((ExprId(1), PatId(0), 0, 2, CaptureKind::ByRef, PTy(0)));
-    match decode(&bytes_of(&past), Alloc::global()) {
+    match decode(&bytes_of(&past), blaze_own::testing::heap().alloc()) {
         Err(CheckedRecordError::ListOutside { column: "capture_places", row: 1, start: 0, len: 2 }) => {}
         other => panic!("TWIN: a place whose run passes its column decoded: {:?}", other.map(|_| ())),
     }
