@@ -182,7 +182,25 @@ fn standing_control(crates: usize, phases: &StoredKeys) {
             assert_ne!(stored.root, phases.root, "{crates} crates: CONTROL: standing members without their head subjects must give another root, or the oracle does not see the members record");
         }
         // A typed refusal of the body's read (no head for a standing member): seen too.
-        Err(_typed) => {}
+        Err(typed) => bstd::error::ignored(typed, TestIgnore::RefusalSeen),
+    }
+}
+
+/// Why this file's tests drop an error on purpose ([`bstd::error::ignored`]).
+#[derive(Clone, Copy)]
+enum TestIgnore {
+    /// A control whose planted edit is seen either as another root or as a typed refusal.
+    RefusalSeen,
+    /// A refusal whose words the test asserted on.
+    WordsAsserted,
+}
+
+impl bstd::error::Why for TestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            TestIgnore::RefusalSeen => "refusal-seen: the control reads the planted edit as either outcome; a typed refusal is the other one",
+            TestIgnore::WordsAsserted => "words-asserted: the test read the refusal's words and asserted on them",
+        }
     }
 }
 
@@ -354,7 +372,10 @@ fn no_world_is_made_under_a_standing_graph_but_by_need() {
     let io = cold_traced(CRATES);
     let mark = trace_mark(&io);
     add_item(&io);
-    let added = checked_on(&io, Some(Driver::Phases)).unwrap_or_else(|error| panic!("an item added on the phase path: {error:?}"));
+    let added = match checked_on(&io, Some(Driver::Phases)) {
+        Ok(value) => value,
+        Err(error) => panic!("an item added on the phase path: {error:?}"),
+    };
     assert!(added.plan.stood, "an item added moves no layout row, so the graph stands");
     assert!(added.stages[blaze_engine::Stage::Names.index()].entered >= 1, "an item added enters its crate's names task");
     assert_eq!(worlds_since(&io, mark), (1, 1), "a request whose names task runs makes the world exactly once (makes, decodes)");
@@ -382,7 +403,11 @@ fn a_list_that_differs_from_its_world_is_refused_when_the_world_is_made() {
     add_item(&io);
     let added = checked_on(&io, Some(Driver::Phases));
     PLAN_PLANT.with(|cell| cell.set(PlanPlant::Built));
-    assert!(matches!(body_edit, Ok(true)), "a body edit on the planted list stands and makes no world, so it is not refused: {body_edit:?}");
+    // Matched by variant with the rest bound: `matches!` left a must-handle `CliError` unread.
+    match body_edit {
+        Ok(true) => {}
+        other => panic!("a body edit on the planted list stands and makes no world, so it is not refused: {other:?}"),
+    }
     match added {
         Err(CliError::EngineCheck(engine_check::EngineCheckError::NamesWorld(WorldRefused { why: WorldWhy::ListDiffers(differs), .. }))) => {
             assert!(differs.differences > 0, "the refusal counts the facts that differ");
@@ -442,8 +467,10 @@ fn a_build_dependency_edit_under_a_standing_graph_is_served_not_refused() {
     use crate::names::{SUBJECT_PLANT, SubjectPlant, WorldRefused, WorldWhy};
     let io = closure_world(131, PlanPlant::Built);
     edit_dep(&io);
-    let served = crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&io, Some(Driver::Phases)))
-        .unwrap_or_else(|error| panic!("an edit under a build script's dependency must be served: {error}"));
+    let served = match crate::engine_scripts::with_runner(&SCRIPT_READ_RUNNER, || checked_on(&io, Some(Driver::Phases))) {
+        Ok(value) => value,
+        Err(error) => panic!("an edit under a build script's dependency must be served: {error}"),
+    };
     assert!(served.plan.stood, "no layout row moved: the graph stands, so the world is made by need from its list");
     assert!(served.stages[blaze_engine::Stage::Names.index()].entered >= 1, "`dep`'s names task ran, so the world was made by need");
     assert!(served.stages[blaze_engine::Stage::Scripts.index()].entered >= 1, "the closure's files moved the module lookup's source: the scripts stage entered again");
@@ -484,7 +511,10 @@ fn a_graph_made_twice_under_one_key_is_one_record() {
     };
     let io = closure_world(132, PlanPlant::Discover);
     edit_dep(&io);
-    let made = again(&io).unwrap_or_else(|error| panic!("the graph made again under its key must be the one record: {error}"));
+    let made = match again(&io) {
+        Ok(value) => value,
+        Err(error) => panic!("the graph made again under its key must be the one record: {error}"),
+    };
     assert!(!made.plan.stood, "the plant drops the proof: the graph was made, not read back");
     // THE CONTROL: the old subject puts another record under the key.
     SUBJECT_PLANT.with(|cell| cell.set(SubjectPlant::WithFiles));
@@ -496,6 +526,7 @@ fn a_graph_made_twice_under_one_key_is_one_record() {
         Err(error) => {
             let said = std::format!("{error}");
             assert!(said.contains("two values under one key"), "CONTROL: expected the two-values refusal, got: {said}");
+            bstd::error::ignored(error, TestIgnore::WordsAsserted);
         }
         Ok(_) => panic!("CONTROL: the old subject sealed two lists under one graph key and was not refused: the test does not reach the record"),
     }
@@ -650,9 +681,15 @@ fn the_ready_setup_reads_back_only_the_visited_members_outlines() {
     let mut bars = std::vec::Vec::new();
     for crates in [8, 64] {
         let (phases, phases_lines) = moduled_on(&cold_moduled(crates), 1, Some(Driver::Phases), CommitPlant::None);
-        let phases = phases.unwrap_or_else(|error| panic!("{crates} crates: the phase path's edit: {error:?}"));
+        let phases = match phases {
+            Ok(value) => value,
+            Err(error) => panic!("{crates} crates: the phase path's edit: {error:?}"),
+        };
         let (ready, ready_lines) = moduled_on(&cold_moduled(crates), 1, Some(Driver::Ready), CommitPlant::None);
-        let ready = ready.unwrap_or_else(|error| panic!("{crates} crates: the ready edit: {error:?}"));
+        let ready = match ready {
+            Ok(value) => value,
+            Err(error) => panic!("{crates} crates: the ready edit: {error:?}"),
+        };
         let (phases_keys, ready_keys) = (phases.stored.expect("the phase path's edit stored an answer"), ready.stored.expect("the ready edit stored an answer"));
         assert_eq!(ready_keys.root, phases_keys.root, "{crates} crates: the ready edit's root is the phase path's");
         assert_eq!(ready_keys.pages, phases_keys.pages, "{crates} crates: every page key equal");
@@ -708,9 +745,15 @@ fn the_ready_setup_reads_back_only_the_visited_members_outlines() {
         (checked, lines)
     };
     let (cut_phases, cut_phases_lines) = run_cut_edit(&cold_cut_moduled(), Some(Driver::Phases), CommitPlant::None);
-    let cut_phases = cut_phases.unwrap_or_else(|error| panic!("cut-moduled phases edit: {error:?}"));
+    let cut_phases = match cut_phases {
+        Ok(value) => value,
+        Err(error) => panic!("cut-moduled phases edit: {error:?}"),
+    };
     let (cut_ready, cut_ready_lines) = run_cut_edit(&cold_cut_moduled(), Some(Driver::Ready), CommitPlant::None);
-    let cut_ready = cut_ready.unwrap_or_else(|error| panic!("cut-moduled ready edit: {error:?}"));
+    let cut_ready = match cut_ready {
+        Ok(value) => value,
+        Err(error) => panic!("cut-moduled ready edit: {error:?}"),
+    };
     let (cp_keys, cr_keys) = (cut_phases.stored.expect("cut phases stored"), cut_ready.stored.expect("cut ready stored"));
     assert_eq!(cr_keys.root, cp_keys.root, "cut-moduled ready root equals phases");
     assert_eq!(cr_keys.pages, cp_keys.pages, "cut-moduled ready pages equal phases");
@@ -821,9 +864,15 @@ fn a_file_two_units_hold_is_listed_under_the_unit_that_checks_its_body() {
     assert_eq!(text.stored.root, phases.stored.root, "CONTROL: holders compared by text give the same answer, at a second visit");
     // 2. A body only the test unit holds.
     let (phases, phases_lines) = written_on(&cold_tested(CRATES), &lib_tested(2), Some(Driver::Phases), CommitPlant::None);
-    let phases = phases.unwrap_or_else(|error| panic!("the phase path's edit of the test-only body: {error:?}"));
+    let phases = match phases {
+        Ok(value) => value,
+        Err(error) => panic!("the phase path's edit of the test-only body: {error:?}"),
+    };
     let (ready, ready_lines) = written_on(&cold_tested(CRATES), &lib_tested(2), Some(Driver::Ready), CommitPlant::None);
-    let ready = ready.unwrap_or_else(|error| panic!("the ready edit of the test-only body: {error:?}"));
+    let ready = match ready {
+        Ok(value) => value,
+        Err(error) => panic!("the ready edit of the test-only body: {error:?}"),
+    };
     let phases_keys = phases.stored.expect("the phase path's edit stored an answer");
     let ready_keys = ready.stored.expect("the ready edit stored an answer");
     assert_eq!(ready_keys.root, phases_keys.root, "a test-only body: the ready edit's root is the phase path's");
@@ -840,7 +889,7 @@ fn a_file_two_units_hold_is_listed_under_the_unit_that_checks_its_body() {
             assert_ne!(stored.root, phases_keys.root, "CONTROL: a unit stood below its heads and never visited must give another root for a body only it holds, or the oracle does not see the decision");
         }
         // A typed refusal of the body nobody decided: seen too.
-        Err(_typed) => {}
+        Err(typed) => bstd::error::ignored(typed, TestIgnore::RefusalSeen),
     }
 }
 
