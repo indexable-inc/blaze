@@ -5290,13 +5290,13 @@ mod ask_progress_tests {
     #[test]
     fn func_needs_soft_float_skips_ordinary_lir_and_detects_f16_f128() {
         use super::func_needs_soft_float;
-        use crate::run::Global;
         use blaze_lir::builder::{Param, Variadic};
         use blaze_lir::func::Conv;
         use blaze_lir::{BlockKind, Builder, Flags, Full, Op, Ty};
 
+        let alloc = blaze_own::testing::heap().alloc();
         let make_binary = |ty: Ty, op: Op| {
-            let mut b = Builder::<Global, Full>::new_in(64, Global);
+            let mut b = Builder::<blaze_own::Alloc<'static>, Full>::new_in(64, alloc);
             let p = Param::of(ty);
             let sig = b.sig(Conv::C, Variadic::No, &[p, p], &[p]);
             b.set_signature(sig);

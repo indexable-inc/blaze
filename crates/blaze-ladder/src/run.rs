@@ -511,13 +511,14 @@ const MOST_HELD_COROUTINES: usize = 4096;
 /// A closure whose owner did not check has no row: the builder refuses it, naming it.
 pub struct ClosureTable {
     tys: PortableTys<'static>,
-    rows: Vec<(ItemKey, u32, Result<(blaze_build::FnTrait, PTy, PTy), BuildError>), Global>,
+    rows: Vec<(ItemKey, u32, Result<(blaze_build::FnTrait, PTy, PTy), BuildError>), Alloc<'static>>,
 }
 
 impl ClosureTable {
-    /// An empty table; `alloc` holds its types for the build or evaluator that keeps it.
+    /// An empty table; `alloc` holds its types and its rows for the build or evaluator that
+    /// keeps it.
     pub fn new(alloc: Alloc<'static>) -> ClosureTable {
-        ClosureTable { tys: PortableTys::new_in(alloc), rows: Vec::new_in(Global) }
+        ClosureTable { tys: PortableTys::new_in(alloc), rows: Vec::new_in(alloc) }
     }
 
     /// `alloc` holds the table's types for the build that keeps it, and each closure's scratch.

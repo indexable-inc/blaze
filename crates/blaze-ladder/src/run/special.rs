@@ -38,7 +38,6 @@
 //! `RecordRun::ender`) makes the getter and the ender through [`make_special`]: one copy.
 
 use core::fmt;
-use std::alloc::Global;
 
 use blaze_code::record::Symbol;
 use blaze_emit::Isa;
@@ -543,7 +542,7 @@ fn shim_parts(shim: &Shim<'_>) -> KeyParts {
 /// The shim's entry: blaze-build's `start::c_main_shim` built at [`PTR_BITS`], its two calls
 /// named by the callees' symbols, declaring both callees (so the walk reaches them from it).
 fn make_shim_entry<'a>(shim: &Shim<'_>, isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
-    let mut b = blaze_lir::Builder::<Global, blaze_lir::Full>::new_in(PTR_BITS, Global);
+    let mut b = blaze_lir::Builder::<Alloc<'a>, blaze_lir::Full>::new_in(PTR_BITS, alloc);
     let lang_start = b.reference(RefKind::Func, LANG_START_PLACE);
     let main = b.reference(RefKind::Func, MAIN_PLACE);
     blaze_build::start::c_main_shim(&mut b, lang_start, main).map_err(CodeRecordError::Shim)?;
