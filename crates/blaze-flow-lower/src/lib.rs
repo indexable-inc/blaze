@@ -40,9 +40,11 @@ pub mod sig;
 mod generic_call;
 /// Closure captures as places (RFC 2229 disjoint fields and `&*self`).
 mod capture_places;
-/// An inline `const { .. }` block: taken as a constant only when nothing in it can make a
-/// finding, else refused by what it holds (`Form::ConstBlockUnchecked`).
+/// An inline `const { .. }` block's body as its own flow ([`lower_const_block`]); the owner
+/// takes its value as a constant only when the caller checks every such body
+/// ([`Facts::const_block_bodies_checked`]), else refuses it (`Form::ConstBlockBodyUnchecked`).
 mod const_block;
+pub use const_block::lower_const_block;
 /// Step 1 of an `.await` whose future is not its operand: `into_future` by its recorded head.
 mod await_call;
 #[cfg(test)]
@@ -361,6 +363,17 @@ pub trait Facts {
     /// closure's) and does not descend into its body; while nothing checks that body, a body
     /// holding an async block is refused (`Form::AsyncBlock`), which is what `false` says.
     fn async_bodies_checked(&self) -> bool;
+    /// Whether the caller checks each inline `const { .. }` block's BODY as a flow of its own
+    /// ([`lower_const_block`]). The owner's flow takes the block's value as a constant and does
+    /// not descend into it (the Reference, "Const blocks": the block is an anonymous constant,
+    /// so it names none of the owner's locals and its value borrows nothing of the owner's);
+    /// while nothing checks that body, a body holding one is refused
+    /// (`Form::ConstBlockBodyUnchecked`: not checked, never accepted), which is what `false`
+    /// says. The default is that refusing answer: only a caller that checks those bodies says
+    /// `true` (front2 borrows_nested.rs `NestedFacts`).
+    fn const_block_bodies_checked(&self) -> bool {
+        false
+    }
     /// Whether `ty` (a type of the body's record, `Checked::types`) implements `Future`. An
     /// `.await`'s operand must: the future it holds is then the operand itself (the library's
     /// `impl<F: Future> IntoFuture for F`, core/src/future/into_future.rs). `None`: not known,
@@ -659,31 +672,6 @@ pub enum ClosureRefused {
     /// `capture_source`): the borrow would be a reference to that reference, a type the
     /// lowering does not hold.
     CaptureOfLaidReference { by: Mutbl },
-    /// A closure inside an inline `const { .. }` block (const_block.rs), whose value the owner's
-    /// flow takes as a constant and never makes: one that captures, or whose own check put a
-    /// requirement on its maker, would have that requirement or capture go unchecked.
-    InConstBlock { captures: bool },
-}
-
-/// What an inline `const { .. }` block holds that the owner's flow does not check
-/// ([`Form::ConstBlockUnchecked`], const_block.rs): the flow takes the block's value as a
-/// constant and lowers nothing inside it, so only a block whose expressions can make no move or
-/// borrow finding is taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ConstHolds {
-    /// A binding: a `let` statement, a `let` expression or a `match` (their patterns bind).
-    Binding,
-    /// A use of a binding (`Expr::Local`).
-    Local,
-    /// A borrow or a read through one: `&`, `&raw`, an index, a deref, a field (it may read
-    /// through an autoderef) or a method call (its receiver autoref'd).
-    Borrow,
-    /// An assignment or compound assignment.
-    Write,
-    /// A loop, `break`, `continue`, `return` or `become`.
-    Control,
-    /// An `.await`, an async block, `asm!`, `_` or a missing expression.
-    Other,
 }
 
 /// A form the lowering does not take yet, or a fact it lacks: named, never guessed.
@@ -692,9 +680,17 @@ pub enum Form {
     /// A closure expression the lowering did not lay, `why` first (the class a run's notes are
     /// counted by).
     Closure { why: ClosureRefused },
-    /// An inline `const { .. }` block holding `holds` (const_block.rs): never taken as a
-    /// constant unchecked.
-    ConstBlockUnchecked { holds: ConstHolds },
+    /// An inline `const { .. }` block in a flow whose facts say no const block body is checked
+    /// ([`Facts::const_block_bodies_checked`] `false`): its value is a constant here, its body
+    /// not lowered (const_block.rs), so it is not taken. The fix is the caller's: check each
+    /// body ([`lower_const_block`]) and say so.
+    ConstBlockBodyUnchecked,
+    /// STRICTER, named as [`Lowered::coarse`] (const_block.rs): an inline const block's result
+    /// positions are laid `'static` in its own flow, while Rust lays them as regions its owner
+    /// chooses (proven by requirements). The same wherever only `'static` data can reach them;
+    /// stricter only where a lifetime or type parameter of the enclosing item met in the flow
+    /// may flow into them, and named then, so a region finding refuses the body by this name.
+    ConstBlockResultStatic,
     AsyncBlock,
     Await,
     Coroutine,
@@ -1802,7 +1798,11 @@ fn collect_break_targets<A: Allocator + Copy>(body: &BodyView<'_>, nested_root: 
                             stack.push(el);
                         }
                     }
-                    Expr::Block { stmts, tail, .. } => {
+                    // An inline const block inside the walked body is a flow of its own
+                    // (const_block.rs): its loops are its targets, not this flow's. The root,
+                    // when the flow IS a const block's body, is walked as a block.
+                    Expr::ConstBlock { .. } if e != root => {}
+                    Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. } => {
                         if let Some(t) = tail {
                             stack.push(t);
                         }
@@ -1887,8 +1887,7 @@ fn collect_break_targets<A: Allocator + Copy>(body: &BodyView<'_>, nested_root: 
                     | Expr::Closure { .. }
                     | Expr::AsyncBlock { .. }
                     | Expr::Underscore
-                    | Expr::OffsetOf { .. }
-                    | Expr::ConstBlock { .. } => {}
+                    | Expr::OffsetOf { .. } => {}
                 }
             }
         }
@@ -5992,6 +5991,47 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
     }
 
+    /// The tasks of block `e` (`stmts`, then `tail`): a scope of its own, its value left on
+    /// `vals` by `BlockEnd`. A block expression's (`eval`), and an inline const block's body at
+    /// the root of its own flow (const_block.rs `run_const_block`), whose expression's
+    /// adjustments are its owner's, not its body's.
+    pub(crate) fn eval_block(&mut self, e: ExprId, stmts: List, tail: Option<ExprId>) -> Result<(), Refusal> {
+        let body = self.body;
+        let target = self.is_break_target(e);
+        let dest = match tail {
+            Some(_) => self.dest_for(e)?,
+            None => None,
+        };
+        if target {
+            let exit = self.b.block();
+            self.targets.push(Target { e, head: None, exit, dest, scopes: self.scope_marks.len() as u32, temps: self.temps.len() as u32 });
+        }
+        self.tasks.push(Task::BlockEnd(e, dest, target));
+        if let Some(t) = tail {
+            // The edition of the block's own `{` (rustc `resolve_block`: the block
+            // span's edition): a macro's block is in its defining crate's edition,
+            // whatever the body's (tracing's `valueset!`, 2018, in a 2024 body).
+            let own_temps = body.expr_edition(e) >= Edition::E2024;
+            if own_temps {
+                self.tasks.push(Task::CloseTemps(t));
+            }
+            self.tasks.push(Task::TailStore(dest, t));
+            self.tasks.push(Task::Eval(t, false));
+            if own_temps {
+                self.tasks.push(Task::OpenTemps);
+            }
+        }
+        let ss = match body.stmt_lists.get(stmts.range()) {
+            Some(s) => s,
+            None => return self.refuse(Form::Malformed, e),
+        };
+        for &s in ss.iter().rev() {
+            self.tasks.push(Task::Stmt(s));
+        }
+        self.tasks.push(Task::OpenScope);
+        Ok(())
+    }
+
     fn eval(&mut self, e: ExprId, m: bool) -> Result<(), Refusal> {
         if let Some(skip) = self.place_capture_use(e)? {
             self.tasks.push(Task::Adjust(e, m, skip));
@@ -6003,13 +6043,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         match self.expr(e)? {
             Expr::Missing => return self.refuse(Form::Missing, e),
             Expr::Lit(_) | Expr::OffsetOf { .. } => self.vals.push(Val { at: At::Const, ty }),
-            // A constant whose contents no flow lowers: taken only when nothing in it can make
-            // a move or borrow finding (const_block.rs), else refused by what it holds. The
-            // witness lowering (`R::RELATES` false: which locals a future stores across a
-            // suspension) reads none of it: a const block holds no local of the owner's.
+            // An anonymous constant (the Reference, "Const blocks"): its body is a flow of its
+            // own (const_block.rs `lower_const_block`), checked by the caller, and its value a
+            // constant here, as a path to a `const` item is: it names none of this flow's locals
+            // and borrows nothing of them. Taken only when the facts say each such body is
+            // checked. The witness lowering (`R::RELATES` false: which locals a future stores
+            // across a suspension) needs none of it: a const block holds no local of the owner's.
             Expr::ConstBlock { .. } => {
-                if R::RELATES {
-                    self.const_block_checked(e)?;
+                if R::RELATES && !self.facts.const_block_bodies_checked() {
+                    return self.refuse(Form::ConstBlockBodyUnchecked, e);
                 }
                 self.vals.push(Val { at: At::Const, ty });
             }
@@ -6021,40 +6063,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.vals.push(Val { at: At::Const, ty });
             }
             Expr::Paren(i) => self.tasks.push(Task::Eval(i, m)),
-            Expr::Block { stmts, tail, .. } => {
-                let target = self.is_break_target(e);
-                let dest = match tail {
-                    Some(_) => self.dest_for(e)?,
-                    None => None,
-                };
-                if target {
-                    let exit = self.b.block();
-                    self.targets.push(Target { e, head: None, exit, dest, scopes: self.scope_marks.len() as u32, temps: self.temps.len() as u32 });
-                }
-                self.tasks.push(Task::BlockEnd(e, dest, target));
-                if let Some(t) = tail {
-                    // The edition of the block's own `{` (rustc `resolve_block`: the block
-                    // span's edition): a macro's block is in its defining crate's edition,
-                    // whatever the body's (tracing's `valueset!`, 2018, in a 2024 body).
-                    let own_temps = body.expr_edition(e) >= Edition::E2024;
-                    if own_temps {
-                        self.tasks.push(Task::CloseTemps(t));
-                    }
-                    self.tasks.push(Task::TailStore(dest, t));
-                    self.tasks.push(Task::Eval(t, false));
-                    if own_temps {
-                        self.tasks.push(Task::OpenTemps);
-                    }
-                }
-                let ss = match body.stmt_lists.get(stmts.range()) {
-                    Some(s) => s,
-                    None => return self.refuse(Form::Malformed, e),
-                };
-                for &s in ss.iter().rev() {
-                    self.tasks.push(Task::Stmt(s));
-                }
-                self.tasks.push(Task::OpenScope);
-            }
+            Expr::Block { stmts, tail, .. } => self.eval_block(e, stmts, tail)?,
             Expr::If { cond, then, else_ } => {
                 let dest = self.dest_for(e)?;
                 let (tb, eb, join) = (self.b.block(), self.b.block(), self.b.block());

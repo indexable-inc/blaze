@@ -568,6 +568,9 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     fn async_bodies_checked(&self) -> bool {
         self.base.async_bodies_checked()
     }
+    fn const_block_bodies_checked(&self) -> bool {
+        self.base.const_block_bodies_checked()
+    }
     fn is_future(&self, ty: PTy) -> Option<bool> {
         self.base.is_future(ty)
     }

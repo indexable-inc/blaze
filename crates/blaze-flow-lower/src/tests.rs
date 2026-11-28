@@ -899,6 +899,10 @@ impl Facts for Wide {
     fn closure_bodies_checked(&self) -> bool {
         true
     }
+    /// The const block fixtures check each block's body themselves (`const_block_flows`).
+    fn const_block_bodies_checked(&self) -> bool {
+        true
+    }
     fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> {
         None
     }
@@ -1175,20 +1179,69 @@ fn a_closure_call_is_a_use_of_the_closure() {
 
 // ---------------------------------------------------------------- inline const blocks
 
-/// An inline `const { .. }` block is a constant of the owner's flow and nothing inside it is
-/// lowered (const_block.rs), so it is taken only when nothing in it can make a finding. `fn f(s:
-/// S) { let a = const { 1 }; let k = const { || 1 }; }`: both taken (the closure captures
-/// nothing and required nothing of its maker; its body is the caller's, `Wide` says checked).
-/// CONTROLS (rule 23): the same closure under `Plain` (no closure body checked) is refused
-/// `Closure { why: BodiesUnchecked }` at the closure (before const_block.rs it was taken
-/// unchecked: the const block hid it); `const { let x = 1; x }` is refused
-/// `ConstBlockUnchecked { holds: Binding }` and `const { &1 }` `.. { holds: Borrow }` (each was
-/// taken as a constant, its contents never lowered). Removing the `self.const_block_checked(e)?`
-/// line in lib.rs `eval` turns all three controls into `Ok`.
+/// `struct S; fn h(_: S); fn mk() -> S; fn f(s: S)` for the const block fixtures, and the
+/// facts with their heads (`Wide`: closure and const block bodies checked).
+fn const_block_world() -> (Fx, ItemKey, Wide) {
+    let mut fx = Fx::new();
+    let copy = fx.tr("Copy", 1, vec![], &[]);
+    fx.lang(blaze_typeck::LangItem::Copy, copy);
+    let s = fx.strukt("S", 0, &[]);
+    let st = fx.adt(s, &[]);
+    let unit = fx.unit();
+    let h = fx.func("h", 0, &[st], unit, vec![]);
+    let mk = fx.func("mk", 0, &[], st, vec![]);
+    let f = fx.func("f", 0, &[st], unit, vec![]);
+    fx.finish();
+    let mut facts = Wide { sigs: Sigs::new(), life: None };
+    facts.add(h, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[st], output: unit, slots: &[] });
+    facts.add(mk, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: st, slots: &[] });
+    facts.add(f, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[st], output: unit, slots: &[] });
+    (fx, f, facts)
+}
+
+/// Const block `block`'s own flow (const_block.rs `lower_const_block`) checked by blaze-flow:
+/// its findings, one line each, or the refusal (a region finding under a stricter relation is
+/// the refusal by that name, as borrows.rs applies `Lowered::coarse`).
+fn const_block_flow(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId, block: ExprId, facts: &Wide) -> Result<vec::Vec<String>, Refusal> {
+    let view = b.view(owner, root);
+    let mut ck = region_fixture::checked(fx, &view);
+    let regions = facts.sigs.decls.lay(fx.t.view(), &mut ck.types);
+    let with = region_fixture::WithRegions { base: facts, regions: &regions };
+    let lowered = crate::lower_const_block(&view, &ck, block, &with, region_fixture::alloc())?;
+    let rec = check(&lowered.flow, region_fixture::alloc()).expect("bounded");
+    if let Some(c) = lowered.coarse
+        && !rec.borrows.is_empty()
+    {
+        return Err(c);
+    }
+    let mut out = vec::Vec::new();
+    for m in rec.moves.iter() {
+        out.push(format!("move {:?} at {:?} span {}..{}", m.kind, m.at, m.span.lo, m.span.hi));
+    }
+    for f in rec.borrows.iter() {
+        out.push(format!("borrow {f:?}"));
+    }
+    Ok(out)
+}
+
+/// An inline `const { .. }` block is an anonymous constant (the Reference, "Const blocks"): its
+/// body a flow of its own, checked by the ordinary rules, its value a constant of the owner's
+/// flow (const_block.rs). Rows, rustc's verdict the oracle, each checked twice (the owner's
+/// flow, then the block's own):
+/// - `let a = const { 1 }; let k = const { || 1 };`: CLEAN (the closure a closure of the
+///   block's flow, made there);
+/// - `let a = const { let x = 1; x };` and `let a = const { &1 };`: CLEAN (both were refused
+///   `ConstBlockUnchecked` by the interim allow-list: a binding, a borrow; `&1`'s temporary is
+///   the extended tail of a constant initializer, `'static`, and the result laid `'static`);
+/// - `const { let s = mk(); h(s); h(s); }`: E0382 in the BLOCK's flow (a move finding), the
+///   owner's flow clean (the block holds none of its places).
+/// CONTROLS (rule 23): the same owner under `Plain` (no const block body checked) is refused
+/// `ConstBlockBodyUnchecked` at the first block, never taken; `const { let s = mk(); h(s); }`
+/// (one move) is clean, so the finding is the second move's.
 /// Prints: `inline_const_blocks: ..`.
 #[test]
-fn inline_const_blocks_are_taken_only_when_nothing_inside_can_be_a_finding() {
-    let (fx, f, facts) = closure_world();
+fn inline_const_blocks_are_their_own_flows() {
+    let (fx, f, facts) = const_block_world();
     // `let a = const { 1 }; let k = const { || 1 };`
     let mut b = Bb::new();
     let _s = b.param("s");
@@ -1203,11 +1256,16 @@ fn inline_const_blocks_are_taken_only_when_nothing_inside_can_be_a_finding() {
     let st2 = b.let_(pk, None, k2);
     let root = b.block(&[st1, st2], None);
     let (got, flow) = findings_and_flow(&fx, &b, f, root, &facts, Plant::None);
-    std::println!("inline_const_blocks, temporaries and a capture-free closure: {got:?}");
+    std::println!("inline_const_blocks, the owner of `const {{ 1 }}` and `const {{ || 1 }}`: {got:?}");
     assert_eq!(got, Ok(vec![]), "the flow:\n{flow}");
+    for k in [k1, k2] {
+        let own = const_block_flow(&fx, &b, f, root, k, &facts);
+        std::println!("inline_const_blocks, the block's own flow e{}: {own:?}", k.ix());
+        assert_eq!(own, Ok(vec![]), "e{}", k.ix());
+    }
     let plain = findings_with(&fx, &b, f, root, &Plain, Plant::None);
-    std::println!("inline_const_blocks, the closure under Plain: {plain:?}");
-    assert!(matches!(plain, Err(Refusal { form: Form::Closure { why: crate::ClosureRefused::BodiesUnchecked }, .. })), "{plain:?}");
+    std::println!("inline_const_blocks, CONTROL the owner under Plain: {plain:?}");
+    assert!(matches!(plain, Err(Refusal { form: Form::ConstBlockBodyUnchecked, .. })), "{plain:?}");
 
     // `let a = const { let x = 1; x };`
     let mut b = Bb::new();
@@ -1221,8 +1279,10 @@ fn inline_const_blocks_are_taken_only_when_nothing_inside_can_be_a_finding() {
     let st = b.let_(pa, None, k);
     let root = b.block(&[st], None);
     let (got, _) = findings_and_flow(&fx, &b, f, root, &facts, Plant::None);
-    std::println!("inline_const_blocks, a binding: {got:?}");
-    assert!(matches!(got, Err(Refusal { form: Form::ConstBlockUnchecked { holds: crate::ConstHolds::Binding }, .. })), "{got:?}");
+    let own = const_block_flow(&fx, &b, f, root, k, &facts);
+    std::println!("inline_const_blocks, a binding: owner {got:?}, block {own:?}");
+    assert_eq!(got, Ok(vec![]));
+    assert_eq!(own, Ok(vec![]));
 
     // `let a = const { &1 };`
     let mut b = Bb::new();
@@ -1234,8 +1294,39 @@ fn inline_const_blocks_are_taken_only_when_nothing_inside_can_be_a_finding() {
     let st = b.let_(pa, None, k);
     let root = b.block(&[st], None);
     let (got, _) = findings_and_flow(&fx, &b, f, root, &facts, Plant::None);
-    std::println!("inline_const_blocks, a borrow: {got:?}");
-    assert!(matches!(got, Err(Refusal { form: Form::ConstBlockUnchecked { holds: crate::ConstHolds::Borrow }, .. })), "{got:?}");
+    let own = const_block_flow(&fx, &b, f, root, k, &facts);
+    std::println!("inline_const_blocks, a borrow: owner {got:?}, block {own:?}");
+    assert_eq!(got, Ok(vec![]));
+    assert_eq!(own, Ok(vec![]));
+
+    // `const { let s = mk(); h(s); h(s); }` (twice: `moves` 2), and the control with one move.
+    for moves in [2usize, 1] {
+        let mut b = Bb::new();
+        let _s = b.param("s");
+        let ps = b.bind("s");
+        let mkp = b.path(&["mk"]);
+        let made = b.call(mkp, &[]);
+        let st_s = b.let_(ps, None, made);
+        let mut stmts = vec![st_s];
+        for _ in 0..moves {
+            let hp = b.path(&["h"]);
+            let ls = b.local(ps);
+            let call = b.call(hp, &[ls]);
+            stmts.push(b.semi(call));
+        }
+        let k = b.e_const_block(&stmts, None);
+        let st = b.semi(k);
+        let root = b.block(&[st], None);
+        let (got, _) = findings_and_flow(&fx, &b, f, root, &facts, Plant::None);
+        let own = const_block_flow(&fx, &b, f, root, k, &facts);
+        std::println!("inline_const_blocks, {moves} move(s) of a block's local: owner {got:?}, block {own:?}");
+        assert_eq!(got, Ok(vec![]), "the owner holds none of the block's places");
+        if moves == 2 {
+            assert!(own.as_ref().is_ok_and(|g| g.iter().any(|l| l.starts_with("move "))), "E0382 in the block's flow: {own:?}");
+        } else {
+            assert_eq!(own, Ok(vec![]), "CONTROL: one move is clean");
+        }
+    }
 }
 
 // ---------------------------------------------------------------- struct update expressions
