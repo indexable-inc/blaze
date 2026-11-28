@@ -33,6 +33,8 @@
 
 #![allow(clippy::float_cmp)]
 
+use std::math::{ceil, floor, sqrt};
+
 // ---------------------------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------------------------
@@ -661,7 +663,7 @@ impl RubberbandFilter {
                 up / DEGENERATE_REBOUND_SCALE
             };
             // Stretch is kept on whole points, rounded towards the direction of travel.
-            sp = if ex > 0.0 { sp.ceil() } else { sp.floor() };
+            sp = if ex > 0.0 { ceil(sp) } else { floor(sp) };
             let upp = if cw > 0.0 && coeff > 0.0 {
                 inverse_stretch(sp, cw, coeff)
             } else {
@@ -690,7 +692,7 @@ impl RubberbandFilter {
                         } else {
                             up / DEGENERATE_REBOUND_SCALE
                         };
-                        sp = if ey > 0.0 { sp.ceil() } else { sp.floor() };
+                        sp = if ey > 0.0 { ceil(sp) } else { floor(sp) };
                         ey = thr + (sy + sp.abs());
                         o = if degenerate {
                             sp * DEGENERATE_REBOUND_SCALE - up
@@ -713,7 +715,7 @@ impl RubberbandFilter {
                 } else {
                     up / DEGENERATE_REBOUND_SCALE
                 };
-                sp = if ey > 0.0 { sp.ceil() } else { sp.floor() };
+                sp = if ey > 0.0 { ceil(sp) } else { floor(sp) };
                 ey = sy - sp;
                 self.overflow.y = if degenerate {
                     sp * DEGENERATE_REBOUND_SCALE - up
@@ -958,7 +960,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
             if matches!(momentum_phase, Phase::Ended | Phase::Cancelled) {
                 if let Some(calc) = &self.momentum {
                     let iv = calc.initial_velocity();
-                    let speed = (iv.x * iv.x + iv.y * iv.y).sqrt().abs();
+                    let speed = sqrt(iv.x * iv.x + iv.y * iv.y).abs();
                     let threshold = if speed > ACCELERATED_MOMENTUM_SPEED {
                         MIN_ACCELERATED_STOPPABLE_VELOCITY
                     } else {
@@ -1323,7 +1325,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
             let iv = calc.initial_velocity();
             let n = iv.x * iv.x + iv.y * iv.y;
             let dir = if n > 0.0 {
-                Vec2::new(iv.x / n.sqrt(), iv.y / n.sqrt())
+                Vec2::new(iv.x / sqrt(n), iv.y / sqrt(n))
             } else {
                 Vec2::ZERO
             };
@@ -1354,7 +1356,7 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
         let iv = calc.initial_velocity();
         let n = iv.x * iv.x + iv.y * iv.y;
         let dir = if n > 0.0 {
-            Vec2::new(iv.x / n.sqrt(), iv.y / n.sqrt())
+            Vec2::new(iv.x / sqrt(n), iv.y / sqrt(n))
         } else {
             Vec2::ZERO
         };
@@ -1393,21 +1395,21 @@ impl<M: MomentumCalculator> ScrollAnimator<M> {
 /// Inward alignment of a minimum edge in a flipped view: floor, unless within 1/256 px of the
 /// next pixel.
 fn align_floor(v: f64) -> f64 {
-    let c = v.ceil();
+    let c = ceil(v);
     if c - v < BACKING_ALIGN_TOLERANCE {
         c
     } else {
-        v.floor()
+        floor(v)
     }
 }
 
 /// Inward alignment of the x edge: ceil, unless within 1/256 px of the previous pixel.
 fn align_ceil(v: f64) -> f64 {
-    let f = v.floor();
+    let f = floor(v);
     if v - f < BACKING_ALIGN_TOLERANCE {
         f
     } else {
-        v.ceil()
+        ceil(v)
     }
 }
 
