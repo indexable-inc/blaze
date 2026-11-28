@@ -5,7 +5,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{FixedString, String};
+use blaze_own::{Arena, FixedString, FrameSink, FrameString, String};
 
 /// A sink of UTF-8 text. A writer never fails at the call: a sink that can run out
 /// ([`FixedString`]) remembers that it did and says so when it is read.
@@ -168,4 +168,46 @@ pub fn text_exact_in<A: Allocator>(alloc: A, write: impl for<'o> Fn(&'o mut dyn 
     let mut out = String::with_capacity_in(count.bytes, alloc);
     write(&mut out);
     out
+}
+
+/// A [`FrameString`] in the arena from one chain of writers, still growable:
+/// `frame_text_in(&arena, |out| out.str("x = ").int(x))`. The arena twin of [`text_in`], the
+/// same writers ([`crate::Writes`]); a refusing arena panics naming it, as `push_str` does. A
+/// string grown alone at the arena's newest block takes its final size in place (blaze-own's
+/// `Arena` point 1), so it leaves no copies behind, only the last doubling's slack.
+#[inline]
+#[track_caller]
+pub fn frame_text_in<'a>(
+    arena: &Arena<'a>,
+    write: impl for<'o, 's> FnOnce(&'o mut FrameSink<'s, 'a>) -> &'o mut FrameSink<'s, 'a>,
+) -> FrameString<'a> {
+    let mut text = FrameString::new();
+    write(&mut text.sink(arena));
+    text
+}
+
+/// Finished text in the arena from one chain of writers, a `&'a str` living as long as the
+/// arena borrow: `text_in_arena(&arena, |out| out.str(name).byte(b'-').int(n))`.
+/// [`frame_text_in`] then [`FrameString::into_str`].
+#[inline]
+#[track_caller]
+pub fn text_in_arena<'a>(
+    arena: &Arena<'a>,
+    write: impl for<'o, 's> FnOnce(&'o mut FrameSink<'s, 'a>) -> &'o mut FrameSink<'s, 'a>,
+) -> &'a str {
+    frame_text_in(arena, write).into_str()
+}
+
+/// [`text_in_arena`] at the exact size, for text that is kept (a key, a name in a table): the
+/// chain is run twice, first into a [`Count`], then into a string of that capacity, so not a
+/// byte of slack is left in the arena. The arena twin of [`text_exact_in`].
+#[inline]
+#[track_caller]
+pub fn text_exact_in_arena<'a>(arena: &Arena<'a>, write: impl for<'o> Fn(&'o mut dyn Put) -> &'o mut dyn Put) -> &'a str {
+    let mut count = Count::new();
+    write(&mut count);
+    let mut text = FrameString::with_capacity_in(arena, count.bytes);
+    write(&mut text.sink(arena));
+    debug_assert_eq!(text.len(), count.bytes, "the chain wrote what it counted");
+    text.into_str()
 }

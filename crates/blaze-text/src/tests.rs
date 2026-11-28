@@ -1021,6 +1021,51 @@ fn text_in_and_show_with_match_format() {
     });
 }
 
+/// The arena forms: `text_in_arena`, `frame_text_in` and `text_exact_in_arena` write what
+/// `format!` does; the exact one takes the text's bytes from the arena and not one more, and a
+/// lone growing one takes its final size in place (the arena's bytes are its capacity alone).
+#[test]
+fn the_arena_forms_match_format() {
+    blaze_sim::check(Config::cases(300), |tape: &Tape| {
+        let n = tape.next_u64("n");
+        let name = *tape.one_of(&["", "a", "naïve", "tab\t", "a longer name, to grow past one doubling"], "name");
+        let want = format!("{name}: {n} ({:?})", name);
+        let mut test_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
+        {
+            let arena = test_arena.arena();
+            let grown = crate::frame_text_in(&arena, |out| out.str(name).str(": ").int(n).str(" (").escaped(name).byte(b')'));
+            if grown.as_str() != want {
+                let (value, got) = (format!("{n}, {name:?}"), StdString::from(grown.as_str()));
+                return Err(Broken::Oracle(TextBroken::Wrote { what: "frame_text_in", value, got, want: want.clone() }));
+            }
+            if test_arena.used() != grown.capacity() {
+                return Err(Broken::Oracle(TextBroken::NotExact { capacity: test_arena.used(), len: grown.capacity() }));
+            }
+        }
+        test_arena.reset();
+        {
+            let arena = test_arena.arena();
+            let exact = crate::text_exact_in_arena(&arena, |out| out.str(name).str(": ").int(n).str(" (").escaped(name).byte(b')'));
+            let finished = crate::text_in_arena(&arena, |out| out.str(name).str(": ").int(n).str(" (").escaped(name).byte(b')'));
+            for (what, got) in [("text_exact_in_arena", exact), ("text_in_arena", finished)] {
+                if got != want {
+                    let (value, got) = (format!("{n}, {name:?}"), StdString::from(got));
+                    return Err(Broken::Oracle(TextBroken::Wrote { what, value, got, want: want.clone() }));
+                }
+            }
+        }
+        test_arena.reset();
+        {
+            let arena = test_arena.arena();
+            let exact = crate::text_exact_in_arena(&arena, |out| out.str(name).str(": ").int(n));
+            if test_arena.used() != exact.len() {
+                return Err(Broken::Oracle(TextBroken::NotExact { capacity: test_arena.used(), len: exact.len() }));
+            }
+        }
+        Ok(())
+    });
+}
+
 /// An OS string's lossy text is std's `from_utf8_lossy`, over random bytes drawn toward the
 /// edges (continuation bytes, cut characters, surrogates' encodings, overlongs).
 #[test]
