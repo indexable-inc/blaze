@@ -1763,7 +1763,7 @@ pub(crate) fn run_tests_status(
                         None => run_names::crates_of(cx, found, run_names::Owner::At(bin_unit.at), &mut *standing.store, &mut facts.bodies, &mut read, &facts.fetch_env, &pack_dirs, frame, heap),
                     }
                     .map_err(CliError::RunNames)?;
-                    let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(CliError::RunNames)?;
+                    let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(|why| CliError::RunNames(why.into()))?;
                     let builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, isa).map_err(parent)?;
                     bin_suites.push(crate::test_bins::BinSuite {
                         package: bin_unit.package,
@@ -1792,7 +1792,7 @@ pub(crate) fn run_tests_status(
                     }
                     .map_err(CliError::RunNames)?;
                     drop(named);
-                    let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(CliError::RunNames)?;
+                    let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(|why| CliError::RunNames(why.into()))?;
                     let Some(spec) = specs.get(at) else {
                         return Err(CliError::Start(StartError::NoProgram));
                     };

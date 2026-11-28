@@ -63,11 +63,23 @@ enum Ignore {
     /// The error is written into the words of the failure that is returned or sent (the LTO
     /// cache's `io_error`, an `ExportCliError::Pgo`, an export worker's `Fatal`): those carry words.
     SaidInRefusal,
+    /// A worker's message could not be sent because the dispatcher closed the done channel: it
+    /// ended first (the export already returned its result or its error), so no one waits for it.
+    DispatcherEnded,
+    /// A worker's send was stopped by the command's cancellation: the dispatcher's own
+    /// `cx.check()` ends its wait on the same stop, so it does not wait for this message.
+    CommandStopped,
+    /// A worker's failure found while ending a run that already returned an error: the first
+    /// error is the one the export stops with.
+    AfterFailure,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::DispatcherEnded => "dispatcher-ended: the done channel was closed by the dispatcher, which ended first; no one waits for the message",
+            Ignore::CommandStopped => "command-stopped: the command was cancelled; the dispatcher's own cx.check ends its wait on the same stop",
+            Ignore::AfterFailure => "after-failure: a worker's failure found while ending an export that already stopped with an error; the first error is returned",
             Ignore::SaidInRefusal => "said-in-refusal: the error is written into the words of the failure that is returned or sent; nothing goes on as if it had not failed",
         }
     }
@@ -302,6 +314,11 @@ pub enum ExportCliError {
     },
     /// Stepping an instance/static/TLS row in the reachability walk failed.
     Walk { symbol: [u8; 32], shown: AString<'static> },
+    /// Parallel code worker `worker` could not make its names records (run_names.rs `names_in`),
+    /// so the jobs queued to it would never finish: the export stops with its error.
+    WorkerNames { worker: usize, why: run_names::NamesInError },
+    /// Parallel code worker `worker`'s epoch frame could not be reserved: as `WorkerNames`.
+    WorkerFrame { worker: usize, why: bstd::mem::MemError },
     /// Whole-program cross-function LIR inlining and LTO emission failed.
     Lto { shown: AString<'static> },
     /// Making a special record (TLS getter or ender) failed.
@@ -368,6 +385,8 @@ impl fmt::Display for ExportCliError {
                 Hex(symbol)
             ),
             ExportCliError::Walk { symbol, shown } => write!(f, "blaze build: compiling symbol {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
+            ExportCliError::WorkerNames { worker, why } => write!(f, "blaze build: code worker {worker} made no names records, so it compiles nothing: {why} (engine_export.rs `run_export_worker_epoch`)"),
+            ExportCliError::WorkerFrame { worker, why } => write!(f, "blaze build: code worker {worker} could not reserve its frame, so it compiles nothing: {why} (engine_export.rs `run_export_code_worker`)"),
             ExportCliError::Lto { shown } => write!(f, "blaze build: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::Special { what, shown } => write!(f, "blaze build: building {what}: {} (engine_export.rs)", shown.as_str()),
             ExportCliError::Store { symbol, shown } => write!(f, "blaze build: reading code entry {}: {} (engine_export.rs)", Hex(symbol), shown.as_str()),
@@ -2067,9 +2086,43 @@ fn export_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> St
     s
 }
 
+/// What a parallel export code worker sends its dispatcher on the done channel.
+enum ExportFromWorker {
+    /// One job's result.
+    Done(ExportDone),
+    /// The worker could not make its names records, so it takes no job: the dispatcher fails the
+    /// export with `why` (the jobs queued to `worker` would otherwise never finish).
+    NamesFailed { worker: usize, why: run_names::NamesInError },
+    /// The worker's epoch frame could not be reserved, so it takes no job: as `NamesFailed`.
+    FrameRefused { worker: usize, why: bstd::mem::MemError },
+}
+
+/// How one worker frame epoch ([`run_export_worker_epoch`]) ended.
 enum ExportEpochEnd {
+    /// Its inbox closed, or the dispatcher stopped taking results: nothing more to do.
     Done,
+    /// The frame is reset and a new epoch starts, with the job carried over if any.
     Reset(Option<ExportJob>),
+    /// The epoch's names records could not be made: the worker stops, and the dispatcher has been
+    /// told by [`ExportFromWorker::NamesFailed`] (or had already stopped taking results).
+    NamesFailed,
+}
+
+/// Sends the dispatcher that this worker takes no job (`failed`: [`ExportFromWorker::NamesFailed`]
+/// or [`ExportFromWorker::FrameRefused`]). Waits for room with the worker's own `cx` (no shorter
+/// deadline), so the message is lost only when the dispatcher closed the channel (it ended first:
+/// the export already stopped) or the command was stopped (the dispatcher's own `cx.check` ends
+/// its wait the same way).
+fn tell_worker_failed(cx: &Cx, done: &bstd::sync::chan::OwnedChan<ExportFromWorker, SharedAlloc<'static>>, failed: ExportFromWorker) {
+    match done.send(cx, failed) {
+        Ok(()) => {}
+        Err(bstd::sync::chan::SendError::Closed(closed)) => bstd::error::ignored(closed, Ignore::DispatcherEnded),
+        Err(bstd::sync::chan::SendError::Stopped { value, stopped }) => {
+            bstd::error::ignored(value, Ignore::CommandStopped);
+            bstd::error::ignored(stopped, Ignore::CommandStopped);
+        }
+        Err(bstd::sync::chan::SendError::Full { .. }) => unreachable!("INVARIANT: `send` waits for room; only `try_send` is refused as full (bstd chan.rs)"),
+    }
 }
 
 /// `Typing` adapter used by both parallel export workers and the coordinator `Maker`:
@@ -2448,7 +2501,7 @@ fn run_export_worker_epoch<'f>(
     maker_entry: Option<ItemKey>,
     maker_start: blaze_ladder::run::special::MakerStart,
     jobs: &bstd::sync::chan::OwnedChan<ExportJob, SharedAlloc<'static>>,
-    done: &bstd::sync::chan::OwnedChan<ExportDone, SharedAlloc<'static>>,
+    done: &bstd::sync::chan::OwnedChan<ExportFromWorker, SharedAlloc<'static>>,
     procs_asked: &bstd::sync::chan::OwnedChan<usize, SharedAlloc<'static>>,
     procs_answer: &bstd::sync::chan::OwnedChan<ExportProcsAnswer, SharedAlloc<'static>>,
     worker_frame: &'f Frame,
@@ -2472,11 +2525,11 @@ fn run_export_worker_epoch<'f>(
     let names = match run_names::names_in(cx, root, crates, crate::job_texts::Procs::ByNeed(&worker_procs), seen, worker_frame) {
         Ok(names) => names,
         Err(why) => {
-            if let Some(job) = carry.take() {
-                let msg = export_err_string(format_args!("export worker names init failed: {why}"), shared);
-                let _ = done.send(cx, ExportDone { worker, row: job.row, result: Err(ExportWorkerErr::Fatal(msg)), typed: None, lir_bytes: None });
-            }
-            return ExportEpochEnd::Done;
+            // Told whether or not a job was carried: jobs may be queued to this worker's inbox
+            // either way, and the dispatcher waits for them (the failure fails the export there).
+            // A carried job is dropped with the epoch; the export stops on the error.
+            tell_worker_failed(cx, done, ExportFromWorker::NamesFailed { worker, why });
+            return ExportEpochEnd::NamesFailed;
         }
     };
     let reader = sync_typed.reader_persisting(cx, crates.snapshot(), heap.alloc(), shared);
@@ -2559,7 +2612,7 @@ fn run_export_worker_epoch<'f>(
         let lir_bytes = if result.is_ok() { maker.take_captured_lir() } else { None };
         let by = cx.until(bstd::Deadline::after(clock.now().since_start(), EXPORT_HAND_WAIT));
         let sending = by.span("blaze build: send compiled entry");
-        if done.send(&sending, ExportDone { worker, row: job.row, result, typed, lir_bytes }).is_err() {
+        if done.send(&sending, ExportFromWorker::Done(ExportDone { worker, row: job.row, result, typed, lir_bytes })).is_err() {
             return ExportEpochEnd::Done;
         }
         let (live_bodies, store_tys) = maker.program().map_or((0, 0), |p| p.worker_epoch_load());
@@ -2601,7 +2654,7 @@ fn run_export_code_worker(
     maker_entry: Option<ItemKey>,
     maker_start: blaze_ladder::run::special::MakerStart,
     jobs: &bstd::sync::chan::OwnedChan<ExportJob, SharedAlloc<'static>>,
-    done: &bstd::sync::chan::OwnedChan<ExportDone, SharedAlloc<'static>>,
+    done: &bstd::sync::chan::OwnedChan<ExportFromWorker, SharedAlloc<'static>>,
     procs_asked: &bstd::sync::chan::OwnedChan<usize, SharedAlloc<'static>>,
     procs_answer: &bstd::sync::chan::OwnedChan<ExportProcsAnswer, SharedAlloc<'static>>,
     collect_stats: bool,
@@ -2609,8 +2662,14 @@ fn run_export_code_worker(
     heap: &'static blaze_own::Heap,
 ) -> Option<CompileTopStats> {
     let mut worker_top = collect_stats.then(|| CompileTopStats::new_in(heap.shared()));
-    let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
-        return worker_top;
+    let mut worker_frame = match Frame::new(bstd::mem::Tag::Other) {
+        Ok(frame) => frame,
+        // A worker with no frame takes no job: told, as a names failure is, so the dispatcher
+        // fails the export instead of waiting for the jobs queued to it.
+        Err(why) => {
+            tell_worker_failed(cx, done, ExportFromWorker::FrameRefused { worker, why });
+            return worker_top;
+        }
     };
     let mut carry: Option<ExportJob> = None;
     let mut reset_at = EXPORT_WORKER_FRAME_HEADROOM;
@@ -2640,7 +2699,7 @@ fn run_export_code_worker(
             lto_lir_machine,
             heap,
         ) {
-            ExportEpochEnd::Done => return worker_top,
+            ExportEpochEnd::Done | ExportEpochEnd::NamesFailed => return worker_top,
             ExportEpochEnd::Reset(next) => carry = next,
         }
     }
@@ -2769,7 +2828,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         inboxes.push(owned("blaze build: export worker inbox", inbox_cap, shared));
         procs_answers.push(owned("blaze build: export procs answer", NonZeroUsize::MIN, shared));
     }
-    let done_ch = owned::<ExportDone, _>("blaze build: export done", done_cap, shared);
+    let done_ch = owned::<ExportFromWorker, _>("blaze build: export done", done_cap, shared);
     let procs_asked = owned::<usize, _>("blaze build: export procs asks", worker_nz, shared);
 
     let scope = cx.scope();
@@ -2915,7 +2974,7 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             Ok(())
         };
 
-        let finish_one_done = |done: ExportDone,
+        let finish_one_done = |from: ExportFromWorker,
                                scheduler: &mut ExportScheduler<'a, ExportJob>,
                                inboxes: &[bstd::sync::chan::OwnedChan<ExportJob, SharedAlloc<'static>>],
                                walk: &mut Walk<'a>,
@@ -2931,6 +2990,13 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                                unkeyed: &mut usize,
                                stubs: &mut usize|
          -> Result<(), CliError> {
+            // A worker that made no names records takes no job: the export fails with its error
+            // here, so the wait for its queued jobs ends (it never hangs on a dead worker).
+            let done = match from {
+                ExportFromWorker::Done(done) => done,
+                ExportFromWorker::NamesFailed { worker, why } => return Err(box_err(ExportCliError::WorkerNames { worker, why }, heap)),
+                ExportFromWorker::FrameRefused { worker, why } => return Err(box_err(ExportCliError::WorkerFrame { worker, why }, heap)),
+            };
             scheduler.on_complete(done.worker);
             // Refill the completing worker immediately (own LIFO queue, or FIFO steal if starved)
             // before spending coordinator time on `walk.finish`, keeping worker pipelines full.
@@ -3191,7 +3257,22 @@ fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     for ch in procs_answers.iter() {
         ch.close();
     }
-    while done_ch.try_recv().is_ok() {}
+    // What the workers sent that the run did not read. A job's result is left only when the run
+    // already stopped (a run that finishes reads every row's). A worker that took no job is a
+    // failure even when the other workers finished its share: the export says so.
+    let mut run_res = run_res;
+    while let Ok(left) = done_ch.try_recv() {
+        let failed = match left {
+            ExportFromWorker::Done(_) => continue,
+            ExportFromWorker::NamesFailed { worker, why } => ExportCliError::WorkerNames { worker, why },
+            ExportFromWorker::FrameRefused { worker, why } => ExportCliError::WorkerFrame { worker, why },
+        };
+        if run_res.is_ok() {
+            run_res = Err(box_err(failed, heap));
+        } else {
+            bstd::error::ignored(failed, Ignore::AfterFailure);
+        }
+    }
     let ending = cx.until(bstd::Deadline::after(clock.now().since_start(), EXPORT_END_WAIT));
     for task in tasks {
         if let Ok(Some(worker_top)) = task.join(&ending)
@@ -3565,7 +3646,7 @@ fn export_program<'f>(
 
     let scope_records = crate::front_load::ScopeRecords::new(found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap);
     let crates = run_names::crates_of_by_need(cx, &found, owner, &mut *standing.store, &mut facts.bodies, &mut read, &scope_records, env, &pack_dirs, frame, heap).map_err(CliError::RunNames)?;
-    let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(CliError::RunNames)?;
+    let names = run_names::names_in(cx, root, crates, procs, &seen, frame).map_err(|why| CliError::RunNames(why.into()))?;
 
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Roots));
     let export_items: &[blaze_id::ItemKey] = native_export.as_ref().map_or(&[], |n| n.items.as_slice());
