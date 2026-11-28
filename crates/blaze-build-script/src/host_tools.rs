@@ -273,7 +273,6 @@ pub fn granted<'t, 'a>(tools: &[HostTool<'t>], package: &str, alloc: Alloc<'a>) 
 
 #[cfg(test)]
 mod tests {
-
     use super::{HostToolError, MARK, RUN_KIND, RUN_KIND_HOST_TOOL, granted, host_tools, marked, run_kind, runs_out_dir};
     use blaze_pins::CLANG_JSON as PIN;
 

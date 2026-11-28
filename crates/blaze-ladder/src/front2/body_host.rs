@@ -449,7 +449,7 @@ mod tests {
             shown_file: core::cell::OnceCell::new(),
             module_path: Some("tempo_node::rpc"),
             atoms: &[("unix", None)],
-            alloc: Alloc::global(),
+            alloc: blaze_own::testing::heap().alloc(),
         }
     }
 
