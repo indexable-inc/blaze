@@ -129,7 +129,7 @@ mod zones {
 // hold; the counting beside it touches only this thread's `const` thread-locals (this file's and
 // blaze-meter's `#[thread_local]` cells), which have no destructor and so register nothing, and
 // relaxed atomics (`tag::heap_moved`,
-// `tag::heap_churned`, `tag::heap_committed_by`'s `OnceLock::set` of a `fn` pointer, which
+// `tag::heap_churned`, `tag::heap_committed_by`'s once-cell store of a `fn` pointer, which
 // allocates nothing). Nothing here allocates, so no call reenters the allocator.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counted {

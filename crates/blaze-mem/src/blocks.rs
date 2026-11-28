@@ -45,8 +45,9 @@
 
 use core::{fmt, marker::PhantomData, mem, ops::Deref, ptr::NonNull};
 // The classes and a class's scratch region are made once for the process (a class is a
-// process-wide reservation, the allocator's own definition); blaze-own has no once-cell.
-use std::sync::OnceLock;
+// process-wide reservation, the allocator's own definition): blaze-own's spinning once-cell,
+// as `sync::Once`.
+use crate::sync::{Once, once, once_value};
 
 // The class's counts are `core`'s atomics even under `cfg(blaze_check)`, as tag's lines are:
 // process-wide counters every test shares, which a model execution would reset.
@@ -174,7 +175,7 @@ struct Class {
     /// Where the one thread trimming ([`Counts::trimming`]) sorts the indices of the blocks it
     /// took: [`TRIM_MOST`] of them, reserved and committed lazily on the class's first trim
     /// (128 KiB of address space; zero mmaps for classes that never trim).
-    scratch: OnceLock<Region>,
+    scratch: Once<Region>,
 }
 
 /// A class's counts, in bytes; warm and cold are folded in from threads ([`GATHER`]), so each
@@ -247,7 +248,7 @@ struct Trimmed {
 
 /// Each class once made. A class whose reservation was refused is not kept: that call returns
 /// the refusal (a typed [`MemError`]) and the next call of the class asks the kernel anew.
-static CLASS: [OnceLock<Class>; CLASSES] = [const { OnceLock::new() }; CLASSES];
+static CLASS: [Once<Class>; CLASSES] = [const { once("blaze-mem blocks: a size class") }; CLASSES];
 
 impl Class {
     /// A class of `size`-byte blocks over `space` bytes of address space, at `slot` of
@@ -268,7 +269,7 @@ impl Class {
             warm: Stack::new(),
             cold: Stack::new(),
             counts: Counts::new(),
-            scratch: OnceLock::new(),
+            scratch: once("blaze-mem blocks: a class's trim scratch"),
         })
     }
 
@@ -475,13 +476,12 @@ impl Class {
                         return Trimmed { busy: true, ..Trimmed::default() };
                     }
                 };
-                // Only the thread holding `trimming` initializes `scratch`.
-                let _ = self.scratch.set(region);
-                let Some(scratch) = self.scratch.get() else {
-                    self.counts.trimming.store(false, Ordering::Release);
-                    return Trimmed { busy: true, ..Trimmed::default() };
-                };
-                scratch
+                // Only the thread holding `trimming` initializes `scratch`, so no other maker
+                // is waited on.
+                match once_value(self.scratch.get_or_try_init(|| Ok::<Region, core::convert::Infallible>(region))) {
+                    Ok(scratch) => scratch,
+                    Err(never) => match never {},
+                }
             }
         };
         // SAFETY: `scratch` holds `TRIM_MOST` `u32`s, reserved and committed above on the first
@@ -702,7 +702,7 @@ fn class_of(bytes: usize, align: usize, tag: Tag) -> Result<usize, MemError> {
 }
 
 fn class(index: usize) -> Result<&'static Class, MemError> {
-    CLASS[index].get_or_try_init(|| Class::new(class_size(index), CLASS_BYTES, Some(index), Tag::Chunks))
+    once_value(CLASS[index].get_or_try_init(|| Class::new(class_size(index), CLASS_BYTES, Some(index), Tag::Chunks)))
 }
 
 /// A block of at least `bytes`, aligned to `align` (a power of two up to [`MAX_ALIGN`]),

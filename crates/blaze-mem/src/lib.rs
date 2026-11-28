@@ -52,9 +52,6 @@
 // `Root`, `SharedBump`) specializes blaze-own's blanket `None`: concrete types only, within
 // `min_specialization`'s sound subset (blaze-own spec.rs's notes).
 #![feature(min_specialization)]
-// `OnceLock::get_or_try_init`: a class, a chunk space or a segment whose reservation the kernel
-// refused is not kept, so its typed `MemError` reaches the caller whole (blocks.rs, chunks.rs).
-#![feature(once_cell_try)]
 // `memory.grow` on wasm64 (`os.rs`), whose intrinsics are not stable there yet.
 #![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 // blaze's lints (`blaze::process_static`, ...) name their tool; inert under rustc.
