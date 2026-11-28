@@ -145,7 +145,7 @@ fn list(dir: &Path, rel: &str, skip: &[String]) -> io::Result<Listed> {
         } else if kind.is_file() {
             files.push((path, child));
             if files.len() == FILES_A_TASK {
-                listed.files.push(std::mem::take(&mut files));
+                listed.files.push(core::mem::take(&mut files));
             }
         }
     }
