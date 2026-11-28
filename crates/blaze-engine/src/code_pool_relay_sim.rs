@@ -15,8 +15,8 @@
 //! Planted (code_pool_relay.rs `Plant`): a dropped wake, a publish to an ended child, a make
 //! run twice for one key; each is caught by the invariant it names.
 
-use std::collections::BTreeMap;
-use std::{format, vec::Vec};
+use ::alloc::collections::BTreeMap;
+use ::alloc::{format, vec::Vec};
 
 use blaze_sim::{Broken, Config, Tape, controls};
 
@@ -88,8 +88,8 @@ fn key_of(i: usize) -> CodeKey {
 /// What a make of `order` gives, on any worker (the serial driver's bytes too).
 fn bytes_of(order: Order) -> Vec<u8> {
     match order.key {
-        Some(i) => std::vec![i as u8; 1 + i],
-        None => std::vec![0xa0, order.child as u8, order.at as u8],
+        Some(i) => ::alloc::vec![i as u8; 1 + i],
+        None => ::alloc::vec![0xa0, order.child as u8, order.at as u8],
     }
 }
 

@@ -3,10 +3,10 @@
 //! failing body now and then and records made inline; each request's answer is held to a fresh
 //! build of the same text and scope, and what it entered to the floor.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::string::String;
+use ::alloc::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};

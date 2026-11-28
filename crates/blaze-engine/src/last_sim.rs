@@ -12,11 +12,11 @@
 //! twentieth of its rows or fewer.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
 use std::sync::Mutex;
-use std::vec::Vec as StdVec;
 
 use blaze_answer::{CellDigest, Flags, Serial, TreeDigest};
 use blaze_drive::key::{ABSENT, Key, Name};

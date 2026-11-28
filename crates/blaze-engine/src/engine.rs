@@ -2890,7 +2890,8 @@ pub fn drive_growing<'a, S: Scope, P: Pool<'a>, L: LastAnswer + Sync, R: ReaderI
 mod readers_csr_tests {
     use super::*;
     use blaze_drive::key::Kind;
-    use std::collections::{BTreeMap as StdMap, BTreeSet as StdSet};
+    use ::alloc::collections::{BTreeMap as StdMap, BTreeSet as StdSet};
+    use ::alloc::vec::Vec as StdVec;
 
     fn cell(owner: u32, tag: u8) -> CellId {
         CellId {
@@ -2929,12 +2930,12 @@ mod readers_csr_tests {
             assert_eq!(csr.is_empty(), oracle.is_empty());
             for (cid, expected) in oracle.iter() {
                 let got = csr.get(cid).expect("cell present");
-                let want: std::vec::Vec<Name> = expected.iter().copied().collect();
+                let want: StdVec<Name> = expected.iter().copied().collect();
                 assert_eq!(got, want.as_slice());
             }
-            let all_got: std::vec::Vec<(CellId, std::vec::Vec<Name>)> =
+            let all_got: StdVec<(CellId, StdVec<Name>)> =
                 csr.iter().map(|(&c, ns)| (c, ns.to_vec())).collect();
-            let all_want: std::vec::Vec<(CellId, std::vec::Vec<Name>)> =
+            let all_want: StdVec<(CellId, StdVec<Name>)> =
                 oracle.iter().map(|(&c, ns)| (c, ns.iter().copied().collect())).collect();
             assert_eq!(all_got, all_want);
         };
@@ -2968,8 +2969,8 @@ mod readers_csr_tests {
         let owner = cell(2, 2).of;
         let first = CellId { of: owner, cell: Cell([0; 16]) };
         let last = CellId { of: owner, cell: Cell([u8::MAX; 16]) };
-        let range_got: std::vec::Vec<CellId> = csr.range(first..=last).map(|(&c, _)| c).collect();
-        let range_want: std::vec::Vec<CellId> = oracle.range(first..=last).map(|(&c, _)| c).collect();
+        let range_got: StdVec<CellId> = csr.range(first..=last).map(|(&c, _)| c).collect();
+        let range_want: StdVec<CellId> = oracle.range(first..=last).map(|(&c, _)| c).collect();
         assert_eq!(range_got, range_want);
 
         let mut pairs = Vec::new_in(alloc);

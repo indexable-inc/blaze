@@ -11,10 +11,10 @@
 //! - `scale_twenty_thousand_tasks_of_five_hundred_reads` (ignored: about 2 GB; run it in release):
 //!   both strategies fed a Heads-like stage's writes and questions, their cost printed.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::string::String;
+use ::alloc::vec::Vec as StdVec;
 use std::{eprintln, println};
 
 use blaze_drive::cells::Cell;

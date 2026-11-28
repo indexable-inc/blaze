@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque as StdDeque};
-use std::{format, vec, vec::Vec};
+use ::alloc::collections::{BTreeMap, BTreeSet, VecDeque as StdDeque};
+use ::alloc::{format, vec, vec::Vec};
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 

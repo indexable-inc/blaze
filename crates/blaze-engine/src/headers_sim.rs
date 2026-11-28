@@ -35,13 +35,13 @@
 //! memory, a few kilobytes a request.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::boxed::Box;
-use std::collections::{BTreeMap, BTreeSet};
-use std::format;
+use ::alloc::boxed::Box;
+use ::alloc::collections::{BTreeMap, BTreeSet};
+use ::alloc::format;
+use ::alloc::string::String;
+use ::alloc::vec::Vec as StdVec;
 use std::println;
-use std::string::String;
 use std::sync::Mutex;
-use std::vec::Vec as StdVec;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name};
