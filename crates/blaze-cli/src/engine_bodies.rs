@@ -95,12 +95,15 @@ use crate::work;
 enum Ignore {
     /// The error's words are written into the refusal said or returned for it.
     SaidInRefusal,
+    /// The snapshot's error whose words a member group's shared front state holds.
+    GroupFrontWords,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidInRefusal => "said-in-refusal: the scope's cause is written into the member's refusal, a notes record of words by design (`refuse_all`: each body's stored refusal text); the member is refused, never checked as if it had read",
+            Ignore::GroupFrontWords => "group-front-words: a member group's front state is made once and shared by each of its bodies, which surface it (`GroupFrontState::Error`, words by design); the snapshot's refusal is in them and no body is checked without the front",
         }
     }
 }
@@ -2333,8 +2336,14 @@ fn scope_by_need<'r>(
             let present: Result<(), crate::engine_records::ReadError> = if planted == Some(name) {
                 Err(crate::front_load::LoadError::NotInStore { name: input.name, at: input.at }.into())
             } else {
-                crate::front_load::present(snapshot, &unopened).map_err(|error| CliError::Text {
-                    what: crate::engine_head_notes::leak(g, format_args!("`{}`: its check scope's crate `{name}` does not read from the store's snapshot: {error:?} (front_load.rs `present`)", list.root(at))),
+                // The snapshot's own refusal, carried (was its words in `CliError::Text`).
+                crate::front_load::present(snapshot, &unopened).map_err(|why| {
+                    CliError::Store(crate::store::StoreFailure::SnapshotRead {
+                        reading: "record read for a check scope (front_load.rs `present`)",
+                        of: crate::engine_head_notes::leak(g, format_args!("{} (its check scope's crate {name})", list.root(at))),
+                        key: input.at,
+                        why,
+                    })
                 })?
             };
             if let Err(error) = present {
@@ -8578,10 +8587,9 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    return Ok::<_, core::convert::Infallible>(GroupFrontState::Error(leak(
-                        g,
-                        format_args!("reading StretchFront BSF1 record {key} from store snapshot failed: {err:?} (engine_bodies.rs)"),
-                    )));
+                    let what = leak(g, format_args!("reading StretchFront BSF1 record {key} from store snapshot failed: {err:?} (engine_bodies.rs)"));
+                    bstd::error::ignored(err, Ignore::GroupFrontWords);
+                    return Ok::<_, core::convert::Infallible>(GroupFrontState::Error(what));
                 }
             }
         }
