@@ -44,11 +44,13 @@ pub const STD_NOT_BSTD: u16 = 49;
 /// The workspace's lock, at its root.
 const LOCK: &str = "Cargo.lock";
 
+/// 7: any Rust-edition library is decided by its root marks ([`StdMet::CoreOnly`] beside
+/// [`StdMet::BelowBstd`]), and a shipped `blaze::std_use` hatch in the root refuses it;
 /// 6: the member's [`StdGate`] (why it meets `[workspace.metadata.blaze] std = "bstd"`, or that
 /// it does not) in place of the bare policy flag, a crate below bstd its own answer (rule 21);
 /// 5: includes the workspace `std` policy flag for the member; 4: a member's units list the
 /// units of each workspace member it depends on (`member_units`).
-const UNITS_OUT_DOMAIN: &str = "blaze-cli units out 6";
+const UNITS_OUT_DOMAIN: &str = "blaze-cli units out 7";
 /// The package name of bstd: a workspace member of this name is the crate whose own dependency
 /// closure is "below bstd" ([`below_bstd`]). The spelling graph.rs `toolchain_line` knows bstd's
 /// package by.
@@ -210,16 +212,17 @@ pub fn lay<'f, 'l>(
                 let id = member.manifest.0 as usize;
                 let gate = match std_look(&std_policy, member, below[k]) {
                     StdLook::Decided(gate) => gate,
-                    // A member below bstd: its library root's inner attributes decide. The root
-                    // is one of the layout's reads (a row), so an edit to it moves the units'
-                    // source and this record is made again (rule 21); only these few roots are
-                    // read here, every other member's files are the walk's.
-                    StdLook::Root(lib_root) => {
-                        let mut text = Bytes::new_in(frame, "the library root of a crate below bstd");
+                    // A Rust-edition library off the list: its root's inner attributes decide.
+                    // The root is one of the layout's reads (a row), so an edit to it moves the
+                    // units' source and this record is made again (rule 21): the cost is a
+                    // re-lay on an edit to such a root. Only these roots are read here, every
+                    // other file is the walk's.
+                    StdLook::Root { root: lib_root, below } => {
+                        let mut text = Bytes::new_in(frame, "the library root of a crate that meets the std gate by its root marks");
                         match sweep::read_manifest(&cx, root, stamps, lib_root, rows, &mut text)? {
                             false => StdGate::RootUnread(RootUnread::Absent),
                             true => match core::str::from_utf8(text.as_slice()) {
-                                Ok(text) => below_bstd_gate(text),
+                                Ok(text) => root_marks_gate(text, below),
                                 Err(_) => StdGate::RootUnread(RootUnread::NotUtf8),
                             },
                         }
@@ -671,8 +674,8 @@ fn deps_first<'f>(members: &[layout::Member<'_>], frame: &'f Frame) -> Vec<usize
 /// Workspace-level standard library policy read from `[workspace.metadata.blaze]` in the root
 /// `Cargo.toml`:
 /// - `std = "bstd"` requires every internal workspace member to have bstd as its `std`, or a
-///   reason it need not ([`StdMet`]: a pure proc-macro crate, a crate below bstd, or a member
-///   named in `std-allow-rust`).
+///   reason it need not ([`StdMet`]: a pure proc-macro crate, a library whose root marks say it
+///   is core-only (below bstd or not), or a member named in `std-allow-rust`).
 /// - `std = "rust"` (or absent) preserves ordinary Rust workspaces.
 struct StdPolicy<'f> {
     require_bstd: bool,
@@ -700,15 +703,15 @@ enum StdMet {
     ProcMacro,
     /// A blaze edition: its `std` is bstd.
     BlazeEdition,
-    /// Below bstd: a library in bstd's own dependency closure ([`below_bstd`]) whose root is
-    /// `#![no_std]` and denies (or forbids) `blaze::std_use`. A blaze edition would make its `std`
-    /// name bstd, which depends on it (a cycle); with `#![no_std]` it has no `std` to name, and
-    /// the deny turns blaze-lint's one counter of `std` and `alloc` paths (`Rule::Ambient`,
-    /// engine.rs `ambient_head`) into an error on every file of the crate outside its tests, at
-    /// the lint stage (marks.rs `RootMarks::levels`): the crate is core-only, checked once there
-    /// and not counted again here (rule 74). Its root alone is read here; its other files are
-    /// the walk's.
+    /// Below bstd: a library in bstd's own dependency closure ([`below_bstd`]) whose root meets
+    /// [`root_marks_gate`]. A blaze edition would make its `std` name bstd, which depends on it
+    /// (a cycle), so the root marks are its one route off the list.
     BelowBstd,
+    /// Core-only, anywhere else: a library (not a proc macro, no binary) outside bstd's closure
+    /// whose root meets [`root_marks_gate`]. Its shipped code names no Rust std; its tests may
+    /// still (`#[cfg(test)] extern crate std;`, test files, `tests/`, examples, benches), until
+    /// tests of the blaze edition exist (std.md row S5b), when it moves to the edition.
+    CoreOnly,
 }
 
 /// Why a below-bstd member's library root could not be read ([`StdGate::RootUnread`]).
@@ -743,21 +746,24 @@ impl StdGate {
             StdGate::NotMet => 5,
             StdGate::RootUnread(RootUnread::Absent) => 6,
             StdGate::RootUnread(RootUnread::NotUtf8) => 7,
+            StdGate::Met(StdMet::CoreOnly) => 8,
         }
     }
 }
 
-/// The gate's look from the manifests alone: decided, or a library below bstd whose root's text
-/// decides ([`below_bstd_gate`]), at the root's checkout-relative path.
+/// The gate's look from the manifests alone: decided, or a library whose root's text decides
+/// ([`root_marks_gate`]), at the root's checkout-relative path, `below` whether it is in bstd's
+/// closure (which only names the met kind).
 enum StdLook<'m> {
     Decided(StdGate),
-    Root(&'m str),
+    Root { root: &'m str, below: bool },
 }
 
 /// What the policy says of `member` from its manifest, `below` whether bstd's own dependency
-/// closure reaches it ([`below_bstd`]). A crate below bstd must be a library and nothing else
-/// shipped (no binary: a binary of a Rust edition has Rust's `std`); its integration tests,
-/// examples and benches are its test side, as the lint's test code is.
+/// closure reaches it ([`below_bstd`]). A library on a Rust edition, wherever it sits (bstd
+/// itself too: [`below_bstd`] does not mark it), is decided by its root's marks; it must be a
+/// library and nothing else shipped (no binary: a binary of a Rust edition has Rust's `std`);
+/// its integration tests, examples and benches are its test side, as the lint's test code is.
 fn std_look<'m>(policy: &StdPolicy<'_>, member: &'m layout::Member<'_>, below: bool) -> StdLook<'m> {
     if !policy.require_bstd {
         return StdLook::Decided(StdGate::Met(StdMet::NotAsked));
@@ -773,20 +779,54 @@ fn std_look<'m>(policy: &StdPolicy<'_>, member: &'m layout::Member<'_>, below: b
         return StdLook::Decided(StdGate::Met(StdMet::BlazeEdition));
     }
     match &member.lib {
-        Some(lib) if below && !lib.proc_macro && member.bins.is_empty() => StdLook::Root(lib.root.as_str()),
+        Some(lib) if !lib.proc_macro && member.bins.is_empty() => StdLook::Root { root: lib.root.as_str(), below },
         _ => StdLook::Decided(StdGate::NotMet),
     }
 }
 
-/// The gate of a library below bstd, from its root's text: met when the root's inner attributes
-/// say `#![no_std]` and deny or forbid `blaze::std_use` (blaze-lint's [`blaze_lint::RootMarks`],
-/// the reader the lint stage itself takes a crate's marks from, lints.rs `marks_of`).
-fn below_bstd_gate(root: &str) -> StdGate {
+/// The gate of a library from its root's text, `below` whether it is in bstd's closure (the met
+/// kind: [`StdMet::BelowBstd`] or [`StdMet::CoreOnly`]). Met when the root's inner attributes
+/// say `#![no_std]` (not `#![cfg_attr(not(test), no_std)]`) and deny or forbid
+/// `blaze::std_use` (blaze-lint's [`blaze_lint::RootMarks`], the reader the lint stage takes a
+/// file's marks from, lints.rs `marks_of`), and the root opens no named hatch for shipped std
+/// ([`shipped_std_use_allow`]).
+///
+/// What the deny enforces, and where: the lint stage gives each FILE its own top's marks (work.rs
+/// `outline_file` and engine_lints.rs call `marks_of(text, text)`: "the file stands as its own
+/// crate root"), so the deny makes `Rule::Ambient` (engine.rs `ambient_head`) run, at Error,
+/// on the root file alone, test code exempt (`Rule::exempt`: `TestBits::ANY`). A module file is
+/// linted under ITS OWN top: without its own deny, its `std::`/`alloc::` paths are the step's
+/// level, not an error. Until the crate root's marks reach each file's lint key, this gate is
+/// honest for a one-file crate only; for the rest it trusts the root's word.
+fn root_marks_gate(root: &str, below: bool) -> StdGate {
     let marks = blaze_lint::RootMarks::read(root);
-    match marks.no_std && marks.denies(blaze_lint::Rule::Ambient) {
-        true => StdGate::Met(StdMet::BelowBstd),
+    match marks.no_std && marks.denies(blaze_lint::Rule::Ambient) && !shipped_std_use_allow(root) {
+        true => StdGate::Met(if below { StdMet::BelowBstd } else { StdMet::CoreOnly }),
         false => StdGate::NotMet,
     }
+}
+
+/// Whether the root holds an `allow` or `expect` of `blaze::std_use` that is not test-only: a
+/// named hatch for a shipped std bridge (blaze-own's and blaze-data's `std` feature). A line
+/// behind an opt-in feature is shipped when the workspace turns the feature on, so such a crate
+/// is not std-free and stays on `std-allow-rust`. Test-only means one of the attributes stacked
+/// on the same item, above the hatch, is `#[cfg(test)]` or `#[cfg(all(test, ..))]`. Read by
+/// lines: a hatch is one attribute line, as rustfmt writes it.
+fn shipped_std_use_allow(root: &str) -> bool {
+    // Whether the attributes stacked so far on the coming item say it is test-only.
+    let mut stack_is_test = false;
+    for line in root.lines().map(str::trim_start) {
+        if !line.starts_with("#[") && !line.starts_with("#![") {
+            stack_is_test = false;
+            continue;
+        }
+        let hatch = ["#[allow(", "#[expect(", "#![allow(", "#![expect("].iter().any(|open| line.starts_with(open));
+        if hatch && line.contains("blaze::std_use") && !stack_is_test {
+            return true;
+        }
+        stack_is_test |= line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test");
+    }
+    false
 }
 
 /// Each member, by its index in the layout: whether the dependency closure of bstd's own package
@@ -981,7 +1021,7 @@ fn member_units<'f>(
             let lib_root = member.lib.as_ref().map_or("", |lib| lib.root.as_str());
             let words = bstd::mem::format_in!(
                 frame,
-                "the package `{}` is in bstd's own dependency closure, so its library root `{lib_root}` decides whether it meets `[workspace.metadata.blaze] std = \"bstd\"` as a crate below bstd, and it could not be read: {why}",
+                "the package `{}` is a Rust-edition library off `std-allow-rust`, so its library root `{lib_root}` decides whether it meets `[workspace.metadata.blaze] std = \"bstd\"` by its marks (`#![no_std]`, `#![deny(blaze::std_use)]`), and it could not be read: {why}",
                 member.name.as_str()
             );
             made.find(UNREAD, (member.span.start, member.span.end), &[words.as_str()]);
@@ -1568,18 +1608,19 @@ version = \"0.1.0\"
     }
 
     /// A core-only root: `#![no_std]` and the deny that makes the lint's `std`/`alloc` counter
-    /// an error on every file of the crate.
+    /// an error in the root (a module file is under its own top: [`root_marks_gate`]'s doc).
     const BELOW: &str = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\nextern crate std;\n\npub fn f() {}\n";
 
     /// A `std = "bstd"` workspace whose bstd (the member `blaze-std`, itself on `std-allow-rust`)
     /// depends on `mid` (an optional dependency, root [`BELOW`]), `mid` on `leaf`, and nothing on
-    /// `far`; `leaf` and `far` are Rust-edition libraries whose root is `root`. Each of `leaf`
-    /// and `far`: its findings' rules, its units output, and whether its root was a read of the
-    /// layout (a row).
-    fn below_bstd_laid(root: &str) -> [(std::vec::Vec<u16>, ContentId, bool); 2] {
+    /// `far`; `leaf` and `far` are Rust-edition libraries whose root is `root`, and `far` has a
+    /// `src/main.rs` beside it when `far_bin`. Each of `leaf` and `far`: its findings' rules, its
+    /// units output, and whether its root was a read of the layout (a row).
+    fn below_bstd_laid(root: &str, far_bin: bool) -> [(std::vec::Vec<u16>, ContentId, bool); 2] {
         let bstd = package("blaze-std", "\n[dependencies]\nmid = { path = \"../mid\", optional = true }\n");
         let mid = package("mid", "\n[dependencies]\nleaf = { path = \"../leaf\" }\n");
         let (leaf, far) = (package("leaf", ""), package("far", ""));
+        let bin = [("far/src/main.rs", "fn main() {}\n")];
         let files = [
             ("Cargo.toml", "[workspace]\nmembers = [\"bstd\", \"mid\", \"leaf\", \"far\"]\n\n[workspace.metadata.blaze]\nstd = \"bstd\"\nstd-allow-rust = [\"blaze-std\"]\n"),
             ("bstd/Cargo.toml", bstd.as_str()),
@@ -1595,7 +1636,7 @@ version = \"0.1.0\"
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
         let frame = cx.frame();
         let dir = io.need_fs().expect("files").open_dir(&cx, &Path::new("data").expect("a path")).expect("open");
-        for (path, text) in files {
+        for &(path, text) in files.iter().chain(bin.iter().take(usize::from(far_bin))) {
             dir.publish(&cx, &Path::new(path).expect("a path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
         }
         let erased = blaze_own::Erased::new(frame);
@@ -1616,41 +1657,68 @@ version = \"0.1.0\"
 
     /// ORACLE: `leaf`, `#![no_std]` and denying `blaze::std_use`, reached from bstd through an
     /// optional dependency and a member between, meets `std = "bstd"` with no `std-allow-rust`
-    /// row; its root is a read of the layout (rule 21). CONTROLS, each refused with
-    /// `std-not-bstd`, and the line whose removal makes it pass:
-    /// (a) the root without `#![no_std]`: `marks.no_std &&` in [`below_bstd_gate`];
-    /// (b) a root that names `alloc` with no deny (`extern crate alloc;`, `alloc::vec::Vec`):
-    ///     `&& marks.denies(blaze_lint::Rule::Ambient)` in [`below_bstd_gate`] (with the deny and
-    ///     an `alloc` path, the units pass it and the lint stage refuses the path as an error:
-    ///     the one counter, checked once there);
-    /// (c) `far`, the same root and not in bstd's closure: `below &&` in [`std_look`] (or the
-    ///     walk of [`below_bstd`]); its root is not read at all.
+    /// row (below bstd), and so does `far`, the same root outside bstd's closure (core-only, the
+    /// met kind apart: its units output differs from `leaf`'s by the gate byte alone); each root
+    /// is a read of the layout (rule 21). CONTROLS, each refused with `std-not-bstd`, and the
+    /// line whose removal makes it pass:
+    /// (a) the root without `#![no_std]`: `marks.no_std &&` in [`root_marks_gate`];
+    /// (b) a root that names `alloc` or `std` with no deny: `&& marks.denies(..Ambient)` in
+    ///     [`root_marks_gate`];
+    /// (c) `far` with a `src/main.rs` beside its library: `member.bins.is_empty()` in
+    ///     [`std_look`] (a binary of a Rust edition has Rust's `std`); its root is not read;
+    /// (d) a root with both marks and a shipped hatch, `#[cfg(feature = "std")]` over
+    ///     `#[allow(blaze::std_use)]` (blaze-data's and blaze-own's bridge): `&&
+    ///     !shipped_std_use_allow(root)` in [`root_marks_gate`].
     #[test]
-    fn std_bstd_accepts_a_core_only_crate_below_bstd_and_refuses_the_controls() {
-        let [(leaf, met_out, leaf_read), (far, _, far_read)] = below_bstd_laid(BELOW);
+    fn std_bstd_accepts_a_core_only_library_by_its_root_marks_and_refuses_the_controls() {
+        let [(leaf, met_out, leaf_read), (far, far_out, far_read)] = below_bstd_laid(BELOW, false);
         assert_eq!(leaf, std::vec::Vec::<u16>::new(), "a no_std, core-only crate below bstd meets the rule");
         assert!(leaf_read, "the below-bstd root is a row of the layout, so its edit moves the units' source");
-        assert_eq!(far, [STD_NOT_BSTD], "(c) not in bstd's closure");
-        assert!(!far_read, "(c) a root outside bstd's closure is not read by the layout");
+        assert_eq!(far, std::vec::Vec::<u16>::new(), "a core-only library above bstd meets the rule by its root marks");
+        assert!(far_read, "a core-only root outside bstd's closure is a row of the layout too");
+        assert_ne!(met_out, far_out, "below bstd and core-only are two gate bytes (rule 21)");
 
-        let [(leaf, not_met_out, _), _] = below_bstd_laid("#![deny(blaze::std_use)]\n\npub fn f() {}\n");
+        let [(leaf, not_met_out, _), (far, _, _)] = below_bstd_laid("#![deny(blaze::std_use)]\n\npub fn f() {}\n", false);
         assert_eq!(leaf, [STD_NOT_BSTD], "(a) a root that is not #![no_std]");
+        assert_eq!(far, [STD_NOT_BSTD], "(a) a root that is not #![no_std], above bstd");
         assert_ne!(met_out, not_met_out, "the gate is in the member's units output (rule 21)");
 
-        let [(leaf, _, _), _] = below_bstd_laid("#![no_std]\n\nextern crate alloc;\n\npub use alloc::vec::Vec;\n");
+        let [(leaf, _, _), (far, _, _)] = below_bstd_laid("#![no_std]\n\nextern crate alloc;\n\npub use alloc::vec::Vec;\n", false);
         assert_eq!(leaf, [STD_NOT_BSTD], "(b) a root that may name alloc, with no deny of blaze::std_use");
-        let [(leaf, _, _), _] = below_bstd_laid("#![no_std]\n\npub fn f() -> std::vec::Vec<u8> { todo!() }\n");
+        assert_eq!(far, [STD_NOT_BSTD], "(b) the same above bstd");
+        let [(leaf, _, _), (far, _, _)] = below_bstd_laid("#![no_std]\n\npub fn f() -> std::vec::Vec<u8> { todo!() }\n", false);
         assert_eq!(leaf, [STD_NOT_BSTD], "(b) a root that names std, with no deny of blaze::std_use");
+        assert_eq!(far, [STD_NOT_BSTD], "(b) the same above bstd");
+
+        let [(leaf, _, _), (far, _, far_read)] = below_bstd_laid(BELOW, true);
+        assert_eq!(leaf, std::vec::Vec::<u16>::new(), "(c) the library without a binary still meets the rule");
+        assert_eq!(far, [STD_NOT_BSTD], "(c) a crate with a binary on a Rust edition is not met by its library's marks");
+        assert!(!far_read, "(c) a crate with a binary is decided from its manifest; its root is not read");
+
+        const BRIDGED: &str = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(feature = \"std\")]\n#[allow(blaze::std_use, reason = \"the std feature's bridge\")]\nextern crate std;\n";
+        let [(leaf, _, _), (far, _, _)] = below_bstd_laid(BRIDGED, false);
+        assert_eq!(leaf, [STD_NOT_BSTD], "(d) a shipped std bridge under a named allow, below bstd");
+        assert_eq!(far, [STD_NOT_BSTD], "(d) the same above bstd");
     }
 
     /// The gate's reader alone: `#![forbid(blaze::std_use)]` is a deny too; a deny of another
-    /// lint, or `#![cfg_attr(not(test), no_std)]` (not `#![no_std]` by the marks), is not.
+    /// lint, or `#![cfg_attr(not(test), no_std)]` (not `#![no_std]` by the marks, kept refused),
+    /// is not; the met kind is `below`'s; a `blaze::std_use` hatch is refused unless an attribute
+    /// stacked above it on the same item is `cfg(test)`. bstd itself is never `below` (it is not
+    /// below itself), so its root, with the marks, would meet the gate as core-only.
     #[test]
-    fn below_bstd_gate_reads_no_std_and_the_std_use_deny_from_the_root() {
-        assert_eq!(below_bstd_gate(BELOW), StdGate::Met(StdMet::BelowBstd));
-        assert_eq!(below_bstd_gate("#![no_std]\n#![forbid(blaze::std_use)]\n"), StdGate::Met(StdMet::BelowBstd));
-        assert_eq!(below_bstd_gate("#![no_std]\n#![deny(blaze::process_static)]\n"), StdGate::NotMet);
-        assert_eq!(below_bstd_gate("#![cfg_attr(not(test), no_std)]\n#![deny(blaze::std_use)]\n"), StdGate::NotMet);
+    fn root_marks_gate_reads_no_std_the_std_use_deny_and_shipped_hatches() {
+        assert_eq!(root_marks_gate(BELOW, true), StdGate::Met(StdMet::BelowBstd));
+        assert_eq!(root_marks_gate(BELOW, false), StdGate::Met(StdMet::CoreOnly));
+        assert_eq!(root_marks_gate("#![no_std]\n#![forbid(blaze::std_use)]\n", true), StdGate::Met(StdMet::BelowBstd));
+        assert_eq!(root_marks_gate("#![no_std]\n#![deny(blaze::process_static)]\n", false), StdGate::NotMet);
+        assert_eq!(root_marks_gate("#![cfg_attr(not(test), no_std)]\n#![deny(blaze::std_use)]\n", false), StdGate::NotMet);
+        let test_only = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\n#[allow(blaze::std_use, reason = \"the tests' models\")]\nextern crate std;\n";
+        assert_eq!(root_marks_gate(test_only, false), StdGate::Met(StdMet::CoreOnly), "a test-only hatch is the test side");
+        let not_test = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(all(not(test), feature = \"std\"))]\n#[allow(blaze::std_use, reason = \"the bridge\")]\nextern crate std;\n";
+        assert_eq!(root_marks_gate(not_test, false), StdGate::NotMet, "`all(not(test), ..)` is shipped");
+        let apart = "#![no_std]\n#![deny(blaze::std_use)]\n\n#[cfg(test)]\nmod tests;\n\n#[allow(blaze::std_use, reason = \"the bridge\")]\nextern crate std;\n";
+        assert_eq!(root_marks_gate(apart, false), StdGate::NotMet, "a `cfg(test)` on another item does not reach the hatch");
     }
 
     #[test]
