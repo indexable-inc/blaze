@@ -11,7 +11,7 @@ pub fn dedent(text: &str) -> String {
         .filter(|l| !js::trim(l).is_empty())
         .map(|l| l.bytes().take_while(|b| *b == b' ').count())
         .min();
-    let mut body: Vec<&str> = std::iter::once(lines[0])
+    let mut body: Vec<&str> = core::iter::once(lines[0])
         .chain(lines[1..].iter().map(|l| {
             // `l.slice(indent)`: the indent is spaces, so a byte offset is a UTF-16 offset; past the end is empty.
             let i = indent.unwrap_or(0);
