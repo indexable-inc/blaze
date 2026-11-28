@@ -429,7 +429,11 @@ fn instance_site(cause: &ParentError) -> Option<([u8; 32], Option<(ItemKey, u32)
         return None;
     }
     Some(match cause {
-        ParentError::Walk { symbol, why: WalkError::Make { tabled, why } } => (*symbol, Some((*tabled, refused_byte(why)))),
+        // A stored entry's read list that could not be asked again is the instance's own
+        // failure as much as a failed make is (scope.rs rates both by `why`): one test's.
+        ParentError::Walk { symbol, why: WalkError::Make { tabled, why } | WalkError::Verify { tabled, why } } => {
+            (*symbol, Some((*tabled, refused_byte(why))))
+        }
         ParentError::Walk {
             symbol,
             why:
