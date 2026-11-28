@@ -4259,6 +4259,7 @@ mod tests {
                 "x86_64-unknown-linux-gnu",
                 None,
                 Path::new("/work/tasks").to_path_buf(),
+                shared,
                 alloc,
             )
             .expect("construct HermeticClangProbe");
@@ -4459,6 +4460,7 @@ mod tests {
                 "x86_64-unknown-linux-gnu",
                 None,
                 Path::new("/work/tasks").to_path_buf(),
+                heap.shared(),
                 alloc,
             )
             .map_err(|e| std::format!("from_shelf_dir: {e}"))?;
