@@ -1177,7 +1177,7 @@ fn future_goal_trait(tys: tc::PTys<'_>, d: &tc::Diag) -> Option<ItemKey> {
 /// the round was made: the next run asks it for real if it matters, and meets the real
 /// refusal then. A round that made nothing new is the real refusal: the least one by its
 /// `Debug` text, as `make_all` names it, so the error does not depend on the order.
-fn make_round<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fills: Vec<Fill, Global>, owner: ItemKey) -> Result<u64, CheckFail> {
+fn make_round<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mut Records<'_, 'n, S>, fills: Vec<Fill, A>, owner: ItemKey) -> Result<u64, CheckFail> {
     let mut made = 0u64;
     let mut refused: Option<(String, MakeFail)> = None;
     let mut dropped = 0u64;
@@ -2709,7 +2709,7 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
 
 /// Makes every fill of a round, in the given order; a refusal named is that of the least fill
 /// (by its `Debug` text: `Shape` has no order), so the error does not depend on the order.
-pub(super) fn make_all<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fills: Vec<Fill, Global>, owner: ItemKey) -> Result<(), CheckFail> {
+pub(super) fn make_all<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mut Records<'_, 'n, S>, fills: Vec<Fill, A>, owner: ItemKey) -> Result<(), CheckFail> {
     let mut refused: Option<(String, MakeFail)> = None;
     for fill in fills {
         if let Err(e) = make(r, fill) {

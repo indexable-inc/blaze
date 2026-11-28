@@ -225,7 +225,7 @@ fn lang_trait_fn(r: &mut Records<'_, '_>, owner: ItemKey, lang: &str, name: &str
             Ok(w) => w,
             Err(e) => return refuse(format!("its head: {e:?}")),
         };
-        let mut fills: Vec<Fill, Global> = Vec::new_in(Global);
+        let mut fills: Vec<Fill, blaze_own::Alloc<'static>> = Vec::new_in(r.store.work_alloc());
         fills.push(Fill::Store(want));
         if let Err(e) = make_all(r, fills, owner) {
             return refuse(format!("making its head: {e}"));
