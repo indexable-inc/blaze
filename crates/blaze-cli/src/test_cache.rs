@@ -820,8 +820,29 @@ pub(crate) fn load_verified_by_id<D: Driver>(
 /// Returns `true` iff `key` is currently held in `lent` (either as a plain record or a pointer
 /// record), without copying or lending its bytes. Prevents pinning absent/pre-swept keys in a root
 /// index (`Driven::root_names_held`).
-fn cas_key_held<D: Driver>(lent: &Lent<D, StoreAlloc>, key: &CasKey) -> bool {
-    matches!(lent.tag_of(key), Ok(Some(_)) | Err(LentError::PointerTag { .. }))
+/// Any other refusal of the probe is returned, never read as "not held" (rule 3).
+fn cas_key_held<D: Driver>(lent: &Lent<D, StoreAlloc>, key: &CasKey) -> Result<bool, LentError> {
+    match lent.tag_of(key) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(LentError::PointerTag { .. }) => Ok(true),
+        Err(why) => Err(why),
+    }
+}
+
+/// Keeps in `pairs` (in order) the pairs whose both keys [`cas_key_held`] says are held; the
+/// first refused probe is returned with `pairs` partly kept.
+fn keep_held_pairs<D: Driver>(lent: &Lent<D, StoreAlloc>, pairs: &mut AVec<'_, ([u8; 32], [u8; 32])>) -> Result<(), LentError> {
+    let mut kept = 0;
+    for at in 0..pairs.len() {
+        let (ik, ck) = pairs[at];
+        if cas_key_held(lent, &CasKey(ContentId(ik)))? && cas_key_held(lent, &CasKey(ContentId(ck)))? {
+            pairs[kept] = (ik, ck);
+            kept += 1;
+        }
+    }
+    pairs.truncate(kept);
+    Ok(())
 }
 
 /// Persists verified `(instance_key, content_key)` pairs (`BZTV`) for an arbitrary standalone cache
@@ -843,7 +864,7 @@ pub(crate) fn save_verified_by_id<D: Driver>(
         if closed_list.len() >= MOST_VERIFIED_PERSISTED {
             break;
         }
-        if cas_key_held(lent, &CasKey(ContentId(pair.0))) && cas_key_held(lent, &CasKey(ContentId(pair.1))) {
+        if cas_key_held(lent, &CasKey(ContentId(pair.0))).map_err(store_err)? && cas_key_held(lent, &CasKey(ContentId(pair.1))).map_err(store_err)? {
             closed_list.push(pair);
         }
     }
@@ -852,13 +873,13 @@ pub(crate) fn save_verified_by_id<D: Driver>(
         if ws_list.len() >= MOST_VERIFIED_PERSISTED {
             break;
         }
-        if cas_key_held(lent, &CasKey(ContentId(pair.0))) && cas_key_held(lent, &CasKey(ContentId(pair.1))) {
+        if cas_key_held(lent, &CasKey(ContentId(pair.0))).map_err(store_err)? && cas_key_held(lent, &CasKey(ContentId(pair.1))).map_err(store_err)? {
             ws_list.push(pair);
         }
     }
     let mut extra_held: AVec<'_, CasKey> = Vec::new_in(alloc);
     for key in extra_code_keys {
-        if cas_key_held(lent, &key) {
+        if cas_key_held(lent, &key).map_err(store_err)? {
             extra_held.push(key);
         }
     }
@@ -1481,7 +1502,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         certificate: &crate::start_list::Certificate,
         tools_digest: [u8; 32],
         alloc: Alloc<'a>,
-    ) -> (TestCache<'a, 'm, D>, AVec<'a, Head<'m>>, AVec<'a, Postings<'m>>, AVec<'a, Ask>) {
+    ) -> Result<(TestCache<'a, 'm, D>, AVec<'a, Head<'m>>, AVec<'a, Postings<'m>>, AVec<'a, Ask>), DriveError> {
+        let store_err = |e: LentError| DriveError::CacheStore { what: "reading test suite cache", why: CacheError::Store(e) };
         let cert = *certificate.bytes();
         let mut suites = Vec::with_capacity_in(suite_specs.len(), alloc);
         let mut heads = Vec::with_capacity_in(suite_specs.len(), alloc);
@@ -1514,7 +1536,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             let mut head = Head::EMPTY;
             let mut postings = Postings::EMPTY;
 
-            if let Some(loaded) = load_suite_state(lent, sid, alloc)
+            if let Some(loaded) = load_suite_state(lent, sid, alloc).map_err(store_err)?
                 && let Ok(opened_head) = Head::open(loaded.head_bytes)
                 && let Ok(opened_postings) = Postings::open(loaded.postings_bytes)
             {
@@ -1571,7 +1593,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         moved.sort_unstable();
         moved.dedup();
         let toolchain = suite_specs.first().map(|s| s.builder.toolchain);
-        (
+        Ok((
             TestCache {
                 lent,
                 cert,
@@ -1585,7 +1607,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             heads,
             postings_list,
             moved,
-        )
+        ))
     }
 
     /// Registers the `(TestId, SuiteId)` ownership table for the shared inventory pool.
@@ -1779,14 +1801,8 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             if let Some((mut closed_pairs, mut ws_pairs)) = slot.verified_to_save.take()
                 && (!closed_pairs.is_empty() || !ws_pairs.is_empty())
             {
-                closed_pairs.retain(|&(ik, ck)| {
-                    cas_key_held(self.lent, &CasKey(ContentId(ik)))
-                        && cas_key_held(self.lent, &CasKey(ContentId(ck)))
-                });
-                ws_pairs.retain(|&(ik, ck)| {
-                    cas_key_held(self.lent, &CasKey(ContentId(ik)))
-                        && cas_key_held(self.lent, &CasKey(ContentId(ck)))
-                });
+                keep_held_pairs(self.lent, &mut closed_pairs).map_err(store_err)?;
+                keep_held_pairs(self.lent, &mut ws_pairs).map_err(store_err)?;
                 if !closed_pairs.is_empty() || !ws_pairs.is_empty() {
                     closed_pairs.sort_unstable();
                     closed_pairs.dedup();
@@ -1815,7 +1831,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             } else if verified_keys.is_some() {
                 code_pins.reserve(slot.loaded_verified_code_keys.len());
                 for key in slot.loaded_verified_code_keys.iter() {
-                    if cas_key_held(self.lent, key) {
+                    if cas_key_held(self.lent, key).map_err(store_err)? {
                         code_pins.push(*key);
                     }
                 }
@@ -1824,7 +1840,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             if has_extra_code {
                 code_pins.reserve(slot.extra_code_keys.len());
                 for key in slot.extra_code_keys.iter() {
-                    if cas_key_held(self.lent, key) {
+                    if cas_key_held(self.lent, key).map_err(store_err)? {
                         code_pins.push(*key);
                     }
                 }
@@ -1959,7 +1975,15 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         if !self.toolchain_code_keys.is_empty()
             && let Some(toolchain) = self.toolchain
         {
-            self.toolchain_code_keys.retain(|key| cas_key_held(self.lent, key));
+            let mut kept = 0;
+            for at in 0..self.toolchain_code_keys.len() {
+                let key = self.toolchain_code_keys[at];
+                if cas_key_held(self.lent, &key).map_err(store_err)? {
+                    self.toolchain_code_keys[kept] = key;
+                    kept += 1;
+                }
+            }
+            self.toolchain_code_keys.truncate(kept);
             self.toolchain_code_keys.sort_unstable();
             self.toolchain_code_keys.dedup();
             if self.toolchain_code_keys.len() > INDEX_KEYS_MOST {
@@ -2465,23 +2489,31 @@ fn decode_verified(
     }
 }
 
-fn load_suite_state<'a, 'm, D: Driver>(lent: &'m Lent<D, StoreAlloc>, suite: ContentId, alloc: Alloc<'a>) -> Option<LoadedState<'a, 'm>> {
+/// The suite's persisted state, or `Ok(None)` for a miss: no pointer, a pointer whose target was
+/// let go (`LentError::TargetGone`, compaction over the cap), an absent record, a record of
+/// another tag, or a payload that does not decode. Any other refusal of the store is returned
+/// (rule 3), never read as a miss.
+fn load_suite_state<'a, 'm, D: Driver>(lent: &'m Lent<D, StoreAlloc>, suite: ContentId, alloc: Alloc<'a>) -> Result<Option<LoadedState<'a, 'm>>, LentError> {
     let ptr_key = suite_ptr_key(suite);
-    let state_key = lent.pointed(TestIndex::TAG, &ptr_key).ok()??;
-    let lend = lent.get(&state_key).ok()??;
+    let state_key = match lent.pointed(TestIndex::TAG, &ptr_key) {
+        Ok(Some(key)) => key,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(why),
+    };
+    let Some(lend) = lent.get(&state_key)? else { return Ok(None) };
     if lend.tag != TestIndex::TAG {
-        return None;
+        return Ok(None);
     }
-    let decoded = decode_suite_state(lend.bytes, alloc)?;
-    let head_lend = lent.get(&decoded.head_key).ok()??;
+    let Some(decoded) = decode_suite_state(lend.bytes, alloc) else { return Ok(None) };
+    let Some(head_lend) = lent.get(&decoded.head_key)? else { return Ok(None) };
     if head_lend.tag != TestIndex::TAG {
-        return None;
+        return Ok(None);
     }
-    let postings_lend = lent.get(&decoded.postings_key).ok()??;
+    let Some(postings_lend) = lent.get(&decoded.postings_key)? else { return Ok(None) };
     if postings_lend.tag != TestPostings::TAG {
-        return None;
+        return Ok(None);
     }
-    Some(LoadedState {
+    Ok(Some(LoadedState {
         ptr_key,
         state_key,
         cert: decoded.cert,
@@ -2494,7 +2526,7 @@ fn load_suite_state<'a, 'm, D: Driver>(lent: &'m Lent<D, StoreAlloc>, suite: Con
         fns: decoded.fns,
         closed_crates: decoded.closed_crates,
         result_keys: decoded.result_keys,
-    })
+    }))
 }
 
 #[cfg(test)]

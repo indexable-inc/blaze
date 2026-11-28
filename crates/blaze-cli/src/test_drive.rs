@@ -5063,7 +5063,7 @@ pub(crate) fn prepare_suites_with<'a, 'm: 'a, D: blaze_core::Driver>(
 ) -> Result<PreparedSuites<'a, 'm, D>, DriveError> {
     let alloc = bump.alloc();
     let (mut cache, heads_vec, postings_list, moved) =
-        crate::test_cache::TestCache::open(lent, specs, ids, certificate, tools_digest, alloc);
+        crate::test_cache::TestCache::open(lent, specs, ids, certificate, tools_digest, alloc)?;
     let mut heads_bump: Vec<Head<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(heads_vec.len(), bump);
     for head in heads_vec {
         heads_bump.push(head);
@@ -6465,7 +6465,7 @@ mod zero_spawn_tests {
         };
         let cert = crate::start_list::Certificate::for_tests([0xaa; 32]);
         let Some(lent) = open_sim_lent(Sim::new(77, Faults::default()), 1, heap) else { panic!("open sim lent") };
-        let (mut cache, _, _, _) = crate::test_cache::TestCache::open(&lent, &[], &ids, &cert, [0; 32], heap);
+        let (mut cache, _, _, _) = crate::test_cache::TestCache::open(&lent, &[], &ids, &cert, [0; 32], heap).expect("an empty suite list opens over a fresh store");
         let config = LoopConfig {
             plan: blaze_run::plan::Config {
                 width: WIDTH,
