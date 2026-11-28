@@ -1,23 +1,17 @@
 //! The edition of the Rust language used in a crate.
 //!
-//! A sans-IO core: `core` only, and nothing allocates but the one deprecated error that still
-//! copies the caller's text ([`UnknownBlazeEdition`], kept while blaze-manifest holds it; the
-//! form that holds none is [`BlazeEdition::of_manifest`] with [`NoEdition`]).
+//! A sans-IO core: `core` only, and nothing allocates. The deprecated
+//! [`BlazeEdition::from_manifest`] and its [`UnknownBlazeEdition`] (which borrows the caller's
+//! text) stay while blaze-new and the `parser`/`syntax` re-exports name them; the form to use is
+//! [`BlazeEdition::of_manifest`] with [`NoEdition`].
 // This should live in a separate crate because we use it in both actual code and codegen.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
-// Not yet `blaze::std_use`: `extern crate alloc` and `UnknownBlazeEdition`/`BlazeEdition::from_manifest`
-// stay until their callers (`blaze-manifest`, `blaze-new`, and re-exports in `parser`/`syntax`)
-// port to `BlazeEdition::of_manifest`.
-#![deny(blaze::sans_io_core, blaze::implicit_allocator, blaze::process_static)]
+#![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
-
-// Only [`UnknownBlazeEdition`]'s `String`, deprecated: it goes with its last caller
-// (blaze-manifest's `FeatureError::UnknownBlazeEdition`), and this line with it.
-extern crate alloc;
 
 use core::fmt;
 
@@ -131,17 +125,17 @@ pub enum BlazeEdition {
 /// A manifest's `edition` that starts [`BlazeEdition::MANIFEST_PREFIX`] and is no blaze
 /// edition's: the value as written.
 ///
-/// Deprecated: it copies the caller's text onto the global heap. Use
-/// [`BlazeEdition::of_manifest`], whose [`NoEdition::UnknownBlaze`] holds none of it (the
-/// caller has the text and names it; [`KnownBlazeEditions`] prints what is known).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(blaze::implicit_allocator, reason = "deprecated; goes with its last caller, blaze-manifest's FeatureError")]
-pub struct UnknownBlazeEdition {
-    pub written: alloc::string::String,
+/// Deprecated: use [`BlazeEdition::of_manifest`], whose [`NoEdition::UnknownBlaze`] holds none
+/// of it (the caller has the text and names it; [`KnownBlazeEditions`] prints what is known).
+/// It borrows the caller's text; it goes once blaze-new and the `parser`/`syntax` re-exports
+/// stop naming it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownBlazeEdition<'a> {
+    pub written: &'a str,
 }
 
-impl core::error::Error for UnknownBlazeEdition {}
-impl fmt::Display for UnknownBlazeEdition {
+impl core::error::Error for UnknownBlazeEdition<'_> {}
+impl fmt::Display for UnknownBlazeEdition<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "`{}` is no blaze edition: this blaze knows {KnownBlazeEditions}", self.written)
     }
@@ -232,15 +226,12 @@ impl BlazeEdition {
         }
     }
 
-    /// [`BlazeEdition::of_manifest`] with the refusal holding a copy of `written`.
+    /// [`BlazeEdition::of_manifest`] with the refusal borrowing `written`.
     ///
-    /// Deprecated: it allocates on the global heap. Use [`BlazeEdition::of_manifest`]. Its
-    /// callers today: blaze-manifest (features.rs, `FromStr for Edition`) and blaze-new
-    /// (lib.rs, which drops the error).
-    #[expect(blaze::implicit_allocator, reason = "deprecated; goes with its last caller")]
-    pub fn from_manifest(written: &str) -> Result<Option<BlazeEdition>, UnknownBlazeEdition> {
-        BlazeEdition::of_manifest(written)
-            .map_err(|_| UnknownBlazeEdition { written: alloc::borrow::ToOwned::to_owned(written) })
+    /// Deprecated: use [`BlazeEdition::of_manifest`]. Its one caller today: blaze-new (lib.rs,
+    /// which drops the error).
+    pub fn from_manifest(written: &str) -> Result<Option<BlazeEdition>, UnknownBlazeEdition<'_>> {
+        BlazeEdition::of_manifest(written).map_err(|_| UnknownBlazeEdition { written })
     }
 }
 
@@ -439,7 +430,7 @@ mod blaze_edition_tests {
         for unknown in ["blaze-", "blaze-2024", "blaze-2026.12", "blaze-2026.11 "] {
             assert_eq!(BlazeEdition::of_manifest(unknown), Err(NoEdition::UnknownBlaze), "{unknown}");
             assert_eq!(PackageEdition::of_manifest(unknown), Err(NoEdition::UnknownBlaze), "{unknown}");
-            // The deprecated form, while blaze-manifest holds its error.
+            // The deprecated form, while blaze-new calls it.
             let refused = BlazeEdition::from_manifest(unknown).unwrap_err();
             assert_eq!(refused.written, unknown);
             let text = said(format_args!("{refused}"));
